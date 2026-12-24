@@ -31,17 +31,17 @@ use duckdb::arrow::compute::cast;
 use duckdb::arrow::datatypes::{DataType, Field, FieldRef};
 use duckdb::arrow::error::ArrowError;
 use duckdb::arrow::util::display::{ArrayFormatter, FormatOptions};
-use duckdb::{Config, InterruptHandle};
+use duckdb::{AccessMode, Config, InterruptHandle};
 use num_bigint::BigUint;
 
 use crate::sql::Projected;
 
 use super::{
     ApplyOutcome, ApplyStage, Catalog, Column, Databases, DbError, EditTarget, Engine, Fetch,
-    QueryResult, Reference, RowBuilder, RowMatch, SchemaGraph, Sending, Stopped, Structure,
+    IncomingKey, QueryResult, RowBuilder, RowMatch, SchemaGraph, Sending, Stopped, Structure,
     Unpicked, VerifiedStep, assemble_catalog, assemble_foreign_keys, assemble_references,
-    assemble_schema_graph, assemble_sequences, assemble_structure, plain_error, required_cell,
-    terminated,
+    assemble_schema_graph, assemble_sequences, assemble_structure, optional_cell, plain_error,
+    required_cell, schema_literals, terminated,
 };
 
 // Workaround for duckdb-rs#920, fixed upstream by #923 but unreleased past
@@ -147,9 +147,27 @@ struct Pick {
 
 impl Connection {
     pub fn open(path: &str, statement_timeout: u32) -> Result<Self, DbError> {
+        Self::open_with(path, statement_timeout, false)
+    }
+
+    /// Opened by the engine for reads only (`access_mode` `READ_ONLY`): DuckDB
+    /// refuses a write on it. A database in memory has no file to open a second
+    /// time, so it is refused here.
+    pub fn open_read_only(path: &str, statement_timeout: u32) -> Result<Self, DbError> {
+        Self::open_with(path, statement_timeout, true)
+    }
+
+    fn open_with(path: &str, statement_timeout: u32, read_only: bool) -> Result<Self, DbError> {
         let connection = match path.trim() {
-            path if is_in_memory(path) => duckdb::Connection::open_in_memory_with_flags(config()?)
-                .map_err(|error| plain_error(error.to_string()))?,
+            path if is_in_memory(path) && read_only => {
+                return Err(plain_error(
+                    "A database in memory cannot be opened read-only.".into(),
+                ));
+            }
+            path if is_in_memory(path) => {
+                duckdb::Connection::open_in_memory_with_flags(config(false)?)
+                    .map_err(|error| plain_error(error.to_string()))?
+            }
             path => {
                 let path = crate::store::home_expanded(path);
                 // Not created when missing, for the reason `sqlite.rs` gives:
@@ -161,7 +179,7 @@ impl Connection {
                         path.display()
                     )));
                 }
-                duckdb::Connection::open_with_flags(&path, config()?).map_err(|error| {
+                duckdb::Connection::open_with_flags(&path, config(read_only)?).map_err(|error| {
                     plain_error(format!("Cannot open {}: {error}", path.display()))
                 })?
             }
@@ -715,10 +733,12 @@ impl Connection {
         );
         let columns = self.internal_query(&format!(
             "SELECT column_name, lower(data_type) AS data_type,
+                        data_type AS declared_type,
                         CASE WHEN is_nullable THEN 'yes' ELSE 'no' END AS nullable,
                         CASE WHEN is_generated
                              THEN 'GENERATED ALWAYS AS (' || generation_expression || ')'
-                             ELSE COALESCE(column_default, '') END AS column_default
+                             ELSE COALESCE(column_default, '') END AS column_default,
+                        COALESCE(comment, '') AS column_comment
                  FROM duckdb_columns()
                  WHERE database_name = current_database()
                    AND schema_name = {schema_literal} AND table_name = {relation_literal}
@@ -758,7 +778,11 @@ impl Connection {
                    AND constraint_type IN ('PRIMARY KEY', 'UNIQUE', 'FOREIGN KEY')
                  ORDER BY constraint_index"
         ))?;
+        let choices = enum_choices(&columns);
         let mut structure = assemble_structure(columns, indexes, constraints)?;
+        for (column, choices) in structure.columns.iter_mut().zip(choices) {
+            column.choices = choices;
+        }
         structure.foreign_keys = assemble_foreign_keys(&self.internal_query(&format!(
             "SELECT unnest(constraint_column_names) AS column_name,
                         schema_name AS referenced_schema,
@@ -772,12 +796,12 @@ impl Connection {
         Ok(structure)
     }
 
-    /// The tables of one schema of the picked database. A DuckDB foreign key
+    /// The tables of schemas of the picked database. A DuckDB foreign key
     /// cannot leave its schema, so no key here is ever a stub.
-    pub fn schema_graph(&self, schema: &str) -> Result<SchemaGraph, DbError> {
-        let schema_literal = Engine::DuckDb.quote_literal(schema);
+    pub fn schema_graph(&self, schemas: &[String]) -> Result<SchemaGraph, DbError> {
+        let schema_literals = schema_literals(Engine::DuckDb, schemas);
         let columns = self.internal_query(&format!(
-            "SELECT tables.table_name, columns.column_name,
+            "SELECT tables.schema_name AS table_schema, tables.table_name, columns.column_name,
                     lower(columns.data_type) AS data_type,
                     CASE WHEN columns.is_nullable THEN 'yes' ELSE 'no' END AS nullable
              FROM duckdb_tables() AS tables
@@ -787,8 +811,8 @@ impl Connection {
                    AND columns.table_name = tables.table_name
              WHERE NOT tables.internal
                AND tables.database_name = current_database()
-               AND tables.schema_name = {schema_literal}
-             ORDER BY tables.table_name, columns.column_index"
+               AND tables.schema_name IN ({schema_literals})
+             ORDER BY tables.schema_name, tables.table_name, columns.column_index"
         ))?;
         // A constraint row carries its columns as a list, so each is unnested
         // by position rather than by two `unnest`s that only happen to stay
@@ -797,9 +821,9 @@ impl Connection {
         // the table's columns, and an index with an element that is none (an
         // expression) makes nothing unique.
         let unique_keys = self.internal_query(&format!(
-            "SELECT table_name, constraint_name, column_name, key_kind
+            "SELECT table_schema, table_name, constraint_name, column_name, key_kind
              FROM (
-                 SELECT table_name, constraint_name,
+                 SELECT schema_name AS table_schema, table_name, constraint_name,
                         constraint_column_names[position] AS column_name,
                         CASE WHEN constraint_type = 'PRIMARY KEY'
                              THEN 'primary' ELSE 'unique' END AS key_kind,
@@ -808,17 +832,17 @@ impl Connection {
                      SELECT *, unnest(range(1, len(constraint_column_names) + 1)) AS position
                      FROM duckdb_constraints()
                      WHERE database_name = current_database()
-                       AND schema_name = {schema_literal}
+                       AND schema_name IN ({schema_literals})
                        AND constraint_type IN ('PRIMARY KEY', 'UNIQUE')
                  )
                  UNION ALL
-                 SELECT chosen.table_name, chosen.index_name, columns.column_name, 'unique',
-                        chosen.position
+                 SELECT chosen.schema_name, chosen.table_name, chosen.index_name,
+                        columns.column_name, 'unique', chosen.position
                  FROM (
-                     SELECT table_name, index_name, len(names) AS size, names,
+                     SELECT schema_name, table_name, index_name, len(names) AS size, names,
                             unnest(range(1, len(names) + 1)) AS position
                      FROM (
-                         SELECT table_name, index_name,
+                         SELECT schema_name, table_name, index_name,
                                 list_transform(
                                     expressions::VARCHAR[],
                                     lambda element: CASE
@@ -829,21 +853,23 @@ impl Connection {
                                 ) AS names
                          FROM duckdb_indexes()
                          WHERE database_name = current_database()
-                           AND schema_name = {schema_literal}
+                           AND schema_name IN ({schema_literals})
                            AND is_unique
                      )
                  ) AS chosen
                  JOIN duckdb_columns() AS columns
                    ON columns.database_name = current_database()
-                  AND columns.schema_name = {schema_literal}
+                  AND columns.schema_name = chosen.schema_name
                   AND columns.table_name = chosen.table_name
                   AND lower(columns.column_name) = lower(chosen.names[chosen.position])
-                 QUALIFY count(*) OVER (PARTITION BY chosen.table_name, chosen.index_name) = chosen.size
+                 QUALIFY count(*) OVER (
+                     PARTITION BY chosen.schema_name, chosen.table_name, chosen.index_name
+                 ) = chosen.size
              )
-             ORDER BY table_name, constraint_name, position"
+             ORDER BY table_schema, table_name, constraint_name, position"
         ))?;
         let foreign_keys = self.internal_query(&format!(
-            "SELECT table_name, constraint_name,
+            "SELECT schema_name AS table_schema, table_name, constraint_name,
                     constraint_column_names[position] AS column_name,
                     schema_name AS referenced_schema,
                     referenced_table,
@@ -852,17 +878,17 @@ impl Connection {
                  SELECT *, unnest(range(1, len(constraint_column_names) + 1)) AS position
                  FROM duckdb_constraints()
                  WHERE database_name = current_database()
-                   AND schema_name = {schema_literal}
+                   AND schema_name IN ({schema_literals})
                    AND constraint_type = 'FOREIGN KEY'
              )
-             ORDER BY table_name, constraint_name, position"
+             ORDER BY table_schema, table_name, constraint_name, position"
         ))?;
-        assemble_schema_graph(schema, &columns, &unique_keys, &foreign_keys)
+        assemble_schema_graph(schemas, &columns, &unique_keys, &foreign_keys)
     }
 
     /// Who points at this relation. A DuckDB foreign key names its parent by
     /// table alone, in its own schema.
-    pub fn references(&self, schema: &str, relation: &str) -> Result<Vec<Reference>, DbError> {
+    pub fn references(&self, schema: &str, relation: &str) -> Result<Vec<IncomingKey>, DbError> {
         let result = self.internal_query(&format!(
             "SELECT schema_name AS source_schema, table_name AS source_table,
                         unnest(constraint_column_names) AS column_name,
@@ -925,10 +951,16 @@ fn compose_sequence(schema: &str, name: &str, numbers: [&str; 4], cycle: &str) -
 /// with the type's name rather than squeezed into the nearest Arrow type,
 /// where a `UHUGEINT` wraps into a negative `DECIMAL(38,0)` and a `HUGEINT`
 /// cannot be told from a decimal. [`printable`] reads the tags.
-fn config() -> Result<Config, DbError> {
-    Config::default()
+fn config(read_only: bool) -> Result<Config, DbError> {
+    let config = Config::default()
         .with("arrow_lossless_conversion", "true")
-        .map_err(|error| plain_error(error.to_string()))
+        .map_err(|error| plain_error(error.to_string()))?;
+    if read_only {
+        return config
+            .access_mode(AccessMode::ReadOnly)
+            .map_err(|error| plain_error(error.to_string()));
+    }
+    Ok(config)
 }
 
 fn lock(
@@ -1061,6 +1093,27 @@ fn run(connection: &duckdb::Connection, sql: &str, fetch: Fetch) -> Result<Query
     };
     result.columns = columns;
     Ok(result)
+}
+
+/// Each column's enum values, read out of its type as declared: the
+/// `data_type` the structure shows is lowercased, and a value's case is its
+/// own. A named enum type is spelled out as `ENUM('a', 'b')` there, and a list
+/// of them as `ENUM(…)[]`, which lists nothing.
+fn enum_choices(columns: &QueryResult) -> Vec<Vec<String>> {
+    let spelling = super::EnumSpelling {
+        heads: &["ENUM"],
+        backslash: false,
+        numbered: false,
+    };
+    columns
+        .rows
+        .iter()
+        .map(|row| {
+            optional_cell(columns, row, "declared_type")
+                .and_then(|declared| super::enum_labels(declared, spelling))
+                .unwrap_or_default()
+        })
+        .collect()
 }
 
 /// Whether `=` against a column's value rendered as text finds it, for the
@@ -2045,6 +2098,86 @@ mod tests {
             assert!(!is_matchable(data_type), "{data_type}");
         }
     }
+
+    /// The built-in list as the bundled build answers it: scalar, aggregate and
+    /// macro functions the build marks as changing nothing, the grammar-defined
+    /// names, minus the engine's own deny and egress names. Table functions are
+    /// left out on purpose (see `DuckDB`'s `builtin_functions` in `spec.rs`).
+    fn built_in_list() -> String {
+        let connection = memory("");
+        let answer = connection
+            .query(
+                "SELECT DISTINCT lower(function_name) FROM duckdb_functions() \
+                 WHERE internal AND NOT coalesce(has_side_effects, false) \
+                 AND function_type IN ('scalar', 'aggregate', 'macro') ORDER BY 1",
+                Fetch::default(),
+            )
+            .expect("the catalog answers");
+        let version = connection
+            .query(
+                "SELECT library_version FROM pragma_version()",
+                Fetch::default(),
+            )
+            .expect("the version answers");
+        let version = version.rows[0].get(0).expect("a version").to_string();
+        let mut names: Vec<String> = answer
+            .rows
+            .iter()
+            .filter_map(|row| row.get(0))
+            .map(str::to_owned)
+            .collect();
+        assert!(
+            names.iter().any(|name| name == "lower"),
+            "the catalog answered nothing"
+        );
+        let spec = &crate::db::Engine::DuckDb.spec().sql;
+        names.extend(
+            crate::db::spec::GRAMMAR_FUNCTIONS
+                .iter()
+                .map(|name| name.to_string()),
+        );
+        // Operators and multi-word forms (`+`, `->>`, `is distinct from`) are
+        // answered as functions but are never a call's bare name.
+        names.retain(|name| {
+            name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                && !spec.denied_functions.contains(&name.as_str())
+                && !spec.egress_functions.contains(&name.as_str())
+        });
+        names.sort();
+        names.dedup();
+        let mut list = format!(
+            "# DuckDB {version} duckdb_functions(): internal scalar, aggregate and macro functions without side effects, plus grammar-defined names,\n\
+             # minus denied_functions and egress_functions. Written by the_built_in_list_is_written_from_the_bundled_catalog.\n"
+        );
+        for name in names {
+            list.push_str(&name);
+            list.push('\n');
+        }
+        list
+    }
+
+    #[test]
+    fn the_built_in_list_is_the_bundled_catalogs_answer() {
+        let committed: Vec<&str> = include_str!("functions/duckdb.txt").lines().collect();
+        let fresh = built_in_list();
+        assert_eq!(
+            committed,
+            fresh.lines().collect::<Vec<&str>>(),
+            "src/db/functions/duckdb.txt is not what the bundled build answers; if the \
+             duckdb pin moved, run the_built_in_list_is_written_from_the_bundled_catalog"
+        );
+    }
+
+    #[test]
+    #[ignore = "writes src/db/functions/duckdb.txt from the bundled build; run when the duckdb pin moves"]
+    fn the_built_in_list_is_written_from_the_bundled_catalog() {
+        std::fs::write(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/src/db/functions/duckdb.txt"),
+            built_in_list(),
+        )
+        .expect("the list is written");
+    }
+
     fn cells(result: &QueryResult) -> Vec<Vec<Option<&str>>> {
         result.rows.iter().map(|row| row.iter().collect()).collect()
     }
@@ -2072,6 +2205,81 @@ mod tests {
             .unwrap();
         assert_eq!(result.columns[0].name, "nombre");
         assert_eq!(cells(&result), [[Some("Ada Lovelace")]]);
+    }
+
+    /// The premise of DuckDB's `bare_path_reads`: a quoted string in a table
+    /// position is read as a file, wherever the table goes, and the agent's
+    /// gate asks first for each spelling.
+    #[test]
+    fn a_quoted_path_reads_the_file_wherever_the_table_goes() {
+        let path = fixture("clientes.csv");
+        let connection = memory("");
+        for sql in [
+            format!("SELECT * FROM '{path}'"),
+            format!("SELECT * FROM \"{path}\""),
+            format!("SELECT * FROM '{path}' a, '{path}' b"),
+            format!("SELECT 1 FROM (SELECT 1) x WHERE 1 IN (SELECT 1 FROM '{path}')"),
+        ] {
+            let result = connection.query(&sql, Fetch::default()).unwrap();
+            assert!(!result.rows.is_empty(), "{sql} returned no rows");
+            assert!(
+                matches!(
+                    crate::sql::agent_gate(
+                        crate::db::Engine::DuckDb,
+                        &sql,
+                        crate::sql::Mode::ReadWrite
+                    ),
+                    crate::sql::AgentVerdict::Approve(..)
+                ),
+                "{sql} is not asked about"
+            );
+        }
+    }
+
+    /// Table functions of extensions the embedded build does not load, so
+    /// `duckdb_functions()` cannot list them: they read a file, a lake or
+    /// another server all the same.
+    const EXTENSION_READERS: &[&str] = &[
+        "iceberg_scan",
+        "delta_scan",
+        "st_read",
+        "sqlite_scan",
+        "postgres_scan",
+        "postgres_query",
+        "mysql_scan",
+        "mysql_query",
+    ];
+
+    #[test]
+    fn every_file_reading_table_function_is_on_the_egress_list() {
+        let connection = memory("");
+        let result = connection
+            .query(
+                "SELECT DISTINCT function_name FROM duckdb_functions() \
+                 WHERE function_type = 'table' ORDER BY 1",
+                Fetch::default(),
+            )
+            .unwrap();
+        let listed = crate::db::Engine::DuckDb.spec().sql.egress_functions;
+        let found: Vec<&str> = result.rows.iter().filter_map(|row| row.get(0)).collect();
+        assert!(found.contains(&"read_csv"), "the catalog answered nothing");
+        for name in &found {
+            let reads = name.starts_with("read_")
+                || name.starts_with("parquet_")
+                || name.ends_with("_scan")
+                || *name == "glob"
+                || *name == "sniff_csv";
+            assert!(
+                !reads || listed.contains(name),
+                "{name} is in duckdb_functions() and not on egress_functions"
+            );
+        }
+        for name in listed {
+            assert!(
+                found.contains(name) || EXTENSION_READERS.contains(name),
+                "{name} is on egress_functions and is neither in duckdb_functions() nor an extension reader"
+            );
+        }
     }
 
     #[test]
@@ -2551,7 +2759,7 @@ mod tests {
         use crate::db::graph::seed;
 
         let graph = seeded()
-            .schema_graph("main")
+            .schema_graph(&["main".into()])
             .expect("the graph should read");
 
         assert!(
@@ -2569,11 +2777,56 @@ mod tests {
         assert!(seed::column(&graph, "contacts", "email").unique);
         assert!(
             seeded()
-                .schema_graph("analytics")
+                .schema_graph(&["analytics".into()])
                 .expect("the graph should read")
                 .keys
                 .is_empty()
         );
+    }
+
+    /// Two schemas with a table, an index and a key named alike: each table's
+    /// unique index stays its own, and each key resolves inside its schema.
+    #[test]
+    fn a_graph_of_two_schemas_keeps_their_like_named_tables_apart() {
+        let graph = memory(
+            "CREATE TABLE t (id INT PRIMARY KEY, a INT, b INT);
+             CREATE UNIQUE INDEX t_key ON t (a);
+             CREATE TABLE c (t_id INT REFERENCES t (id));
+             CREATE SCHEMA other;
+             CREATE TABLE other.t (id INT PRIMARY KEY, a INT, b INT);
+             CREATE UNIQUE INDEX t_key ON other.t (b);
+             CREATE TABLE other.c (t_id INT REFERENCES other.t (id));",
+        )
+        .schema_graph(&["main".into(), "other".into()])
+        .expect("the graph should read");
+        let at = |schema: &str, name: &str| {
+            (graph.tables.iter())
+                .position(|t| t.schema.as_ref() == schema && t.name.as_ref() == name)
+                .unwrap() as u32
+        };
+        let unique = |schema, column| {
+            let table = &graph.tables[at(schema, "t") as usize];
+            table
+                .columns
+                .iter()
+                .find(|c| c.name.as_ref() == column)
+                .unwrap()
+                .unique
+        };
+        assert!(unique("main", "a") && !unique("main", "b"));
+        assert!(unique("other", "b") && !unique("other", "a"));
+        for schema in ["main", "other"] {
+            let key = (graph.keys.iter())
+                .find(|key| key.table == at(schema, "c"))
+                .unwrap();
+            assert_eq!(
+                key.referenced,
+                crate::db::KeyTarget::Table {
+                    table: at(schema, "t"),
+                    columns: vec![0]
+                }
+            );
+        }
     }
 
     #[test]
@@ -2591,7 +2844,7 @@ mod tests {
              CREATE UNIQUE INDEX q_d ON q (D);
              CREATE UNIQUE INDEX q_glued ON q (\"d\" || \"e\");",
         )
-        .schema_graph("main")
+        .schema_graph(&["main".into()])
         .expect("the graph should read");
         assert!(seed::column(&graph, "t", "a").unique);
         assert!(!seed::column(&graph, "t", "b").unique);
@@ -2623,6 +2876,27 @@ mod tests {
         let connection = Connection::open(IN_MEMORY, 1).unwrap();
         let started = Instant::now();
         let error = connection.query(RUNAWAY, Fetch::default()).unwrap_err();
+        assert_eq!(error.message, INTERRUPTED);
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    /// `pg_sleep` stays on the built-in list, so an agent's call to it runs
+    /// unasked: DuckDB defines it as a macro over `sleep_ms`, which checks for
+    /// an interrupt every 100 ms (`ThreadUtil::SleepMs`), so the statement
+    /// timeout ends it as it ends any other runaway. It writes nothing and
+    /// holds the agent's connection no longer than the timeout allows.
+    #[test]
+    fn a_statement_timeout_stops_pg_sleep() {
+        assert!(
+            include_str!("functions/duckdb.txt")
+                .lines()
+                .any(|name| name == "pg_sleep")
+        );
+        let connection = Connection::open(IN_MEMORY, 1).unwrap();
+        let started = Instant::now();
+        let error = connection
+            .query("SELECT pg_sleep(60)", Fetch::default())
+            .unwrap_err();
         assert_eq!(error.message, INTERRUPTED);
         assert!(started.elapsed() < Duration::from_secs(10));
     }
@@ -2684,6 +2958,31 @@ mod tests {
     }
 
     #[test]
+    fn an_enum_columns_values_read_back_in_their_own_case_and_a_list_of_them_offers_none() {
+        let connection = memory(
+            "CREATE TYPE mood AS ENUM ('Sad', 'it''s ok', 'a, b');
+             CREATE TABLE feelings (id INTEGER, named mood, inline ENUM('X', 'y'),
+                                    many mood[], note VARCHAR);",
+        );
+        let structure = connection.structure("main", "feelings").unwrap();
+        let choices: Vec<_> = structure
+            .columns
+            .iter()
+            .map(|column| (column.name.as_str(), column.choices.clone()))
+            .collect();
+        assert_eq!(
+            choices,
+            [
+                ("id", vec![]),
+                ("named", vec!["Sad".into(), "it's ok".into(), "a, b".into()]),
+                ("inline", vec!["X".into(), "y".into()]),
+                ("many", vec![]),
+                ("note", vec![]),
+            ]
+        );
+    }
+
+    #[test]
     fn the_catalog_and_a_tables_structure_read_back() {
         let connection = memory(
             "CREATE TABLE clientes (id INTEGER PRIMARY KEY, nombre VARCHAR NOT NULL DEFAULT 'x');
@@ -2691,7 +2990,8 @@ mod tests {
                                     cliente INTEGER REFERENCES clientes(id));
              CREATE INDEX facturas_cliente ON facturas (cliente);
              CREATE UNIQUE INDEX facturas_par ON facturas (cliente, coalesce(id, 0));
-             CREATE VIEW v AS SELECT id FROM clientes;",
+             CREATE VIEW v AS SELECT id FROM clientes;
+             COMMENT ON COLUMN clientes.nombre IS 'Nombre completo';",
         );
         let catalog = connection.catalog().unwrap();
         let main = &catalog.schemas[0];
@@ -2708,12 +3008,16 @@ mod tests {
                     column.name.as_str(),
                     column.nullable,
                     column.default.as_deref(),
+                    column.comment.as_deref(),
                 )
             })
             .collect();
         assert_eq!(
             columns,
-            [("id", false, None), ("nombre", false, Some("'x'"))]
+            [
+                ("id", false, None, None),
+                ("nombre", false, Some("'x'"), Some("Nombre completo"))
+            ]
         );
 
         let facturas = connection.structure("main", "facturas").unwrap();
@@ -3807,6 +4111,31 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    // Unix only: DuckDB locks its file per handle on Windows, so a second
+    // instance in the same process cannot open it; on Unix the lock is per process.
+    #[cfg(unix)]
+    #[test]
+    fn an_agent_open_reads_committed_rows_and_refuses_a_write() {
+        let dir = std::env::temp_dir().join(format!("dbdelve-duckdb-agent-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("agent.duckdb");
+        drop(::duckdb::Connection::open(&path).expect("the scratch database is created"));
+        let path = path.to_string_lossy().into_owned();
+        let user = Connection::open(&path, 0).unwrap();
+        user.query(
+            "CREATE TABLE t (id INTEGER); INSERT INTO t VALUES (1)",
+            Fetch::default(),
+        )
+        .unwrap();
+        let user = crate::db::Connection::DuckDb(user);
+        crate::db::assert_agent_open_reads_and_refuses_a_write(
+            crate::db::ConnectionConfig::duckdb(path, 0),
+            &user,
+        );
+        drop(user);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     struct ScratchDir(std::path::PathBuf);
 
     impl Drop for ScratchDir {
@@ -3887,6 +4216,7 @@ mod tests {
         row_limit_drains_an_ineligible_read,
         capped_read_keeps_the_users_transaction,
         read_only_session_refuses_a_write,
+        denied_functions_agree_with_the_server,
         generated_writes_round_trip,
         generated_draft_round_trip,
         verified_draft_round_trip,

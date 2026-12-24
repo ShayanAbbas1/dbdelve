@@ -27,6 +27,7 @@ use gpui_component::{
     table::TableState,
     tree::{TreeEvent, TreeState},
 };
+use ring::rand::{SecureRandom, SystemRandom};
 
 use crate::{
     Workspace, completion,
@@ -35,7 +36,7 @@ use crate::{
         ExplainMode, Include, Levels, Relation, RelationKind, Routine, Row, Shown, Structure,
         Syntax, Target,
     },
-    explain::{self, Plan},
+    explain::{self, Plan, analysis::Analysis},
     explorer::{
         ExplorerLeaf, Member, ObjectKind, ObjectRef, Pin, Shortcut, ShortcutDatabase, Shortcuts,
     },
@@ -90,6 +91,10 @@ pub(crate) struct Profile {
     /// the timeout. Dropping it cancels the close, which is how a disconnect, a
     /// connect and a changed timeout end the old one.
     pub(crate) idle_task: Option<gpui::Task<()>>,
+    /// Whether an agent may reach this connection. Off for every profile that
+    /// exists before its owner says otherwise. Read from `profiles.toml` only
+    /// at load, and written only by `Workspace::set_agent_visible`.
+    pub(crate) agent_visible: bool,
     pub(crate) confirmed: Vec<Destructive>,
     /// Whether this connection has silenced the prompt before editing rows
     /// restored from an earlier session. Stored as [`STALE_ROWS`] among
@@ -1101,6 +1106,12 @@ impl Profile {
             srv: mongo.map(|mongo| mongo.srv),
             options: mongo.map(|mongo| mongo.options.clone()),
             login_database: mongo.and_then(|mongo| mongo.login_database.clone()),
+            aws_profile: mongo
+                .map(|mongo| mongo.aws_profile.clone())
+                .filter(|profile| !profile.is_empty()),
+            aws_region: mongo
+                .map(|mongo| mongo.aws_region.clone())
+                .filter(|region| !region.is_empty()),
             schema: self.config.schema().map(str::to_string),
             // App-wide now, in `[settings]`. Kept on the stored shape and left
             // unwritten so the value an older build put here is still there for
@@ -1134,6 +1145,7 @@ impl Profile {
             driver_properties: server
                 .map(|server| server.properties.stored())
                 .unwrap_or_default(),
+            agent_visible: self.agent_visible,
             confirmed: self
                 .confirmed
                 .iter()
@@ -1147,6 +1159,8 @@ impl Profile {
             open_query: None,
             ssm: self.config.ssm().cloned(),
             proxy: self.config.proxy().cloned(),
+            kubernetes: self.config.kubernetes().cloned(),
+            cloud_sql: self.config.cloud_sql().cloned(),
             open_rows: self.open_rows.iter().take(OPEN_ROWS_CAP).cloned().collect(),
             selected_rows: self
                 .selected_rows
@@ -1309,6 +1323,9 @@ pub(crate) struct Session {
     /// `cmd+enter` reaches the workspace only through the focused element's
     /// dispatch path, so an unfocused editor makes the primary keystroke dead.
     pub(crate) editor_needs_focus: bool,
+    /// The view switch can hold focus before the JSON editor has ever opened,
+    /// and the Map view holds it while the map, which takes no keys, is shown.
+    pub(crate) view_focus: gpui::FocusHandle,
     /// Every query file this profile has, open in a tab or not: what the
     /// sidebar's Files group and the palette list.
     pub(crate) saved_queries: Vec<String>,
@@ -1380,6 +1397,9 @@ pub(crate) struct Session {
     /// An export asked for over rows that are not the whole result, held
     /// until the user says which rows it writes.
     pub(crate) pending_export: Option<PendingExport>,
+    /// A file name whose extension names another format than the one being
+    /// written, held until the user says to save it anyway or to choose again.
+    pub(crate) pending_extension: Option<ExtensionWarning>,
     /// The tables, structure and rows a schema export is being chosen over.
     pub(crate) schema_export: Option<SchemaExportDialog>,
     /// Numbered across opens, so a read the dialog it was for has closed
@@ -1397,6 +1417,8 @@ pub(crate) struct Session {
     /// generation; a connection opened since has none of what the first
     /// statements left on the session, so the rest is not run there.
     pub(crate) parked: Vec<(Tab, u64)>,
+    /// The restored read confirmed on an idle profile, held for its reconnect.
+    pub(crate) refresh_on_connect: Option<ParkedRefresh>,
     /// The edit held until the user accepts that a restored grid's rows may
     /// be stale.
     pub(crate) stale_edit: Option<StaleEdit>,
@@ -1409,6 +1431,14 @@ pub(crate) struct Session {
     /// issued for its tab is dropped.
     pub(crate) structure_requests: HashMap<u64, u64>,
     pub(crate) last_structure_request: u64,
+}
+
+pub(crate) struct ParkedRefresh {
+    pub(crate) query: u64,
+    pub(crate) index: Option<usize>,
+    pub(crate) sql: String,
+    pub(crate) binding: Option<Binding>,
+    pub(crate) revision: (u64, u64),
 }
 
 /// What a verified apply is refused with while a transaction the user opened
@@ -1767,7 +1797,7 @@ pub(crate) struct PendingRun {
 /// Export over a grid holding less than its result, waiting on the dialog
 /// that asks whether to write the rows shown or fetch every row again.
 pub(crate) struct PendingExport {
-    pub(crate) format: crate::export::FileAs,
+    pub(crate) format: crate::export::ExportFormat,
     /// The tab it was asked over.
     pub(crate) tab: Tab,
     pub(crate) showing: usize,
@@ -1775,6 +1805,27 @@ pub(crate) struct PendingExport {
     pub(crate) situation: String,
     /// What Export All Rows runs, or why it is not offered.
     pub(crate) every_row: Result<Refetch, &'static str>,
+}
+
+/// What an export does once it has a path to write to.
+pub(crate) type AfterPath = Box<
+    dyn FnOnce(
+        &mut crate::workspace::Workspace,
+        std::path::PathBuf,
+        &mut Context<crate::workspace::Workspace>,
+    ),
+>;
+
+/// A save panel's answer whose extension names `named` while `format` is
+/// being written, waiting on the warning that offers "Save anyway" and "Go
+/// back".
+pub(crate) struct ExtensionWarning {
+    pub(crate) format: crate::export::ExportFormat,
+    pub(crate) named: crate::export::ExportFormat,
+    pub(crate) engine: Engine,
+    pub(crate) path: std::path::PathBuf,
+    /// What writing the file is, once its name is settled.
+    pub(crate) then: AfterPath,
 }
 
 /// The statement an export of every row runs: a query tab's as the user
@@ -1790,8 +1841,11 @@ pub(crate) struct Refetch {
 
 /// An export of every row, running on a connection of its own.
 pub(crate) struct Exporting {
-    /// The file's name, for the status bar.
+    /// The file's name, for the notice that refuses to close the connection
+    /// while the export runs.
     pub(crate) file: String,
+    /// What the status bar says it is written as.
+    pub(crate) format: crate::export::ExportFormat,
     pub(crate) started: std::time::Instant,
     pub(crate) progress: Arc<ExportProgress>,
 }
@@ -1934,6 +1988,7 @@ impl Session {
             explorer_shortcuts: Arc::new(HashMap::new()),
             explorer_category_sizes: Arc::new(HashMap::new()),
             editor_needs_focus: true,
+            view_focus: cx.focus_handle(),
             saved_queries,
             query_directory,
             history: store::history(&id),
@@ -1957,11 +2012,13 @@ impl Session {
             import_rows: None,
             pending_run: None,
             pending_export: None,
+            pending_extension: None,
             schema_export: None,
             last_schema_export: 0,
             exporting: None,
             queue_failure: None,
             parked: Vec::new(),
+            refresh_on_connect: None,
             stale_edit: None,
             structure_requests: HashMap::new(),
             last_structure_request: 0,
@@ -2039,6 +2096,19 @@ impl Session {
                 self.import_rows.is_some(),
                 owner,
             )
+    }
+
+    /// Tree mode draws the key list in place of the grid, which stays mounted
+    /// for its focus: a gesture aimed at the grid would land on a cell nobody
+    /// sees. The row panel stays drawn beside the tree, so it still edits.
+    pub(crate) fn shows_key_tree(&self, tab: Tab) -> bool {
+        let Tab::Object(id) = tab else {
+            return false;
+        };
+        self.objects.iter().any(|object| {
+            object.id == id
+                && matches!(&object.body, ObjectBody::Relation { key_tree, .. } if key_tree.enabled)
+        })
     }
 
     pub(crate) fn review_slot(&self, from: Tab, replaces_own: bool) -> ReviewSlot {
@@ -2297,13 +2367,119 @@ impl Session {
         }
     }
 
+    /// The result pane's views of the tab in front.
+    pub(crate) fn result_views(&self) -> Option<&ResultViews> {
+        match self.active_object() {
+            Some(tab) => match &tab.body {
+                ObjectBody::Relation { result_views, .. } => Some(result_views),
+                _ => None,
+            },
+            None => Some(&self.active_query_tab()?.result_views),
+        }
+    }
+
+    pub(crate) fn result_views_mut(&mut self, tab: Tab) -> Option<&mut ResultViews> {
+        match tab {
+            Tab::Query(id) => Some(&mut self.query_tab_mut(id)?.result_views),
+            Tab::Object(id) => match &mut self.objects.iter_mut().find(|tab| tab.id == id)?.body {
+                ObjectBody::Relation { result_views, .. } => Some(result_views),
+                _ => None,
+            },
+        }
+    }
+
+    pub(crate) fn json_results(&self) -> Option<&crate::views::JsonResults> {
+        self.result_views()?.json.as_ref()
+    }
+
+    /// Whether the result pane offers its Table / JSON / Map switch at all.
+    pub(crate) fn offers_result_views(&self, cx: &App) -> bool {
+        // The tree is its own view of the same keys, drawn with its own
+        // Flat/Tree switch; a Table/JSON bar over it would offer to change a
+        // grid nobody sees, and a JSON array would stand in for a folder list
+        // that has no such rendering.
+        if self.shows_key_tree(self.active) {
+            return false;
+        }
+        if self.active_query_tab().is_some_and(|tab| {
+            tab.results_hidden || tab.plan_shown().is_some() || tab.messages_shown()
+        }) {
+            return false;
+        }
+        // Explain leaves the fetched result in the grid for Data.
+        matches!(
+            self.active_query(),
+            Some(QueryState::Complete { .. } | QueryState::Explained { .. })
+        ) && self
+            .active_results()
+            .is_some_and(|results| results.read(cx).delegate().has_json_rows())
+    }
+
+    /// Whether `view` is one the switch offers for the result in front: Map
+    /// only where a column holds geometry or geography.
+    pub(crate) fn offers(&self, view: ResultView, cx: &App) -> bool {
+        self.offers_result_views(cx)
+            && (view != ResultView::Map
+                || self.active_results().is_some_and(|results| {
+                    results
+                        .read(cx)
+                        .delegate()
+                        .spatial_columns()
+                        .next()
+                        .is_some()
+                }))
+    }
+
+    /// Why `view` cannot be opened now, or `None` when it can. Both JSON and
+    /// the map show the rows as fetched, so neither opens over an edit. The
+    /// row panel's Edit alone is no edit: opening either view leaves it
+    /// (`Workspace::set_result_view`).
+    pub(crate) fn view_blocked(&self, view: ResultView, cx: &App) -> Option<String> {
+        let grid = self.active_results()?.read(cx).delegate();
+        let editing = self
+            .insert_form
+            .as_ref()
+            .is_some_and(|form| form.tab == self.active)
+            || grid.has_pending()
+            || grid.input_open()
+            || grid.sending_row().is_some();
+        (view != ResultView::Table && editing).then(|| view.after_editing())
+    }
+
+    /// What the result pane shows: the tab's own choice while that view is
+    /// offered and can open, else the table.
+    pub(crate) fn shown_view(&self, cx: &App) -> ResultView {
+        let Some(chosen) = self.result_views().map(|views| views.shown) else {
+            return ResultView::Table;
+        };
+        match self.offers(chosen, cx) && self.view_blocked(chosen, cx).is_none() {
+            true => chosen,
+            false => ResultView::Table,
+        }
+    }
+
+    pub(crate) fn shows_table(&self, cx: &App) -> bool {
+        self.shown_view(cx) == ResultView::Table
+    }
+
+    /// What holds the keyboard for the result in front while it is shown
+    /// other than as a table: the JSON editor, or for the map, which takes
+    /// no keys, the switch over it.
+    pub(crate) fn view_focus_target(&self, cx: &App) -> Option<Focus> {
+        match self.shown_view(cx) {
+            ResultView::Table => None,
+            ResultView::Json => Some(Focus::Json(self.json_results()?.editor.clone())),
+            ResultView::Map => Some(Focus::Map(self.view_focus.clone())),
+        }
+    }
+
     /// What a new row of the rows in front of the active query tab is
     /// inserted into, a queue's earlier result included. Nothing while the
     /// tab shows its plan, which stands in for those rows, nor on a `target`
     /// that takes no inserts: the grid's `edit` was set by whichever driver
     /// read its rows, and the profile may have moved to another since.
     pub(crate) fn query_insert_target(&self, target: Target, cx: &App) -> Option<InsertTarget> {
-        if !target.takes_inserts(RelationKind::Table) {
+        if !self.shows_table(cx) || !target.takes_inserts(RelationKind::Table) {
             return None;
         }
         self.active_query_tab()
@@ -2424,6 +2600,36 @@ impl Session {
                 | ObjectBody::Diagram { .. }
                 | ObjectBody::Users { .. } => None,
             },
+        }
+    }
+
+    /// The format the tab in front writes its result in: what its selector
+    /// says, before [`crate::export::ExportFormat::effective`] has asked
+    /// whether the result can be written so.
+    pub(crate) fn export_format(&self) -> crate::export::ExportFormat {
+        match self.active {
+            Tab::Query(id) => self.query_tab(id).map(|tab| tab.export_format),
+            Tab::Object(id) => self
+                .objects
+                .iter()
+                .find(|tab| tab.id == id)
+                .map(|tab| tab.export_format),
+        }
+        .unwrap_or_default()
+    }
+
+    pub(crate) fn set_export_format(&mut self, format: crate::export::ExportFormat) {
+        match self.active {
+            Tab::Query(id) => {
+                if let Some(tab) = self.query_tab_mut(id) {
+                    tab.export_format = format;
+                }
+            }
+            Tab::Object(id) => {
+                if let Some(tab) = self.objects.iter_mut().find(|tab| tab.id == id) {
+                    tab.export_format = format;
+                }
+            }
         }
     }
 
@@ -2556,6 +2762,7 @@ impl Session {
         // confirmed against a connection it was never aimed at.
         self.pending_run = None;
         self.pending_export = None;
+        self.pending_extension = None;
         self.stale_edit = None;
     }
 }
@@ -2727,11 +2934,17 @@ pub(crate) struct AutoCommitPrompt {
     pub(crate) statements_shown: bool,
 }
 
-/// What takes focus when a surface comes to the front. A buffer, a field and a
-/// grid are all focusable and no two of them share a type.
+/// What takes focus when a surface comes to the front.
 pub(crate) enum Focus {
     Buffer(Entity<EditorState>),
+    Json(Entity<EditorState>),
+    /// The Map view's pane: the map takes no keys, so the pane holds the
+    /// keyboard for the bindings that leave it.
+    Map(gpui::FocusHandle),
     Grid(Entity<TableState<ResultGrid>>),
+    /// The key tree of a relation whose view is grouped: the grid is not
+    /// mounted there, so the tree holds the keyboard itself.
+    KeyTree(gpui::FocusHandle),
     Structure(Entity<TableState<StructureGrid>>),
     Diagram(gpui::FocusHandle),
     /// The Users and roles list, which takes its own keys.
@@ -2741,6 +2954,73 @@ pub(crate) enum Focus {
     /// element's dispatch path, so focusing nothing at all is what makes every
     /// binding dead until something is clicked.
     Window,
+}
+
+/// What the result pane draws a result as.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ResultView {
+    #[default]
+    Table,
+    Json,
+    /// Every row's value of one spatial column, on one map.
+    Map,
+}
+
+impl ResultView {
+    /// In the switch's order.
+    pub(crate) const ALL: [Self; 3] = [Self::Table, Self::Json, Self::Map];
+
+    /// The switch's word for it, which also names its debug selector.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Table => "Table",
+            Self::Json => "JSON",
+            Self::Map => "Map",
+        }
+    }
+
+    pub(crate) fn icon(self) -> &'static str {
+        match self {
+            Self::Table => crate::icons::icon::TABLE,
+            Self::Json => crate::icons::icon::QUERIES_MONGO,
+            Self::Map => crate::icons::icon::MAP,
+        }
+    }
+
+    /// The keymap's name for the chord that flips Table and this view; the
+    /// table, the view every chord flips back to, has none of its own.
+    pub(crate) fn binding(self) -> Option<&'static str> {
+        match self {
+            Self::Table => None,
+            Self::Json => Some("toggle_json_results"),
+            Self::Map => Some("toggle_map_results"),
+        }
+    }
+
+    /// How a sentence says a result is shown this way: "show the result
+    /// on a map".
+    pub(crate) fn phrase(self) -> &'static str {
+        match self {
+            Self::Table => "as a table",
+            Self::Json => "as JSON",
+            Self::Map => "on a map",
+        }
+    }
+
+    /// Why it does not open over an edit.
+    pub(crate) fn after_editing(self) -> String {
+        format!("Finish editing to show the result {}", self.phrase())
+    }
+}
+
+/// The result pane's views of one open tab: which one is shown, and what
+/// the JSON and Map views keep once opened. Not persisted, like the rest of
+/// an open tab's panes.
+#[derive(Default)]
+pub(crate) struct ResultViews {
+    pub(crate) shown: ResultView,
+    pub(crate) json: Option<crate::views::JsonResults>,
+    pub(crate) map: Option<crate::workspace::ResultMap>,
 }
 
 /// How much of a server's roles is known, read on a side connection.
@@ -3516,6 +3796,10 @@ pub(crate) struct QueryTab {
     /// Who orders this tab's rows on a header click. Per tab rather than per
     /// result: a queue's results are one view, read through one switcher.
     pub(crate) sorting: Sorting,
+    /// The format the Export menu, Ctrl+C and the context menu write this
+    /// tab's result in. Kept across runs, as the sort is, and not persisted:
+    /// a restored tab starts at TSV.
+    pub(crate) export_format: crate::export::ExportFormat,
     /// How many rows of a statement's result this tab keeps, or `None` for
     /// all of them. Starts at the Settings row limit and is not persisted, so
     /// a limit picked for one tab lasts only as long as the tab does.
@@ -3524,6 +3808,9 @@ pub(crate) struct QueryTab {
     /// height. Per tab, like the row panel's fold, and not persisted. A run
     /// that has something to read clears it ([`reveals_results`]).
     pub(crate) results_hidden: bool,
+    /// Which view the result pane shows, and what the JSON and Map views
+    /// keep, for this open tab only.
+    pub(crate) result_views: ResultViews,
     /// Whether this tab's row-inspector panel is folded away. Per tab, like
     /// the panel itself (see `RowPanel`), and not persisted.
     pub(crate) row_panel_folded: bool,
@@ -3550,6 +3837,10 @@ pub(crate) struct QueryTab {
 #[derive(Debug, PartialEq)]
 pub(crate) struct Explained {
     pub(crate) plan: Plan,
+    /// What `plan` means, derived once where the plan landed (or was restored)
+    /// and only read from then on: the plan view draws from it, and the compact
+    /// form prints from the same field.
+    pub(crate) analysis: Analysis,
     pub(crate) mode: ExplainMode,
     /// The statement that was explained. Held because it is not necessarily
     /// what the buffer says any more -- the user is free to keep typing, and a
@@ -3568,6 +3859,27 @@ pub(crate) struct Explained {
 }
 
 impl Explained {
+    /// A plan an `engine` printed, read once into its [`Analysis`].
+    pub(crate) fn new(
+        engine: Engine,
+        plan: Plan,
+        mode: ExplainMode,
+        sql: String,
+        typed: bool,
+        columns: Vec<String>,
+        rows: Vec<Row>,
+    ) -> Self {
+        Self {
+            analysis: Analysis::new(&plan, engine),
+            plan,
+            mode,
+            sql,
+            typed,
+            columns,
+            rows,
+        }
+    }
+
     pub(crate) fn stored(&self, showing: bool) -> store::StoredPlan {
         store::StoredPlan {
             mode: self.mode,
@@ -3585,21 +3897,23 @@ impl Explained {
     }
 
     /// The plan a snapshot was written beside, parsed again from the rows it
-    /// came from, and whether it was the one on screen.
-    pub(crate) fn restored(grid: &store::StoredGrid) -> Option<(Self, bool)> {
+    /// came from, and whether it was the one on screen. The engine comes from
+    /// the profile the snapshot is restored into, never from the snapshot.
+    pub(crate) fn restored(grid: &store::StoredGrid, engine: Engine) -> Option<(Self, bool)> {
         let stored = grid.plan.as_ref()?;
         let (columns, rows) = match stored.typed {
             true => (&grid.columns, &grid.rows),
             false => (&stored.columns, &stored.rows),
         };
-        let explained = Self {
-            plan: explain::parse(columns, rows),
-            mode: stored.mode,
-            sql: stored.sql.clone(),
-            typed: stored.typed,
-            columns: stored.columns.clone(),
-            rows: stored.rows.clone(),
-        };
+        let explained = Self::new(
+            engine,
+            explain::parse(columns, rows),
+            stored.mode,
+            stored.sql.clone(),
+            stored.typed,
+            stored.columns.clone(),
+            stored.rows.clone(),
+        );
         Some((explained, stored.showing))
     }
 }
@@ -4080,6 +4394,45 @@ impl QueryTab {
         apply_refresh(self.queue.as_ref(), &self.results, self.last_query.as_ref())
     }
 
+    /// The statement behind the restored rows in front, and the queue slot
+    /// to lend for its re-read if those rows are in a separate grid.
+    pub(crate) fn snapshot_refresh(
+        &self,
+        engine: Engine,
+        cx: &App,
+    ) -> Option<(Option<usize>, &str)> {
+        let index = self.queue.as_ref().and_then(|queue| {
+            let finished = queue.done.get(queue.showing)?;
+            (finished.grid != self.results).then_some(queue.showing)
+        });
+        let (sql, _) = self.snapshot_read_at(index, engine, cx)?;
+        Some((index, sql))
+    }
+
+    /// A reconnect can land with another chip in front. Recheck the slot
+    /// the user confirmed, including whether a lane can still reach it.
+    pub(crate) fn snapshot_read_at(
+        &self,
+        index: Option<usize>,
+        engine: Engine,
+        cx: &App,
+    ) -> Option<(&str, (u64, u64))> {
+        let (results, sql) = match index {
+            Some(index) => {
+                let queue = self.queue.as_ref()?;
+                let finished = queue.done.get(index)?;
+                if finished.grid == self.results || queue.lane(finished.start) != Some(index) {
+                    return None;
+                }
+                (&finished.grid, finished.sql.as_str())
+            }
+            None => (&self.results, self.last_query.as_deref()?),
+        };
+        let grid = results.read(cx).delegate();
+        (grid.has_json_rows() && sql::snapshot_read(engine, sql))
+            .then_some((sql, grid.fetched_revision()))
+    }
+
     /// Read one stored buffer back off disk.
     ///
     /// Returns the message rather than reporting it: several tabs are restored
@@ -4170,10 +4523,12 @@ impl QueryTab {
             lent: None,
             queued_results: 0,
             sorting: sorting.on(engine),
+            export_format: crate::export::ExportFormat::default(),
             row_limit,
             showing_plan: false,
             showing_messages: false,
             results_hidden: false,
+            result_views: Default::default(),
             row_panel_folded: false,
             row_panel_editing: false,
             row_panel_filter: Default::default(),
@@ -4255,6 +4610,8 @@ pub(crate) struct ObjectTab {
     /// ([`Profile::connection_for`]).
     pub(crate) database: Option<String>,
     pub(crate) body: ObjectBody,
+    /// What a relation's rows are written as, as a query tab's is.
+    pub(crate) export_format: crate::export::ExportFormat,
 }
 
 impl ObjectTab {
@@ -4523,6 +4880,7 @@ pub(crate) enum ObjectBody {
         structure: StructureState,
         results: Entity<TableState<ResultGrid>>,
         query: QueryState,
+        result_views: ResultViews,
         /// The `ORDER BY` the header clicks have built up. dbdelve owns this
         /// statement, so sorting regenerates it rather than editing text.
         sort: Vec<SortKey>,
@@ -4589,6 +4947,16 @@ pub(crate) enum ObjectBody {
         /// that pages by key writes the key's `ORDER BY` into the first, which
         /// the headers must not show as a sort the user chose.
         sent_from: Option<(String, String)>,
+        /// Delimiter-grouped folder tree state for key-value results.
+        key_tree: crate::key_tree::KeyTreeState,
+        /// The key tree's own keyboard route. Tree mode unmounts the grid, so
+        /// the tree cannot borrow the grid's handle: a handle whose element is
+        /// gone takes every binding with it, and the grid's own handlers are
+        /// what the keyboard would find while it is still mapped.
+        key_tree_focus: gpui::FocusHandle,
+        /// Inline delimiter input for the key tree toolbar, present when the
+        /// engine supports key tree grouping.
+        key_delimiter_input: Option<Entity<InputState>>,
     },
     /// A relation's definition, opened only when asked for. It runs no query:
     /// the structure is all it loads.
@@ -4743,9 +5111,10 @@ pub(crate) enum Refresh {
         sql: String,
         verify: Option<Verification>,
     },
-    /// `Earlier`'s re-read, which gives the slot back once it lands. That run
-    /// is the user's statement and not dbdelve's, so it keeps the row limit.
-    Return,
+    /// A re-read that gives the slot back once it lands. The user's own
+    /// statement keeps the row limit. A snapshot re-read borrows at `index`.
+    /// An edit's re-read already has the slot.
+    Return { index: Option<usize> },
     /// A relation tab, refreshed the way its own controls refresh it — so it
     /// picks up whatever sort and row limit the tab is now set to. `verify` is
     /// what a reviewed draft's run is checked against, which a run held by the
@@ -5120,10 +5489,9 @@ pub(crate) fn write_buffer(profile: &Profile, cx: &App) -> Result<(), String> {
 /// Snapshot every tab's grid, so reopening a profile shows the rows it was
 /// showing rather than an empty grid waiting on a re-run.
 ///
-/// Only a `Complete` tab is written: an empty or failed grid is not a result,
-/// and writing one would replace a good snapshot with nothing. Failures are
-/// dropped rather than reported, unlike the buffers this runs beside -- a cache
-/// that did not land costs a re-run, not somebody's unsaved work.
+/// Write completed results, landed Explains and rows retained during refresh.
+/// Cache write failures are dropped rather than reported, unlike the buffers
+/// this runs beside -- a cache that did not land costs a re-run.
 ///
 /// A queue's results are written one per key beside the tab's own, each
 /// carrying its statement as `last_query`, which is what a restored chip is
@@ -5131,58 +5499,100 @@ pub(crate) fn write_buffer(profile: &Profile, cx: &App) -> Result<(), String> {
 /// finished is a result whether or not the one after it is still running.
 pub(crate) fn write_grids(profile: &Profile, cx: &App) {
     for tab in &profile.session.queries {
+        // An earlier chip can borrow the slot while the primary result stays put.
+        let (results, query) = tab
+            .lent
+            .as_ref()
+            .map_or((&tab.results, &tab.query), |(results, query)| {
+                (results, query)
+            });
+        let mut primary_messages = query.messages();
+        let batch_save = tab.queue.as_ref().and_then(|_| {
+            let mut id = [0; 16];
+            SystemRandom::new().fill(&mut id).ok()?;
+            Some(id)
+        });
         for (index, finished) in tab
             .queue
             .iter()
             .flat_map(|queue| queue.done.iter().enumerate())
         {
-            // A statement still running at once with others has rows in its
-            // grid that are not yet its result.
-            if !matches!(finished.state, QueryState::Complete { .. }) {
+            let grid = finished.grid.read(cx).delegate();
+            let primary = finished.grid == *results;
+            let state = if primary {
+                query
+            } else {
+                tab.state_of(finished)
+            };
+            let key = store::queued_grid_key(tab.id, index);
+            let complete = matches!(
+                state,
+                QueryState::Complete { .. } | QueryState::Explained { .. }
+            );
+            let messages = if complete { state } else { &finished.state }.messages();
+            // A restored chip can have moved when hydration skipped empty slots.
+            let retained = grid.captured().is_some() && grid.has_json_rows();
+            if !retained && (!complete || !grid.has_json_rows() && messages.is_empty()) {
+                if grid.captured().is_none() {
+                    let _ = store::remove_grid(&profile.id, &key);
+                }
                 continue;
             }
-            let grid = finished.grid.read(cx).delegate().stored();
-            let messages = tab.state_of(finished).messages();
-            if grid.columns.is_empty() && messages.is_empty() {
-                continue;
+            if primary {
+                primary_messages = messages;
             }
+            let sql = tab
+                .last_query
+                .as_ref()
+                .filter(|_| primary)
+                .unwrap_or(&finished.sql);
             let _ = store::write_grid(
                 &profile.id,
-                &store::queued_grid_key(tab.id, index),
+                &key,
                 &store::StoredGrid {
-                    last_query: Some(finished.sql.clone()),
+                    last_query: Some(sql.clone()),
+                    batch_save,
                     messages: messages.to_vec(),
-                    ..grid
+                    ..grid.stored()
                 },
             );
         }
         // An `EXPLAIN` from the command leaves the grid as the last real run
         // did, and is written for the plan beside it.
-        let explained = matches!(tab.query, QueryState::Explained { .. });
-        if !explained && !matches!(tab.query, QueryState::Complete { .. }) {
+        let grid = results.read(cx).delegate();
+        let key = store::query_grid_key(tab.id);
+        let explained = matches!(query, QueryState::Explained { .. });
+        let retained = tab.queue.is_some() && grid.captured().is_some() && grid.has_json_rows();
+        if !retained && !explained && !matches!(query, QueryState::Complete { .. }) {
+            if matches!(query, QueryState::Failed(_))
+                && tab.queue.is_some()
+                && grid.captured().is_none()
+            {
+                let _ = store::remove_grid(&profile.id, &key);
+            }
             continue;
         }
-        let grid = tab.results.read(cx).delegate().stored();
-        let messages = tab.query.messages();
-        // A statement that returned no columns produced no grid to keep, only
-        // whatever the server said running it. A write can still return one
-        // (`RETURNING`, or any MongoDB reply), so a restored grid's
-        // `last_query` is not safe to re-run as it stands.
-        if grid.columns.is_empty() && !explained && messages.is_empty() {
+        if !grid.has_json_rows() && !explained && primary_messages.is_empty() {
+            // A fresh command supersedes the old cache even without data to save.
+            if grid.captured().is_none() {
+                let _ = store::remove_grid(&profile.id, &key);
+            }
             continue;
         }
         let _ = store::write_grid(
             &profile.id,
-            &store::query_grid_key(tab.id),
+            &key,
             &store::StoredGrid {
                 last_query: tab.last_query.clone(),
+                queued_slot: tab.queue.as_ref().map(|queue| queue.slot_index(results)),
+                batch_save,
                 client_sort: tab.sorting.stored(),
                 plan: tab
                     .plan
                     .as_ref()
                     .map(|explained| explained.stored(tab.showing_plan)),
-                messages: messages.to_vec(),
-                ..grid
+                messages: primary_messages.to_vec(),
+                ..grid.stored()
             },
         );
     }
@@ -5203,8 +5613,8 @@ pub(crate) fn write_grids(profile: &Profile, cx: &App) {
         if !matches!(query, QueryState::Complete { .. }) {
             continue;
         }
-        let grid = results.read(cx).delegate().stored();
-        if grid.columns.is_empty() {
+        let grid = results.read(cx).delegate();
+        if !grid.has_json_rows() {
             continue;
         }
         let _ = store::write_grid(
@@ -5218,7 +5628,7 @@ pub(crate) fn write_grids(profile: &Profile, cx: &App) {
                     .map(|key| (key.expression.clone(), key.ascending))
                     .collect(),
                 client_sort: sorting.stored(),
-                ..grid
+                ..grid.stored()
             },
         );
     }
@@ -5247,8 +5657,8 @@ pub(crate) fn result_pane_is_expanded(query: &QueryState) -> bool {
     !matches!(query, QueryState::Idle)
 }
 
-/// Whether a run that just landed brings a hidden results pane back: rows
-/// (or the columns of an empty set), a plan, an error and what the server
+/// Whether a run that just landed brings a hidden results pane back: a result
+/// set (including an empty one), a plan, an error and what the server
 /// said while running are answers the user would otherwise not know were
 /// there. A statement that returned nothing to read, a `CREATE TABLE` say,
 /// leaves the pane as it was.
@@ -5898,14 +6308,15 @@ mod tests {
         };
         let typed = (
             grid(plan_columns(), lines()),
-            Explained {
-                plan: explain::parse(&plan_columns(), &lines()),
-                mode: ExplainMode::Analyze,
-                sql: "EXPLAIN ANALYZE SELECT 1".into(),
-                typed: true,
-                columns: Vec::new(),
-                rows: Vec::new(),
-            },
+            Explained::new(
+                Engine::Postgres,
+                explain::parse(&plan_columns(), &lines()),
+                ExplainMode::Analyze,
+                "EXPLAIN ANALYZE SELECT 1".into(),
+                true,
+                Vec::new(),
+                Vec::new(),
+            ),
             true,
         );
         // The command's rows are its own: the grid still holds the last run's.
@@ -5914,14 +6325,15 @@ mod tests {
                 vec!["id".into()],
                 crate::db::rows(vec![vec![Some("1".into())]]),
             ),
-            Explained {
-                plan: explain::parse(&plan_columns(), &lines()),
-                mode: ExplainMode::Plan,
-                sql: "SELECT 1".into(),
-                typed: false,
-                columns: plan_columns(),
-                rows: lines(),
-            },
+            Explained::new(
+                Engine::Postgres,
+                explain::parse(&plan_columns(), &lines()),
+                ExplainMode::Plan,
+                "SELECT 1".into(),
+                false,
+                plan_columns(),
+                lines(),
+            ),
             false,
         );
 
@@ -5933,7 +6345,10 @@ mod tests {
             let text = serde_json::to_string(&snapshot).unwrap();
             let read: store::StoredGrid = serde_json::from_str(&text).unwrap();
             assert!(!explained.plan.nodes.is_empty());
-            assert_eq!(Explained::restored(&read), Some((explained, showing)));
+            assert_eq!(
+                Explained::restored(&read, Engine::Postgres),
+                Some((explained, showing))
+            );
         }
     }
 

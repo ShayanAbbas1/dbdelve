@@ -167,6 +167,7 @@ impl Workspace {
             schema,
             name: String::new(),
             kind: None,
+            export_format: Default::default(),
             body: ObjectBody::Diagram {
                 view,
                 side: None,
@@ -184,6 +185,16 @@ impl Workspace {
                 ObjectBody::Diagram { view, .. } => Some(view.clone()),
                 _ => None,
             })
+    }
+
+    /// A database titles the drawing only when it contains the schemas.
+    /// A catalog that lists databases as schemas has no such heading.
+    fn diagram_database(&self, view: &Entity<DiagramView>) -> Option<String> {
+        let profile = self.profile()?;
+        let tab = (profile.session.objects.iter()).find(
+            |tab| matches!(&tab.body, ObjectBody::Diagram { view: shown, .. } if shown == view),
+        )?;
+        arrangement_database(profile, tab.database.as_deref()).flatten()
     }
 
     /// The diagram tab in front, written as its Export menu would.
@@ -211,7 +222,7 @@ impl Workspace {
         let Some(drawing) = view.read(cx).drawing(cx) else {
             return;
         };
-        cx.write_to_clipboard(ClipboardItem::new_string(drawing.mermaid()));
+        views::copy_to_clipboard(ClipboardItem::new_string(drawing.mermaid()), cx);
         self.confirm("Copied the diagram as Mermaid.".to_string(), cx);
     }
 
@@ -224,9 +235,11 @@ impl Workspace {
         file: DiagramFile,
         cx: &mut Context<Self>,
     ) {
+        let database = self.diagram_database(view);
         let Some(drawing) = view.read(cx).drawing(cx) else {
             return;
         };
+        let drawing = drawing.titled(database);
         let Some(profile) = self.profile() else {
             return;
         };
@@ -365,7 +378,7 @@ impl Workspace {
             let Some(own) = reading.publish(session) else {
                 return Ok(None);
             };
-            let graph = without_hidden(own.schema_graph(&schema)?, |name| {
+            let graph = without_hidden(own.schema_graph(std::slice::from_ref(&schema))?, |name| {
                 listed.shows_relation(&schema, name)
             });
             let keys_only =
@@ -890,10 +903,13 @@ mod tests {
             unique: primary,
         };
         let table = |name: &str, columns: Vec<GraphColumn>| GraphTable {
+            schema: "public".into(),
             name: name.to_string().into(),
             columns,
+            composite_unique_keys: Vec::new(),
         };
         let key = |name: &str, table: u32, referenced: KeyTarget| GraphKey {
+            child_unique: None,
             name: name.to_string().into(),
             table,
             columns: vec![1],
@@ -904,7 +920,7 @@ mod tests {
             columns: vec![0],
         };
         let graph = SchemaGraph {
-            schema: "public".into(),
+            schemas: vec!["public".into()],
             tables: vec![
                 table(
                     "a",

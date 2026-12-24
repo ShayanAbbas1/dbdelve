@@ -17,22 +17,27 @@
 //! `mql` reads it into a method and literals, and each method is run as the
 //! server command mongosh would send for it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::IntoFuture;
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use aws_credential_types::provider::{ProvideCredentials, SharedCredentialsProvider};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use futures_util::TryStreamExt;
 use mongodb::bson::oid::ObjectId;
-use mongodb::bson::{Binary, Bson, DateTime, Document, Regex, Timestamp, Uuid, doc};
+use mongodb::bson::{
+    Binary, Bson, DateTime, Document, RawDocument, RawDocumentBuf, Regex, Timestamp, Uuid, doc,
+};
 use mongodb::error::{Error, ErrorKind};
 use mongodb::event::{EventHandler, sdam::SdamEvent};
-use mongodb::options::{ClientOptions, ConnectionString, HostInfo, ServerAddress, Tls, TlsOptions};
+use mongodb::options::{
+    ClientOptions, ConnectionString, Credential, HostInfo, ServerAddress, Tls, TlsOptions,
+};
 use mongodb::{Client, ClientSession, Database};
-use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use time::OffsetDateTime;
 use time::format_description::BorrowedFormatItem;
 use time::macros::format_description;
@@ -44,7 +49,7 @@ use super::{
     ApplyOutcome, ApplyStage, CancelToken, Catalog, Cell, Column, ColumnDefinition, DbError, Drift,
     EditTarget, Fetch, FetchedCell, Index, IndexKind, MISSING, NamedDefinition, Properties,
     QueryResult, Relation, RelationKind, Row, Schema, ServerConfig, Sizes, SslMode, Statistics,
-    StepKind, Stopped, Structure, VerifiedStep, plain_error,
+    StepKind, Stopped, Structure, VerifiedStep, aws, plain_error,
 };
 use crate::mql::{self, Arg, Call, CursorMethod, DbMethod, Method, Show, Target, Value};
 
@@ -109,9 +114,34 @@ pub struct MongoConfig {
     /// defined in one database can still log in once moved to another. `None`
     /// until the first switch.
     pub login_database: Option<String>,
+    /// The AWS profile whose credentials sign a `MONGODB-AWS` login, and the
+    /// region they are resolved in. Blank is the AWS SDK's default chain, and
+    /// the region it finds. Neither is a connection-string option, and
+    /// neither reaches the driver's URI. Unread under any other mechanism.
+    pub aws_profile: String,
+    pub aws_region: String,
 }
 
 impl MongoConfig {
+    /// Whether the login is signed with credentials the AWS SDK resolves.
+    pub fn signs_with_aws(&self) -> bool {
+        uses_aws_iam(&self.options)
+    }
+
+    /// Why a user or password beside the mechanism is refused: the driver
+    /// would sign with them as an AWS access key and its secret, and DBDelve
+    /// keeps neither. A saved password is not one: it is never read here.
+    pub fn aws_keys(&self) -> Option<String> {
+        let server = &self.server;
+        let keyed = !server.user.is_empty() || !server.password.is_empty();
+        (self.signs_with_aws() && keyed).then(|| {
+            "User and Password would be an AWS access key and its secret, and DBDelve does \
+             not log in with keys kept in a connection. Clear them and name an AWS profile \
+             that holds the keys instead."
+                .to_string()
+        })
+    }
+
     pub fn endpoint(&self) -> String {
         match self.srv {
             true => self.server.host.clone(),
@@ -173,6 +203,10 @@ pub fn config_from_url(url: &str) -> Result<MongoConfig, String> {
         }
     }
     let options = passed.join("&");
+    // Before the driver reads them: what it cannot parse it quotes back.
+    if let Some(secret) = aws_secret_in(&options) {
+        return Err(secret);
+    }
 
     let parsed = ConnectionString::parse(match options.is_empty() {
         true => address.clone(),
@@ -200,12 +234,27 @@ pub fn config_from_url(url: &str) -> Result<MongoConfig, String> {
         Some(false) => SslMode::Disable,
         // A seed list's TLS is off unless asked for, and dbdelve's default
         // tries it anyway; an SRV name's is on, so its URL means verified.
-        None if !srv && !tls_keys => SslMode::default(),
+        // Not for an AWS IAM login, which hands the server a session token:
+        // its URL means verified whatever the scheme.
+        None if !srv && !tls_keys && !uses_aws_iam(&options) => SslMode::default(),
         Some(true) | None if unchecked => SslMode::Require,
         Some(true) | None if any_name => SslMode::VerifyCa,
         Some(true) | None => SslMode::VerifyFull,
     };
     let credential = parsed.credential.unwrap_or_default();
+    // The form sends no user under AWS IAM, so keys pasted here would be
+    // dropped and the login made as whoever the default chain finds.
+    // Read off the URL as written: the driver drops a password that has no
+    // user before it, and with it the sign that keys were meant.
+    let authority = address.split_once("://").map_or("", |(_, rest)| rest);
+    let authority = authority.split(['/', '?']).next().unwrap_or_default();
+    if uses_aws_iam(&options) && authority.contains('@') {
+        return Err(
+            "Connection URL carries AWS access keys, which DBDelve does not store. Remove them \
+             from the URL and name an AWS profile that holds them instead."
+                .into(),
+        );
+    }
 
     Ok(MongoConfig {
         server: ServerConfig {
@@ -223,14 +272,19 @@ pub fn config_from_url(url: &str) -> Result<MongoConfig, String> {
             statement_timeout: 0,
             ssm: None,
             proxy: None,
+            kubernetes: None,
+            cloud_sql: None,
             ssh: None,
             schema: None,
             time_zone: None,
             properties: Properties::default(),
+            read_only: false,
         },
         srv,
         options,
         login_database: None,
+        aws_profile: String::new(),
+        aws_region: String::new(),
     })
 }
 
@@ -293,8 +347,15 @@ fn connection_string(config: &MongoConfig) -> Result<String, DbError> {
         false => "mongodb",
     };
     let options = config.options.trim().trim_start_matches('?');
+    // Said rather than left to the driver's default, which an SRV name's TXT
+    // record overrides with the source its password logins use.
+    let sourced = option_pairs(options).any(|(_, key, _)| key.eq_ignore_ascii_case("authSource"));
+    let source = match uses_aws_iam(options) && !sourced {
+        true => "&authSource=%24external",
+        false => "",
+    };
     Ok(format!(
-        "{scheme}://{credentials}{hosts}/{}?{options}",
+        "{scheme}://{credentials}{hosts}/{}?{options}{source}",
         encoded(config.login_database.as_deref().unwrap_or(&server.database))
     ))
 }
@@ -304,7 +365,9 @@ fn connection_string(config: &MongoConfig) -> Result<String, DbError> {
 /// timeout or an app name reaches the same data, and is left out so that
 /// changing one keeps what was staged against it.
 pub(super) fn target_options(options: &str) -> String {
-    const TARGET: [&str; 5] = [
+    const TARGET: [&str; 6] = [
+        // Who reads is part of what is read: X.509 and AWS IAM share a source.
+        "authmechanism",
         "authsource",
         "directconnection",
         "loadbalanced",
@@ -325,6 +388,90 @@ pub(super) fn target_options(options: &str) -> String {
         .collect();
     kept.sort();
     kept.join("&")
+}
+
+/// Said by the form before it saves, and by the connect for a profile no form
+/// wrote.
+pub const AWS_NEEDS_TLS: &str = "Encryption is off, and an AWS IAM login sends AWS credentials to \
+                                 the server: it is made only over TLS. Pick another Encryption \
+                                 setting.";
+
+/// What the Authentication picker writes into `options` for AWS IAM.
+const AWS_IAM_OPTIONS: &str = "authMechanism=MONGODB-AWS&authSource=%24external";
+
+fn option_pairs(options: &str) -> impl Iterator<Item = (&str, &str, &str)> {
+    options
+        .trim()
+        .trim_start_matches('?')
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .map(|pair| {
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            // A space beside a key must not hide it from what looks for it.
+            (pair, key.trim(), value)
+        })
+}
+
+/// Whether `options` asks for the login signed with AWS credentials. The
+/// options are the one place the mechanism is written: the form's picker reads
+/// it from them and writes it into them, so the two cannot disagree.
+pub fn uses_aws_iam(options: &str) -> bool {
+    option_pairs(options)
+        .any(|(_, key, value)| key.eq_ignore_ascii_case("authMechanism") && decodes_to(value, AWS))
+}
+
+/// The mechanism's name, as the driver reads it: exactly, once decoded.
+const AWS: &str = "MONGODB-AWS";
+
+/// The driver percent-decodes an option's value before it reads it, leaving
+/// what does not decode as written, so a value is compared the same way.
+fn option_value(value: &str) -> std::borrow::Cow<'_, str> {
+    percent_decode_str(value).decode_utf8_lossy()
+}
+
+fn decodes_to(value: &str, wanted: &str) -> bool {
+    option_value(value) == wanted
+}
+
+/// Why `options` cannot be kept, when it carries an AWS session token: the
+/// options are written to the profile file as typed, and a token is a secret.
+pub fn aws_secret_in(options: &str) -> Option<String> {
+    option_pairs(options)
+        .any(|(_, key, value)| {
+            key.eq_ignore_ascii_case("authMechanismProperties")
+                && option_value(value)
+                    .to_ascii_uppercase()
+                    .contains("AWS_SESSION_TOKEN")
+        })
+        .then(|| {
+            "Options carries an AWS session token, which DBDelve does not store. Remove it and \
+             name an AWS profile that holds the credentials instead."
+                .to_string()
+        })
+}
+
+/// `options` with AWS IAM turned on or off and every other option as typed.
+/// On replaces whatever mechanism and source were there, so neither key is
+/// ever written twice; off takes out only what on wrote.
+pub fn with_aws_iam(options: &str, on: bool) -> String {
+    // Nothing of AWS IAM's to take out: `$external` is X.509's source too.
+    if !on && !uses_aws_iam(options) {
+        return options.to_string();
+    }
+    let external = |value| decodes_to(value, "$external");
+    option_pairs(options)
+        .filter(|(_, key, value)| {
+            let mechanism = key.eq_ignore_ascii_case("authMechanism");
+            let source = key.eq_ignore_ascii_case("authSource");
+            match on {
+                true => !(mechanism || source),
+                false => !(mechanism && decodes_to(value, AWS) || source && external(value)),
+            }
+        })
+        .map(|(pair, ..)| pair)
+        .chain(on.then_some(AWS_IAM_OPTIONS))
+        .collect::<Vec<_>>()
+        .join("&")
 }
 
 /// A key in `options` that the profile's own fields decide, named in the
@@ -356,6 +503,19 @@ fn owned_option(options: &str, through: Option<&str>) -> Option<String> {
         })
 }
 
+/// Have the driver sign `credential`'s logins with what `provider` resolves,
+/// once it is seen to resolve: without this the driver falls back to its own
+/// default chain, which is another identity.
+async fn signed_by(
+    credential: &mut Credential,
+    provider: &Arc<aws::Provider>,
+) -> Result<(), String> {
+    provider.check().await?;
+    let shared: Arc<dyn ProvideCredentials> = provider.clone();
+    credential.aws_credential_provider = Some(SharedCredentialsProvider::new(shared));
+    Ok(())
+}
+
 /// dbdelve's five rungs as the driver's TLS settings.
 ///
 /// The driver's rustls offers no way to skip the hostname check alone, so
@@ -381,6 +541,12 @@ fn tls(server: &ServerConfig) -> Tls {
                 .build(),
         ),
     }
+}
+
+/// Whether `prefer` may answer `error` by dialling again without TLS. Never
+/// for a login signed with AWS credentials: it carries a session token.
+fn retries_in_plaintext(server: &ServerConfig, signs_with_aws: bool, error: &Error) -> bool {
+    server.sslmode == SslMode::Prefer && !signs_with_aws && tls_not_offered(error)
 }
 
 /// Whether a failed TLS handshake means the server speaks no TLS at all, which
@@ -432,6 +598,25 @@ struct Driver {
     client: Option<Client>,
     runtime: Runtime,
     _tunnel: Option<Arc<Tunnel>>,
+    /// The AWS identity the client logs in with, under `MONGODB-AWS`.
+    aws: Option<Arc<aws::Provider>>,
+}
+
+impl Driver {
+    /// `error` as the user reads it. A login on a socket the pool opened
+    /// later, whose credentials would not refresh, is told by the driver only
+    /// as having failed; the provider knows why.
+    fn said(&self, error: &Error) -> DbError {
+        aws_failure(self.aws.as_ref(), error)
+            .map_or_else(|| statement_error(&error.kind), plain_error)
+    }
+}
+
+/// Why the credentials did not resolve, when `error` is a login they failed.
+fn aws_failure(aws: Option<&Arc<aws::Provider>>, error: &Error) -> Option<String> {
+    matches!(&*error.kind, ErrorKind::Authentication { .. })
+        .then(|| aws?.failure())
+        .flatten()
 }
 
 impl Drop for Driver {
@@ -480,7 +665,23 @@ impl Connection {
         if config.server.ssm.is_some() {
             return Err(plain_error("SSM is not supported on MongoDB: its background connections cannot check tunnel liveness before opening sockets.".into()));
         }
+        if config.server.kubernetes.is_some() {
+            return Err(plain_error("Kubernetes port forwarding is not supported on MongoDB: its background connections cannot check tunnel liveness before opening sockets.".into()));
+        }
+        if config.server.cloud_sql.is_some() {
+            return Err(plain_error(
+                "Cloud SQL runs Postgres, MySQL and SQL Server, not MongoDB.".into(),
+            ));
+        }
         let server = &config.server;
+        if let Some(secret) = aws_secret_in(&config.options).or_else(|| config.aws_keys()) {
+            return Err(plain_error(secret));
+        }
+        // The login carries an AWS session token and a signed request, so it
+        // is made over TLS or not at all: stricter than asked, never weaker.
+        if config.signs_with_aws() && server.sslmode == SslMode::Disable {
+            return Err(plain_error(AWS_NEEDS_TLS.into()));
+        }
         if let Some(error) = owned_option(
             &config.options,
             server.has_tunnel().then(|| server.transport()),
@@ -499,13 +700,34 @@ impl Connection {
             .build()
             .map_err(|error| plain_error(format!("Could not start the connection: {error}")))?;
 
+        let signs_with_aws = config.signs_with_aws();
+
         tunnelled(server, DEFAULT_PORT, |tunnel| {
             let dial = tunnel.as_deref().map(Tunnel::dial).transpose()?;
-            let client = guarded(|| {
+            let (client, aws) = guarded(|| {
                 runtime.block_on(async {
                     let mut options = ClientOptions::parse(connection_string)
                         .await
                         .map_err(|error| plain_error(error.kind.to_string()))?;
+                    let aws = match (signs_with_aws, &mut options.credential) {
+                        (true, Some(credential)) => {
+                            let provider = Arc::new(
+                                aws::Provider::new(&config.aws_profile, &config.aws_region).await,
+                            );
+                            signed_by(credential, &provider)
+                                .await
+                                .map_err(plain_error)?;
+                            Some(provider)
+                        }
+                        _ => None,
+                    };
+                    // A login whose credentials stopped resolving after the
+                    // check, which the provider can explain and the driver
+                    // cannot.
+                    let refused = |error: &Error, tls| match aws_failure(aws.as_ref(), error) {
+                        Some(failure) => plain_error(failure),
+                        None => connect_error(error, config, tls),
+                    };
                     let bound = Duration::from_secs(CONNECT_TIMEOUT_SECONDS);
                     options.app_name.get_or_insert_with(|| "DBDelve".into());
                     options.server_selection_timeout.get_or_insert(bound);
@@ -518,21 +740,21 @@ impl Connection {
                         options.direct_connection = Some(true);
                     }
                     let tls = tls(server);
-                    match attempt(options.clone(), tls.clone()).await {
+                    let client = match attempt(options.clone(), tls.clone()).await {
                         // `prefer` is the one rung where plaintext is
                         // reachable, and only from a server that offers no
                         // TLS: a TLS hello sent to one is closed unanswered.
-                        Err(error)
-                            if server.sslmode == SslMode::Prefer && tls_not_offered(&error) =>
-                        {
+                        // Not for an AWS login, as above: it fails here.
+                        Err(error) if retries_in_plaintext(server, signs_with_aws, &error) => {
                             attempt(options, Tls::Disabled)
                                 .await
-                                .map_err(|error| connect_error(&error, config, false))
+                                .map_err(|error| refused(&error, false))
                         }
-                        other => other.map_err(|error| {
-                            connect_error(&error, config, matches!(tls, Tls::Enabled(_)))
-                        }),
-                    }
+                        other => {
+                            other.map_err(|error| refused(&error, matches!(tls, Tls::Enabled(_))))
+                        }
+                    }?;
+                    Ok::<_, DbError>((client, aws))
                 })
             })??;
             Ok(Self {
@@ -540,6 +762,7 @@ impl Connection {
                     client: Some(client),
                     runtime,
                     _tunnel: tunnel,
+                    aws,
                 }),
                 database: server.database.clone(),
                 timeout: server.statement_timeout,
@@ -576,13 +799,9 @@ impl Connection {
                         operation.into_future(),
                     )
                     .await
-                    .map_err(|_| {
-                        plain_error(format!(
-                            "Stopped after the statement timeout of {seconds} seconds."
-                        ))
-                    })?,
+                    .map_err(|_| plain_error(super::stopped_waiting(seconds)))?,
                 };
-                outcome.map_err(|error| plain_error(error.kind.to_string()))
+                outcome.map_err(|error| self.driver.said(&error))
             })
         })?
     }
@@ -757,6 +976,14 @@ impl Connection {
     /// way there has nothing to kill yet. The client's pool is untouched, so
     /// the session carries on.
     pub fn cancel(&self, cancel: &CancelToken) -> Result<(), DbError> {
+        // A catalog read goes out with no session of its own to end, so
+        // nothing here stops it; it ends at the statement timeout.
+        if cancel.has_untracked() {
+            let _ = cancel.0.lock().map(|mut running| running.asked = true);
+            return Err(plain_error(
+                "A catalog read is not one the server can be asked to stop.".into(),
+            ));
+        }
         let handles = cancel
             .0
             .lock()
@@ -865,7 +1092,7 @@ impl Connection {
             })
             .unwrap_or_default();
         databases.sort_by(|a, b| a.get_str("name").ok().cmp(&b.get_str("name").ok()));
-        documents(databases)
+        document_rows(databases)
     }
 
     fn database_call(
@@ -1026,9 +1253,13 @@ impl Connection {
                 }
             }
             Method::Aggregate => {
+                let pipeline = args.pipeline(0)?;
+                let writes = pipeline.last().is_some_and(|stage| {
+                    stage.contains_key("$out") || stage.contains_key("$merge")
+                });
                 let mut sent = doc! {
                     "aggregate": collection,
-                    "pipeline": args.pipeline(0)?,
+                    "pipeline": pipeline,
                     "cursor": {},
                 };
                 let mut options = args.document(1)?.unwrap_or_default();
@@ -1053,7 +1284,13 @@ impl Connection {
                 )?;
                 match chained(&mut sent, cursor, false)? {
                     Some(verbosity) => explained(run, &database, sent, verbosity),
-                    None => read_cursor(run, &database, sent, fetch)?.rows(),
+                    None => {
+                        let mut result = read_cursor(run, &database, sent, fetch)?.rows()?;
+                        if writes {
+                            result.empty_document_rows = false;
+                        }
+                        Ok(result)
+                    }
                 }
             }
             // As the drivers count: a `$group` over the matching documents,
@@ -1078,11 +1315,11 @@ impl Connection {
                     return explained(run, &database, sent, verbosity);
                 }
                 let counted = read_cursor(run, &database, sent, Fetch::default())?.documents;
-                let n = counted
-                    .first()
-                    .and_then(|counted| counted.get("n"))
-                    .cloned()
-                    .unwrap_or(Bson::Int32(0));
+                let n = match counted.first() {
+                    Some(counted) => decoded(counted)?.remove("n"),
+                    None => None,
+                }
+                .unwrap_or(Bson::Int32(0));
                 documents(vec![doc! { "count": n }])
             }
             Method::EstimatedDocumentCount => {
@@ -1112,16 +1349,7 @@ impl Connection {
                 if let Some(verbosity) = chained(&mut Document::new(), cursor, false)? {
                     return explained(run, &database, sent, verbosity);
                 }
-                let values = command(run, &database, sent)?
-                    .get_array("values")
-                    .cloned()
-                    .unwrap_or_default();
-                documents(
-                    values
-                        .into_iter()
-                        .map(|value| doc! { key.as_str(): value })
-                        .collect(),
-                )
+                distinct_rows(command(run, &database, sent)?, &key, fetch.limit)
             }
             Method::GetIndexes => read_cursor(
                 run,
@@ -1386,6 +1614,18 @@ impl Connection {
     /// bookkeeping (`system.views`, a time-series collection's
     /// `system.buckets.…`), which an ordinary user cannot read.
     pub fn catalog(&self) -> Result<Catalog, DbError> {
+        self.catalog_with(None)
+    }
+
+    pub fn catalog_cancellable(&self, cancel: &CancelToken) -> Result<Catalog, DbError> {
+        self.catalog_with(Some(cancel))
+    }
+
+    fn catalog_with(&self, cancel: Option<&CancelToken>) -> Result<Catalog, DbError> {
+        if cancel.is_some_and(CancelToken::is_asked) {
+            return Err(plain_error(super::CANCELLED_UNSENT.into()));
+        }
+        let _untracked = cancel.map(CancelToken::untracked);
         if self.database.is_empty() {
             return Ok(Catalog::default());
         }
@@ -1416,45 +1656,66 @@ impl Connection {
     /// count them, and its document count, from `$collStats`. A view has
     /// neither, and a time-series collection no count.
     ///
+    /// The statement timeout bounds every `$collStats` together, not each
+    /// one: they are one call, so a database of many collections cannot keep
+    /// reading long after whoever asked has stopped waiting.
+    ///
     /// ponytail: one `$collStats` per collection, one after another. Fine for
     /// hundreds; run them concurrently if a database of thousands is slow.
     pub fn sizes(&self) -> Result<Sizes, DbError> {
+        self.sizes_with(None)
+    }
+
+    pub fn sizes_cancellable(&self, cancel: &CancelToken) -> Result<Sizes, DbError> {
+        self.sizes_with(Some(cancel))
+    }
+
+    fn sizes_with(&self, cancel: Option<&CancelToken>) -> Result<Sizes, DbError> {
+        if cancel.is_some_and(CancelToken::is_asked) {
+            return Err(plain_error(super::CANCELLED_UNSENT.into()));
+        }
         if self.database.is_empty() {
             return Ok(Sizes::new());
         }
         let database = self.database();
-        let mut sizes = std::collections::HashMap::new();
-        for listed in self.collections()? {
-            let Some(relation) =
-                relation(&listed).filter(|relation| relation.kind == RelationKind::Table)
-            else {
-                continue;
-            };
-            let collection = database.collection::<Document>(&relation.name);
-            let reports: Vec<Document> = self.call(async {
+        let tables: Vec<String> = self
+            .collections()?
+            .iter()
+            .filter_map(relation)
+            .filter(|relation| relation.kind == RelationKind::Table)
+            .map(|relation| relation.name)
+            .collect();
+        let sizes = self.call(async {
+            let mut sizes = std::collections::HashMap::new();
+            for name in tables {
+                if cancel.is_some_and(CancelToken::is_asked) {
+                    return Err(mongodb::error::Error::custom(super::CANCELLED_UNSENT));
+                }
+                let collection = database.collection::<Document>(&name);
                 let stats = async {
                     collection
                         .aggregate([doc! { "$collStats": { "storageStats": {} } }])
                         .await?
-                        .try_collect()
+                        .try_collect::<Vec<Document>>()
                         .await
                 };
-                match stats.await {
+                let reports = match stats.await {
                     // Dropped since it was listed: it has no size to show, and
                     // the rest still do.
                     Err(error)
                         if matches!(&*error.kind, ErrorKind::Command(failed) if failed.code == NAMESPACE_NOT_FOUND) =>
                     {
-                        Ok(Vec::new())
+                        Vec::new()
                     }
-                    other => other,
+                    other => other?,
+                };
+                let statistics = statistics(&reports);
+                if statistics != Statistics::default() {
+                    sizes.insert(name, statistics);
                 }
-            })?;
-            let statistics = statistics(&reports);
-            if statistics != Statistics::default() {
-                sizes.insert(relation.name, statistics);
             }
-        }
+            Ok(sizes)
+        })?;
         Ok(Sizes::from([(self.database.clone(), sizes)]))
     }
 
@@ -1463,8 +1724,33 @@ impl Connection {
     /// keeps unique, so it is the primary key `Structure::row_key` reads; a
     /// view's `_id` is whatever its pipeline made it, and keys nothing.
     pub fn structure(&self, schema: &str, relation: &str) -> Result<Structure, DbError> {
+        self.structure_with(schema, relation, None)
+    }
+
+    pub fn structure_cancellable(
+        &self,
+        schema: &str,
+        relation: &str,
+        cancel: &CancelToken,
+    ) -> Result<Structure, DbError> {
+        self.structure_with(schema, relation, Some(cancel))
+    }
+
+    fn structure_with(
+        &self,
+        schema: &str,
+        relation: &str,
+        cancel: Option<&CancelToken>,
+    ) -> Result<Structure, DbError> {
+        if cancel.is_some_and(CancelToken::is_asked) {
+            return Err(plain_error(super::CANCELLED_UNSENT.into()));
+        }
+        let _untracked = cancel.map(CancelToken::untracked);
         let database = self.client().database(schema);
         let listed = self.listed(&database, schema, relation)?;
+        if cancel.is_some_and(CancelToken::is_asked) {
+            return Err(plain_error(super::CANCELLED_UNSENT.into()));
+        }
         let collection = database.collection::<Document>(relation);
         let sample: Vec<Document> = self.call(async {
             collection
@@ -1478,6 +1764,9 @@ impl Connection {
             ..Structure::default()
         };
 
+        if cancel.is_some_and(CancelToken::is_asked) {
+            return Err(plain_error(super::CANCELLED_UNSENT.into()));
+        }
         if listed.get_str("type") != Ok("view") {
             structure.indexes = self
                 .indexes(&database, relation)?
@@ -1658,10 +1947,12 @@ fn sampled_columns(documents: &[Document]) -> Vec<ColumnDefinition> {
         .map(|(name, mut types, present)| {
             types.sort_by_key(|alias| TYPE_ORDER.iter().position(|order| order == alias));
             ColumnDefinition {
+                choices: Vec::new(),
                 name: name.to_string(),
                 nullable: present < documents.len() || types.contains(&"null"),
                 data_type: types.join(" | "),
                 default: None,
+                comment: None,
             }
         })
         .collect()
@@ -1942,8 +2233,43 @@ fn connect_error(error: &Error, config: &MongoConfig, tls: bool) -> DbError {
         ErrorKind::ServerSelection { .. } => {
             format!("No server at {endpoint} answered within {CONNECT_TIMEOUT_SECONDS} seconds.")
         }
+        // The driver's own words first: it refuses some settings itself.
+        // The credentials resolved before the login was tried, so a refusal
+        // by the server is of the identity they belong to.
+        kind @ ErrorKind::Authentication { .. } if uses_aws_iam(&config.options) => format!(
+            "{kind} The AWS credentials were found, so if the server refused the login, check \
+             that the deployment has a database user for that IAM role or user."
+        ),
         kind => kind.to_string(),
     })
+}
+
+/// What a statement's failure says. The driver's text for a failed server
+/// selection lists every member of the topology it looked at, and for a
+/// `mongodb+srv` or replica-set profile those are discovered hosts that no
+/// profile field holds, so those kinds are said without it. The server's own
+/// words for anything it answered stay.
+fn statement_error(kind: &ErrorKind) -> DbError {
+    match kind {
+        // The connection broke with no answer from the server, so the
+        // statement may have run.
+        ErrorKind::Io(io) => super::lost_reply(&format!(
+            "The connection to the server failed: {}.",
+            io.kind()
+        )),
+        // The driver's message names the server whose pool was cleared, which
+        // may be a member the profile never named. Said as the `Io` it follows.
+        ErrorKind::ConnectionPoolCleared { .. } => super::lost_reply(
+            "The connection to the server failed and its connections were closed.",
+        ),
+        kind => plain_error(match kind {
+            ErrorKind::ServerSelection { .. } => {
+                "No server was available to run the statement.".into()
+            }
+            ErrorKind::DnsResolve { .. } => "A server's address could not be resolved.".into(),
+            kind => kind.to_string(),
+        }),
+    }
 }
 
 /// A panic inside the driver would take the background thread with it, and
@@ -2040,7 +2366,7 @@ impl<'a> Run<'a> {
                     outcome = operation(session).into_future() => {
                         Some(outcome.map_err(|error| {
                             ANSWERED.set(refusal(&error));
-                            plain_error(error.kind.to_string())
+                            connection.driver.said(&error)
                         }))
                     }
                     Ok(()) = stopped => Some(Err(plain_error("Cancelled.".into()))),
@@ -2052,9 +2378,7 @@ impl<'a> Run<'a> {
             // What the server's own bound did not stop, or a command that
             // carries none, is stopped the way Cancel stops it.
             let _ = connection.kill(handle);
-            Err(plain_error(format!(
-                "Stopped after the statement timeout of {timeout} seconds."
-            )))
+            Err(plain_error(super::stopped_waiting(timeout)))
         })
     }
 }
@@ -2098,7 +2422,9 @@ fn read_cursor(
         if let Some(comment) = comment {
             action = action.comment(comment);
         }
-        let mut cursor = action.await?;
+        // Kept as the server's bytes: a decoded document is several times
+        // larger, and is only made one at a time as it becomes a row.
+        let mut cursor = action.await?.with_type::<RawDocumentBuf>();
         let mut stream = cursor.stream(session);
         let mut fetched = Fetched::default();
         while let Some(document) = stream.try_next().await? {
@@ -2141,7 +2467,7 @@ fn sized_to(sent: &mut Document, limit: usize) {
 /// What [`read_cursor`] kept of a cursor's documents.
 #[derive(Default)]
 struct Fetched {
-    documents: Vec<Document>,
+    documents: Vec<RawDocumentBuf>,
     /// Every document the cursor returned, kept or not.
     returned: usize,
     /// When the kept documents reached the limit.
@@ -2156,7 +2482,8 @@ impl Fetched {
     /// the last kept one, for [`Connection::query`] to take off its clock.
     fn rows(self) -> Result<QueryResult, DbError> {
         let past = self.returned > self.documents.len();
-        let mut result = documents(self.documents)?;
+        let mut result = raw_documents(self.documents)?;
+        result.empty_document_rows = result.columns.is_empty();
         result.rows_affected = Some(self.returned as u64);
         result.capped_from = (past && !self.stopped).then_some(self.returned);
         result.stopped = self.stopped.then_some(Stopped::AtLimit);
@@ -2264,12 +2591,14 @@ fn collection_names(run: Run, database: &Database) -> Result<QueryResult, DbErro
         Fetch::default(),
     )?
     .documents;
-    let mut names: Vec<&str> = listed
-        .iter()
-        .filter_map(|listed| listed.get_str("name").ok())
-        .collect();
+    let mut names = Vec::with_capacity(listed.len());
+    for raw in listed {
+        if let Some(Bson::String(name)) = decoded(&raw)?.remove("name") {
+            names.push(name);
+        }
+    }
     names.sort_unstable();
-    documents(
+    document_rows(
         names
             .into_iter()
             .map(|name| doc! { "name": name })
@@ -2734,33 +3063,105 @@ fn bson(value: &Value) -> Result<Bson, DbError> {
     })
 }
 
+fn document_rows(rows: Vec<Document>) -> Result<QueryResult, DbError> {
+    let mut result = documents(rows)?;
+    result.empty_document_rows = result.columns.is_empty();
+    Ok(result)
+}
+
+fn distinct_rows(
+    mut reply: Document,
+    key: &str,
+    limit: Option<usize>,
+) -> Result<QueryResult, DbError> {
+    let values = match reply.remove("values") {
+        Some(Bson::Array(values)) => values,
+        _ => Vec::new(),
+    };
+    let returned = values.len();
+    let mut result = document_rows(
+        values
+            .into_iter()
+            .take(limit.unwrap_or(returned))
+            .map(|value| doc! { key: value })
+            .collect(),
+    )?;
+    result.rows_affected = Some(returned as u64);
+    result.capped_from = (returned > result.rows.len()).then_some(returned);
+    Ok(result)
+}
+
 /// Documents as rows. Every top-level field any of them has is a column, `_id`
 /// first and the rest in the order first seen; a document without the field
 /// leaves its cell [`MISSING`], which is not the null a document can hold.
 fn documents(documents: Vec<Document>) -> Result<QueryResult, DbError> {
-    let mut names: Vec<&str> = Vec::new();
-    let mut positions = HashMap::new();
-    for document in &documents {
-        for name in document.keys() {
-            positions.entry(name.as_str()).or_insert_with(|| {
-                names.push(name);
-                names.len() - 1
-            });
+    let names = field_names(
+        documents
+            .iter()
+            .flat_map(Document::keys)
+            .map(|name| Ok(name.as_str())),
+    )?;
+    packed(&names, documents.into_iter().map(Ok))
+}
+
+/// A cursor's documents as rows, as [`documents`] makes them, each decoded
+/// only as it is packed and its bytes freed once it is.
+fn raw_documents(documents: Vec<RawDocumentBuf>) -> Result<QueryResult, DbError> {
+    let names = field_names(
+        documents
+            .iter()
+            .flat_map(|document| document.iter_elements())
+            .map(|field| {
+                field
+                    .map(|element| element.key())
+                    .map_err(|error| plain_error(error.to_string()))
+            }),
+    )?;
+    packed(
+        &names,
+        documents.into_iter().map(|document| decoded(&document)),
+    )
+}
+
+fn decoded(document: &RawDocument) -> Result<Document, DbError> {
+    Document::try_from(document).map_err(|error| plain_error(error.to_string()))
+}
+
+/// Every top-level field name once, `_id` first and the rest in the order
+/// first seen.
+fn field_names<'a>(
+    fields: impl Iterator<Item = Result<&'a str, DbError>>,
+) -> Result<Vec<String>, DbError> {
+    let mut names = Vec::new();
+    let mut seen = HashSet::new();
+    for name in fields {
+        let name = name?;
+        if seen.insert(name) {
+            names.push(name.to_string());
         }
     }
-    names.sort_by_key(|name| *name != "_id");
-    for (at, name) in names.iter().enumerate() {
-        positions.insert(name, at);
-    }
+    names.sort_by_key(|name| name != "_id");
+    Ok(names)
+}
 
+fn packed(
+    names: &[String],
+    documents: impl ExactSizeIterator<Item = Result<Document, DbError>>,
+) -> Result<QueryResult, DbError> {
+    let positions: HashMap<&str, usize> = names
+        .iter()
+        .enumerate()
+        .map(|(at, name)| (name.as_str(), at))
+        .collect();
     let mut rows = Vec::with_capacity(documents.len());
     let mut cell_types = Vec::with_capacity(documents.len());
     let mut bytes = 0;
     let mut ambiguous = false;
-    for document in &documents {
+    for document in documents {
+        let document = document?;
         let mut row = vec![None; names.len()];
         let mut types = vec![MISSING; names.len()];
-        for (name, value) in document {
+        for (name, value) in &document {
             let at = positions[name.as_str()];
             row[at] = cell(value);
             types[at] = type_alias(value);
@@ -2775,7 +3176,7 @@ fn documents(documents: Vec<Document>) -> Result<QueryResult, DbError> {
         .iter()
         .enumerate()
         .map(|(at, name)| Column {
-            name: name.to_string(),
+            name: name.clone(),
             data_type: Some(shared_type(cell_types.iter().map(|types| types[at])).into()),
         })
         .collect();
@@ -2785,6 +3186,7 @@ fn documents(documents: Vec<Document>) -> Result<QueryResult, DbError> {
         rows,
         cell_types,
         bytes,
+        ambiguous_json: Some(ambiguous),
         read_only_reason: ambiguous.then(|| AMBIGUOUS.to_string()),
         ..QueryResult::default()
     })
@@ -2860,7 +3262,28 @@ fn cell(value: &Bson) -> Cell {
             (subtype, _) => format!("BinData({subtype}, '{}')", STANDARD.encode(&binary.bytes)),
         },
         Bson::Timestamp(at) => format!("Timestamp({{ t: {}, i: {} }})", at.time, at.increment),
-        Bson::RegularExpression(regex) => regex_literal(&regex.pattern, &regex.options),
+        Bson::RegularExpression(regex) => {
+            let literal = format!("/{}/{}", regex.pattern, regex.options);
+            let plain = !regex.pattern.is_empty()
+                && !regex.pattern.starts_with('*')
+                && !regex.pattern.ends_with('\\')
+                && !regex
+                    .pattern
+                    .contains(['/', '[', '\0', '\n', '\r', '\u{2028}', '\u{2029}'])
+                && regex.options.bytes().all(|flag| b"imsux".contains(&flag));
+            // Let the parser check delimiters and classes. Adding an escape would change the BSON.
+            if plain
+                || matches!(
+                    mql::coerce(&literal, Some("regex")),
+                    Ok(Value::Regex { pattern, flags })
+                        if pattern == regex.pattern && flags == regex.options
+                )
+            {
+                literal
+            } else {
+                typed_json(value).to_string()
+            }
+        }
         Bson::JavaScriptCode(code) => format!("Code({})", single_quoted(code)),
         Bson::MinKey => "MinKey()".into(),
         Bson::MaxKey => "MaxKey()".into(),
@@ -2874,19 +3297,46 @@ fn cell(value: &Bson) -> Cell {
     })
 }
 
+/// Containers and legacy BSON types already have Extended JSON cell text.
+pub(super) fn json_cell(text: &str, tag: &str) -> Option<serde_json::Value> {
+    let tag = cell_type(tag)?;
+    if tag == "string" {
+        return None;
+    }
+    if text.starts_with(['{', '[']) {
+        return serde_json::from_str(text).ok();
+    }
+    let value = mql::coerce(text, Some(tag)).ok()?;
+    match value {
+        Value::ObjectId(None) => None,
+        value => Some(typed_json(&bson(&value).ok()?)),
+    }
+}
+
 /// Relaxed Extended JSON, except that a long and a whole double keep their
 /// canonical wrappers. Relaxed spells both as a bare number, which reads back
 /// -- by Extended JSON's rules and the shell's alike -- as an int, so editing
 /// a document's cell would quietly retype every such value inside it.
 fn typed_json(value: &Bson) -> serde_json::Value {
-    match value {
-        Bson::Document(document) => serde_json::Value::Object(
+    let typed_document = |document: &Document| {
+        serde_json::Value::Object(
             document
                 .iter()
                 .map(|(key, value)| (key.clone(), typed_json(value)))
                 .collect(),
-        ),
+        )
+    };
+    match value {
+        Bson::Document(document) => typed_document(document),
         Bson::Array(values) => serde_json::Value::Array(values.iter().map(typed_json).collect()),
+        Bson::JavaScriptCodeWithScope(code) => serde_json::Value::Object(
+            [
+                ("$code".into(), code.code.clone().into()),
+                ("$scope".into(), typed_document(&code.scope)),
+            ]
+            .into_iter()
+            .collect(),
+        ),
         Bson::Int64(_) => value.clone().into_canonical_extjson(),
         Bson::Double(n) if n.fract() == 0.0 => value.clone().into_canonical_extjson(),
         _ => value.clone().into_relaxed_extjson(),
@@ -2916,24 +3366,6 @@ fn iso_date(date: DateTime) -> String {
         .ok()
         .and_then(|at| at.format(ISO).ok())
         .unwrap_or_else(|| Bson::DateTime(date).into_relaxed_extjson().to_string())
-}
-
-/// A regex as its literal: a `/` in the pattern escaped, as JavaScript's own
-/// `source` escapes it, and an empty one as the `(?:)` it prints.
-fn regex_literal(pattern: &str, options: &str) -> String {
-    let mut source = String::with_capacity(pattern.len());
-    let mut escaped = false;
-    for c in pattern.chars() {
-        if c == '/' && !escaped {
-            source.push('\\');
-        }
-        escaped = c == '\\' && !escaped;
-        source.push(c);
-    }
-    if source.is_empty() {
-        source.push_str("(?:)");
-    }
-    format!("/{source}/{options}")
 }
 
 /// A JavaScript single-quoted string.
@@ -3203,6 +3635,177 @@ mod tests {
     }
 
     #[test]
+    fn a_url_asking_for_aws_iam_is_read_as_one_and_keeps_its_other_options() {
+        for scheme in ["mongodb", "mongodb+srv"] {
+            let config = url(&format!(
+                "{scheme}://cluster.example.net/?authSource=%24external\
+                 &authMechanism=MONGODB-AWS&retryWrites=true"
+            ));
+            assert!(uses_aws_iam(&config.options), "{scheme}");
+            assert_eq!(config.srv, scheme == "mongodb+srv");
+            assert_eq!(config.server.sslmode, SslMode::VerifyFull, "{scheme}");
+            assert_eq!(
+                config.options,
+                "authSource=%24external&authMechanism=MONGODB-AWS&retryWrites=true"
+            );
+            assert_eq!(
+                (config.server.user.as_str(), ""),
+                ("", &*config.server.password)
+            );
+            // Neither is a connection-string option, so no URL sets either.
+            assert_eq!(
+                (config.aws_profile.as_str(), config.aws_region.as_str()),
+                ("", "")
+            );
+        }
+        assert!(!uses_aws_iam(
+            &url("mongodb://ada:pw@h/app?authSource=admin").options
+        ));
+        assert!(!uses_aws_iam("authMechanism=SCRAM-SHA-256"));
+        // The driver decodes the value, so the picker reads it decoded too.
+        assert!(uses_aws_iam("authMechanism=MONGODB%2DAWS"));
+        assert_eq!(
+            with_aws_iam("authMechanism=MONGODB%2DAWS&w=1", false),
+            "w=1"
+        );
+    }
+
+    #[test]
+    fn aws_secrets_in_a_url_or_the_options_are_refused_not_stored() {
+        for login in ["AKIA:secret", ":secret"] {
+            let keys = config_from_url(&format!("mongodb://{login}@h/?authMechanism=MONGODB-AWS"));
+            assert!(
+                keys.is_err_and(|said| said.contains("AWS access keys")),
+                "{login}"
+            );
+        }
+        for properties in [
+            "authMechanismProperties=AWS_SESSION_TOKEN:abc",
+            "AUTHMECHANISMPROPERTIES=aws%5Fsession%5Ftoken%3Aabc",
+            // A stray `%` the driver passes over, and so must this.
+            "authMechanismProperties=AWS%5FSESSION%5FTOKEN:abc%",
+            " authMechanismProperties =AWS_SESSION_TOKEN:abc",
+            // One the driver cannot parse, and would quote back.
+            "authMechanismProperties=AWS_SESSION_TOKEN=abc",
+        ] {
+            assert!(aws_secret_in(properties).is_some(), "{properties}");
+            let url = format!("mongodb://h/?authMechanism=MONGODB-AWS&{properties}");
+            // Refused either way: the last one for its encoding, before this.
+            let said = config_from_url(&url).unwrap_err();
+            assert!(!said.contains("abc"), "{said}");
+        }
+        assert_eq!(
+            aws_secret_in("authMechanismProperties=SERVICE_NAME:x"),
+            None
+        );
+
+        // Nor is the login made in the clear, refused before anything dials.
+        let clear = MongoConfig {
+            server: ServerConfig {
+                host: "h".into(),
+                sslmode: SslMode::Disable,
+                ..ServerConfig::default()
+            },
+            options: AWS_IAM_OPTIONS.into(),
+            ..MongoConfig::default()
+        };
+        let refused = Connection::open(&clear).err().unwrap();
+        assert!(
+            refused.message.contains("only over TLS"),
+            "{}",
+            refused.message
+        );
+
+        // A hand-written profile's, which no URL or form can give it.
+        let mut keyed = MongoConfig {
+            options: AWS_IAM_OPTIONS.into(),
+            ..MongoConfig::default()
+        };
+        assert_eq!(keyed.aws_keys(), None);
+        keyed.server.password = "secret".into();
+        assert!(keyed.aws_keys().is_some());
+        keyed.options.clear();
+        assert_eq!(keyed.aws_keys(), None);
+    }
+
+    #[test]
+    fn switching_aws_iam_writes_each_key_once_and_keeps_the_rest() {
+        let on = with_aws_iam(
+            "replicaSet=rs0&authSource=admin&authMechanism=PLAIN&w=1",
+            true,
+        );
+        assert_eq!(on, format!("replicaSet=rs0&w=1&{AWS_IAM_OPTIONS}"));
+        // Picking it again, or over a pasted URL that already asked for it.
+        assert_eq!(with_aws_iam(&on, true), on);
+        assert_eq!(with_aws_iam("", true), AWS_IAM_OPTIONS);
+
+        assert_eq!(with_aws_iam(&on, false), "replicaSet=rs0&w=1");
+        assert_eq!(
+            with_aws_iam("authSource=$external&AUTHMECHANISM=MONGODB-AWS", false),
+            ""
+        );
+        // Off takes out only what on wrote: another mechanism is the user's.
+        for x509 in [
+            "authMechanism=MONGODB-X509&authSource=admin",
+            "authMechanism=MONGODB-X509&authSource=%24external",
+        ] {
+            assert_eq!(with_aws_iam(x509, false), x509);
+        }
+    }
+
+    #[test]
+    fn the_aws_profile_and_region_never_reach_the_drivers_uri() {
+        let config = MongoConfig {
+            server: ServerConfig {
+                host: "cluster.example.net".into(),
+                // A password saved before the profile moved to AWS IAM, read
+                // back from the keychain at connect: with no user it is not
+                // sent, so it cannot be taken for an AWS secret key.
+                password: "stale".into(),
+                ..ServerConfig::default()
+            },
+            srv: true,
+            options: AWS_IAM_OPTIONS.into(),
+            aws_profile: "company-sso/DeveloperAccess".into(),
+            aws_region: "eu-west-3".into(),
+            ..MongoConfig::default()
+        };
+        assert_eq!(
+            connection_string(&config).unwrap(),
+            format!("mongodb+srv://cluster.example.net/?{AWS_IAM_OPTIONS}")
+        );
+        let parsed = ConnectionString::parse(connection_string(&config).unwrap()).unwrap();
+        let credential = parsed.credential.unwrap();
+        assert_eq!(credential.source.as_deref(), Some("$external"));
+
+        // A pasted URL may name the mechanism and no source.
+        let bare = MongoConfig {
+            options: "authMechanism=MONGODB-AWS".into(),
+            ..config.clone()
+        };
+        assert_eq!(
+            connection_string(&bare).unwrap(),
+            "mongodb+srv://cluster.example.net/?authMechanism=MONGODB-AWS&authSource=%24external"
+        );
+        assert_eq!((credential.username, credential.password), (None, None));
+    }
+
+    #[tokio::test]
+    async fn the_driver_signs_with_the_connections_own_aws_profile() {
+        let mut credential = Credential::default();
+        let provider = Arc::new(aws::Provider::for_test("ada").await);
+        signed_by(&mut credential, &provider).await.unwrap();
+        let signs = credential.aws_credential_provider.unwrap();
+        let resolved = signs.provide_credentials().await.unwrap();
+        assert_eq!(resolved.access_key_id(), "AKIAADA");
+
+        let mut credential = Credential::default();
+        let nobody = Arc::new(aws::Provider::for_test("nobody").await);
+        assert!(signed_by(&mut credential, &nobody).await.is_err());
+        assert!(credential.aws_credential_provider.is_none());
+    }
+
+    #[test]
     fn the_connection_string_escapes_the_fields_the_driver_reads_back() {
         let config = MongoConfig {
             server: ServerConfig {
@@ -3215,7 +3818,7 @@ mod tests {
             },
             srv: false,
             options: "?authSource=admin&replicaSet=rs0".into(),
-            login_database: None,
+            ..MongoConfig::default()
         };
         let written = connection_string(&config).unwrap();
         let read = ConnectionString::parse(&written).unwrap();
@@ -3354,10 +3957,36 @@ mod tests {
     fn only_a_handshake_the_server_closed_is_retried_in_plaintext() {
         let io = |kind| Error::from(std::io::Error::from(kind));
         assert!(tls_not_offered(&io(std::io::ErrorKind::UnexpectedEof)));
+        let closed = io(std::io::ErrorKind::UnexpectedEof);
+        let prefer = ServerConfig::default();
+        assert_eq!(prefer.sslmode, SslMode::Prefer);
+        assert!(retries_in_plaintext(&prefer, false, &closed));
+        assert!(!retries_in_plaintext(&prefer, true, &closed));
         assert!(tls_not_offered(&io(std::io::ErrorKind::ConnectionReset)));
         // Refused or unanswered fails the same way in plaintext.
         assert!(!tls_not_offered(&io(std::io::ErrorKind::ConnectionRefused)));
         assert!(!tls_not_offered(&io(std::io::ErrorKind::TimedOut)));
+    }
+
+    #[test]
+    fn a_statement_failing_on_the_socket_does_not_say_where_it_was_going() {
+        let reset = std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "reset by 10.0.0.5:27017 (replica-2.internal)",
+        );
+        let said = statement_error(&Error::from(reset).kind);
+        assert!(
+            said.message
+                .ends_with(": The connection to the server failed: connection reset."),
+            "{}",
+            said.message
+        );
+        // A broken socket leaves the outcome unknown.
+        assert!(said.lost_reply());
+        // What a server answered is its own to say, and is its answer.
+        let custom = Error::custom("a message the server wrote").kind;
+        assert!(!statement_error(&custom).message.is_empty());
+        assert!(!statement_error(&custom).lost_reply());
     }
 
     #[test]
@@ -3468,6 +4097,20 @@ mod tests {
             unreachable_through_a_tunnel(&mongo("h1:1,h2:2", None)).map(|error| error.message),
             None
         );
+
+        let mut k8s = mongo("localhost", None);
+        k8s.server.kubernetes = Some(crate::db::k8s::test_tunnel());
+        let Err(error) = Connection::open(&k8s) else {
+            panic!("kubernetes on MongoDB connected");
+        };
+        assert!(error.message.contains("Kubernetes"), "{}", error.message);
+
+        let mut cloud_sql = mongo("localhost", None);
+        cloud_sql.server.cloud_sql = Some(crate::db::cloudsql::test_tunnel());
+        let Err(error) = Connection::open(&cloud_sql) else {
+            panic!("cloud sql on MongoDB connected");
+        };
+        assert!(error.message.contains("Cloud SQL"), "{}", error.message);
     }
 
     #[test]
@@ -3607,6 +4250,93 @@ mod tests {
     }
 
     #[test]
+    fn displayed_regex_patterns_read_back_without_an_extra_escape() {
+        for (pattern, literal) in [
+            (r"^a\d+$", Some(r"/^a\d+$/i")),
+            ("[a-z]+", Some("/[a-z]+/i")),
+            (r"a\/b", Some(r"/a\/b/i")),
+            ("", None),
+            ("a/b", None),
+            ("a\nb", None),
+            ("a\\", None),
+            ("*comment*", None),
+        ] {
+            let regex = Bson::RegularExpression(Regex {
+                pattern: pattern.into(),
+                options: "i".into(),
+            });
+            let shown = cell(&regex).unwrap();
+            match literal {
+                Some(literal) => assert_eq!(shown, literal),
+                None => assert_eq!(shown, typed_json(&regex).to_string()),
+            }
+            let value = mql::coerce(&shown, Some("regex")).unwrap();
+            assert_eq!(bson(&value).unwrap(), regex);
+        }
+    }
+
+    #[test]
+    fn json_cells_keep_ambiguous_restored_values_as_text() {
+        for (text, tag, expected) in [
+            ("[1]", "array", serde_json::json!([1])),
+            (r#"{"x":1}"#, "object", serde_json::json!({"x": 1})),
+        ] {
+            for ambiguous in [Some("mixed"), Some("unknown"), None] {
+                let value = Engine::MongoDb.json_cell(text, ambiguous);
+                assert_eq!(serde_json::to_value(value).unwrap(), text);
+            }
+            let value = Engine::MongoDb.json_cell(text, Some(tag));
+            assert_eq!(serde_json::to_value(value).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn json_cells_keep_nested_bson_double_bits() {
+        let x = 96002.76856767405_f64;
+        let value = Bson::Document(doc! {
+            "nested": [{ "x": x, "long": 5_i64, "infinity": f64::INFINITY }],
+        });
+        let shown = cell(&value).unwrap();
+        let json = serde_json::to_string_pretty(
+            &Engine::MongoDb.json_cell(&shown, Some(type_alias(&value))),
+        )
+        .unwrap();
+        let read = literal(&json);
+        let nested = read.as_document().unwrap().get_array("nested").unwrap()[0]
+            .as_document()
+            .unwrap();
+        assert_eq!(nested.get_f64("x").unwrap().to_bits(), x.to_bits());
+        assert_eq!(nested.get_i64("long").unwrap(), 5);
+        assert_eq!(nested.get_f64("infinity").unwrap(), f64::INFINITY);
+        assert!(json.contains("\n  \"nested\": [\n    {\n"));
+    }
+
+    #[test]
+    fn json_cells_keep_nested_bson_values_in_javascript_scope() {
+        let value = Bson::Array(vec![Bson::Document(doc! {
+            "inner": mongodb::bson::JavaScriptCodeWithScope {
+                code: "return x".into(),
+                scope: doc! { "small": 7_i64, "inf": f64::INFINITY, "x": 96002.76856767405_f64 },
+            },
+        })]);
+        let shown = cell(&value).unwrap();
+        let json = serde_json::to_string_pretty(
+            &Engine::MongoDb.json_cell(&shown, Some(type_alias(&value))),
+        )
+        .unwrap();
+        let read =
+            Bson::try_from(serde_json::from_str::<serde_json::Value>(&json).unwrap()).unwrap();
+        assert_eq!(read, value);
+        assert!(reads_back(&value));
+
+        let ambiguous = Bson::JavaScriptCodeWithScope(mongodb::bson::JavaScriptCodeWithScope {
+            code: "return x".into(),
+            scope: doc! { "x": { "$numberLong": "7" } },
+        });
+        assert!(!reads_back(&ambiguous));
+    }
+
+    #[test]
     fn a_cell_shows_its_value_as_the_shell_spells_it() {
         let oid = "65a4f1c0ffffffffffffffff";
         for (text, shown, alias) in [
@@ -3685,6 +4415,38 @@ mod tests {
     }
 
     #[test]
+    fn distinct_keeps_only_rows_within_the_limit_and_counts_the_whole_reply() {
+        for (limit, kept, capped_from) in [
+            (None, 3, None),
+            (Some(4), 3, None),
+            (Some(3), 3, None),
+            (Some(2), 2, Some(3)),
+            (Some(0), 0, Some(3)),
+        ] {
+            let result = distinct_rows(doc! { "values": ["b", "a", "c"] }, "plan", limit).unwrap();
+            assert_eq!(result.rows.len(), kept);
+            assert_eq!(result.rows_affected, Some(3));
+            assert_eq!(result.capped_from, capped_from);
+            assert_eq!(result.stopped, None);
+            assert_eq!(result.empty_document_rows, kept == 0);
+            for (row, plan) in ["b", "a", "c"].into_iter().take(kept).enumerate() {
+                assert_eq!(field(&result, row, "plan"), (Some(plan), "string"));
+            }
+        }
+    }
+
+    #[test]
+    fn distinct_with_no_values_is_an_empty_document_result() {
+        let result =
+            distinct_rows(doc! { "values": Bson::Array(Vec::new()) }, "plan", Some(1)).unwrap();
+        assert!(result.rows.is_empty());
+        assert_eq!(result.rows_affected, Some(0));
+        assert_eq!(result.capped_from, None);
+        assert!(result.empty_document_rows);
+        assert!(result.has_grid());
+    }
+
+    #[test]
     fn documents_become_rows_over_the_union_of_their_fields() {
         let result = documents(vec![
             doc! { "name": "Ada", "_id": 1, "email": "ada@example.test" },
@@ -3720,6 +4482,32 @@ mod tests {
                 .as_deref(),
             Some("null")
         );
+    }
+
+    #[test]
+    fn a_cursors_raw_documents_become_the_rows_their_decoded_ones_do() {
+        let sparse = vec![
+            doc! { "name": "Ada", "email": null },
+            doc! { "seats": 3, "name": "Grace" },
+            doc! { "late": { "$numberLong": "7" }, "_id": 3 },
+        ];
+        let raw = sparse
+            .iter()
+            .map(|document| RawDocumentBuf::from_document(document).unwrap())
+            .collect();
+        let result = raw_documents(raw).unwrap();
+        let names = result
+            .columns
+            .iter()
+            .map(|column| column.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["_id", "name", "email", "seats", "late"]);
+        assert_eq!(
+            result.cell_types[0],
+            [MISSING, "string", "null", MISSING, MISSING]
+        );
+        assert!(result.read_only_reason.is_some());
+        assert_eq!(result, documents(sparse).unwrap());
     }
 
     #[test]
@@ -3857,6 +4645,8 @@ mod tests {
         assert_eq!(long.cell_types, literal.cell_types);
         assert_eq!(long.read_only_reason, None);
         assert_eq!(literal.read_only_reason.as_deref(), Some(AMBIGUOUS));
+        assert!(Engine::MongoDb.json_copy_warning(&long).is_none());
+        assert!(Engine::MongoDb.json_copy_warning(&literal).is_some());
 
         let fetched: Vec<FetchedCell> = long
             .columns
@@ -5235,6 +6025,11 @@ mod tests {
         assert_eq!(counted.stopped, None);
         assert!(counted.edit.is_some());
 
+        let distinct = limited(&connection, "db.accounts.distinct('plan')", 2);
+        assert_eq!((distinct.rows.len(), distinct.capped_from), (2, Some(3)));
+        assert_eq!(distinct.rows_affected, Some(3));
+        assert_eq!(distinct.stopped, None);
+
         let whole = limited(&connection, "db.accounts.find()", 5);
         assert_eq!((whole.rows.len(), whole.capped_from), (5, None));
         assert_eq!(whole.stopped, None);
@@ -5290,6 +6085,7 @@ mod tests {
             assert!(!crate::sql::rerunnable(Engine::MongoDb, &statement));
             let result = limited(&connection, &statement, 1);
             assert_eq!(result.stopped, None, "{stage}");
+            assert!(!result.has_grid(), "{stage}");
             assert_eq!(count(&connection, &scratch.1), 1_000_000, "{stage}");
         }
     }

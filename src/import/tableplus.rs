@@ -13,7 +13,8 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::{
-    Imported, Report, Skipped, client_certificate, mongo, mongo_url, port, root_certificate,
+    Imported, Report, Skipped, UNREAD_AWS_LOGIN, client_certificate, mongo, mongo_url, port,
+    root_certificate,
 };
 use crate::{
     db::{ConnectionConfig, ServerConfig, SshTunnel, SslMode},
@@ -229,6 +230,9 @@ fn read_rows(
             }
         };
         let mut stored_url = None;
+        // Until the lookup below says otherwise: a row with no ID has nothing
+        // to look up, which is not the same as a login that is "none" (2).
+        let mut login_unread = row.password_mode != 2;
         if let Some(server) = imported.config.server_mut()
             && !row.id.is_empty()
         {
@@ -255,6 +259,15 @@ fn read_rows(
                     Ok(Some(Err(_))) | Err(_) => keychain_refused = true,
                 }
             }
+            // Asked for and not had, not asked because an earlier row was
+            // refused, or typed at each connect or printed by a command:
+            // every way but "none" (2), what it is is unknown, AWS keys
+            // included.
+            login_unread = match row.password_mode {
+                0 => keychain_refused,
+                2 => false,
+                _ => true,
+            };
             if let Some(tunnel) = server.ssh.as_mut()
                 && row.ssh_uses_key
                 && tunnel.identity_file.is_none()
@@ -282,11 +295,35 @@ fn read_rows(
         if let Some(url) = stored_url {
             match from_connection_string(&url, &row.user, &imported.config) {
                 Ok(config) => imported.config = config,
+                // Its login is in the string that could not be read, AWS keys
+                // among what makes one unreadable, so without it the row
+                // would log in as whoever the default chain finds.
+                Err(_)
+                    if imported.config.signs_with_aws()
+                        || url
+                            .split_once('?')
+                            .is_some_and(|(_, options)| crate::db::uses_aws_iam(options)) =>
+                {
+                    report.skipped.push(Skipped {
+                        name: imported.name,
+                        reason: "its saved connection string couldn't be read".into(),
+                    });
+                    continue;
+                }
                 Err(_) => imported.notes.push(
                     "the saved connection string couldn't be read, so its login was left off"
                         .into(),
                 ),
             }
+        }
+        // An AWS IAM row whose login could not be read is not one that has
+        // none: imported, it would log in as whoever the default chain finds.
+        if login_unread && imported.config.signs_with_aws() {
+            report.skipped.push(Skipped {
+                name: imported.name,
+                reason: UNREAD_AWS_LOGIN.into(),
+            });
+            continue;
         }
         report.imported.push(imported);
     }
@@ -491,6 +528,7 @@ fn ssh(row: &Row, notes: &mut Vec<String>) -> Option<SshTunnel> {
         identity_file,
         run_as: None,
         passphrase: String::new(),
+        password: String::new(),
     })
 }
 
@@ -765,6 +803,53 @@ mod tests {
         assert_eq!(
             imported.notes,
             ["the saved connection string couldn't be read, so its login was left off"]
+        );
+    }
+
+    #[test]
+    fn an_aws_row_whose_login_the_keychain_refused_is_skipped() {
+        let row = || {
+            mongo_row(json!({
+                "DatabaseHost": "mongodb://cluster.example.net/?authMechanism=MONGODB-AWS",
+                "DatabasePasswordMode": 0,
+            }))
+        };
+        // Nothing saved is a login that has none, and comes in.
+        let report = read(vec![named("m", "m", row())], |_| Ok(None));
+        assert!(report.imported[0].config.signs_with_aws());
+        let report = read(vec![named("m", "m", row())], |_| Err("denied".into()));
+        assert!(report.imported.is_empty());
+        assert_eq!(report.skipped[0].reason, UNREAD_AWS_LOGIN);
+        // Asked for at each connect in TablePlus, so not known here either.
+        let mut asked = row();
+        asked["DatabasePasswordMode"] = json!(1);
+        let report = read(vec![named("m", "m", asked)], |_| Ok(None));
+        assert_eq!(report.skipped[0].reason, UNREAD_AWS_LOGIN);
+        // No ID to look a login up by: unknown, unless the row says "none".
+        for (mode, comes_in) in [(0, false), (1, false), (2, true)] {
+            let mut unnamed = row();
+            unnamed["ID"] = json!("");
+            unnamed["DatabasePasswordMode"] = json!(mode);
+            let report = read(vec![unnamed], |_| Ok(None));
+            assert_eq!(report.imported.len(), usize::from(comes_in), "{mode}");
+        }
+    }
+
+    #[test]
+    fn a_stored_connection_string_with_aws_keys_skips_the_row() {
+        let secret = "mongodb://AKIA:secret@127.0.0.1/?authMechanism=MONGODB-AWS";
+        let report = read(
+            vec![named(
+                "m",
+                "m",
+                mongo_row(json!({ "DatabasePasswordMode": 0 })),
+            )],
+            move |_| Ok(Some(secret.as_bytes().to_vec())),
+        );
+        assert!(report.imported.is_empty());
+        assert_eq!(
+            report.skipped[0].reason,
+            "its saved connection string couldn't be read"
         );
     }
 
@@ -1049,6 +1134,7 @@ mod tests {
                 identity_file: identity_file.map(str::to_string),
                 run_as: None,
                 passphrase: String::new(),
+                password: String::new(),
             })
         };
         let unlocated = vec![

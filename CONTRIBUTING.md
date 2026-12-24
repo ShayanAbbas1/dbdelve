@@ -23,8 +23,15 @@ sudo apt install build-essential pkg-config cmake libfontconfig-dev \
 
 On Windows you need the MSVC toolchain and the Windows SDK (they compile the
 bundled SQLite and GPUI's shaders). On macOS, Apple Silicon and macOS 12 or
-later is what's built and tested; nothing extra is required beyond Xcode's
-command line tools.
+later is what's built and tested. You need the full Xcode app, not just the
+command line tools: GPUI compiles its Metal shaders at build time with the
+`metal` compiler, which the command line tools don't ship. Xcode 26 and later
+download that compiler separately, so after installing Xcode run:
+
+```sh
+sudo xcode-select -s /Applications/Xcode.app
+xcodebuild -downloadComponent MetalToolchain
+```
 
 Build and run:
 
@@ -257,6 +264,7 @@ chore(release): bump version to 0.3.8
 | `editing`     | Row edits and the write gate                                            |
 | `explain`     | The plan pane                                                           |
 | `diagram`     | The ER diagram: its layout, canvas and export                           |
+| `agent`       | The agent gate, the MCP shim and socket, agent visibility and approvals |
 | `tabs`        | Tabs, sessions, restore at startup                                      |
 | `palette`     | Command palette, actions, keybindings                                   |
 | `theme`       | Themes and theme import                                                 |

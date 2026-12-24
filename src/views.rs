@@ -7,13 +7,21 @@
 //! `render_main_content` is the only way in. Everything else is a part of the
 //! surface it assembles, which is why the rest of the module is private.
 
-use std::collections::HashMap;
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 use gpui::{
     Animation, AnimationExt, AnyElement, App, AppContext, ClickEvent, ClipboardItem, Context, Div,
     Entity, Focusable, FontWeight, HighlightStyle, Hsla, InteractiveElement, IntoElement,
-    MouseButton, MouseDownEvent, ParentElement, RenderOnce, SharedString, Stateful,
-    StatefulInteractiveElement, Styled, StyledText, Window, div, prelude::FluentBuilder, px,
+    MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, RenderOnce, SharedString, Stateful,
+    StatefulInteractiveElement, Styled, StyledText, Task, Window, div, prelude::FluentBuilder, px,
 };
 use gpui_base::{
     SelectableText,
@@ -31,6 +39,7 @@ use gpui_component::{
     },
     menu::DropdownMenu,
     resizable::{ResizableState, h_resizable, resizable_panel, v_resizable},
+    scroll::Scrollbar,
     spinner::Spinner,
     table::{DataTable, TableDelegate, TableState},
     tooltip::Tooltip,
@@ -48,18 +57,23 @@ use crate::{
     },
     db,
     db::{Engine, ExplainMode, RoutineKind, Target},
-    explain::{self, LabelPart},
+    explain::{
+        self, LabelPart,
+        analysis::{Basis, Direction, Misestimate, Tier, percent_text},
+    },
     explorer::ROW_LIMITS,
     filter::{Conjunction, FilterRow, Operator},
     icons::{icon, saved_query_icon},
+    map_view::MapView,
     palette::Command,
     result_grid,
     result_grid::{NewValue, ResultGrid},
     scroller::{SmoothScrollable, scroll_to, smooth, smooth_for, smooth_scoped},
+    selectable::SelectableStyledText,
     session::{
         Conflict, EditMode, Explained, FileBinding, ObjectBody, ObjectTab, Profile, ProfileState,
-        QueryState, QueryTab, Said, Session, StructureState, Tab, insert_left_out, query_label,
-        result_pane_is_expanded,
+        QueryState, QueryTab, ResultView, Said, Session, StructureState, Tab, insert_left_out,
+        query_label, result_pane_is_expanded,
     },
     sidebar::ViewMode,
     sql::Mode,
@@ -114,6 +128,32 @@ pub struct RowPanel {
     /// whenever the panel is folded or off screen, so reopening it scrolls
     /// again.
     pub revealed: std::cell::RefCell<Option<(String, usize, usize)>>,
+    /// The maps of the selected row's spatial fields, built before the frame
+    /// by `sync_row_panel_maps`.
+    pub maps: Option<RowMaps>,
+}
+
+/// One map per spatial field of the selected row, drawn from the grid's whole
+/// cell rather than the inspector's clipped copy of it.
+pub struct RowMaps {
+    pub grid: Entity<TableState<ResultGrid>>,
+    pub row: usize,
+    /// The grid's `fetched_revision` when these were drawn: an applied edit,
+    /// or a value rendered after it arrived, changes a cell in place.
+    pub revision: (u64, u64),
+    /// One slot per column, empty where the field is not spatial or its text
+    /// does not draw.
+    pub views: Vec<Option<Entity<MapView>>>,
+}
+
+impl RowMaps {
+    /// Whether these are still the maps of `row` of `results` as it holds its
+    /// cells now.
+    pub fn of(&self, results: &Entity<TableState<ResultGrid>>, row: usize, cx: &gpui::App) -> bool {
+        self.grid == *results
+            && self.row == row
+            && self.revision == results.read(cx).delegate().fetched_revision()
+    }
 }
 
 /// One row's inputs, rebuilt whenever the grid or the row they were made for
@@ -174,13 +214,13 @@ pub fn render_main_content(
     custom_limit: Option<&(LimitTarget, Entity<InputState>)>,
     keybindings: &HashMap<String, String>,
     bottom_corners: gpui::Corners<gpui::Pixels>,
+    window: &mut Window,
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
     let body = match profile.session.active_object() {
         Some(tab) => render_object(
             tab,
-            &profile.id,
-            profile.config.target(),
+            profile,
             // A diagram reads the connection's own database, so a tab of
             // another one offers none.
             profile.draws_diagrams() && tab.database.is_none(),
@@ -194,6 +234,7 @@ pub fn render_main_content(
             (tab.takes_imports(profile.config.target()) && profile.mode >= Mode::ReadWrite)
                 .then(|| chord_hint("import_rows_from_clipboard", keybindings)),
             bottom_corners,
+            window,
             cx,
         ),
         None => render_query_surface(
@@ -203,6 +244,7 @@ pub fn render_main_content(
             plan_copied,
             custom_limit,
             bottom_corners,
+            window,
             cx,
         ),
     };
@@ -272,6 +314,8 @@ fn render_editor_surface(
     // The editor is the prompt, one tone behind its results -- and one step
     // more transparent, since it is also one step further from the data.
     let buffer = completion_target(editor)
+        .capture_action(copy_editor_selection::<input::Copy>(editor))
+        .capture_action(copy_editor_selection::<input::Cut>(editor))
         .key_context("Editor")
         .flex_1()
         .min_h_0()
@@ -347,6 +391,7 @@ fn render_editor_surface(
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_query_surface(
     profile: &Profile,
     editor_font_size: f32,
@@ -354,6 +399,7 @@ fn render_query_surface(
     plan_copied: bool,
     custom_limit: Option<&(LimitTarget, Entity<InputState>)>,
     bottom_corners: gpui::Corners<gpui::Pixels>,
+    window: &mut Window,
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
     let Some(tab) = profile.session.active_query_tab() else {
@@ -401,6 +447,7 @@ fn render_query_surface(
             shown_state,
             shown_grid,
             Some(tab),
+            &profile.session,
             tab.row_panel_folded,
             tab.row_panel_editing,
             &tab.row_panel_split,
@@ -411,8 +458,10 @@ fn render_query_surface(
                 .as_ref()
                 .filter(|form| form.tab == Tab::Query(tab.id)),
             None,
+            None,
             &scope,
             bottom_corners,
+            window,
             cx,
         ),
     });
@@ -515,23 +564,15 @@ fn render_plan(
     let code = fonts(cx).editor.clone();
     let syntax = cx.theme().highlight_theme.clone();
     let Explained {
-        plan, mode, sql, ..
+        plan,
+        analysis,
+        mode,
+        sql,
+        ..
     } = explained;
-    // What every bar is a share of. A plan with no timings draws none, and the
-    // guard against zero is what keeps a 0ms plan from dividing by it.
-    let total = plan.total_ms.filter(|total| *total > 0.0);
-    // The slowest node earns the one warm colour in the pane. Scanning for it
-    // is the reason most people open a plan at all.
-    let slowest = total.and_then(|_| {
-        plan.nodes
-            .iter()
-            .enumerate()
-            .filter_map(|(index, node)| node.self_ms.map(|ms| (index, ms)))
-            .filter(|(_, ms)| *ms > 0.0)
-            .max_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|(index, _)| index)
-    });
-
+    // What every bar is a share of. A plan with nothing to weigh its nodes by
+    // has no total, so it draws none.
+    let total = analysis.total;
     let metric = |label: &'static str, value: String, tone: gpui::Hsla| {
         div()
             .flex()
@@ -541,11 +582,7 @@ fn render_plan(
     };
 
     let rows = plan.nodes.iter().enumerate().map(|(index, node)| {
-        let hottest = slowest == Some(index);
-        let share = match (node.self_ms, total) {
-            (Some(ms), Some(total)) => (ms / total).clamp(0.0, 1.0),
-            _ => 0.0,
-        };
+        let drawn = &analysis.nodes[index];
 
         div()
             .flex()
@@ -554,34 +591,45 @@ fn render_plan(
             .px(px(layout::SPACE_SM))
             .py(px(layout::SPACE_XS))
             .rounded(px(layout::RADIUS_CONTROL))
-            .when(hottest, |row| row.bg(t.element_hover))
             // The bar column is fixed and leads the row, so every bar starts at
-            // the same x and the longest one is found by looking down an edge
-            // rather than by reading. It is drawn only where the plan carried
-            // timings at all -- SQLite reports none, and an empty track on every
-            // row of its plans is a column of nothing to read past.
+            // the same x and the heaviest one is found by looking down an edge
+            // rather than by reading. It is drawn only where the plan has
+            // something to weigh its nodes by -- SQLite reports nothing, and an
+            // empty track on every row of its plans is a column of nothing to
+            // read past. The percentage is printed beside the bar because a
+            // colour alone is not something every reader can tell apart.
             .children(total.map(|_| {
+                let tone = drawn.tier.map(|tier| tier_colour(tier, &t));
                 div()
-                    .w(px(72.))
-                    .min_w(px(72.))
+                    .flex()
+                    .items_center()
+                    .gap(px(layout::SPACE_XS))
                     .flex_shrink_0()
-                    .pt(px(4.))
+                    .pt(px(1.))
                     .child(
                         div()
-                            .w_full()
+                            .w(px(64.))
+                            .min_w(px(64.))
                             .h(px(6.))
                             .rounded(px(3.))
                             .bg(t.element_active)
-                            .child(
+                            .children(drawn.share.zip(tone).map(|(share, tone)| {
                                 div()
                                     .h_full()
                                     .rounded(px(3.))
                                     .w(gpui::relative(share as f32))
-                                    .bg(match hottest {
-                                        true => t.danger,
-                                        false => t.accent,
-                                    }),
-                            ),
+                                    .bg(tone)
+                            })),
+                    )
+                    .child(
+                        div()
+                            .w(px(46.))
+                            .min_w(px(46.))
+                            .flex()
+                            .justify_end()
+                            .text_size(px(layout::chrome(layout::TEXT_XS)))
+                            .text_color(t.text_muted)
+                            .children(drawn.share.map(|share| div().child(percent_text(share)))),
                     )
             }))
             .child(
@@ -595,13 +643,18 @@ fn render_plan(
                     // drawn rules: a rule per level is a lot of ink for a depth
                     // that is usually three.
                     .pl(px(node.depth as f32 * 14.))
+                    // The `CTE big` / `SubPlan 2` line that opens this subtree,
+                    // kept above the node it introduced.
+                    .children(node.heading.as_ref().map(|heading| {
+                        div()
+                            .text_size(px(layout::chrome(layout::TEXT_XS)))
+                            .text_color(t.text_faint)
+                            .child(heading.clone())
+                    }))
                     .child(
                         div()
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(match hottest {
-                                true => t.danger,
-                                false => t.text,
-                            })
+                            .text_color(t.text)
                             .child(plan_label(&node.label, &t)),
                     )
                     .children(node.detail.iter().map(|line| {
@@ -632,11 +685,27 @@ fn render_plan(
                                     t.success.into(),
                                 )
                             }))
-                            .children(plan.misestimate(index).map(|factor| {
-                                div().text_color(t.danger).child(format!(
-                                    "×{} misestimate",
-                                    group_thousands(factor.round() as u64)
-                                ))
+                            .children(drawn.parallel.filter(|parallel| parallel.gathers).map(
+                                |parallel| {
+                                    plan_chip(
+                                        plan_id("plan-parallel", scope, index),
+                                        format!("parallel ×{} workers", parallel.workers),
+                                        t.text_muted.into(),
+                                        parallel_tooltip(parallel.workers),
+                                    )
+                                },
+                            ))
+                            .children(drawn.misestimate.map(|miss| {
+                                plan_chip(
+                                    plan_id("plan-miss", scope, index),
+                                    misestimate_text(&miss),
+                                    tier_colour(miss.tier, &t),
+                                    misestimate_tooltip(
+                                        &miss,
+                                        node.estimated.map(|estimated| estimated.rows),
+                                        node.actual.map(|actual| actual.rows),
+                                    ),
+                                )
                             }))
                             .children(node.estimated.map(|estimated| {
                                 metric(
@@ -644,13 +713,18 @@ fn render_plan(
                                     format!(
                                         "cost {:.2} · {} rows",
                                         estimated.total_cost,
-                                        group_thousands(estimated.rows)
+                                        round_count(estimated.rows)
                                     ),
                                     t.syntax_number.into(),
                                 )
                             }))
-                            .children(node.self_ms.filter(|_| total.is_some()).map(|ms| {
-                                metric("self", format!("{ms:.3} ms"), t.text_muted.into())
+                            .children(drawn.value.map(|value| match analysis.basis {
+                                Basis::Measured => {
+                                    metric("self", format!("{value:.3} ms"), t.text_muted.into())
+                                }
+                                _ => {
+                                    metric("self", format!("cost {value:.2}"), t.text_muted.into())
+                                }
                             })),
                     ),
             )
@@ -688,6 +762,14 @@ fn render_plan(
                         .font_weight(FontWeight::MEDIUM)
                         .child(mode.label()),
                 )
+                // What the figures below are: which engine printed them, and
+                // whether they are measurements, the planner's cost or neither.
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_color(t.text_muted)
+                        .child(analysis.label.clone()),
+                )
                 .child(
                     div()
                         .flex_1()
@@ -696,14 +778,46 @@ fn render_plan(
                         .text_color(t.text_muted)
                         .child(one_line(sql)),
                 )
-                .children(plan.summary.iter().map(|(label, value)| {
+                // Time the server measured that no node carries, so that bars
+                // summing to less than the statement's own time are explained
+                // rather than looking like a mistake. Both figures are set
+                // together, and zipping them needs no unwrap.
+                .children(
+                    analysis
+                        .outside_nodes_ms
+                        .zip(analysis.execution_ms)
+                        .map(|(outside, execution)| {
+                            plan_chip(
+                                plan_id("plan-outside", scope, 0),
+                                format!("not in any node {outside:.1} ms"),
+                                t.text_muted.into(),
+                                format!(
+                                    "Execution Time was {execution:.3} ms; the nodes' times add up to {:.3} ms",
+                                    execution - outside
+                                ),
+                            )
+                            .flex_shrink_0()
+                        }),
+                )
+                .children(plan.summary.iter().enumerate().map(|(index, (label, value))| {
+                    // A `JIT` or `Planning` line can run to a paragraph, and the
+                    // header is one line. The whole value is a hover away.
+                    let clipped = clip_summary(value);
+                    let shown = clipped.clone().unwrap_or_else(|| value.clone());
                     div()
+                        .id(plan_id("plan-summary", scope, index))
                         .flex_shrink_0()
                         .flex()
                         .gap(px(layout::SPACE_XS))
                         .text_size(px(layout::chrome(layout::TEXT_XS)))
                         .child(div().text_color(t.text_faint).child(label.clone()))
-                        .child(div().text_color(t.text).child(value.clone()))
+                        .child(div().text_color(t.text).child(shown))
+                        .when(clipped.is_some(), |entry| {
+                            let whole = format!("{label} {value}");
+                            entry.tooltip(move |window, cx| {
+                                Tooltip::new(whole.clone()).build(window, cx)
+                            })
+                        })
                 }))
                 .child(match plan_copied {
                     true => div()
@@ -754,6 +868,97 @@ fn render_plan(
                 .children(rows),
         )
         .into_any_element()
+}
+
+/// The colour a tier is drawn in: one hue ramp from the quiet text colour up to
+/// the danger colour, so that the order reads in every theme. The two middle
+/// steps are the danger colour thinned over the plane the pane sits on.
+fn tier_colour(tier: Tier, t: &Theme) -> Hsla {
+    match tier {
+        Tier::Quiet => t.text_faint.into(),
+        Tier::Warm => t.danger.over(t.bg, 0.40).into(),
+        Tier::Hot => t.danger.over(t.bg, 0.70).into(),
+        Tier::Danger => t.danger.into(),
+    }
+}
+
+/// What the parallel chip says about its workers. The count is read from the
+/// server's plan text, so it can be as large as a `u32`, and the leader is
+/// added without overflowing it.
+fn parallel_tooltip(workers: u32) -> String {
+    format!(
+        "Times below are per-worker averages over {} participants: {workers} workers and the leader",
+        u64::from(workers) + 1,
+    )
+}
+
+/// An id for an element of the plan pane that carries a tooltip, from the tab
+/// it is in and the node or entry it belongs to.
+fn plan_id(kind: &'static str, scope: &str, index: usize) -> gpui::ElementId {
+    gpui::ElementId::from((
+        gpui::ElementId::from(kind),
+        SharedString::from(format!("{scope}-{index}")),
+    ))
+}
+
+/// A short tinted label with a sentence behind it. The sentence is a tooltip
+/// because the label is the thing read at a glance and the explanation is what
+/// is wanted once, the first time.
+fn plan_chip(id: gpui::ElementId, text: String, tone: Hsla, tooltip: String) -> Stateful<Div> {
+    div()
+        .id(id)
+        .px(px(layout::SPACE_XS))
+        .rounded(px(layout::RADIUS_CONTROL))
+        .text_color(tone)
+        .bg(tone.opacity(0.12))
+        .child(text)
+        .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+}
+
+/// How much of a summary value the header draws before it clips.
+const SUMMARY_LIMIT: usize = 40;
+
+/// A summary value cut to [`SUMMARY_LIMIT`] characters and an ellipsis, or
+/// `None` when it already fits and nothing is dropped.
+fn clip_summary(value: &str) -> Option<String> {
+    let (at, _) = value.char_indices().nth(SUMMARY_LIMIT)?;
+    Some(format!("{}…", &value[..at]))
+}
+
+/// `↓ ×340` when the planner expected fewer rows than it got, `↑ ×12` when it
+/// expected more. The factor is floored, because rounding would print a figure
+/// the chip's colour disagrees with: 99.6 would read `×100`, which is Hot, on a
+/// Warm chip. The one band flooring cannot fix is just above 1000, which is
+/// Danger and would print `×1,000`, a Hot figure, so there the next whole
+/// number is printed. The tier is read from the misestimate rather than derived
+/// from the factor, so the text and the colour come from one field.
+fn misestimate_text(miss: &Misestimate) -> String {
+    let arrow = match miss.direction {
+        Direction::Under => "↓",
+        Direction::Over => "↑",
+    };
+    let mut whole = miss.factor.floor() as u64;
+    if whole == 1000 && miss.tier == Tier::Danger {
+        whole = 1001;
+    }
+    format!("{arrow} ×{}", group_thousands(whole))
+}
+
+/// What a misestimate chip says in words, since an arrow is a direction and not
+/// a sentence.
+fn misestimate_tooltip(miss: &Misestimate, estimated: Option<f64>, actual: Option<f64>) -> String {
+    let which = match miss.direction {
+        Direction::Under => "fewer",
+        Direction::Over => "more",
+    };
+    match estimated.zip(actual) {
+        Some((estimated, actual)) => format!(
+            "planner expected {which} rows: estimated {}, got {} per loop",
+            round_count(estimated),
+            round_count(actual)
+        ),
+        None => format!("planner expected {which} rows"),
+    }
 }
 
 /// A plan line, bounded. The server will happily print every output column of a
@@ -853,21 +1058,22 @@ fn round_count(value: f64) -> String {
 #[allow(clippy::too_many_arguments)]
 fn render_object(
     tab: &ObjectTab,
-    profile_id: &str,
-    target: Target,
+    profile: &Profile,
     draws_diagrams: bool,
     disconnected: bool,
     row_panel: &RowPanel,
     form: Option<&InsertForm>,
     import_invite: Option<String>,
     bottom_corners: gpui::Corners<gpui::Pixels>,
+    window: &mut Window,
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
     let t = *theme(cx);
+    let target = profile.config.target();
     let engine = target.engine;
     // Scopes this tab's scroll state to its own id -- see the same line in
     // `render_query_surface`.
-    let scope = Tab::Object(tab.id).scroll_scope(profile_id);
+    let scope = Tab::Object(tab.id).scroll_scope(&profile.id);
     if let ObjectBody::Diagram { view, .. } = &tab.body {
         view.update(cx, |view, cx| {
             if view.set_window_corners(bottom_corners) {
@@ -907,7 +1113,7 @@ fn render_object(
                     .border_color(t.border)
                     .child(div().flex_1())
                     .children(diagram_button(tab, draws_diagrams, cx))
-                    .child(relation_controls(true, false, cx)),
+                    .child(relation_controls(true, false, None, cx)),
             )
             .child(
                 div()
@@ -930,14 +1136,37 @@ fn render_object(
         row_panel_folded,
         row_panel_editing,
         row_panel_split,
+        key_tree,
+        key_tree_focus,
+        key_delimiter_input,
         ..
     } = &tab.body
     else {
         return render_routine(tab, &scope, bottom_corners, cx);
     };
 
-    let takes_inserts = tab.takes_inserts(target);
-    let controls = relation_controls(false, takes_inserts, cx).into_any_element();
+    let tab_id = tab.id;
+    let key_tree_enabled = engine.groups_keys_as_tree() && key_tree.enabled;
+    // The tree draws only fetched keys, so a row added under it would be one
+    // nobody can see.
+    let takes_inserts =
+        tab.takes_inserts(target) && !key_tree_enabled && profile.session.shows_table(cx);
+    let key_tree_controls = engine
+        .groups_keys_as_tree()
+        .then_some((key_tree.enabled, key_delimiter_input.as_ref()));
+    let controls = div()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap(px(layout::SPACE_SM))
+        .children(result_view_tabs(&profile.session, cx))
+        .child(relation_controls(
+            false,
+            takes_inserts,
+            key_tree_controls,
+            cx,
+        ))
+        .into_any_element();
     div()
         .size_full()
         .flex()
@@ -956,14 +1185,17 @@ fn render_object(
             query,
             results,
             None,
+            &profile.session,
             *row_panel_folded,
             *row_panel_editing,
             row_panel_split,
             row_panel,
             form,
             import_invite,
+            key_tree_enabled.then_some((tab_id, key_tree, key_tree_focus)),
             &scope,
             bottom_corners,
+            window,
             cx,
         )))
         .into_any_element()
@@ -1112,6 +1344,7 @@ fn render_filter_bar(
                         Control::Compact,
                         t,
                     )
+                    .debug_selector(move || format!("remove-filter-{row}"))
                     .tooltip("Remove filter")
                     .on_click(move |_, window, cx| {
                         window.dispatch_action(Box::new(RemoveFilter { row }), cx);
@@ -1128,11 +1361,11 @@ fn render_filter_bar(
                     })
                 }))
                 .child(
-                    button("add-filter", "Add filter", Tone::Quiet, Control::Compact, t).on_click(
-                        |_, window, cx| {
+                    button("add-filter", "Add filter", Tone::Quiet, Control::Compact, t)
+                        .debug_selector(|| "add-filter".into())
+                        .on_click(|_, window, cx| {
                             window.dispatch_action(Box::new(AddFilter), cx);
-                        },
-                    ),
+                        }),
                 )
                 .child(div().flex_1())
                 .child(controls),
@@ -1171,6 +1404,7 @@ impl RenderOnce for FilterValue {
         let height = window.rem_size() * 1.5;
         let editor = self.editor.clone();
         completion_target(&self.editor)
+            .debug_selector(|| "filter-value".into())
             .relative()
             .flex_1()
             .min_w_0()
@@ -1399,6 +1633,9 @@ fn render_routine(
         RoutineKind::Procedure => "Procedure",
     };
 
+    let workspace = cx.entity().downgrade();
+    let (name, definition) = (routine.name.clone(), routine.definition.clone());
+
     div()
         .size_full()
         .flex()
@@ -1425,6 +1662,7 @@ fn render_routine(
                 .child(
                     div()
                         .flex()
+                        .items_center()
                         .gap(px(layout::SPACE_LG))
                         .text_size(px(layout::chrome(layout::TEXT_SM)))
                         .text_color(t.text_muted)
@@ -1433,6 +1671,20 @@ fn render_routine(
                         .children(
                             (!routine.result_type.is_empty())
                                 .then(|| div().child(format!("Returns: {}", routine.result_type))),
+                        )
+                        .child(
+                            button("copy-routine", "Copy", Tone::Quiet, Control::Compact, t)
+                                .debug_selector(|| "copy-routine".into())
+                                .disabled(definition.is_empty())
+                                .on_click(move |_, _, cx| {
+                                    _ = workspace.update(cx, |workspace, cx| {
+                                        workspace.copy_routine_definition(
+                                            &name,
+                                            definition.clone(),
+                                            cx,
+                                        );
+                                    });
+                                }),
                         ),
                 ),
         )
@@ -1495,6 +1747,7 @@ fn render_results(
     query: &QueryState,
     results: &Entity<TableState<ResultGrid>>,
     query_tab: Option<&QueryTab>,
+    session: &Session,
     folded: bool,
     editing: bool,
     split: &Entity<ResizableState>,
@@ -1503,12 +1756,543 @@ fn render_results(
     // The chord that pastes, when an empty table should say rows can be
     // brought in: one that takes imports, in a mode that writes them.
     import_invite: Option<String>,
+    key_tree: Option<(u64, &crate::key_tree::KeyTreeState, &gpui::FocusHandle)>,
     scope: &str,
     bottom_corners: gpui::Corners<gpui::Pixels>,
+    window: &mut Window,
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
     let t = *theme(cx);
-    let code = fonts(cx).editor.clone();
+    let grid = results.read(cx).delegate();
+    let shown = session.shown_view(cx);
+    // The switch between the views sits on the bar above (`result_view_tabs`).
+    let (json, map) = match shown {
+        ResultView::Json if let Some(json) = session.json_results() => {
+            // Explain leaves Data in the grid but takes over its status line.
+            let result = grid.result();
+            let capped =
+                result.capped_from.is_some() || result.stopped == Some(db::Stopped::AtLimit);
+            let controls = control_row()
+                .border_b_1()
+                .border_color(t.border)
+                .child(div().flex_1())
+                .when(
+                    matches!(query, QueryState::Explained { .. }) && capped,
+                    |bar| {
+                        bar.child(
+                            div()
+                                .text_color(t.text_faint)
+                                .debug_selector(|| "json-row-limit".into())
+                                .child("Row limit reached"),
+                        )
+                    },
+                );
+            let json = (
+                json.pane.clone(),
+                render_json_results(results, json, controls, window, cx),
+            );
+            (Some(json), None)
+        }
+        ResultView::Map => {
+            let (_, pane) = crate::workspace::render_result_map(session, results, t, cx);
+            (None, Some(pane.into_any_element()))
+        }
+        _ => (None, None),
+    };
+    let pane = div().flex_1().min_h_0();
+    let pane = match json {
+        Some((focus, json)) => pane.track_focus(&focus).child(json),
+        None => pane.child(render_result_body(
+            engine,
+            disconnected,
+            query,
+            results,
+            query_tab,
+            folded,
+            editing,
+            split,
+            row_panel,
+            form,
+            import_invite,
+            key_tree,
+            map,
+            scope,
+            cx,
+        )),
+    };
+    div()
+        .size_full()
+        .min_h_0()
+        .bg(t.data_glass())
+        .rounded_bl(bottom_corners.bottom_left)
+        .rounded_br(bottom_corners.bottom_right)
+        .flex()
+        .flex_col()
+        .children(query_tab.and_then(|tab| result_switcher(tab, cx)))
+        .child(pane)
+        .into_any_element()
+}
+
+/// The Table / JSON / Map switch for the result in front, on the bar above
+/// the pane rather than over the rows, which it pushed down as it appeared.
+/// The map takes no keys, so the switch holds the keyboard for it, with the
+/// map's own controls beside it.
+fn result_view_tabs(session: &Session, cx: &mut Context<Workspace>) -> Option<AnyElement> {
+    if !session.offers_result_views(cx) {
+        return None;
+    }
+    let t = *theme(cx);
+    let shown = session.shown_view(cx);
+    let tabs = ResultView::ALL
+        .into_iter()
+        .filter(|view| session.offers(*view, cx))
+        .map(|view| {
+            let blocked = session.view_blocked(view, cx);
+            let selector = format!("{}-results", view.label().to_lowercase());
+            choice_button(selector.clone(), view.label(), shown == view, t, cx)
+                .accessibility_label(format!("Show results {}", view.phrase()))
+                .debug_selector(move || selector)
+                .disabled(blocked.is_some())
+                .when_some(blocked, |button, why| button.tooltip(why))
+                .on_click(cx.listener(move |workspace, _, window, cx| {
+                    workspace.set_result_view(view, window, cx);
+                }))
+        })
+        .collect::<Vec<_>>();
+    // ponytail: the map's column picker shares the bar, which neither wraps
+    // nor clips, so several long geometry column names in a narrow window
+    // push the bar's right end off screen. A menu in place of the buttons
+    // past two columns is the upgrade.
+    let chrome = (shown == ResultView::Map)
+        .then(|| session.active_results())
+        .flatten()
+        .map(|results| crate::workspace::render_result_map(session, results, t, cx).0);
+    Some(
+        div()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap(px(layout::SPACE_SM))
+            .track_focus(&session.view_focus)
+            .children(tabs)
+            .children(chrome)
+            .into_any_element(),
+    )
+}
+
+pub(crate) struct JsonResults {
+    pub(crate) editor: Entity<EditorState>,
+    /// The pane around the editor and its bar, so a run that hides it can
+    /// tell the keyboard was in it.
+    pub(crate) pane: gpui::FocusHandle,
+    /// The result the editor is being given, by its grid's fetched revision.
+    revision: Rc<Cell<Option<(u64, u64)>>>,
+    /// How many rows of how many the editor holds, once that result's
+    /// preview has been written into it; `None` while it is being written.
+    shown: Rc<Cell<Option<(usize, usize)>>>,
+    /// The preview being written. Replacing it drops the one a newer result
+    /// has made stale.
+    writing: RefCell<Option<Task<()>>>,
+}
+
+/// The Copy JSON being written, app-wide. A click on the result already being
+/// written joins it rather than writing the array again; a click on any other
+/// result replaces it, so only the latest click reaches the clipboard, and the
+/// write it replaced is dropped.
+#[derive(Default)]
+struct JsonCopy {
+    /// The window, grid and fetched revision being written.
+    asked: Option<(gpui::WindowId, gpui::EntityId, (u64, u64))>,
+    clicks: Arc<AtomicU64>,
+    writing: Option<Task<()>>,
+}
+
+impl gpui::Global for JsonCopy {}
+
+// A selection copied or cut while a large array is still being written wins.
+fn copy_editor_selection<A: gpui::Action>(
+    editor: &Entity<EditorState>,
+) -> impl Fn(&A, &mut Window, &mut App) + 'static {
+    let editor = editor.clone();
+    move |_, _, cx| {
+        if cx.has_global::<JsonCopy>() && editor.read(cx).is_copyable() {
+            cx.global_mut::<JsonCopy>().next_click();
+        }
+    }
+}
+
+/// A later copy from any view supersedes the array still being formatted.
+pub(crate) fn copy_to_clipboard(item: ClipboardItem, cx: &mut App) {
+    if cx.has_global::<JsonCopy>() {
+        cx.global_mut::<JsonCopy>().next_click();
+    }
+    cx.write_to_clipboard(item);
+}
+
+/// The system clipboard as arboard holds it, for a copy as HTML. Kept for the
+/// app's life: on X11 the copy is served from this process, and arboard stops
+/// serving it once the last handle is dropped.
+#[derive(Default)]
+struct HtmlClipboard {
+    #[cfg_attr(test, allow(dead_code))]
+    clipboard: Option<arboard::Clipboard>,
+    /// The last copy as HTML and the rows it was rendered from, which the
+    /// system clipboard has no room for beside the HTML: a paste back takes
+    /// them while the clipboard still holds that markup ([`read_clipboard`]).
+    copied: Option<(String, String)>,
+    /// What a test copied as HTML, where the real clipboard is left alone.
+    #[cfg(test)]
+    written: Option<String>,
+}
+
+impl gpui::Global for HtmlClipboard {}
+
+/// What `copied` holds on the clipboard: its item, and for a table its text as
+/// HTML too, the same markup a text editor pastes. `Err` says it did not go
+/// as HTML and the item went alone, through GPUI as every other copy does.
+pub(crate) fn put_on_clipboard(copied: result_grid::Copied, cx: &mut App) -> Result<(), String> {
+    if !copied.html {
+        copy_to_clipboard(copied.item, cx);
+        return Ok(());
+    }
+    let html = copied.item.text().unwrap_or_default();
+    let rows = copied.item.metadata().cloned();
+    match write_html(html.clone(), html.clone(), cx) {
+        Ok(()) => {
+            if cx.has_global::<JsonCopy>() {
+                cx.global_mut::<JsonCopy>().next_click();
+            }
+            cx.default_global::<HtmlClipboard>().copied = rows.map(|rows| (html, rows));
+            Ok(())
+        }
+        Err(error) => {
+            tracing::debug!(%error, "the clipboard refused HTML");
+            cx.default_global::<HtmlClipboard>().copied = None;
+            copy_to_clipboard(copied.item, cx);
+            Err(format!(
+                "Copied the HTML as text: the clipboard would not take it as HTML here ({error})."
+            ))
+        }
+    }
+}
+
+#[cfg(not(test))]
+fn write_html(html: String, text: String, cx: &mut App) -> Result<(), arboard::Error> {
+    let held = &mut cx.default_global::<HtmlClipboard>().clipboard;
+    let clipboard = match held {
+        Some(clipboard) => clipboard,
+        None => held.insert(arboard::Clipboard::new()?),
+    };
+    clipboard.set().html(html, Some(text))
+}
+
+#[cfg(test)]
+fn write_html(html: String, text: String, cx: &mut App) -> Result<(), arboard::Error> {
+    cx.default_global::<HtmlClipboard>().written = Some(html);
+    cx.write_to_clipboard(ClipboardItem::new_string(text));
+    Ok(())
+}
+
+/// The clipboard's text and the rows a copy from DBDelve carried beside it:
+/// GPUI's own, or a copy as HTML's, which went through arboard without them.
+pub(crate) fn read_clipboard(cx: &App) -> Option<(String, Option<String>)> {
+    let item = cx.read_from_clipboard()?;
+    let text = item.text()?;
+    let rows = item
+        .entries()
+        .iter()
+        .find_map(|entry| match entry {
+            gpui::ClipboardEntry::String(string) => string.metadata.clone(),
+            _ => None,
+        })
+        .or_else(|| {
+            cx.try_global::<HtmlClipboard>()
+                .and_then(|held| held.copied.as_ref())
+                .filter(|(html, _)| *html == text)
+                .map(|(_, rows)| rows.clone())
+        });
+    Some((text, rows))
+}
+
+/// The HTML the last copy as HTML wrote, in a test.
+#[cfg(test)]
+pub(crate) fn copied_html(cx: &App) -> Option<String> {
+    cx.try_global::<HtmlClipboard>()
+        .and_then(|held| held.written.clone())
+}
+
+/// Reading DDL or formatting an import can finish after a newer Copy JSON.
+pub(crate) fn copy_when_ready(cx: &mut App) -> impl FnOnce(String, &mut App) -> bool + 'static {
+    let click = cx.default_global::<JsonCopy>().next_click();
+    move |text, cx| {
+        if cx.global::<JsonCopy>().clicks.load(Ordering::Relaxed) != click {
+            return false;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        true
+    }
+}
+
+pub(crate) fn cancel_json_copy_on_deactivation(window: &Window, cx: &mut App) {
+    // A trip to another app can change the clipboard even if the user is back
+    // by the time the array finishes.
+    if !window.is_window_active()
+        && cx.has_global::<JsonCopy>()
+        && cx
+            .global::<JsonCopy>()
+            .asked
+            .is_some_and(|(owner, _, _)| owner == window.window_handle().window_id())
+    {
+        cx.global_mut::<JsonCopy>().next_click();
+    }
+}
+
+impl JsonCopy {
+    /// The click to start writing for, or `None` when that result is
+    /// already being written.
+    fn ask(&mut self, result: (gpui::WindowId, gpui::EntityId, (u64, u64))) -> Option<u64> {
+        if self.asked == Some(result) {
+            return None;
+        }
+        let click = self.next_click();
+        self.asked = Some(result);
+        Some(click)
+    }
+
+    fn next_click(&mut self) -> u64 {
+        self.asked = None;
+        self.writing = None;
+        self.clicks.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// Whether `click`'s write is still the latest, which it stops being once
+    /// it has landed.
+    fn finish(&mut self, click: u64) -> bool {
+        let latest = self.clicks.load(Ordering::Relaxed) == click && self.asked.is_some();
+        if latest {
+            self.asked = None;
+        }
+        latest
+    }
+}
+
+impl JsonResults {
+    pub(crate) fn new(window: &mut Window, cx: &mut Context<Workspace>) -> Self {
+        let editor = cx.new(|cx| {
+            let mut state = EditorState::new(window, cx)
+                .language("json")
+                .line_number(true)
+                .folding(false)
+                // Wrapping lays out the whole document on the main thread
+                // whenever the width changes, not only the lines in view.
+                .soft_wrap(false);
+            state.set_readonly(true, cx);
+            state
+        });
+        Self {
+            editor,
+            pane: cx.focus_handle(),
+            revision: Rc::default(),
+            shown: Rc::default(),
+            writing: RefCell::default(),
+        }
+    }
+}
+
+fn render_json_results(
+    results: &Entity<TableState<ResultGrid>>,
+    json: &JsonResults,
+    controls: Div,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> AnyElement {
+    let t = *theme(cx);
+    let grid = results.read(cx).delegate();
+    let revision = Some(grid.fetched_revision());
+    let warning = grid.json_copy_warning();
+    if json.revision.get() != revision {
+        // The editor stays mounted, emptied rather than left showing the rows
+        // it no longer stands for, so whatever in it holds focus keeps it.
+        json.revision.set(revision);
+        json.shown.set(None);
+        let rows = grid.json_snapshot();
+        json.editor
+            .update(cx, |editor, cx| editor.set_value("", window, cx));
+        let preview = cx
+            .background_executor()
+            .spawn(async move { rows.preview(result_grid::JSON_PREVIEW_BYTES) });
+        let (editor, asked, shown) = (
+            json.editor.downgrade(),
+            json.revision.clone(),
+            json.shown.clone(),
+        );
+        let writing = cx.spawn_in(window, async move |workspace, cx| {
+            let preview = preview.await;
+            if asked.get() != revision {
+                return;
+            }
+            _ = workspace.update_in(cx, |_, window, cx| {
+                let Some(editor) = editor.upgrade() else {
+                    return;
+                };
+                editor.update(cx, |editor, cx| editor.set_value(preview.text, window, cx));
+                shown.set(Some((preview.shown, preview.total)));
+                cx.notify();
+            });
+        });
+        *json.writing.borrow_mut() = Some(writing);
+    }
+    let status = match json.shown.get() {
+        None => Some(("json-formatting", "Formatting JSON…".to_string())),
+        Some((0, 1)) => Some((
+            "json-row-too-large",
+            "The row is too large to show here. Copy JSON copies it.".to_string(),
+        )),
+        Some((0, total)) if total > 0 => Some((
+            "json-row-too-large",
+            format!(
+                "The first row is too large to show here. Copy JSON copies all {} rows.",
+                group_thousands(total as u64)
+            ),
+        )),
+        Some((shown, total)) if shown < total => Some((
+            "json-preview-cut",
+            format!(
+                "Showing {} of {} rows. Copy JSON copies all of them.",
+                group_thousands(shown as u64),
+                group_thousands(total as u64)
+            ),
+        )),
+        Some(_) => None,
+    };
+    let editor = json.editor.downgrade();
+    let copied = results.downgrade();
+    div()
+        .size_full()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        // Result switching treats keyboard focus anywhere in this pane as
+        // focus in the current result.
+        .track_focus(&results.focus_handle(cx))
+        .debug_selector(|| "json-result-pane".into())
+        .child(
+            controls.child(
+                button(
+                    "copy-json-results",
+                    "Copy JSON",
+                    Tone::Quiet,
+                    Control::Compact,
+                    t,
+                )
+                .accessibility_label("Copy JSON")
+                .debug_selector(|| "copy-json-results".into())
+                .on_click(move |_, window, cx| {
+                    // The editor holds a preview, so the array is written
+                    // again from the grid, whole and off the main thread.
+                    let Some(results) = copied.upgrade() else {
+                        return;
+                    };
+                    let grid = results.read(cx).delegate();
+                    let clicked_in = window.window_handle();
+                    let asked = (
+                        clicked_in.window_id(),
+                        results.entity_id(),
+                        grid.fetched_revision(),
+                    );
+                    let rows = grid.json_snapshot();
+                    if let Some(click) = cx.default_global::<JsonCopy>().ask(asked) {
+                        let clicks = Arc::clone(&cx.global::<JsonCopy>().clicks);
+                        let all = cx.background_executor().spawn(async move {
+                            rows.all_while(|| clicks.load(Ordering::Relaxed) == click)
+                        });
+                        let was_active = window.is_window_active();
+                        let writing = cx.spawn(async move |cx| {
+                            let Some(all) = all.await else { return };
+                            cx.update(|cx| {
+                                // Landing after the user has moved to another
+                                // window or app, it would overwrite whatever
+                                // they copied there since. Asked rather than
+                                // read off the clipboard, which can be anything
+                                // of any size.
+                                let active = clicked_in
+                                    .update(cx, |_, window, _| window.is_window_active())
+                                    .unwrap_or(false);
+                                let moved = (was_active && !active)
+                                    || cx.active_window().is_some_and(|front| front != clicked_in);
+                                if cx.global_mut::<JsonCopy>().finish(click) && !moved {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(all));
+                                }
+                            });
+                        });
+                        cx.global_mut::<JsonCopy>().writing = Some(writing);
+                    }
+                    if let Some(editor) = editor.upgrade() {
+                        editor.focus_handle(cx).focus(window, cx);
+                    }
+                }),
+            ),
+        )
+        .children(warning.map(|text| {
+            div()
+                .flex_shrink_0()
+                .px(px(layout::SPACE_SM))
+                .pb(px(layout::SPACE_XS))
+                .text_color(t.text)
+                .debug_selector(|| "json-copy-warning".into())
+                .child(text)
+        }))
+        .children(status.map(|(selector, text)| {
+            div()
+                .flex_shrink_0()
+                .px(px(layout::SPACE_SM))
+                .pb(px(layout::SPACE_XS))
+                .text_color(t.text_faint)
+                .debug_selector(move || selector.into())
+                .child(text)
+        }))
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .debug_selector(|| "json-array-scroll".into())
+                .capture_action(copy_editor_selection::<input::Copy>(&json.editor))
+                .child(
+                    Editor::new(&json.editor)
+                        .h_full()
+                        .appearance(false)
+                        .bordered(false)
+                        .readonly(true)
+                        .aria_label("JSON results")
+                        .font_family(fonts(cx).editor.clone())
+                        .text_size(px(layout::grid(layout::BODY_FONT_SIZE))),
+                ),
+        )
+        .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_result_body(
+    engine: Engine,
+    disconnected: bool,
+    query: &QueryState,
+    results: &Entity<TableState<ResultGrid>>,
+    query_tab: Option<&QueryTab>,
+    folded: bool,
+    editing: bool,
+    split: &Entity<ResizableState>,
+    row_panel: &RowPanel,
+    form: Option<&InsertForm>,
+    import_invite: Option<String>,
+    key_tree: Option<(u64, &crate::key_tree::KeyTreeState, &gpui::FocusHandle)>,
+    map: Option<AnyElement>,
+    scope: &str,
+    cx: &mut Context<Workspace>,
+) -> AnyElement {
+    // The map shows the rows as fetched; Edit is the table's.
+    let edit = map.is_none().then_some(editing);
+    let t = *theme(cx);
     let grid = fonts(cx).grid.clone();
     let centered = |child: AnyElement| {
         div()
@@ -1626,50 +2410,15 @@ fn render_results(
                 (None, Some(position)) => format!(" (at byte {position})"),
                 _ => String::new(),
             };
-            Some(
-                div()
-                    .size_full()
-                    .p(px(layout::SPACE_LG))
-                    .flex()
-                    .flex_col()
-                    .gap(px(layout::SPACE_MD))
-                    .child(
-                        div()
-                            .font_family(code)
-                            .text_color(t.danger)
-                            .child(format!("{}{position}", error.message)),
-                    )
-                    .when_some(at, |pane, at| {
-                        pane.child(
-                            div().flex().child(
-                                button(
-                                    "jump-to-error",
-                                    format!(
-                                        "Go to line {}, column {}",
-                                        at.line + 1,
-                                        at.character + 1
-                                    ),
-                                    Tone::Quiet,
-                                    Control::Compact,
-                                    t,
-                                )
-                                .on_click(cx.listener(
-                                    |workspace, _, window, cx| {
-                                        workspace.jump_to_error(window, cx);
-                                    },
-                                )),
-                            ),
-                        )
-                    })
-                    .when(disconnected, |pane| {
-                        pane.child(
-                            div()
-                                .flex()
-                                .child(reconnect_button("reconnect-from-error", t)),
-                        )
-                    })
-                    .into_any_element(),
-            )
+            let jump =
+                at.map(|at| format!("Go to line {}, column {}", at.line + 1, at.character + 1));
+            Some(render_query_error(
+                &error.message,
+                &position,
+                jump,
+                disconnected,
+                cx,
+            ))
         }
         // A restored snapshot written before it kept a row count is `Complete`
         // over zero rows it can nonetheless show, so the count alone cannot
@@ -1777,6 +2526,7 @@ fn render_results(
                 .on_action(cx.listener(Workspace::set_null))
                 .on_action(cx.listener(Workspace::set_empty))
                 .on_action(cx.listener(Workspace::set_default))
+                .on_action(cx.listener(Workspace::revert_cell))
                 .on_action(cx.listener(Workspace::request_write_mode))
                 .on_action(cx.listener(Workspace::refuse_edit))
                 .on_action(cx.listener(Workspace::step_past_edge))
@@ -1852,7 +2602,13 @@ fn render_results(
                         .child(overlay),
                 )
                 .into_any_element(),
-            None => grid,
+            None => match (map, key_tree) {
+                (Some(map), _) => map,
+                (None, Some((tab_id, kt, focus))) => {
+                    render_key_tree(tab_id, results, query, kt, focus, scope, cx)
+                }
+                (None, None) => grid,
+            },
         },
     };
 
@@ -1863,11 +2619,11 @@ fn render_results(
     let panel = match form {
         _ if query_tab.is_some_and(QueryTab::messages_shown) => None,
         Some(form) => Some((render_new_row_panel(engine, form, scope, cx), false)),
-        None => render_row_inspector(results, folded, editing, row_panel, scope, cx)
+        None => render_row_inspector(results, folded, edit, row_panel, scope, cx)
             .map(|panel| (panel, folded)),
     };
     let body = div().size_full().flex().min_h_0();
-    let content = match panel {
+    match panel {
         None => body.child(content),
         // Folded, the panel keeps a strip of the edge rather than
         // vanishing: a selected row with nowhere to bring its
@@ -1886,21 +2642,6 @@ fn render_results(
                         .child(panel),
                 ),
         ),
-    };
-
-    let pane = div()
-        .size_full()
-        .min_h_0()
-        .bg(t.data_glass())
-        .rounded_bl(bottom_corners.bottom_left)
-        .rounded_br(bottom_corners.bottom_right);
-    match query_tab.and_then(|tab| result_switcher(tab, cx)) {
-        None => pane.child(content),
-        Some(switcher) => pane
-            .flex()
-            .flex_col()
-            .child(switcher)
-            .child(div().flex_1().min_h_0().child(content)),
     }
     .into_any_element()
 }
@@ -2082,9 +2823,98 @@ fn result_chip(
         )
         .child(label.to_string())
         .children(readout.map(|readout| div().text_color(tint).child(readout)))
-        .on_click(cx.listener(move |workspace, _: &ClickEvent, _, cx| {
+        .on_click(cx.listener(move |workspace, _: &ClickEvent, window, cx| {
+            let focused_view = workspace.profile().is_some_and(|profile| {
+                let session = &profile.session;
+                !session.shows_table(cx)
+                    && session.active_results().is_some_and(|results| {
+                        results.focus_handle(cx).contains_focused(window, cx)
+                    })
+            });
             workspace.show_queued_result(Tab::Query(id), index, cx);
+            if focused_view {
+                workspace.focus_shown_result(window, cx);
+            }
         }))
+        .into_any_element()
+}
+
+/// The pane under a run's selectable text: its messages or its error.
+///
+/// Copy is `Root`'s, which reads the window's selection, and a focused buffer
+/// or grid would take the keystroke for a copy of its own first, so a press
+/// hands focus to the window's floor, which has no copy of its own.
+///
+/// `SelectableText` emits its selection's change without asking for a frame,
+/// so the highlight would lag the pointer until something else repainted.
+/// Hence a frame on every press (a double click's word) and on every move
+/// with the button held (a drag).
+fn selectable_text_floor<E: InteractiveElement>(pane: E, cx: &mut Context<Workspace>) -> E {
+    pane.on_mouse_down(
+        MouseButton::Left,
+        cx.listener(|workspace, _: &MouseDownEvent, window, cx| {
+            workspace.focus.focus(window, cx);
+            cx.notify();
+        }),
+    )
+    .on_mouse_move(cx.listener(|_, event: &MouseMoveEvent, _, cx| {
+        if event.pressed_button == Some(MouseButton::Left) {
+            cx.notify();
+        }
+    }))
+}
+
+/// A failed run's error, selectable and copyable so it can be searched for.
+/// Copy takes the server's words alone, without the byte offset DBDelve adds.
+fn render_query_error(
+    message: &str,
+    position: &str,
+    jump: Option<String>,
+    disconnected: bool,
+    cx: &mut Context<Workspace>,
+) -> AnyElement {
+    let t = *theme(cx);
+    let code = fonts(cx).editor.clone();
+    let copied = message.to_string();
+    selectable_text_floor(div(), cx)
+        .size_full()
+        .p(px(layout::SPACE_LG))
+        .flex()
+        .flex_col()
+        .gap(px(layout::SPACE_MD))
+        .child(
+            div()
+                .font_family(code)
+                .text_color(t.danger)
+                .child(SelectableText::new(
+                    "query-error",
+                    format!("{message}{position}"),
+                )),
+        )
+        .child(
+            div()
+                .flex()
+                .gap(px(layout::SPACE_SM))
+                .child(
+                    button("copy-error", "Copy error", Tone::Quiet, Control::Compact, t)
+                        .debug_selector(|| "copy-error".into())
+                        .on_click(move |_, _, cx| {
+                            copy_to_clipboard(ClipboardItem::new_string(copied.clone()), cx)
+                        }),
+                )
+                .when_some(jump, |row, label| {
+                    row.child(
+                        button("jump-to-error", label, Tone::Quiet, Control::Compact, t).on_click(
+                            cx.listener(|workspace, _, window, cx| {
+                                workspace.jump_to_error(window, cx);
+                            }),
+                        ),
+                    )
+                })
+                .when(disconnected, |row| {
+                    row.child(reconnect_button("reconnect-from-error", t))
+                }),
+        )
         .into_any_element()
 }
 
@@ -2141,8 +2971,7 @@ fn render_messages(
                 }))
         })
         .collect();
-    div()
-        .id(id)
+    selectable_text_floor(div().id(id), cx)
         .size_full()
         .min_h_0()
         .overflow_y_scroll()
@@ -2152,15 +2981,6 @@ fn render_messages(
         .flex_col()
         .gap(px(layout::SPACE_MD))
         .font_family(code)
-        // Copy is `Root`'s, which reads the window's selection, and a focused
-        // buffer or grid would take the keystroke for a copy of its own
-        // first. The window's floor has no copy of its own to take it with.
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|workspace, _: &MouseDownEvent, window, cx| {
-                workspace.focus.focus(window, cx)
-            }),
-        )
         .children(groups)
         .children(tail.map(|tail| div().font_family(chrome).child(tail)))
         .into_any_element()
@@ -2214,13 +3034,15 @@ fn import_invite_line(chord: &str, t: Theme, cx: &mut Context<Workspace>) -> Any
 fn render_row_inspector(
     results: &Entity<TableState<ResultGrid>>,
     folded: bool,
-    editing: bool,
+    // Whether Edit is on; `None` where the view in front edits nothing.
+    edit: Option<bool>,
     row_panel: &RowPanel,
     scope: &str,
     cx: &mut Context<Workspace>,
 ) -> Option<AnyElement> {
     let t = *theme(cx);
     let grid = fonts(cx).grid.clone();
+    let editing = edit == Some(true);
 
     let (row_ix, rows, fields, active, row_editable, chips) = {
         let table = results.read(cx);
@@ -2261,6 +3083,10 @@ fn render_row_inspector(
         .inputs
         .as_ref()
         .filter(|inputs| editing && inputs.name(results, row_ix, cx));
+    let maps = row_panel
+        .maps
+        .as_ref()
+        .filter(|maps| maps.of(results, row_ix, cx));
     // A selection can outlive the rows it was made against.
     if fields.is_empty() {
         return None;
@@ -2329,7 +3155,7 @@ fn render_row_inspector(
 
     row_panel.searched.set(true);
     let table = results.clone();
-    let edit_toggle = row_editable.then(|| {
+    let edit_toggle = (row_editable && edit.is_some()).then(|| {
         icon_button(
             "edit-row-inspector",
             icon::EDIT,
@@ -2344,6 +3170,7 @@ fn render_row_inspector(
             true => "Done editing",
             false => "Edit this row",
         })
+        .debug_selector(|| "edit-row-inspector".into())
         .on_click(cx.listener(|workspace, _, _, cx| {
             workspace.toggle_row_panel_edit(cx);
         }))
@@ -2483,6 +3310,11 @@ fn render_row_inspector(
                                 )
                                 .into_any_element()
                         });
+                        // The stored value, drawn: a staged edit has no map
+                        // until it is applied.
+                        let map = maps
+                            .filter(|_| field.edit.is_none())
+                            .and_then(|maps| maps.views.get(col_ix)?.clone());
                         let current = active.is_some_and(|(_, col)| col == col_ix);
                         let input = inputs
                             .and_then(|inputs| inputs.fields.get(col_ix)?.as_ref())
@@ -2559,6 +3391,7 @@ fn render_row_inspector(
                                             .children(copy),
                                     ),
                             )
+                            .children(map)
                             .map(|row| match input {
                                 Some(input) => {
                                     let at = order.binary_search_by_key(&ix, |(at, _)| *at).ok();
@@ -2615,32 +3448,68 @@ fn render_row_inspector(
                                     div()
                                         .font_family(grid.clone())
                                         .text_size(px(layout::grid(layout::TEXT_SM)))
-                                        .map(|value| match field.value {
-                                            Some(text) if field.json => {
-                                                value.text_color(t.text).child(
-                                                    StyledText::new(text.clone()).with_highlights(
-                                                        json_highlights(
-                                                            &text,
-                                                            &cx.theme().highlight_theme,
-                                                        ),
-                                                    ),
-                                                )
-                                            }
-                                            Some(text) if field.unparsed => {
-                                                value.text_color(t.text_muted).child(text)
-                                            }
-                                            Some(text) => value.text_color(t.text).child(text),
-                                            None if field.missing => value,
-                                            // Italic so a NULL cannot be read
-                                            // as the four-letter string.
-                                            None => value.text_color(t.text_faint).italic().child(
-                                                match field.edit {
-                                                    Some(NewValue::Default) => {
-                                                        result_grid::DEFAULT_LABEL
-                                                    }
-                                                    _ => result_grid::NULL_LABEL,
+                                        // Off the grid, as in `render_messages`: the grid
+                                        // would take ⌘C for a copy of its own cell before
+                                        // `Root` copies the selection.
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(
+                                                |workspace, _: &MouseDownEvent, window, cx| {
+                                                    workspace.focus.focus(window, cx)
                                                 },
                                             ),
+                                        )
+                                        .map(|value| {
+                                            // Selectable, so part of a value can be copied and
+                                            // not only the whole of it; keyed by tab and row as
+                                            // well, so a selection does not carry over to the
+                                            // next row or to the same cell of another tab.
+                                            let id = SharedString::from(format!(
+                                                "row-value-{scope}-{row_ix}-{col_ix}"
+                                            ));
+                                            // Drawn order, so a selection over several fields
+                                            // is copied top to bottom.
+                                            let order = ix as u64;
+                                            match field.value {
+                                                Some(text) if field.json => {
+                                                    let highlights = json_highlights(
+                                                        &text,
+                                                        &cx.theme().highlight_theme,
+                                                    );
+                                                    value.text_color(t.text).child(
+                                                        SelectableStyledText::new(
+                                                            id, text, highlights,
+                                                        )
+                                                        .document_order(order),
+                                                    )
+                                                }
+                                                Some(text) if field.unparsed => {
+                                                    value.text_color(t.text_muted).child(
+                                                        SelectableStyledText::new(
+                                                            id,
+                                                            text,
+                                                            Vec::new(),
+                                                        )
+                                                        .document_order(order),
+                                                    )
+                                                }
+                                                Some(text) => value.text_color(t.text).child(
+                                                    SelectableStyledText::new(id, text, Vec::new())
+                                                        .document_order(order),
+                                                ),
+                                                None if field.missing => value,
+                                                // Italic so a NULL cannot be read
+                                                // as the four-letter string.
+                                                None => value
+                                                    .text_color(t.text_faint)
+                                                    .italic()
+                                                    .child(match field.edit {
+                                                        Some(NewValue::Default) => {
+                                                            result_grid::DEFAULT_LABEL
+                                                        }
+                                                        _ => result_grid::NULL_LABEL,
+                                                    }),
+                                            }
                                         }),
                                 ),
                             })
@@ -2722,6 +3591,7 @@ fn preview_tab(
     let t = *theme(cx);
     div()
         .id(label)
+        .debug_selector(move || label.into())
         .flex()
         .items_center()
         .gap(px(layout::SPACE_XS))
@@ -2909,7 +3779,7 @@ fn render_structure(
         let grid = grid.clone();
         move |cx: &mut App| {
             if let Some(text) = grid.read(cx).delegate().selection_text() {
-                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                copy_to_clipboard(ClipboardItem::new_string(text), cx);
             }
         }
     };
@@ -3275,6 +4145,9 @@ pub(crate) fn render_edit_mode(
     profile: &Profile,
     cx: &mut Context<Workspace>,
 ) -> Option<AnyElement> {
+    if !profile.session.shows_table(cx) {
+        return None;
+    }
     let t = *theme(cx);
     let target = profile.config.target();
     view_edit_mode(profile).map(|mode| {
@@ -3411,9 +4284,10 @@ pub(crate) fn render_transaction(
 
 /// The tab strip. It sits directly above the tab's surface and starts where the
 /// editor's text does, so a tab labels the surface under it rather than the
-/// window: the active one is lifted to the editor's tone, the rest are names
-/// that reveal a wash on hover. No boxes, no hairlines — tone carries the
-/// state.
+/// window. No tab has a fill: every toggle under the strip is a pill, and a
+/// tab drawn as one more pill would read as one more toggle. The tab in front
+/// is its name at full ink over a rail on the strip's hairline; the rest are
+/// muted names that show a faint rail under the pointer.
 fn render_tab_strip(
     front: &Profile,
     profiles: &[Profile],
@@ -3428,35 +4302,66 @@ fn render_tab_strip(
     let session = &front.session;
     let runnable = session.editor(session.active).is_some();
     let complex = mode == ViewMode::Complex;
+    let code = fonts(cx).editor.clone();
 
-    let chip = |active: bool, tint: Option<ConnectionColor>| {
+    // Full height, so the rail at its foot lands on the strip's hairline.
+    // Bounded both ways and the name ellipsized, so a chip's width does not
+    // follow its name and the strip stops jumping as tabs open and close.
+    let chip = |active: bool, group: &str| {
         div()
-            .h(px(layout::chrome(layout::TAB_CHIP_HEIGHT)))
+            .group(SharedString::from(group.to_string()))
+            .relative()
+            .h_full()
+            .min_w(px(layout::chrome(layout::TAB_MIN_WIDTH)))
+            .max_w(px(layout::chrome(layout::TAB_MAX_WIDTH)))
             .flex()
             .flex_shrink_0()
             .items_center()
             .gap(px(layout::SPACE_XS))
-            .rounded(px(layout::RADIUS_CONTROL))
-            .map(|tab| {
-                if active {
-                    // The band's own flattening, as its legibility test reads
-                    // it: `t.text` over this stays above the floor in every
-                    // theme (`a_tinted_tab_chip_reads_in_every_theme`).
-                    let ground = tint.map_or(t.panel, |color| color.band(t).flatten(t.panel));
-                    tab.bg(ground).text_color(t.text)
-                } else {
-                    tab.text_color(t.text_muted)
-                        .hover(|style| style.bg(t.element_hover))
-                }
+            .pl(px(layout::SPACE_SM))
+            .pr(px(layout::SPACE_XS))
+            .map(|tab| match active {
+                true => tab.text_color(t.text),
+                false => tab
+                    .text_color(t.text_muted)
+                    .hover(|style| style.text_color(t.text)),
             })
+    };
+    // Colour marks the one tab that matters: behind it, every icon is the
+    // muted ink of its name, unless its connection is coloured.
+    let tab_icon = |active: bool, path: &'static str| -> AnyElement {
+        match active {
+            true => row_icon(t, path).into_any_element(),
+            false => icon(path)
+                .size(px(layout::chrome(layout::ICON_SIZE)))
+                .text_color(t.text_muted)
+                .into_any_element(),
+        }
     };
     let name_label = |name: String| {
         div()
-            .max_w(px(180.))
+            // Gives way to the connection after it, whose width is capped so
+            // the name keeps most of a crowded chip: it should still say
+            // which table it is, and the label whose.
+            .min_w_0()
+            .max_w(px(layout::chrome(layout::TAB_NAME_MAX_WIDTH)))
             .overflow_hidden()
             .text_ellipsis()
             .whitespace_nowrap()
             .child(name)
+    };
+    // The close button sits in front always, behind only under the pointer.
+    // An unsaved file's dot holds the slot until the pointer comes for it.
+    let close_slot = |shown: bool, group: &str| {
+        div()
+            .flex_shrink_0()
+            // At the chip's right edge however short the name, so a chip held
+            // at its minimum width keeps its button where the others do.
+            .ml_auto()
+            .when(!shown, |slot| slot.opacity(0.))
+            .group_hover(SharedString::from(group.to_string()), |style| {
+                style.opacity(1.)
+            })
     };
     // The connection a tab runs on and the database it is bound to, after its
     // name. A chip of another connection is the only way to tell whose tab it
@@ -3469,7 +4374,8 @@ fn render_tab_strip(
                     let name = chip_selector("context", &profile.id, tab);
                     move || name
                 })
-                .max_w(px(160.))
+                .flex_shrink_0()
+                .max_w(px(layout::chrome(layout::TAB_CONTEXT_MAX_WIDTH)))
                 .overflow_hidden()
                 .text_ellipsis()
                 .whitespace_nowrap()
@@ -3480,20 +4386,52 @@ fn render_tab_strip(
         )
     };
     // A coloured connection's chips wear its colour, as its titlebar and its
-    // sidebar row do, while the setting that colours them is on. A bar in the
-    // swatch on every chip; the front chip's ground is the band (see `chip`).
+    // sidebar row do, while the setting that colours them is on: the rail in
+    // front is in the connection's ink rather than the accent, and every one
+    // of its chips draws its icon in that ink, since in complex mode the
+    // strip mixes connections and the colour is the one way to tell them
+    // apart at a glance. The icon rather than a mark of its own: a dot reads
+    // as the unsaved file's, and a faint rail under every tab as a row of
+    // half-selected tabs.
     let tint_of = |profile: &Profile| profile.color.filter(|_| complex && color_titlebar);
-    let tint_bar = |color: ConnectionColor, profile: &Profile, tab: Tab| {
+    let tinted_icon = |color: ConnectionColor, profile: &Profile, tab: Tab, path: &'static str| {
         div()
             .debug_selector({
                 let name = chip_selector("tint", &profile.id, tab);
                 move || name
             })
-            .w(px(2.))
-            .h(px(layout::chrome(layout::TAB_CHIP_HEIGHT) * 0.6))
+            .flex()
             .flex_shrink_0()
+            .child(
+                icon(path)
+                    .size(px(layout::chrome(layout::ICON_SIZE)))
+                    .text_color(color.ink(t)),
+            )
+            .into_any_element()
+    };
+    let rail = |active: bool, tint: Option<ConnectionColor>, group: &str| {
+        // `a_tab_rail_reads_in_every_theme` holds the rail in front against
+        // the chrome under it.
+        let (rest, hover) = match active {
+            true => (
+                tint.map_or(t.tab_rail(), |color| color.ink(t)).alpha(1.),
+                None,
+            ),
+            false => (t.text.alpha(0.), Some(t.text.alpha(0.2))),
+        };
+        div()
+            .absolute()
+            .bottom_0()
+            .left(px(layout::SPACE_XS))
+            .right(px(layout::SPACE_XS))
+            .h(px(2.))
             .rounded_full()
-            .bg(color.swatch())
+            .bg(rest)
+            .when_some(hover, |rail, hover| {
+                rail.group_hover(SharedString::from(group.to_string()), move |style| {
+                    style.bg(hover)
+                })
+            })
     };
 
     // Middle-click closes the tab, as it does in every browser and editor,
@@ -3541,7 +4479,9 @@ fn render_tab_strip(
             .left(px(offset))
             // Lifted: a chip with no fill of its own would be a name sliding
             // over the names it passes.
-            .when(held, |chip| chip.bg(t.overlay))
+            .when(held, |chip| {
+                chip.bg(t.overlay).rounded(px(layout::RADIUS_CONTROL))
+            })
             .on_drag(DragTab, move |_, _, window, cx| {
                 let pointer = f32::from(window.mouse_position().x);
                 _ = begin.update(cx, |workspace, cx| {
@@ -3583,7 +4523,11 @@ fn render_tab_strip(
         // The chip in front is one of the connection in front only; every
         // connection keeps its own tab in front for when it comes back.
         let active_is = |tab: Tab| is_front && session.active == tab;
-        let leading = |tab: Tab| tint.map(|color| tint_bar(color, profile, tab));
+        let rail_of = |tab: Tab, group: &str| rail(active_is(tab), tint, group);
+        let icon_of = |tab: Tab, path: &'static str| match tint {
+            Some(color) => tinted_icon(color, profile, tab, path),
+            None => tab_icon(active_is(tab), path),
+        };
         let mut tabs = session
             .queries
             .iter()
@@ -3599,42 +4543,38 @@ fn render_tab_strip(
                     0 => "New Query".to_string(),
                     _ => format!("New Query {}", position + 1),
                 };
-                chip(active_is(this), tint)
+                let active = active_is(this);
+                chip(active, &group)
                     .id(SharedString::from(format!("unsaved-query-tab-{pid}-{id}")))
                     .debug_selector({
                         let name = chip_selector("", pid, this);
                         move || name
                     })
-                    .group(group.clone())
-                    .px(px(layout::SPACE_SM))
-                    .children(leading(this))
+                    .child(rail_of(this, &group))
                     // A pen, not a file: an unsaved buffer is a place to write, and
                     // the distinction is what makes the saved tabs read as files.
-                    .child(row_icon(t, icon::SCRATCH_QUERY))
-                    .child(label)
+                    .child(icon_of(this, icon::SCRATCH_QUERY))
+                    .child(name_label(label))
                     .children(context_label(profile, this))
                     .child(
-                        div()
-                            .opacity(0.)
-                            .group_hover(group, |style| style.opacity(1.))
-                            .child(
-                                icon_button(
-                                    SharedString::from(format!("close-unsaved-query-{pid}-{id}")),
-                                    icon::CLOSE,
-                                    Tone::Quiet,
-                                    Control::Inline,
-                                    t,
-                                )
-                                .tooltip("Close tab")
-                                .on_click(move |_, window, cx| {
-                                    // Or the chip underneath activates the tab
-                                    // this just closed, in the same click.
-                                    cx.stop_propagation();
-                                    _ = close_workspace.update(cx, |workspace, cx| {
-                                        workspace.close_chip(index, this, window, cx);
-                                    });
-                                }),
-                            ),
+                        close_slot(active, &group).child(
+                            icon_button(
+                                SharedString::from(format!("close-unsaved-query-{pid}-{id}")),
+                                icon::CLOSE,
+                                Tone::Quiet,
+                                Control::Inline,
+                                t,
+                            )
+                            .tooltip("Close tab")
+                            .on_click(move |_, window, cx| {
+                                // Or the chip underneath activates the tab
+                                // this just closed, in the same click.
+                                cx.stop_propagation();
+                                _ = close_workspace.update(cx, |workspace, cx| {
+                                    workspace.close_chip(index, this, window, cx);
+                                });
+                            }),
+                        ),
                     )
                     .on_click(move |_, window, cx| {
                         _ = open_workspace.update(cx, |workspace, cx| {
@@ -3654,22 +4594,21 @@ fn render_tab_strip(
             let open_workspace = workspace.clone();
             let close_workspace = workspace.clone();
             let dirty = tab.dirty;
+            let active = active_is(this);
             Some(
-                chip(active_is(this), tint)
+                chip(active, &group)
                     .id(SharedString::from(format!("file-tab-{pid}-{id}")))
                     .debug_selector({
                         let name = chip_selector("", pid, this);
                         move || name
                     })
-                    .group(group.clone())
-                    .px(px(layout::SPACE_SM))
+                    .child(rail_of(this, &group))
                     .tooltip({
                         let path = path.display().to_string();
                         move |window, cx| Tooltip::new(path.clone()).build(window, cx)
                     })
-                    .children(leading(this))
-                    .child(row_icon(
-                        t,
+                    .child(icon_of(
+                        this,
                         saved_query_icon(profile.config.engine().syntax()),
                     ))
                     .child(name_label(crate::explorer::file_label(
@@ -3686,33 +4625,30 @@ fn render_tab_strip(
                         // goes, and gives way to it under the pointer.
                         div()
                             .relative()
+                            .flex_shrink_0()
+                            .ml_auto()
                             .child(
-                                div()
-                                    .opacity(0.)
-                                    .group_hover(group.clone(), |style| style.opacity(1.))
-                                    .child(
-                                        icon_button(
-                                            SharedString::from(format!(
-                                                "close-file-tab-{pid}-{id}"
-                                            )),
-                                            icon::CLOSE,
-                                            Tone::Quiet,
-                                            Control::Inline,
-                                            t,
-                                        )
-                                        .tooltip("Close tab")
-                                        .on_click(
-                                            move |_, window, cx| {
-                                                // Or the chip underneath activates
-                                                // the tab this just closed, in the
-                                                // same click.
-                                                cx.stop_propagation();
-                                                _ = close_workspace.update(cx, |workspace, cx| {
-                                                    workspace.close_chip(index, this, window, cx);
-                                                });
-                                            },
-                                        ),
+                                close_slot(active && !dirty, &group).child(
+                                    icon_button(
+                                        SharedString::from(format!("close-file-tab-{pid}-{id}")),
+                                        icon::CLOSE,
+                                        Tone::Quiet,
+                                        Control::Inline,
+                                        t,
+                                    )
+                                    .tooltip("Close tab")
+                                    .on_click(
+                                        move |_, window, cx| {
+                                            // Or the chip underneath activates
+                                            // the tab this just closed, in the
+                                            // same click.
+                                            cx.stop_propagation();
+                                            _ = close_workspace.update(cx, |workspace, cx| {
+                                                workspace.close_chip(index, this, window, cx);
+                                            });
+                                        },
                                     ),
+                                ),
                             )
                             .when(dirty, |slot| {
                                 slot.child(
@@ -3747,17 +4683,16 @@ fn render_tab_strip(
             let group = format!("object-tab-{pid}-{id}");
             let open_workspace = workspace.clone();
             let close_workspace = workspace.clone();
-            chip(active_is(this), tint)
+            let active = active_is(this);
+            chip(active, &group)
                 .id(SharedString::from(format!("object-tab-{pid}-{id}")))
                 .debug_selector({
                     let name = chip_selector("", pid, this);
                     move || name
                 })
-                .group(group.clone())
-                .px(px(layout::SPACE_SM))
-                .children(leading(this))
-                .child(row_icon(
-                    t,
+                .child(rail_of(this, &group))
+                .child(icon_of(
+                    this,
                     match object.body {
                         ObjectBody::Structure { .. } => icon::STRUCTURE,
                         ObjectBody::Diagram { .. } => icon::DIAGRAM,
@@ -3769,12 +4704,14 @@ fn render_tab_strip(
                 // One relation can have as many tabs as it has filters (spec §6.3),
                 // so a strip that labelled them all `customers` would cost a click
                 // each to tell apart. Bounded and ellipsized: a filter can be long.
+                // Muted text in the editor's face rather than a pill: a pill in
+                // a tab would read as a control inside it. Not faint, which is
+                // under any floor in some light themes at this size.
                 .children((!object.filter().is_empty()).then(|| {
                     div()
                         .max_w(px(120.))
-                        .px(px(layout::SPACE_XS))
-                        .rounded(px(layout::RADIUS_CONTROL))
-                        .bg(t.element_active)
+                        .min_w_0()
+                        .font_family(code.clone())
                         .text_size(px(layout::chrome(layout::TEXT_XS)))
                         .text_color(t.text_muted)
                         .overflow_hidden()
@@ -3784,27 +4721,24 @@ fn render_tab_strip(
                 }))
                 .children(context_label(profile, this))
                 .child(
-                    div()
-                        .opacity(0.)
-                        .group_hover(group, |style| style.opacity(1.))
-                        .child(
-                            icon_button(
-                                SharedString::from(format!("close-object-{pid}-{id}")),
-                                icon::CLOSE,
-                                Tone::Quiet,
-                                Control::Inline,
-                                t,
-                            )
-                            .tooltip("Close tab")
-                            .on_click(move |_, window, cx| {
-                                // Or the chip underneath activates the tab
-                                // this just closed, in the same click.
-                                cx.stop_propagation();
-                                _ = close_workspace.update(cx, |workspace, cx| {
-                                    workspace.close_chip(index, this, window, cx);
-                                });
-                            }),
-                        ),
+                    close_slot(active, &group).child(
+                        icon_button(
+                            SharedString::from(format!("close-object-{pid}-{id}")),
+                            icon::CLOSE,
+                            Tone::Quiet,
+                            Control::Inline,
+                            t,
+                        )
+                        .tooltip("Close tab")
+                        .on_click(move |_, window, cx| {
+                            // Or the chip underneath activates the tab
+                            // this just closed, in the same click.
+                            cx.stop_propagation();
+                            _ = close_workspace.update(cx, |workspace, cx| {
+                                workspace.close_chip(index, this, window, cx);
+                            });
+                        }),
+                    ),
                 )
                 .on_click(move |_, window, cx| {
                     _ = open_workspace.update(cx, |workspace, cx| {
@@ -3845,6 +4779,7 @@ fn render_tab_strip(
     let new_workspace = workspace.clone();
 
     div()
+        .relative()
         .h(px(layout::chrome(layout::TAB_HEIGHT)))
         .w_full()
         .flex_shrink_0()
@@ -3853,18 +4788,28 @@ fn render_tab_strip(
         .gap(px(layout::SPACE_SM))
         .px(px(layout::SPACE_SM))
         // Between the tabs and whatever is under them: the editor, the
-        // filters, or the Structure bar.
-        .border_b_1()
-        .border_color(t.border)
+        // filters, or the Structure bar. Drawn under the tabs rather than as
+        // the strip's border, which the scrolling tabs would be clipped above,
+        // so the rail in front can lie over it.
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom_0()
+                .h(px(1.))
+                .bg(t.border),
+        )
         .text_size(px(layout::chrome(layout::TEXT_SM)))
         .child(
             div()
                 .id("query-tabs-scroll")
                 .flex_1()
                 .min_w_0()
+                .h_full()
                 .flex()
                 .items_center()
-                .gap(px(layout::SPACE_SM))
+                .gap(px(layout::SPACE_XS / 2.))
                 .overflow_x_scroll()
                 .smooth_scroll(&smooth("tab-strip", cx))
                 .on_drag_move::<DragTab>({
@@ -3997,6 +4942,7 @@ fn render_query_toolbar(
         .text_size(px(layout::chrome(layout::TEXT_SM)))
         .children(results_toggle)
         .children(plan_toggle)
+        .children(result_view_tabs(session, cx))
         .child(div().flex_1())
         .children(new_row)
         .children(session.active_query_tab().map(|_| {
@@ -4075,6 +5021,7 @@ fn render_query_toolbar(
 fn relation_controls(
     structure: bool,
     takes_inserts: bool,
+    key_tree: Option<(bool, Option<&Entity<InputState>>)>,
     cx: &mut Context<Workspace>,
 ) -> impl IntoElement {
     let t = *theme(cx);
@@ -4083,6 +5030,33 @@ fn relation_controls(
         .flex()
         .items_center()
         .gap(px(layout::SPACE_SM))
+        .when_some(key_tree, |row, (tree_enabled, delimiter_input)| {
+            row.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(layout::SPACE_XS))
+                    .child(preview_tab(
+                        "Flat",
+                        icon::TABLE,
+                        !tree_enabled,
+                        Command::ToggleKeyTree(false),
+                        cx,
+                    ))
+                    .child(preview_tab(
+                        "Tree",
+                        icon::FOLDER,
+                        tree_enabled,
+                        Command::ToggleKeyTree(true),
+                        cx,
+                    ))
+                    .when(tree_enabled, |row| {
+                        row.when_some(delimiter_input, |row, input| {
+                            row.child(div().w(px(44.0)).child(Input::new(input).small()))
+                        })
+                    }),
+            )
+        })
         .child(
             div()
                 .flex()
@@ -4103,6 +5077,298 @@ fn relation_controls(
                 )),
         )
         .children(takes_inserts.then(|| insert_button("new-row", "Insert".into(), t)))
+}
+
+fn render_key_tree(
+    tab_id: u64,
+    results: &Entity<TableState<ResultGrid>>,
+    query: &QueryState,
+    key_tree: &crate::key_tree::KeyTreeState,
+    focus: &gpui::FocusHandle,
+    scope: &str,
+    cx: &mut Context<Workspace>,
+) -> AnyElement {
+    let t = *theme(cx);
+    let grid_font = fonts(cx).grid.clone();
+    let Some(tree) = &key_tree.tree else {
+        return div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .key_context("DataTable")
+            .track_focus(focus)
+            .child(
+                div()
+                    .text_size(px(layout::chrome(layout::TEXT_SM)))
+                    .text_color(t.text_muted)
+                    .child(match query {
+                        QueryState::Running { .. } => "Loading keys…",
+                        _ => "No keys to display.",
+                    }),
+            )
+            .into_any_element();
+    };
+
+    if key_tree.visible.is_empty() {
+        return div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .key_context("DataTable")
+            .track_focus(focus)
+            .child(
+                div()
+                    .text_size(px(layout::chrome(layout::TEXT_SM)))
+                    .text_color(t.text_muted)
+                    .child("No keys to display."),
+            )
+            .into_any_element();
+    }
+
+    let visible = key_tree.visible.clone();
+    let tree = tree.clone();
+    let rows_id = key_tree.rows_id;
+    // One answer for drawing the ring and for every key that moves or acts on
+    // it: the tree's own cursor once it has been reached, else the key the
+    // grid shows. A folder has no row of its own, so the fallback never names
+    // one.
+    let ring = key_tree.ring(results.read(cx).delegate().current_row());
+    let scroll = key_tree.scroll.clone();
+    let results_entity = results.clone();
+    let workspace = cx.entity().clone();
+    let count = visible.len();
+
+    div()
+        .size_full()
+        // The tree's own handle: Tree mode unmounts the grid, and borrowing
+        // its handle would leave the grid's own actions on the dispatch path
+        // for keys meant for the list.
+        .key_context("DataTable")
+        .track_focus(focus)
+        .on_action({
+            let workspace = workspace.clone();
+            move |_: &SelectDown, _, cx: &mut gpui::App| {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.step_key_tree(tab_id, rows_id, 1, cx)
+                });
+            }
+        })
+        .on_action({
+            let workspace = workspace.clone();
+            move |_: &SelectUp, _, cx: &mut gpui::App| {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.step_key_tree(tab_id, rows_id, -1, cx)
+                });
+            }
+        })
+        .on_action({
+            let workspace = workspace.clone();
+            move |_: &SelectNextColumn, _, cx: &mut gpui::App| {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.activate_key_tree(tab_id, rows_id, Some(true), None, cx)
+                });
+            }
+        })
+        .on_action({
+            let workspace = workspace.clone();
+            move |_: &SelectPrevColumn, _, cx: &mut gpui::App| {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.activate_key_tree(tab_id, rows_id, Some(false), None, cx)
+                });
+            }
+        })
+        .on_action({
+            let workspace = workspace.clone();
+            move |_: &crate::actions::EditCell, window: &mut Window, cx: &mut gpui::App| {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.activate_key_tree(tab_id, rows_id, None, Some(window), cx)
+                });
+            }
+        })
+        .relative()
+        .child(
+            // Per tab, so each keeps its own scroll position.
+            gpui::uniform_list(
+                format!("redis-key-tree:{scope}"),
+                count,
+                move |range, _window, cx| {
+                    let grid = results_entity.read(cx).delegate();
+                    let type_col = grid.column_named("type");
+                    let ttl_col = grid.column_named("ttl");
+                    range
+                        .map(|ix| {
+                            let row = visible[ix];
+                            let is_ringed = ring == Some(ix);
+                            let indent = px((row.depth as f32) * 16.0 + 8.0);
+                            match tree.node(row.node_index) {
+                                Some(crate::key_tree::KeyNode::Folder {
+                                    prefix,
+                                    segment,
+                                    key_count,
+                                    ..
+                                }) => {
+                                    let prefix = prefix.clone();
+                                    let placeholder = segment.is_empty();
+                                    let label = crate::key_tree::segment_label(segment);
+                                    let chevron = if row.is_expanded {
+                                        icon::CHEVRON_DOWN
+                                    } else {
+                                        icon::CHEVRON_RIGHT
+                                    };
+                                    div()
+                                        .id(("key-tree-folder", ix))
+                                        .h(px(26.0))
+                                        .pl(indent)
+                                        .pr(px(layout::SPACE_SM))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(layout::SPACE_XS))
+                                        .when(is_ringed, |el| el.bg(t.selection))
+                                        .hover(|el| el.bg(t.element_hover))
+                                        .cursor_pointer()
+                                        .on_click({
+                                            let workspace = workspace.clone();
+                                            move |_, _, cx| {
+                                                let prefix = prefix.clone();
+                                                workspace.update(cx, |workspace, cx| {
+                                                    workspace
+                                                        .toggle_key_tree_folder(tab_id, prefix, cx);
+                                                });
+                                            }
+                                        })
+                                        .child(
+                                            icon(chevron)
+                                                .size(px(layout::chrome(layout::ICON_SIZE)))
+                                                .text_color(t.text_muted),
+                                        )
+                                        .child(
+                                            icon(icon::FOLDER)
+                                                .size(px(layout::chrome(layout::ICON_SIZE)))
+                                                .text_color(t.text_muted),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .font_family(grid_font.clone())
+                                                .text_size(px(layout::chrome(layout::TEXT_SM)))
+                                                .text_color(t.text)
+                                                // A real segment spelled `(empty)`
+                                                // keeps the text, not the styling.
+                                                .when(placeholder, |el| {
+                                                    el.italic().text_color(t.text_muted)
+                                                })
+                                                .child(label),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(layout::chrome(layout::TEXT_XS)))
+                                                .text_color(t.text_muted)
+                                                .child(key_count.to_string()),
+                                        )
+                                        .into_any_element()
+                                }
+                                Some(crate::key_tree::KeyNode::Key {
+                                    segment, row_index, ..
+                                }) => {
+                                    let row_index = *row_index;
+                                    let placeholder = segment.is_empty();
+                                    let label = crate::key_tree::segment_label(segment);
+                                    let kind = type_col
+                                        .and_then(|c| grid.cell(row_index, c))
+                                        .unwrap_or_default()
+                                        .to_string();
+                                    let ttl = ttl_col
+                                        .and_then(|c| grid.cell(row_index, c))
+                                        .filter(|v| !v.is_empty() && *v != "-1")
+                                        .map(str::to_string);
+                                    div()
+                                        .id(("key-tree-leaf", ix))
+                                        .h(px(26.0))
+                                        .pl(indent + px(16.0))
+                                        .pr(px(layout::SPACE_SM))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(layout::SPACE_XS))
+                                        .when(is_ringed, |el| el.bg(t.selection))
+                                        .hover(|el| el.bg(t.element_hover))
+                                        .cursor_pointer()
+                                        .on_click({
+                                            let workspace = workspace.clone();
+                                            move |event: &ClickEvent, window, cx| {
+                                                let clicks = event.click_count();
+                                                workspace.update(cx, |workspace, cx| {
+                                                    if clicks >= 2 {
+                                                        workspace.open_key_tree_row(
+                                                            tab_id, rows_id, row_index, window, cx,
+                                                        );
+                                                    } else {
+                                                        workspace.select_key_tree_row(
+                                                            tab_id, rows_id, row_index, cx,
+                                                        );
+                                                    }
+                                                });
+                                            }
+                                        })
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .font_family(grid_font.clone())
+                                                .text_size(px(layout::chrome(layout::TEXT_SM)))
+                                                .text_color(t.text)
+                                                .when(placeholder, |el| {
+                                                    el.italic().text_color(t.text_muted)
+                                                })
+                                                .child(label),
+                                        )
+                                        .when_some(ttl, |el, ttl| {
+                                            el.child(
+                                                div()
+                                                    .text_size(px(layout::chrome(layout::TEXT_XS)))
+                                                    .text_color(t.text_muted)
+                                                    .child(format!("TTL {ttl}")),
+                                            )
+                                        })
+                                        .when(!kind.is_empty(), |el| {
+                                            el.child(
+                                                div()
+                                                    .text_size(px(layout::chrome(layout::TEXT_XS)))
+                                                    .text_color(t.text_muted)
+                                                    .child(kind),
+                                            )
+                                        })
+                                        .into_any_element()
+                                }
+                                None => div().h(px(26.0)).into_any_element(),
+                            }
+                        })
+                        .collect()
+                },
+            )
+            // The tab's own handle, so leaving it and coming back finds the
+            // list where it was left.
+            .track_scroll(&scroll)
+            .size_full()
+            // Flat draws a bar over its rows; without one a tree taller than
+            // the pane said nothing about the keys below. Its gutter is
+            // reserved so the labels do not sit under the bar.
+            .pr(Scrollbar::width()),
+        )
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .right_0()
+                .bottom_0()
+                .w(Scrollbar::width())
+                .child(Scrollbar::vertical(&scroll).viewport_from_layout()),
+        )
+        .into_any_element()
 }
 
 /// A table's neighbourhood in its schema's diagram, where the profile draws
@@ -4195,11 +5461,123 @@ mod tests {
     use super::*;
 
     #[test]
+    fn copy_json_clicks_on_one_result_share_a_write_and_the_latest_click_lands() {
+        let id = |n: u64| gpui::EntityId::from(n);
+        let window = gpui::WindowId::from(1u64);
+        let result = |n, revision| (window, id(n), (0, revision));
+        let mut copy = JsonCopy::default();
+        let first = copy.ask(result(1, 0)).unwrap();
+        assert_eq!(copy.ask(result(1, 0)), None);
+        // Another pane, then the first pane's newer revision, each replace it.
+        let other = copy.ask(result(2, 0)).unwrap();
+        let newer = copy.ask(result(1, 1)).unwrap();
+        assert!(!copy.finish(first) && !copy.finish(other));
+        assert!(copy.finish(newer));
+        // Landed, the same result can be asked for again.
+        assert!(!copy.finish(newer));
+        let pending = copy.ask(result(1, 1)).unwrap();
+        copy.next_click();
+        assert_ne!(copy.clicks.load(Ordering::Relaxed), pending);
+        assert!(!copy.finish(pending));
+        assert!(copy.ask(result(1, 1)).is_some());
+    }
+
+    #[gpui::test]
+    fn copying_from_another_view_supersedes_a_pending_json_array(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let result = (
+                gpui::WindowId::from(1u64),
+                gpui::EntityId::from(1u64),
+                (0, 0),
+            );
+            let earlier = copy_when_ready(cx);
+            let click = cx.global_mut::<JsonCopy>().ask(result).unwrap();
+            assert!(!earlier("old DDL".into(), cx));
+            assert!(cx.global_mut::<JsonCopy>().finish(click));
+
+            let click = cx.global_mut::<JsonCopy>().ask(result).unwrap();
+            let later = copy_when_ready(cx);
+            assert!(!cx.global_mut::<JsonCopy>().finish(click));
+            assert!(later("new DDL".into(), cx));
+
+            let pending = copy_when_ready(cx);
+            copy_to_clipboard(ClipboardItem::new_string("title".into()), cx);
+            assert!(!pending("import".into(), cx));
+            assert_eq!(
+                cx.read_from_clipboard().unwrap().text().as_deref(),
+                Some("title")
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn pending_json_copy_stays_cancelled_when_its_window_returns(cx: &mut TestAppContext) {
+        let observe = |window: &mut Window, cx: &mut Context<gpui::EmptyView>| {
+            cx.observe_window_activation(window, |_, window, cx| {
+                cancel_json_copy_on_deactivation(window, cx);
+            })
+            .detach();
+            gpui::EmptyView
+        };
+        let owner = cx.add_window(observe);
+        let other = cx.add_window(observe);
+        other
+            .update(cx, |_, window, _| window.activate_window())
+            .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| assert_eq!(other.is_active(cx), Some(true)));
+
+        let result = (owner.window_id(), gpui::EntityId::from(1u64), (0, 0));
+        let ask = |cx: &mut App| cx.default_global::<JsonCopy>().ask(result).unwrap();
+        // The new front window can receive the click before the old window's
+        // deactivation callback runs.
+        let foreground = owner
+            .update(cx, |_, window, cx| {
+                window.activate_window();
+                ask(cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert_eq!(other.is_active(cx), Some(false));
+            assert_eq!(owner.is_active(cx), Some(true));
+            assert!(cx.global_mut::<JsonCopy>().finish(foreground));
+        });
+
+        // Leave the next request pending until after a round trip to another window.
+        let pending = cx.update(ask);
+        other
+            .update(cx, |_, window, _| window.activate_window())
+            .unwrap();
+        cx.run_until_parked();
+        owner
+            .update(cx, |_, window, _| window.activate_window())
+            .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert_eq!(owner.is_active(cx), Some(true));
+            assert!(!cx.global_mut::<JsonCopy>().finish(pending));
+            let retry = ask(cx);
+            assert!(cx.global_mut::<JsonCopy>().finish(retry));
+        });
+    }
+
+    #[test]
     fn the_button_over_staged_edits_names_what_it_does_in_each_mode() {
         assert_eq!(apply_label(Some(EditMode::Row)), "Save row");
         assert_eq!(apply_label(Some(EditMode::Draft)), "Apply edits");
         assert_eq!(apply_label(Some(EditMode::Classic)), "Apply edits");
         assert_eq!(apply_label(None), "Apply edits");
+    }
+
+    #[test]
+    fn a_parallel_chip_for_the_largest_worker_count_counts_the_leader_without_overflow() {
+        assert_eq!(
+            parallel_tooltip(u32::MAX),
+            "Times below are per-worker averages over 4294967296 participants: \
+             4294967295 workers and the leader"
+        );
+        assert!(parallel_tooltip(2).contains("over 3 participants: 2 workers"));
     }
 
     struct CompletionEditors {
@@ -4345,5 +5723,74 @@ mod tests {
             assert_eq!(editor.read(cx).value(), "customer_name");
             assert_eq!(submissions.get(), 1);
         });
+    }
+
+    fn missed(direction: Direction, factor: f64) -> Misestimate {
+        Misestimate {
+            factor,
+            direction,
+            tier: Tier::of_misestimate(factor).expect("a factor of ten or more has a tier"),
+        }
+    }
+
+    #[test]
+    fn a_misestimate_reads_as_an_arrow_and_a_grouped_factor() {
+        for (direction, factor, text) in [
+            (Direction::Under, 340.0, "↓ ×340"),
+            (Direction::Over, 12.0, "↑ ×12"),
+            (Direction::Under, 1234.4, "↓ ×1,234"),
+            (Direction::Over, 10.0, "↑ ×10"),
+            // Warm: the band a rounding helper printed as `×100`.
+            (Direction::Under, 99.6, "↓ ×99"),
+            (Direction::Under, 99.99, "↓ ×99"),
+            (Direction::Under, 100.0, "↓ ×100"),
+            // Hot through exactly 1000, Danger only above it.
+            (Direction::Over, 1000.0, "↑ ×1,000"),
+            (Direction::Under, 1000.3, "↓ ×1,001"),
+            (Direction::Under, 1000.49, "↓ ×1,001"),
+        ] {
+            assert_eq!(
+                misestimate_text(&missed(direction, factor)),
+                text,
+                "{factor}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_printed_factor_never_crosses_its_tier_boundary() {
+        let above_a_thousand = f64::from_bits(1000.0f64.to_bits() + 1);
+        let sweep = (1000..=200_000).map(|i| i as f64 / 100.0);
+        for factor in sweep.chain([above_a_thousand]) {
+            let miss = missed(Direction::Under, factor);
+            let digits: String = misestimate_text(&miss)
+                .chars()
+                .filter(char::is_ascii_digit)
+                .collect();
+            let printed: u64 = digits.parse().expect("the chip prints a whole number");
+            assert_eq!(
+                Tier::of_misestimate(printed as f64),
+                Some(miss.tier),
+                "{factor} printed as {printed}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_long_summary_value_is_clipped_to_forty_characters_and_a_short_one_is_not() {
+        let long = "Functions: 12 · Options: Inlining false, Optimization false, Expressions true";
+        let clipped = clip_summary(long).expect("longer than forty characters");
+        assert_eq!(clipped.chars().count(), 41);
+        assert!(clipped.ends_with('…'));
+        assert!(long.starts_with(&clipped[..clipped.len() - '…'.len_utf8()]));
+
+        let exactly_forty = "x".repeat(40);
+        assert_eq!(clip_summary(&exactly_forty), None);
+        assert_eq!(clip_summary("0.123 ms"), None);
+        // Multi-byte characters are counted, not their bytes.
+        assert_eq!(
+            clip_summary(&"é".repeat(41)),
+            Some(format!("{}…", "é".repeat(40)))
+        );
     }
 }

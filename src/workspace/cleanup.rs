@@ -178,7 +178,7 @@ impl Workspace {
             .child(div().flex().flex_wrap().items_center().gap(px(layout::SPACE_SM))
                 .children(result.session.clone().map(|session| cleanup_button(("cleanup-copy", id), "Copy session ID", true, t)
                     .debug_selector(|| "cleanup-copy-0".into())
-                    .on_click(cx.listener(move |_, _, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(session.clone()))))))
+                    .on_click(cx.listener(move |_, _, _, cx| views::copy_to_clipboard(ClipboardItem::new_string(session.clone()), cx)))))
                 .child(cleanup_button(("cleanup-retry", id), "Retry", record.can_retry, t)
                     .debug_selector(|| "cleanup-retry".into())
                     .on_click(cx.listener(move |workspace, _, _, cx| { workspace.cleanup.retry(id); cx.notify(); })))

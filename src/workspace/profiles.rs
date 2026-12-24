@@ -8,7 +8,7 @@ use gpui_component::menu::PopupMenuItem;
 use gpui_component::tree::{TreeEvent, TreeState};
 
 use crate::connection_form::{
-    ConnectionTest, Reported, duplicate_profile_name, keep_schema, name_is_automatic,
+    ConnectionTest, Reported, SecretField, duplicate_profile_name, keep_schema, name_is_automatic,
     wants_saved_proxy_password,
 };
 use crate::db::{
@@ -199,6 +199,20 @@ fn catalog_survives_switch(
         && catalog.schemas.iter().any(|schema| schema.name == moved_to)
 }
 
+/// The mode a stored profile is loaded in. No mode at all is a profile written
+/// before modes existed, and Read-write is what it has always been connecting
+/// as. A slug this build cannot read was written by a build that has a mode
+/// this one does not, and it fails closed to Read-only: whatever it named, it
+/// was not a licence this build can vouch for, and the badge says Read-only
+/// where the user can see it and raise it in one click. Either way the profile
+/// loads -- the alternative was every connection in the file becoming
+/// unreadable at once.
+pub(super) fn stored_mode(stored: &store::StoredProfile) -> Mode {
+    stored.mode.as_deref().map_or(Mode::default(), |slug| {
+        Mode::from_slug(slug).unwrap_or(Mode::ReadOnly)
+    })
+}
+
 /// Why a connection save that reconnects is refused.
 const TRANSACTION_BLOCKS_SAVE: &str = "A transaction is open on this connection, and saving \
      reconnects it, which would roll it back. Commit or roll it back first.";
@@ -211,16 +225,42 @@ impl Workspace {
     /// Whether nothing failed, which includes a save [`Self::save_profiles`]
     /// skipped on purpose; a failure is noted.
     pub(crate) fn remember_profiles(&mut self, cx: &mut Context<Self>) -> bool {
-        match self.save_profiles(cx) {
-            Ok(()) => {
-                self.profiles_unsaved = false;
-                true
-            }
+        match self.remember_profiles_or_fail(cx) {
+            Ok(()) => true,
             Err(message) => {
                 self.note(message, cx);
                 false
             }
         }
+    }
+
+    /// [`Self::remember_profiles`] for a caller that must know the file holds
+    /// what it saved before it goes on, and says the failure itself.
+    pub(crate) fn remember_profiles_or_fail(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        self.remember_profiles_after(|_| Ok(()), cx)
+    }
+
+    /// [`Self::remember_profiles_or_fail`] for a change that is made against
+    /// what the file holds now: `change` runs under the lock, once the file's
+    /// choices are taken on and before the write, and its refusal leaves the
+    /// file as it is.
+    pub(crate) fn remember_profiles_after(
+        &mut self,
+        change: impl FnOnce(&mut Self) -> Result<(), String>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        // One read of the file under the lock: the flags it holds are the ones
+        // written, and the calls of every profile it hid are rejected, so no
+        // hide is written without its sweep.
+        let _held = store::lock_profiles()?;
+        self.adopt_saved_visibility(cx);
+        change(self)?;
+        self.write_profiles(cx)?;
+        self.profiles_unsaved = false;
+        Ok(())
     }
 
     /// [`Self::remember_profiles`] once things have been still for a moment,
@@ -243,7 +283,20 @@ impl Workspace {
     /// Writes `profiles.toml` from what this session holds, as
     /// [`Self::remember_profiles`] does, for a caller with nowhere to say
     /// that it failed.
-    pub(crate) fn save_profiles(&self, cx: &App) -> Result<(), String> {
+    pub(crate) fn save_profiles(&mut self, cx: &App) -> Result<(), String> {
+        // A quit has no call left to reject, since the bridge goes with the
+        // window, but it must still not write a stale flag over another
+        // window's choice.
+        let _held = store::lock_profiles()?;
+        self.read_saved_visibility();
+        self.write_profiles(cx)
+    }
+
+    /// The write both saves end in, with the visibility flags as the caller
+    /// last read them. This window's own pending choices, of visibility and of
+    /// access, are let go only once the file holds them: a failed write
+    /// leaves them for the next save to retry, so a hide is never lost to it.
+    fn write_profiles(&mut self, cx: &App) -> Result<(), String> {
         // The file we could not read at startup is still the user's, and what
         // this session holds is not what they have -- so it must not flatten
         // it. The notice said nothing would be saved.
@@ -253,9 +306,20 @@ impl Workspace {
         let profiles = self
             .profiles
             .iter()
-            .map(|profile| profile.stored(cx))
+            .map(|profile| {
+                let mut stored = profile.stored(cx);
+                // A mode set in another window stands until this one sets its
+                // own: see `AgentState::saved_modes`.
+                if !self.agent.mode_choices.contains(&profile.id)
+                    && let Some(saved) = self.agent.saved_modes.get(&profile.id)
+                {
+                    stored.mode = Some(saved.slug().to_string());
+                }
+                stored
+            })
             .collect::<Vec<_>>();
         let active = self.profile().map(|profile| profile.id.clone());
+        let agent_access = self.agent_access_to_save();
         let picked = fonts(cx);
         let fonts = store::StoredFonts {
             chrome: Some(picked.chrome.to_string()),
@@ -270,6 +334,7 @@ impl Workspace {
                     .name
                     .to_string(),
             ),
+            match_system_colors: self.matches_system_colors().then_some(true),
             match_system_appearance: Some(self.settings.match_system_appearance),
             light_theme: Some(self.settings.light_theme.clone()),
             dark_theme: Some(self.settings.dark_theme.clone()),
@@ -297,10 +362,17 @@ impl Workspace {
                 .filter(|dismissed| *dismissed),
             edit_mode: (self.settings.edit_mode != EditMode::default())
                 .then(|| self.settings.edit_mode.slug().into()),
+            map_tiles: Some(self.tiles.read(cx).consent())
+                .filter(|consent| *consent != crate::map::tiles::MapTiles::default())
+                .map(|consent| consent.slug().into()),
             files_order: (self.settings.files_order != explorer::FilesOrder::default())
                 .then(|| self.settings.files_order.slug().into()),
+            ai_features: Some(self.settings.ai_features).filter(|on| *on),
+            agent_access,
             custom_keybindings: Some(self.settings.custom_keybindings.clone()),
             theme_opacity: Some(self.settings.theme_opacity.clone()),
+            csv_export: stored_csv_export(&self.settings.csv_export),
+            agent_policy: self.settings.agent_policy.to_stored(),
         };
         store::save_profiles(&store::ProfileList {
             profiles,
@@ -309,7 +381,14 @@ impl Workspace {
             settings: Some(settings),
             projects: self.projects.clone(),
             unavailable: self.unavailable.clone(),
-        })
+        })?;
+        self.agent.visibility_choices.clear();
+        self.agent.access_choice = None;
+        self.agent.ai_features_choice = None;
+        self.agent.policy_choices.clear();
+        self.agent.mode_choices.clear();
+        self.csv_export_choice = None;
+        Ok(())
     }
 
     pub(crate) fn restore_profile(
@@ -318,6 +397,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let mode = stored_mode(&stored);
         // No mode at all is a profile written before dbdelve had TLS, and
         // `prefer` is exactly what it was connecting as. A mode this build
         // cannot read is the other case, and it fails closed: whatever was
@@ -354,6 +434,7 @@ impl Workspace {
             .server()
             .and_then(|_| stored_session_settings(&stored, config.engine()).2)
             .map(|message| format!("{message} It is not applied."));
+        let read_as_postgres = unreadable_engine.is_some();
         let stored_queries = stored_buffers(
             stored.open_queries,
             stored.next_query_id,
@@ -427,6 +508,9 @@ impl Workspace {
         let takes_script = config.target().takes_startup_script();
         let keeps_alive = config.target().keeps_alive();
         let closes_idle = !config.lives_with_its_connection();
+        if read_as_postgres && stored.agent_visible {
+            self.agent.visibility_choices.insert(id.clone());
+        }
         self.profiles.push(Profile {
             id: stored.id,
             name: stored.name,
@@ -434,17 +518,7 @@ impl Workspace {
             // A slug this build cannot read is decoration, so it drops to no
             // colour rather than refusing the profile it was written on.
             color: stored.color.as_deref().and_then(ConnectionColor::from_slug),
-            // No mode at all is a profile written before modes existed, and
-            // Read-write is what it has always been connecting as. A slug this
-            // build cannot read was written by a build that has a mode this one
-            // does not, and it fails closed to Read-only: whatever it named, it
-            // was not a licence this build can vouch for, and the badge says
-            // Read-only where the user can see it and raise it in one click.
-            // Either way the profile loads -- the alternative was every
-            // connection in the file becoming unreadable at once.
-            mode: stored.mode.as_deref().map_or(Mode::default(), |slug| {
-                Mode::from_slug(slug).unwrap_or(Mode::ReadOnly)
-            }),
+            mode,
             // A silenced kind this build cannot read is dropped, which only
             // means that kind still asks.
             // A file is a person's to edit: blanks are dropped and each list is
@@ -491,6 +565,14 @@ impl Workspace {
             keep_alive_task: None,
             last_activity: cx.background_executor().now(),
             idle_task: None,
+            // Absent reads as hidden: the flag is a grant, and a file written
+            // before it existed granted nothing. A profile read as Postgres
+            // hides too: the grant was for the engine it named, not this one.
+            // The id is this window's unsaved choice so the save `Workspace::new`
+            // makes once every profile is in writes the hide, where
+            // `adopt_saved_visibility` would read the file's grant back; a save
+            // from here would write a partial list.
+            agent_visible: stored.agent_visible && !read_as_postgres,
             confirmed: stored
                 .confirmed
                 .iter()
@@ -579,6 +661,7 @@ impl Workspace {
         );
         let password = password_to_persist(&config, origin).map(str::to_string);
         let passphrase = passphrase_to_persist(&config).map(str::to_string);
+        let ssh_password = ssh_password_to_persist(&config).cloned();
         let proxy_password = proxy_password_to_persist(&config).map(str::to_string);
         self.profiles.push(Profile {
             id: id.clone(),
@@ -594,6 +677,10 @@ impl Workspace {
             keep_alive_task: None,
             last_activity: cx.background_executor().now(),
             idle_task: None,
+            // Every way a profile is made -- the form, a duplicate, an import --
+            // starts hidden. Only the owner's confirmation in the visibility
+            // dialog grants it.
+            agent_visible: false,
             confirmed: Vec::new(),
             confirmed_stale: false,
             generation: 0,
@@ -636,6 +723,7 @@ impl Workspace {
         let saves = [
             password.map(|password| store::set_password(&id, &password)),
             passphrase.map(|passphrase| store::set_ssh_passphrase(&id, &passphrase)),
+            ssh_password.map(|ssh| store::set_ssh_password(&id, &ssh)),
             proxy_password.map(|password| store::set_proxy_password(&id, &password)),
         ];
         self.note_keychain_failures(&id, saves.into_iter().flatten().collect(), cx);
@@ -649,6 +737,7 @@ impl Workspace {
     pub(crate) fn duplicate_profile(
         &mut self,
         index: usize,
+        return_palette: Option<Entity<Palette>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -667,11 +756,16 @@ impl Workspace {
 
         let tunnelled = profile.config.ssh().is_some();
         let proxied = profile.config.proxy().is_some();
+        // A login the AWS SDK signs reads no password, so none is copied.
+        let passworded = !profile.config.signs_with_aws();
+        let formless = self.form.is_none();
         let secrets_task = {
             let id = id.clone();
             spawn_blocking(cx.background_executor(), move || {
                 [
-                    store::password(&id).ok().flatten(),
+                    passworded
+                        .then(|| store::password(&id).ok().flatten())
+                        .flatten(),
                     tunnelled
                         .then(|| store::ssh_passphrase(&id).ok().flatten())
                         .flatten(),
@@ -690,7 +784,19 @@ impl Workspace {
                 else {
                     return;
                 };
+                // A form opened while the Keychain answered holds what the
+                // user typed since.
+                if formless && workspace.form.is_some() {
+                    workspace.help_notice(
+                        crate::ui::Status::Idle,
+                        "The duplicate was not opened over this form.".into(),
+                        cx,
+                    );
+                    return;
+                }
                 let mut form = ConnectionForm::duplicating(profile, name, secrets, window, cx);
+                form.return_palette =
+                    return_palette.filter(|list| list.read(cx).can_resume(workspace));
                 form.project = workspace.group_of(&id).map(str::to_string);
                 workspace.form = Some(form);
                 cx.notify();
@@ -794,6 +900,10 @@ impl Workspace {
         let filled = filled
             .into_iter()
             .chain(mongo.map(|mongo| (&form.options, mongo.options.clone())))
+            // Blank in any URL, which is the point: the last cluster's
+            // identity is not this one's.
+            .chain(mongo.map(|mongo| (&form.aws_profile, mongo.aws_profile.clone())))
+            .chain(mongo.map(|mongo| (&form.aws_region, mongo.aws_region.clone())))
             .chain(service);
         for (input, value) in filled {
             if input == &form.name && !name_is_automatic {
@@ -808,6 +918,10 @@ impl Workspace {
         let has_server = config.server().is_some();
         let srv = mongo.is_some_and(|mongo| mongo.srv);
         if let Some(form) = &mut self.form {
+            // Only a URL that replaced the Options they belong to.
+            if mongo.is_some() {
+                form.options_before_aws = None;
+            }
             // A URL for another kind of engine unmounts the field it was
             // pasted into, and `set_target` hands focus on.
             form.set_target(crate::db::Target::built_in(engine));
@@ -817,8 +931,12 @@ impl Workspace {
             }
             if let Some(sslmode) = sslmode {
                 // The URL's own mode, so pasting one that demands verification
-                // cannot land in a form still set to `prefer`.
+                // cannot land in a form still set to `prefer`. Nor may the
+                // picker later put back the mode it moved off before this:
+                // whatever the engine, the URL's is the newer word.
                 form.sslmode = sslmode;
+                form.sslmode_before_aws = None;
+                form.sslmode_picked = false;
             }
             form.error = None;
         }
@@ -923,7 +1041,7 @@ impl Workspace {
     }
 
     /// The menu of `groups` hung off `trigger`, whatever it is dressed as.
-    fn with_menu<T: Clone + PartialEq + 'static>(
+    pub(crate) fn with_menu<T: Clone + PartialEq + 'static>(
         trigger: gpui_component::button::Button,
         selected: T,
         groups: Vec<Vec<T>>,
@@ -1069,6 +1187,7 @@ impl Workspace {
         let shortcuts = form.shortcuts.clone();
         let folds = form.folds.clone();
         let editing = form.editing.clone();
+        let removed = form.removed(cx);
         let typed = form
             .naming_project
             .then(|| form.project_name.read(cx).value().to_string());
@@ -1167,6 +1286,9 @@ impl Workspace {
                 {
                     profile.behaviour.startup_script = behaviour.startup_script.clone();
                 }
+                // Queued ahead of the reconnect `save_profile` may start, so
+                // its Keychain read finds the removed secrets already gone.
+                self.forget_secrets(&id, &removed, cx);
                 self.save_profile(&id, name, config, color, window, cx);
                 self.set_behaviour(&id, behaviour, cx);
                 if self.group_of(&id) != project.as_deref()
@@ -1305,6 +1427,10 @@ impl Workspace {
             }
         };
         let editing = form.editing.clone();
+        // A Test tries what a save would keep: a secret marked to be removed
+        // is not filled in from the Keychain.
+        let removed = form.removed(cx);
+        let keeps = move |field| !removed.contains(&field);
         let (mode, confirmed) = editing
             .as_ref()
             .and_then(|id| self.profiles.iter().find(|profile| &profile.id == id))
@@ -1326,7 +1452,9 @@ impl Workspace {
                 // A blank password on an existing profile means "keep the saved
                 // one", which is what the connect would use.
                 if let Some(id) = &editing
+                    && keeps(SecretField::Password)
                     && config.password_command().is_none()
+                    && !config.signs_with_aws()
                     && let Some(slot) = config.password_mut()
                     && slot.is_empty()
                     && let Some(password) = store::password(id)?
@@ -1335,12 +1463,24 @@ impl Workspace {
                 }
                 if let Some(id) = &editing
                     && let Some(ssh) = config.ssh_mut()
-                    && ssh.passphrase.is_empty()
-                    && let Some(passphrase) = store::ssh_passphrase(id)?
                 {
-                    ssh.passphrase = passphrase;
+                    if ssh.passphrase.is_empty()
+                        && keeps(SecretField::SshPassphrase)
+                        && let Some(passphrase) = store::ssh_passphrase(id)?
+                    {
+                        ssh.passphrase = passphrase;
+                    }
+                    // Only for the login it was saved for: a form moved to
+                    // another SSH host is never handed it, even by a Test.
+                    if ssh.password.is_empty()
+                        && keeps(SecretField::SshPassword)
+                        && let Some(password) = store::ssh_password(id, ssh)?
+                    {
+                        ssh.password = password;
+                    }
                 }
                 if let Some(id) = &editing
+                    && keeps(SecretField::ProxyPassword)
                     && let Some(proxy) = config.proxy_mut()
                     && wants_saved_proxy_password(proxy)
                 {
@@ -1410,14 +1550,31 @@ impl Workspace {
 
         let password = password_to_persist(&config, Origin::Form).map(str::to_string);
         let passphrase = passphrase_to_persist(&config).map(str::to_string);
+        let ssh_password = ssh_password_to_persist(&config).cloned();
         let proxy_password = proxy_password_to_persist(&config).map(str::to_string);
         let profile = &mut self.profiles[index];
+        let target_changed = profile.config.needs_reconnect(&config);
         let orphaned_proxy_password = drops_saved_proxy_password(&profile.config, &config);
+        // One typed with the edit is saved over it instead.
+        let orphaned_ssh_password =
+            ssh_password.is_none() && drops_saved_ssh_password(&profile.config, &config);
         // A profile left idle, disconnected or never opened, opens on the
         // edited config whenever it is next picked.
         let retargeted = profile.config.retargets(&config);
-        let reconnect =
-            profile.config.needs_reconnect(&config) && !matches!(profile.state, ProfileState::Idle);
+        let reconnect = target_changed && !matches!(profile.state, ProfileState::Idle);
+        // The visibility dialog's consent was given for the target it described.
+        // A new engine makes its stated server-side facts stale; any other change
+        // `needs_reconnect` sees points that consent at a server the owner did
+        // not name. The whole of `needs_reconnect` counts, a timeout or TLS edit
+        // included, and whether or not the profile is open: narrowing needs no
+        // consent, and one definition of a changed target is all there is to
+        // keep in step.
+        // The hide is recorded whatever this window's flag says: a grant saved
+        // by another window for the old target must not be taken on for the
+        // new one by the save below.
+        let engine_changed = profile.config.engine() != config.engine();
+        let hide = engine_changed || target_changed;
+        let was_visible = profile.agent_visible;
         // Edits staged against the rows the old config reached say nothing
         // about the new one's, where the same key can name another row; kept,
         // a Row view's next leave would send one there unread. A config that
@@ -1439,7 +1596,7 @@ impl Workspace {
         if profile.config.engine().syntax() != syntax {
             profile.session.set_syntax(syntax, window, cx);
         }
-        profile.name = name;
+        profile.name = name.clone();
         profile.color = color;
         profile.config = config;
         // The tabs stay open on the new target, so a view in a mode it does
@@ -1450,12 +1607,22 @@ impl Workspace {
                 *edit_mode = edit_mode.on(target);
             }
         }
+        // Saved by `remember_profiles` below.
+        if hide && self.withdraw_agent_visibility(id, cx) && was_visible {
+            let notice = if engine_changed {
+                format!("{name} is hidden from agents because its engine changed.")
+            } else {
+                format!("{name} is hidden from agents because its connection changed.")
+            };
+            self.note(notice, cx);
+        }
 
         // Only what was typed. A blank field is not an instruction to forget the
         // stored password.
         let mut saves: Vec<_> = [
             password.map(|password| store::set_password(id, &password)),
             passphrase.map(|passphrase| store::set_ssh_passphrase(id, &passphrase)),
+            ssh_password.map(|ssh| store::set_ssh_password(id, &ssh)),
             proxy_password.map(|password| store::set_proxy_password(id, &password)),
         ]
         .into_iter()
@@ -1463,13 +1630,23 @@ impl Workspace {
         .collect();
         // After the write: a delete cannot be undone, and a profiles.toml that
         // failed to save, or was skipped as unreadable, still names the proxy
-        // user the password was for.
+        // user or the tunnel the password was for.
         if self.remember_profiles(cx)
             && !self.store_unreadable
-            && orphaned_proxy_password
             && !held_by_unavailable(id, &self.unavailable)
         {
-            saves.push(store::delete_proxy_password(id));
+            if orphaned_proxy_password {
+                saves.push(store::delete_proxy_password(id));
+            }
+            // The item is keyed by profile id alone, which a hand-edited file
+            // can give another profile that still tunnels.
+            let shared =
+                self.profiles.iter().enumerate().any(|(at, other)| {
+                    at != index && other.id == id && other.config.ssh().is_some()
+                });
+            if orphaned_ssh_password && !shared {
+                saves.push(store::delete_ssh_password(id));
+            }
         }
         self.note_keychain_failures(id, saves, cx);
         // The name is the row's label.
@@ -1575,7 +1752,7 @@ impl Workspace {
     /// one except when a read that was under way when a filter or depth was
     /// saved comes
     /// back after the user moved on.
-    fn refresh_schema_of(&mut self, index: usize, cx: &mut Context<Self>) {
+    pub(super) fn refresh_schema_of(&mut self, index: usize, cx: &mut Context<Self>) {
         let Some(id) = self.profiles.get(index).map(|profile| profile.id.clone()) else {
             return;
         };
@@ -1717,6 +1894,18 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.request_databases(true, window, cx);
+    }
+
+    /// Both pickers ask the connection for the same list, over a session of
+    /// its own while a transaction is open (`metadata_reader`). The titlebar
+    /// already has a picker open when the answer arrives.
+    pub(crate) fn request_databases(
+        &mut self,
+        open_palette: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.clear_notice();
         let Some(profile) = self.profile() else {
             return;
@@ -1737,13 +1926,15 @@ impl Workspace {
             return;
         };
         let (id, generation) = (profile.id.clone(), profile.generation);
+        let in_transaction = profile.in_transaction;
         let shown = profile.shown();
         let asked = shown.clone();
         let Some(listing) = self.profile_mut().map(Profile::start_listing) else {
             return;
         };
         let fetch = spawn_blocking(cx.background_executor(), move || {
-            connection.databases(target.engine, &shown)
+            metadata_reader(&connection, in_transaction)
+                .and_then(|reader| reader.databases(target.engine, &shown))
         });
         cx.spawn_in(window, async move |workspace, cx| {
             let result = fetch.await;
@@ -1758,7 +1949,7 @@ impl Workspace {
                 // asked again, so the keypress is never lost.
                 if !profile.latest_listing(listing) && profile.shown() != asked {
                     if workspace.profile().is_some_and(|profile| profile.id == id) {
-                        workspace.select_database(&SelectDatabase, window, cx);
+                        workspace.request_databases(open_palette, window, cx);
                     }
                     return;
                 }
@@ -1776,7 +1967,9 @@ impl Workspace {
                 // palette would open over that one's databases. And
                 // `open_palette` toggles, so one already up -- a second press,
                 // another list -- is left as it is, as is the form.
-                if workspace.profile().is_some_and(|profile| profile.id == id)
+                cx.notify();
+                if open_palette
+                    && workspace.profile().is_some_and(|profile| profile.id == id)
                     && workspace.palette.is_none()
                     && workspace.form.is_none()
                 {
@@ -1879,6 +2072,18 @@ impl Workspace {
                 });
             }
         }
+        // A grant was given for the database the dialog named, and the lane
+        // follows the profile's config, so it ends here as an edited target's
+        // does in `save_profile`.
+        let id = profile.id.clone();
+        let hidden = profile.agent_visible.then(|| profile.name.clone());
+        self.withdraw_agent_visibility(&id, cx);
+        if let Some(name) = hidden {
+            self.note(
+                format!("{name} is hidden from agents because its database changed."),
+                cx,
+            );
+        }
         self.remember_profiles(cx);
         match in_session {
             true => self.use_database(index, left, cx),
@@ -1930,6 +2135,7 @@ impl Workspace {
         profile.transaction_in_flight = None;
         profile.session.auto_after_end = None;
         profile.session.manual_after_begin = None;
+        profile.session.refresh_on_connect = None;
         profile.session_changed = false;
         profile.session.clear_prompts();
         mark_objects_stale(profile);
@@ -2320,6 +2526,26 @@ impl Workspace {
         cx.notify();
     }
 
+    /// The saved secrets an edit marked to be removed, deleted from the
+    /// Keychain. Asked for outright, so not held back by a failed write of
+    /// `profiles.toml` as an orphan's delete is; only by a profile this build
+    /// cannot read that may share the id.
+    fn forget_secrets(&mut self, id: &str, removed: &[SecretField], cx: &mut Context<Self>) {
+        if removed.is_empty() || held_by_unavailable(id, &self.unavailable) {
+            return;
+        }
+        let deletes = removed
+            .iter()
+            .map(|field| match field {
+                SecretField::Password => store::delete_password(id),
+                SecretField::SshPassphrase => store::delete_ssh_passphrase(id),
+                SecretField::SshPassword => store::delete_ssh_password(id),
+                SecretField::ProxyPassword => store::delete_proxy_password(id),
+            })
+            .collect();
+        self.note_keychain_failures(id, deletes, cx);
+    }
+
     /// Opens the form over a saved connection, in its own project.
     pub(crate) fn edit_profile(
         &mut self,
@@ -2332,8 +2558,27 @@ impl Workspace {
         };
         let mut form = ConnectionForm::editing(profile, window, cx);
         form.project = self.group_of(&profile.id).map(str::to_string);
+        let id = profile.id.clone();
+        // The form this read is for, told apart from a later one opened on the
+        // same profile.
+        let opened = form.opened;
+        let saved_task = saved_secrets(profile, cx);
         self.form = Some(form);
         cx.notify();
+        cx.spawn_in(window, async move |workspace, cx| {
+            let saved = saved_task.await;
+            _ = workspace.update_in(cx, |workspace, window, cx| {
+                // Closed, or another form opened, while the Keychain answered.
+                let Some(form) = workspace.form.as_mut().filter(|form| {
+                    form.opened == opened && form.editing.as_deref() == Some(id.as_str())
+                }) else {
+                    return;
+                };
+                form.show_saved(saved, window, cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn import_from(
@@ -2585,6 +2830,7 @@ impl Workspace {
         profile.transaction_in_flight = None;
         profile.session.auto_after_end = None;
         profile.session.manual_after_begin = None;
+        profile.session.refresh_on_connect = None;
         // The transaction it was holding died with the session, and silently
         // opening another on a connection the user has just watched drop is
         // the kind of surprise this feature exists to avoid.
@@ -2658,6 +2904,7 @@ impl Workspace {
                 // a password command: a password saved before it is ignored,
                 // not deleted.
                 if config.password_command().is_none()
+                    && !config.signs_with_aws()
                     && let Some(slot) = config.password_mut()
                     && slot.is_empty()
                 {
@@ -2669,14 +2916,22 @@ impl Workspace {
                         Err(message) => return Err(failed("keychain", message)),
                     }
                 }
-                // Only a profile with a tunnel reaches for it, and blank is
+                // Only a profile with a tunnel reaches for them, and blank is
                 // none, as it is for the password.
-                if let Some(ssh) = config.ssh_mut()
-                    && ssh.passphrase.is_empty()
-                {
-                    match store::ssh_passphrase(&id) {
-                        Ok(passphrase) => ssh.passphrase = passphrase.unwrap_or_default(),
-                        Err(message) => return Err(failed("keychain", message)),
+                if let Some(ssh) = config.ssh_mut() {
+                    if ssh.passphrase.is_empty() {
+                        match store::ssh_passphrase(&id) {
+                            Ok(passphrase) => ssh.passphrase = passphrase.unwrap_or_default(),
+                            Err(message) => return Err(failed("keychain", message)),
+                        }
+                    }
+                    // Withheld from a login it was not saved for, whatever
+                    // became of the delete an edit to the login queued.
+                    if ssh.password.is_empty() {
+                        match store::ssh_password(&id, ssh) {
+                            Ok(password) => ssh.password = password.unwrap_or_default(),
+                            Err(message) => return Err(failed("keychain", message)),
+                        }
                     }
                 }
                 if let Some(proxy) = config.proxy_mut()
@@ -2736,15 +2991,24 @@ impl Workspace {
                     // before the edit lands -- was not the one this ran.
                     let regate = profile.mode < mode && script_refused(profile, profile.mode);
                     let script_moved = profile.behaviour.startup_script != ran_script;
+                    let refresh = profile.session.refresh_on_connect.take();
                     if ((held_otherwise || regate) && result.is_ok()) || script_moved {
                         if let Some(index) = workspace.profiles.iter().position(|p| p.id == id) {
                             workspace.begin_connect(index, cx);
+                            if !script_moved {
+                                workspace.profiles[index].session.refresh_on_connect = refresh;
+                            } else if refresh.is_some() {
+                                workspace.profiles[index].session.notice = Some(
+                                    "Refresh cancelled because the startup script changed.".into(),
+                                );
+                            }
                         }
                         return;
                     }
                     // A picked database or schema that is gone opens where
                     // nothing is picked, and the profile follows it there.
                     let unpicked = result.as_ref().ok().and_then(Connection::unpicked).cloned();
+                    let refresh = refresh.filter(|_| result.is_ok() && unpicked.is_none());
                     if let Some(unpicked) = &unpicked {
                         match unpicked.database {
                             true => {
@@ -2798,6 +3062,9 @@ impl Workspace {
                     workspace.load_import_columns(&id, cx);
                     workspace.reload_front_object(&id, cx);
                     workspace.run_waiting_files(&id, cx);
+                    if let Some(refresh) = refresh {
+                        workspace.resume_snapshot_refresh(&id, refresh, cx);
+                    }
                     cx.notify();
                 })
                 .ok();
@@ -4012,6 +4279,7 @@ impl Workspace {
             self.note(message, cx);
         }
         self.active = Some(index);
+        self.crumb_picker = None;
         self.form = None;
         // Written here rather than at quit, so the profile in front survives a
         // crash as well as a close.
@@ -4021,7 +4289,12 @@ impl Workspace {
         self.rebuild_connections(cx);
         if let Some(profile) = self.profile_mut() {
             profile.session.editor_needs_focus = true;
+            // The warning is stored on the profile that asked for the export,
+            // possibly while another was in front, and this is the first time
+            // the user can see it: clearing it would drop the export unasked.
+            let warning = profile.session.pending_extension.take();
             profile.session.clear_prompts();
+            profile.session.pending_extension = warning;
         }
         self.connect_active(cx);
         self.resume_parked(cx);
@@ -4088,6 +4361,9 @@ impl Workspace {
         let stopped = self.abandon_import(&id, cx);
 
         let removed = self.profiles.remove(index);
+        // Removal does not pass through `set_agent_visible`, so it sweeps here
+        // too: a call waiting on this profile has nothing left to be about.
+        self.reject_calls_for(&removed.id, cx);
         if let Some(key) = identity_file(&removed.config)
             && let Ok(directory) = store::ssh_key_directory()
             && is_unshared_imported_key(
@@ -4229,30 +4505,64 @@ fn run_startup(
 /// and says so, rather than connecting somewhere the user did not ask for
 /// without mentioning it; a plugin profile is held back here instead, because
 /// read as Postgres it would be saved as one.
+/// What a stored profile connects to, read as a restore reads it, or `None`
+/// when a restore could not read it at all, or read its engine only as the
+/// Postgres stand-in it opens with a notice: that stand-in is not what the
+/// file names, so no grant is matched against it.
+pub(super) fn stored_target(
+    stored: &store::StoredProfile,
+    plugins: &[&'static Plugin],
+) -> Option<ConnectionConfig> {
+    // As `restore_profile` reads it: absent is `prefer`, unreadable fails closed.
+    let sslmode = match stored.sslmode.as_deref() {
+        None => SslMode::default(),
+        Some(slug) => SslMode::parse(slug).unwrap_or(SslMode::VerifyFull),
+    };
+    match restored_config(stored, sslmode, plugins) {
+        Ok((config, None)) => Some(config),
+        Ok((_, Some(_))) | Err(_) => None,
+    }
+}
+
 fn restored_config(
     stored: &store::StoredProfile,
     sslmode: SslMode,
     plugins: &[&'static Plugin],
 ) -> Result<(ConnectionConfig, Option<String>), String> {
-    if stored.proxy.is_some() {
-        if stored.ssh.is_some() || stored.ssm.is_some() {
-            return Err("Choose one of SSH, AWS SSM or a proxy, not more than one.".into());
+    let transports = usize::from(stored.ssh.is_some())
+        + usize::from(stored.ssm.is_some())
+        + usize::from(stored.proxy.is_some())
+        + usize::from(stored.kubernetes.is_some())
+        + usize::from(stored.cloud_sql.is_some());
+    if transports > 1 {
+        return Err(crate::db::ONE_WAY_IN.into());
+    }
+    // A plugin's connection string carries its own address, so a Cloud SQL
+    // table beside it would be dropped and the plugin would connect directly.
+    let cloud_sql_target = match stored.engine.as_deref() {
+        None => true,
+        Some(tag) if tag.starts_with(store::PLUGIN_TAG) => false,
+        Some(tag) => {
+            Engine::parse(tag).is_ok_and(|engine| Target::built_in(engine).takes_cloud_sql())
         }
-        if let Some(tag) = stored.engine.as_deref()
-            && !tag.starts_with(store::PLUGIN_TAG)
-            && Engine::parse(tag).is_ok_and(|engine| !Target::built_in(engine).takes_proxy())
-        {
+    };
+    if stored.cloud_sql.is_some() && !cloud_sql_target {
+        return Err("Cloud SQL needs a Postgres, MySQL or SQL Server connection.".into());
+    }
+    if let Some(tag) = stored.engine.as_deref()
+        && !tag.starts_with(store::PLUGIN_TAG)
+        && let Ok(engine) = Engine::parse(tag)
+    {
+        let target = Target::built_in(engine);
+        if stored.kubernetes.is_some() && !target.takes_k8s_tunnel() {
+            return Err(
+                "Kubernetes port forwarding needs a supported TCP database connection.".into(),
+            );
+        }
+        if stored.proxy.is_some() && !target.takes_proxy() {
             return Err("A proxy needs a supported TCP database connection.".into());
         }
-    }
-    if stored.ssm.is_some() {
-        if stored.ssh.is_some() {
-            return Err("Choose either SSH or AWS SSM, not both.".into());
-        }
-        if let Some(tag) = stored.engine.as_deref()
-            && !tag.starts_with(store::PLUGIN_TAG)
-            && Engine::parse(tag).is_ok_and(|engine| !Target::built_in(engine).takes_ssm_tunnel())
-        {
+        if stored.ssm.is_some() && !target.takes_ssm_tunnel() {
             return Err("SSM needs a supported TCP database connection.".into());
         }
     }
@@ -4274,6 +4584,7 @@ fn restored_config(
                 statement_timeout: stored.statement_timeout.unwrap_or_default(),
                 ssm: stored.ssm.clone(),
                 proxy: stored.proxy.clone(),
+                kubernetes: stored.kubernetes.clone(),
                 ssh: stored.ssh.clone(),
             }),
             None,
@@ -4327,6 +4638,28 @@ fn stored_session_settings(
     let refused = (!refused.is_empty()).then(|| refused.join(" "));
     (time_zone, properties, refused)
 }
+
+/// Each profile of a `profiles.toml` fixture as the window would restore it, by
+/// id, for the tests that need one of every engine's config.
+#[cfg(test)]
+pub(crate) fn restored(text: &str) -> Vec<(String, ConnectionConfig)> {
+    let store::ProfileList { profiles, .. } =
+        store::decode_profiles(text, &[]).expect("the fixture loads");
+    profiles
+        .iter()
+        .map(|stored| {
+            let engine = Engine::parse(stored.engine.as_deref().unwrap_or("postgres"))
+                .expect("a known engine");
+            let sslmode = stored
+                .sslmode
+                .as_deref()
+                .map_or(Ok(SslMode::default()), SslMode::parse)
+                .expect("a known sslmode");
+            (stored.id.clone(), stored_config(stored, engine, sslmode))
+        })
+        .collect()
+}
+
 /// The connection a stored profile on a built-in `engine` describes, with
 /// `sslmode` as [`Workspace::restore_profile`] read it.
 fn stored_config(
@@ -4376,10 +4709,13 @@ fn stored_config(
                 statement_timeout: stored.statement_timeout.unwrap_or_default(),
                 ssm: stored.ssm.clone(),
                 proxy: stored.proxy.clone(),
+                kubernetes: stored.kubernetes.clone(),
+                cloud_sql: stored.cloud_sql.clone(),
                 ssh: stored.ssh.clone(),
                 schema: stored.schema.clone(),
                 time_zone,
                 properties,
+                read_only: false,
             };
             match engine {
                 Engine::MySql => ConnectionConfig::MySql(server),
@@ -4392,6 +4728,8 @@ fn stored_config(
                     srv: stored.srv.unwrap_or_default(),
                     options: stored.options.clone().unwrap_or_default(),
                     login_database: stored.login_database.clone(),
+                    aws_profile: stored.aws_profile.clone().unwrap_or_default(),
+                    aws_region: stored.aws_region.clone().unwrap_or_default(),
                 }),
                 _ => ConnectionConfig::Postgres(crate::db::PostgresConfig {
                     server,
@@ -4505,6 +4843,38 @@ pub(crate) fn unavailable_reason(
 /// Whether a profile this build cannot read holds `id`. Ids are not unique in
 /// a hand-edited file, and the keychain entry, saved queries, grid snapshots
 /// and project membership are filed by id, so they are that profile's too.
+/// Which secrets the Keychain holds for `profile`, read in the background, in
+/// `SecretField::ALL`'s order. Only whether each is there leaves the read:
+/// the values are dropped on its thread, so an edit form can say a secret is
+/// saved without ever holding it. Only the ones the profile has a field for
+/// are asked after, and the SSH password only for the login it was saved
+/// for. One not asked after, or that fails to read, is None, unknown, which
+/// leaves its field as an edit always had it: blank, keeping whatever is
+/// saved.
+fn saved_secrets(profile: &Profile, cx: &App) -> gpui::Task<[Option<bool>; 4]> {
+    let id = profile.id.clone();
+    let config = &profile.config;
+    let password = config.password().is_some()
+        && config.password_command().is_none()
+        && !config.signs_with_aws();
+    let ssh = config.ssh().cloned();
+    let proxied = config.proxy().is_some();
+    spawn_blocking(cx.background_executor(), move || {
+        let held = |asked: bool, read: &dyn Fn() -> Result<Option<String>, String>| {
+            asked
+                .then(|| read().ok().map(|secret| secret.is_some()))
+                .flatten()
+        };
+        [
+            held(password, &|| store::password(&id)),
+            held(ssh.is_some(), &|| store::ssh_passphrase(&id)),
+            ssh.as_ref()
+                .and_then(|ssh| held(true, &|| store::ssh_password(&id, ssh))),
+            held(proxied, &|| store::proxy_password(&id)),
+        ]
+    })
+}
+
 fn held_by_unavailable(id: &str, unavailable: &[store::UnavailableProfile]) -> bool {
     unavailable.iter().any(|gone| gone.id == id)
 }
@@ -4590,21 +4960,7 @@ mod tests {
     use super::*;
 
     fn restored(text: &str) -> Vec<(String, ConnectionConfig)> {
-        let store::ProfileList { profiles, .. } =
-            store::decode_profiles(text, &[]).expect("the fixture loads");
-        profiles
-            .iter()
-            .map(|stored| {
-                let engine = Engine::parse(stored.engine.as_deref().unwrap_or("postgres"))
-                    .expect("a known engine");
-                let sslmode = stored
-                    .sslmode
-                    .as_deref()
-                    .map_or(Ok(SslMode::default()), SslMode::parse)
-                    .expect("a known sslmode");
-                (stored.id.clone(), stored_config(stored, engine, sslmode))
-            })
-            .collect()
+        super::restored(text)
     }
 
     fn restored_configs(text: &str) -> String {
@@ -4766,6 +5122,163 @@ target = 'i-0123456789abcdef0'
         let (ssh, _) = restored_config(&stored, SslMode::Prefer, &[]).unwrap();
         assert_eq!(ssh.engine(), Engine::MongoDb);
         assert_eq!(ssh.ssh(), stored.ssh.as_ref());
+    }
+
+    #[test]
+    fn a_mongodb_profile_keeps_its_aws_profile_and_region_and_no_credentials() {
+        let text = "[[profiles]]\nid = 'atlas'\nname = 'Atlas'\nengine = 'mongodb'\n\
+                    host = 'cluster.example.net'\ndatabase = ''\nuser = ''\nsrv = true\n\
+                    options = 'authMechanism=MONGODB-AWS&authSource=%24external'\n";
+        let restore = |text: &str| {
+            let stored = store::decode_profiles(text, &[]).unwrap();
+            let config = restored_config(&stored.profiles[0], SslMode::Prefer, &[])
+                .unwrap()
+                .0;
+            let ConnectionConfig::MongoDb(mongo) = config else {
+                panic!("not MongoDB");
+            };
+            (mongo, store::encode_profiles(&stored).unwrap())
+        };
+        // Written before either key existed: the AWS SDK's own choice of each.
+        let (before, saved) = restore(text);
+        assert_eq!(
+            (before.aws_profile.as_str(), before.aws_region.as_str()),
+            ("", "")
+        );
+        assert!(!saved.contains("aws_"), "{saved}");
+
+        let (mongo, saved) = restore(&format!(
+            "{text}aws_profile = 'company-sso/DeveloperAccess'\naws_region = 'eu-west-3'\n"
+        ));
+        assert_eq!(mongo.aws_profile, "company-sso/DeveloperAccess");
+        assert_eq!(mongo.aws_region, "eu-west-3");
+        let aws: Vec<&str> = saved.lines().filter(|line| line.contains("aws")).collect();
+        assert_eq!(
+            aws,
+            [
+                "aws_profile = \"company-sso/DeveloperAccess\"",
+                "aws_region = \"eu-west-3\""
+            ],
+            "names only: no key, secret or token is ever written"
+        );
+    }
+
+    #[test]
+    fn cloud_sql_restore_keeps_the_tunnel_and_refuses_engines_it_does_not_run() {
+        let text = r#"[[profiles]]
+id = 'csql'
+name = 'Orders'
+engine = { cloud_sql = { engine = 'postgres' } }
+host = 'localhost'
+port = 5432
+database = 'app'
+user = 'reader'
+[profiles.cloud_sql]
+instance = 'my-proj:europe-west6:db-1'
+ip = 'private'
+"#;
+        let mut stored = store::decode_profiles(text, &[])
+            .unwrap()
+            .profiles
+            .remove(0);
+        let (config, _) = restored_config(&stored, SslMode::Disable, &[]).unwrap();
+        assert_eq!(config.engine(), Engine::Postgres);
+        assert_eq!(config.cloud_sql(), stored.cloud_sql.as_ref());
+
+        for engine in ["mysql", "sqlserver"] {
+            stored.engine = Some(engine.into());
+            assert!(
+                restored_config(&stored, SslMode::Disable, &[]).is_ok(),
+                "{engine}"
+            );
+        }
+        for engine in [
+            "mariadb",
+            "redis",
+            "mongodb",
+            "clickhouse",
+            "sqlite",
+            "plugin:odbc",
+        ] {
+            stored.engine = Some(engine.into());
+            assert!(
+                restored_config(&stored, SslMode::Disable, &[]).is_err(),
+                "{engine}"
+            );
+        }
+        let mut external = stored.clone();
+        external.engine = Some("plugin:odbc".into());
+        external.speaks = Some("generic".into());
+        external.connection = Some("DRIVER={IBM DB2 ODBC DRIVER};HOSTNAME=db;PORT=50000".into());
+        let error = restored_config(&external, SslMode::Disable, &[store::tests::odbc_plugin()])
+            .unwrap_err();
+        assert!(error.contains("Cloud SQL needs"), "{error}");
+
+        stored.engine = Some("postgres".into());
+        stored.kubernetes = Some(crate::db::k8s::test_tunnel());
+        let error = restored_config(&stored, SslMode::Disable, &[]).unwrap_err();
+        assert!(error.contains("not more than one"), "{error}");
+    }
+
+    #[test]
+    fn kubernetes_restore_preserves_settings_and_refuses_ambiguous_or_unsupported() {
+        let text = r#"[[profiles]]
+id = 'k8s'
+name = 'Cluster DB'
+engine = { kubernetes = { engine = 'postgres' } }
+host = 'localhost'
+port = 5432
+database = 'app'
+user = 'reader'
+[profiles.kubernetes]
+context = 'prod'
+namespace = 'db'
+resource_kind = 'service'
+resource = 'pg-rw'
+remote_port = 5432
+"#;
+        let mut stored = store::decode_profiles(text, &[])
+            .unwrap()
+            .profiles
+            .remove(0);
+        let (config, _) = restored_config(&stored, SslMode::Prefer, &[]).unwrap();
+        assert_eq!(config.engine(), Engine::Postgres);
+        assert_eq!(config.kubernetes(), stored.kubernetes.as_ref());
+
+        let odbc = store::tests::odbc_plugin();
+        let mut external = stored.clone();
+        external.engine = Some("plugin:odbc".into());
+        external.speaks = Some("generic".into());
+        external.connection =
+            Some("DRIVER={IBM DB2 ODBC DRIVER};HOSTNAME=localhost;PORT=50000".into());
+        let (config, _) = restored_config(&external, SslMode::Prefer, &[odbc]).unwrap();
+        assert!(matches!(config, ConnectionConfig::External(_)));
+        assert_eq!(config.kubernetes(), stored.kubernetes.as_ref());
+
+        stored.ssh = Some(crate::db::SshTunnel::default());
+        assert!(restored_config(&stored, SslMode::Prefer, &[]).is_err());
+        stored.ssh = None;
+        stored.ssm = Some(crate::db::SsmTunnel {
+            target: "i-0123456789abcdef0".into(),
+            ..Default::default()
+        });
+        assert!(restored_config(&stored, SslMode::Prefer, &[]).is_err());
+        stored.ssm = None;
+        stored.proxy = Some(crate::db::proxy::Proxy {
+            host: "proxy.example.test".into(),
+            port: 1080,
+            ..Default::default()
+        });
+        assert!(restored_config(&stored, SslMode::Prefer, &[]).is_err());
+        stored.proxy = None;
+
+        for engine in ["mongodb", "sqlite", "duckdb", "snowflake"] {
+            stored.engine = Some(engine.into());
+            assert!(
+                restored_config(&stored, SslMode::Prefer, &[]).is_err(),
+                "{engine}"
+            );
+        }
     }
 
     #[test]
@@ -5042,6 +5555,20 @@ target = 'i-0123456789abcdef0'
             stored_config(&file("database = ''"), Engine::DuckDb, SslMode::default()),
             ConnectionConfig::duckdb("/data/dev.duckdb".into(), 0)
         );
+    }
+
+    #[test]
+    fn a_stored_engine_read_only_as_a_stand_in_has_no_target() {
+        let file = |engine: &str| -> store::StoredProfile {
+            toml::from_str(&format!(
+                "id = 'dev'\nname = 'Dev'\nhost = 'db.internal'\nuser = 'ada'\n\
+                 database = 'orders'\nengine = '{engine}'\n"
+            ))
+            .expect("a profile")
+        };
+        assert!(stored_target(&file("postgres"), &[]).is_some());
+        // Read as Postgres with a notice: not the target the file names.
+        assert_eq!(stored_target(&file("no-such-engine"), &[]), None);
     }
 
     #[test]

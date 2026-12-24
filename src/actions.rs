@@ -8,7 +8,8 @@ use gpui::{Action, actions};
 use serde::Deserialize;
 
 use crate::{
-    db::ExplainMode, export::RowsAs, filter::Operator, import::Source, session::EditMode, sql::Mode,
+    db::ExplainMode, export::FixedCopy, filter::Operator, import::Source, session::EditMode,
+    sql::Mode,
 };
 
 /// A header click. The column is the one in the grid; which statement it
@@ -70,7 +71,7 @@ pub(crate) struct RemoveFilter {
 #[derive(Clone, PartialEq, Eq, Deserialize, Action)]
 #[action(namespace = dbdelve, no_json)]
 pub(crate) struct CopyRows {
-    pub(crate) kind: RowsAs,
+    pub(crate) kind: FixedCopy,
 }
 
 /// The arrow on a key cell: find which relations hold rows that reference the
@@ -219,6 +220,9 @@ actions!(
         SetNull,
         SetEmpty,
         SetDefault,
+        // Drops the active cell's staged edit alone, back to the value the
+        // server sent; the row's other edits stay.
+        RevertCell,
         RequestWriteMode,
         // Dispatched by the grid when a step key finds no cell to step to and an
         // input is open; no key binds it. The grid does not know the view's edit
@@ -252,9 +256,13 @@ actions!(
         CloseTab,
         CloseAllTabs,
         ToggleSidebar,
+        DisconnectAgents,
+        ShowAgentActivity,
         ToggleResults,
         ToggleRowPanel,
         ToggleRowEdit,
+        ToggleJsonResults,
+        ToggleMapResults,
         ToggleStructure,
         ToggleResultsFocus,
         FocusSidebar,

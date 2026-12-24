@@ -501,12 +501,15 @@ impl Workspace {
             }
             None => (None, schema_row_name(inner)?.to_string(), NodeKind::Schema),
         };
+        let arguments =
+            leaf.and_then(|leaf| self.routine_arguments(profile, database, leaf.target));
         Some(SelectedNode {
             profile: profile.to_string(),
             database: database.map(str::to_string),
             kind,
             name,
             schema,
+            arguments,
             leaf,
         })
     }
@@ -708,6 +711,7 @@ impl Workspace {
                 kind,
                 name,
                 schema: None,
+                arguments: None,
                 leaf: None,
             })
         };
@@ -1548,6 +1552,7 @@ mod tests {
             kind,
             name: name.into(),
             schema: None,
+            arguments: None,
             leaf: None,
         }
     }

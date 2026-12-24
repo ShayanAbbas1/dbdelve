@@ -5,6 +5,10 @@
 //! inherent impl rather than types of their own.
 
 mod about;
+mod agent;
+mod agent_read;
+mod agent_workspace;
+mod agent_write;
 mod cleanup;
 mod commands;
 mod diagrams;
@@ -12,7 +16,7 @@ mod diagrams;
 mod e2e;
 mod editing;
 mod exports;
-use exports::ExportMenu;
+use exports::{ExportFormatMenu, ExportMenu, export_label};
 use transactions::Leaving;
 pub(crate) use transactions::answer_quit_from_app;
 mod files;
@@ -24,12 +28,14 @@ mod grant_edits;
 mod grants_dialog;
 mod import_dialog;
 mod import_rows;
+mod launch;
 mod modes;
 mod objects;
 mod profiles;
 mod projects;
 mod queries;
 mod query_move;
+mod result_map;
 mod sidebar;
 mod stable_import;
 mod tabs;
@@ -44,26 +50,31 @@ use std::collections::{HashMap, HashSet};
 /// rather than watched: reading a few small files a second costs nothing measurable, and
 /// a watcher would add a dependency and per-platform event quirks (an atomic
 /// replace arrives as create, rename and remove) for no gain at this size.
-const THEME_RECHECK: std::time::Duration = std::time::Duration::from_secs(1);
+pub(crate) const THEME_RECHECK: std::time::Duration = std::time::Duration::from_secs(1);
 
-use crate::export::ClipboardFormat;
+use crate::export::{Delimited, ExportFormat, InsertTarget, LineEnd, Quoting};
 use gpui_component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
 
 pub(crate) use diagrams::{SideRead, drawn_in_diagrams};
-pub(crate) use exports::SchemaExportDialog;
+pub(crate) use exports::{CsvOptionsDialog, SchemaExportDialog};
 pub(crate) use import_dialog::PreviewGrid;
+pub(crate) use launch::{Opener, paths_from_args, paths_from_urls};
+#[cfg(test)]
+pub(crate) use profiles::restored;
 pub(crate) use profiles::unavailable_reason;
 pub(crate) use projects::project_name_refusal;
 pub(crate) use queries::error_in_buffer;
+pub(crate) use result_map::{ResultMap, render_result_map};
 pub(crate) use users::RolesSide;
 pub(crate) use users::{GrantsOf, GrantsView, RoleForm};
 
+use crate::actions::{DisconnectAgents, ShowAgentActivity};
 use crate::channel::Channel;
 use crate::connection_form::{
-    Origin, drops_saved_proxy_password, passphrase_to_persist, password_to_persist,
-    proxy_password_to_persist,
+    Origin, drops_saved_proxy_password, drops_saved_ssh_password, passphrase_to_persist,
+    password_to_persist, proxy_password_to_persist, ssh_password_to_persist,
 };
-use crate::session::{catalog_relation, write_buffer, write_grids};
+use crate::session::{ResultView, catalog_relation, write_buffer, write_grids};
 use crate::settings_panel::{SettingMatch, SettingsTab, filter_settings, render_settings_panel};
 use crate::sidebar::{
     Density, ListingScope, ViewMode, effective_listing_scope, effective_view_mode,
@@ -143,6 +154,13 @@ pub(crate) struct Settings {
     /// Whether the results grid's headers show each column's type.
     pub(crate) show_column_types: bool,
     pub(crate) files_order: crate::explorer::FilesOrder,
+    /// The CSV Options every CSV or TSV file export is written with.
+    pub(crate) csv_export: Delimited,
+    /// Master switch for AI Features (MCP server, titlebar mark, policy).
+    /// Off by default; `agent_access` alone never turns it on.
+    pub(crate) ai_features: bool,
+    /// Per-tool and per-class policy for agent calls.
+    pub(crate) agent_policy: crate::agent::policy::AgentPolicy,
 }
 
 impl Settings {
@@ -190,6 +208,9 @@ impl Default for Settings {
             show_counts: true,
             show_column_types: true,
             files_order: crate::explorer::FilesOrder::default(),
+            csv_export: Delimited::default(),
+            ai_features: false,
+            agent_policy: crate::agent::policy::AgentPolicy::default(),
         }
     }
 }
@@ -326,6 +347,9 @@ pub(crate) struct Workspace {
     /// Profiles on an engine this build cannot open, held as they were read
     /// and written back by `remember_profiles`; never restored.
     pub(crate) unavailable: Vec<store::UnavailableProfile>,
+    /// Counts the grid's copies as they are asked for, so a copy that waits
+    /// for its table's fills does not overwrite one asked for after it.
+    pub(crate) copies: u64,
     /// Discovered once in `main`, before the profiles that name them load.
     pub(crate) plugins: Vec<&'static crate::db::Plugin>,
     pub(crate) settings: Settings,
@@ -403,6 +427,9 @@ pub(crate) struct Workspace {
     /// hold it. Comparing against this rather than against `sidebar_width`
     /// itself is what tells a real drag from that squeeze settling back out.
     pub(crate) sidebar_last_size: std::cell::Cell<gpui::Pixels>,
+    /// Where the window is, kept as it moves so that quitting, which has no
+    /// window to ask, can save it for the next launch.
+    pub(crate) window_place: store::window::StoredWindow,
     /// The list a reference arrow opens, and which lookup it is waiting on.
     pub(crate) reference_popup: Option<ReferencePopup>,
     pub(crate) reference_checks: u64,
@@ -411,6 +438,8 @@ pub(crate) struct Workspace {
     /// tick the way `row_panel.copied` does. One flag rather than a keyed
     /// slot: only one plan pane is ever on screen at a time.
     pub(crate) plan_copied: bool,
+    /// The app's street map tiles, which own whether they may load.
+    pub(crate) tiles: Entity<crate::map::tiles::Tiles>,
     /// An import's read is still out, so a second click doesn't start another
     /// round of Keychain prompts whose summary would say all were duplicates.
     pub(crate) importing: bool,
@@ -460,11 +489,10 @@ pub(crate) struct Workspace {
     /// one that overwrites it, whatever it has made since.
     pub(crate) store_unreadable: bool,
     pub(crate) next_generation: u64,
-    /// The palette, built from scratch every time it opens. Its rows are a
-    /// snapshot of what the catalog held and which tab was in front, and both
-    /// can move underneath it — so it is thrown away on the way out rather
-    /// than kept and refreshed.
+    /// Each search snapshots the catalog and tab in front. A connection form
+    /// can suspend the search that opened it until the user cancels.
     pub(crate) palette: Option<Entity<Palette>>,
+    pub(crate) crumb_picker: Option<crate::palette::CrumbPicker>,
     /// The rows last confirmed in the palette, by scope and label, newest
     /// first, for its Recent group. Kept for the session only.
     pub(crate) palette_recents: Vec<(Scope, String)>,
@@ -490,9 +518,44 @@ pub(crate) struct Workspace {
     pub(crate) last_filter_request: u64,
     /// The New User, New Role, Edit or Reset Password dialog.
     pub(crate) role_form: Option<RoleForm>,
+    /// The CSV Options dialog. The workspace's, not a connection's: the
+    /// options are app-wide.
+    pub(crate) csv_options: Option<CsvOptionsDialog>,
+    /// The CSV options as this window applied them, while no save has written
+    /// them yet. Every read of the file takes on the file's options and then
+    /// these, as with [`agent::AgentState::ai_features_choice`], so a save
+    /// here never writes back options another window has since applied.
+    pub(crate) csv_export_choice: Option<Delimited>,
     /// The Show Grants dialog.
     pub(crate) grants_view: Option<GrantsView>,
     pub(crate) last_grants_request: u64,
+    /// The id of the profile whose agent-visibility dialog is open. Only that
+    /// dialog sets it, and `set_agent_visible` grants visibility only to the
+    /// profile it names.
+    pub(crate) agent_visibility_prompt: Option<String>,
+    /// Whether an agent's read of the profile in [`Self::agent_visibility_prompt`]
+    /// can make the owner's commit wait, for a SQLite file
+    /// ([`db::ConnectionConfig::commit_wait_on_file`]). Read from the file once,
+    /// when the dialog opens, so drawing it never touches the disk; a file in
+    /// WAL is still told what a rollback journal would bring.
+    pub(crate) agent_visibility_blocks_commits: Option<bool>,
+    /// The agent bridge: the socket, and the calls waiting on this window.
+    pub(crate) agent: agent::AgentState,
+    /// Whether the `Agent activity` dialog is up. Only the popover's item
+    /// opens it and only its own close and `escape` end it.
+    pub(crate) agent_audit_open: bool,
+    /// Whether the titlebar MCP popover is open.
+    pub(crate) agent_popover_open: bool,
+    /// Whether the confirmation dialog for setting `execute_sql` writes to Auto
+    /// is open.
+    pub(crate) agent_writes_auto_prompt: bool,
+    /// Profiles kept listed in Settings -> AI Features after being switched
+    /// off during this session, so the user can toggle them back on or remove
+    /// them with `×`.
+    pub(crate) ai_listed_profiles: HashSet<String>,
+    /// Which agent client's registration snippet is shown in Settings and the
+    /// MCP popover.
+    pub(crate) agent_client: crate::agent::shim::AgentClient,
     /// The opacity field in the settings panel. Kept here rather than built
     /// with the card, because an input is state the user is part-way through
     /// typing into and a fresh one every frame would swallow the keystroke.
@@ -500,6 +563,9 @@ pub(crate) struct Workspace {
     /// The window's own focus, for the moments when nothing inside it can hold
     /// any. See [`Focus::Window`].
     pub(crate) focus: FocusHandle,
+    /// Handle to the workspace's single window, so queued agent UI actions can
+    /// obtain `&mut Window` even when the window is occluded.
+    pub(crate) window_handle: gpui::AnyWindowHandle,
     /// Around the sidebar's tree, whose own handle the library keeps to
     /// itself: what tells an `escape` in the tree from one anywhere else.
     pub(crate) explorer_focus: FocusHandle,
@@ -522,6 +588,14 @@ pub(crate) struct Workspace {
     /// last looked at: a tab reaching the front by any path is looked at
     /// once, not every frame.
     pub(crate) file_looked_at: Option<(String, u64)>,
+    /// The source statement the approval dialog was last drawn from, by call,
+    /// so Approve can refuse a call that was never drawn or whose statement is
+    /// not the one drawn (GATE-10). Written by the render through `&self`.
+    pub(crate) approval_shown: std::cell::RefCell<Option<(crate::agent::CallId, String)>>,
+    /// Where the approval's statement block is scrolled, by call, so the next
+    /// call opens at its first line and the scrollbar reads the same offset.
+    pub(crate) approval_scroll:
+        std::cell::RefCell<Option<(crate::agent::CallId, gpui::ScrollHandle)>>,
     /// See [`Workspace::welcome_project_focus`].
     pub(crate) welcome_project_focus: std::cell::RefCell<Vec<FocusHandle>>,
     pub(crate) update: Option<update::Update>,
@@ -532,6 +606,12 @@ pub(crate) struct Workspace {
     pub(crate) about: Option<about::AboutDialog>,
     /// [`Self::reload_themes`]; dropped with the window, it stops.
     theme_reloads: Option<gpui::Task<()>>,
+    system_color_watch: Option<gpui::Task<()>>,
+    /// The desktop accent last read, while [`Self::system_color_watch`] runs.
+    system_accent: Option<theme::color::Srgb>,
+    /// The chosen theme while it wears the desktop accent, `None` while it
+    /// does not.
+    system_color_base: Option<Theme>,
     /// The [`theme::user::revision`] this window last wore.
     themes_revision: u64,
     /// Something `profiles.toml` holds changed and is waiting on
@@ -547,8 +627,11 @@ pub(crate) struct Workspace {
 }
 
 impl Workspace {
+    /// `opened` is the database files DBDelve was launched with, the last of
+    /// which is the profile it starts in front.
     pub(crate) fn new(
         plugins: Vec<&'static crate::db::Plugin>,
+        opened: Vec<std::path::PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -577,6 +660,16 @@ impl Workspace {
                 workspace.search_settings(cx);
             }
         })
+        .detach();
+        // A map or Settings answers; this is where the answer is kept.
+        let tiles = crate::map::tiles::shared(cx);
+        cx.subscribe(
+            &tiles,
+            |workspace, _, _: &crate::map::tiles::Answered, cx| {
+                workspace.remember_profiles(cx);
+                cx.notify();
+            },
+        )
         .detach();
         let welcome_url = cx.new(|cx| {
             InputState::new(window, cx)
@@ -635,6 +728,7 @@ impl Workspace {
         let mut workspace = Self {
             profiles: Vec::new(),
             unavailable: Vec::new(),
+            copies: 0,
             plugins,
             settings: Settings::default(),
             active: None,
@@ -667,6 +761,7 @@ impl Workspace {
             sidebar_width: std::cell::Cell::new(px(layout::SIDEBAR_DEFAULT_WIDTH)),
             sidebar_container: std::cell::Cell::new(px(0.)),
             sidebar_last_size: std::cell::Cell::new(px(layout::SIDEBAR_DEFAULT_WIDTH)),
+            window_place: window_place(window, cx),
             reference_popup: None,
             reference_checks: 0,
             row_panel: views::RowPanel {
@@ -678,8 +773,10 @@ impl Workspace {
                 focus_input: false,
                 typing: None,
                 revealed: Default::default(),
+                maps: None,
             },
             plan_copied: false,
+            tiles,
             importing: false,
             pending_import: None,
             importable: crate::import::Source::ALL
@@ -703,6 +800,7 @@ impl Workspace {
             store_unreadable: false,
             next_generation: 0,
             palette: None,
+            crumb_picker: None,
             palette_recents: Vec::new(),
             collapsed_projects: HashSet::new(),
             theme_before_preview: None,
@@ -711,8 +809,18 @@ impl Workspace {
             filter_picker: None,
             last_filter_request: 0,
             role_form: None,
+            csv_options: None,
+            csv_export_choice: None,
             grants_view: None,
             last_grants_request: 0,
+            agent_visibility_prompt: None,
+            agent_visibility_blocks_commits: None,
+            agent_audit_open: false,
+            agent_popover_open: false,
+            agent_writes_auto_prompt: false,
+            ai_listed_profiles: HashSet::new(),
+            agent_client: crate::agent::shim::AgentClient::default(),
+            agent: agent::AgentState::default(),
             opacity_input,
             #[cfg(test)]
             held: Vec::new(),
@@ -729,6 +837,7 @@ impl Workspace {
             #[cfg(test)]
             pings: 0,
             focus: cx.focus_handle(),
+            window_handle: window.window_handle(),
             explorer_focus: cx.focus_handle(),
             connections: sidebar::ConnectionsSidebar::new(window, cx),
             dialog_focus: cx.focus_handle(),
@@ -737,12 +846,17 @@ impl Workspace {
             dialog_choice: std::cell::Cell::default(),
             focus_before_dialog: std::cell::RefCell::default(),
             file_looked_at: None,
+            approval_shown: std::cell::RefCell::default(),
+            approval_scroll: std::cell::RefCell::default(),
             welcome_project_focus: std::cell::RefCell::default(),
             update: None,
             update_checks: None,
             manual_check: None,
             about: None,
             theme_reloads: None,
+            system_color_watch: None,
+            system_accent: None,
+            system_color_base: None,
             themes_revision: 0,
             profiles_unsaved: false,
             quit_prompt: false,
@@ -751,6 +865,10 @@ impl Workspace {
         };
 
         let mut load_failure = None;
+        // Read once, here, to decide whether to listen. The window keeps no
+        // copy: a saved one is what would write `true` back over another
+        // window's kill switch (see `agent_access_to_save`).
+        let mut listen_at_launch = false;
         match store::load_profiles(&workspace.plugins) {
             Ok(store::ProfileList {
                 profiles,
@@ -763,6 +881,12 @@ impl Workspace {
                 // Before the first frame, so the window is drawn in the faces
                 // the user picked rather than repainted into them.
                 let stored_settings = stored_settings.unwrap_or_default();
+                workspace.settings.ai_features = stored_settings.ai_features.unwrap_or(false);
+                workspace.settings.agent_policy = crate::agent::policy::AgentPolicy::from_stored(
+                    stored_settings.agent_policy.as_ref(),
+                );
+                listen_at_launch =
+                    workspace.settings.ai_features && stored_settings.agent_access.unwrap_or(false);
                 // Ahead of the fonts and the theme, which size gpui-component's
                 // widgets off the chrome size as they install.
                 let chrome_font_size =
@@ -802,6 +926,10 @@ impl Workspace {
                     .settings
                     .system_theme(system)
                     .unwrap_or_else(|| restored_theme(stored_settings.theme.as_deref(), system));
+                workspace.system_color_base = stored_settings
+                    .match_system_colors
+                    .unwrap_or(false)
+                    .then_some(restored);
                 install_theme(
                     restored.with_opacity(workspace.settings.opacity_for(&restored)),
                     window,
@@ -863,6 +991,13 @@ impl Workspace {
                 ));
                 workspace.settings.files_order =
                     crate::explorer::FilesOrder::from_slug(stored_settings.files_order.as_deref());
+                workspace.settings.csv_export =
+                    restored_csv_export(stored_settings.csv_export.as_ref());
+                let consent =
+                    crate::map::tiles::MapTiles::from_slug(stored_settings.map_tiles.as_deref());
+                workspace
+                    .tiles
+                    .update(cx, |tiles, _| tiles.restore(consent));
                 // Ahead of the restore, which must not prune grids an
                 // unavailable profile under the same id still owns.
                 workspace.unavailable = unavailable;
@@ -885,6 +1020,14 @@ impl Workspace {
                     .chain(workspace.unavailable.iter().map(|gone| gone.id.as_str()))
                     .collect::<Vec<_>>();
                 workspace.projects = projects::normalized_projects(projects, &live);
+                // Only a restore that hid a profile read as Postgres leaves a
+                // choice at launch. Saving after the loop and the projects
+                // writes the whole file, and clears the choice so another
+                // window's later grant is adopted, not overwritten. A launch
+                // that narrowed nothing writes nothing.
+                if !workspace.agent.visibility_choices.is_empty() {
+                    workspace.remember_profiles(cx);
+                }
             }
             Err(failure) => {
                 workspace.store_unreadable = !failure.moved_aside;
@@ -928,6 +1071,20 @@ impl Workspace {
             }
         }
 
+        // After the environment, since a file is what this launch was asked to
+        // open, and before the connect below, which then connects it. Read
+        // here rather than off the window's thread, since nothing is on
+        // screen yet for a stalled mount to hold.
+        let opened = launch::resolve(opened, workspace.saved_files());
+        let (front, refused) = workspace.take_database_files(opened, window, cx);
+        if let Some(index) = front {
+            workspace.active = Some(index);
+            // It replaces the environment's profile, and its form too.
+            workspace.form = None;
+            workspace.remember_profiles(cx);
+        }
+        workspace.note_refused(refused, cx);
+
         // A connection nothing connects at launch gets no other rebuild, and
         // the tree would sit empty over profiles that are all there.
         workspace.rebuild_connections(cx);
@@ -943,11 +1100,18 @@ impl Workspace {
         if let Some(message) = load_failure {
             workspace.note(message, cx);
         }
+        // A refusal is shown and nothing saved changes: the choice is the
+        // user's, and a window that found another one serving can be asked
+        // again from the palette.
+        if listen_at_launch && let Err(text) = workspace.listen_for_agents_at_launch(cx) {
+            workspace.note(text, cx);
+        }
 
         if workspace.settings.check_for_updates {
             workspace.update_checks = Some(Self::check_for_updates(cx));
         }
         workspace.theme_reloads = Some(Self::reload_themes(window, cx));
+        workspace.refresh_system_color_watch(window, cx);
 
         // A rebind capture takes the next keystroke whatever it is, and an
         // interceptor is the only place that can give it one: GPUI matches a
@@ -1013,11 +1177,6 @@ impl Workspace {
         })
         .detach();
 
-        // Finish the buffers and profiles synchronously: the process is going,
-        // and nothing would wait for background work to finish (the keychain's
-        // queue alone is waited for, by `main`). The profiles only when a
-        // write is pending: written unasked, they would put this session's
-        // copy over one another instance saved since.
         // Closing the one window quits, so it asks as Quit does.
         let closing = cx.entity().downgrade();
         window.on_window_should_close(cx, move |_, cx| {
@@ -1025,17 +1184,32 @@ impl Workspace {
                 .update(cx, |workspace, cx| workspace.may_quit(cx))
                 .unwrap_or(true)
         });
+        cx.observe_window_bounds(window, |workspace, window, cx| {
+            workspace.window_place = window_place(window, cx);
+        })
+        .detach();
+        // Finish the buffers and profiles synchronously: the process is going,
+        // and nothing would wait for background work to finish (the keychain's
+        // queue alone is waited for, by `main`). The profiles only when a
+        // write is pending: written unasked, they would put this session's
+        // copy over one another instance saved since.
+        //
+        // The agent socket file goes with the window; the user's choice stays
+        // saved, so the next launch listens again only if access was on.
         cx.on_app_quit(|workspace: &mut Self, cx: &mut Context<Self>| {
+            let _ = store::window::save(&workspace.window_place);
             workspace.persist_buffers(cx);
             if workspace.profiles_unsaved {
                 let _ = workspace.save_profiles(cx);
             }
+            workspace.drop_bridge();
             async {}
         })
         .detach();
         // Another editor may have written the front tab's file while the
         // window was behind it.
         cx.observe_window_activation(window, |workspace, window, cx| {
+            views::cancel_json_copy_on_deactivation(window, cx);
             if window.is_window_active() {
                 workspace.check_front_file(window, cx);
                 workspace.look_at_recent_files(cx);
@@ -1044,10 +1218,12 @@ impl Workspace {
         .detach();
         // Window release also persists when the window closes without Quit.
         cx.on_release(|workspace, cx| {
+            let _ = store::window::save(&workspace.window_place);
             workspace.persist_buffers(cx);
             if workspace.profiles_unsaved {
                 let _ = workspace.save_profiles(cx);
             }
+            workspace.drop_bridge();
         })
         .detach();
 
@@ -1130,6 +1306,24 @@ impl Workspace {
             Some(profile) => profile.session.editor_needs_focus = true,
             None => self.welcome_needs_focus = true,
         }
+    }
+
+    fn disconnect_agents_action(
+        &mut self,
+        _: &DisconnectAgents,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.disconnect_agents(cx);
+    }
+
+    fn show_agent_activity_action(
+        &mut self,
+        _: &ShowAgentActivity,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_agent_activity(cx);
     }
 
     /// A note that may come long after it was asked for, about profile `id`
@@ -1398,7 +1592,7 @@ impl Workspace {
         cx.spawn_in(window, async move |workspace, cx| {
             loop {
                 cx.background_executor().timer(THEME_RECHECK).await;
-                spawn_blocking(cx.background_executor(), theme::user::reload).await;
+                spawn_blocking(cx.background_executor(), theme::user::poll).await;
                 if workspace
                     .update_in(cx, |workspace, window, cx| {
                         workspace.wear_reloaded_themes(window, cx)
@@ -1686,6 +1880,14 @@ enum SidebarSettle {
 /// was too narrow to hold `target` in full -- that squeeze must resolve
 /// through `Resize`, never `Adopt`, or widening the window again could never
 /// recover the width the user actually asked for.
+fn window_place(window: &Window, cx: &App) -> store::window::StoredWindow {
+    let display = window
+        .display(cx)
+        .and_then(|display| display.uuid().ok())
+        .map(|uuid| uuid.to_string());
+    store::window::StoredWindow::new(window.window_bounds(), display)
+}
+
 fn sidebar_settle(
     container: gpui::Pixels,
     last_container: gpui::Pixels,
@@ -1759,6 +1961,89 @@ impl Workspace {
             .children(self.settings_open.then(|| render_settings_panel(self, cx)))
             .into_any_element()
     }
+
+    /// The agent mark for a titlebar, or nothing while AI Features is off or no
+    /// bridge runs. Hover shows a compact status preview; click toggles the
+    /// full MCP popover.
+    fn render_agent_mark(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let t = *theme(cx);
+        let mark = self.agent_mark_state()?;
+        let shared = self.agent_reachable_profiles().count();
+        let tools = self.settings.agent_policy.listed_tool_count();
+        let summary = self.settings.agent_policy.summary();
+        let status = match mark {
+            ui::AgentMark::Listening => "MCP server listening".to_string(),
+            ui::AgentMark::Connected { waiting: 0 } => "Claude Code attached".to_string(),
+            ui::AgentMark::Connected { waiting: 1 } => {
+                "Claude Code attached \u{b7} 1 call waiting".to_string()
+            }
+            ui::AgentMark::Connected { waiting } => {
+                format!("Claude Code attached \u{b7} {waiting} calls waiting")
+            }
+        };
+        let shared_label = if shared == 1 {
+            "1 connection shared".to_string()
+        } else {
+            format!("{shared} connections shared")
+        };
+        let preview =
+            format!("{status}\n{shared_label} \u{b7} {tools} tools\n{summary} Click to change.");
+        // Deferred, so it paints above the blocker a dialog puts over the
+        // titlebar: the mark is the way to cut an agent off, and an agent's
+        // approval is the dialog that is open when that is wanted.
+        Some(
+            div()
+                .child(gpui::deferred(
+                    ui::agent_mark(t, mark)
+                        .tooltip(preview)
+                        .on_click(cx.listener(|workspace, _, _, cx| {
+                            workspace.toggle_agent_popover(cx);
+                        })),
+                ))
+                .into_any_element(),
+        )
+    }
+}
+
+/// One line of the agent call log, newest at the top of the menu: how long ago,
+/// the tool, the connection, how the call ended in plain words, and what it
+/// came to: the rows sent, or the start of the error. A name the agent gave
+/// that resolved nothing is quoted as asked for, so its words never read as a
+/// connection of DBDelve's.
+fn agent_log_label(entry: &agent::LogEntry, now: u64) -> String {
+    let age = ui::relative_age(now.saturating_sub(entry.at) / 1000);
+    let mut line = format!("{age} ago \u{b7} {}", entry.tool.title());
+    match (&entry.resolved, &entry.asked) {
+        (Some(name), _) => line.push_str(&format!(" \u{b7} {name}")),
+        (None, Some(asked)) => line.push_str(&format!(" \u{b7} asked for \"{asked}\"")),
+        (None, None) => {}
+    }
+    if entry.decision == Some(agent::Decision::Approved) {
+        line.push_str(" \u{b7} you approved");
+    }
+    line.push_str(&format!(" \u{b7} {}", entry.status.label()));
+    match (entry.status, entry.shown, &entry.error) {
+        (crate::agent::Status::Executed, Some(1), _) => line.push_str(", 1 row"),
+        (crate::agent::Status::Executed, Some(shown), _) => {
+            line.push_str(&format!(", {shown} rows"))
+        }
+        (crate::agent::Status::Failed, _, Some(error)) => {
+            const SHOWN: usize = 60;
+            let first = error.lines().next().unwrap_or_default();
+            let cut: String = first.chars().take(SHOWN).collect();
+            let more = if first.chars().count() > SHOWN {
+                "…"
+            } else {
+                ""
+            };
+            line.push_str(&format!(": {cut}{more}"));
+        }
+        _ => {}
+    }
+    if entry.requester_gone {
+        line.push_str(" \u{b7} the agent had left");
+    }
+    line
 }
 
 impl Render for Workspace {
@@ -1785,12 +2070,7 @@ impl Render for Workspace {
                 window_radii.bottom_right
             },
         };
-        let imports_rows = self.profile().is_some_and(|profile| {
-            profile
-                .session
-                .active_object()
-                .is_some_and(|tab| tab.takes_imports(profile.config.target()))
-        });
+        let imports_rows = self.importable_object(cx).is_some();
         if imports_rows != self.menu_imports_rows {
             self.menu_imports_rows = imports_rows;
             cx.set_menus(crate::app_menus(imports_rows));
@@ -1824,6 +2104,11 @@ impl Render for Workspace {
         if self.form.is_some() && self.settings_open {
             self.drop_settings(window, cx);
         }
+        // The CSV options are not drawn over the form either, and would come
+        // back with a stale draft the same way.
+        if self.form.is_some() {
+            self.csv_options = None;
+        }
         // All three deferred to render for the `&mut Window` a background task
         // does not have: a connect finds the picked database gone, the
         // catalog that names these tabs resolves, off-thread, and neither a
@@ -1832,9 +2117,12 @@ impl Render for Workspace {
         self.leave_database_left_behind(window, cx);
         self.restore_objects(window, cx);
         self.resume_released(window, cx);
+        self.drain_agent_ui_actions(window, cx);
         self.sync_page_input(window, cx);
         self.sync_row_panel_filter(window, cx);
         self.sync_row_panel_inputs(window, cx);
+        self.sync_row_panel_maps(cx);
+        self.sync_result_map(cx);
         self.sync_import_sql(window, cx);
         // Where a query tab that reached the front without `activate_tab` gets
         // its snapshot read. `session.active` is written in three places --
@@ -1883,7 +2171,23 @@ impl Render for Workspace {
             if form_open {
                 return None;
             }
-            if !profile.session.editor_needs_focus {
+            // A run can remove the switch, which holds the keyboard for the
+            // map, and a new result hides the JSON pane, even where it lands
+            // before a frame could see either go.
+            let session = &profile.session;
+            let view_unmounted = (session.view_focus.contains_focused(window, cx)
+                && !session.offers_result_views(cx))
+                || (session
+                    .json_results()
+                    .is_some_and(|json| json.pane.contains_focused(window, cx))
+                    && session.shown_view(cx) != ResultView::Json
+                    // Picking Table hands the grid the keyboard; nothing
+                    // else leaves it on the handle with the pane gone.
+                    && !(session.offers_result_views(cx)
+                        && session
+                            .active_results()
+                            .is_some_and(|results| results.focus_handle(cx).is_focused(window))));
+            if !profile.session.editor_needs_focus && !view_unmounted {
                 return None;
             }
             // The chip for whatever just took focus glides into view beside
@@ -1896,6 +2200,7 @@ impl Render for Workspace {
             // Whatever the surface in front is: a keystroke reaches the
             // workspace along the focused element's dispatch path, so a
             // surface with nothing focused makes every keybinding dead.
+            let engine = profile.config.engine();
             let focus = match profile.session.active {
                 // Under the import dialog, which only stops the mouse: a
                 // buffer or grid holding focus there would take keys for a
@@ -1907,6 +2212,7 @@ impl Render for Workspace {
                     Some(tab) => Focus::Buffer(tab.editor.clone()),
                     None => Focus::Window,
                 },
+                Tab::Object(_) if let Some(focus) = profile.session.view_focus_target(cx) => focus,
                 Tab::Object(id) => match profile
                     .session
                     .objects
@@ -1914,6 +2220,15 @@ impl Render for Workspace {
                     .find(|tab| tab.id == id)
                     .map(|tab| &tab.body)
                 {
+                    // Tree mode draws the list in the grid's place, so the
+                    // list, not the grid nobody sees, is what takes the keys.
+                    Some(ObjectBody::Relation {
+                        key_tree,
+                        key_tree_focus,
+                        ..
+                    }) if engine.groups_keys_as_tree() && key_tree.enabled => {
+                        Focus::KeyTree(key_tree_focus.clone())
+                    }
                     Some(ObjectBody::Relation { results, .. }) => Focus::Grid(results.clone()),
                     Some(ObjectBody::Structure { grid, .. }) => Focus::Structure(grid.clone()),
                     Some(ObjectBody::Diagram { view, .. }) => {
@@ -1943,6 +2258,10 @@ impl Render for Workspace {
             if input == form.password && form.typed_password_command(cx).is_some() {
                 input = form.password_command.clone();
             }
+            // And is not drawn at all under AWS IAM.
+            if input == form.password && form.uses_aws_iam(cx) {
+                input = form.aws_profile.clone();
+            }
             input.focus_handle(cx).focus(window, cx);
         }
         // Asked for by name rather than read off what holds focus: that is
@@ -1966,10 +2285,17 @@ impl Render for Workspace {
         }
 
         match take_focus {
-            Some(Focus::Buffer(editor)) => editor.focus_handle(cx).focus(window, cx),
+            Some(Focus::Buffer(editor) | Focus::Json(editor)) => {
+                editor.focus_handle(cx).focus(window, cx)
+            }
             Some(Focus::Grid(grid)) => grid.focus_handle(cx).focus(window, cx),
             Some(Focus::Structure(grid)) => grid.focus_handle(cx).focus(window, cx),
-            Some(Focus::Diagram(handle) | Focus::Users(handle)) => handle.focus(window, cx),
+            Some(
+                Focus::KeyTree(handle)
+                | Focus::Diagram(handle)
+                | Focus::Users(handle)
+                | Focus::Map(handle),
+            ) => handle.focus(window, cx),
             Some(Focus::Window) => self.focus.focus(window, cx),
             None => {}
         }
@@ -2024,6 +2350,8 @@ impl Render for Workspace {
                 .on_action(cx.listener(Self::select_theme))
                 .on_action(cx.listener(Self::show_editor))
                 .on_action(cx.listener(Self::submit_connection))
+                .on_action(cx.listener(Self::disconnect_agents_action))
+                .on_action(cx.listener(Self::show_agent_activity_action))
                 .on_action(cx.listener(Self::next_profile))
                 .on_action(cx.listener(Self::zoom_editor_in))
                 .on_action(cx.listener(Self::zoom_editor_out))
@@ -2038,7 +2366,13 @@ impl Render for Workspace {
                 .on_action(cx.listener(Self::quit))
                 // Without a titlebar of its own the form has no drag handle at
                 // all, since the platform's is transparent.
-                .child(titlebar(t, None, Vec::new(), Vec::new(), Vec::new()))
+                .child(titlebar(
+                    t,
+                    None,
+                    self.render_agent_mark(cx).into_iter().collect(),
+                    Vec::new(),
+                    Vec::new(),
+                ))
                 .children(self.render_cleanup_notice(t, cx))
                 .child(
                     div()
@@ -2048,6 +2382,12 @@ impl Render for Workspace {
                 )
                 .children(self.dialog_layer(
                     [
+                        // First, so it is drawn behind every other dialog: an
+                        // agent's unsolicited approval never covers one the user
+                        // is already answering.
+                        ("agent-approval", self.render_agent_approval(cx)),
+                        ("agent-audit", self.render_agent_audit(cx)),
+                        ("agent-writes-auto", self.render_agent_writes_auto(cx)),
                         ("about", self.render_about(cx)),
                         ("import-choice", self.render_import_choice(cx)),
                         ("stable-import", self.render_stable_import(cx)),
@@ -2057,6 +2397,7 @@ impl Render for Workspace {
                     window,
                     cx,
                 ))
+                .children(self.render_agent_popover(cx))
                 .children(self.palette.clone());
         }
         let Some(profile) = self.profile() else {
@@ -2073,6 +2414,8 @@ impl Render for Workspace {
                 .on_action(cx.listener(Self::select_theme))
                 .on_action(cx.listener(Self::show_editor))
                 .on_action(cx.listener(Self::open_connection_form))
+                .on_action(cx.listener(Self::disconnect_agents_action))
+                .on_action(cx.listener(Self::show_agent_activity_action))
                 .on_action(cx.listener(Self::new_project))
                 .on_action(cx.listener(Self::import_from))
                 .on_action(cx.listener(Self::open_settings))
@@ -2093,7 +2436,10 @@ impl Render for Workspace {
                 .child(titlebar(
                     t,
                     None,
-                    self.render_update_pill(cx).into_iter().collect(),
+                    self.render_agent_mark(cx)
+                        .into_iter()
+                        .chain(self.render_update_pill(cx))
+                        .collect(),
                     Vec::new(),
                     Vec::new(),
                 ))
@@ -2102,6 +2448,16 @@ impl Render for Workspace {
                 .child(self.beside_settings(self.render_welcome(window, cx).into_any_element(), cx))
                 .children(self.dialog_layer(
                     [
+                        // Home lists the connections, so an agent's call on a
+                        // visible one and the visibility dialog its row opens
+                        // both arrive here as well as in front of a profile.
+                        ("agent-approval", self.render_agent_approval(cx)),
+                        ("agent-audit", self.render_agent_audit(cx)),
+                        // App-wide options, set with no connection open too;
+                        // stacked as in front of a profile.
+                        ("csv-options", self.render_csv_options(cx)),
+                        ("agent-visibility", self.render_agent_visibility(cx)),
+                        ("agent-writes-auto", self.render_agent_writes_auto(cx)),
                         ("about", self.render_about(cx)),
                         ("import-choice", self.render_import_choice(cx)),
                         ("stable-import", self.render_stable_import(cx)),
@@ -2111,6 +2467,7 @@ impl Render for Workspace {
                     window,
                     cx,
                 ))
+                .children(self.render_agent_popover(cx))
                 .children(self.palette.clone());
         };
         let failed = matches!(profile.state, ProfileState::Failed(_));
@@ -2156,16 +2513,12 @@ impl Render for Workspace {
             .map(|captured| relative_age(store::captured_at().saturating_sub(captured)));
         let stale_buffer =
             snapshot_age.is_some() && matches!(profile.session.active, Tab::Query(_));
-        // Only with the statement to show: a snapshot older than `last_query`
-        // would have the prompt's Refresh run whatever the cursor is on. And
-        // only a read, since a write restored from the last session would
-        // write again.
+        // Only when the result in front has a read of its own to run again.
         let refreshable_snapshot = stale_buffer
-            && profile.session.active_query_tab().is_some_and(|tab| {
-                tab.last_query
-                    .as_deref()
-                    .is_some_and(|sql| sql::rerunnable(profile.config.engine(), sql))
-            });
+            && profile
+                .session
+                .active_query_tab()
+                .is_some_and(|tab| tab.snapshot_refresh(profile.config.engine(), cx).is_some());
         // A query tab's own slot rather than the result in front: a queue run
         // in turn can be showing a statement that finished while the next one
         // runs. Run at once, the slot only holds the run open, and each
@@ -2275,41 +2628,34 @@ impl Render for Workspace {
             });
         // Read off the writer's counter, on the half-second tick its start set
         // going: the rows go to the file, never through anything that redraws.
-        let export_status =
-            profile.session.exporting.as_ref().map(|exporting| {
-                let cancelling = exporting
-                    .progress
-                    .cancelled
-                    .load(std::sync::atomic::Ordering::Relaxed);
-                let rows = exporting
-                    .progress
-                    .rows
-                    .load(std::sync::atomic::Ordering::Relaxed);
-                let workspace = cx.entity().downgrade();
-                div()
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(layout::SPACE_SM))
-                    .child(div().whitespace_nowrap().text_color(t.text_faint).child(
-                        match cancelling {
-                            true => format!("Cancelling the export to {}…", exporting.file),
-                            false => format!(
-                                "Exporting to {}… {} {}",
-                                exporting.file,
-                                group_thousands(rows as u64),
-                                if rows == 1 { "row" } else { "rows" }
-                            ),
-                        },
-                    ))
-                    .children((!cancelling).then(|| {
-                        button("cancel-export", "Cancel", Tone::Quiet, Control::Compact, t)
-                            .on_click(move |_, _, cx| {
-                                _ = workspace
-                                    .update(cx, |workspace, cx| workspace.cancel_export(cx));
-                            })
-                    }))
-            });
+        // One button, so a click anywhere on the label cancels. It stands on
+        // the notice line, where the export's outcome replaces it, at the
+        // right end above the Export buttons that started it.
+        let export_status = profile.session.exporting.as_ref().map(|exporting| {
+            let cancelling = exporting
+                .progress
+                .cancelled
+                .load(std::sync::atomic::Ordering::Relaxed);
+            let rows = exporting
+                .progress
+                .rows
+                .load(std::sync::atomic::Ordering::Relaxed);
+            let workspace = cx.entity().downgrade();
+            let label = export_status_label(exporting.format, rows, cancelling);
+            div()
+                .debug_selector(|| "export-status".to_string())
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .child(
+                    button("cancel-export", label, Tone::Primary, Control::Compact, t)
+                        .debug_selector(|| "cancel-export".to_string())
+                        .tooltip("Click to cancel")
+                        .disabled(cancelling)
+                        .on_click(move |_, _, cx| {
+                            _ = workspace.update(cx, |workspace, cx| workspace.cancel_export(cx));
+                        }),
+                )
+        });
         let query_status = match profile.session.active_query() {
             Some(QueryState::Complete {
                 rows,
@@ -2411,11 +2757,24 @@ impl Render for Workspace {
         let has_pending = pending_count > 0;
         let has_results = self.has_results(cx);
         let show_result_actions = has_results && !has_pending;
+        // What the selector beside Export offers of this result, and which of
+        // its formats the tab writes it in. Read only where the buttons show:
+        // the target copies every column name of the result.
+        let export_selector = show_result_actions.then(|| {
+            let target = self.insert_target(cx);
+            let offered: Vec<(ExportFormat, bool)> = ExportFormat::ALL
+                .into_iter()
+                .map(|format| (format, format.offered_on(engine, &target)))
+                .collect();
+            (
+                offered,
+                profile.session.export_format().effective(engine, &target),
+            )
+        });
         // Its menu dispatches into the grid, the context `cmd-v` is bound in.
-        let import_menu = profile
-            .session
-            .active_object()
-            .filter(|tab| !has_pending && tab.takes_imports(profile.config.target()))
+        let import_menu = self
+            .importable_object(cx)
+            .filter(|_| !has_pending)
             .and_then(|tab| match &tab.body {
                 ObjectBody::Relation { results, .. } => Some(results.focus_handle(cx)),
                 _ => None,
@@ -2443,6 +2802,7 @@ impl Render for Workspace {
         let previous_workspace = apply_workspace.clone();
         let next_workspace = apply_workspace.clone();
         let copy_menu_workspace = apply_workspace.clone();
+        let format_workspace = apply_workspace.clone();
         let refresh_workspace = apply_workspace.clone();
         let ddl_workspace = apply_workspace.clone();
         let insert_workspace = apply_workspace.clone();
@@ -2453,7 +2813,6 @@ impl Render for Workspace {
         let bar_has_content = inline_status.is_some()
             || left_stats.is_some()
             || count_control.is_some()
-            || export_status.is_some()
             || paging.is_some()
             || view_sorting.is_some()
             || edit_mode.is_some()
@@ -2468,7 +2827,8 @@ impl Render for Workspace {
         // The status bar owns the content's bottom edge when it is there; a
         // notice line below the body does too. Only when nothing sits below
         // the body do its corners meet the frame.
-        let content_corners = if bar_has_content || notice.is_some() {
+        let has_strip = export_status.is_some() || notice.is_some();
+        let content_corners = if bar_has_content || has_strip {
             gpui::Corners::default()
         } else {
             edge_corners
@@ -2482,8 +2842,11 @@ impl Render for Workspace {
         };
 
         // On a line of its own above the bar, free to wrap, so no width cuts it
-        // and the bar keeps its room for what a keystroke will do.
-        let notice_line = notice.map(|notice| {
+        // and the bar keeps its room for what a keystroke will do. A running
+        // export's status sits at its right end beside any notice, so neither
+        // hides the other: a refusal or a confirmation made while the export
+        // runs is read at once, not after it.
+        let notice_strip = || {
             div()
                 .id("status-notice")
                 .debug_selector(|| "status-notice".into())
@@ -2498,7 +2861,19 @@ impl Render for Workspace {
                 .rounded_bl(notice_corners.bottom_left)
                 .rounded_br(notice_corners.bottom_right)
                 .text_color(t.text_muted)
-                .child(one_line(&notice))
+        };
+        let notice_line = has_strip.then(|| {
+            notice_strip()
+                .flex()
+                .items_center()
+                .gap(px(layout::SPACE_SM))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .children(notice.as_deref().map(one_line)),
+                )
+                .children(export_status)
         });
 
         let status_bar = bar_has_content.then(|| {
@@ -2542,8 +2917,7 @@ impl Render for Workspace {
                                 .text_color(t.text_faint)
                                 .child(stats)
                         }))
-                        .children(count_control)
-                        .children(export_status),
+                        .children(count_control),
                 )
                 // Between two sides that share the free space equally, so
                 // it sits at the middle of the bar whatever either holds.
@@ -2604,21 +2978,59 @@ impl Render for Workspace {
                         // Not beside pending edits: these write the rows as
                         // fetched, not the values on screen, and the review
                         // controls need the room.
-                        .children(show_result_actions.then(|| {
+                        .children(export_selector.map(|(export_offered, export_shown_as)| {
                             let export = ExportMenu {
                                 workspace: copy_menu_workspace.clone(),
-                                sql: engine.syntax() == db::Syntax::Sql,
                             };
-                            button("export-results", "Export", Tone::Quiet, Control::Compact, t)
-                                .debug_selector(|| "export-results".into())
+                            let formats = ExportFormatMenu {
+                                workspace: format_workspace.clone(),
+                                offered: export_offered,
+                                shown: export_shown_as,
+                            };
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(layout::SPACE_SM))
                                 .child(
-                                    icon(icon::CHEVRON_DOWN)
-                                        .size(px(layout::chrome(layout::ICON_SIZE)))
-                                        .text_color(t.text_faint),
+                                    button(
+                                        "export-format",
+                                        format!(
+                                            "Export as: {}",
+                                            export_label(
+                                                export_shown_as,
+                                                &self.settings.csv_export
+                                            )
+                                        ),
+                                        Tone::Quiet,
+                                        Control::Compact,
+                                        t,
+                                    )
+                                    .debug_selector(|| "export-format".into())
+                                    .child(
+                                        icon(icon::CHEVRON_DOWN)
+                                            .size(px(layout::chrome(layout::ICON_SIZE)))
+                                            .text_color(t.text_faint),
+                                    )
+                                    .dropdown_menu(move |menu, _, _| formats.build(menu)),
                                 )
-                                .dropdown_menu(move |menu, window, cx| {
-                                    export.build(menu, window, cx)
-                                })
+                                .child(
+                                    button(
+                                        "export-results",
+                                        "Export",
+                                        Tone::Quiet,
+                                        Control::Compact,
+                                        t,
+                                    )
+                                    .debug_selector(|| "export-results".into())
+                                    .child(
+                                        icon(icon::CHEVRON_DOWN)
+                                            .size(px(layout::chrome(layout::ICON_SIZE)))
+                                            .text_color(t.text_faint),
+                                    )
+                                    .dropdown_menu(
+                                        move |menu, window, cx| export.build(menu, window, cx),
+                                    ),
+                                )
                         }))
                         .children(structure_copies.map(|(ddl, insert)| {
                             div()
@@ -2783,6 +3195,7 @@ impl Render for Workspace {
                 self.custom_limit.as_ref(),
                 &self.settings.custom_keybindings,
                 content_corners,
+                window,
                 cx,
             )))
             .children(results_status);
@@ -2894,6 +3307,8 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::switch_connection))
             .on_action(cx.listener(Self::disconnect))
             .on_action(cx.listener(Self::toggle_sidebar))
+            .on_action(cx.listener(Self::disconnect_agents_action))
+            .on_action(cx.listener(Self::show_agent_activity_action))
             .on_action(cx.listener(Self::focus_sidebar))
             .on_action(cx.listener(Self::collapse_all_schemas))
             .on_action(cx.listener(Self::expand_all_schemas))
@@ -2945,6 +3360,8 @@ impl Render for Workspace {
                     .on_action(cx.listener(Self::go_to_column))
                     .on_action(cx.listener(Self::toggle_results))
                     .on_action(cx.listener(Self::toggle_row_panel))
+                    .on_action(cx.listener(Self::toggle_json_results))
+                    .on_action(cx.listener(Self::toggle_map_results))
                     .on_action(cx.listener(Self::toggle_row_edit))
                     .on_action(cx.listener(Self::toggle_structure))
                     .on_action(cx.listener(Self::toggle_results_focus))
@@ -3004,6 +3421,7 @@ impl Render for Workspace {
                                 })
                                 .into_any_element()
                         })
+                        .chain(self.render_agent_mark(cx))
                         .chain(update_pill)
                         .collect(),
                         [
@@ -3017,6 +3435,20 @@ impl Render for Workspace {
                             .debug_selector(|| "toggle-sidebar".into())
                             .on_click(cx.listener(|workspace, _, window, cx| {
                                 workspace.toggle_sidebar(&ToggleSidebar, window, cx);
+                            }))
+                            .into_any_element(),
+                            icon_button(
+                                "all-connections",
+                                icon::DATABASE,
+                                Tone::Quiet,
+                                Control::Compact,
+                                t,
+                            )
+                            .debug_selector(|| "all-connections".into())
+                            .accessibility_label("All connections")
+                            .tooltip("All connections")
+                            .on_click(cx.listener(|workspace, _, window, cx| {
+                                workspace.open_connections(window, cx)
                             }))
                             .into_any_element(),
                             self.render_connection_name(cx),
@@ -3056,6 +3488,11 @@ impl Render for Workspace {
                     .child(self.beside_settings(main_pane, cx))
                     .children(self.dialog_layer(
                         [
+                            // First, so it is drawn behind every other dialog: an
+                            // agent's unsolicited approval never covers one the user is
+                            // already answering, and `escape` reaches it last.
+                            ("agent-approval", self.render_agent_approval(cx)),
+                            ("agent-audit", self.render_agent_audit(cx)),
                             ("show-ddl", self.render_show_ddl(cx)),
                             ("filter-picker", self.render_filter_picker(window, cx)),
                             ("show-grants", self.render_show_grants(window, cx)),
@@ -3066,6 +3503,7 @@ impl Render for Workspace {
                             ("discard", self.render_discard_confirmation(cx)),
                             ("forget-file", self.render_forget_file(cx)),
                             ("schema-export", self.render_schema_export(cx)),
+                            ("csv-options", self.render_csv_options(cx)),
                             ("end-transaction", self.render_end_transaction(cx)),
                             ("about", self.render_about(cx)),
                             ("import-choice", self.render_import_choice(cx)),
@@ -3073,7 +3511,10 @@ impl Render for Workspace {
                             // the question has to be the dialog in front then.
                             ("stable-import", self.render_stable_import(cx)),
                             ("quit", self.render_quit(cx)),
+                            ("agent-visibility", self.render_agent_visibility(cx)),
+                            ("agent-writes-auto", self.render_agent_writes_auto(cx)),
                             ("pending-export", self.render_pending_export(cx)),
+                            ("extension-mismatch", self.render_extension_warning(cx)),
                             ("pending-run", self.render_pending_run(cx)),
                             ("queue-failure", self.render_queue_failure(cx)),
                             ("stale-edit", self.render_stale_edit(cx)),
@@ -3082,6 +3523,7 @@ impl Render for Workspace {
                         cx,
                     )),
             )
+            .children(self.render_agent_popover(cx))
             .children(self.palette.clone())
             .children(self.render_reference_popup(cx))
     }
@@ -3374,6 +3816,102 @@ pub(crate) fn restored_opacity(stored: Option<f32>) -> f32 {
         .unwrap_or(theme::OPACITY_DEFAULT)
 }
 
+/// CSV Options read back from disk, each field on its own, so one this build
+/// cannot read costs that option alone. A set whose fields each read but that
+/// together would write a file Import Rows cannot read back is dropped whole:
+/// which field is the wrong one is a guess.
+pub(crate) fn restored_csv_export(stored: Option<&store::StoredCsvExport>) -> Delimited {
+    let (restored, lost) = read_csv_export(stored);
+    // One line per load, whichever way the options were lost.
+    if let Some(lost) = lost {
+        tracing::warn!("{lost}");
+    }
+    restored
+}
+
+/// [`restored_csv_export`] and what there is to log of it, for a read made
+/// again while the app runs, which says nothing: the load already did.
+pub(crate) fn read_csv_export(
+    stored: Option<&store::StoredCsvExport>,
+) -> (Delimited, Option<&'static str>) {
+    let Some(stored) = stored else {
+        return (Delimited::default(), None);
+    };
+    let default = Delimited::default();
+    let delimiter = stored
+        .delimiter
+        .as_deref()
+        .and_then(|text| {
+            let mut chars = text.chars();
+            chars.next().filter(|_| chars.next().is_none())
+        })
+        .filter(|&delimiter| {
+            Delimited {
+                delimiter,
+                ..Delimited::default()
+            }
+            .check()
+            .is_ok()
+        });
+    // Checked against a tab, which the NULL text may never hold anyway, so
+    // only its own rules decide here and the delimiter's are left to the
+    // whole set below.
+    let null = stored.null.clone().filter(|null| {
+        Delimited {
+            delimiter: '\t',
+            null: null.clone(),
+            ..Delimited::default()
+        }
+        .check()
+        .is_ok()
+    });
+    let quote = [Quoting::AsNeeded, Quoting::All]
+        .into_iter()
+        .find(|quote| stored.quote.as_deref() == Some(quote.slug()));
+    let line_end = [LineEnd::Lf, LineEnd::CrLf]
+        .into_iter()
+        .find(|line_end| stored.line_end.as_deref() == Some(line_end.slug()));
+    // One this build cannot read or use costs that option alone.
+    let dropped = stored.unread
+        || (stored.delimiter.is_some() && delimiter.is_none())
+        || (stored.null.is_some() && null.is_none())
+        || (stored.quote.is_some() && quote.is_none())
+        || (stored.line_end.is_some() && line_end.is_none());
+    let restored = Delimited {
+        delimiter: delimiter.unwrap_or(default.delimiter),
+        header: stored.header.unwrap_or(default.header),
+        null: null.unwrap_or_default(),
+        quote: quote.unwrap_or(default.quote),
+        line_end: line_end.unwrap_or(default.line_end),
+    };
+    if restored.check().is_err() {
+        return (
+            default,
+            Some("csv export options in profiles.toml were invalid; using defaults"),
+        );
+    }
+    let lost =
+        dropped.then_some("a csv export option in profiles.toml was invalid; using its default");
+    (restored, lost)
+}
+
+/// The CSV Options as `profiles.toml` holds them: only those that differ from
+/// the default, and nothing at all while none does.
+pub(crate) fn stored_csv_export(options: &Delimited) -> Option<store::StoredCsvExport> {
+    if options.is_default() {
+        return None;
+    }
+    let default = Delimited::default();
+    Some(store::StoredCsvExport {
+        delimiter: (options.delimiter != default.delimiter).then(|| options.delimiter.to_string()),
+        header: (options.header != default.header).then_some(options.header),
+        null: (options.null != default.null).then(|| options.null.clone()),
+        quote: (options.quote != default.quote).then(|| options.quote.slug().into()),
+        line_end: (options.line_end != default.line_end).then(|| options.line_end.slug().into()),
+        unread: false,
+    })
+}
+
 pub(crate) fn opacity_percent(opacity: f32) -> u32 {
     (opacity * 100.0).round() as u32
 }
@@ -3448,6 +3986,7 @@ mod tests {
             statement_timeout: 0,
             ssm: None,
             proxy: None,
+            kubernetes: None,
             ssh: None,
         }))
         .unwrap();
@@ -3681,5 +4220,248 @@ mod tests {
             zoom = stepped_zoom(zoom, true);
             assert_eq!(zoom, level);
         }
+    }
+}
+
+/// What the notice line says while an export of every row runs.
+fn export_status_label(format: ExportFormat, rows: usize, cancelling: bool) -> String {
+    match cancelling {
+        true => format!("Cancelling the export as {}\u{2026}", format.label()),
+        false => format!(
+            "Exporting as {}\u{2026} {} {}",
+            format.label(),
+            group_thousands(rows as u64),
+            if rows == 1 { "row" } else { "rows" }
+        ),
+    }
+}
+
+#[cfg(test)]
+mod export_status_tests {
+    use super::*;
+
+    #[test]
+    fn the_status_names_the_format_and_counts_rows() {
+        assert_eq!(
+            export_status_label(ExportFormat::Json, 12_345, false),
+            "Exporting as JSON\u{2026} 12,345 rows"
+        );
+        assert_eq!(
+            export_status_label(ExportFormat::Csv, 1, false),
+            "Exporting as CSV\u{2026} 1 row"
+        );
+        assert_eq!(
+            export_status_label(ExportFormat::Csv, 9, true),
+            "Cancelling the export as CSV\u{2026}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod csv_export_tests {
+    use super::*;
+
+    /// Every combination the export tests write, as `profiles.toml` holds it.
+    fn grid() -> Vec<Delimited> {
+        let mut grid = Vec::new();
+        for delimiter in [',', ';', '\t', '|', '^', '§'] {
+            for header in [true, false] {
+                for null in ["", "NULL", "\\N"] {
+                    for quote in [Quoting::AsNeeded, Quoting::All] {
+                        for line_end in [LineEnd::Lf, LineEnd::CrLf] {
+                            grid.push(Delimited {
+                                delimiter,
+                                header,
+                                null: null.into(),
+                                quote,
+                                line_end,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        grid
+    }
+
+    /// `options` saved to TOML text and read back, as a save and the next
+    /// launch would.
+    fn through_the_file(options: &Delimited) -> Delimited {
+        let text = toml::to_string(&store::StoredSettings {
+            csv_export: stored_csv_export(options),
+            ..store::StoredSettings::default()
+        })
+        .expect("settings must encode");
+        let read: store::StoredSettings = toml::from_str(&text).expect("settings must decode");
+        restored_csv_export(read.csv_export.as_ref())
+    }
+
+    #[test]
+    fn every_option_combination_reads_back_as_it_was_saved() {
+        let grid = grid();
+        assert_eq!(grid.len(), 144);
+        for options in grid {
+            assert_eq!(
+                restored_csv_export(stored_csv_export(&options).as_ref()),
+                options
+            );
+            assert_eq!(through_the_file(&options), options);
+        }
+    }
+
+    #[test]
+    fn default_options_write_no_table() {
+        assert_eq!(stored_csv_export(&Delimited::default()), None);
+        let text = toml::to_string(&store::StoredSettings {
+            csv_export: stored_csv_export(&Delimited::default()),
+            ..store::StoredSettings::default()
+        })
+        .expect("settings must encode");
+        assert!(!text.contains("csv_export"), "{text}");
+        assert_eq!(restored_csv_export(None), Delimited::default());
+    }
+
+    #[test]
+    fn only_the_options_that_differ_are_written() {
+        let stored = stored_csv_export(&Delimited {
+            delimiter: ';',
+            line_end: LineEnd::CrLf,
+            ..Delimited::default()
+        });
+        assert_eq!(
+            stored,
+            Some(store::StoredCsvExport {
+                delimiter: Some(";".into()),
+                line_end: Some("crlf".into()),
+                ..store::StoredCsvExport::default()
+            })
+        );
+    }
+
+    #[test]
+    fn a_value_of_the_wrong_type_costs_only_its_own_option() {
+        let stored = store::StoredCsvExport {
+            delimiter: Some(";".into()),
+            line_end: Some("crlf".into()),
+            unread: true,
+            ..store::StoredCsvExport::default()
+        };
+        assert_eq!(
+            restored_csv_export(Some(&stored)),
+            Delimited {
+                delimiter: ';',
+                line_end: LineEnd::CrLf,
+                ..Delimited::default()
+            }
+        );
+    }
+
+    #[test]
+    fn a_field_that_does_not_read_falls_back_to_its_own_default() {
+        let good = store::StoredCsvExport {
+            delimiter: Some(";".into()),
+            header: Some(false),
+            null: Some("NULL".into()),
+            quote: Some("all".into()),
+            line_end: Some("crlf".into()),
+            unread: false,
+        };
+        let expected = restored_csv_export(Some(&good));
+        assert_eq!(
+            expected,
+            Delimited {
+                delimiter: ';',
+                header: false,
+                null: "NULL".into(),
+                quote: Quoting::All,
+                line_end: LineEnd::CrLf,
+            }
+        );
+        let cases: [(store::StoredCsvExport, Delimited); 7] = [
+            (
+                store::StoredCsvExport {
+                    delimiter: Some(String::new()),
+                    ..good.clone()
+                },
+                Delimited {
+                    delimiter: ',',
+                    ..expected.clone()
+                },
+            ),
+            (
+                store::StoredCsvExport {
+                    delimiter: Some("ab".into()),
+                    ..good.clone()
+                },
+                Delimited {
+                    delimiter: ',',
+                    ..expected.clone()
+                },
+            ),
+            (
+                store::StoredCsvExport {
+                    delimiter: Some("\"".into()),
+                    ..good.clone()
+                },
+                Delimited {
+                    delimiter: ',',
+                    ..expected.clone()
+                },
+            ),
+            (
+                store::StoredCsvExport {
+                    quote: Some("bogus".into()),
+                    ..good.clone()
+                },
+                Delimited {
+                    quote: Quoting::AsNeeded,
+                    ..expected.clone()
+                },
+            ),
+            (
+                store::StoredCsvExport {
+                    line_end: Some("bogus".into()),
+                    ..good.clone()
+                },
+                Delimited {
+                    line_end: LineEnd::Lf,
+                    ..expected.clone()
+                },
+            ),
+            (
+                store::StoredCsvExport {
+                    null: Some("a\"b".into()),
+                    ..good.clone()
+                },
+                Delimited {
+                    null: String::new(),
+                    ..expected.clone()
+                },
+            ),
+            (
+                store::StoredCsvExport {
+                    null: Some(" NULL".into()),
+                    ..good.clone()
+                },
+                Delimited {
+                    null: String::new(),
+                    ..expected.clone()
+                },
+            ),
+        ];
+        for (stored, restored) in cases {
+            assert_eq!(restored_csv_export(Some(&stored)), restored, "{stored:?}");
+        }
+    }
+
+    #[test]
+    fn options_that_each_read_but_clash_fall_back_whole() {
+        let stored = store::StoredCsvExport {
+            delimiter: Some(";".into()),
+            header: Some(false),
+            null: Some("a;b".into()),
+            ..store::StoredCsvExport::default()
+        };
+        assert_eq!(restored_csv_export(Some(&stored)), Delimited::default());
     }
 }

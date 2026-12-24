@@ -239,12 +239,13 @@ Decided, and not to be re-litigated:
   reset took any open transaction and temp tables with it.
 - **A statement timeout is one number per profile, applied at connect**, and
   each engine buys something different with it. Postgres's `statement_timeout`
-  bounds any statement; MySQL's `max_execution_time` bounds read-only `SELECT`s
-  only, so a runaway `UPDATE` or `ALTER` there is Cancel's problem alone, and a
-  server older than 5.7.8 fails the connect rather than the statement;
-  MariaDB's `max_statement_time` bounds any statement, as Postgres's does (an
-  interrupted `DO` there is only a warning, so its live test bounds a `SET`),
-  and a server older than 10.1 lacks it and fails the connect the same way;
+  bounds any statement; MySQL's `max_execution_time` (from 5.7.8) bounds
+  read-only `SELECT`s only, so a runaway `UPDATE` or `ALTER` there is Cancel's
+  problem alone, and older servers skip the variable and use a client-side
+  timer firing `KILL QUERY`; MariaDB's `max_statement_time` (from 10.1) bounds
+  any statement, as Postgres's does (an interrupted `DO` there is only a
+  warning, so its live test bounds a `SET`), and older servers fall back to the
+  same client-side `KILL QUERY` timer;
   SQLite has no such setting and gets a wall-clock timer firing
   `sqlite3_interrupt`, which counts waiting on a lock the same as scanning; SQL
   Server has none either and gets a timer around the run, which stops the
@@ -301,7 +302,9 @@ Decided, and not to be re-litigated:
   the tunnel, TLS and `.pgpass`, so a password in it never reaches the profile or
   the Keychain, and that connection's side sessions keep what it read.
   What the profile states wins, then the service, then the `PG*` variables, and a
-  setting DBDelve cannot carry is refused by name rather than dropped.
+  setting DBDelve cannot carry is refused by name rather than dropped. A user
+  none of them names is the system login, libpq's default, resolved there too so
+  `.pgpass` and a password command look up the name the server is sent.
   An endpoint with no host still retains an explicit port beside its service:
   startup matching must not replace a service's port with a saved override.
   `ServerConfig::sslmode` has no "unset", so the default `prefer` means the
@@ -665,6 +668,32 @@ Decided, and not to be re-litigated:
 - **`CHECK` constraints are absent** from the Structure tab on MySQL and SQLite.
   SQLite keeps them only in the `CREATE TABLE` text; MySQL's
   `information_schema.CHECK_CONSTRAINTS` only exists from 8.0.16.
+- **A column's comment is read in the structure query that already runs**, as
+  `column_comment`, which `assemble_structure` treats as optional: SQLite,
+  MongoDB, Redis and plugins keep none and leave it out. SQL Server's is the
+  `MS_Description` extended property, the one SSMS writes; any other property
+  is the user's own and not a comment. MySQL's `COLUMN_COMMENT` predates every
+  server DBDelve reaches, so it is named outright rather than probed.
+  Postgres sends it as hex bytes, read with `�` for a byte that is not UTF-8:
+  a SQL_ASCII database stores whatever bytes it is given, and one such comment
+  would otherwise fail the whole tab.
+- **An enum column's values (`ColumnDefinition::choices`) come from the
+  catalog, never from the rows**, in the server's own order. Postgres reads
+  `pg_enum` in the structure query, through every domain the column's type is
+  built on (a domain names its own base, which may be another domain), as
+  hex bytes for the comment's reason, but strictly: a label that is not UTF-8
+  offers the column nothing, since a `�` would be a value it does not hold.
+  A domain's `CHECK` is not applied, so the values it refuses are listed too.
+  MySQL, MariaDB, DuckDB and ClickHouse spell the values in the type itself,
+  read by one parser (`db::enum_labels`) that gives nothing rather than part
+  of a list it cannot read whole, an escape it does not know included:
+  `COLUMN_TYPE` doubles a quote and a backslash under every `sql_mode`, and
+  is built in `utf8mb3`, so an emoji reads as `?` there and in `SHOW CREATE
+  TABLE` alike, and a column with a `?` in any value is offered none;
+  DuckDB's lowercased `data_type` would lowercase the values, so its declared
+  type is read beside it; ClickHouse numbers each value, escapes with
+  backslashes, wraps a nullable one in `Nullable(…)` and lists by number.
+  An array of enums and a MySQL `SET` hold several values, and offer none.
 - **A SQLite generated column's expression is parsed out of the `CREATE
   TABLE`**, the only place SQLite keeps it. `pragma_table_xinfo` says which
   columns are generated (`table_info` leaves them out); one whose `CREATE`
@@ -817,7 +846,7 @@ Decided, and not to be re-litigated:
     `xml`, `point` and `polygon` (no `=`
     of their own: `operator does not exist`), `box`, `circle` and `path` (an
     `=` that compares size, so a row is found with others it is not), `line`
-    and `lseg`, the PostGIS types (the grid shows a WKT with no SRID),
+    and `lseg`, the PostGIS types (the grid's WKT leaves an SRID of 4326 off),
     `cidr`, and every array, range, enum and domain. Only an ordinary table
     qualifies; a view or a foreign table has no rows to write back.
   - DuckDB lists `TINYINT` to `UHUGEINT`, `BOOLEAN`, `VARCHAR`, `FLOAT`,
@@ -913,7 +942,12 @@ Decided, and not to be re-litigated:
   `USING fts` index. Turso Cloud and remote libSQL are not supported. The
   catalog, structure, DDL and references run through `sqlite::Schema`, the same
   pragmas as SQLite minus the schema argument, which Turso's pragma functions
-  refuse; its `__turso_internal_` tables are hidden. `multiprocess_wal` is
+  refuse; its `__turso_internal_` tables are hidden. The ER diagram's graph
+  cannot take those: without a schema they resolve a name `temp` first, so it
+  reads each table through schema-qualified `PRAGMA` statements, and takes
+  foreign keys from the stored `CREATE TABLE` through `turso_core`'s own schema
+  parser, because `foreign_key_list` gives the same empty `to` for a key naming
+  no column and one naming `""`. `multiprocess_wal` is
   switched on only when a `-tshm` sidecar already exists, since the library
   refuses a mixed open against a live process. Where the IO backend has no
   shared WAL (Windows), the open falls back to a plain one, which the library
@@ -1026,6 +1060,59 @@ Decided, and not to be re-litigated:
   sees one that vanished); a query tab never offers Row. A Row send's read-back
   that fails after its `updateOne` landed is told as written with the read
   failing (`read_back_after_write`), never as a refusal that keeps the edits.
+- **MongoDB's AWS IAM login takes its credentials from a provider per client**
+  (`src/db/aws.rs`), and DBDelve never writes the process environment to pick
+  one: a profile names its own AWS profile and region (`MongoConfig::aws_profile`, `aws_region`), so two
+  connections on two identities run at once. Neither is a connection-string
+  option and neither reaches the driver's URI. The mechanism itself is written
+  in one place, the Options text (`mongo::uses_aws_iam`): the form's
+  Authentication picker reads it from there and rewrites it there
+  (`with_aws_iam`), so a pasted URL and the picker cannot disagree.
+  - A named profile is resolved by the SDK's profile provider alone, not its
+    default chain, which tries the environment's access keys first and would
+    log the profile in as somebody else. Blank is the default chain.
+  - The driver asks the provider at every login, which is every socket its
+    pool opens, and the SDK's providers do not cache. `aws::Provider` keeps
+    what they return until five minutes before it expires, and that is the
+    whole of the refresh: a `credential_process` runs once per expiry, not once
+    per socket. The SDK's provider is built per resolve, since one kept reads
+    the AWS files once and never again, and each resolve is bounded
+    (`RESOLVE_TIMEOUT`), since it holds the lock later logins wait on.
+    Credentials that carry no expiry are kept five minutes: they
+    may still be temporary ones a file or a process hands out undated.
+  - The login is made over TLS or not at all: it carries a session token and
+    a signed request, so `disable` is refused and `prefer` loses its plaintext
+    retry. Stricter than asked, never weaker. The form moves a mode still on
+    the default to `verify-full` when the mechanism arrives, by the picker or
+    typed into Options (`ConnectionForm::follow_aws_iam`), and puts it back
+    when it leaves, and a
+    URL that sets no TLS option reads as `verify-full` too; `prefer` and `require` picked by the
+    user stay what they are everywhere, TLS that does not check the server.
+  - No AWS secret is stored. A session token in Options
+    (`authMechanismProperties=AWS_SESSION_TOKEN:…`) is refused by the form, by
+    a pasted URL and at connect (`mongo::aws_secret_in`), since Options is
+    written to `profiles.toml` as typed; a pasted URL with access keys beside
+    the mechanism is refused too, because the form would drop them and log in
+    as whoever the default chain finds.
+  - The AWS SDK's own log lines never reach the log (`logging::no_driver_errors`):
+    it logs the access key ID it loaded, and a failed `credential_process`'s
+    stderr.
+  - It resolves once before the first login (`Provider::check`), because a
+    failure inside the handshake surfaces as a server that did not answer.
+    The driver reports a failed provider as the SDK's one fixed sentence, so
+    the provider keeps why (`failure`) and `Connection::call` shows that for an
+    authentication error on a later socket.
+  - Under AWS IAM the form sends no user and no password and leaves the saved
+    password in the keychain. With no user the URI carries no credentials, so
+    a password restored from the keychain at connect is never read as a secret
+    key. A user beside the mechanism would be an access key the driver signs
+    with, its secret the password: DBDelve keeps no AWS keys, so that is
+    refused at connect and at import (`MongoConfig::aws_keys`) rather than
+    signed with or quietly swapped for the default chain. A login the SDK
+    signs never asks the keychain for a password.
+  - A `credential_process`'s output is never put in an error. The sign-in hint
+    names `aws sso login` because that is the command the AWS SDK's own SSO
+    cache is written by.
 - **A missing field is not a null.** A document may lack a field another has, and
   the grid says so: a missing cell renders empty with no `NULL` label, a null
   renders `NULL`, and a snapshot keeps the difference.
@@ -1039,10 +1126,11 @@ Decided, and not to be re-litigated:
   there by dropping it**, which the driver kills on the server and which
   undoes nothing; an aggregate with `$out` or `$merge` runs to its end. The
   first batch is sized to limit+1 (capped at 10,000) unless the statement set
-  its own `batchSize`. A
-  command's reply is one document of at most 16MB and is not capped. Rows
-  are not streamed into the grid: a later document can bring a field no
-  earlier one had, so the columns are not known until the last one is in.
+  its own `batchSize`. A command returns one document of at most 16MB.
+  For `distinct` the full reply gives the count, but only values within the
+  row limit become rows. A later document can bring a field no earlier one
+  had, so the columns are not known until the last one is in and rows are
+  not streamed into the grid.
 - **Cancel goes by session, not by comment.** Every run is sent in a driver
   session of its own with the statement untouched (a user's `comment` is theirs
   and is never rewritten to carry a tag). `cancel` takes `&self`, finds the run's
@@ -1057,7 +1145,7 @@ Decided, and not to be re-litigated:
   saves it as it was.
 
 - **Redis is a command language of its own, classified by table.** As with
-  MongoDB, `holds_read_only` is false and `redis_cmd::classify` is the only
+  MongoDB, `holds_read_only` is false and `redis_cmd::classify_lines` is the only
   Read-only boundary; it fails closed on any name it does not list. There is
   no `EXPLAIN`, no transaction to bracket a batch with (`transaction_start` is
   `None`: a batch applies in order and a failure says which command failed and
@@ -1299,3 +1387,71 @@ Decided, and not to be re-litigated:
   (`EngineSpec::dbms_names`), suggests that dialect, one click to take it; a
   dialect that also has a built-in driver says what the built-in does that
   the plugin cannot.
+
+## Agent connections
+
+An agent reads through a connection of its own, never the user's. What it
+carries, engine by engine:
+
+- **A statement timeout, always.** `AGENT_TIMEOUT` (30 seconds), or the
+  profile's own when that is lower; a profile with none gets the 30. What it
+  bounds is what `ServerConfig::statement_timeout` says for the engine: on
+  MySQL it bounds only read-only `SELECT`s, which is all an agent sends; SQLite
+  and DuckDB stop a statement with a wall-clock interrupt, which counts time
+  spent blocked on a lock as readily as time spent scanning; a Redis timeout
+  closes the session, with anything it held, and the next call reopens one.
+  On ClickHouse the timeout is `max_execution_time` on every request, sent
+  unless the server already has that value, so a `readonly=1` account, which
+  may change no setting, fails the connection's validation request, before the
+  agent's first read, whenever the server's `max_execution_time` differs from
+  the agent's timeout. Such an account needs either a server-side
+  `max_execution_time` equal to the agent's timeout (30 seconds, or the
+  profile's when lower) or permission to change it.
+- **File engines are opened read-only by the engine.** SQLite and DuckDB open
+  with the engine's read-only flag, and Turso takes `PRAGMA query_only`, so a
+  write the gate misjudged still cannot change the file.
+- **On Postgres, MySQL and MariaDB every session opened for an agent's read
+  starts read-only; elsewhere what holds it varies by engine.** On those three
+  the hold rides in the connection's config
+  (`with_read_only_hold`), so the side session `sizes()` reads through and the
+  sessions that cancel a statement carry it from their first statement. SQL
+  Server, Snowflake and Redis take no session setting, and ClickHouse carries
+  the hold on each request; `sql::agent_gate` holds what the agent sends there.
+  MongoDB has no such setting either and is held by the gate alone; its
+  `sizes()` runs DBDelve's fixed `$collStats` aggregation on the agent's own
+  client and opens no other session.
+- **An approved write opens its own writable connection for that call and
+  drops it.** It takes no read-only hold, so a server session starts as the
+  profile's own, and a session change the statement makes ends with the
+  connection. Its statement timeout is `WRITE_TIMEOUT` (600 seconds), or the
+  profile's when that is shorter. It waits at most `LOCK_WAIT` (30 seconds) for
+  a lock on Postgres (`lock_timeout`), and on MySQL and MariaDB for a row lock
+  (`innodb_lock_wait_timeout`) and a metadata lock (`lock_wait_timeout`); the
+  read lane's sessions do not carry that wait. On MySQL nothing bounds a
+  running DDL: `max_execution_time` bounds only a `SELECT`. Nothing cancels a
+  running approved write. A write stopped by a client-side timer, on MongoDB or
+  Redis, answers that the outcome is not known: it is told by its error
+  (`DbError::stopped_waiting`), not by how long it ran, so a server's own
+  refusal that came late stays a plain failure, and a write that never opened
+  was never sent. So does a write, on any engine, whose connection broke
+  before the server answered (`DbError::lost_reply`): a socket reset, broken
+  pipe or end of stream on Postgres, MySQL, MariaDB and SQL Server, an I/O
+  failure or cleared pool on MongoDB, a dropped Redis session, a ClickHouse
+  request lost after it went out, a Snowflake submit or poll with no answer
+  (Snowflake cannot tell that from a submit that never arrived), and a plugin
+  that stopped mid-statement or reported its connection lost (SQLSTATE class
+  `08`). Only those points set it; an error the server sent is its answer. A
+  failed
+  Postgres `CREATE INDEX CONCURRENTLY` answers that an invalid index may remain.
+  A DuckDB write is refused.
+- **DuckDB is opened per call and dropped when the call ends.** A second DuckDB
+  instance's view of a file is frozen at open, so a kept one would read a copy
+  that goes stale as the user commits. Databases attached to the user's
+  instance are not attached on the agent's, so agents cannot see them, and an
+  in-memory profile is refused: it exists only inside the user's own instance.
+- **A SQLite file not in WAL mode makes a commit wait for an agent's read.** A
+  reader holds off the writer's commit lock until it ends, so the user's commit
+  can wait and then fail with `database is locked`. A file in WAL mode does
+  not. The visibility dialog states this for any SQLite file whose header does
+  not say WAL (`sqlite::journal_is_wal`), read once when the dialog opens.
+  Turso does not block commits.

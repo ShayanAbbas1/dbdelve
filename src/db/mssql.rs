@@ -35,10 +35,11 @@ use tracing::span;
 use super::tunnel::{Tunnel, tunnelled};
 use super::{
     ApplyOutcome, ApplyStage, Catalog, Cell, Column, DbError, EditTarget, Engine, ExportDdl, Fetch,
-    GraphCancel, Index, QueryResult, Reference, RelationKind, Row, RowMatch, SchemaGraph, Sending,
-    ServerConfig, SslMode, Stopped, Structure, VerifiedStep, assemble_catalog, assemble_databases,
-    assemble_foreign_keys, assemble_references, assemble_schema_graph, assemble_sequences,
-    assemble_structure, create_table, plain_error, required_cell, split_foreign_keys, terminated,
+    GraphCancel, IncomingKey, Index, QueryResult, RelationKind, Row, RowMatch, SchemaGraph,
+    Sending, ServerConfig, SslMode, Stopped, Structure, VerifiedStep, assemble_catalog,
+    assemble_databases, assemble_foreign_keys, assemble_references, assemble_schema_graph,
+    assemble_sequences, assemble_structure, create_table, plain_error, required_cell,
+    schema_literals, split_foreign_keys, terminated,
 };
 
 const DATABASES_SQL: &str = "
@@ -227,7 +228,10 @@ SELECT
             CASE WHEN computed.is_persisted = 1 THEN N' PERSISTED' ELSE N'' END
         )
         ELSE COALESCE(default_constraint.definition COLLATE DATABASE_DEFAULT, N'')
-    END AS column_default
+    END AS column_default,
+    -- The comment SSMS and most tools write; any other extended property is
+    -- the user's own and not a comment.
+    COALESCE(CAST(description.value AS nvarchar(max)), N'') AS column_comment
 FROM sys.columns AS p
 LEFT JOIN sys.identity_columns AS identity_column
     ON identity_column.object_id = p.object_id AND identity_column.column_id = p.column_id
@@ -235,6 +239,11 @@ LEFT JOIN sys.computed_columns AS computed
     ON computed.object_id = p.object_id AND computed.column_id = p.column_id
 LEFT JOIN sys.default_constraints AS default_constraint
     ON default_constraint.object_id = p.default_object_id
+LEFT JOIN sys.extended_properties AS description
+    ON description.class = 1
+    AND description.major_id = p.object_id
+    AND description.minor_id = p.column_id
+    AND description.name = N'MS_Description'
 WHERE p.object_id = {object}
 ORDER BY p.column_id
 ";
@@ -413,10 +422,11 @@ WHERE fc.parent_object_id = {object}
 ORDER BY f.name, fc.constraint_column_id
 ";
 
-// The ER diagram's three reads, each over a whole schema. A table with no
+// The ER diagram's three reads, each over whole schemas. A table with no
 // columns still comes back, as one row of NULLs, so it is drawn.
 const GRAPH_COLUMNS_SQL: &str = "
 SELECT
+    s.name AS table_schema,
     t.name AS table_name,
     p.name AS column_name,
     {type} AS data_type,
@@ -424,8 +434,8 @@ SELECT
 FROM sys.tables AS t
 JOIN sys.schemas AS s ON s.schema_id = t.schema_id
 LEFT JOIN sys.columns AS p ON p.object_id = t.object_id
-WHERE s.name = {schema} AND t.is_ms_shipped = 0
-ORDER BY t.name, p.column_id
+WHERE s.name IN ({schemas}) AND t.is_ms_shipped = 0
+ORDER BY s.name, t.name, p.column_id
 ";
 
 // From the indexes rather than `sys.key_constraints`, because a unique index
@@ -433,6 +443,7 @@ ORDER BY t.name, p.column_id
 // does not.
 const GRAPH_UNIQUE_KEYS_SQL: &str = "
 SELECT
+    s.name AS table_schema,
     t.name AS table_name,
     i.name AS constraint_name,
     c.name AS column_name,
@@ -443,19 +454,20 @@ JOIN sys.schemas AS s ON s.schema_id = t.schema_id
 JOIN sys.index_columns AS ic
     ON ic.object_id = i.object_id AND ic.index_id = i.index_id AND ic.is_included_column = 0
 JOIN sys.columns AS c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
-WHERE s.name = {schema}
+WHERE s.name IN ({schemas})
     AND t.is_ms_shipped = 0
     AND i.is_unique = 1
     AND i.has_filter = 0
     AND i.is_disabled = 0
     AND i.is_hypothetical = 0
-ORDER BY t.name, i.name, ic.key_ordinal
+ORDER BY s.name, t.name, i.name, ic.key_ordinal
 ";
 
 // The referenced table is joined rather than named by `OBJECT_NAME`, which is
 // NULL for an object the login cannot see.
 const GRAPH_FOREIGN_KEYS_SQL: &str = "
 SELECT
+    s.name AS table_schema,
     t.name AS table_name,
     f.name AS constraint_name,
     source_column.name AS column_name,
@@ -474,8 +486,8 @@ JOIN sys.schemas AS referenced_schema ON referenced_schema.schema_id = reference
 JOIN sys.columns AS referenced_column
     ON referenced_column.object_id = fc.referenced_object_id
     AND referenced_column.column_id = fc.referenced_column_id
-WHERE s.name = {schema} AND t.is_ms_shipped = 0
-ORDER BY t.name, f.name, fc.constraint_column_id
+WHERE s.name IN ({schemas}) AND t.is_ms_shipped = 0
+ORDER BY s.name, t.name, f.name, fc.constraint_column_id
 ";
 
 // The same catalog read from the referenced side: who points at this relation.
@@ -1331,6 +1343,26 @@ impl Connection {
         self.run(sql, Origin::Internal, Fetch::default(), false)
     }
 
+    /// [`Self::internal_query`] that registers with Cancel and drops unsent if
+    /// `cancel` has already been asked, for agent metadata calls whose deadline
+    /// must stop the server statement.
+    fn internal_query_cancellable(
+        &self,
+        sql: &str,
+        cancel: &super::CancelToken,
+    ) -> Result<QueryResult, DbError> {
+        let held = || !cancel.is_asked();
+        self.run(
+            sql,
+            Origin::Internal,
+            Fetch {
+                held: Some(&held),
+                ..Fetch::default()
+            },
+            true,
+        )
+    }
+
     /// `cancellable` is apart from `origin` because only the bookkeeping Cancel
     /// reads depends on it: what runs around the statement is the origin's.
     fn run(
@@ -1340,10 +1372,11 @@ impl Connection {
         fetch: Fetch,
         cancellable: bool,
     ) -> Result<QueryResult, DbError> {
+        let skip_edit = fetch.skip_edit_target;
         let mut guard = self.acquire(cancellable)?;
         let (mut result, probed) =
-            self.run_held(&mut guard, sql, origin, fetch, cancellable, true)?;
-        if !probed.is_empty() {
+            self.run_held(&mut guard, sql, origin, fetch, cancellable, !skip_edit)?;
+        if !skip_edit && !probed.is_empty() {
             drop(guard);
             (result.edit, result.read_only_reason) = self.edit_target(sql, &probed);
         }
@@ -1730,8 +1763,23 @@ impl Connection {
         assemble_databases(&listed)
     }
 
+    pub fn databases_cancellable(
+        &self,
+        cancel: &super::CancelToken,
+    ) -> Result<super::Databases, DbError> {
+        let listed = self.internal_query_cancellable(DATABASES_SQL, cancel)?;
+        assemble_databases(&listed)
+    }
+
     pub fn catalog(&self) -> Result<Catalog, DbError> {
         assemble_catalog(self.internal_query(RELATIONS_SQL)?, QueryResult::default())
+    }
+
+    pub fn catalog_cancellable(&self, cancel: &super::CancelToken) -> Result<Catalog, DbError> {
+        assemble_catalog(
+            self.internal_query_cancellable(RELATIONS_SQL, cancel)?,
+            QueryResult::default(),
+        )
     }
 
     pub fn routines(&self) -> Result<Catalog, DbError> {
@@ -1741,8 +1789,22 @@ impl Connection {
         )
     }
 
+    pub fn routines_cancellable(&self, cancel: &super::CancelToken) -> Result<Catalog, DbError> {
+        assemble_catalog(
+            QueryResult::default(),
+            self.internal_query_cancellable(
+                &ROUTINES_SQL.replace("{type}", &type_sql(false)),
+                cancel,
+            )?,
+        )
+    }
+
     pub fn sequences(&self) -> Result<Catalog, DbError> {
         assemble_sequences(self.internal_query(SEQUENCES_SQL)?)
+    }
+
+    pub fn sequences_cancellable(&self, cancel: &super::CancelToken) -> Result<Catalog, DbError> {
+        assemble_sequences(self.internal_query_cancellable(SEQUENCES_SQL, cancel)?)
     }
 
     /// `CREATE SEQUENCE` for `schema.name`, composed from `sys.sequences`.
@@ -1768,7 +1830,7 @@ impl Connection {
         ))
     }
 
-    pub fn references(&self, schema: &str, relation: &str) -> Result<Vec<Reference>, DbError> {
+    pub fn references(&self, schema: &str, relation: &str) -> Result<Vec<IncomingKey>, DbError> {
         assemble_references(&self.internal_query(&structure_sql(
             REFERENCES_SQL,
             schema,
@@ -1776,21 +1838,44 @@ impl Connection {
         ))?)
     }
 
+    pub fn references_cancellable(
+        &self,
+        schema: &str,
+        relation: &str,
+        cancel: &super::CancelToken,
+    ) -> Result<Vec<IncomingKey>, DbError> {
+        assemble_references(
+            &self.internal_query_cancellable(
+                &structure_sql(REFERENCES_SQL, schema, relation),
+                cancel,
+            )?,
+        )
+    }
+
     pub fn structure(&self, schema: &str, relation: &str) -> Result<Structure, DbError> {
-        self.structure_for(schema, relation, false)
+        self.structure_for(schema, relation, false, None)
+    }
+
+    pub fn structure_cancellable(
+        &self,
+        schema: &str,
+        relation: &str,
+        cancel: &super::CancelToken,
+    ) -> Result<Structure, DbError> {
+        self.structure_for(schema, relation, false, Some(cancel))
     }
 
     /// Cancel stops it only on a connection of its own ([`Self::alongside`]):
     /// there the reset takes no session of the user's with it, while on the
     /// profile's connection it is a catalog load like any other. There it
     /// stops it between its statements too, where nothing is running to stop.
-    pub fn schema_graph(&self, schema: &str) -> Result<SchemaGraph, DbError> {
+    pub fn schema_graph(&self, schemas: &[String]) -> Result<SchemaGraph, DbError> {
         self.graph.read(|held| {
             let query = |template: &str| {
                 self.run(
                     &template
                         .replace("{type}", &type_sql(false))
-                        .replace("{schema}", &Engine::SqlServer.quote_literal(schema)),
+                        .replace("{schemas}", &schema_literals(Engine::SqlServer, schemas)),
                     Origin::Internal,
                     Fetch {
                         held: Some(held),
@@ -1802,25 +1887,35 @@ impl Connection {
             let columns = query(GRAPH_COLUMNS_SQL)?;
             let unique_keys = query(GRAPH_UNIQUE_KEYS_SQL)?;
             let foreign_keys = query(GRAPH_FOREIGN_KEYS_SQL)?;
-            assemble_schema_graph(schema, &columns, &unique_keys, &foreign_keys)
+            assemble_schema_graph(schemas, &columns, &unique_keys, &foreign_keys)
         })
     }
 
-    fn structure_for(&self, schema: &str, relation: &str, ddl: bool) -> Result<Structure, DbError> {
+    fn structure_for(
+        &self,
+        schema: &str,
+        relation: &str,
+        ddl: bool,
+        cancel: Option<&super::CancelToken>,
+    ) -> Result<Structure, DbError> {
         let types = type_sql(ddl);
         let (column, ddl) = match ddl {
             true => ("QUOTENAME(c.name, '\"')", "1"),
             false => ("c.name", "0"),
         };
         let query = |template: &str| {
-            self.internal_query(&structure_sql(
+            let sql = structure_sql(
                 &template
                     .replace("{type}", &types)
                     .replace("{column}", column)
                     .replace("{ddl}", ddl),
                 schema,
                 relation,
-            ))
+            );
+            match cancel {
+                Some(cancel) => self.internal_query_cancellable(&sql, cancel),
+                None => self.internal_query(&sql),
+            }
         };
         let columns = query(STRUCTURE_COLUMNS_SQL)?;
         let indexes = query(STRUCTURE_INDEXES_SQL)?;
@@ -1844,13 +1939,25 @@ impl Connection {
     /// key and reading `sys.xml_indexes` / `sys.spatial_index_tessellations`
     /// are the upgrade paths.
     pub fn ddl(&self, schema: &str, relation: &str, kind: RelationKind) -> Result<String, DbError> {
-        Ok(self.render_ddl(schema, relation, kind, false)?.create)
+        Ok(self.render_ddl(schema, relation, kind, false, None)?.create)
+    }
+
+    pub fn ddl_cancellable(
+        &self,
+        schema: &str,
+        relation: &str,
+        kind: RelationKind,
+        cancel: &super::CancelToken,
+    ) -> Result<String, DbError> {
+        Ok(self
+            .render_ddl(schema, relation, kind, false, Some(cancel))?
+            .create)
     }
 
     /// A table's DDL with its foreign keys left to statements of their own,
     /// each as enforced as it is.
     pub fn export_ddl(&self, schema: &str, relation: &str) -> Result<ExportDdl, DbError> {
-        self.render_ddl(schema, relation, RelationKind::Table, true)
+        self.render_ddl(schema, relation, RelationKind::Table, true, None)
     }
 
     /// `added`, the `ALTER TABLE … ADD CONSTRAINT` of each of the table's
@@ -1910,14 +2017,19 @@ impl Connection {
         relation: &str,
         kind: RelationKind,
         keys_apart: bool,
+        cancel: Option<&super::CancelToken>,
     ) -> Result<ExportDdl, DbError> {
         let name = Engine::SqlServer.qualified(schema, relation);
         if let RelationKind::View | RelationKind::MaterializedView = kind {
-            let result = self.internal_query(&structure_sql(
+            let sql = structure_sql(
                 "SELECT OBJECT_DEFINITION({object}) AS definition",
                 schema,
                 relation,
-            ))?;
+            );
+            let result = match cancel {
+                Some(cancel) => self.internal_query_cancellable(&sql, cancel)?,
+                None => self.internal_query(&sql)?,
+            };
             return result
                 .rows
                 .first()
@@ -1929,7 +2041,7 @@ impl Connection {
                 .ok_or_else(|| plain_error(format!("{name} has no definition to show.")));
         }
 
-        let structure = self.structure_for(schema, relation, true)?;
+        let structure = self.structure_for(schema, relation, true, cancel)?;
         // Every SQL Server table has a column, so none means no such table.
         if structure.columns.is_empty() {
             return Err(plain_error(format!("{schema} has no relation {relation}.")));
@@ -2976,6 +3088,10 @@ fn connect_error(error: &tiberius::error::Error, server: &ServerConfig) -> DbErr
 }
 
 fn query_error(error: &tiberius::error::Error, sql: &str) -> DbError {
+    // The socket broke before the server answered: the batch may have run.
+    if matches!(error, tiberius::error::Error::Io { .. }) {
+        return super::lost_reply(&describe(error));
+    }
     DbError {
         message: describe(error),
         // SQL Server names a line rather than a character, so the offset is
@@ -3663,6 +3779,17 @@ mod tests {
     /// A default-schema lookup that loses its session, as one that times out
     /// does, hands back a new login rather than the lost session, which
     /// would fail its first statement without sending it.
+    #[test]
+    fn a_broken_socket_is_a_lost_reply_and_a_server_error_is_not() {
+        let reset = tiberius::error::Error::Io {
+            kind: std::io::ErrorKind::ConnectionReset,
+            message: "connection reset by peer".into(),
+        };
+        assert!(query_error(&reset, "UPDATE t SET a = 1").lost_reply());
+        let conversion = tiberius::error::Error::Conversion("bad value".into());
+        assert!(!query_error(&conversion, "UPDATE t SET a = 1").lost_reply());
+    }
+
     #[test]
     #[ignore = "needs a live SQL Server: set dbdelve_MSSQL_URL"]
     fn live_a_session_the_schema_lookup_lost_is_replaced() {
@@ -4626,7 +4753,9 @@ mod tests {
     fn live_a_schema_graph_reads_the_seeds_keys_back() {
         use crate::db::graph::seed;
 
-        let graph = live().schema_graph("dbo").expect("the graph should read");
+        let graph = live()
+            .schema_graph(&["dbo".into()])
+            .expect("the graph should read");
 
         assert!(
             graph
@@ -4642,9 +4771,13 @@ mod tests {
         );
 
         let archive = live()
-            .schema_graph("archive")
+            .schema_graph(&["archive".into()])
             .expect("the graph should read");
         seed::assert_archive_points_at_accounts(&archive, "dbo");
+        let both = live()
+            .schema_graph(&["dbo".into(), "archive".into()])
+            .expect("the graph should read");
+        seed::assert_archive_resolves_to_accounts(&both, "dbo", "archive");
     }
 
     #[test]
@@ -5220,11 +5353,13 @@ mod tests {
             .expect("structure should load");
 
         assert!(structure.columns.contains(&ColumnDefinition {
+            choices: Vec::new(),
             name: "id".into(),
             data_type: "bigint".into(),
             nullable: false,
             // The server supplies it, and no default constraint says so.
             default: Some("IDENTITY(1,1)".into()),
+            comment: None,
         }));
         assert!(structure.columns.iter().any(|column| {
             column.name == "email" && column.nullable && column.data_type == "nvarchar(200)"
@@ -5305,6 +5440,41 @@ mod tests {
                 referenced_table: "accounts".into(),
                 referenced_column: "id".into(),
             }]
+        );
+    }
+
+    #[test]
+    #[ignore = "requires the repository development database configured through dbdelve_MSSQL_URL"]
+    fn live_a_column_comment_reads_back_and_an_uncommented_column_has_none() {
+        let connection = live();
+        connection
+            .query(
+                "IF OBJECT_ID('dbo.dbdelve_test_comments') IS NOT NULL \
+                     DROP TABLE dbo.dbdelve_test_comments; \
+                 CREATE TABLE dbo.dbdelve_test_comments (id bigint, note nvarchar(20)); \
+                 EXEC sys.sp_addextendedproperty N'MS_Description', N'The row''s key', \
+                     N'SCHEMA', N'dbo', N'TABLE', N'dbdelve_test_comments', N'COLUMN', N'id'; \
+                 EXEC sys.sp_addextendedproperty N'Owner', N'not a comment', \
+                     N'SCHEMA', N'dbo', N'TABLE', N'dbdelve_test_comments', N'COLUMN', N'note';",
+                Fetch::default(),
+            )
+            .expect("the fixture table should be created");
+        let structure = connection.structure("dbo", "dbdelve_test_comments");
+        connection
+            .query("DROP TABLE dbo.dbdelve_test_comments", Fetch::default())
+            .expect("the fixture table should be cleaned up");
+        let comments: Vec<_> = structure
+            .expect("structure should load")
+            .columns
+            .into_iter()
+            .map(|column| (column.name, column.comment))
+            .collect();
+        assert_eq!(
+            comments,
+            [
+                ("id".to_string(), Some("The row's key".to_string())),
+                ("note".to_string(), None),
+            ]
         );
     }
 
@@ -7046,7 +7216,7 @@ mod tests {
             )
             .unwrap();
         let reader = side.clone();
-        let read = std::thread::spawn(move || reader.schema_graph("dbo"));
+        let read = std::thread::spawn(move || reader.schema_graph(&["dbo".into()]));
         while side.session.try_lock().is_ok() && !read.is_finished() {
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -7070,15 +7240,18 @@ mod tests {
         side.query("SELECT 1", Fetch::default()).unwrap();
         side.cancel().unwrap();
         let error = side
-            .schema_graph("dbo")
+            .schema_graph(&["dbo".into()])
             .expect_err("the read should be dropped");
         assert_eq!(error.message, "Cancelled before it was sent.");
-        assert!(side.schema_graph("dbo").is_ok(), "kept for one read");
+        assert!(
+            side.schema_graph(&["dbo".into()]).is_ok(),
+            "kept for one read"
+        );
 
         let profile = live();
         profile.cancel().unwrap();
         assert!(
-            profile.schema_graph("dbo").is_ok(),
+            profile.schema_graph(&["dbo".into()]).is_ok(),
             "on the profile's connection it is a catalog load Cancel leaves alone"
         );
     }
@@ -7101,7 +7274,7 @@ mod tests {
             startup: Arc::default(),
         };
         let reader = side.clone();
-        let read = std::thread::spawn(move || reader.schema_graph("dbo"));
+        let read = std::thread::spawn(move || reader.schema_graph(&["dbo".into()]));
         let (socket, _) = listener.accept().unwrap();
         side.cancel().unwrap();
         drop((socket, listener));
@@ -7230,6 +7403,7 @@ mod tests {
         row_limit_drains_an_ineligible_read,
         capped_read_keeps_the_users_transaction,
         read_only_session_refuses_a_write,
+        comment_forms_agree_with_the_server,
         generated_writes_round_trip,
         generated_draft_round_trip,
         verified_draft_round_trip,

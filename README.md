@@ -122,6 +122,23 @@ InterSystems IRIS, Microsoft Access and more. See
 
   ![An Explain Analyze plan for a join: each node with its actual and estimated rows and time, and a ×76 misestimate flagged](assets/screenshots/query-plan.png)
 
+- **See a schema as a diagram.** Tables are cards, and each foreign key is
+  drawn between the columns that hold it, marked one or many. Show the whole
+  schema, or one table with its parents and children; Keys only hides the
+  rest, and several schemas share one diagram, each in its own frame. Click a
+  table to light up what it joins, drag cards where you want them, and export
+  the diagram as SVG, PNG or Mermaid. Postgres, MySQL, MariaDB, SQL Server,
+  SQLite, Turso, DuckDB and Snowflake.
+
+  ![The ER diagram of the public schema: accounts in focus, joined to orders by a one-to-many edge, the rest of the tables dimmed, and a minimap in the corner](assets/screenshots/diagram.png)
+
+- **See spatial data on a map.** A PostGIS `geometry` or `geography` value
+  draws on a map in the row panel, and the Map view draws a column's every
+  fetched row at once; click a shape to select its row. The street map under
+  it loads from OpenStreetMap only after you allow it.
+
+  ![The Map view of city_sightings: a grid of polygons from the block column drawn over a street map of southern Paris](assets/screenshots/map.png)
+
 - **Completion that knows your schema:** tables, and a table's columns after
   its name and a dot. A table is written with an alias, and after `JOIN` with
   the condition its foreign keys imply.
@@ -133,6 +150,15 @@ InterSystems IRIS, Microsoft Access and more. See
 
   <img src="assets/screenshots/shortcuts.png" width="360" alt="The Shortcuts page in Settings: every action with its key binding and an Edit button">
 
+- **Give a coding agent your schema, not your password.** Claude Code, Codex,
+  Cursor or any other MCP client can list and describe tables, and run queries,
+  on the connections you share with it. Reads run on a separate connection,
+  held read-only by the database where it offers that. By default a write
+  waits until you approve it in DBDelve, and you choose what agents may do in
+  Settings. A `DELETE` or `DROP` is refused; the agent can open it in a query
+  tab for you to run. The calls DBDelve takes go in an activity log, and one
+  switch cuts agents off. macOS and Linux; see
+  [Connecting an agent](docs/install.md#connecting-an-agent).
 - **Your SSH, not a reimplementation.** Tunnels run through your own `ssh`, so
   your config, agent and hardware keys just work.
   For Postgres, a Host that is a directory (`/var/run/postgresql`) reaches that
@@ -143,10 +169,22 @@ InterSystems IRIS, Microsoft Access and more. See
   form to use your installed AWS CLI and Session Manager plugin, with profile
   and region settings and automatic local port selection. See
   [SSM tunnels](docs/ssm-tunnels.md) for setup and TLS restrictions.
+- **Reach a database inside Kubernetes.** Choose Kubernetes in the connection
+  form: DBDelve runs your `kubectl port-forward` on a free local port, and
+  lists your contexts, namespaces and services, pods, deployments or stateful
+  sets to pick from. Not for MongoDB.
+- **Reach Google Cloud SQL.** Choose Cloud SQL in a PostgreSQL, MySQL or SQL
+  Server connection: DBDelve runs your Cloud SQL Auth Proxy on a free local
+  port, and Explore… lists a project's instances with `gcloud`. See
+  [Google Cloud SQL](docs/cloud-sql.md).
 - **Go through a SOCKS5 or HTTP proxy.** Choose Proxy in the connection form;
   the proxy resolves the database's name, so a host only its network knows
   works. See [Proxies](docs/proxy.md) for which connections take one and its
   limits.
+- **Log in to MongoDB with AWS IAM.** Pick AWS IAM as a MongoDB connection's
+  authentication and, optionally, an AWS profile and region for that
+  connection: SSO, assumed roles and `credential_process` profiles all work,
+  and no credentials are stored. See [MongoDB with AWS IAM](docs/mongodb-aws.md).
 - **Sign in with a short-lived token.** On Postgres, MySQL, MariaDB, SQL
   Server, Redis and ClickHouse, a profile's Password command prints the
   password at every login, so cloud IAM auth keeps working after the token

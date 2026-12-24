@@ -50,12 +50,32 @@ impl Workspace {
     /// with the cells about what is editable.
     pub(crate) fn has_editable_cell(&self, cx: &App) -> bool {
         self.profile().is_some_and(|profile| {
-            profile.session.active_results().is_some_and(|results| {
-                let grid = results.read(cx);
-                grid.delegate()
-                    .active()
-                    .is_some_and(|(row, col)| grid.delegate().editable(row, col))
-            })
+            profile.session.shows_table(cx)
+                && profile.session.active_results().is_some_and(|results| {
+                    let grid = results.read(cx);
+                    grid.delegate()
+                        .active()
+                        .is_some_and(|(row, col)| grid.delegate().editable(row, col))
+                })
+        })
+    }
+
+    /// Whether the ring is on a cell holding a staged edit Revert cell can drop,
+    /// read off the grid for the reason [`Workspace::has_editable_cell`] is.
+    pub(crate) fn has_revertible_cell(&self, cx: &App) -> bool {
+        self.profile().is_some_and(|profile| {
+            let tab = profile.session.active;
+            // The gates `revert_cell` holds, so the palette never offers a
+            // command that would do nothing.
+            profile.session.shows_table(cx)
+                && !profile.session.shows_key_tree(tab)
+                && profile.session.may_stage_into(tab)
+                && profile.session.active_results().is_some_and(|results| {
+                    let grid = results.read(cx);
+                    grid.delegate()
+                        .active()
+                        .is_some_and(|(row, col)| grid.delegate().can_revert(row, col))
+                })
         })
     }
 
@@ -68,6 +88,9 @@ impl Workspace {
         let Some(profile) = self.profile() else {
             return 0;
         };
+        if !profile.session.shows_table(cx) {
+            return 0;
+        }
         let target = profile.config.target();
         let tab = profile.session.active;
         let Some(results) = profile.session.active_results() else {
@@ -93,6 +116,9 @@ impl Workspace {
     /// [`Workspace::nameable_rows`] is.
     pub(crate) fn has_markable_row(&self, cx: &App) -> bool {
         self.profile().is_some_and(|profile| {
+            if !profile.session.shows_table(cx) {
+                return false;
+            }
             let tab = profile.session.active;
             profile.session.active_results().is_some_and(|results| {
                 markable_row(
@@ -110,10 +136,11 @@ impl Workspace {
     /// header-only CSV is a truthful answer to it.
     pub(crate) fn has_active_cell(&self, cx: &App) -> bool {
         self.profile().is_some_and(|profile| {
-            profile
-                .session
-                .active_results()
-                .is_some_and(|results| results.read(cx).delegate().active().is_some())
+            profile.session.shows_table(cx)
+                && profile
+                    .session
+                    .active_results()
+                    .is_some_and(|results| results.read(cx).delegate().active().is_some())
         })
     }
 
@@ -792,11 +819,10 @@ impl Workspace {
             query.query = last.state.clone();
             query.results = last.grid.clone();
             query.ran_from = Some((last.start, last.sql.clone()));
-            if matches!(last.state, QueryState::Complete { .. })
-                && !last.grid.read(cx).delegate().result().columns.is_empty()
-            {
-                query.last_query = Some(last.sql.clone());
-            }
+            query.last_query = (matches!(last.state, QueryState::Complete { .. })
+                && last.grid.read(cx).delegate().result().has_grid()
+                && sql::typed_explain(engine, &last.sql).is_none())
+            .then(|| last.sql.clone());
         } else {
             query.query = QueryState::Idle;
         }
@@ -1107,17 +1133,11 @@ impl Workspace {
         }
         // A chord pressed in the grid it just swapped out would leave the
         // keyboard on a grid no longer on screen, with no dispatch path.
-        if in_grid && let Some(crate::session::Focus::Grid(grid)) = self.front_grid(cx) {
-            grid.update(cx, |table, cx| {
-                crate::result_grid::take_keyboard(table, window, cx)
-            });
-            if let Some(profile) = self.profile_mut() {
-                profile.session.editor_needs_focus = false;
-            }
-            cx.notify();
-            return;
+        if in_grid {
+            self.focus_shown_result(window, cx);
+        } else {
+            self.refocus_front();
         }
-        self.refocus_front();
     }
 
     /// The Messages chip, and back off it to the result it stood in for.
@@ -1317,6 +1337,7 @@ impl Workspace {
         let Some(profile) = self.profile_mut() else {
             return;
         };
+        let leaving_view = showing && !profile.session.shows_table(cx);
         let Tab::Query(id) = profile.session.active else {
             return;
         };
@@ -1344,6 +1365,9 @@ impl Workspace {
                 .insert_form
                 .take_if(|form| form.tab == Tab::Query(id));
             profile.session.drop_apply_review_of(Tab::Query(id));
+        }
+        if leaving_view {
+            profile.session.editor_needs_focus = true;
         }
         cx.notify();
     }
@@ -1966,9 +1990,8 @@ impl Workspace {
         // An idle-closed profile stays in front with its tabs (the idle
         // timer), so its next run is its reconnect: parked until the connect
         // lands, where `run_waiting_files` hands it back to `execute_sql` and
-        // the mode gate judges it then. An explain, a refresh or an edit's
-        // read-back is not the user pressing Run and goes on to fail as it
-        // does with no connection.
+        // the mode gate judges it then. A confirmed snapshot refresh carries
+        // its own result slot and is parked from `refresh_stale`.
         if let (Some(index), Tab::Query(query), None, None, false) =
             (self.active, tab, &refresh, &explain, keep_rows)
             && self
@@ -2251,7 +2274,12 @@ impl Workspace {
         let generated = matches!(tab, Tab::Object(_))
             || refresh
                 .as_ref()
-                .is_some_and(|refresh| !matches!(refresh, Refresh::Return));
+                .is_some_and(|refresh| !matches!(refresh, Refresh::Return { .. }));
+        let snapshot_index = match refresh {
+            Some(Refresh::Return { index }) => index,
+            _ => None,
+        };
+        let refreshing_snapshot = keep_rows && matches!(refresh, Some(Refresh::Return { .. }));
         // One tab's statement that opens or ends the transaction on the
         // profile's own session waits for another's to land: each runs in a
         // job of its own, racing for the session, so the server may run them
@@ -2280,7 +2308,9 @@ impl Workspace {
         }
 
         if !routed.is_available() {
-            if kept {
+            if refreshing_snapshot {
+                profile.session.tab_notice = Some((tab, "The connection is not open.".into()));
+            } else if kept {
                 profile
                     .session
                     .edit_failed(tab, "The connection is not open.".into());
@@ -2300,11 +2330,14 @@ impl Workspace {
         }
         // Lent only now the run is certain to start, so nothing refused above
         // leaves it lent.
-        if let (Tab::Query(query), None, Some(Refresh::Earlier { index, .. })) =
-            (tab, &lane, &refresh)
+        let lend = match &refresh {
+            Some(Refresh::Earlier { index, .. }) => Some(*index),
+            _ => snapshot_index,
+        };
+        if let (Tab::Query(query), None, Some(index)) = (tab, &lane, lend)
             && let Some(query) = profile.session.query_tab_mut(query)
         {
-            query.lend(*index);
+            query.lend(index);
         }
         let Some((state, results)) = profile.session.slot_at(tab, lane.as_ref()) else {
             return;
@@ -2377,7 +2410,8 @@ impl Workspace {
             tab.showing_plan = false;
             // A typed `EXPLAIN`'s plan is a view of the rows about to be
             // replaced, with no Data of its own to flip back to it from.
-            tab.plan.take_if(|plan| plan.typed);
+            tab.plan
+                .take_if(|plan| snapshot_index.is_none() && plan.typed);
         }
 
         // Rows from the previous statement must not sit under the one now on
@@ -2446,6 +2480,28 @@ impl Workspace {
         };
         // A kept send touches neither: its rows, ring, scroll and edits stay.
         if !kept && !keep_rows && explain.is_none() {
+            if lane.is_none()
+                && lend.is_none()
+                && !matches!(refresh, Some(Refresh::Return { .. }))
+                && let Tab::Query(query) = tab
+                && let Some(query) = profile.session.query_tab_mut(query)
+            {
+                query.last_query = None;
+            }
+            // New rows open as a table. A JSON or Map view carried over would
+            // have nothing to show while they run, and flip over once they land.
+            // Only over the result on screen: a batch's next statement runs
+            // into another grid while the reader stays on an earlier one.
+            let replaces_shown = match tab {
+                Tab::Query(id) => profile
+                    .session
+                    .query_tab(id)
+                    .is_some_and(|query| *query.shown().1 == results),
+                Tab::Object(_) => true,
+            };
+            if replaces_shown && let Some(views) = profile.session.result_views_mut(tab) {
+                views.shown = crate::session::ResultView::Table;
+            }
             results.update(cx, |table, cx| {
                 *table.delegate_mut() = ResultGrid::empty();
                 // Rows dropped from the gutter's multi-row selection too, for
@@ -2508,6 +2564,7 @@ impl Workspace {
             .or(typed.map(|_| sql.clone()));
         if let Tab::Query(query) = tab
             && lane.is_none()
+            && snapshot_index.is_none()
             && let Some(tab) = self
                 .profile_mut()
                 .and_then(|profile| profile.session.query_tab_mut(query))
@@ -2762,8 +2819,7 @@ impl Workspace {
                 limit,
                 feed: fed.as_ref(),
                 reads_only,
-                held: None,
-                let_go: None,
+                ..Fetch::default()
             };
             // A verified Row send's row, read inside the transaction that
             // wrote it.
@@ -3460,6 +3516,19 @@ impl Workspace {
                                 }
                                 (true, false, None, Vec::new(), notice, landed)
                             }
+                            Ok(result)
+                                if refreshing_snapshot
+                                    && results.read(cx).delegate().has_pending() =>
+                            {
+                                if let Some(previous) = restored {
+                                    *state = previous;
+                                }
+                                let notice =
+                                    "The refreshed rows were not shown: this result has unapplied edits.";
+                                let landed =
+                                    recorded.as_ref().map(|entry| entry.succeeded(&result));
+                                (true, false, None, Vec::new(), Some(notice.into()), landed)
+                            }
                             Ok(mut result) => {
                                 // Rows that streamed in were scrolled through as
                                 // they came, so the grid stays where the user
@@ -3567,7 +3636,7 @@ impl Workspace {
                                     rows_affected: result.rows_affected,
                                     messages: std::mem::take(&mut result.messages),
                                 };
-                                let produced_grid = !result.columns.is_empty();
+                                let produced_grid = result.has_grid();
                                 // Sorted in memory as it lands, the rows move
                                 // out from under any index into them.
                                 let reordered =
@@ -3809,10 +3878,6 @@ impl Workspace {
                         profile.session.tab_notice = Some((tab, reset));
                     }
                     if succeeded && let Some(profile) = workspace.issued_to(&id, generation) {
-                        // A statement that returned no columns produced no grid,
-                        // so it is not the statement to go back to — which is
-                        // what keeps an applied UPDATE from becoming the query
-                        // an apply re-runs.
                         // A lane's is set once the last of the queue lands,
                         // since the order they finish in is not the buffer's.
                         // Nor is a run that carries a refresh: a generated
@@ -3820,8 +3885,7 @@ impl Workspace {
                         // `insertOne`'s does) and would be run again by the
                         // next apply, or a re-read of an earlier result, which
                         // is that result's statement and not the slot's.
-                        if produced_grid
-                            && lane.is_none()
+                        if lane.is_none()
                             && refresh.is_none()
                             && let Some(statement) = statement
                             && let Tab::Query(query) = tab
@@ -3830,7 +3894,11 @@ impl Workspace {
                             // Never a typed `EXPLAIN`: a sort or refresh
                             // re-runs `last_query`, and `ANALYZE` runs the
                             // statement it explains.
-                            tab.last_query = typed.is_none().then_some(statement);
+                            tab.last_query = (produced_grid
+                                && typed.is_none()
+                                && (tab.queue.is_none()
+                                    || sql::typed_explain(engine, &statement).is_none()))
+                            .then_some(statement);
                         }
                         // Shown as soon as it lands: asking for a plan is asking
                         // to read one, so the pane turns to it rather than
@@ -3840,14 +3908,15 @@ impl Workspace {
                             && let Tab::Query(query) = tab
                             && let Some(tab) = profile.session.query_tab_mut(query)
                         {
-                            tab.plan = Some(Explained {
+                            tab.plan = Some(Explained::new(
+                                engine,
                                 plan,
                                 mode,
-                                sql: explained.unwrap_or_default(),
-                                typed: typed.is_some(),
+                                explained.unwrap_or_default(),
+                                typed.is_some(),
                                 columns,
                                 rows,
-                            });
+                            ));
                             tab.showing_plan = true;
                             // The form and review were for another result.
                             if tab.show_slot() {
@@ -3870,6 +3939,14 @@ impl Workspace {
                     if succeeded && let Tab::Object(object) = tab {
                         workspace.mark_columns(object, cx);
                     }
+                    // Every result a relation lands replaces its grid, so the
+                    // folder tree is rebuilt here rather than only on the
+                    // toggle: the first read, a filter, a clear and a refresh
+                    // all arrive through this one landing. A failed stream that
+                    // emptied the grid is rebuilt down to no keys too.
+                    if let Tab::Object(object) = tab {
+                        workspace.sync_key_tree_on(&id, generation, object, cx);
+                    }
                     if lost && bound_db.is_none() {
                         // The connection's row says it failed.
                         workspace.rebuild_connections(cx);
@@ -3880,7 +3957,7 @@ impl Workspace {
                     // The lent result's chain ends with its re-read, or with
                     // the batch when that failed, whose error is the result's.
                     let ends_loan = match &refresh {
-                        Some(Refresh::Return) => true,
+                        Some(Refresh::Return { .. }) => true,
                         Some(Refresh::Earlier { .. }) => !succeeded,
                         _ => false,
                     };
@@ -3955,7 +4032,7 @@ impl Workspace {
                                 workspace.execute_and_then(
                                     sql,
                                     tab,
-                                    Some(Refresh::Return),
+                                    Some(Refresh::Return { index: None }),
                                     false,
                                     None,
                                     cx,
@@ -3969,7 +4046,7 @@ impl Workspace {
                                     workspace.give_back(&id, generation, tab);
                                 }
                             }
-                            Refresh::Return => {}
+                            Refresh::Return { .. } => {}
                             // Landed where it stands, above.
                             Refresh::Row { .. } => {}
                             Refresh::Relation { id, .. } => workspace.refresh_relation(id, cx),

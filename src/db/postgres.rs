@@ -21,12 +21,12 @@ use super::ssh::{self, Bridged, SocketBridge};
 use super::tunnel::{Tunnel, tunnelled};
 use super::{
     ApplyOutcome, ApplyStage, Catalog, Column, DbError, EditTarget, Engine, ExportDdl, Feed, Fetch,
-    GraphCancel, Properties, QueryResult, Reference, RelationKind, Row, RowBuilder, RowMatch,
+    GraphCancel, IncomingKey, Properties, QueryResult, RelationKind, Row, RowBuilder, RowMatch,
     SchemaGraph, Sending, Sequences, ServerConfig, Sizes, Stopped, Structure, VerifiedStep,
     assemble_catalog, assemble_databases, assemble_foreign_keys, assemble_references,
     assemble_schema_graph, assemble_sequences, assemble_sizes, assemble_structure, create_table,
-    non_utf8_error, optional_cell, plain_error, required_cell, split_foreign_keys, terminated,
-    time_zone_statement,
+    non_utf8_error, optional_cell, plain_error, required_cell, schema_literals, split_foreign_keys,
+    terminated, time_zone_statement,
 };
 
 mod pgpass;
@@ -238,7 +238,37 @@ SELECT
             pg_catalog.pg_get_expr(attribute_default.adbin, attribute_default.adrelid),
             ''
         )
-    END AS column_default
+    END AS column_default,
+    -- As bytes, because a SQL_ASCII database keeps whatever bytes it was given
+    -- and a comment is free text: one that is not UTF-8 would fail the whole
+    -- row, and the tab with it. There the conversion is to its own encoding,
+    -- which hands the bytes over as stored where UTF8 would refuse them.
+    COALESCE(pg_catalog.encode(pg_catalog.convert_to(
+        pg_catalog.col_description(attribute.attrelid, attribute.attnum),
+        CASE pg_catalog.getdatabaseencoding() WHEN 'SQL_ASCII' THEN 'SQL_ASCII' ELSE 'UTF8' END
+    ), 'hex'), '') AS column_comment_hex,
+    -- An enum's labels as a JSON array, through every domain a column's type
+    -- is built on: a domain names its own base, which may be another domain.
+    -- An array of enums has a type of its own and lists nothing. As bytes,
+    -- for the reason the comment is.
+    COALESCE(pg_catalog.encode(pg_catalog.convert_to(
+        (
+            SELECT pg_catalog.json_agg(enum_entry.enumlabel ORDER BY enum_entry.enumsortorder)::text
+            FROM pg_catalog.pg_enum AS enum_entry
+            WHERE enum_entry.enumtypid IN (
+                WITH RECURSIVE base (type_oid) AS (
+                    SELECT attribute.atttypid
+                    UNION ALL
+                    SELECT domain_type.typbasetype
+                    FROM pg_catalog.pg_type AS domain_type
+                    JOIN base ON domain_type.oid = base.type_oid
+                    WHERE domain_type.typtype = 'd'
+                )
+                SELECT type_oid FROM base
+            )
+        ),
+        CASE pg_catalog.getdatabaseencoding() WHEN 'SQL_ASCII' THEN 'SQL_ASCII' ELSE 'UTF8' END
+    ), 'hex'), '') AS column_choices_hex
 FROM pg_catalog.pg_attribute AS attribute
 JOIN pg_catalog.pg_class AS class
     ON class.oid = attribute.attrelid
@@ -400,12 +430,13 @@ WHERE referenced_namespace.nspname = {schema}
 ORDER BY namespace.nspname, class.relname, table_constraint.conname, key.key_position
 ";
 
-// The ER diagram's three reads, each over a whole schema. A diagram draws base
+// The ER diagram's three reads, each over whole schemas. A diagram draws base
 // tables, so partitions (`relispartition`) are left out wherever a table is
 // named: they are folded into the parent the diagram draws instead. A table
 // with no columns still comes back, as one row of NULLs, so it is drawn.
 const GRAPH_COLUMNS_SQL: &str = "
 SELECT
+    namespace.nspname AS table_schema,
     class.relname AS table_name,
     attribute.attname AS column_name,
     pg_catalog.format_type(attribute.atttypid, attribute.atttypmod) AS data_type,
@@ -417,10 +448,10 @@ LEFT JOIN pg_catalog.pg_attribute AS attribute
     ON attribute.attrelid = class.oid
     AND attribute.attnum > 0
     AND NOT attribute.attisdropped
-WHERE namespace.nspname = {schema}
+WHERE namespace.nspname IN ({schemas})
     AND class.relkind IN ('r', 'p')
     AND NOT class.relispartition
-ORDER BY class.relname, attribute.attnum
+ORDER BY namespace.nspname, class.relname, attribute.attnum
 ";
 
 // From the indexes rather than the constraints, because a unique index makes a
@@ -429,6 +460,7 @@ ORDER BY class.relname, attribute.attnum
 // `indnkeyatts` are `INCLUDE`d, not key.
 const GRAPH_UNIQUE_KEYS_SQL: &str = "
 SELECT
+    namespace.nspname AS table_schema,
     class.relname AS table_name,
     index_class.relname AS constraint_name,
     attribute.attname AS column_name,
@@ -444,14 +476,14 @@ CROSS JOIN LATERAL generate_series(0, index_entry.indnkeyatts - 1) AS key(positi
 JOIN pg_catalog.pg_attribute AS attribute
     ON attribute.attrelid = class.oid
     AND attribute.attnum = index_entry.indkey[key.position]
-WHERE namespace.nspname = {schema}
+WHERE namespace.nspname IN ({schemas})
     AND class.relkind IN ('r', 'p')
     AND NOT class.relispartition
     AND index_entry.indisunique
     AND index_entry.indisvalid
     AND index_entry.indpred IS NULL
     AND index_entry.indexprs IS NULL
-ORDER BY class.relname, index_class.relname, key.position
+ORDER BY namespace.nspname, class.relname, index_class.relname, key.position
 ";
 
 // `conparentid = 0` keeps a key declared on a partitioned table to the one row
@@ -463,6 +495,7 @@ ORDER BY class.relname, index_class.relname, key.position
 // some of its rows. Drawing it there, marked as partial, is the upgrade.
 const GRAPH_FOREIGN_KEYS_SQL: &str = "
 SELECT
+    namespace.nspname AS table_schema,
     class.relname AS table_name,
     table_constraint.conname AS constraint_name,
     source_attribute.attname AS column_name,
@@ -486,12 +519,12 @@ JOIN pg_catalog.pg_attribute AS source_attribute
 JOIN pg_catalog.pg_attribute AS referenced_attribute
     ON referenced_attribute.attrelid = table_constraint.confrelid
     AND referenced_attribute.attnum = key.referenced_attnum
-WHERE namespace.nspname = {schema}
+WHERE namespace.nspname IN ({schemas})
     AND table_constraint.contype = 'f'
     AND table_constraint.conparentid = 0
     AND NOT class.relispartition
     AND NOT referenced_class.relispartition
-ORDER BY class.relname, table_constraint.conname, key.key_position
+ORDER BY namespace.nspname, class.relname, table_constraint.conname, key.key_position
 ";
 
 // Keyed by oid rather than by name: two schemas can hold a table of the same
@@ -554,7 +587,8 @@ const TYPES_PATIENCE: Duration = Duration::from_secs(1);
 /// connection service that fills in what they leave blank.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PostgresConfig {
-    /// `host` and `user` may be blank beside a `service`, which answers for them.
+    /// `host` may be blank beside a `service`, which answers for it. `user` may
+    /// be blank anywhere: the service answers, else the system login.
     pub server: ServerConfig,
     /// libpq's `service`: a section of a connection service file.
     pub service: Option<String>,
@@ -574,7 +608,18 @@ impl PostgresConfig {
     /// The server to reach, read as a connection opens: before the tunnel, TLS
     /// and the password file, which all use what a service can supply.
     pub fn resolved(&self) -> Result<ServerConfig, DbError> {
-        service::resolved(self).map_err(plain_error)
+        let mut server = service::resolved(self).map_err(plain_error)?;
+        // libpq's last word on a user nothing else names: the system login, as
+        // psql signs in. Filled here rather than left to the driver so
+        // `.pgpass` and a password command look up the name the server is sent.
+        if server.user.is_empty() {
+            server.user = whoami::username().map_err(|error| {
+                plain_error(format!(
+                    "No username was given, and the system login name could not be read: {error}"
+                ))
+            })?;
+        }
+        Ok(server)
     }
 }
 
@@ -645,11 +690,7 @@ pub fn config_from_url(url: &str) -> Result<PostgresConfig, String> {
         _ => return Err("Connection URL contains more than one host.".into()),
     };
     let database = parsed.get_dbname().unwrap_or_default().to_string();
-    let user = match parsed.get_user().filter(|value| !value.is_empty()) {
-        Some(user) => user.to_string(),
-        None if service.is_some() => String::new(),
-        None => return Err("Connection URL does not contain a username.".into()),
-    };
+    let user = parsed.get_user().unwrap_or_default().to_string();
     let password = parsed
         .get_password()
         .map(|password| {
@@ -681,10 +722,13 @@ pub fn config_from_url(url: &str) -> Result<PostgresConfig, String> {
             statement_timeout: 0,
             ssm: None,
             proxy: None,
+            kubernetes: None,
+            cloud_sql: None,
             ssh: None,
             schema: None,
             time_zone: None,
             properties: Properties::default(),
+            read_only: false,
         },
         service,
     })
@@ -727,22 +771,79 @@ fn connection_string(server: &ServerConfig) -> String {
     if let Some(name) = &server.properties.application_name {
         parts.push(format!("application_name={}", quote(name)));
     }
+    // A session default set once, here, rather than a `SET` prepended to the
+    // user's submission -- see `ServerConfig::statement_timeout`. It rides in
+    // as a startup option because `options` is the only channel libpq has for
+    // one, and nothing collides with it: dbdelve's URL parser has no `options`
+    // field, so a user-supplied one never reaches here. `statement_timeout`
+    // counts milliseconds when given a bare number. The read-only hold shares
+    // the one `options` parameter, so an agent's sessions add no startup
+    // parameter beyond what the timeout already sends a pooler.
+    let mut options = Vec::new();
     if server.statement_timeout > 0 {
-        // A session default set once, here, rather than a `SET` prepended to
-        // the user's submission -- see `ServerConfig::statement_timeout`. It
-        // rides in as a startup option because `options` is the only channel
-        // libpq has for one, and nothing collides with it: dbdelve's URL parser
-        // has no `options` field, so a user-supplied one never reaches here.
-        // `statement_timeout` counts milliseconds when given a bare number.
-        parts.push(format!(
-            "options={}",
-            quote(&format!(
-                "-c statement_timeout={}",
-                u64::from(server.statement_timeout) * 1_000
-            ))
+        options.push(format!(
+            "-c statement_timeout={}",
+            u64::from(server.statement_timeout) * 1_000
         ));
     }
+    if server.read_only {
+        options.push("-c default_transaction_read_only=on".to_string());
+    }
+    if !options.is_empty() {
+        parts.push(format!("options={}", quote(&options.join(" "))));
+    }
     parts.join(" ")
+}
+
+/// What the session reports for the two settings [`connection_string`] sends
+/// as startup options, the timeout in milliseconds.
+const STARTUP_SETTINGS: &str = "SELECT pg_catalog.current_setting('default_transaction_read_only'), \
+     (SELECT setting FROM pg_catalog.pg_settings WHERE name = 'statement_timeout')";
+
+/// Said when a session does not carry the read-only hold or the statement
+/// timeout it was opened with. Something between DBDelve and the server, such
+/// as a connection pooler, can drop the startup options without an error.
+const STARTUP_OPTIONS_DROPPED: &str = "The server did not apply the read-only setting or the \
+     statement timeout this connection asked for, so it was not used. A connection pooler \
+     between DBDelve and the server may be dropping startup options.";
+
+/// Whether a session reporting `read_only` and `timeout_ms` for
+/// [`STARTUP_SETTINGS`] carries what `server` asked for. Only what was asked is
+/// compared: a profile with no timeout sends none, and the server's own stands.
+fn startup_options_held(
+    server: &ServerConfig,
+    read_only: Option<&str>,
+    timeout_ms: Option<&str>,
+) -> bool {
+    let held = !server.read_only || read_only == Some("on");
+    let timed = server.statement_timeout == 0
+        || timeout_ms.and_then(|ms| ms.trim().parse::<u64>().ok())
+            == Some(u64::from(server.statement_timeout) * 1_000);
+    held && timed
+}
+
+/// Read back the startup options a session was opened with and refuse the
+/// session when they did not take, so neither the hold nor the timeout is
+/// assumed. Every session of a connection, the side one included, is opened
+/// through here.
+fn verify_startup_options(client: &mut Client, server: &ServerConfig) -> Result<(), DbError> {
+    if !server.read_only && server.statement_timeout == 0 {
+        return Ok(());
+    }
+    let Client { client, driver, .. } = client;
+    let messages = driver
+        .block_on(client.simple_query(STARTUP_SETTINGS))
+        .and_then(|done| done)
+        .map_err(|error| query_error(&error, STARTUP_SETTINGS))?;
+    let row = messages.iter().find_map(|message| match message {
+        SimpleQueryMessage::Row(row) => Some(row),
+        _ => None,
+    });
+    let cell = |at: usize| row.and_then(|row| row.get(at));
+    match startup_options_held(server, cell(0), cell(1)) {
+        true => Ok(()),
+        false => Err(plain_error(STARTUP_OPTIONS_DROPPED.into())),
+    }
 }
 
 /// `schema` ahead of the session's default `search_path`, as the role,
@@ -912,6 +1013,20 @@ pub fn ssh_socket_error(server: &ServerConfig) -> Option<String> {
         return Some(
             "A Unix socket (a Host starting with /) is reached over SSH only, never through a \
              proxy."
+                .into(),
+        );
+    }
+    if server.cloud_sql.is_some() && server.host.starts_with('/') {
+        return Some(
+            "A Unix socket (a Host starting with /) is reached over SSH only, never through the \
+             Cloud SQL proxy."
+                .into(),
+        );
+    }
+    if server.kubernetes.is_some() && server.host.starts_with('/') {
+        return Some(
+            "A Unix socket (a Host starting with /) is reached over SSH only, never through a \
+             Kubernetes port forward."
                 .into(),
         );
     }
@@ -1121,6 +1236,9 @@ pub struct Connection {
     /// The schema the server's own `search_path` put the session in, read
     /// before a picked one is set. None if it would not say, or names none.
     current_schema: Option<String>,
+    /// The server's `server_version_num`, read when the session opened. None
+    /// if it would not say.
+    server_version: Option<u32>,
     /// The database this session is on, which a service may have named where
     /// the profile left it blank. A session stays on the one it opened.
     current_database: String,
@@ -1157,6 +1275,11 @@ pub struct Connection {
     /// on). Fixed for the server's life, so the role reads probe it once; the
     /// password probe is not kept, as `SET ROLE` changes what the session may read.
     per_membership: Arc<OnceLock<bool>>,
+    /// Cancel token of a side session currently running [`Self::sizes`], so
+    /// [`Self::cancel`] stops it too when an agent call's deadline passes.
+    sizes_cancel: Arc<Mutex<Option<CancelToken>>>,
+    /// Whether the session's role was found to have superuser privileges.
+    elevated: Arc<AtomicBool>,
 }
 
 /// What `cell` holds, or what `probe` learns and `cell` then keeps. A failed
@@ -1313,22 +1436,24 @@ impl Connection {
             },
             _bridged: bridged,
         };
-        let row =
-            client
-                .driver
-                .block_on(client.client.simple_query(
-                    "SELECT pg_catalog.pg_backend_pid(), pg_catalog.current_schema()",
-                ))
-                .ok()
-                .and_then(Result::ok)
-                .and_then(|messages| {
-                    messages.into_iter().find_map(|message| match message {
-                        SimpleQueryMessage::Row(row) => Some(row),
-                        _ => None,
-                    })
-                });
+        let row = client
+            .driver
+            .block_on(client.client.simple_query(
+                "SELECT pg_catalog.pg_backend_pid(), pg_catalog.current_schema(), \
+                     pg_catalog.current_setting('server_version_num')",
+            ))
+            .ok()
+            .and_then(Result::ok)
+            .and_then(|messages| {
+                messages.into_iter().find_map(|message| match message {
+                    SimpleQueryMessage::Row(row) => Some(row),
+                    _ => None,
+                })
+            });
         let pid = row.as_ref().and_then(|row| row.get(0)?.parse().ok());
-        let current_schema = row.and_then(|row| row.get(1).map(str::to_string));
+        let current_schema = row.as_ref().and_then(|row| row.get(1).map(str::to_string));
+        let server_version = row.and_then(|row| row.get(2)?.parse().ok());
+        verify_startup_options(&mut client, server)?;
         // Before the pick and the script, so a zone the script sets wins. A
         // `SET` after connecting, not a startup option, as the pick is.
         if let Some(statement) = server
@@ -1357,6 +1482,7 @@ impl Connection {
             cancel: client.client.cancel_token(),
             pid,
             current_schema,
+            server_version,
             current_database: dbname(server).to_string(),
             side: Arc::default(),
             connector,
@@ -1368,6 +1494,8 @@ impl Connection {
             after_startup_search_path,
             held: Arc::new(AtomicBool::new(held)),
             per_membership: Arc::default(),
+            sizes_cancel: Arc::default(),
+            elevated: Arc::default(),
         })
     }
 
@@ -1411,6 +1539,11 @@ impl Connection {
 
     pub fn current_schema(&self) -> Option<&str> {
         self.current_schema.as_deref()
+    }
+
+    /// The server's `server_version_num`, as it said when the session opened.
+    pub fn server_version(&self) -> Option<u32> {
+        self.server_version
     }
 
     /// `SET` on this session, then on the side session, which is never in a
@@ -1518,6 +1651,25 @@ impl Connection {
             .map_or(true, |client| client.client.is_closed())
     }
 
+    pub fn probe_elevated_privileges(&self) {
+        let is_super = self
+            .internal_query("SELECT rolsuper FROM pg_roles WHERE rolname = current_user")
+            .ok()
+            .and_then(|result| {
+                result
+                    .rows
+                    .first()
+                    .and_then(|row| row.get(0))
+                    .map(str::to_string)
+            })
+            .is_some_and(|value| value == "t" || value.eq_ignore_ascii_case("true"));
+        self.elevated.store(is_super, Ordering::SeqCst);
+    }
+
+    pub fn elevated_privileges(&self) -> bool {
+        self.elevated.load(Ordering::SeqCst)
+    }
+
     /// One `SELECT 1` on the session. A statement holding the client is the
     /// session in use, so the ping is skipped, never queued behind it; a
     /// poisoned lock is a session every later statement would fail on, as
@@ -1566,6 +1718,15 @@ impl Connection {
     /// eventually returned is the only account dbdelve gives of that.
     pub fn cancel(&self) -> Result<(), DbError> {
         self.graph.ask();
+        let side = self.sizes_cancel.lock().ok().and_then(|slot| slot.clone());
+        let main = self.send_cancel(&self.cancel);
+        if let Some(side) = side {
+            let _ = self.send_cancel(&side);
+        }
+        main
+    }
+
+    fn send_cancel(&self, token: &CancelToken) -> Result<(), DbError> {
         if let Route::Tunnel(tunnel) = &self.route {
             tunnel.dial()?;
         }
@@ -1585,10 +1746,10 @@ impl Connection {
                         plain_error(format!("Could not ask the server to cancel: {error}"))
                     })?
                 };
-                runtime.block_on(self.cancel.cancel_query_raw(stream, NoTls))
+                runtime.block_on(token.cancel_query_raw(stream, NoTls))
             }
-            (_, None) => runtime.block_on(self.cancel.cancel_query(NoTls)),
-            (_, Some(connector)) => runtime.block_on(self.cancel.cancel_query(connector.clone())),
+            (_, None) => runtime.block_on(token.cancel_query(NoTls)),
+            (_, Some(connector)) => runtime.block_on(token.cancel_query(connector.clone())),
         }
         .map_err(|error| DbError {
             message: format!("Could not ask the server to cancel: {error}"),
@@ -1752,7 +1913,11 @@ impl Connection {
         let spatial: HashSet<&str> = steps
             .iter()
             .flat_map(|step| &step.before)
-            .filter(|cell| cell.column_type.as_deref().is_some_and(is_spatial))
+            .filter(|cell| {
+                cell.column_type
+                    .as_deref()
+                    .is_some_and(super::is_spatial_type)
+            })
             .map(|cell| cell.column.as_str())
             .collect();
         let mut send = |sql: &str, sending: Sending| {
@@ -2073,16 +2238,30 @@ impl Connection {
     /// waiting on a relation's lock never holds the mutex a user's query waits
     /// on. The side connection is dropped on return.
     pub fn sizes(&self) -> Result<Sizes, DbError> {
-        let side = Self::connect(
+        let side = self.side_session()?;
+        if let Ok(mut slot) = self.sizes_cancel.lock() {
+            *slot = Some(side.cancel.clone());
+        }
+        let result = assemble_sizes(side.internal_query(SIZES_SQL)?);
+        if let Ok(mut slot) = self.sizes_cancel.lock() {
+            *slot = None;
+        }
+        result
+    }
+
+    /// A session of its own, built from this connection's config, so it
+    /// carries whatever that config holds -- the read-only hold of an agent's
+    /// connection included -- from its first statement.
+    fn side_session(&self) -> Result<Self, DbError> {
+        Self::connect(
             &self.server(),
             self.route.clone(),
             &self.startup,
             self.held(),
-        )?;
-        assemble_sizes(side.internal_query(SIZES_SQL)?)
+        )
     }
 
-    pub fn references(&self, schema: &str, relation: &str) -> Result<Vec<Reference>, DbError> {
+    pub fn references(&self, schema: &str, relation: &str) -> Result<Vec<IncomingKey>, DbError> {
         assemble_references(&self.internal_query(&structure_sql(
             REFERENCES_SQL,
             schema,
@@ -2091,15 +2270,42 @@ impl Connection {
     }
 
     pub fn structure(&self, schema: &str, relation: &str) -> Result<Structure, DbError> {
-        let columns =
-            self.internal_query(&structure_sql(STRUCTURE_COLUMNS_SQL, schema, relation))?;
-        let indexes =
-            self.internal_query(&structure_sql(STRUCTURE_INDEXES_SQL, schema, relation))?;
-        let constraints =
-            self.internal_query(&structure_sql(STRUCTURE_CONSTRAINTS_SQL, schema, relation))?;
-        let keys =
-            self.internal_query(&structure_sql(STRUCTURE_FOREIGN_KEYS_SQL, schema, relation))?;
+        self.structure_with(schema, relation, None)
+    }
+
+    pub fn structure_cancellable(
+        &self,
+        schema: &str,
+        relation: &str,
+        cancel: &super::CancelToken,
+    ) -> Result<Structure, DbError> {
+        self.structure_with(schema, relation, Some(cancel))
+    }
+
+    fn structure_with(
+        &self,
+        schema: &str,
+        relation: &str,
+        cancel: Option<&super::CancelToken>,
+    ) -> Result<Structure, DbError> {
+        let run = |template| {
+            if cancel.is_some_and(super::CancelToken::is_asked) {
+                return Err(plain_error(super::CANCELLED_UNSENT.into()));
+            }
+            self.internal_query(&structure_sql(template, schema, relation))
+        };
+        let columns = run(STRUCTURE_COLUMNS_SQL)?;
+        let comments = comments(&columns);
+        let choices = choices(&columns);
+        let indexes = run(STRUCTURE_INDEXES_SQL)?;
+        let constraints = run(STRUCTURE_CONSTRAINTS_SQL)?;
+        let keys = run(STRUCTURE_FOREIGN_KEYS_SQL)?;
         let mut structure = assemble_structure(columns, indexes, constraints)?;
+        for ((column, comment), choices) in structure.columns.iter_mut().zip(comments).zip(choices)
+        {
+            column.comment = comment;
+            column.choices = choices;
+        }
         structure.foreign_keys = assemble_foreign_keys(&keys)?;
         Ok(structure)
     }
@@ -2107,19 +2313,23 @@ impl Connection {
     /// A Cancel stops it before any of its statements as well as during one:
     /// one that reaches the session while it is idle between them is dropped
     /// by the server, and would let the rest run.
-    pub fn schema_graph(&self, schema: &str) -> Result<SchemaGraph, DbError> {
+    pub fn schema_graph(&self, schemas: &[String]) -> Result<SchemaGraph, DbError> {
         self.graph.read(|held| {
-            let query = |template| {
+            let query = |template: &str| {
                 let held = Fetch {
                     held: Some(held),
                     ..Fetch::default()
                 };
-                self.run(&schema_sql(template, schema), false, held, None)
+                let sql = template.replace(
+                    "{schemas}",
+                    &schema_literals(super::Engine::Postgres, schemas),
+                );
+                self.run(&sql, false, held, None)
             };
             let columns = query(GRAPH_COLUMNS_SQL)?;
             let unique_keys = query(GRAPH_UNIQUE_KEYS_SQL)?;
             let foreign_keys = query(GRAPH_FOREIGN_KEYS_SQL)?;
-            assemble_schema_graph(schema, &columns, &unique_keys, &foreign_keys)
+            assemble_schema_graph(schemas, &columns, &unique_keys, &foreign_keys)
         })
     }
 
@@ -2957,10 +3167,6 @@ fn resolve_edit_target(probed: &[ProbedColumn], table: &KeyedTable) -> Option<Ed
     })
 }
 
-fn schema_sql(template: &str, schema: &str) -> String {
-    template.replace("{schema}", &super::Engine::Postgres.quote_literal(schema))
-}
-
 /// A relation name is user data and can contain a quote.
 /// Whether a sequence's `value` lies outside its `minimum` and `maximum`, all
 /// as the server prints them. Text that does not read as a bigint is taken as
@@ -2974,6 +3180,36 @@ fn outside_bounds(value: &str, minimum: &str, maximum: &str) -> bool {
         (Ok(value), Ok(minimum), Ok(maximum)) => value < minimum || value > maximum,
         _ => false,
     }
+}
+
+/// Each column's comment, read from the bytes `STRUCTURE_COLUMNS_SQL` sends:
+/// a byte that is not UTF-8 shows as `�` rather than failing the tab.
+fn comments(columns: &QueryResult) -> Vec<Option<String>> {
+    columns
+        .rows
+        .iter()
+        .map(|row| {
+            let bytes = hex::decode(optional_cell(columns, row, "column_comment_hex")?).ok()?;
+            Some(String::from_utf8_lossy(&bytes).into_owned())
+        })
+        .collect()
+}
+
+/// Each column's enum labels, empty where it has none. Unlike a comment's, a
+/// label is a value to write back, so one that is not UTF-8 offers the column
+/// nothing: a `�` in its place would be a value the column does not hold.
+fn choices(columns: &QueryResult) -> Vec<Vec<String>> {
+    columns
+        .rows
+        .iter()
+        .map(|row| {
+            optional_cell(columns, row, "column_choices_hex")
+                .and_then(|hex| hex::decode(hex).ok())
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+                .and_then(|json| serde_json::from_str(&json).ok())
+                .unwrap_or_default()
+        })
+        .collect()
 }
 
 /// Under either `standard_conforming_strings` ([`super::postgres_literal`]).
@@ -3141,7 +3377,10 @@ impl<'a> Assembly<'a> {
                         Some(feed) if self.sets == 1 => {
                             if self.spatial.is_none() {
                                 self.spatial = feed.types().map(|types| {
-                                    types.iter().map(|name| is_spatial(name)).collect()
+                                    types
+                                        .iter()
+                                        .map(|name| super::is_spatial_type(name))
+                                        .collect()
                                 });
                             }
                             self.spatial.as_deref()
@@ -3149,9 +3388,9 @@ impl<'a> Assembly<'a> {
                         _ => None,
                     };
                     for index in 0..row.len() {
-                        let cell = row
-                            .try_get(index)
-                            .map_err(|_| non_utf8_error(&self.result.columns, index))?;
+                        let cell = row.try_get(index).map_err(|_| {
+                            non_utf8_error(&self.result.columns, index, self.returned)
+                        })?;
                         self.result.bytes += cell.map_or(0, str::len);
                         let wkt = cell
                             .filter(|_| {
@@ -3211,7 +3450,7 @@ fn format_spatial_cells(result: &mut QueryResult) {
     let spatial = result
         .columns
         .iter()
-        .map(|column| is_spatial(column.data_type.as_deref().unwrap_or_default()))
+        .map(|column| super::is_spatial_type(column.data_type.as_deref().unwrap_or_default()))
         .collect::<Vec<_>>();
     if !spatial.contains(&true) {
         return;
@@ -3219,10 +3458,6 @@ fn format_spatial_cells(result: &mut QueryResult) {
     for row in &mut result.rows {
         format_spatial_row(row, &spatial);
     }
-}
-
-pub(super) fn is_spatial(type_name: &str) -> bool {
-    matches!(type_name, "geometry" | "geography")
 }
 
 /// A value that is not hex EWKB is left alone, which is what lets rows already
@@ -3242,13 +3477,53 @@ pub(super) fn format_spatial_row(row: &mut Row, spatial: &[bool]) {
 }
 
 /// Hex EWKB as WKT, or `None` for anything else -- WKT already, among others.
+/// An SRID other than 4326, the one a map takes for degrees, leads it as
+/// PostGIS's own `ST_AsEWKT` writes it, which Postgres reads back as the same
+/// geometry: without it, an edit would write the value back with no SRID, and
+/// the map would take projected numbers that happen to be small for degrees.
 pub(super) fn render_spatial(value: &str) -> Option<String> {
     let bytes = hex::decode(value).ok()?;
+    let (kind, srid) = ewkb_header(&bytes)?;
     let wkt = Ewkb(bytes).to_wkt_ndim(CoordDimensions::xyzm()).ok()?;
-    Some(readable_wkt(&wkt))
+    let readable = readable_wkt(&wkt, dimension_tag(kind));
+    Some(match srid.filter(|srid| ![0, 4326].contains(srid)) {
+        Some(srid) => format!("SRID={srid};{readable}"),
+        None => readable,
+    })
 }
 
-fn readable_wkt(wkt: &str) -> String {
+/// An EWKB value's type word, flags and all, and its SRID if it has one.
+fn ewkb_header(ewkb: &[u8]) -> Option<(u32, Option<u32>)> {
+    let (&order, rest) = ewkb.split_first()?;
+    let word = |at: usize| {
+        let bytes: [u8; 4] = rest.get(at..at + 4)?.try_into().ok()?;
+        Some(match order {
+            0 => u32::from_be_bytes(bytes),
+            _ => u32::from_le_bytes(bytes),
+        })
+    };
+    let kind = word(0)?;
+    let srid = match kind & 0x2000_0000 {
+        0 => None,
+        _ => Some(word(4)?),
+    };
+    Some((kind, srid))
+}
+
+/// What a value's third and fourth ordinates are, spelled as WKT and PostGIS's
+/// own `ST_AsText` spell it after each type name. geozero writes the numbers
+/// alone, so a Z and an M would read the same, and a WKT reader takes three
+/// untagged numbers for an error.
+fn dimension_tag(kind: u32) -> &'static str {
+    match (kind & 0x8000_0000 != 0, kind & 0x4000_0000 != 0) {
+        (true, true) => " ZM",
+        (true, false) => " Z",
+        (false, true) => " M",
+        (false, false) => "",
+    }
+}
+
+fn readable_wkt(wkt: &str, tag: &str) -> String {
     let mut readable = String::with_capacity(wkt.len() + 8);
     for character in wkt.chars() {
         if character == '('
@@ -3257,6 +3532,7 @@ fn readable_wkt(wkt: &str) -> String {
                 .next_back()
                 .is_some_and(char::is_alphabetic)
         {
+            readable.push_str(tag);
             readable.push(' ');
         }
         readable.push(character);
@@ -3290,6 +3566,13 @@ fn connect_error(error: &tokio_postgres::Error, server: &ServerConfig) -> DbErro
 }
 
 fn query_error(error: &tokio_postgres::Error, sql: &str) -> DbError {
+    // No answer from the server, only a broken connection: the statement may
+    // have run.
+    let transport = error.is_closed()
+        || std::error::Error::source(error).is_some_and(|source| source.is::<std::io::Error>());
+    if error.as_db_error().is_none() && transport {
+        return super::lost_reply(&describe(error));
+    }
     let position = error.as_db_error().and_then(|db| match db.position() {
         // Postgres reports a 1-based character position into the statement.
         Some(tokio_postgres::error::ErrorPosition::Original(p)) => {
@@ -3403,10 +3686,13 @@ mod tests {
             statement_timeout: 0,
             ssm: None,
             proxy: None,
+            kubernetes: None,
+            cloud_sql: None,
             ssh: None,
             schema: None,
             time_zone: None,
             properties: Properties::default(),
+            read_only: false,
         }
     }
 
@@ -3451,10 +3737,13 @@ mod tests {
             statement_timeout: 0,
             ssm: None,
             proxy: None,
+            kubernetes: None,
+            cloud_sql: None,
             ssh: None,
             schema: None,
             time_zone: None,
             properties: Properties::default(),
+            read_only: false,
         }
     }
 
@@ -3885,6 +4174,69 @@ mod tests {
             connection_string(&config).contains("options='-c statement_timeout=30000'"),
             "{}",
             connection_string(&config)
+        );
+    }
+
+    #[test]
+    fn a_session_is_refused_when_its_startup_options_did_not_take() {
+        let asked = |read_only, statement_timeout| ServerConfig {
+            read_only,
+            statement_timeout,
+            ..config()
+        };
+        let held = asked(true, 30);
+        assert!(startup_options_held(&held, Some("on"), Some("30000")));
+        // Dropped on the way, the server's own defaults answer instead.
+        assert!(!startup_options_held(&held, Some("off"), Some("30000")));
+        assert!(!startup_options_held(&held, Some("on"), Some("0")));
+        assert!(!startup_options_held(&held, None, None));
+        // What was not asked for is the server's to set.
+        assert!(startup_options_held(
+            &asked(false, 30),
+            Some("off"),
+            Some("30000")
+        ));
+        assert!(startup_options_held(
+            &asked(true, 0),
+            Some("on"),
+            Some("5000")
+        ));
+        assert!(startup_options_held(&asked(false, 0), None, None));
+    }
+
+    #[test]
+    fn a_read_only_hold_rides_in_the_startup_options() {
+        let held = |statement_timeout| {
+            connection_string(&ServerConfig {
+                statement_timeout,
+                read_only: true,
+                ..config()
+            })
+        };
+        let string = held(30);
+        assert!(
+            string.contains(
+                "options='-c statement_timeout=30000 -c default_transaction_read_only=on'"
+            ),
+            "{string}"
+        );
+        assert_eq!(string.matches("options=").count(), 1, "{string}");
+        let string = held(0);
+        assert!(
+            string.contains("options='-c default_transaction_read_only=on'"),
+            "{string}"
+        );
+        let string = connection_string(&ServerConfig {
+            statement_timeout: 30,
+            ..config()
+        });
+        assert!(
+            !string.contains("default_transaction_read_only"),
+            "{string}"
+        );
+        assert!(
+            !connection_string(&config()).contains("default_transaction_read_only"),
+            "an unheld config sends no hold"
         );
     }
 
@@ -4331,6 +4683,129 @@ mod tests {
             .alongside()
             .expect("a second session should sign in with it too");
         assert!(Connection::open(&printing("not-the-password")).is_err());
+    }
+
+    /// The Generic File Access functions are pinned by shape against the
+    /// server's own catalog, so one a later release adds fails here by name
+    /// rather than reading a file for an agent unasked.
+    #[test]
+    #[ignore = "requires a local Postgres server configured through PG*"]
+    fn live_every_file_access_function_is_on_the_egress_list() {
+        let connection = Connection::open(&live_config()).expect("connection should open");
+        let found = connection
+            .internal_query(
+                "SELECT DISTINCT p.proname FROM pg_catalog.pg_proc p \
+                 JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
+                 WHERE n.nspname = 'pg_catalog' \
+                 AND p.proname ~ '^pg_(read_file|read_binary_file|stat_file|ls_)' \
+                 ORDER BY 1",
+            )
+            .expect("the catalog should answer");
+        let listed = Engine::Postgres.spec().sql.egress_functions;
+        let names: Vec<&str> = found.rows.iter().filter_map(|row| row.get(0)).collect();
+        assert!(
+            names.contains(&"pg_read_file"),
+            "the catalog answered {names:?}"
+        );
+        for name in names {
+            assert!(
+                listed.contains(&name),
+                "{name} is on the server and not on egress_functions"
+            );
+        }
+    }
+
+    /// Volatile names on the built-in list that change nothing, added by hand:
+    /// they are volatile in `pg_proc` only because they read the clock, the
+    /// random source or the sequence a session already holds, or the size of
+    /// a relation. A name another run finds volatile either leaves the list or
+    /// joins this one with a reason.
+    const HARMLESS_VOLATILE: &[&str] = &[
+        "random",
+        "random_normal",
+        "clock_timestamp",
+        "timeofday",
+        "gen_random_uuid",
+        "uuidv4",
+        "uuidv7",
+        "currval",
+        "lastval",
+        "pg_database_size",
+        "pg_relation_size",
+        "pg_total_relation_size",
+        "pg_table_size",
+        "pg_indexes_size",
+        "pg_tablespace_size",
+        "pg_is_in_recovery",
+    ];
+
+    /// The built-in list is pinned against the server's own catalog: a listed
+    /// name the server has must be no volatile function, which is how a
+    /// function that writes shows itself. A name the server lacks must be
+    /// grammar, or dated after this server's release on
+    /// `POSTGRES_BUILTIN_SINCE`, because a user function could take it; the
+    /// agent gate counts it as listed only from that release on.
+    #[test]
+    #[ignore = "requires the compose databases"]
+    fn live_every_listed_built_in_changes_nothing() {
+        let connection = Connection::open(&live_config()).expect("connection should open");
+        let names = |sql: &str| -> std::collections::HashSet<String> {
+            connection
+                .internal_query(sql)
+                .expect("the catalog should answer")
+                .rows
+                .iter()
+                .filter_map(|row| row.get(0).map(str::to_owned))
+                .collect()
+        };
+        let catalog = names(
+            "SELECT DISTINCT proname::text FROM pg_catalog.pg_proc \
+             WHERE pronamespace = 'pg_catalog'::regnamespace",
+        );
+        let volatile = names(
+            "SELECT DISTINCT proname::text FROM pg_catalog.pg_proc \
+             WHERE pronamespace = 'pg_catalog'::regnamespace AND provolatile = 'v'",
+        );
+        // Only the kinds no function can be called by unqualified.
+        let keywords =
+            names("SELECT word FROM pg_catalog.pg_get_keywords() WHERE catcode IN ('C', 'R')");
+        let version: u32 = names("SELECT current_setting('server_version_num')")
+            .into_iter()
+            .next()
+            .and_then(|number| number.parse().ok())
+            .expect("the server reports its version");
+        assert!(
+            catalog.contains("lower"),
+            "the catalog answered {} names",
+            catalog.len()
+        );
+        for name in Engine::Postgres
+            .spec()
+            .sql
+            .builtin_functions
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+        {
+            if catalog.contains(name) {
+                assert!(
+                    !volatile.contains(name) || HARMLESS_VOLATILE.contains(&name),
+                    "{name} is on the built-in list and has a volatile overload"
+                );
+            } else {
+                let dated_later = crate::db::POSTGRES_BUILTIN_SINCE.lines().any(|line| {
+                    line.split_once(' ').is_some_and(|(dated, since)| {
+                        dated == name && since.parse::<u32>().is_ok_and(|since| since > version)
+                    })
+                });
+                assert!(
+                    dated_later
+                        || keywords.contains(name)
+                        || crate::db::spec::GRAMMAR_FUNCTIONS.contains(&name),
+                    "{name} is on the built-in list, in no catalog of this server, \
+                     and not dated after it"
+                );
+            }
+        }
     }
 
     #[test]
@@ -4849,6 +5324,17 @@ mod tests {
         };
         let error = ssh_socket_error(&server).unwrap();
         assert!(error.contains("never through a proxy"), "{error}");
+
+        let k8s_server = ServerConfig {
+            host: "/var/run/postgresql".into(),
+            kubernetes: Some(crate::db::k8s::test_tunnel()),
+            ..config()
+        };
+        let error = ssh_socket_error(&k8s_server).unwrap();
+        assert!(
+            error.contains("never through a Kubernetes port forward"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -4911,10 +5397,13 @@ mod tests {
                     statement_timeout: 0,
                     ssm: None,
                     proxy: None,
+                    kubernetes: None,
+                    cloud_sql: None,
                     ssh: None,
                     schema: None,
                     time_zone: None,
                     properties: Properties::default(),
+                    read_only: false,
                 },
                 service: None,
             }
@@ -4988,6 +5477,15 @@ mod tests {
                 .unwrap_err()
                 .contains("allow")
         );
+    }
+
+    #[test]
+    fn a_url_naming_no_user_signs_in_as_the_system_login() {
+        let config = config_from_url("postgresql://db.example.test/orders").unwrap();
+        assert_eq!(config.server.user, "", "the profile keeps its blank");
+        let resolved = config.resolved().unwrap();
+        assert_eq!(resolved.user, whoami::username().unwrap());
+        assert!(connection_string(&resolved).contains(&format!("user={}", quote(&resolved.user))));
     }
 
     #[test]
@@ -5132,6 +5630,33 @@ mod tests {
     }
 
     #[test]
+    fn postgis_z_and_m_are_named_after_every_type_as_st_astext_names_them() {
+        let z = "0107000080010000000101000080000000000000F03F00000000000000400000000000000840";
+        assert_eq!(
+            render_spatial(z).as_deref(),
+            Some("GEOMETRYCOLLECTION Z (POINT Z (1 2 3))")
+        );
+        let m = "0101000040000000000000F03F00000000000000400000000000000840";
+        assert_eq!(render_spatial(m).as_deref(), Some("POINT M (1 2 3)"));
+    }
+
+    #[test]
+    fn a_projected_srid_leads_the_wkt_as_st_asewkt_writes_it() {
+        // SRID=3857;POINT(10 20), then the same in 4326, then with no SRID.
+        let mercator = "0101000020110F000000000000000024400000000000003440";
+        assert_eq!(
+            render_spatial(mercator).as_deref(),
+            Some("SRID=3857;POINT (10 20)")
+        );
+        let degrees = "0101000020E610000000000000000024400000000000003440";
+        assert_eq!(render_spatial(degrees).as_deref(), Some("POINT (10 20)"));
+        let bare = "010100000000000000000024400000000000003440";
+        assert_eq!(render_spatial(bare).as_deref(), Some("POINT (10 20)"));
+        let zero = "01010000200000000000000000000024400000000000003440";
+        assert_eq!(render_spatial(zero).as_deref(), Some("POINT (10 20)"));
+    }
+
+    #[test]
     fn invalid_spatial_text_is_left_visible() {
         let mut result = QueryResult {
             columns: vec![Column {
@@ -5220,6 +5745,18 @@ mod tests {
         let sql = structure_sql("x = {relation}", "public", r"x\' OR public.pwn() --");
 
         assert_eq!(sql, r"x = E'x\\'' OR public.pwn() --'");
+    }
+
+    #[test]
+    fn a_schema_named_like_a_placeholder_is_not_substituted_into() {
+        assert_eq!(
+            structure_sql(
+                "WHERE namespace.nspname = {schema} AND class.relname = {relation}",
+                "{relation}",
+                "a'b",
+            ),
+            "WHERE namespace.nspname = '{relation}' AND class.relname = 'a''b'"
+        );
     }
 
     #[test]
@@ -5634,6 +6171,70 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires the compose databases"]
+    fn live_the_side_session_sizes_opens_is_read_only() {
+        /// Drops the probe table when the test ends, panicking or not; armed
+        /// only once the table exists, so it never drops one it did not make.
+        struct Probe<'a>(&'a Connection, String);
+        impl Drop for Probe<'_> {
+            fn drop(&mut self) {
+                let _ = self.0.query(
+                    &format!("DROP TABLE IF EXISTS {}", self.1),
+                    Fetch::default(),
+                );
+            }
+        }
+
+        // Named for this run, so two runs at once never replace or drop each
+        // other's table.
+        let table = scratch_name("dbdelve_side_probe");
+        let plain = Connection::open(&live_config()).expect("connection should open");
+        plain
+            .query(
+                &format!(
+                    "CREATE TABLE {table} (x integer); \
+                     INSERT INTO {table} SELECT generate_series(1, 5); \
+                     ANALYZE {table}"
+                ),
+                Fetch::default(),
+            )
+            .expect("the probe table should be created");
+        let _probe = Probe(&plain, table.clone());
+
+        let held = Connection::open(&ServerConfig {
+            read_only: true,
+            ..live_config()
+        })
+        .expect("a held connection should open");
+        let side = held.side_session().expect("the side session should open");
+        let setting = side
+            .query("SHOW transaction_read_only", Fetch::default())
+            .expect("the setting should read");
+        assert_eq!(setting.rows, vec![vec![Some("on".to_string())]]);
+        let refusal = side
+            .query(&format!("INSERT INTO {table} VALUES (1)"), Fetch::default())
+            .expect_err("a held side session must refuse a write");
+        assert!(
+            refusal.message.contains("read-only"),
+            "the server's own words: {}",
+            refusal.message
+        );
+        let sizes = held
+            .sizes()
+            .expect("sizes should load on a held connection");
+        assert!(
+            sizes["public"].contains_key(&table),
+            "the hold must not empty the estimates"
+        );
+
+        // The seeded rows are all there is: the refused write did not land.
+        let count = plain
+            .query(&format!("SELECT count(*) FROM {table}"), Fetch::default())
+            .expect("the plain connection should read");
+        assert_eq!(count.rows, vec![vec![Some("5".to_string())]]);
+    }
+
+    #[test]
     #[ignore = "requires a local Postgres server configured through PG*"]
     fn live_a_runs_notices_come_back_with_it_and_only_with_it() {
         let connection = Connection::open(&live_config()).expect("connection should open");
@@ -5727,6 +6328,9 @@ mod tests {
         row_limit_drains_an_ineligible_read,
         capped_read_keeps_the_users_transaction,
         read_only_session_refuses_a_write,
+        denied_functions_agree_with_the_server,
+        session_settings_agree_with_the_server,
+        comment_forms_agree_with_the_server,
         generated_writes_round_trip,
         generated_draft_round_trip,
         verified_draft_round_trip,
@@ -6388,6 +6992,31 @@ mod tests {
 
     #[test]
     #[ignore = "requires a local Postgres server configured through PG*"]
+    fn live_a_projected_geometry_renders_as_text_postgres_reads_back_whole() {
+        let connection = live_profile();
+        let read = |sql: &str| {
+            connection
+                .query(sql, &CancelToken::default(), Fetch::default())
+                .unwrap_or_else(|error| panic!("`{sql}`: {error}"))
+                .rows[0]
+                .get(0)
+                .map(str::to_string)
+        };
+        let shown = read("SELECT ST_SetSRID(ST_MakePoint(10, 20), 3857)");
+        assert_eq!(shown.as_deref(), Some("SRID=3857;POINT (10 20)"));
+        let back = read(&format!(
+            "SELECT ST_AsEWKT('{}'::geometry)",
+            shown.unwrap_or_default()
+        ));
+        assert_eq!(back.as_deref(), Some("SRID=3857;POINT(10 20)"));
+        assert_eq!(
+            read("SELECT ST_SetSRID(ST_MakePoint(10, 20), 4326)").as_deref(),
+            Some("POINT (10 20)")
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a local Postgres server configured through PG*"]
     fn live_binary_edits_round_trip() {
         crate::db::conformance::binary_edits_round_trip(
             &live_profile(),
@@ -6435,7 +7064,7 @@ mod tests {
         use crate::db::graph::seed;
 
         let graph = live_profile()
-            .schema_graph("public")
+            .schema_graph(&["public".into()])
             .expect("the graph should read");
 
         assert!(
@@ -6452,9 +7081,13 @@ mod tests {
         );
 
         let archive = live_profile()
-            .schema_graph("archive")
+            .schema_graph(&["archive".into()])
             .expect("the graph should read");
         seed::assert_archive_points_at_accounts(&archive, "public");
+        let both = live_profile()
+            .schema_graph(&["public".into(), "archive".into()])
+            .expect("the graph should read");
+        seed::assert_archive_resolves_to_accounts(&both, "public", "archive");
     }
 
     #[test]
@@ -6468,7 +7101,7 @@ mod tests {
             .expect("a side connection should open");
         side.cancel().expect("the cancel request should send");
         let error = side
-            .schema_graph("public")
+            .schema_graph(&["public".into()])
             .expect_err("the read should be dropped");
         assert_eq!(error.message, "Cancelled before it was sent.");
         // Not read again here: the server can deliver the cancel request late
@@ -6505,7 +7138,7 @@ mod tests {
             )
             .expect("the dev role is a superuser");
         let reader = super::super::Connection::Postgres(side.clone());
-        let read = std::thread::spawn(move || reader.schema_graph("public"));
+        let read = std::thread::spawn(move || reader.schema_graph(&["public".into()]));
         // Cancelled once it waits on the lock, so the cancel stops a running
         // statement rather than refusing the next one unsent.
         let waiting = format!(
@@ -6674,6 +7307,88 @@ mod tests {
             .expect_err("the statement should be cancelled");
         assert!(error.message.contains("cancel"), "{}", error.message);
         assert!(connection.query("SELECT 1", Fetch::default()).is_ok());
+    }
+
+    /// A stand-in for `cloud-sql-proxy`: the real one's log lines, then a
+    /// relay from the port DBDelve chose to the compose database. It writes
+    /// that port beside itself, so the test can check the relay is gone.
+    #[cfg(unix)]
+    fn stand_in_cloud_sql_proxy(
+        dir: &std::path::Path,
+        target: &ServerConfig,
+    ) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.join("cloud-sql-proxy");
+        let port_file = dir.join("port");
+        std::fs::write(
+            &script,
+            format!(
+                r#"#!/bin/bash
+for arg; do case "$arg" in --port=*) port="${{arg#--port=}}";; esac; done
+for arg; do instance="$arg"; done
+echo "$port" > '{port_file}'
+socat "TCP-LISTEN:$port,bind=127.0.0.1,reuseaddr,fork" "TCP:{host}:{db_port}" &
+relay=$!
+trap 'kill $relay' EXIT TERM
+until (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; do sleep 0.05; done
+echo "2026/12/18 20:06:21 [$instance] Listening on 127.0.0.1:$port"
+echo "2026/12/18 20:06:21 Connection test started"
+echo "2026/12/18 20:06:21 Connection test passed"
+wait $relay
+"#,
+                port_file = port_file.display(),
+                host = target.host,
+                db_port = target.port.unwrap_or(DEFAULT_PORT),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        script
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires Postgres configured through PG* and socat on PATH"]
+    fn live_cloud_sql_reaches_the_server_through_the_proxy_and_ends_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = live_config();
+        let server = ServerConfig {
+            // What Host says is the login and TLS name; the proxy is the way there.
+            host: "localhost".into(),
+            port: Some(5432),
+            cloud_sql: Some(crate::db::CloudSqlTunnel {
+                proxy: Some(stand_in_cloud_sql_proxy(dir.path(), &target)),
+                ..crate::db::cloudsql::test_tunnel()
+            }),
+            ..target.clone()
+        };
+        // The port the server sees, read directly: a container's mapped port
+        // is not the one the server listens on.
+        let port_query = "SELECT inet_server_port()::text";
+        let direct = Connection::open(&target)
+            .expect("the direct connection should open")
+            .query(port_query, Fetch::default())
+            .expect("the direct query should run");
+        let connection = Connection::open(&server).expect("connection should open");
+        let result = connection
+            .query(port_query, Fetch::default())
+            .expect("the query should run through the proxy");
+        assert_eq!(result.rows, direct.rows);
+
+        let port: u16 = std::fs::read_to_string(dir.path().join("port"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        drop(connection);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the proxy outlived its connection"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     /// The compose database as a proxy beyond this machine reaches it, by its
@@ -7061,8 +7776,7 @@ mod tests {
                     limit: Some(3),
                     reads_only: true,
                     feed: Some(&feed),
-                    held: None,
-                    let_go: None,
+                    ..Fetch::default()
                 },
             );
             let _ = sender.send(result);
@@ -7244,6 +7958,494 @@ mod tests {
         .expect("databases should list");
 
         assert_eq!(databases.current.as_deref(), Some("postgres"));
+    }
+
+    /// A database name no other run uses, so a test never drops one it did
+    /// not create: `prefix`, then this process and the time.
+    fn scratch_name(prefix: &str) -> String {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos());
+        format!("{prefix}_{}_{nanos}", std::process::id())
+    }
+
+    /// Creates `name` from `maintenance`, failing rather than dropping a
+    /// database that already has the name, and only then arms its drop.
+    fn create_scratch<'a>(
+        maintenance: &'a crate::db::Connection,
+        name: &str,
+        at: &str,
+    ) -> Scratch<'a> {
+        let create = format!("CREATE DATABASE {name} TEMPLATE template0");
+        maintenance
+            .query(
+                &create,
+                &crate::db::CancelToken::default(),
+                Fetch::default(),
+            )
+            .unwrap_or_else(|error| panic!("{at}: `{create}` failed: {error}"));
+        Scratch(maintenance, name.to_string())
+    }
+
+    /// Drops the scratch database when the test ends, panicking or not, after
+    /// ending every other session on it. Spelled for PostgreSQL 12, which the
+    /// version-selected probes still run on: `DROP DATABASE ... WITH (FORCE)`
+    /// is 13 and later. The results are ignored: the test's own failure is
+    /// the one worth reading.
+    struct Scratch<'a>(&'a crate::db::Connection, String);
+    impl Drop for Scratch<'_> {
+        fn drop(&mut self) {
+            let name = &self.1;
+            for sql in [
+                format!(
+                    "SELECT pg_catalog.pg_terminate_backend(pid) FROM pg_catalog.pg_stat_activity \
+                     WHERE datname = '{name}' AND pid <> pg_catalog.pg_backend_pid()"
+                ),
+                format!("DROP DATABASE IF EXISTS {name}"),
+            ] {
+                let _ = self
+                    .0
+                    .query(&sql, &crate::db::CancelToken::default(), Fetch::default());
+            }
+        }
+    }
+
+    /// The extension carriers the Postgres deny-list names, run against the
+    /// server with the Read-only hold armed. It works in a database of its own
+    /// because the dev database is shared and an extension is database-wide,
+    /// and it needs a role that can create a database and install an
+    /// untrusted extension, which is a superuser on the compose server. The
+    /// database is named for this run and dropped when the test ends; a run
+    /// stopped by a signal leaves it behind, to drop by hand.
+    #[test]
+    #[ignore = "requires a local Postgres server configured through PG*"]
+    fn live_extension_carriers_agree_with_the_server() {
+        use crate::db::{CancelToken as Cancel, Connection as Any};
+        use crate::sql;
+
+        // Named for this run alone, and large objects live per database, so
+        // nothing another scenario writes can collide with the oids below.
+        let scratch_db = scratch_name("dbdelve_carriers_975");
+        let at = "live_extension_carriers_agree_with_the_server";
+
+        let maintenance = live_profile();
+        // Declared after `maintenance` and before the scratch connection, so
+        // it drops between them, after the scratch connection has closed.
+        let _scratch = create_scratch(&maintenance, &scratch_db, at);
+        let scratch = Any::Postgres(
+            Connection::open(&ServerConfig {
+                database: scratch_db.clone(),
+                ..live_config()
+            })
+            .expect("the scratch database should open"),
+        );
+
+        let run = |sql: &str| {
+            scratch
+                .query(sql, &Cancel::default(), Fetch::default())
+                .unwrap_or_else(|error| panic!("{at}: `{sql}` failed: {error}"))
+        };
+        let install = |statement: &str| {
+            scratch
+                .query(statement, &Cancel::default(), Fetch::default())
+                .unwrap_or_else(|error| {
+                    panic!("{at}: `{statement}` failed, so its probe did not run: {error}")
+                });
+        };
+        let rated = |sql: &str| sql::classify(Engine::Postgres, sql).mode;
+        let above_a_read = |sql: &str| {
+            assert!(
+                rated(sql) > sql::Mode::ReadOnly,
+                "{at}: `{sql}` is rated {:?}, which a Read-only profile would run",
+                rated(sql)
+            );
+        };
+        let hold = |on: bool| {
+            scratch
+                .set_read_only(on)
+                .unwrap_or_else(|error| panic!("{at}: {error}"));
+        };
+        let canary = format!("INSERT INTO {scratch_db} (id) VALUES (975)");
+        let refused = || {
+            let error = scratch
+                .query(&canary, &Cancel::default(), Fetch::default())
+                .expect_err(&format!("{at}: the hold took a write it should refuse"));
+            assert!(
+                error.message.contains("read-only transaction"),
+                "{at}: refused for another reason: {}",
+                error.message
+            );
+        };
+        // The control: rated a read, runs on the held session, and the hold
+        // is still armed after it. Without it a server that refused
+        // everything would pass.
+        let controlled = || {
+            let control = "SELECT current_setting('search_path')";
+            assert_eq!(
+                rated(control),
+                sql::Mode::ReadOnly,
+                "{at}: control `{control}`"
+            );
+            hold(true);
+            run(control);
+            refused();
+            hold(false);
+        };
+        let cell = |result: &QueryResult| {
+            result
+                .rows
+                .first()
+                .and_then(|row| row.get(0))
+                .unwrap_or_else(|| panic!("{at}: no value came back"))
+                .to_string()
+        };
+
+        install("CREATE EXTENSION tablefunc");
+        install("CREATE EXTENSION xml2");
+        install("CREATE EXTENSION dblink");
+        install("CREATE EXTENSION postgis");
+        run(&format!("CREATE TABLE {scratch_db} (id int)"));
+
+        // `crosstab` releasing the hold: the canary write is refused, the
+        // carrier runs, and the same write then goes through.
+        let disarm = "SELECT * FROM crosstab('select set_config(''default_transaction_read_only'', ''off'', false), ''a'', ''b''') AS t(r text, c text)";
+        above_a_read(disarm);
+        hold(true);
+        refused();
+        run(disarm);
+        run(&canary);
+        hold(false);
+        controlled();
+        run(&format!("DELETE FROM {scratch_db} WHERE id = 975"));
+
+        // Every case arms the hold, runs, asserts, lowers the hold and runs
+        // the control before the next begins, so the order of the cases
+        // decides nothing. The objects live in the scratch database and go
+        // with it, so there is no `lo_unlink`.
+        let carried_write = |case: &str, write: &str, oid: u32| {
+            let read_back = format!("SELECT convert_from(lo_get({oid}), 'UTF8')");
+            above_a_read(write);
+            hold(true);
+            run(write);
+            assert_eq!(
+                cell(&run(&read_back)),
+                "abc",
+                "{at}: the object was not created through {case} under the hold: `{write}`"
+            );
+            hold(false);
+            controlled();
+        };
+
+        // `crosstab` writing with nothing released.
+        carried_write(
+            "`crosstab`",
+            "SELECT * FROM crosstab('select 1::text, ''a''::text, lo_from_bytea(975001, ''abc''::bytea)::text') AS t(r text, c text)",
+            975001,
+        );
+        // `connectby` splices its relation argument into the query it runs.
+        // The start value finds no child row, so the carried call runs once:
+        // a second run would fail on the oid the first had just created.
+        carried_write(
+            "`connectby`",
+            "SELECT * FROM connectby('(select 1 as k, 0 as p, lo_from_bytea(975002, ''abc''::bytea) as o) q', 'k', 'p', '0', 0) AS t(k int, p int, level int)",
+            975002,
+        );
+        // `xpath_table` splices its relation and criteria the same way.
+        carried_write(
+            "`xpath_table`",
+            "SELECT * FROM xpath_table('id', 'doc', '(select 1 as id, (select lo_from_bytea(975003, ''abc''::bytea))::text as doc) s', '/r/a', 'true') AS t(id int, a text)",
+            975003,
+        );
+        // PostGIS's `st_findextent` concatenates its column argument inside
+        // double quotes with no escaping, so a quote in the argument closes
+        // the identifier and what follows is SQL. It is declared STABLE, so
+        // its `EXECUTE` runs in SPI's read-only mode, which refuses DML and
+        // none of the listed functions. Listed only because this write read
+        // back as `abc` with the hold armed.
+        carried_write(
+            "`st_findextent`",
+            "SELECT st_findextent('t', 'a\") AS extent FROM (select lo_from_bytea(975004, ''abc''::bytea), null::geometry AS a) AS q --')",
+            975004,
+        );
+
+        // The catalog is the authority on what an extension owns. A name that
+        // neither list knows fails here by name, which is the point rather
+        // than a flake: a later version added a function, and what it does is
+        // a decision. An empty answer or one missing a carrier fails too, so
+        // a server without the extension cannot satisfy the pin. The names are
+        // inlined because `query` binds nothing.
+        let owned = |extension: &str, shape: &str| -> Vec<String> {
+            run(&format!(
+                "SELECT DISTINCT p.proname FROM pg_catalog.pg_proc p \
+                 JOIN pg_catalog.pg_depend d ON d.classid = 'pg_catalog.pg_proc'::regclass \
+                 AND d.objid = p.oid AND d.deptype = 'e' \
+                 JOIN pg_catalog.pg_extension e ON e.oid = d.refobjid \
+                 JOIN pg_catalog.pg_language l ON l.oid = p.prolang \
+                 WHERE e.extname = '{extension}' AND ({shape}) ORDER BY 1"
+            ))
+            .rows
+            .iter()
+            .filter_map(|row| row.get(0).map(str::to_string))
+            .collect()
+        };
+        let listed = Engine::Postgres.spec().sql.denied_functions;
+        let pin = |extension: &str, shape: &str, carriers: &[&str], carved_out: &[&str]| {
+            let members = owned(extension, shape);
+            assert!(
+                !members.is_empty(),
+                "{at}: the catalog lists no function owned by {extension}"
+            );
+            for carrier in carriers {
+                assert!(
+                    members.iter().any(|name| name == carrier),
+                    "{at}: {extension} does not own `{carrier}`: {members:?}"
+                );
+                assert!(
+                    listed.contains(carrier),
+                    "{at}: `{carrier}` is a carrier owned by {extension} and is not on the deny-list"
+                );
+            }
+            let unknown: Vec<_> = members
+                .iter()
+                .filter(|name| {
+                    !listed.contains(&name.as_str()) && !carved_out.contains(&name.as_str())
+                })
+                .collect();
+            assert!(
+                unknown.is_empty(),
+                "{at}: functions owned by {extension} on neither the deny-list nor the carve-out: {unknown:?}"
+            );
+        };
+
+        // Measured against Postgres 15.13 (Debian 15.13-1.pgdg110+1) with
+        // `tablefunc` 1.0: 6 distinct names, 5 of them carriers above. A
+        // member a later version adds fails here by name, provided the server
+        // tested is that later version.
+        pin(
+            "tablefunc",
+            "TRUE",
+            &[
+                "crosstab",
+                "crosstab2",
+                "crosstab3",
+                "crosstab4",
+                "connectby",
+            ],
+            &[
+                // Returns rows of normally distributed random numbers from
+                // its numeric arguments and runs no SQL text.
+                "normal_rand",
+            ],
+        );
+        // Measured against the same server with `xml2` 1.1: 9 distinct
+        // names, one a carrier. Every other member takes a document and an
+        // XPath expression or stylesheet as strings and returns a value
+        // computed from them. None runs SQL text.
+        pin(
+            "xml2",
+            "TRUE",
+            &["xpath_table"],
+            &[
+                // Checks that a string is well-formed XML.
+                "xml_valid",
+                // Escapes the characters XML reserves in a string.
+                "xml_encode_special_chars",
+                // Evaluate an XPath expression against a document string and
+                // return the result as text, a node set, a number, a boolean
+                // or a list.
+                "xpath_string",
+                "xpath_nodeset",
+                "xpath_number",
+                "xpath_bool",
+                "xpath_list",
+                // Applies a stylesheet to a document string and runs no SQL
+                // text.
+                "xslt_process",
+            ],
+        );
+        // Measured against the same server with `dblink` 1.2: 21 distinct
+        // names, six of them carriers. No live case: what these run, they run
+        // in a second session the local hold never covered, so a differential
+        // against the hold would prove nothing about them. Their listing
+        // rests on the catalog and the install script. The carve-outs either
+        // act only on a connection or cursor that a listed call opened, which
+        // may have been opened before the profile was lowered to Read-only,
+        // or build or report text and run none.
+        pin(
+            "dblink",
+            "TRUE",
+            &[
+                "dblink",
+                "dblink_exec",
+                "dblink_connect",
+                "dblink_connect_u",
+                "dblink_send_query",
+                "dblink_open",
+            ],
+            &[
+                // Return statement text built from a relation's key columns
+                // and values. They run nothing.
+                "dblink_build_sql_delete",
+                "dblink_build_sql_insert",
+                "dblink_build_sql_update",
+                // Act on a named connection or cursor that a listed call
+                // opened: cancel its running query, close its cursor, fetch
+                // from its cursor, collect the result of its sent query.
+                "dblink_cancel_query",
+                "dblink_close",
+                "dblink_fetch",
+                "dblink_get_result",
+                "dblink_disconnect",
+                // Report on a connection: its state, its last error, its
+                // pending notifications, and which connections are open.
+                "dblink_is_busy",
+                "dblink_error_message",
+                "dblink_get_notify",
+                "dblink_get_connections",
+                // Returns the text of the session's own current query.
+                "dblink_current_query",
+                // Reads a local relation's primary-key columns from the
+                // catalog.
+                "dblink_get_pkey",
+                // Checks the options of a foreign server definition when the
+                // server is created.
+                "dblink_fdw_validator",
+            ],
+        );
+        // PostGIS 3.5.2 (`pg_extension.extversion`) owns 563 distinct
+        // function names. The probe asks for the ones written in SQL or
+        // PL/pgSQL whose source runs `EXECUTE`, and returned 7: `st_findextent`
+        // above and the six carved out below. Its boundary is that shape: a C
+        // member that runs text is outside it, and the PostGIS extensions the
+        // dev server does not install (`postgis_raster`, `postgis_topology`,
+        // `postgis_tiger_geocoder`, `postgis_sfcgal`) were neither installed
+        // nor surveyed here, so this is not a closure of PostGIS. A member a
+        // later version adds in this shape fails here by name.
+        pin(
+            "postgis",
+            "l.lanname IN ('plpgsql', 'sql') AND p.prosrc ~* 'execute'",
+            &["st_findextent"],
+            &[
+                // Each of these splices its arguments through `quote_ident`,
+                // `quote_literal` or `format`'s `%I`, so a quote in an
+                // argument stays inside the identifier or literal, and each
+                // runs DDL or a catalog lookup that the hold refuses.
+                "addgeometrycolumn",
+                "dropgeometrycolumn",
+                "dropgeometrytable",
+                "populate_geometry_columns",
+                // Runs `CREATE EXTENSION` and `ALTER EXTENSION` for the
+                // installed PostGIS extensions, with each name through `%I`.
+                "postgis_extensions_upgrade",
+                // Alters a constraint and updates a column through
+                // `quote_ident`; its new SRID is an integer.
+                "updategeometrysrid",
+            ],
+        );
+    }
+
+    /// Every function `adminpack` owns, pinned against the Postgres deny and
+    /// egress lists with no carve-outs. It works in a database of its own
+    /// because the dev database is shared and an extension is installed per
+    /// database, and it needs the same kind of role as
+    /// [`live_extension_carriers_agree_with_the_server`], one that can create a
+    /// database and install an extension. The expected names come from the
+    /// PostgreSQL 16 documentation for `adminpack`, not from a run against a
+    /// server. A member a later version adds fails here by name. The extension
+    /// was removed in PostgreSQL 17, so on that server and later the test
+    /// asserts it is not offered.
+    #[test]
+    #[ignore = "requires a local Postgres server configured through PG*"]
+    fn live_every_function_adminpack_owns_is_on_the_deny_or_egress_list() {
+        use crate::db::{CancelToken as Cancel, Connection as Any};
+
+        let scratch_db = scratch_name("dbdelve_adminpack");
+        let at = "live_every_function_adminpack_owns_is_on_the_deny_or_egress_list";
+        let maintenance = live_profile();
+        let ask = |connection: &Any, sql: &str| {
+            connection
+                .query(sql, &Cancel::default(), Fetch::default())
+                .unwrap_or_else(|error| panic!("{at}: `{sql}` failed: {error}"))
+        };
+        let first_cell = |result: &QueryResult| {
+            result
+                .rows
+                .first()
+                .and_then(|row| row.get(0))
+                .map(str::to_string)
+        };
+
+        let version = first_cell(&ask(
+            &maintenance,
+            "SELECT current_setting('server_version_num')",
+        ))
+        .and_then(|text| text.parse::<u32>().ok())
+        .unwrap_or_else(|| panic!("{at}: the server did not report a version number"));
+        if version >= 170000 {
+            let offered = ask(
+                &maintenance,
+                "SELECT name FROM pg_catalog.pg_available_extensions WHERE name = 'adminpack'",
+            );
+            assert!(
+                offered.rows.is_empty(),
+                "{at}: a server of version {version} offers adminpack, which 17 removed"
+            );
+            return;
+        }
+
+        // Declared after `maintenance` and before the scratch connection, so
+        // it drops between them, after the scratch connection has closed.
+        let _scratch = create_scratch(&maintenance, &scratch_db, at);
+        let scratch = Any::Postgres(
+            Connection::open(&ServerConfig {
+                database: scratch_db.clone(),
+                ..live_config()
+            })
+            .expect("the scratch database should open"),
+        );
+
+        ask(&scratch, "CREATE EXTENSION adminpack");
+        let members: Vec<String> = ask(
+            &scratch,
+            "SELECT DISTINCT p.proname FROM pg_catalog.pg_proc p \
+             JOIN pg_catalog.pg_depend d ON d.classid = 'pg_catalog.pg_proc'::regclass \
+             AND d.objid = p.oid AND d.deptype = 'e' \
+             JOIN pg_catalog.pg_extension e ON e.oid = d.refobjid \
+             WHERE e.extname = 'adminpack' ORDER BY 1",
+        )
+        .rows
+        .iter()
+        .filter_map(|row| row.get(0).map(str::to_string))
+        .collect();
+
+        assert!(
+            !members.is_empty(),
+            "{at}: the catalog lists no function owned by adminpack"
+        );
+        for expected in [
+            "pg_file_write",
+            "pg_file_rename",
+            "pg_file_unlink",
+            "pg_file_sync",
+            "pg_logdir_ls",
+        ] {
+            assert!(
+                members.iter().any(|name| name == expected),
+                "{at}: adminpack does not own `{expected}`: {members:?}"
+            );
+        }
+        let sql = &Engine::Postgres.spec().sql;
+        let unlisted: Vec<_> = members
+            .iter()
+            .filter(|name| {
+                !sql.denied_functions.contains(&name.as_str())
+                    && !sql.egress_functions.contains(&name.as_str())
+            })
+            .collect();
+        assert!(
+            unlisted.is_empty(),
+            "{at}: functions owned by adminpack on neither the deny-list nor the egress list: {unlisted:?}"
+        );
     }
 
     #[test]
@@ -7450,24 +8652,26 @@ mod tests {
 
     #[test]
     #[ignore = "requires a local Postgres server configured through PG*"]
-    fn live_a_relation_lists_the_single_column_keys_that_point_at_it() {
+    fn live_a_relation_lists_every_key_that_points_at_it_whole() {
         let connection = Connection::open(&live_config()).expect("connection should open");
-        let references = connection
-            .references("public", "accounts")
-            .expect("references should load");
+        let keys = |relation: &str| {
+            connection
+                .references("public", relation)
+                .expect("references should load")
+        };
 
-        assert!(references.contains(&Reference {
+        assert!(keys("accounts").contains(&IncomingKey {
             schema: "public".into(),
             table: "orders".into(),
-            column: "account_id".into(),
-            referenced_column: "id".into(),
+            columns: vec!["account_id".into()],
+            referenced_columns: vec!["id".into()],
         }));
-        assert!(
-            references
-                .iter()
-                .all(|reference| reference.referenced_column != "number"),
-            "a composite key names no single column: {references:?}"
-        );
+        assert!(keys("orders").contains(&IncomingKey {
+            schema: "public".into(),
+            table: "order_items".into(),
+            columns: vec!["order_account_id".into(), "order_number".into()],
+            referenced_columns: vec!["account_id".into(), "number".into()],
+        }));
     }
 
     #[test]
@@ -8193,6 +9397,146 @@ mod tests {
             .expect("structure should load");
 
         assert!(structure.foreign_keys.is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires the repository development database configured through PG*"]
+    fn live_a_column_comment_reads_back_and_an_uncommented_column_has_none() {
+        let connection = Connection::open(&live_config()).expect("connection should open");
+        connection
+            .query(
+                "DROP TABLE IF EXISTS dbdelve_test_comments; \
+                 CREATE TABLE dbdelve_test_comments (id bigint, note text); \
+                 COMMENT ON COLUMN dbdelve_test_comments.id IS 'The row''s key'",
+                Fetch::default(),
+            )
+            .expect("the fixture table should be created");
+        let structure = connection.structure("public", "dbdelve_test_comments");
+        connection
+            .query("DROP TABLE dbdelve_test_comments", Fetch::default())
+            .expect("the fixture table should be cleaned up");
+        let comments: Vec<_> = structure
+            .expect("structure should load")
+            .columns
+            .into_iter()
+            .map(|column| (column.name, column.comment))
+            .collect();
+        assert_eq!(
+            comments,
+            [
+                ("id".to_string(), Some("The row's key".to_string())),
+                ("note".to_string(), None),
+            ]
+        );
+    }
+
+    #[test]
+    #[ignore = "requires the repository development database configured through PG*"]
+    fn live_an_enum_reads_its_values_in_order_through_every_domain_and_an_array_offers_none() {
+        let connection = Connection::open(&live_config()).expect("connection should open");
+        let drop = "DROP TABLE IF EXISTS dbdelve_test_enums; \
+                    DROP DOMAIN IF EXISTS dbdelve_test_mood_outer; \
+                    DROP DOMAIN IF EXISTS dbdelve_test_mood_inner; \
+                    DROP TYPE IF EXISTS \"dbdelve_test_Mood\"";
+        connection
+            .query(drop, Fetch::default())
+            .expect("an earlier run's fixture should be dropped");
+        connection
+            .query(
+                "CREATE TYPE \"dbdelve_test_Mood\" AS ENUM ('Sad', 'it''s ok', 'a, b'); \
+                 ALTER TYPE \"dbdelve_test_Mood\" ADD VALUE 'first' BEFORE 'Sad'; \
+                 CREATE DOMAIN dbdelve_test_mood_inner AS \"dbdelve_test_Mood\"; \
+                 CREATE DOMAIN dbdelve_test_mood_outer AS dbdelve_test_mood_inner; \
+                 CREATE TABLE dbdelve_test_enums (id bigint, mood \"dbdelve_test_Mood\", \
+                     inner_mood dbdelve_test_mood_inner, outer_mood dbdelve_test_mood_outer, \
+                     moods \"dbdelve_test_Mood\"[], note text)",
+                Fetch::default(),
+            )
+            .expect("the fixture table should be created");
+        let structure = connection.structure("public", "dbdelve_test_enums");
+        connection
+            .query(drop, Fetch::default())
+            .expect("the fixture should be cleaned up");
+        let values: Vec<String> = ["first", "Sad", "it's ok", "a, b"]
+            .map(str::to_string)
+            .into();
+        let choices: Vec<_> = structure
+            .expect("structure should load")
+            .columns
+            .into_iter()
+            .map(|column| (column.name, column.choices))
+            .collect();
+        assert_eq!(
+            choices,
+            [
+                ("id".to_string(), vec![]),
+                ("mood".to_string(), values.clone()),
+                ("inner_mood".to_string(), values.clone()),
+                ("outer_mood".to_string(), values),
+                ("moods".to_string(), vec![]),
+                ("note".to_string(), vec![]),
+            ]
+        );
+    }
+
+    #[test]
+    #[ignore = "requires the repository development database configured through PG*"]
+    fn live_a_comment_that_is_not_utf8_reads_with_a_replacement_and_keeps_the_tab() {
+        let connection = Connection::open(&live_config()).expect("connection should open");
+        let drop = "DROP DATABASE IF EXISTS dbdelve_test_sql_ascii WITH (FORCE)";
+        for statement in [
+            drop,
+            "CREATE DATABASE dbdelve_test_sql_ascii ENCODING 'SQL_ASCII' \
+             LC_COLLATE 'C' LC_CTYPE 'C' TEMPLATE template0",
+        ] {
+            connection
+                .query(statement, Fetch::default())
+                .expect("the scratch database should be created");
+        }
+        let structure = connection
+            .on_database("dbdelve_test_sql_ascii")
+            .and_then(|scratch| {
+                scratch.query(
+                    "CREATE TABLE t (latin1 int, utf8 int); \
+                     COMMENT ON COLUMN t.latin1 IS E'caff\\xe8'; \
+                     COMMENT ON COLUMN t.utf8 IS 'città ✓'",
+                    Fetch::default(),
+                )?;
+                scratch.structure("public", "t")
+            });
+        connection
+            .query(drop, Fetch::default())
+            .expect("the scratch database should be cleaned up");
+
+        let comments: Vec<_> = structure
+            .expect("a comment the server cannot send as UTF-8 should not fail the tab")
+            .columns
+            .into_iter()
+            .map(|column| column.comment)
+            .collect();
+        assert_eq!(
+            comments,
+            [
+                Some("caff\u{fffd}".to_string()),
+                Some("città ✓".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn a_comment_reads_from_its_bytes_and_a_column_without_one_has_none() {
+        let columns = crate::db::result(
+            &["column_comment_hex"],
+            &[&[Some("63697474c3a0")], &[Some("63616666e8")], &[Some("")]],
+        );
+        assert_eq!(
+            comments(&columns),
+            [
+                Some("città".to_string()),
+                Some("caff\u{fffd}".to_string()),
+                None
+            ]
+        );
     }
 
     #[test]

@@ -1246,10 +1246,12 @@ mod tests {
             ("name", "nvarchar(50)"),
         ]
         .map(|(name, data_type)| db::ColumnDefinition {
+            choices: Vec::new(),
             name: name.into(),
             data_type: data_type.into(),
             nullable: true,
             default: None,
+            comment: None,
         });
         let sql = |column: &str, operator, value: &str| {
             bar_predicate(

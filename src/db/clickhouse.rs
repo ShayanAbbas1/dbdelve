@@ -158,7 +158,8 @@ SELECT
         default_kind = '', '',
         default_kind = 'DEFAULT', default_expression,
         trim(concat(default_kind, ' ', default_expression))
-    ) AS column_default
+    ) AS column_default,
+    comment AS column_comment
 FROM system.columns
 WHERE database = {schema} AND table = {relation}
 ORDER BY position";
@@ -746,18 +747,26 @@ impl Connection {
         let result = self.request(sql, kind, cancel, fetch);
         self.forget_if_changing(sql);
         let mut result = result.map_err(hinted)?;
-        (result.edit, result.read_only_reason) =
-            self.edit_of_query(sql, &result.columns, kind, cancel);
+        if !fetch.skip_edit_target {
+            (result.edit, result.read_only_reason) =
+                self.edit_of_query(sql, &result.columns, kind, cancel);
+        }
         Ok(result)
     }
 
     fn internal_query(&self, sql: &str) -> Result<QueryResult, DbError> {
-        self.request(
-            sql,
-            Kind::Internal,
-            &CancelToken::default(),
-            Fetch::default(),
-        )
+        self.internal_query_cancellable(sql, &CancelToken::default())
+    }
+
+    fn internal_query_cancellable(
+        &self,
+        sql: &str,
+        cancel: &CancelToken,
+    ) -> Result<QueryResult, DbError> {
+        if cancel.is_asked() {
+            return Err(plain_error(super::CANCELLED_UNSENT.into()));
+        }
+        self.request(sql, Kind::Internal, cancel, Fetch::default())
     }
 
     /// A session of its own, and the profile's hold with it.
@@ -797,8 +806,21 @@ impl Connection {
     /// of nothing sends no statement on any engine, though ClickHouse would
     /// accept an empty `IN`.
     pub fn catalog(&self, shown: &Shown) -> Result<Catalog, DbError> {
+        self.catalog_cancellable(shown, &CancelToken::default())
+    }
+
+    pub fn catalog_cancellable(
+        &self,
+        shown: &Shown,
+        cancel: &CancelToken,
+    ) -> Result<Catalog, DbError> {
         let matched = if shown.narrows_catalog() {
-            shown.matched_databases(&self.catalog_databases()?, Engine::ClickHouse)
+            shown.matched_databases(
+                &assemble_databases(
+                    &self.internal_query_cancellable(CATALOG_DATABASES_SQL, cancel)?,
+                )?,
+                Engine::ClickHouse,
+            )
         } else {
             None
         };
@@ -810,7 +832,7 @@ impl Connection {
                 ..Catalog::default()
             });
         }
-        let relations = self.internal_query(&relations_sql(names))?;
+        let relations = self.internal_query_cancellable(&relations_sql(names), cancel)?;
         Ok(Catalog {
             left_out,
             ..assemble_catalog(relations, QueryResult::default())?
@@ -821,6 +843,10 @@ impl Connection {
         assemble_databases(&self.internal_query(DATABASES_SQL)?)
     }
 
+    pub fn databases_cancellable(&self, cancel: &CancelToken) -> Result<Databases, DbError> {
+        assemble_databases(&self.internal_query_cancellable(DATABASES_SQL, cancel)?)
+    }
+
     /// The databases holding something the catalog reads, the server's own
     /// left out: what the unfiltered tree draws.
     pub fn catalog_databases(&self) -> Result<Databases, DbError> {
@@ -828,13 +854,31 @@ impl Connection {
     }
 
     pub fn structure(&self, schema: &str, relation: &str) -> Result<Structure, DbError> {
-        let columns =
-            self.internal_query(&structure_sql(STRUCTURE_COLUMNS_SQL, schema, relation))?;
-        let indexes =
-            self.internal_query(&structure_sql(STRUCTURE_INDEXES_SQL, schema, relation))?;
-        let constraints =
-            self.internal_query(&structure_sql(STRUCTURE_CONSTRAINTS_SQL, schema, relation))?;
+        self.structure_cancellable(schema, relation, &CancelToken::default())
+    }
+
+    pub fn structure_cancellable(
+        &self,
+        schema: &str,
+        relation: &str,
+        cancel: &CancelToken,
+    ) -> Result<Structure, DbError> {
+        let columns = self.internal_query_cancellable(
+            &structure_sql(STRUCTURE_COLUMNS_SQL, schema, relation),
+            cancel,
+        )?;
+        let indexes = self.internal_query_cancellable(
+            &structure_sql(STRUCTURE_INDEXES_SQL, schema, relation),
+            cancel,
+        )?;
+        let constraints = self.internal_query_cancellable(
+            &structure_sql(STRUCTURE_CONSTRAINTS_SQL, schema, relation),
+            cancel,
+        )?;
         let mut structure = assemble_structure(columns, indexes, constraints)?;
+        for column in &mut structure.columns {
+            column.choices = enum_choices(&column.data_type);
+        }
         for index in &mut structure.indexes {
             index.columns = index
                 .columns
@@ -855,18 +899,24 @@ impl Connection {
         Ok(structure)
     }
 
-    pub fn ddl(
+    pub fn ddl(&self, schema: &str, relation: &str, kind: RelationKind) -> Result<String, DbError> {
+        self.ddl_cancellable(schema, relation, kind, &CancelToken::default())
+    }
+
+    pub fn ddl_cancellable(
         &self,
         schema: &str,
         relation: &str,
         _kind: RelationKind,
+        cancel: &CancelToken,
     ) -> Result<String, DbError> {
         let name = format!(
             "{}.{}",
             Engine::ClickHouse.quote_identifier(schema),
             Engine::ClickHouse.quote_identifier(relation)
         );
-        let result = self.internal_query(&format!("SHOW CREATE TABLE {name}"))?;
+        let result =
+            self.internal_query_cancellable(&format!("SHOW CREATE TABLE {name}"), cancel)?;
         result
             .rows
             .first()
@@ -1172,7 +1222,8 @@ impl Connection {
             // connect or handshake that failed sent nothing, and `prefer`
             // reads its error whole.
             Failed::Unreached(error) if watch.sent() => {
-                let error = plain_error(format!("{} did not answer: {error}.", self.endpoint()));
+                let error =
+                    super::lost_reply(&format!("{} did not answer: {error}.", self.endpoint()));
                 Failed::Broken(self.abandoned(error, query_id, false))
             }
             failed => failed,
@@ -1359,6 +1410,29 @@ impl Connection {
             error => plain_error(format!("{endpoint} was not reached: {error}.")),
         }
     }
+}
+
+/// An `Enum8` or `Enum16` column's values, read out of its type, which
+/// numbers each value and escapes with backslashes. A nullable one is
+/// `Nullable(Enum8(…))`; an `Array` of them lists nothing, since its value is
+/// a list.
+fn enum_choices(data_type: &str) -> Vec<String> {
+    let mut data_type = data_type;
+    while let Some(inner) = ["Nullable(", "LowCardinality("]
+        .iter()
+        .find_map(|wrapper| data_type.strip_prefix(wrapper)?.strip_suffix(')'))
+    {
+        data_type = inner;
+    }
+    super::enum_labels(
+        data_type,
+        super::EnumSpelling {
+            heads: &["Enum8", "Enum16"],
+            backslash: true,
+            numbered: true,
+        },
+    )
+    .unwrap_or_default()
 }
 
 /// The rows of a body, the first set into `fetch`'s feed, and the sets after
@@ -1733,6 +1807,18 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 mod tests {
     use super::mock::{Aftermath, Mock, Registration, Request, Response};
     use super::*;
+
+    #[test]
+    fn an_enum_reads_its_values_through_nullable_and_an_array_of_them_offers_none() {
+        let values = vec!["a, b".to_string(), "it's".to_string()];
+        assert_eq!(enum_choices(r"Enum8('a, b' = -3, 'it\'s' = 2)"), values);
+        assert_eq!(
+            enum_choices(r"Nullable(Enum16('a, b' = -3, 'it\'s' = 1000))"),
+            values
+        );
+        assert!(enum_choices("Array(Enum8('a' = 1))").is_empty());
+        assert!(enum_choices("LowCardinality(Nullable(String))").is_empty());
+    }
     use crate::db::{Column, Engine, Feed, is_cancel};
     use std::io::{Read, Write};
     use std::net::TcpListener;
@@ -1898,6 +1984,18 @@ ORDER BY database, name"#;
         assert!(CATALOG_DATABASES_SQL.contains("SELECT DISTINCT database"));
         assert!(!CATALOG_DATABASES_SQL.contains("DISTINCT database AS"));
     }
+    #[test]
+    fn a_schema_named_like_a_placeholder_is_not_substituted_into() {
+        assert_eq!(
+            structure_sql(
+                "WHERE database = {schema} AND table = {relation}",
+                "{relation}",
+                "a'b",
+            ),
+            "WHERE database = '{relation}' AND table = 'a''b'"
+        );
+    }
+
     const FACTS_COLUMNS: [(&str, &str); 4] = [
         ("version", "String"),
         ("name", "String"),
@@ -1971,6 +2069,188 @@ ORDER BY database, name"#;
 
     fn run(connection: &Connection, sql: &str) -> Result<QueryResult, DbError> {
         connection.query(sql, &CancelToken::default(), Fetch::default())
+    }
+
+    /// The table functions of the dev server that read nothing outside it:
+    /// generators, the server's own tables and the ones that read a source the
+    /// administrator configured, which a statement does not name. Every other
+    /// name in `system.table_functions` must be on `egress_functions`, so a
+    /// table function a later server adds fails the test by name.
+    const LOCAL: &[&str] = &[
+        "numbers",
+        "numbers_mt",
+        "zeros",
+        "zeros_mt",
+        "primes",
+        "null",
+        "values",
+        "sqlstandardvalues",
+        "view",
+        "viewexplain",
+        "viewifpermitted",
+        "merge",
+        "loop",
+        "cluster",
+        "clusterallreplicas",
+        "dictionary",
+        "format",
+        "input",
+        "generaterandom",
+        "generateseries",
+        "generate_series",
+        "fuzzjson",
+        "fuzzquery",
+        "mergetreeanalyzeindexes",
+        "mergetreeanalyzeindexesuuid",
+        "mergetreecodecblockcounts",
+        "mergetreeindex",
+        "mergetreeprojection",
+        "mergetreetextindex",
+        "prometheusquery",
+        "prometheusqueryrange",
+        "timeseriesdata",
+        "timeseriesmetrics",
+        "timeseriessamples",
+        "timeseriesselector",
+        "timeseriestags",
+    ];
+
+    /// A name on both lists would pass either pin as local while the gate asks
+    /// for it as egress, so the two never share one, compared the way the
+    /// gate compares names: lower-cased.
+    #[test]
+    fn no_local_table_function_is_on_the_egress_list() {
+        let egress = Engine::ClickHouse.spec().sql.egress_functions;
+        for name in LOCAL {
+            assert!(
+                !egress.contains(&name.to_lowercase().as_str()),
+                "{name} is local and on egress_functions"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the repository development database configured through dbdelve_CLICKHOUSE_URL"]
+    fn live_every_table_function_is_egress_or_local() {
+        let connection =
+            Connection::open(&super::live::live_config()).expect("connection should open");
+        let result = run(&connection, "SELECT name FROM system.table_functions")
+            .expect("the catalog should answer");
+        let names: Vec<String> = result
+            .rows
+            .iter()
+            .filter_map(|row| row.get(0).map(str::to_lowercase))
+            .collect();
+        for expected in ["url", "numbers"] {
+            assert!(
+                names.iter().any(|name| name == expected),
+                "the catalog answered {names:?}"
+            );
+        }
+        let egress = Engine::ClickHouse.spec().sql.egress_functions;
+        for name in &names {
+            assert!(
+                egress.contains(&name.as_str()) || LOCAL.contains(&name.as_str()),
+                "{name} is on the server and neither on egress_functions nor local"
+            );
+        }
+    }
+
+    /// The categories whose functions the built-in list leaves out: they reach
+    /// outside the database, run a model or text, or look at the server.
+    const EXCLUDED_CATEGORIES: &[&str] = &[
+        "Other",
+        "Internal",
+        "Introspection",
+        "Machine Learning",
+        "AI",
+        "Dictionary",
+        "Embedded Dictionary",
+        "Natural Language Processing",
+    ];
+
+    /// The built-in list is pinned against the server's own catalog: a listed
+    /// name the server has must be a system function outside the excluded
+    /// categories, or a local table function. A name the server lacks only
+    /// fails on a server as new as the list (26.10), because a user function
+    /// could take it.
+    #[test]
+    #[ignore = "requires the compose databases"]
+    fn live_every_listed_built_in_is_a_system_function_or_a_local_table_function() {
+        let connection =
+            Connection::open(&super::live::live_config()).expect("connection should open");
+        let rows = |sql: &str| -> Vec<Vec<String>> {
+            run(&connection, sql)
+                .expect("the catalog should answer")
+                .rows
+                .iter()
+                .map(|row| {
+                    (0..row.len())
+                        .map(|at| row.get(at).unwrap_or_default().to_owned())
+                        .collect()
+                })
+                .collect()
+        };
+        let mut known = std::collections::HashSet::new();
+        let mut allowed = std::collections::HashSet::new();
+        for row in rows("SELECT name, case_insensitive, origin, categories FROM system.functions") {
+            let spellings = if row[1] == "1" {
+                vec![row[0].clone(), row[0].to_lowercase(), row[0].to_uppercase()]
+            } else {
+                vec![row[0].clone()]
+            };
+            let excluded = EXCLUDED_CATEGORIES
+                .iter()
+                .any(|category| row[3].split(',').any(|word| word.trim() == *category));
+            for spelling in spellings {
+                if row[2] == "System" && !excluded {
+                    allowed.insert(spelling.clone());
+                }
+                known.insert(spelling);
+            }
+        }
+        let tables: std::collections::HashSet<String> =
+            rows("SELECT name FROM system.table_functions")
+                .into_iter()
+                .map(|row| row[0].to_lowercase())
+                .collect();
+        let version = rows("SELECT version()")[0][0].clone();
+        let mut numbers = version
+            .split('.')
+            .map(|part| part.parse::<u32>().unwrap_or(0));
+        let at_least_the_lists = (numbers.next(), numbers.next()) >= (Some(26), Some(10));
+        assert!(
+            allowed.contains("lower") && tables.contains("numbers"),
+            "the catalog answered {} functions",
+            known.len()
+        );
+        let egress = Engine::ClickHouse.spec().sql.egress_functions;
+        for name in Engine::ClickHouse
+            .spec()
+            .sql
+            .builtin_functions
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+        {
+            let lower = name.to_lowercase();
+            // Matched as the gate matches a call: lower-cased.
+            assert!(
+                !egress.contains(&lower.as_str()),
+                "{name} is on the built-in list and on egress_functions"
+            );
+            if known.contains(name) || tables.contains(&lower) {
+                assert!(
+                    allowed.contains(name)
+                        || (tables.contains(&lower) && LOCAL.contains(&lower.as_str())),
+                    "{name} is on the built-in list and is neither a system function outside the excluded categories nor a local table function"
+                );
+            } else if at_least_the_lists {
+                assert!(
+                    crate::db::spec::GRAMMAR_FUNCTIONS.contains(&lower.as_str()),
+                    "{name} is on the built-in list and in no catalog of this server"
+                );
+            }
+        }
     }
 
     /// The requests that carried `statement`, in order.
@@ -3799,7 +4079,9 @@ ORDER BY database, name"#;
             .generated("SELECT n", &CancelToken::default(), Fetch::default())
             .unwrap_err();
         let endpoint = format!("127.0.0.1:{} did not answer: ", mock.server().port.unwrap());
-        assert!(error.message.starts_with(&endpoint), "{error}");
+        assert!(error.message.contains(&endpoint), "{error}");
+        // No answer came, so whether it ran is not known.
+        assert!(error.lost_reply(), "{error}");
         let id = sent(&mock, "SELECT n")[0].query_id().unwrap().to_string();
         assert_eq!(mock.killed(), [id]);
 
@@ -3815,6 +4097,7 @@ ORDER BY database, name"#;
             ),
             "{error}"
         );
+        assert!(error.lost_reply(), "{error}");
     }
 
     #[test]
@@ -4155,7 +4438,7 @@ mod live {
     use super::*;
     use crate::db::{Column, ConnectionConfig, Engine, ExplainMode, IndexKind, Shown, is_cancel};
     use crate::explorer::{drop_sql, select_top_sql, truncate_sql};
-    use crate::export::{RowsAs, render_rows_as};
+    use crate::export::{ExportFormat, InsertTarget};
     use crate::filter::{Operator, filter_predicate};
     use crate::sql::{Mode, Stop, classify, gate};
 
@@ -5183,6 +5466,71 @@ mod live {
 
     #[test]
     #[ignore = "requires the repository development database configured through dbdelve_CLICKHOUSE_URL"]
+    fn live_an_enum_columns_values_read_back_and_an_array_of_them_offers_none() {
+        let connection = live();
+        ran(
+            &connection,
+            "CREATE OR REPLACE TABLE dbdelve_dev.dbdelve_test_enums \
+             (id UInt64, mood Enum8('Sad' = 1, 'it\\'s ok' = 2, 'a, b' = -3), \
+              maybe Nullable(Enum16('x' = 1000, 'y' = 2)), many Array(Enum8('p' = 1)), \
+              odd Enum8('\\a\\b\\t\\n\\v\\f\\r\\e\\0' = 1)) \
+             ENGINE = Memory",
+        );
+        let structure = live_any(live_config()).structure("dbdelve_dev", "dbdelve_test_enums");
+        ran(&connection, "DROP TABLE dbdelve_dev.dbdelve_test_enums");
+        let choices: Vec<_> = structure
+            .expect("structure should load")
+            .columns
+            .into_iter()
+            .map(|column| (column.name, column.choices))
+            .collect();
+        // In the server's own order, which is by number.
+        assert_eq!(
+            choices,
+            [
+                ("id".to_string(), vec![]),
+                (
+                    "mood".to_string(),
+                    vec!["a, b".to_string(), "Sad".to_string(), "it's ok".to_string()]
+                ),
+                ("maybe".to_string(), vec!["y".to_string(), "x".to_string()]),
+                ("many".to_string(), vec![]),
+                (
+                    "odd".to_string(),
+                    vec!["\u{7}\u{8}\t\n\u{b}\u{c}\r\u{1b}\0".to_string()]
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    #[ignore = "requires the repository development database configured through dbdelve_CLICKHOUSE_URL"]
+    fn live_a_column_comment_reads_back_and_an_uncommented_column_has_none() {
+        let connection = live();
+        ran(
+            &connection,
+            "CREATE OR REPLACE TABLE dbdelve_dev.dbdelve_test_comments \
+             (id UInt64 COMMENT 'The row''s key', note String) ENGINE = Memory",
+        );
+        let structure = live_any(live_config()).structure("dbdelve_dev", "dbdelve_test_comments");
+        ran(&connection, "DROP TABLE dbdelve_dev.dbdelve_test_comments");
+        let comments: Vec<_> = structure
+            .expect("structure should load")
+            .columns
+            .into_iter()
+            .map(|column| (column.name, column.comment))
+            .collect();
+        assert_eq!(
+            comments,
+            [
+                ("id".to_string(), Some("The row's key".to_string())),
+                ("note".to_string(), None),
+            ]
+        );
+    }
+
+    #[test]
+    #[ignore = "requires the repository development database configured through dbdelve_CLICKHOUSE_URL"]
     fn live_every_seeded_kind_lands_right_and_the_system_databases_stay_out() {
         let catalog = live_any(live_config())
             .catalog(&crate::db::Shown::everything())
@@ -5566,7 +5914,9 @@ mod live {
             &select_top_sql(Engine::ClickHouse, "dbdelve_dev", "conformance").unwrap(),
         );
         assert!(!result.rows.is_empty());
-        let csv = render_rows_as(RowsAs::CsvWithHeader, Engine::ClickHouse, None, &result);
+        let csv = ExportFormat::Csv
+            .render(Engine::ClickHouse, &InsertTarget::default(), &result)
+            .unwrap();
         let lines: Vec<&str> = csv.lines().collect();
         let header: Vec<&str> = result
             .columns

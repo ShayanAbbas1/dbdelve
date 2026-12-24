@@ -10,6 +10,8 @@ use gpui::{
 use gpui_component::{Root, input::InputState, tree::TreeEvent};
 
 use super::Workspace;
+#[cfg(unix)]
+use crate::agent::tests::frame;
 use crate::{
     actions::{CancelQuery, Disconnect, ImportRowsFromClipboard, SubmitConnection},
     connection_form::{ConnectionForm, ConnectionTest, Transport},
@@ -17,6 +19,7 @@ use crate::{
         CancelToken, ConnectionConfig, Engine, ExternalConfig, Fetch, RelationKind, SshTunnel,
         proxy::ProxyKind,
     },
+    explain::analysis::Basis,
     explorer::{self, ObjectKind},
     keybindings,
     palette::{Command, Mode as PaletteMode, Scope},
@@ -63,11 +66,27 @@ fn launch_with<'a>(
     });
     let mut workspace = None;
     let (_, cx) = cx.add_window_view(|window, cx| {
-        let entity = cx.new(|cx| Workspace::new(plugins, window, cx));
+        let entity = cx.new(|cx| Workspace::new(plugins, Vec::new(), window, cx));
         workspace = Some(entity.clone());
         Root::new(entity, window, cx)
     });
-    (workspace.expect("the window builds the workspace"), cx)
+    let workspace = workspace.expect("the window builds the workspace");
+    // The runner's own `PG*` variables reach `Workspace::new`: GitHub's Windows
+    // image sets `PGUSER` and `PGPASSWORD` alone, which opens the connection
+    // form over everything a test puts in front. Every test starts from
+    // `profiles.toml` only. Settled only when a form was closed, so a launch
+    // with none still hands the test the window before its first frame.
+    let closed = workspace.update(cx, |workspace, cx| {
+        let open = workspace.form.is_some();
+        if open {
+            workspace.close_form(cx);
+        }
+        open
+    });
+    if closed {
+        settle(cx);
+    }
+    (workspace, cx)
 }
 
 /// Every write `Workspace` makes on the way out -- buffers on release,
@@ -260,6 +279,31 @@ fn front_review(
 const BIRDS: &str = "create table birds (id integer primary key, name text not null); \
                      insert into birds values (1, 'wren'), (2, 'tit');";
 
+/// Extra keys of a profile an agent may see and may write through, once a
+/// person approves.
+const VISIBLE_RW: &str = "agent_visible = true\nmode = \"read-write\"";
+
+fn agent_visible(workspace: &Entity<Workspace>, cx: &mut VisualTestContext, id: &str) -> bool {
+    workspace.read_with(cx, |workspace, _| {
+        workspace
+            .profiles
+            .iter()
+            .find(|profile| profile.id == id)
+            .expect("the profile was restored")
+            .agent_visible
+    })
+}
+
+fn saved_visible(id: &str) -> bool {
+    store::peek_profiles(&[])
+        .expect("profiles.toml reads back")
+        .profiles
+        .iter()
+        .find(|profile| profile.id == id)
+        .expect("the profile was saved")
+        .agent_visible
+}
+
 /// The test platform has no frame loop: what the app leaves for the next
 /// frame, such as a dialog handing back the keyboard, waits for this.
 fn settle(cx: &mut VisualTestContext) {
@@ -390,6 +434,453 @@ fn startup_honors_a_saved_system_appearance_opt_in(cx: &mut TestAppContext) {
     );
 }
 
+/// Launches on `settings` and confirms Select Theme rows by name.
+struct ThemePicks<'a> {
+    workspace: Entity<Workspace>,
+    path: std::path::PathBuf,
+    cx: &'a mut VisualTestContext,
+}
+
+impl<'a> ThemePicks<'a> {
+    fn launch(settings: &str, cx: &'a mut TestAppContext) -> Self {
+        let path = store::dbdelve_directory().unwrap().join("profiles.toml");
+        store::write_file(
+            &path,
+            &format!("[settings]\ncheck_for_updates = false\n{settings}"),
+        )
+        .unwrap();
+        let (workspace, cx) = launch(cx);
+        settle(cx);
+        Self {
+            workspace,
+            path,
+            cx,
+        }
+    }
+
+    fn shown(&mut self) -> theme::Theme {
+        self.cx.update(|_, cx| *theme::theme(cx))
+    }
+
+    fn saved(&self) -> store::StoredSettings {
+        let text = std::fs::read_to_string(&self.path).unwrap();
+        let doc: toml::Table = toml::from_str(&text).unwrap();
+        doc["settings"].clone().try_into().unwrap()
+    }
+
+    fn wear(&mut self, accent: Option<theme::color::Srgb>) {
+        self.workspace.update_in(self.cx, |workspace, window, cx| {
+            workspace.wear_system_accent(accent, window, cx);
+        });
+    }
+
+    fn highlight(&mut self, row: &str) {
+        self.workspace.update_in(self.cx, |workspace, window, cx| {
+            workspace.select_theme(&crate::actions::SelectTheme, window, cx);
+        });
+        settle(self.cx);
+        self.cx.simulate_input(row);
+        settle(self.cx);
+    }
+
+    fn press(&mut self, key: &str) {
+        self.cx.simulate_keystrokes(key);
+        settle(self.cx);
+    }
+
+    fn pick(&mut self, row: &str) {
+        self.highlight(row);
+        self.press("enter");
+    }
+}
+
+#[gpui::test]
+fn system_colors_follow_the_accent_over_the_saved_theme(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let mut picks = ThemePicks::launch(
+            "theme = \"DBDelve Dark Glass\"\nmatch_system_appearance = false\n\
+             [settings.theme_opacity]\n\"DBDelve Dark Glass\" = 0.65\n",
+            cx,
+        );
+        let accent = theme::system::accent;
+        let base = picks.shown();
+        assert!(base.is_glass);
+        assert!((base.opacity - 0.65).abs() < f32::EPSILON);
+        picks.pick("match system colors");
+        assert_eq!(picks.shown(), base);
+        assert_eq!(picks.saved().match_system_colors, Some(true));
+        assert_eq!(picks.saved().match_system_appearance, Some(false));
+
+        picks.wear(accent(0.6, 0.85, 0.2));
+        let first = picks.shown();
+        assert_ne!(first.accent, base.accent);
+        assert_eq!(first.opacity, base.opacity);
+        assert_eq!(picks.saved().theme.as_deref(), Some(base.name));
+        picks.wear(None);
+        assert_eq!(picks.shown(), base, "a lost accent leaves the theme");
+
+        picks.highlight("dracula");
+        let preview = picks.shown();
+        assert_eq!(preview.name, "Dracula");
+        picks.wear(accent(0.9, 0.5, 0.9));
+        assert_eq!(picks.shown(), preview);
+        picks.press("escape");
+        let second = picks.shown();
+        assert_eq!(second.name, base.name);
+        assert_ne!(second.accent, first.accent);
+        assert_eq!(second.opacity, base.opacity);
+
+        picks.pick("dbdelve dark glass");
+        assert_eq!(picks.shown(), base);
+        assert_eq!(picks.saved().match_system_colors, None);
+        picks.pick("match system colors");
+        assert_eq!(
+            picks.shown(),
+            base,
+            "the accent before the opt-out is stale"
+        );
+        quit(picks.workspace, picks.cx);
+    });
+}
+
+#[gpui::test]
+fn system_colors_lead_the_list_for_the_side_the_system_is_on(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let mut picks = ThemePicks::launch(
+            "match_system_appearance = true\nlight_theme = \"GitHub Light\"\n\
+             dark_theme = \"Dracula\"\n",
+            cx,
+        );
+        let base = picks.shown();
+        picks.pick("match system colors");
+        picks.wear(theme::system::accent(0.9, 0.5, 0.2));
+        assert_ne!(picks.shown().accent, base.accent);
+        assert_eq!(picks.saved().match_system_appearance, Some(true));
+        let sides = |saved: store::StoredSettings| (saved.light_theme, saved.dark_theme);
+        let named = |name: &str| Some(name.to_string());
+        assert_eq!(
+            sides(picks.saved()),
+            (named("GitHub Light"), named("Dracula"))
+        );
+
+        let other = match base.appearance {
+            theme::Appearance::Light => "Gruvbox Light",
+            theme::Appearance::Dark => "Gruvbox Dark",
+        };
+        picks.pick(other);
+        assert_eq!(picks.shown().name, other);
+        assert_eq!(picks.saved().match_system_colors, None);
+        quit(picks.workspace, picks.cx);
+    });
+}
+
+#[gpui::test]
+fn a_system_colors_choice_that_failed_to_save_is_saved_when_confirmed_again(
+    cx: &mut TestAppContext,
+) {
+    store::tests::with_home(|| {
+        let mut picks =
+            ThemePicks::launch("theme = \"Dracula\"\nmatch_system_appearance = false\n", cx);
+        let aside = picks.path.with_extension("aside");
+        for (row, saved) in [("match system colors", Some(true)), ("dracula", None)] {
+            // A directory where the file goes refuses the write.
+            std::fs::rename(&picks.path, &aside).unwrap();
+            std::fs::create_dir(&picks.path).unwrap();
+            picks.pick(row);
+            std::fs::remove_dir(&picks.path).unwrap();
+            std::fs::rename(&aside, &picks.path).unwrap();
+            assert_ne!(picks.saved().match_system_colors, saved);
+            picks.pick(row);
+            assert_eq!(picks.saved().match_system_colors, saved);
+        }
+        quit(picks.workspace, picks.cx);
+    });
+}
+
+#[gpui::test]
+fn startup_restores_system_colors_with_the_saved_theme_as_fallback(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let mut picks = ThemePicks::launch(
+            "theme = \"Dracula\"\nmatch_system_appearance = false\nmatch_system_colors = true\n",
+            cx,
+        );
+        assert_eq!(picks.shown(), theme::Theme::dracula());
+        picks.wear(theme::system::accent(0.9, 0.5, 0.2));
+        assert_ne!(picks.shown().accent, theme::Theme::dracula().accent);
+        quit(picks.workspace, picks.cx);
+    });
+}
+
+#[gpui::test]
+fn breadcrumb_menu_switches_project_by_fuzzy_name(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        crate::IGNORE_ENVIRONMENT.set(true);
+        let (workspace, cx) = launch_connections(
+            cx,
+            "",
+            "view_mode = \"complex\"",
+            &format!(
+                "[[projects]]\nname = \"Work\"\nconnections = [\"a\"]\n[[projects]]\nname = \"Database Development\"\nconnections = [\"b\"]\n{}{}",
+                sqlite_profile("a", "Birds", ""),
+                sqlite_profile("b", "Flocks", "")
+            ),
+        );
+        click_selector(cx, "project-switcher");
+        assert!(cx.debug_bounds("crumb-choice-Rename project…").is_some());
+        cx.simulate_input("dbdev");
+        settle(cx);
+        assert!(
+            cx.debug_bounds("crumb-choice-Database Development")
+                .is_some()
+        );
+        assert!(cx.debug_bounds("crumb-choice-Work").is_none());
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        workspace.update(cx, |w, _| assert_eq!(w.profile().unwrap().id, "b"));
+        assert!(palette_mode(&workspace, cx).is_none());
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn breadcrumb_menu_keeps_the_tab_and_opens_the_form_in_place(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        let before = cx.debug_bounds("profile-switcher").unwrap();
+        click_selector(cx, "profile-switcher");
+        assert_eq!(cx.debug_bounds("profile-switcher"), Some(before));
+        assert!(palette_mode(&workspace, cx).is_none());
+        cx.simulate_keystrokes("up enter");
+        settle(cx);
+        assert!(workspace.update(cx, |w, _| w.form.is_some()));
+        click_selector(cx, "cancel-connection");
+        assert!(workspace.update(cx, |w, _| w.form.is_none() && w.palette.is_none()));
+        click_selector(cx, "all-connections");
+        assert!(matches!(
+            palette_mode(&workspace, cx),
+            Some(PaletteMode::Search(Scope::Connections))
+        ));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn breadcrumb_menu_enter_uses_the_remaining_database(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = duckdb_with_other_attached(cx);
+        click_selector(cx, "database-switcher");
+        cx.simulate_input("e");
+        settle(cx);
+        cx.simulate_keystrokes("down");
+        workspace.update(cx, |w, cx| {
+            w.profile_mut()
+                .unwrap()
+                .databases
+                .names
+                .retain(|name| name == "other");
+            cx.notify();
+        });
+        settle(cx);
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        assert!(cx.debug_bounds("crumb-refresh").is_none());
+        workspace.update(cx, |w, _| {
+            assert_eq!(
+                w.profile().unwrap().active_database().as_deref(),
+                Some("other")
+            )
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn cancelling_connection_duplicate_drops_search_after_reordering_profiles(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = two_connections(cx);
+        cx.simulate_keystrokes("secondary-shift-p");
+        settle(cx);
+        workspace.update_in(cx, |w, window, cx| {
+            let list = w.palette.take().unwrap();
+            let active = w.active.unwrap();
+            let other = w.profiles.iter().position(|p| p.id == "b").unwrap();
+            w.duplicate_profile(active, Some(list), window, cx);
+            w.profiles.swap(active, other);
+            w.active = Some(other);
+        });
+        settle(cx);
+        click_selector(cx, "cancel-connection");
+        assert!(palette_mode(&workspace, cx).is_none());
+        workspace.update(cx, |w, _| assert_eq!(w.profile().unwrap().id, "a"));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn cancelling_connection_drops_search_after_projects_change(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_keystrokes("secondary-shift-p");
+        settle(cx);
+        // The Keychain read is the one stretch the main surface, and with it
+        // every project control, stays live under a search-opened form.
+        workspace.update_in(cx, |w, window, cx| {
+            let list = w.palette.take().unwrap();
+            let active = w.active.unwrap();
+            w.duplicate_profile(active, Some(list), window, cx);
+            w.project_named("Later");
+        });
+        settle(cx);
+        click_selector(cx, "cancel-connection");
+        assert!(palette_mode(&workspace, cx).is_none());
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_duplicate_leaves_a_form_opened_while_its_keychain_read_ran(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_duckdb(cx, "introspection_depth = \"relations\"");
+        workspace.update_in(cx, |w, window, cx| {
+            w.duplicate_profile(0, None, window, cx);
+            w.run_command(Command::NewConnection, window, cx);
+        });
+        settle(cx);
+        workspace.read_with(cx, |w, _| {
+            let form = w.form.as_ref().expect("the new connection form stays open");
+            assert_ne!(
+                form.depth,
+                crate::session::Depth::Relations,
+                "not the duplicate"
+            );
+        });
+        workspace.read_with(cx, |w, _| {
+            let notice = w.form.as_ref().and_then(|form| form.notice.clone());
+            assert_eq!(
+                notice.map(|(_, said)| said).as_deref(),
+                Some("The duplicate was not opened over this form.")
+            );
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn cancelling_connection_duplicate_drops_search_after_a_switch(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = two_connections(cx);
+        cx.simulate_keystrokes("secondary-shift-p");
+        settle(cx);
+        workspace.update_in(cx, |w, window, cx| {
+            let list = w.palette.take().unwrap();
+            let active = w.active.unwrap();
+            let other = w.profiles.iter().position(|p| p.id == "b").unwrap();
+            w.duplicate_profile(active, Some(list), window, cx);
+            w.activate(other, cx);
+        });
+        settle(cx);
+        click_selector(cx, "cancel-connection");
+        assert!(palette_mode(&workspace, cx).is_none());
+        workspace.update(cx, |w, _| assert_eq!(w.profile().unwrap().id, "b"));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn breadcrumb_menu_filters_and_refreshes_databases_in_place(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = duckdb_with_other_attached(cx);
+        click_selector(cx, "database-switcher");
+        assert!(cx.debug_bounds("crumb-choice-e2e").is_some());
+        cx.simulate_input("OHR");
+        settle(cx);
+        assert!(cx.debug_bounds("crumb-choice-other").is_some());
+        workspace.update(cx, |w, cx| {
+            w.profile_mut().unwrap().databases.names.clear();
+            cx.notify();
+        });
+        settle(cx);
+        assert!(cx.debug_bounds("crumb-choice-other").is_none());
+        click_selector(cx, "crumb-refresh");
+        assert!(cx.debug_bounds("crumb-choice-e2e").is_none());
+        assert!(cx.debug_bounds("crumb-choice-other").is_some());
+        assert!(palette_mode(&workspace, cx).is_none());
+        cx.simulate_input("xyz");
+        settle(cx);
+        assert!(cx.debug_bounds("crumb-choice-other").is_none());
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        assert!(cx.debug_bounds("crumb-refresh").is_none());
+        assert!(editor_has_keyboard(&workspace, cx));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn cancelling_connection_duplicate_restores_search_with_the_new_catalog(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, "create table birds (name text)");
+        run_in_front(&workspace, cx, "select * from birds");
+        let catalog = workspace.update(cx, |w, _| {
+            std::mem::replace(&mut w.profile_mut().unwrap().catalog, CatalogState::Loading)
+        });
+        cx.simulate_keystrokes("secondary-shift-p");
+        cx.simulate_input("duplicate connection");
+        settle(cx);
+        click_selector(cx, "palette-label-Duplicate connection…");
+        workspace.update(cx, |w, cx| {
+            assert!(w.form.is_some());
+            w.profile_mut().unwrap().catalog = catalog;
+            w.catalog_landed("e2e", cx);
+        });
+        click_selector(cx, "cancel-connection");
+        assert!(
+            cx.debug_bounds("palette-label-Duplicate connection…")
+                .is_some()
+        );
+        cx.simulate_keystrokes("secondary-a backspace tab");
+        settle(cx);
+        assert_palette_matches(&workspace, cx, &["main.birds"]);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn cancelling_connection_returns_to_the_filtered_list_then_the_query(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_keystrokes("secondary-t");
+        settle(cx);
+        let tab = workspace.update(cx, |w, _| w.profile().unwrap().session.active);
+        run_command(&workspace, cx, Command::SwitchConnection);
+        cx.simulate_input("new connection");
+        settle(cx);
+        let list = workspace.update(cx, |w, _| w.palette.clone().unwrap());
+        for dismiss in [None, Some("cancel-connection"), Some("close-connection")] {
+            click_selector(cx, "palette-label-New connection…");
+            assert!(workspace.update(cx, |w, _| w.form.is_some()));
+            if let Some(button) = dismiss {
+                click_selector(cx, button);
+            } else {
+                cx.simulate_keystrokes("escape");
+                settle(cx);
+            }
+            assert!(workspace.update(cx, |w, _| w.palette.as_ref() == Some(&list)));
+            assert!(cx.debug_bounds("palette-label-New connection…").is_some());
+        }
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        run_command(&workspace, cx, Command::NewConnection);
+        click_selector(cx, "cancel-connection");
+        assert!(palette_mode(&workspace, cx).is_none());
+        assert_eq!(
+            workspace.update(cx, |w, _| w.profile().unwrap().session.active),
+            tab
+        );
+        quit(workspace, cx);
+    });
+}
+
 /// A theme file in the test home's theme directory, written whole.
 fn write_user_theme(file: &str, name: &str, appearance: &str, surface: &str) {
     let path = store::dbdelve_directory()
@@ -408,6 +899,234 @@ fn poll_themes(cx: &mut VisualTestContext) -> theme::Theme {
     cx.executor().advance_clock(super::THEME_RECHECK);
     settle(cx);
     cx.update(|_, cx| *theme::theme(cx))
+}
+
+#[gpui::test]
+fn theme_menu_releases_focus_when_its_row_scrolls_away(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        for n in 0..30 {
+            write_user_theme(
+                &format!("{n}.json"),
+                &format!("Lagoon {n:02}"),
+                "dark",
+                "#102030",
+            );
+        }
+        let mut picks = ThemePicks::launch(
+            "theme = \"Lagoon 00\"\nmatch_system_appearance = false\n",
+            cx,
+        );
+        picks.highlight("Lagoon");
+        let row = picks.cx.debug_bounds("palette-label-Lagoon 00").unwrap();
+        click_selector(picks.cx, "palette-actions-Lagoon 00");
+        assert!(picks.cx.debug_bounds("palette-row-menu").is_some());
+        picks.cx.simulate_event(gpui::ScrollWheelEvent {
+            position: row.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(-1600.))),
+            modifiers: gpui::Modifiers::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+        });
+        settle(picks.cx);
+        assert!(picks.cx.debug_bounds("palette-label-Lagoon 00").is_none());
+        picks.cx.simulate_input(" 29");
+        settle(picks.cx);
+        assert_palette_matches(&picks.workspace, picks.cx, &["Lagoon 29"]);
+        picks.press("escape");
+        assert!(palette_mode(&picks.workspace, picks.cx).is_none());
+        quit(picks.workspace, picks.cx);
+    });
+}
+
+#[gpui::test]
+fn theme_rename_rejects_a_replacement_with_the_same_name(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        write_user_theme("mine.json", "Lagoon", "dark", "#102030");
+        let mut picks =
+            ThemePicks::launch("theme = \"Lagoon\"\nmatch_system_appearance = false\n", cx);
+        picks.highlight("Lagoon");
+        picks.press("shift-enter");
+        picks.press("down enter");
+        picks.press("secondary-a");
+        picks.cx.simulate_input("Pond");
+        settle(picks.cx);
+        write_user_theme("mine.json", "Lagoon", "dark", "#405060");
+        theme::user::reload();
+        picks.press("enter");
+        assert_eq!(picks.saved().theme.as_deref(), Some("Lagoon"));
+        let replacement = theme::user::files()
+            .into_iter()
+            .find(|file| file.name == "Lagoon")
+            .unwrap();
+        picks.highlight("Dracula");
+        picks.wear(theme::system::accent(0.6, 0.85, 0.2));
+        picks
+            .workspace
+            .update_in(picks.cx, |workspace, window, cx| {
+                workspace.rename_theme(replacement, "Pond".into(), window, cx);
+            });
+        settle(picks.cx);
+        assert_eq!(picks.shown().name, "Dracula");
+        assert_eq!(picks.saved().theme.as_deref(), Some("Pond"));
+        picks.press("escape");
+        assert_eq!(picks.shown().name, "Pond");
+        assert_eq!(
+            picks.shown().accent,
+            theme::user::current(picks.shown()).accent
+        );
+        assert_eq!(picks.shown().surface.hex(), "#405060");
+        quit(picks.workspace, picks.cx);
+    });
+}
+
+#[gpui::test]
+fn renaming_a_json_theme_keeps_its_settings(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        write_user_theme("mine.json", "Rewritten", "dark", "#102030");
+        let mut picks = ThemePicks::launch(
+            "theme = \"Rewritten\"\nmatch_system_appearance = false\ndark_theme = \"Rewritten\"\n[settings.theme_opacity]\nRewritten = 0.6\n",
+            cx,
+        );
+        picks.highlight("Rewritten");
+        let row = picks.cx.debug_bounds("palette-actions-Rewritten").unwrap();
+        click_selector(picks.cx, "palette-actions-Rewritten");
+        assert_eq!(
+            picks.cx.debug_bounds("palette-actions-Rewritten"),
+            Some(row)
+        );
+        let menu = picks.cx.debug_bounds("palette-row-menu").unwrap();
+        assert!(menu.size.height > row.size.height && menu.size.height < gpui::px(120.));
+        assert!(menu.size.width > row.size.width && menu.size.width < gpui::px(300.));
+        assert!(matches!(
+            palette_mode(&picks.workspace, picks.cx),
+            Some(PaletteMode::Theme(None))
+        ));
+        picks.press("escape");
+        assert!(picks.cx.debug_bounds("palette-row-menu").is_none());
+        assert!(picks.cx.debug_bounds("palette-label-Rewritten").is_some());
+        click_selector(picks.cx, "palette-actions-Rewritten");
+        picks.press("down enter");
+        picks.press("secondary-a");
+        picks.cx.simulate_input("Dracula");
+        settle(picks.cx);
+        picks.press("enter");
+        assert_eq!(picks.shown().name, "Rewritten");
+        picks.press("secondary-a");
+        picks.cx.simulate_input("Lagoon");
+        settle(picks.cx);
+        picks.press("enter");
+        let saved = picks.saved();
+        assert_eq!(saved.dark_theme.as_deref(), Some("Lagoon"));
+        assert_eq!(saved.theme_opacity.unwrap().get("Lagoon"), Some(&0.6));
+        assert_eq!(picks.shown().name, "Lagoon");
+        assert_eq!(picks.shown().surface.hex(), "#102030");
+        quit(picks.workspace, picks.cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn theme_row_actions_keep_the_original_file(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let mut picks =
+            ThemePicks::launch("theme = \"Dracula\"\nmatch_system_appearance = false\n", cx);
+        let source = picks.path.with_file_name("Forest.toml");
+        let colors = "background = '#101010'\nforeground = '#eeeeee'\naccent = '#78cc55'\n";
+        std::fs::write(&source, colors).unwrap();
+        let directory = store::theme_directory().unwrap();
+        for (action, style, name, file, remove) in [
+            ("Import theme file", None, "Forest", "Forest.toml", "Remove"),
+            (
+                "Link palette file",
+                Some("Full palette"),
+                "Forest",
+                "Forest.toml",
+                "Unlink",
+            ),
+            (
+                "Link palette file",
+                Some("Glass accent"),
+                "Forest Glass",
+                "Forest Glass.accent.toml",
+                "Unlink",
+            ),
+        ] {
+            picks.pick(action);
+            if let Some(row) = style {
+                picks.cx.simulate_input(row);
+                settle(picks.cx);
+                picks.press("enter");
+            }
+            assert!(picks.cx.did_prompt_for_paths());
+            picks
+                .cx
+                .simulate_path_prompt_response(|_| Some(vec![source.clone()]));
+            settle(picks.cx);
+            assert_eq!(picks.shown().name, name);
+            assert_eq!(picks.shown().is_glass, style == Some("Glass accent"));
+            assert_eq!(directory.join(file).is_symlink(), style.is_some());
+            picks.highlight(name);
+            picks.press("shift-enter");
+            picks.press("down enter");
+            picks.press("secondary-a");
+            picks.cx.simulate_input("Woods");
+            settle(picks.cx);
+            picks.press("enter");
+            let renamed = directory.join(file.replace(name, "Woods"));
+            assert!(!directory.join(file).exists());
+            assert_eq!(renamed.is_symlink(), style.is_some());
+            assert_eq!(picks.shown().name, "Woods");
+            assert_eq!(picks.shown().is_glass, style == Some("Glass accent"));
+            assert_eq!(picks.saved().theme.as_deref(), Some("Woods"));
+            picks.pick("Dracula");
+            picks.pick("Woods");
+            assert_eq!(picks.shown().name, "Woods");
+            for button in ["Cancel", remove] {
+                picks.highlight("Woods");
+                picks.press("shift-enter");
+                picks.press("up enter");
+                answer_platform_prompt(picks.cx, button);
+                assert_eq!(renamed.exists(), button == "Cancel");
+            }
+            assert_ne!(picks.saved().theme.as_deref(), Some("Woods"));
+            assert_eq!(std::fs::read_to_string(&source).unwrap(), colors);
+        }
+        quit(picks.workspace, picks.cx);
+    });
+}
+
+#[gpui::test]
+fn a_palette_theme_follows_a_replaced_file_without_changing_the_saved_choice(
+    cx: &mut TestAppContext,
+) {
+    store::tests::with_home(|| {
+        let directory = store::theme_directory().unwrap();
+        let file = directory.join("Desktop.toml");
+        let write = |accent: &str| {
+            store::write_file(&file, &format!(
+                "mode = \"dark\"\nbackground = \"#0a120f\"\nforeground = \"#d6e6ce\"\naccent = \"{accent}\"\n"
+            )).unwrap();
+        };
+        write("#3bc754");
+        let mut picks =
+            ThemePicks::launch("theme = \"Dracula\"\nmatch_system_appearance = false\n", cx);
+        picks.pick("Desktop");
+        let before = picks.shown();
+        assert_eq!(before.name, "Desktop");
+        assert_eq!(before.surface.hex(), "#0a120f");
+        assert_eq!(picks.saved().theme.as_deref(), Some("Desktop"));
+        let saved = std::fs::read(&picks.path).unwrap();
+        picks.highlight("Dracula");
+        write("#ff99aa");
+        assert_eq!(poll_themes(picks.cx).name, "Dracula");
+        picks.press("escape");
+        let after = picks.shown();
+        assert_eq!(after.name, before.name);
+        assert_ne!(after.accent, before.accent);
+        std::fs::write(&file, "accent = ").unwrap();
+        assert_eq!(poll_themes(picks.cx), after);
+        assert_eq!(std::fs::read(&picks.path).unwrap(), saved);
+        quit(picks.workspace, picks.cx);
+    });
 }
 
 #[gpui::test]
@@ -694,6 +1413,31 @@ fn hidden_results_come_back_from_the_keyboard_and_for_a_refused_run(cx: &mut Tes
 }
 
 #[gpui::test]
+fn a_refused_new_row_leaves_hidden_results_hidden(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        // A computed result: no table its rows are written back to.
+        cx.simulate_input("select 1 as a");
+        cx.simulate_keystrokes("secondary-enter");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("secondary-j");
+        cx.run_until_parked();
+        query_tab(&workspace, cx, |tab, _, _| assert!(tab.results_hidden));
+
+        cx.dispatch_action(crate::actions::NewRow);
+        settle(cx);
+        assert_eq!(
+            shown_notice(&workspace, cx).as_deref(),
+            Some("These rows take no new row.")
+        );
+        query_tab(&workspace, cx, |tab, _, _| {
+            assert!(tab.results_hidden, "no form was opened to show")
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn going_to_a_column_or_a_result_brings_hidden_results_back(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite(cx);
@@ -730,6 +1474,183 @@ fn going_to_a_column_or_a_result_brings_hidden_results_back(cx: &mut TestAppCont
             workspace.show_queued_result(crate::session::Tab::Query(id), 0, cx)
         });
         query_tab(&workspace, cx, |tab, _, _| assert!(!tab.results_hidden));
+    });
+}
+
+#[gpui::test]
+fn an_explained_query_lands_a_plan_that_names_its_engine_and_basis(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, "CREATE TABLE t (a INTEGER)");
+
+        cx.simulate_input("select * from t where a = 1");
+        cx.simulate_keystrokes("secondary-shift-enter");
+        // `settle` draws a frame, which is what renders the plan the answer
+        // landed: a panic in `render_plan` fails here.
+        settle(cx);
+
+        query_tab(&workspace, cx, |tab, _, _| {
+            let explained = tab
+                .plan
+                .as_ref()
+                .expect("the Explain command landed a plan");
+            assert_eq!(explained.analysis.basis, Basis::Structure);
+            assert_eq!(explained.analysis.label, "SQLite · structure only");
+            assert!(!explained.analysis.nodes.is_empty());
+            assert!(
+                explained
+                    .analysis
+                    .nodes
+                    .iter()
+                    .all(|node| node.share.is_none())
+            );
+            assert!(tab.showing_plan);
+        });
+
+        quit(workspace, cx);
+    });
+}
+
+/// A server's answer to an explain: its columns and its rows.
+type Answer = (Vec<String>, Vec<crate::db::Row>);
+
+/// One `QUERY PLAN` cell, as Postgres answers.
+fn postgres_plan(text: &str) -> Answer {
+    (
+        vec!["QUERY PLAN".to_string()],
+        crate::db::rows(vec![vec![Some(text.to_string())]]),
+    )
+}
+
+/// A MongoDB `explain` reply as the driver hands it back: one column per
+/// top-level key.
+fn mongo_reply(json: &str) -> Answer {
+    let reply: mongodb::bson::Document =
+        serde_json::from_str(json).expect("the reply is valid JSON");
+    let columns = reply.keys().cloned().collect();
+    let row = crate::db::Row::new(reply.values().map(|value| match value {
+        mongodb::bson::Bson::String(text) => Some(text.clone()),
+        other => serde_json::to_string(other).ok(),
+    }))
+    .expect("the reply fits a row");
+    (columns, vec![row])
+}
+
+#[gpui::test]
+fn every_kind_of_plan_draws_its_bars_and_chips_without_panicking(cx: &mut TestAppContext) {
+    use crate::{db::ExplainMode, explain::analysis::Tier, session::Explained};
+
+    let sqlite_columns = ["id", "parent", "notused", "detail"].map(str::to_string);
+    let sqlite_rows = crate::db::rows(vec![
+        vec![
+            Some("2".to_string()),
+            Some("0".to_string()),
+            Some("0".to_string()),
+            Some("SCAN t".to_string()),
+        ],
+        vec![
+            Some("5".to_string()),
+            Some("2".to_string()),
+            Some("0".to_string()),
+            Some("USE TEMP B-TREE FOR ORDER BY".to_string()),
+        ],
+    ]);
+    let plain = "Limit  (cost=0.00..10.00 rows=10 width=8)
+  ->  Seq Scan on a  (cost=0.00..100.00 rows=1000 width=8)";
+    let stats = r#"{"queryPlanner":{"winningPlan":{"stage":"LIMIT","inputStage":{"stage":"IXSCAN","indexName":"_id_"}}},"executionStats":{"nReturned":3,"executionStages":{"stage":"LIMIT","nReturned":3,"executionTimeMillisEstimate":4,"inputStage":{"stage":"IXSCAN","nReturned":3,"executionTimeMillisEstimate":1,"indexName":"_id_"}}},"ok":1}"#;
+
+    let mut plans: Vec<(&str, Engine, ExplainMode, Answer)> = Vec::new();
+    for (name, text) in [
+        (
+            "parallel",
+            include_str!("../testdata/plan-postgres-parallel.txt"),
+        ),
+        (
+            "cte",
+            include_str!("../testdata/plan-postgres-cte-subplan.txt"),
+        ),
+        ("spill", include_str!("../testdata/plan-postgres-spill.txt")),
+        ("large", include_str!("../testdata/plan-postgres-large.txt")),
+    ] {
+        plans.push((
+            name,
+            Engine::Postgres,
+            ExplainMode::Analyze,
+            postgres_plan(text),
+        ));
+    }
+    plans.push((
+        "cost",
+        Engine::Postgres,
+        ExplainMode::Plan,
+        postgres_plan(plain),
+    ));
+    plans.push((
+        "structure",
+        Engine::Sqlite,
+        ExplainMode::Plan,
+        (sqlite_columns.to_vec(), sqlite_rows),
+    ));
+    plans.push((
+        "empty",
+        Engine::Postgres,
+        ExplainMode::Plan,
+        postgres_plan(""),
+    ));
+    plans.push((
+        "mongo",
+        Engine::MongoDb,
+        ExplainMode::Analyze,
+        mongo_reply(stats),
+    ));
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+
+        for (name, engine, mode, (columns, rows)) in plans {
+            let plan = crate::explain::parse(&columns, &rows);
+            let explained = Explained::new(
+                engine,
+                plan,
+                mode,
+                "select 1".to_string(),
+                false,
+                columns,
+                rows,
+            );
+            if name == "parallel" {
+                // A drawing test that only checks for a panic would pass on a
+                // plan that is one flat colour, so the fixture has to give the
+                // bars something to tell apart.
+                let mut tiers: Vec<Tier> = Vec::new();
+                for tier in explained.analysis.nodes.iter().filter_map(|node| node.tier) {
+                    if !tiers.contains(&tier) {
+                        tiers.push(tier);
+                    }
+                }
+                assert!(tiers.len() >= 2, "{name} drew {tiers:?}");
+                assert!(tiers.contains(&Tier::Quiet));
+            }
+            workspace.update(cx, |workspace, cx| {
+                let session = &mut workspace
+                    .profile_mut()
+                    .expect("the SQLite profile is active")
+                    .session;
+                let Tab::Query(id) = session.active else {
+                    panic!("a fresh profile opens on a query tab");
+                };
+                let tab = session
+                    .query_tab_mut(id)
+                    .expect("the active query tab exists");
+                tab.plan = Some(explained);
+                tab.showing_plan = true;
+                cx.notify();
+            });
+            // `settle` draws a frame, which runs `render_plan` on this plan.
+            settle(cx);
+            query_tab(&workspace, cx, |tab, _, _| {
+                assert!(tab.plan_shown().is_some(), "{name} was not in front");
+            });
+        }
 
         quit(workspace, cx);
     });
@@ -2162,6 +3083,191 @@ fn a_sequence_row_opens_nothing_and_shows_its_ddl_from_its_menu(cx: &mut TestApp
         );
         assert_eq!(tabs(&workspace, cx), before, "the dialog is no tab");
         press(cx, "escape");
+        quit(workspace, cx);
+    });
+}
+
+/// No engine that runs without a server lists routines, so the catalog is
+/// given some: two overloads, and one whose definition the server withheld.
+#[gpui::test]
+fn a_routines_definition_copies_from_its_menu_and_from_its_tab(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, "create table birds (name text);");
+        let routine = |name: &str, arguments: &str, definition: &str| crate::db::Routine {
+            name: name.into(),
+            kind: crate::db::RoutineKind::Function,
+            identity_arguments: arguments.into(),
+            result_type: "integer".into(),
+            language: "sql".into(),
+            definition: definition.into(),
+        };
+        let nodes = workspace.update(cx, |workspace, _| {
+            let id = front_id(workspace);
+            let profile = workspace.profiles.iter_mut().find(|p| p.id == id).unwrap();
+            let CatalogState::Loaded(catalog, _) = &mut profile.catalog else {
+                panic!("the catalog is read");
+            };
+            catalog.schemas[0].routines = vec![
+                routine("twice", "a integer", "CREATE FUNCTION twice(a integer)"),
+                routine("twice", "a text", "CREATE FUNCTION twice(a text)"),
+                routine("hidden", "", ""),
+            ];
+            [0, 1, 2].map(|routine_index| {
+                let leaf = explorer::ExplorerLeaf {
+                    target: explorer::ExplorerTarget::Routine {
+                        schema_index: 0,
+                        routine_index,
+                    },
+                    kind: explorer::ObjectKind::Routine(crate::db::RoutineKind::Function),
+                    size: None,
+                };
+                workspace
+                    .row_node(&id, None, "", Some(leaf))
+                    .expect("the row is a node")
+            })
+        });
+        let [_, overload, hidden] = &nodes;
+        let run = |node: &crate::sidebar::SelectedNode, action, cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.run_node_action(node, action, window, cx)
+                })
+            });
+            settle(cx);
+        };
+        let objects = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, _| {
+                workspace.profile().unwrap().session.objects.len()
+            })
+        };
+
+        run(overload, crate::sidebar::NodeAction::CopyDdl, cx);
+        assert_eq!(clipboard_text(cx), "CREATE FUNCTION twice(a text)");
+        assert_eq!(objects(cx), 0, "copying opens nothing");
+
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("before".into()));
+        run(hidden, crate::sidebar::NodeAction::CopyDdl, cx);
+        assert_eq!(
+            clipboard_text(cx),
+            "before",
+            "a withheld definition copies nothing"
+        );
+
+        // A refresh that lands with the menu open moves the overloads.
+        let swap = |cx: &mut VisualTestContext| {
+            workspace.update(cx, |workspace, _| {
+                let CatalogState::Loaded(catalog, _) =
+                    &mut workspace.profile_mut().unwrap().catalog
+                else {
+                    panic!("the catalog is read");
+                };
+                catalog.schemas[0].routines.swap(0, 1);
+            });
+        };
+        swap(cx);
+        run(overload, crate::sidebar::NodeAction::CopyDdl, cx);
+        assert_eq!(clipboard_text(cx), "CREATE FUNCTION twice(a text)");
+        swap(cx);
+
+        // One that lands with it gone says so rather than copying nothing.
+        let dropped = workspace.update(cx, |workspace, _| {
+            let CatalogState::Loaded(catalog, _) = &mut workspace.profile_mut().unwrap().catalog
+            else {
+                panic!("the catalog is read");
+            };
+            catalog.schemas[0].routines.remove(1)
+        });
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("before".into()));
+        run(overload, crate::sidebar::NodeAction::CopyDdl, cx);
+        assert_eq!(clipboard_text(cx), "before");
+        assert_eq!(
+            workspace.read_with(cx, |workspace, _| {
+                workspace.profile().unwrap().session.notice.clone()
+            }),
+            Some("twice is no longer in the catalog.".into())
+        );
+        workspace.update(cx, |workspace, _| {
+            let CatalogState::Loaded(catalog, _) = &mut workspace.profile_mut().unwrap().catalog
+            else {
+                panic!("the catalog is read");
+            };
+            catalog.schemas[0].routines.insert(1, dropped);
+        });
+
+        run(overload, crate::sidebar::NodeAction::ShowDdl, cx);
+        assert_eq!(objects(cx), 1);
+        let copy = cx
+            .debug_bounds("copy-routine")
+            .expect("the tab offers a copy")
+            .center();
+        cx.simulate_click(copy, gpui::Modifiers::default());
+        settle(cx);
+        assert_eq!(clipboard_text(cx), "CREATE FUNCTION twice(a text)");
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn copying_a_routine_of_another_connection_leaves_the_front_one_there(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        crate::IGNORE_ENVIRONMENT.set(true);
+        let (workspace, cx) = launch_connections(
+            cx,
+            "create table birds (name text);",
+            "view_mode = \"complex\"",
+            &format!(
+                "{}{}",
+                sqlite_profile("a", "Birds", ""),
+                sqlite_profile("b", "Flocks", ""),
+            ),
+        );
+        let (front, node) = workspace.update(cx, |workspace, _| {
+            let front = front_id(workspace);
+            let other = workspace.profiles.iter_mut().find(|p| p.id != front);
+            let other = other.expect("there are two connections");
+            let id = other.id.clone();
+            let kind = crate::db::RoutineKind::Function;
+            other.catalog = CatalogState::Loaded(
+                crate::db::Catalog {
+                    schemas: vec![crate::db::Schema {
+                        name: "main".into(),
+                        relations: Vec::new(),
+                        routines: vec![crate::db::Routine {
+                            name: "twice".into(),
+                            kind,
+                            identity_arguments: String::new(),
+                            result_type: String::new(),
+                            language: "sql".into(),
+                            definition: "CREATE FUNCTION twice()".into(),
+                        }],
+                        sequences: Vec::new(),
+                    }],
+                    ..Default::default()
+                },
+                crate::session::Routines::Loaded,
+            );
+            let leaf = explorer::ExplorerLeaf {
+                target: explorer::ExplorerTarget::Routine {
+                    schema_index: 0,
+                    routine_index: 0,
+                },
+                kind: explorer::ObjectKind::Routine(kind),
+                size: None,
+            };
+            let node = workspace.row_node(&id, None, "", Some(leaf));
+            (front, node.expect("the row is a node"))
+        });
+        cx.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.run_node_action(&node, crate::sidebar::NodeAction::CopyDdl, window, cx)
+            })
+        });
+        settle(cx);
+        assert_eq!(clipboard_text(cx), "CREATE FUNCTION twice()");
+        assert_eq!(
+            workspace.read_with(cx, |workspace, _| front_id(workspace)),
+            front
+        );
         quit(workspace, cx);
     });
 }
@@ -3772,7 +4878,7 @@ fn editing_a_filtered_profile_in_the_form_keeps_its_filter_and_a_duplicate_start
         });
 
         workspace.update_in(cx, |workspace, window, cx| {
-            workspace.duplicate_profile(0, window, cx);
+            workspace.duplicate_profile(0, None, window, cx);
         });
         settle(cx);
         workspace.update_in(cx, |workspace, window, cx| {
@@ -4880,6 +5986,7 @@ fn filtering_a_connection_that_is_not_open_says_so_and_opens_nothing(cx: &mut Te
             kind: crate::sidebar::NodeKind::Connection,
             name: "Ducks".into(),
             schema: None,
+            arguments: None,
             leaf: None,
         };
         let front = workspace.update_in(cx, |workspace, window, cx| {
@@ -5149,7 +6256,7 @@ fn a_duplicate_starts_with_the_copied_depth(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_duckdb(cx, "introspection_depth = \"relations\"");
         workspace.update_in(cx, |workspace, window, cx| {
-            workspace.duplicate_profile(0, window, cx);
+            workspace.duplicate_profile(0, None, window, cx);
         });
         settle(cx);
         workspace.read_with(cx, |workspace, _| {
@@ -5616,6 +6723,20 @@ fn answer_platform_prompt(cx: &mut VisualTestContext, button: &str) {
     settle(cx);
 }
 
+/// What decides which surface the window draws, for an assertion that a
+/// dialog is up: only the workspace surface has a layer for most of them.
+fn surface(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> String {
+    workspace.read_with(cx, |workspace, _| {
+        format!(
+            "form open: {}, profile in front: {}, profiles: {}, visibility prompt: {:?}",
+            workspace.form.is_some(),
+            workspace.profile().is_some(),
+            workspace.profiles.len(),
+            workspace.agent_visibility_prompt,
+        )
+    })
+}
+
 fn palette_mode(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Option<PaletteMode> {
     workspace.read_with(cx, |workspace, cx| {
         workspace
@@ -5769,7 +6890,7 @@ fn picked_cells_and_columns_copy_only_what_they_cover(cx: &mut TestAppContext) {
         cx.simulate_keystrokes("secondary-c");
         assert_eq!(copied(cx), "name\tcreated_at\nbo\td2\ndi\td4\n");
         cx.dispatch_action(crate::CopyRows {
-            kind: crate::export::RowsAs::Json,
+            kind: crate::export::FixedCopy::Json,
         });
         settle(cx);
         let json = copied(cx);
@@ -6297,6 +7418,495 @@ fn ticking_run_once_s_box_runs_the_next_unreadable_statement_unasked(cx: &mut Te
     });
 }
 
+#[gpui::test]
+fn the_row_panel_s_map_follows_a_value_rendered_in_place(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        // What a fed Postgres row holds until its types arrive: the server's
+        // EWKB, which the map cannot read, rendered to WKT in place after.
+        let ewkb = "0101000020E6100000000000000000F03F0000000000000040";
+        show_spatial_row(&workspace, cx, ewkb);
+        let drawn = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, _| {
+                let maps = workspace
+                    .row_panel
+                    .maps
+                    .as_ref()
+                    .expect("a row is selected");
+                maps.views[0].is_some()
+            })
+        };
+        assert!(!drawn(cx));
+
+        let grid = workspace.read_with(cx, |workspace, _| {
+            workspace
+                .profile()
+                .unwrap()
+                .session
+                .active_results()
+                .unwrap()
+                .clone()
+        });
+        grid.update(cx, |grid, cx| {
+            grid.delegate_mut()
+                .apply_rendered(vec![(0, 0, ewkb.into(), "POINT (1 2)".into())]);
+            cx.notify();
+        });
+        settle(cx);
+        assert!(drawn(cx));
+
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn the_street_map_answer_is_saved_once_given_from_the_map_or_settings(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        // Tall enough to draw the General tab's rows, which are drawn only
+        // while in view.
+        cx.simulate_resize(gpui::size(gpui::px(1024.), gpui::px(2000.)));
+        let saved = || {
+            store::peek_profiles(&[])
+                .and_then(|list| list.settings)
+                .and_then(|settings| settings.map_tiles)
+        };
+        show_spatial_row(&workspace, cx, "POINT (2.35 48.85)");
+        assert_eq!(saved(), None, "nothing was answered");
+
+        click_selector(cx, "map-decline");
+        assert_eq!(saved().as_deref(), Some("declined"));
+        assert!(cx.debug_bounds("map-allow").is_none(), "asked once");
+
+        // No map on screen when tiles are allowed, so nothing asks for one.
+        cx.dispatch_action(crate::actions::ToggleRowPanel);
+        settle(cx);
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.row_panel.maps.is_none())
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.show_settings(window, cx)
+        });
+        settle(cx);
+        click_selector(cx, "street-map");
+        assert_eq!(saved().as_deref(), Some("allowed"));
+
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn the_map_view_draws_every_row_and_a_click_selects_one(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(
+            cx,
+            "create table places (id integer primary key, name text, spot geometry, area geometry);
+             insert into places values
+                 (1, 'wren', 'POINT (2.30 48.85)', 'POLYGON ((2.2 48.8, 2.3 48.8, 2.3 48.9, 2.2 48.8))'),
+                 (2, 'robin', 'POINT (2.40 48.88)', NULL),
+                 (3, 'crow', NULL, NULL),
+                 (4, 'jay', 'not a shape', NULL);",
+        );
+        cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(900.)));
+        run_in_front(&workspace, cx, "select name from places");
+        assert!(cx.debug_bounds("table-results").is_some());
+        assert!(
+            cx.debug_bounds("map-results").is_none(),
+            "no spatial column, no Map"
+        );
+
+        run_in_front(&workspace, cx, "select * from places");
+        click_selector(cx, "map-results");
+        assert!(cx.debug_bounds("map-pane").is_some());
+        let count = |cx: &mut VisualTestContext| {
+            query_tab(&workspace, cx, |tab, _, _| {
+                tab.result_views
+                    .map
+                    .as_ref()
+                    .and_then(|map| map.count())
+                    .map(|count| count.label())
+            })
+        };
+        assert_eq!(count(cx).as_deref(), Some("2 of 4 rows"));
+        assert!(
+            cx.debug_bounds("map-column-3").is_some(),
+            "two spatial columns, so the map offers both"
+        );
+
+        // A click on robin's point selects robin's row in the grid.
+        let view = query_tab(&workspace, cx, |tab, _, _| {
+            tab.result_views
+                .map
+                .as_ref()
+                .unwrap()
+                .view()
+                .unwrap()
+                .clone()
+        });
+        let robin = view.read_with(cx, |view, _| view.window_position_of(1).unwrap());
+        cx.simulate_click(robin, gpui::Modifiers::default());
+        settle(cx);
+        let selected = |cx: &mut VisualTestContext| {
+            query_tab(&workspace, cx, |tab, _, cx| {
+                tab.shown().1.read(cx).delegate().selected_row()
+            })
+        };
+        assert_eq!(selected(cx), Some(1));
+        assert!(
+            view.read_with(cx, |view, _| view.selected() == Some(1)),
+            "the map draws robin's row as the selected one"
+        );
+
+        click_selector(cx, "map-column-3");
+        assert_eq!(count(cx).as_deref(), Some("1 of 4 rows"));
+
+        // The chord flips back to the grid, the selection kept.
+        cx.simulate_keystrokes("secondary-shift-m");
+        settle(cx);
+        assert!(cx.debug_bounds("map-pane").is_none());
+        assert_eq!(selected(cx), Some(1));
+
+        // Two columns of one name are told apart by place.
+        run_in_front(
+            &workspace,
+            cx,
+            "select spot as geom, area as geom from places",
+        );
+        click_selector(cx, "map-results");
+        assert_eq!(count(cx).as_deref(), Some("2 of 4 rows"));
+        click_selector(cx, "map-column-1");
+        assert_eq!(count(cx).as_deref(), Some("1 of 4 rows"));
+        click_selector(cx, "map-column-0");
+        assert_eq!(count(cx).as_deref(), Some("2 of 4 rows"));
+
+        quit(workspace, cx);
+    });
+}
+
+/// The map shows the rows as fetched, so the row panel offers no Edit over
+/// it, and Edit, however it was left, never swaps the grid in for the map.
+#[gpui::test]
+fn the_map_keeps_its_place_whatever_the_row_panels_edit(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(
+            cx,
+            "create table places (id integer primary key, spot geometry);
+             insert into places values (1, 'POINT (2.30 48.85)'), (2, 'POINT (2.40 48.88)');",
+        );
+        cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(900.)));
+        run_in_front(&workspace, cx, "select * from places");
+        let grid = |cx: &mut VisualTestContext| {
+            query_tab(&workspace, cx, |tab, _, _| tab.shown().1.clone())
+        };
+        let editing = |cx: &mut VisualTestContext| {
+            workspace.update(cx, |workspace, _| {
+                workspace
+                    .active_row_panel()
+                    .is_some_and(|(_, editing, _)| *editing)
+            })
+        };
+        let first = grid(cx);
+        focus_grid(&first, cx);
+        ring_on(&first, cx, 0, 1);
+        press(cx, "secondary-shift-e");
+        assert!(editing(cx));
+        // A run takes the selection and leaves Edit on.
+        run_in_front(&workspace, cx, "select * from places");
+        assert!(editing(cx));
+
+        click_selector(cx, "map-results");
+        assert!(cx.debug_bounds("map-pane").is_some());
+        assert!(!editing(cx), "the map leaves Edit");
+        let view = query_tab(&workspace, cx, |tab, _, _| {
+            tab.result_views
+                .map
+                .as_ref()
+                .unwrap()
+                .view()
+                .unwrap()
+                .clone()
+        });
+        let second = view.read_with(cx, |view, _| view.window_position_of(1).unwrap());
+        cx.simulate_click(second, gpui::Modifiers::default());
+        settle(cx);
+        let rows = grid(cx);
+        assert_eq!(
+            rows.read_with(cx, |table, _| table.delegate().selected_row()),
+            Some(1)
+        );
+        assert!(cx.debug_bounds("map-pane").is_some());
+        assert!(
+            cx.debug_bounds("edit-row-inspector").is_none(),
+            "the row panel offers no Edit over the map"
+        );
+        press(cx, "secondary-shift-e");
+        assert!(!editing(cx));
+        assert!(cx.debug_bounds("map-pane").is_some());
+        assert_eq!(
+            shown_notice(&workspace, cx).as_deref(),
+            Some("Switch to Table to edit a row.")
+        );
+
+        click_selector(cx, "table-results");
+        assert!(cx.debug_bounds("edit-row-inspector").is_some());
+        quit(workspace, cx);
+    });
+}
+
+/// The result map's view, once a layer has landed.
+fn result_map_view(
+    workspace: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+) -> Entity<crate::map_view::MapView> {
+    query_tab(workspace, cx, |tab, _, _| {
+        tab.result_views
+            .map
+            .as_ref()
+            .and_then(|map| map.view())
+            .expect("a layer has landed")
+            .clone()
+    })
+}
+
+/// A click and the frame after it, with no task run in between, as a user
+/// faster than a parse would make them.
+fn click_and_draw_unsettled(cx: &mut VisualTestContext, at: gpui::Point<gpui::Pixels>) {
+    cx.update(|window, cx| {
+        let (button, modifiers) = (gpui::MouseButton::Left, gpui::Modifiers::default());
+        window.dispatch_event(
+            gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+                button,
+                position: at,
+                modifiers,
+                click_count: 1,
+                first_mouse: false,
+            }),
+            cx,
+        );
+        window.dispatch_event(
+            gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
+                button,
+                position: at,
+                modifiers,
+                click_count: 1,
+            }),
+            cx,
+        );
+        window.simulate_next_frame(cx);
+    });
+}
+
+/// Until the layer of the column wanted lands, the map shows neither the
+/// one drawn before nor its count, and a choice taken back before its parse
+/// lands never replaces what is drawn.
+#[gpui::test]
+fn the_result_map_shows_only_the_layer_of_the_column_wanted(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(
+            cx,
+            "create table places (id integer primary key, paris geometry, york geometry);
+             insert into places values
+                 (1, 'POINT (2.30 48.85)', 'POINT (-73.98 40.75)'),
+                 (2, 'POINT (2.40 48.88)', 'POINT (-74.00 40.70)');",
+        );
+        cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(900.)));
+        run_in_front(&workspace, cx, "select * from places");
+        click_selector(cx, "map-results");
+        assert!(cx.debug_bounds("map-pane").is_some());
+        let york = cx.debug_bounds("map-column-2").unwrap().center();
+        click_and_draw_unsettled(cx, york);
+        assert!(cx.debug_bounds("map-loading").is_some());
+        assert!(
+            cx.debug_bounds("map-pane").is_none(),
+            "paris is not shown while york is read"
+        );
+        assert!(cx.debug_bounds("map-count").is_none());
+        settle(cx);
+        assert!(cx.debug_bounds("map-pane").is_some());
+        assert!(cx.debug_bounds("map-count").is_some());
+
+        // Pan york, then pick paris and york again before paris is read.
+        let view = result_map_view(&workspace, cx);
+        let at = view.read_with(cx, |view, _| view.window_position_of(0).unwrap());
+        let (left, none) = (gpui::MouseButton::Left, gpui::Modifiers::default());
+        let to = at + gpui::point(gpui::px(40.), gpui::px(30.));
+        cx.simulate_mouse_down(at, left, none);
+        cx.simulate_mouse_move(to, left, none);
+        cx.simulate_mouse_up(to, left, none);
+        settle(cx);
+        let panned = view.read_with(cx, |view, _| view.window_position_of(0).unwrap());
+        assert_ne!(panned, at, "the drag pans the map");
+        let paris = cx.debug_bounds("map-column-1").unwrap().center();
+
+        click_and_draw_unsettled(cx, paris);
+        // The count is gone while paris is read, which moves the buttons.
+        let york = cx.debug_bounds("map-column-2").unwrap().center();
+        click_and_draw_unsettled(cx, york);
+        assert!(cx.debug_bounds("map-pane").is_some(), "york is shown again");
+        settle(cx);
+        assert_eq!(
+            view.read_with(cx, |view, _| view.window_position_of(0).unwrap()),
+            panned,
+            "paris never landed over york, so york keeps its place"
+        );
+        quit(workspace, cx);
+    });
+}
+
+/// A parse that lands after a switch to another connection still settles the
+/// map that asked for it, so coming back finds the map drawn, not loading.
+#[gpui::test]
+fn a_result_map_read_while_another_connection_is_in_front_draws_on_return(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let profiles = format!(
+            "{}{}",
+            sqlite_profile("a", "A", ""),
+            sqlite_profile("b", "B", "")
+        );
+        let (workspace, cx) = launch_connections(
+            cx,
+            "create table places (id integer primary key, spot geometry);
+             insert into places values (1, 'POINT (2.30 48.85)'), (2, 'POINT (2.40 48.88)');",
+            "",
+            &profiles,
+        );
+        cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(900.)));
+        let activate = |id: &str, cx: &mut VisualTestContext| {
+            workspace.update(cx, |workspace, cx| {
+                let index = workspace.profiles.iter().position(|p| p.id == id);
+                workspace.activate(index.expect("the profile is listed"), cx);
+            });
+        };
+        activate("a", cx);
+        settle(cx);
+        run_in_front(&workspace, cx, "select * from places");
+        let map = cx.debug_bounds("map-results").unwrap().center();
+        click_and_draw_unsettled(cx, map);
+        assert!(cx.debug_bounds("map-loading").is_some());
+
+        activate("b", cx);
+        settle(cx);
+        activate("a", cx);
+        settle(cx);
+        assert!(
+            cx.debug_bounds("map-pane").is_some(),
+            "the parse that landed under B drew A's map"
+        );
+        quit(workspace, cx);
+    });
+}
+
+/// A press begun on one layer and let go on another picks nothing: the row
+/// under it there is another row.
+#[gpui::test]
+fn a_click_across_a_new_layer_picks_no_row(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(
+            cx,
+            "create table places (id integer primary key, spot geometry);
+             insert into places values (1, 'POINT (2.30 48.85)'), (2, 'POINT (2.40 48.88)');",
+        );
+        cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(900.)));
+        run_in_front(&workspace, cx, "select * from places");
+        click_selector(cx, "map-results");
+        let selected = |cx: &mut VisualTestContext| {
+            query_tab(&workspace, cx, |tab, _, cx| {
+                tab.shown().1.read(cx).delegate().selected_row()
+            })
+        };
+        let before = selected(cx);
+        assert_ne!(before, Some(1));
+        let view = result_map_view(&workspace, cx);
+        let first = view.read_with(cx, |view, _| view.window_position_of(0).unwrap());
+        let (left, none) = (gpui::MouseButton::Left, gpui::Modifiers::default());
+        cx.simulate_mouse_down(first, left, none);
+        // The same ground with the rows swapped: the second row is where the
+        // press went down.
+        let swapped = crate::map::column_layer(
+            "geometry",
+            [(0, "POINT (2.40 48.88)"), (1, "POINT (2.30 48.85)")],
+        );
+        view.update(cx, |view, cx| view.show(swapped, cx));
+        cx.simulate_mouse_up(first, left, none);
+        settle(cx);
+        assert_eq!(selected(cx), before);
+        quit(workspace, cx);
+    });
+}
+
+/// The results-focus chord goes from the buffer to the Map and back.
+#[gpui::test]
+fn the_results_focus_chord_leaves_the_map_for_the_buffer(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(
+            cx,
+            "create table places (id integer primary key, spot geometry);
+             insert into places values (1, 'POINT (2.30 48.85)');",
+        );
+        cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(900.)));
+        run_in_front(&workspace, cx, "select * from places");
+        click_selector(cx, "map-results");
+        let map_has_keyboard = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                workspace
+                    .read(cx)
+                    .profile()
+                    .unwrap()
+                    .session
+                    .view_focus
+                    .contains_focused(window, cx)
+            })
+        };
+        query_tab(&workspace, cx, |tab, _, _| tab.editor.clone())
+            .update_in(cx, |editor, window, cx| {
+                editor.focus_handle(cx).focus(window, cx)
+            });
+        settle(cx);
+        assert!(editor_has_keyboard(&workspace, cx));
+
+        cx.simulate_keystrokes("secondary-k r");
+        settle(cx);
+        assert!(map_has_keyboard(cx));
+        cx.simulate_keystrokes("secondary-k r");
+        settle(cx);
+        assert!(editor_has_keyboard(&workspace, cx), "back to the buffer");
+        cx.simulate_keystrokes("secondary-k r");
+        settle(cx);
+        assert!(map_has_keyboard(cx));
+        quit(workspace, cx);
+    });
+}
+
+/// One row whose only column is a geometry holding `wkt`, selected, so the
+/// row panel draws its map.
+fn show_spatial_row(workspace: &Entity<Workspace>, cx: &mut VisualTestContext, wkt: &str) {
+    let grid = workspace.read_with(cx, |workspace, _| {
+        workspace
+            .profile()
+            .unwrap()
+            .session
+            .active_results()
+            .unwrap()
+            .clone()
+    });
+    grid.update(cx, |grid, cx| {
+        *grid.delegate_mut() = crate::result_grid::ResultGrid::new(
+            crate::db::QueryResult {
+                columns: vec![crate::db::Column {
+                    name: "shape".into(),
+                    data_type: Some("geometry".into()),
+                }],
+                rows: crate::db::rows(vec![vec![Some(wkt.into())]]),
+                ..Default::default()
+            },
+            crate::sql::Mode::ReadOnly,
+        );
+        grid.delegate_mut().select_row(0);
+        cx.notify();
+    });
+    settle(cx);
+}
+
 /// Birds and the sightings that reference them, with the keyboard on the
 /// first bird's key.
 fn launch_on_a_referenced_key(
@@ -6579,6 +8189,24 @@ fn a_selection_failing_part_way_says_what_it_already_committed(cx: &mut TestAppC
 }
 
 #[gpui::test]
+fn a_failed_querys_error_copies_to_the_clipboard(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.executor().allow_parking();
+        cx.simulate_input("select * from nope");
+        cx.simulate_keystrokes("secondary-enter");
+        settle(cx);
+        let error = query_tab(&workspace, cx, |tab, _, _| match &tab.query {
+            QueryState::Failed(error) => error.message.clone(),
+            _ => panic!("the query did not fail"),
+        });
+        click_selector(cx, "copy-error");
+        assert_eq!(cx.read_from_clipboard().unwrap().text().unwrap(), error);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn a_selection_failing_inside_a_bound_tabs_transaction_says_nothing_was_committed(
     cx: &mut TestAppContext,
 ) {
@@ -6628,7 +8256,15 @@ fn stepping_to_the_next_result_keeps_the_keyboard_in_the_grid(cx: &mut TestAppCo
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite(cx);
         cx.executor().allow_parking();
-        cx.simulate_input("select 1; select 2");
+        cx.update(|_, cx| {
+            cx.bind_keys(keybindings::build_bindings(
+                &std::collections::HashMap::from([
+                    ("next_result".into(), "secondary-k n".into()),
+                    ("previous_result".into(), "secondary-k p".into()),
+                ]),
+            ));
+        });
+        cx.simulate_input("select 'first' as note; select 'second' as note");
         cx.simulate_keystrokes("secondary-a secondary-enter");
         settle(cx);
         cx.simulate_keystrokes("secondary-k r");
@@ -6637,17 +8273,1911 @@ fn stepping_to_the_next_result_keeps_the_keyboard_in_the_grid(cx: &mut TestAppCo
             query_tab(&workspace, cx, |tab, window, cx| {
                 (
                     tab.switcher_selected(),
-                    tab.shown().1.focus_handle(cx).is_focused(window),
+                    tab.shown().1.focus_handle(cx).contains_focused(window, cx),
                 )
             })
         };
         assert_eq!(shown(cx), (Some(0), true));
 
-        cx.dispatch_action(crate::actions::NextResult);
+        cx.simulate_keystrokes("secondary-k n");
         settle(cx);
         assert_eq!(shown(cx), (Some(1), true));
         assert!(!editor_has_keyboard(&workspace, cx));
 
+        click_selector(cx, "json-results");
+        let json = query_tab(&workspace, cx, |tab, _, _| {
+            tab.result_views.json.as_ref().unwrap().editor.clone()
+        });
+        let documents = |cx: &mut VisualTestContext| {
+            json.read_with(cx, |state, _| {
+                serde_json::from_str::<serde_json::Value>(&state.text().to_string()).unwrap()
+            })
+        };
+        assert_eq!(documents(cx), serde_json::json!([{ "note": "second" }]));
+        let history = history_sql(&workspace, cx);
+        let json_has_keyboard = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| json.focus_handle(cx).is_focused(window))
+        };
+        assert!(json_has_keyboard(cx));
+        for (chord, index, note) in [
+            ("secondary-k p", 0, "first"),
+            ("secondary-k n", 1, "second"),
+        ] {
+            cx.simulate_keystrokes(chord);
+            settle(cx);
+            assert_eq!(shown(cx), (Some(index), true));
+            assert_eq!(documents(cx), serde_json::json!([{ "note": note }]));
+            assert!(json_has_keyboard(cx));
+
+            click_selector(cx, "copy-json-results");
+            let copied = cx.read_from_clipboard().unwrap().text().unwrap();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&copied).unwrap(),
+                serde_json::json!([{ "note": note }])
+            );
+        }
+        assert_eq!(history_sql(&workspace, cx), history);
+
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn json_query_results_keep_focus_and_copy_the_fetched_rows(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(900.)));
+        settle(cx);
+        cx.dispatch_action(crate::actions::SetQueryLimit { rows: Some(2) });
+        cx.simulate_input(
+            "select replace(printf('%020000d', 0), '0', '雪') as note \
+             union all select 'second' union all select 'capped'",
+        );
+        cx.simulate_keystrokes("secondary-enter");
+        settle(cx);
+        let history = history_sql(&workspace, cx);
+        click_selector(cx, "json-results");
+        assert!(cx.debug_bounds("json-result-pane").is_some());
+        let json = query_tab(&workspace, cx, |tab, _, _| {
+            tab.result_views.json.as_ref().unwrap().editor.clone()
+        });
+        let has_focus = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| json.focus_handle(cx).is_focused(window))
+        };
+        assert!(has_focus(cx));
+        let (bounds, line_height) = json.read_with(cx, |state, _| {
+            (state.input_bounds(), state.line_height().unwrap())
+        });
+        let from = gpui::point(
+            bounds.left() + gpui::px(60.),
+            bounds.top() + line_height * 1.5,
+        );
+        let to = gpui::point(from.x, bounds.top() + line_height * 6.5);
+        let left = gpui::MouseButton::Left;
+        let none = gpui::Modifiers::default();
+        cx.simulate_mouse_down(from, left, none);
+        let long_note = "雪".repeat(20_000);
+        let selected = |cx: &mut VisualTestContext| {
+            json.read_with(cx, |state, _| {
+                state.text().slice(state.selected_range()).to_string()
+            })
+        };
+        assert!(!selected(cx).contains("second"));
+        // The entire long value occupies a single visual line.
+        cx.simulate_mouse_move(to, left, none);
+        cx.simulate_mouse_up(to, left, none);
+        settle(cx);
+        let selection = selected(cx);
+        assert!(selection.contains(&long_note));
+        assert!(selection.contains("second"));
+        click_selector(cx, "table-results");
+        click_selector(cx, "json-results");
+        assert!(has_focus(cx));
+        assert_eq!(selected(cx), selection);
+        cx.simulate_keystrokes("secondary-c");
+        assert_eq!(cx.read_from_clipboard().unwrap().text().unwrap(), selection);
+
+        // Dispatch both copies before the executor can finish the full array.
+        let editor = query_tab(&workspace, cx, |tab, _, _| tab.editor.clone());
+        let sql = buffer(&workspace, cx);
+        for (source, expected, cut) in [
+            (&json, &selection, false),
+            (&editor, &sql, false),
+            (&editor, &sql, true),
+        ] {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(String::new()));
+            let position = cx.debug_bounds("copy-json-results").unwrap().center();
+            cx.simulate_mouse_down(position, left, none);
+            cx.update(|window, cx| {
+                window.dispatch_event(
+                    gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
+                        position,
+                        modifiers: none,
+                        button: left,
+                        click_count: 1,
+                    }),
+                    cx,
+                );
+                let focus = source.focus_handle(cx);
+                if source == &editor {
+                    focus.focus(window, cx);
+                    focus.dispatch_action(&gpui_component::input::SelectAll, window, cx);
+                }
+                if cut {
+                    focus.dispatch_action(&gpui_component::input::Cut, window, cx);
+                } else {
+                    focus.dispatch_action(&gpui_component::input::Copy, window, cx);
+                }
+            });
+            settle(cx);
+            assert_eq!(&cx.read_from_clipboard().unwrap().text().unwrap(), expected);
+            if cut {
+                assert!(buffer(&workspace, cx).is_empty());
+                cx.simulate_keystrokes("secondary-v");
+                settle(cx);
+                assert_eq!(buffer(&workspace, cx), sql);
+            }
+            cx.update(|window, cx| json.focus_handle(cx).focus(window, cx));
+        }
+
+        let original = json.read_with(cx, |state, _| state.text().to_string());
+        cx.simulate_keystrokes("secondary-x secondary-v backspace enter secondary-z");
+        cx.simulate_input("mutated");
+        settle(cx);
+        assert_eq!(
+            json.read_with(cx, |state, _| state.text().to_string()),
+            original
+        );
+        assert_eq!(buffer(&workspace, cx), sql);
+
+        let copied = |cx: &mut VisualTestContext| {
+            click_selector(cx, "copy-json-results");
+            cx.read_from_clipboard().unwrap().text().unwrap()
+        };
+        let documents = |cx: &mut VisualTestContext| {
+            serde_json::from_str::<serde_json::Value>(&copied(cx)).unwrap()
+        };
+        assert_eq!(
+            copied(cx),
+            serde_json::to_string_pretty(
+                &serde_json::json!([{ "note": long_note }, { "note": "second" }])
+            )
+            .unwrap()
+        );
+        let grid = query_tab(&workspace, cx, |tab, _, _| tab.results.clone());
+        grid.read_with(cx, |table, _| {
+            let result = table.delegate().result();
+            assert_eq!(result.rows.len(), 2);
+            assert!(
+                result.stopped == Some(crate::db::Stopped::AtLimit)
+                    || result.capped_from == Some(3)
+            );
+        });
+        grid.update(cx, |table, cx| {
+            table.delegate_mut().write_sent(
+                0,
+                &[(0, crate::result_grid::NewValue::Value("written".into()))],
+            );
+            cx.notify();
+        });
+        settle(cx);
+        let visible = json.read_with(cx, |state, _| {
+            assert_eq!(state.selected_range(), 0..0);
+            assert_eq!(state.scroll_offset().y, gpui::px(0.));
+            state.text().to_string()
+        });
+        assert_eq!(
+            visible,
+            "[\n  {\n    \"note\": \"written\"\n  },\n  {\n    \"note\": \"second\"\n  }\n]"
+        );
+        assert_eq!(copied(cx), visible);
+        grid.update(cx, |table, cx| {
+            table
+                .delegate_mut()
+                .apply_rendered(vec![(0, 0, "written".into(), long_note.clone())]);
+            cx.notify();
+        });
+        settle(cx);
+        assert_eq!(
+            documents(cx),
+            serde_json::json!([{ "note": long_note }, { "note": "second" }])
+        );
+        grid.update(cx, |table, cx| {
+            table.delegate_mut().sort_in_memory(vec![(0, true)]);
+            cx.notify();
+        });
+        settle(cx);
+        assert_eq!(
+            documents(cx),
+            serde_json::json!([{ "note": "second" }, { "note": long_note }])
+        );
+
+        assert!(has_focus(cx));
+        cx.simulate_keystrokes("secondary-k r");
+        settle(cx);
+        assert!(editor_has_keyboard(&workspace, cx));
+        cx.simulate_keystrokes("secondary-k r");
+        settle(cx);
+        assert!(has_focus(cx));
+        click_selector(cx, "table-results");
+        assert!(cx.debug_bounds("json-result-pane").is_none());
+        assert!(grid_has_keyboard(&workspace, cx));
+        assert_eq!(history_sql(&workspace, cx), history);
+
+        cx.simulate_keystrokes("secondary-k r secondary-a");
+        cx.simulate_input("select 1 as note where 0");
+        cx.simulate_keystrokes("secondary-enter");
+        settle(cx);
+        click_selector(cx, "json-results");
+        assert!(cx.debug_bounds("json-result-pane").is_some());
+        assert_eq!(copied(cx), "[]");
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+#[ignore = "copies wide values and up to a million rows through the results pane"]
+fn json_query_results_copy_large_arrays_after_resize(cx: &mut TestAppContext) {
+    use std::time::Instant;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.executor().allow_parking();
+        cx.dispatch_action(crate::actions::SetQueryLimit { rows: None });
+        for (rows, value_bytes) in [
+            (1, 8_800_000),
+            (1_000, 8_800),
+            (10_000, 128),
+            (100_000, 16),
+            (1_000_000, 16),
+        ] {
+            let sql = format!(
+                "with recursive result(id) as (values(1) union all \
+                 select id + 1 from result where id < {rows}) \
+                 select id, 'row-' || id || ':' || \
+                 replace(printf('%0{value_bytes}d', 0), '0', 'x') as note \
+                 from result order by id"
+            );
+            run_in_front(&workspace, cx, &sql);
+            cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(900.)));
+            settle(cx);
+
+            let status = if rows == 1 {
+                "json-row-too-large"
+            } else {
+                "json-preview-cut"
+            };
+            let start = Instant::now();
+            click_selector(cx, "json-results");
+            drive_until(cx, |cx| cx.debug_bounds(status).is_some());
+            let open = start.elapsed();
+
+            let wide = cx.debug_bounds("json-result-pane").unwrap();
+            let start = Instant::now();
+            cx.simulate_resize(gpui::size(gpui::px(950.), gpui::px(900.)));
+            settle(cx);
+            let resize = start.elapsed();
+            let narrow = cx.debug_bounds("json-result-pane").unwrap();
+            assert!(narrow.size.width < wide.size.width);
+            assert!(cx.debug_bounds(status).is_some());
+            let preview = query_tab(&workspace, cx, |tab, _, cx| {
+                tab.result_views
+                    .json
+                    .as_ref()
+                    .unwrap()
+                    .editor
+                    .read(cx)
+                    .text()
+                    .to_string()
+            });
+
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(String::new()));
+            let start = Instant::now();
+            click_selector(cx, "copy-json-results");
+            let mut copied = String::new();
+            drive_until(cx, |cx| {
+                copied = cx.read_from_clipboard().unwrap().text().unwrap();
+                !copied.is_empty()
+            });
+            let copy = start.elapsed();
+            assert!(preview.len() <= crate::result_grid::JSON_PREVIEW_BYTES);
+            let preview: Vec<serde_json::Value> = serde_json::from_str(&preview).unwrap();
+            assert_eq!(preview.is_empty(), rows == 1);
+            assert!(preview.len() < rows);
+            // Verify every row without keeping a second million-document result in the test.
+            let mut remaining = copied.strip_prefix('[').unwrap();
+            let payload = "x".repeat(value_bytes);
+            for id in 1..=rows {
+                let mut stream =
+                    serde_json::Deserializer::from_str(remaining).into_iter::<serde_json::Value>();
+                let document = stream.next().unwrap().unwrap();
+                remaining = remaining[stream.byte_offset()..].trim_start();
+                if id < rows {
+                    remaining = remaining.strip_prefix(',').unwrap();
+                }
+                if let Some(shown) = preview.get(id - 1) {
+                    assert_eq!(&document, shown);
+                }
+                assert_eq!(document.as_object().unwrap().len(), 2, "row {id}");
+                // SQLite reports no declared type for this recursive expression.
+                assert_eq!(document["id"], id.to_string());
+                let note = document["note"].as_str().unwrap();
+                assert!(
+                    note.strip_prefix(&format!("row-{id}:")) == Some(payload.as_str()),
+                    "row {id}: copied value differs ({} bytes)",
+                    note.len()
+                );
+            }
+            assert_eq!(remaining.trim_end(), "]");
+            println!(
+                "JSON results: {rows} rows, {} copied bytes, open {open:?}, resize {resize:?}, copy {copy:?}",
+                copied.len()
+            );
+
+            click_selector(cx, "table-results");
+            assert!(cx.debug_bounds("json-result-pane").is_none());
+            click_selector(cx, "json-results");
+            drive_until(cx, |cx| cx.debug_bounds(status).is_some());
+            click_selector(cx, "table-results");
+        }
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn running_from_the_table_view_switch_keeps_shortcuts_working(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, "create table birds (name text);");
+        run_in_front(&workspace, cx, "select 1");
+        cx.update(|window, cx| {
+            let session = &workspace.read(cx).profile().unwrap().session;
+            assert!(session.json_results().is_none());
+            let switch = session.view_focus.clone();
+            let editor = session.active_query_tab().unwrap().editor.clone();
+            editor.update(cx, |editor, cx| {
+                editor.set_value("select * from absent_birds", window, cx)
+            });
+            switch.focus(window, cx);
+            window.focus_next(cx);
+            window.focus_next(cx);
+            assert!(switch.contains_focused(window, cx));
+            assert!(!switch.is_focused(window));
+        });
+        settle(cx);
+        cx.simulate_keystrokes("secondary-enter");
+        settle(cx);
+        assert!(matches!(front_state(&workspace, cx), QueryState::Failed(_)));
+        assert!(cx.debug_bounds("json-results").is_none());
+        assert!(editor_has_keyboard(&workspace, cx));
+        cx.simulate_keystrokes("secondary-k e");
+        settle(cx);
+        assert!(sidebar_has_keyboard(&workspace, cx));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn running_from_copy_json_returns_focus_to_the_query_editor(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, "create table birds (name text);");
+        cx.executor().allow_parking();
+        for copy_has_keyboard in [true, false] {
+            run_in_front(&workspace, cx, "select 'wren' as bird");
+            click_selector(cx, "json-results");
+            assert!(cx.debug_bounds("copy-json-results").is_some());
+            let (editor, results, json) = query_tab(&workspace, cx, |tab, _, _| {
+                (
+                    tab.editor.clone(),
+                    tab.shown().1.clone(),
+                    tab.result_views.json.as_ref().unwrap().editor.clone(),
+                )
+            });
+            cx.update(|window, cx| {
+                editor.update(cx, |editor, cx| {
+                    editor.set_value("select bird from absent_birds", window, cx)
+                });
+            });
+            settle(cx);
+
+            let before = if copy_has_keyboard {
+                let button = cx.update(|window, cx| {
+                    let pane = results.focus_handle(cx);
+                    pane.focus(window, cx);
+                    // The pane starts with Copy JSON.
+                    window.focus_next(cx);
+                    assert!(pane.contains_focused(window, cx));
+                    assert!(!json.focus_handle(cx).is_focused(window));
+                    window.focused(cx).unwrap()
+                });
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(String::new()));
+                press(cx, "enter");
+                let copied = cx.read_from_clipboard().unwrap().text().unwrap();
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(&copied).unwrap(),
+                    serde_json::json!([{ "bird": "wren" }])
+                );
+                cx.update(|window, cx| button.focus(window, cx));
+                button
+            } else {
+                cx.simulate_keystrokes("secondary-k e");
+                settle(cx);
+                assert!(sidebar_has_keyboard(&workspace, cx));
+                cx.update(|window, cx| window.focused(cx).unwrap())
+            };
+            settle(cx);
+            assert!(cx.update(|window, _| before.is_focused(window)));
+            cx.simulate_keystrokes("secondary-enter");
+            settle(cx);
+            assert!(matches!(front_state(&workspace, cx), QueryState::Failed(_)));
+            assert!(cx.debug_bounds("json-result-pane").is_none());
+            if copy_has_keyboard {
+                assert!(editor_has_keyboard(&workspace, cx));
+                cx.simulate_keystrokes("secondary-k e");
+                settle(cx);
+                assert!(sidebar_has_keyboard(&workspace, cx));
+            } else {
+                assert!(cx.update(|window, _| before.is_focused(window)));
+            }
+        }
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_new_result_opens_as_a_table_after_json(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, "create table birds (name text);");
+        cx.executor().allow_parking();
+        for json_has_keyboard in [false, true] {
+            run_in_front(&workspace, cx, "select 'wren' as bird");
+            click_selector(cx, "json-results");
+            assert!(cx.debug_bounds("json-result-pane").is_some());
+            if !json_has_keyboard {
+                let editor = query_tab(&workspace, cx, |tab, _, _| tab.editor.clone());
+                cx.update(|window, cx| editor.focus_handle(cx).focus(window, cx));
+                settle(cx);
+            }
+            cx.simulate_keystrokes("secondary-enter");
+            settle(cx);
+            assert!(matches!(
+                front_state(&workspace, cx),
+                QueryState::Complete { .. }
+            ));
+            assert!(cx.debug_bounds("json-result-pane").is_none());
+            assert!(cx.debug_bounds("json-results").is_some());
+            cx.simulate_keystrokes("secondary-k e");
+            settle(cx);
+            assert!(sidebar_has_keyboard(&workspace, cx));
+        }
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_batch_moving_on_leaves_an_earlier_result_in_json(cx: &mut TestAppContext) {
+    use crate::session::{Finished, Queue};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, "create table birds (name text);");
+        cx.executor().allow_parking();
+        run_in_front(&workspace, cx, "select 'wren' as bird");
+        // As `send_next_statement` leaves a reader parked on the first result:
+        // the queue's next statement runs into a spare grid, not that one.
+        let id = query_tab(&workspace, cx, |tab, _, _| tab.id);
+        workspace.update_in(cx, |workspace, window, cx| {
+            let session = &mut workspace.profile_mut().unwrap().session;
+            let tab = session.query_tab_mut(id).unwrap();
+            let first = tab.results.clone();
+            tab.queue = Some(Queue {
+                sql: "select 'wren' as bird; select 'tit' as bird".into(),
+                remaining: Vec::new(),
+                showing: 0,
+                done: vec![Finished {
+                    start: 0,
+                    sql: "select 'wren' as bird".into(),
+                    state: tab.query.clone(),
+                    grid: first,
+                }],
+                awaiting: true,
+                spare: Vec::new(),
+            });
+            tab.results = crate::result_grid::new_grid(window, cx);
+        });
+        settle(cx);
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.set_result_view(crate::session::ResultView::Json, window, cx)
+        });
+        settle(cx);
+        assert!(cx.debug_bounds("json-result-pane").is_some());
+
+        workspace.update(cx, |workspace, cx| {
+            workspace.execute_own("select 'tit' as bird".into(), Tab::Query(id), None, cx)
+        });
+        settle(cx);
+        assert!(cx.debug_bounds("json-result-pane").is_some());
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_hidden_json_editor_does_not_keep_the_keyboard(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, "create table birds (name text);");
+        cx.executor().allow_parking();
+        run_in_front(&workspace, cx, "select 'wren' as bird");
+        click_selector(cx, "json-results");
+        let json = query_tab(&workspace, cx, |tab, _, _| {
+            tab.result_views.json.as_ref().unwrap().editor.clone()
+        });
+        cx.update(|window, cx| json.focus_handle(cx).focus(window, cx));
+        settle(cx);
+        // A result that lands before the next frame: no frame sees the run,
+        // only a finished result in Table with the JSON editor still focused.
+        let id = query_tab(&workspace, cx, |tab, _, _| tab.id);
+        workspace.update(cx, |workspace, cx| {
+            let session = &mut workspace.profile_mut().unwrap().session;
+            let tab = session.query_tab_mut(id).unwrap();
+            tab.result_views.shown = crate::session::ResultView::Table;
+            cx.notify();
+        });
+        settle(cx);
+        assert!(cx.debug_bounds("json-result-pane").is_none());
+        cx.simulate_keystrokes("secondary-k e");
+        settle(cx);
+        assert!(sidebar_has_keyboard(&workspace, cx));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_chord_toggles_between_table_and_json(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, "create table birds (name text);");
+        cx.executor().allow_parking();
+        cx.simulate_keystrokes("secondary-shift-j");
+        settle(cx);
+        let notice = workspace.read_with(cx, |workspace, _| {
+            workspace.profile().unwrap().session.notice.clone()
+        });
+        assert_eq!(
+            notice.as_deref(),
+            Some("There is no result to show as JSON.")
+        );
+
+        run_in_front(&workspace, cx, "select 'wren' as bird");
+        // From the buffer, from the JSON editor it hands focus to, and back.
+        for json in [true, false] {
+            cx.simulate_keystrokes("secondary-shift-j");
+            settle(cx);
+            assert_eq!(cx.debug_bounds("json-result-pane").is_some(), json);
+        }
+        // The table took the keyboard back, so the window still answers.
+        cx.simulate_keystrokes("secondary-k e");
+        settle(cx);
+        assert!(sidebar_has_keyboard(&workspace, cx));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn explain_keeps_json_available_on_data(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.executor().allow_parking();
+        cx.simulate_input("select 'wren' as bird union all select 'tit' union all select 'kite'");
+        cx.simulate_keystrokes("secondary-shift-enter");
+        settle(cx);
+        click_selector(cx, "Data");
+        assert!(cx.debug_bounds("json-results").is_none());
+
+        cx.simulate_keystrokes("secondary-enter");
+        settle(cx);
+        let history = history_sql(&workspace, cx);
+        click_selector(cx, "json-results");
+
+        cx.simulate_keystrokes("secondary-shift-enter");
+        settle(cx);
+        assert!(query_tab(&workspace, cx, |tab, _, _| tab
+            .plan_shown()
+            .is_some()));
+        assert!(cx.debug_bounds("json-results").is_none());
+        click_selector(cx, "Data");
+        assert!(cx.debug_bounds("json-result-pane").is_some());
+        click_selector(cx, "table-results");
+        click_selector(cx, "json-results");
+        click_selector(cx, "copy-json-results");
+        let copied = cx.read_from_clipboard().unwrap().text().unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&copied).unwrap(),
+            serde_json::json!([{ "bird": "wren" }, { "bird": "tit" }, { "bird": "kite" }])
+        );
+        assert_eq!(history_sql(&workspace, cx), history);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn explain_keeps_the_row_limit_visible_on_json_data(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.executor().allow_parking();
+        let run = |cx: &mut VisualTestContext| {
+            cx.dispatch_action(crate::actions::RunQuery);
+            settle(cx);
+            click_selector(cx, "json-results");
+            assert!(cx.debug_bounds("json-result-pane").is_some());
+        };
+        let explain = |cx: &mut VisualTestContext| {
+            cx.dispatch_action(crate::actions::ExplainQuery {
+                mode: crate::db::ExplainMode::Plan,
+            });
+            settle(cx);
+        };
+        cx.simulate_input("select 'wren' as bird union all select 'tit' union all select 'kite'");
+        explain(cx);
+        click_selector(cx, "Data");
+        // Nothing fetched yet: no count to give.
+        assert!(cx.debug_bounds("json-row-limit").is_none());
+
+        run(cx);
+        // A complete run's footer gives its own count.
+        assert!(cx.debug_bounds("json-row-limit").is_none());
+        explain(cx);
+        assert!(cx.debug_bounds("json-row-limit").is_none());
+        click_selector(cx, "Data");
+        assert!(cx.debug_bounds("json-result-pane").is_some());
+        assert!(cx.debug_bounds("json-row-limit").is_none());
+
+        cx.dispatch_action(crate::actions::SetQueryLimit { rows: Some(2) });
+        run(cx);
+        assert!(cx.debug_bounds("json-row-limit").is_none());
+        explain(cx);
+        assert!(cx.debug_bounds("json-row-limit").is_none());
+        click_selector(cx, "Data");
+        assert!(cx.debug_bounds("json-result-pane").is_some());
+        assert!(cx.debug_bounds("json-row-limit").is_some());
+        click_selector(cx, "copy-json-results");
+        let copied = cx.read_from_clipboard().unwrap().text().unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&copied).unwrap(),
+            serde_json::json!([{ "bird": "wren" }, { "bird": "tit" }])
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn mongo_json_results_restore_only_fetched_data(cx: &mut TestAppContext) {
+    use crate::{
+        db::{Column, ExplainMode, QueryResult, Row},
+        result_grid::ResultGrid,
+        session::{Explained, Finished, OpenedObject, Queue, restored_state},
+    };
+
+    crate::IGNORE_ENVIRONMENT.set(true);
+    store::tests::with_home(|| {
+        let directory = store::dbdelve_directory().unwrap();
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(
+            directory.join("profiles.toml"),
+            r#"
+            [settings]
+            check_for_updates = false
+            [[profiles]]
+            id = "mongo"
+            name = "Mongo"
+            engine = "mongodb"
+            host = "localhost"
+            database = "catalog"
+            user = ""
+            "#,
+        )
+        .unwrap();
+        let (workspace, cx) = launch(cx);
+        // Bring the profile forward without connecting. The fixtures below are
+        // the grid and plan left by completion, before the normal disk save.
+        workspace.update(cx, |workspace, cx| {
+            workspace.active = workspace
+                .profiles
+                .iter()
+                .position(|profile| profile.id == "mongo");
+            cx.notify();
+        });
+        // Let the headless window mount the selected profile before changing
+        // what its results pane holds.
+        settle(cx);
+        let id = query_tab(&workspace, cx, |tab, _, _| tab.id);
+        let key = store::query_grid_key(id);
+        let columns = vec!["answer".into()];
+        let rows = vec![Row::new([Some("retained")]).unwrap()];
+        for (name, fetched, with_rows, explained, typed) in [
+            ("nonempty find and plan", true, true, true, false),
+            ("plan only", false, false, true, false),
+            ("empty find and plan", true, false, true, false),
+            ("typed explain", true, true, true, true),
+            ("empty find", true, false, false, false),
+        ] {
+            workspace.update(cx, |workspace, cx| {
+                let target = workspace.target();
+                let profile = workspace.profile_mut().unwrap();
+                let tab = profile.session.query_tab_mut(id).unwrap();
+                let grid = if fetched {
+                    let mut result = QueryResult {
+                        empty_document_rows: !with_rows,
+                        ..QueryResult::default()
+                    };
+                    if with_rows {
+                        result.columns = vec![Column {
+                            name: "answer".into(),
+                            data_type: Some("string".into()),
+                        }];
+                        result.rows = rows.clone();
+                    }
+                    ResultGrid::new(result, profile.mode).with_target(target)
+                } else {
+                    ResultGrid::empty()
+                };
+                tab.query = if explained && !typed {
+                    QueryState::Explained {
+                        mode: ExplainMode::Plan,
+                        elapsed: Default::default(),
+                        messages: Vec::new(),
+                    }
+                } else {
+                    restored_state(&grid.stored())
+                };
+                tab.plan = explained.then(|| {
+                    Explained::new(
+                        Engine::MongoDb,
+                        crate::explain::parse(&columns, &rows),
+                        ExplainMode::Plan,
+                        "db.books.find()".into(),
+                        typed,
+                        if typed { Vec::new() } else { columns.clone() },
+                        if typed { Vec::new() } else { rows.clone() },
+                    )
+                });
+                tab.showing_plan = explained;
+                tab.results
+                    .update(cx, |table, _| *table.delegate_mut() = grid);
+                workspace.persist_buffer(cx).unwrap();
+            });
+
+            let stored = store::read_grid("mongo", &key).expect(name);
+            assert_eq!(stored.empty_document_rows, fetched && !with_rows, "{name}");
+            for legacy in [false, true] {
+                if legacy {
+                    store::write_grid(
+                        "mongo",
+                        &key,
+                        &store::StoredGrid {
+                            empty_document_rows: false,
+                            ..stored.clone()
+                        },
+                    )
+                    .unwrap();
+                }
+                workspace.update_in(cx, |workspace, window, cx| {
+                    let session = &mut workspace.profile_mut().unwrap().session;
+                    let tab = session.query_tab_mut(id).unwrap();
+                    tab.query = QueryState::Idle;
+                    tab.hydrated = false;
+                    tab.plan = None;
+                    tab.showing_plan = false;
+                    tab.results
+                        .update(cx, |table, _| *table.delegate_mut() = ResultGrid::empty());
+                    workspace.hydrate_tab(Tab::Query(id), window, cx);
+
+                    let session = &workspace.profile().unwrap().session;
+                    let tab = session.active_query_tab().unwrap();
+                    assert_eq!(tab.plan_shown().is_some(), explained, "{name}");
+                    assert_eq!(tab.flips_to_plan(), explained && !typed, "{name}");
+                    let grid = tab.results.read(cx).delegate();
+                    let should_have_data = if legacy { with_rows } else { fetched };
+                    assert_eq!(
+                        grid.has_json_rows(),
+                        should_have_data,
+                        "{name} (legacy={legacy})"
+                    );
+                    if should_have_data {
+                        let json: serde_json::Value =
+                            serde_json::from_str(&grid.json_rows()).unwrap();
+                        let expected = if with_rows {
+                            serde_json::json!([{ "answer": "retained" }])
+                        } else {
+                            serde_json::json!([])
+                        };
+                        assert_eq!(json, expected, "{name}");
+                    }
+                    workspace.show_plan(false, cx);
+                    let session = &workspace.profile().unwrap().session;
+                    let json = crate::session::ResultView::Json;
+                    assert_eq!(
+                        session.offers(json, cx) && session.view_blocked(json, cx).is_none(),
+                        should_have_data && !typed,
+                        "{name} (legacy={legacy})"
+                    );
+                });
+            }
+        }
+
+        // Identical text can be a typed long or a literal subdocument.
+        for ambiguous in [true, false] {
+            workspace.update_in(cx, |workspace, window, cx| {
+                let target = workspace.target();
+                let tab = workspace
+                    .profile_mut()
+                    .unwrap()
+                    .session
+                    .query_tab_mut(id)
+                    .unwrap();
+                let grid = ResultGrid::new(
+                    QueryResult {
+                        columns: vec![Column {
+                            name: "answer".into(),
+                            data_type: Some("object".into()),
+                        }],
+                        rows: vec![Row::new([Some(r#"{"n":{"$numberLong":"7"}}"#)]).unwrap()],
+                        ambiguous_json: Some(ambiguous),
+                        ..QueryResult::default()
+                    },
+                    crate::sql::Mode::ReadOnly,
+                )
+                .with_target(target);
+                tab.query = restored_state(&grid.stored());
+                tab.results
+                    .update(cx, |table, _| *table.delegate_mut() = grid);
+                // The fixture bypasses the result-arrival path which
+                // normally invalidates the editor and results view.
+                window.refresh();
+                cx.notify();
+            });
+            settle(cx);
+            click_selector(cx, "json-results");
+            assert!(
+                cx.debug_bounds("json-result-pane").is_some(),
+                "the restored query opens JSON (ambiguous={ambiguous})"
+            );
+            assert_eq!(cx.debug_bounds("json-copy-warning").is_some(), ambiguous);
+            click_selector(cx, "table-results");
+        }
+
+        let keys = [
+            store::queued_grid_key(id, 0),
+            store::object_grid_key("catalog", "books", ""),
+        ];
+        let old: store::StoredGrid = serde_json::from_value(serde_json::json!({
+            "columns": ["answer"], "rows": [["retained"]], "total_rows": 1
+        }))
+        .unwrap();
+        for key in &keys {
+            store::write_grid("mongo", key, &old).unwrap();
+        }
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace
+                .open_object(
+                    OpenedObject::Relation {
+                        schema: "catalog".into(),
+                        name: "books".into(),
+                        kind: RelationKind::Table,
+                        filter: String::new(),
+                        filters: Vec::new(),
+                    },
+                    None,
+                    window,
+                    cx,
+                )
+                .unwrap();
+            let target = workspace.target();
+            let profile = workspace.profile_mut().unwrap();
+            let mode = profile.mode;
+            let empty_find = || {
+                ResultGrid::new(
+                    QueryResult {
+                        empty_document_rows: true,
+                        ..QueryResult::default()
+                    },
+                    mode,
+                )
+                .with_target(target)
+            };
+            let state = restored_state(&empty_find().stored());
+            let grid = crate::result_grid::new_grid(window, cx);
+            grid.update(cx, |table, _| *table.delegate_mut() = empty_find());
+            profile.session.query_tab_mut(id).unwrap().queue = Some(Queue {
+                sql: String::new(),
+                remaining: Vec::new(),
+                showing: 0,
+                done: vec![Finished {
+                    start: 0,
+                    sql: "db.books.find()".into(),
+                    state,
+                    grid,
+                }],
+                awaiting: false,
+                spare: Vec::new(),
+            });
+            let ObjectBody::Relation { query, results, .. } = &mut profile.session.objects[0].body
+            else {
+                panic!("the preview is open");
+            };
+            let grid = empty_find();
+            *query = restored_state(&grid.stored());
+            results.update(cx, |table, _| *table.delegate_mut() = grid);
+            workspace.persist_buffer(cx).unwrap();
+        });
+        for key in keys {
+            let stored = store::read_grid("mongo", &key).unwrap();
+            assert!(stored.empty_document_rows, "{key}");
+            assert_eq!(stored.total_rows, 0, "{key}");
+        }
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_command_without_rows_does_not_restore_the_preceding_read(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        cx.executor().allow_parking();
+        let read = "select * from birds";
+        run_in_front(&workspace, cx, read);
+        cx.simulate_keystrokes("secondary-shift-enter");
+        settle(cx);
+        let id = query_tab(&workspace, cx, |tab, _, _| {
+            assert!(tab.plan_shown().is_some());
+            assert_eq!(tab.last_query.as_deref(), Some(read));
+            tab.id
+        });
+        let key = store::query_grid_key(id);
+        workspace.read_with(cx, |workspace, cx| workspace.persist_buffer(cx).unwrap());
+        let explained = store::read_grid("e2e", &key).unwrap();
+        assert!(explained.plan.is_some());
+        assert_eq!(explained.last_query.as_deref(), Some(read));
+
+        workspace.update(cx, |workspace, cx| {
+            workspace.execute_sql("select nonexistent from birds".into(), Tab::Query(id), cx);
+        });
+        settle(cx);
+        query_tab(&workspace, cx, |tab, _, _| {
+            assert!(matches!(tab.query, QueryState::Failed(_)));
+            assert!(tab.last_query.is_none());
+        });
+
+        // The read again, so the command below starts from it rather than
+        // from the failure that already cleared it.
+        run_in_front(&workspace, cx, read);
+        query_tab(&workspace, cx, |tab, _, _| {
+            assert!(tab.plan.is_some());
+            assert_eq!(tab.last_query.as_deref(), Some(read));
+        });
+        workspace.read_with(cx, |workspace, cx| workspace.persist_buffer(cx).unwrap());
+        let reread = store::read_grid("e2e", &key).unwrap();
+        assert_eq!(reread.last_query.as_deref(), Some(read));
+
+        run_in_front(&workspace, cx, "update birds set name = 'tit' where id = 2");
+        query_tab(&workspace, cx, |tab, _, _| {
+            assert!(tab.plan.is_some());
+            assert!(tab.last_query.is_none());
+        });
+        workspace.read_with(cx, |workspace, cx| workspace.persist_buffer(cx).unwrap());
+        assert!(store::read_grid("e2e", &key).is_none());
+
+        // Older message-only snapshots could pair a retained plan and the
+        // previous read's SQL with a command that produced no data.
+        let mut legacy = explained;
+        legacy.columns.clear();
+        legacy.rows.clear();
+        legacy.total_rows = 0;
+        legacy.messages = vec!["Command completed".into()];
+        store::write_grid("e2e", &key, &legacy).unwrap();
+        workspace.update_in(cx, |workspace, window, cx| {
+            let tab = workspace
+                .profile_mut()
+                .unwrap()
+                .session
+                .query_tab_mut(id)
+                .unwrap();
+            tab.hydrated = false;
+            tab.query = QueryState::Idle;
+            workspace.hydrate_tab(Tab::Query(id), window, cx);
+        });
+        query_tab(&workspace, cx, |tab, _, cx| {
+            assert!(tab.plan_shown().is_some());
+            assert_eq!(tab.query.messages(), ["Command completed"]);
+            assert!(tab.last_query.is_none());
+            assert!(tab.snapshot_refresh(Engine::Sqlite, cx).is_none());
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn restored_transaction_messages_cannot_end_the_current_transaction(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        cx.executor().allow_parking();
+        run_in_front(&workspace, cx, "begin");
+        run_in_front(
+            &workspace,
+            cx,
+            "update birds set name = 'uncommitted' where id = 1",
+        );
+        assert!(in_transaction(&workspace, cx));
+        let id = query_tab(&workspace, cx, |tab, _, _| tab.id);
+        let key = store::queued_grid_key(id, 0);
+        let before = history_sql(&workspace, cx);
+        for statement in ["COMMIT", "ROLLBACK"] {
+            // PostgreSQL can leave only a warning for these commands.
+            let mut snapshot = crate::result_grid::ResultGrid::empty().stored();
+            snapshot.last_query = Some(statement.into());
+            snapshot.messages = vec!["there is no transaction in progress".into()];
+            store::write_grid("e2e", &key, &snapshot).unwrap();
+            workspace.update_in(cx, |workspace, window, cx| {
+                let session = &mut workspace.profile_mut().unwrap().session;
+                let tab = session.query_tab_mut(id).unwrap();
+                tab.query = QueryState::Idle;
+                tab.hydrated = false;
+                tab.queued_results = 1;
+                workspace.hydrate_tab(Tab::Query(id), window, cx);
+                let tab = workspace.profile().unwrap().session.query_tab(id).unwrap();
+                assert_eq!(tab.shown().0.messages(), snapshot.messages.as_slice());
+                assert!(tab.snapshot_refresh(Engine::Sqlite, cx).is_none());
+                workspace.ask_refresh_stale(cx);
+                workspace.refresh_stale(window, cx);
+            });
+            settle(cx);
+            assert_eq!(history_sql(&workspace, cx), before);
+            assert!(in_transaction(&workspace, cx), "{statement}");
+        }
+        run_in_front(&workspace, cx, "rollback");
+        assert!(!in_transaction(&workspace, cx));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn an_abandoned_batch_entry_does_not_restore_an_older_result(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        cx.executor().allow_parking();
+        cx.simulate_input("select 1; select 2");
+        cx.simulate_keystrokes("secondary-a secondary-enter");
+        settle(cx);
+        let id = query_tab(&workspace, cx, |tab, _, _| tab.id);
+        let key = store::queued_grid_key(id, 1);
+        workspace.read_with(cx, |workspace, cx| workspace.persist_buffer(cx).unwrap());
+        let stored = store::read_grid("e2e", &key).unwrap();
+        assert_eq!(
+            stored.last_query.as_deref().map(str::trim),
+            Some("select 2")
+        );
+
+        cx.simulate_keystrokes("secondary-a");
+        cx.simulate_input("select 3; select absent from birds");
+        cx.simulate_keystrokes("secondary-a secondary-enter");
+        settle(cx);
+        query_tab(&workspace, cx, |tab, _, _| {
+            assert!(matches!(
+                tab.queue.as_ref().unwrap().done[1].state,
+                QueryState::Failed(_)
+            ));
+        });
+        workspace.read_with(cx, |workspace, cx| workspace.persist_buffer(cx).unwrap());
+        assert!(store::read_grid("e2e", &key).is_none());
+        workspace.update_in(cx, |workspace, window, cx| {
+            let session = &mut workspace.profile_mut().unwrap().session;
+            let tab = session.query_tab_mut(id).unwrap();
+            tab.query = QueryState::Idle;
+            tab.hydrated = false;
+            tab.queued_results = 2;
+            workspace.hydrate_tab(Tab::Query(id), window, cx);
+        });
+        query_tab(&workspace, cx, |tab, _, _| {
+            let queue = tab.queue.as_ref().unwrap();
+            assert_eq!(queue.done.len(), 1);
+            assert!(queue.done[0].sql.starts_with("select 3"));
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn refreshing_a_restored_final_chip_updates_data_beside_the_plan(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        cx.executor().allow_parking();
+        let earlier = "select * from birds where id = 1";
+        let final_read = "select * from birds where id = 2";
+        cx.simulate_input(&format!("{earlier}; {final_read}"));
+        cx.simulate_keystrokes("secondary-a secondary-enter");
+        settle(cx);
+        let id = query_tab(&workspace, cx, |tab, _, _| tab.id);
+        let tab = Tab::Query(id);
+        workspace.update_in(cx, |workspace, window, cx| {
+            let editor = workspace
+                .profile()
+                .unwrap()
+                .session
+                .query_tab(id)
+                .unwrap()
+                .editor
+                .clone();
+            editor.update(cx, |editor, cx| editor.set_value(final_read, window, cx));
+        });
+        cx.dispatch_action(crate::actions::ExplainQuery {
+            mode: crate::db::ExplainMode::Plan,
+        });
+        settle(cx);
+        query_tab(&workspace, cx, |tab, _, _| {
+            assert!(tab.plan_shown().is_some())
+        });
+        workspace.read_with(cx, |workspace, cx| workspace.persist_buffer(cx).unwrap());
+        let key = store::query_grid_key(id);
+        let mut stored = store::read_grid("e2e", &key).unwrap();
+        assert_eq!(stored.queued_slot, Some(1));
+        let batch_save = stored.batch_save;
+        assert!(batch_save.is_some());
+        let queued_key = store::queued_grid_key(id, 1);
+        let mut queued = store::read_grid("e2e", &queued_key).unwrap();
+        assert_eq!(queued.batch_save, batch_save);
+        for slot in [None, Some(1)] {
+            stored.queued_slot = slot;
+            stored.batch_save = slot.and(batch_save);
+            queued.batch_save = stored.batch_save;
+            store::write_grid("e2e", &key, &stored).unwrap();
+            store::write_grid("e2e", &queued_key, &queued).unwrap();
+            workspace.update_in(cx, |workspace, window, cx| {
+                let query = workspace
+                    .profile_mut()
+                    .unwrap()
+                    .session
+                    .query_tab_mut(id)
+                    .unwrap();
+                query.query = QueryState::Idle;
+                query.hydrated = false;
+                query.queued_results = 2;
+                query.plan = None;
+                workspace.hydrate_tab(tab, window, cx);
+                workspace.show_queued_result(tab, 1, cx);
+                workspace.show_plan(false, cx);
+            });
+            query_tab(&workspace, cx, |tab, _, cx| {
+                let queue = tab.queue.as_ref().unwrap();
+                assert_ne!(queue.done[0].grid, tab.results);
+                assert_eq!(queue.done[1].grid, tab.results);
+                assert_eq!(
+                    tab.snapshot_refresh(Engine::Sqlite, cx),
+                    Some((None, final_read))
+                );
+            });
+        }
+        let before = history_sql(&workspace, cx);
+        workspace.update_in(cx, |workspace, window, cx| {
+            let profile = workspace.profile_mut().unwrap();
+            let query = profile.session.query_tab_mut(id).unwrap();
+            let previous = std::mem::replace(
+                &mut query.query,
+                QueryState::Running {
+                    started: std::time::Instant::now(),
+                    cancelling: None,
+                    cancel: CancelToken::default(),
+                },
+            );
+            workspace.ask_refresh_stale(cx);
+            workspace.refresh_stale(window, cx);
+            let profile = workspace.profile_mut().unwrap();
+            assert_eq!(
+                profile.session.notice.as_deref(),
+                Some("The statement was not run: this tab is already running.")
+            );
+            let query = profile.session.query_tab_mut(id).unwrap();
+            query.query = previous;
+
+            let earlier = query.queue.as_ref().unwrap().done[0].grid.clone();
+            earlier.update(cx, |table, _| {
+                let grid = table.delegate_mut();
+                grid.confirm_stale();
+                assert!(grid.set_pending(
+                    0,
+                    1,
+                    crate::result_grid::NewValue::Value("robin".into())
+                ));
+            });
+            workspace.ask_refresh_stale(cx);
+            workspace.refresh_stale(window, cx);
+            assert_eq!(
+                workspace.profile().unwrap().session.notice.as_deref(),
+                Some("The statement was not run: this tab has unapplied edits.")
+            );
+            earlier.update(cx, |table, _| {
+                let grid = table.delegate_mut();
+                assert!(grid.has_pending());
+                grid.discard_pending();
+            });
+        });
+        assert_eq!(history_sql(&workspace, cx), before);
+        behind_the_grid("update birds set name = 'finch' where id = 2");
+        workspace.update(cx, |workspace, cx| {
+            workspace.profile_mut().unwrap().behaviour.idle_timeout = Some(1);
+            workspace.mark_activity("e2e", cx);
+            workspace.arm_idle("e2e", cx);
+        });
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(60));
+        cx.run_until_parked();
+        let before = history_lines("e2e");
+        workspace.update_in(cx, |workspace, window, cx| {
+            let profile = workspace.profile_mut().unwrap();
+            assert!(matches!(profile.state, ProfileState::Idle));
+            profile.behaviour.idle_timeout = None;
+            workspace.ask_refresh_stale(cx);
+            workspace.refresh_stale(window, cx);
+            let profile = workspace.profile().unwrap();
+            assert!(matches!(profile.state, ProfileState::Connecting { .. }));
+            let parked = profile.session.refresh_on_connect.as_ref().unwrap();
+            assert_eq!(
+                (parked.query, parked.index, parked.sql.as_str()),
+                (id, None, final_read)
+            );
+        });
+        settle(cx);
+        assert_eq!(history_lines("e2e"), before + 2);
+        workspace.update(cx, |workspace, cx| workspace.show_plan(true, cx));
+        query_tab(&workspace, cx, |tab, _, _| {
+            assert!(tab.plan_shown().is_some())
+        });
+        workspace.update(cx, |workspace, cx| workspace.show_plan(false, cx));
+        query_tab(&workspace, cx, |tab, _, cx| {
+            assert_eq!(tab.switcher_selected(), Some(1));
+            assert_eq!(tab.shown().1.read(cx).delegate().cell(0, 1), Some("finch"));
+            let earlier = &tab.queue.as_ref().unwrap().done[0].grid;
+            assert!(earlier.read(cx).delegate().captured().is_some());
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn an_older_primary_snapshot_does_not_share_a_new_batch_chip(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        cx.executor().allow_parking();
+        cx.simulate_input("select 1; select * from birds where id = 2");
+        cx.simulate_keystrokes("secondary-a secondary-enter");
+        settle(cx);
+        let id = query_tab(&workspace, cx, |tab, _, _| tab.id);
+        let key = store::query_grid_key(id);
+        let queued_key = store::queued_grid_key(id, 1);
+        workspace.read_with(cx, |workspace, cx| workspace.persist_buffer(cx).unwrap());
+        let primary = store::read_grid("e2e", &key).unwrap();
+        assert_eq!(primary.queued_slot, Some(1));
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            let tab = workspace
+                .profile_mut()
+                .unwrap()
+                .session
+                .query_tab_mut(id)
+                .unwrap();
+            // The replacement batch already landed two results. Its third
+            // statement is in the primary slot, so the old file stays.
+            tab.results = crate::result_grid::new_grid(window, cx);
+            tab.query = QueryState::Running {
+                started: std::time::Instant::now(),
+                cancelling: None,
+                cancel: CancelToken::default(),
+            };
+            tab.queue.as_mut().unwrap().awaiting = true;
+            workspace.persist_buffer(cx).unwrap();
+        });
+        assert_eq!(store::read_grid("e2e", &key).unwrap(), primary);
+        let replaced = store::read_grid("e2e", &queued_key).unwrap();
+        assert_eq!(replaced.last_query, primary.last_query);
+        assert_eq!(replaced.rows, primary.rows);
+        assert_ne!(replaced.batch_save, primary.batch_save);
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            let tab = workspace
+                .profile_mut()
+                .unwrap()
+                .session
+                .query_tab_mut(id)
+                .unwrap();
+            tab.query = QueryState::Idle;
+            tab.hydrated = false;
+            tab.queued_results = 2;
+            workspace.hydrate_tab(Tab::Query(id), window, cx);
+        });
+        query_tab(&workspace, cx, |tab, _, cx| {
+            let chip = &tab.queue.as_ref().unwrap().done[1].grid;
+            assert_ne!(*chip, tab.results);
+            assert_eq!(chip.read(cx).delegate().cell(0, 1), Some("tit"));
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_failed_refresh_keeps_the_saved_result_for_its_chip(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        cx.executor().allow_parking();
+        cx.simulate_input("select * from birds where id = 1; select * from birds where id = 2");
+        cx.simulate_keystrokes("secondary-a secondary-enter");
+        settle(cx);
+        let id = query_tab(&workspace, cx, |tab, _, _| tab.id);
+        let primary_key = store::query_grid_key(id);
+        workspace.read_with(cx, |workspace, cx| workspace.persist_buffer(cx).unwrap());
+        let first_key = store::queued_grid_key(id, 0);
+        let second_key = store::queued_grid_key(id, 1);
+        let mut first = store::read_grid("e2e", &first_key).unwrap();
+        let mut second = store::read_grid("e2e", &second_key).unwrap();
+        let mut primary = store::read_grid("e2e", &primary_key).unwrap();
+        // A message-free command at the start leaves no snapshot of its own.
+        first.captured = 1_700_000_000;
+        second.captured = first.captured;
+        primary.captured = second.captured;
+        primary.queued_slot = Some(2);
+        store::write_grid("e2e", &store::queued_grid_key(id, 2), &second).unwrap();
+        store::write_grid("e2e", &second_key, &first).unwrap();
+        store::remove_grid("e2e", &first_key).unwrap();
+        store::write_grid("e2e", &primary_key, &primary).unwrap();
+        workspace.update_in(cx, |workspace, window, cx| {
+            let session = &mut workspace.profile_mut().unwrap().session;
+            let tab = session.query_tab_mut(id).unwrap();
+            tab.query = QueryState::Idle;
+            tab.hydrated = false;
+            tab.queued_results = 3;
+            workspace.hydrate_tab(Tab::Query(id), window, cx);
+        });
+
+        let assert_saved = || {
+            let saved_primary = store::read_grid("e2e", &primary_key).unwrap();
+            assert_eq!(saved_primary.queued_slot, Some(1));
+            assert_eq!(saved_primary.last_query, primary.last_query);
+            assert_eq!(saved_primary.captured, primary.captured);
+            assert_eq!(saved_primary.rows, primary.rows);
+            for (key, original) in [(&first_key, &first), (&second_key, &second)] {
+                let saved = store::read_grid("e2e", key).unwrap();
+                assert_eq!(saved.last_query, original.last_query);
+                assert_eq!(saved.captured, original.captured);
+                assert_eq!(saved.rows, original.rows);
+                assert_eq!(saved.batch_save, saved_primary.batch_save);
+            }
+        };
+
+        let before = history_lines("e2e");
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.close_sessions(workspace.active.unwrap());
+            workspace.profile_mut().unwrap().behaviour.startup_script =
+                "SELECT * FROM absent_at_connect".into();
+            workspace.show_queued_result(Tab::Query(id), 0, cx);
+            workspace.ask_refresh_stale(cx);
+            workspace.refresh_stale(window, cx);
+        });
+        settle(cx);
+        workspace.read_with(cx, |workspace, cx| {
+            let profile = workspace.profile().unwrap();
+            assert!(matches!(profile.state, ProfileState::Failed(_)));
+            assert!(profile.session.refresh_on_connect.is_none());
+            let query = profile.session.query_tab(id).unwrap();
+            assert!(matches!(query.shown().0, QueryState::Complete { .. }));
+            assert_eq!(query.shown().1.read(cx).delegate().cell(0, 1), Some("wren"));
+        });
+        assert_eq!(history_lines("e2e"), before);
+        workspace.read_with(cx, |workspace, cx| workspace.persist_buffer(cx).unwrap());
+        assert_saved();
+        workspace.update(cx, |workspace, _| {
+            workspace
+                .profile_mut()
+                .unwrap()
+                .behaviour
+                .startup_script
+                .clear();
+        });
+
+        let active = workspace.update_in(cx, |workspace, window, cx| {
+            workspace.close_sessions(workspace.active.unwrap());
+            workspace.ask_refresh_stale(cx);
+            workspace.refresh_stale(window, cx);
+            workspace.active.take()
+        });
+        settle(cx);
+        workspace.update(cx, |workspace, cx| {
+            workspace.active = active;
+            cx.notify();
+        });
+        assert_eq!(history_lines("e2e"), before);
+        assert_eq!(
+            shown_notice(&workspace, cx).as_deref(),
+            Some("Refresh cancelled because the profile is no longer active.")
+        );
+        assert_saved();
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.close_sessions(workspace.active.unwrap());
+            workspace.ask_refresh_stale(cx);
+            workspace.refresh_stale(window, cx);
+            let query = workspace.profile().unwrap().session.query_tab(id).unwrap();
+            query.shown().1.update(cx, |table, _| {
+                let grid = table.delegate_mut();
+                grid.confirm_stale();
+                assert!(grid.set_pending(
+                    0,
+                    1,
+                    crate::result_grid::NewValue::Value("robin".into())
+                ));
+            });
+        });
+        settle(cx);
+        assert_eq!(history_lines("e2e"), before);
+        workspace.update(cx, |workspace, cx| {
+            let profile = workspace.profile().unwrap();
+            assert!(matches!(profile.state, ProfileState::Connected(_)));
+            assert!(profile.session.refresh_on_connect.is_none());
+            let query = profile.session.query_tab(id).unwrap();
+            query.shown().1.update(cx, |table, _| {
+                assert!(table.delegate().has_pending());
+                table.delegate_mut().discard_pending();
+            });
+        });
+
+        behind_the_grid("drop table birds");
+        for (index, name) in [(0, "wren"), (1, "tit")] {
+            if index == 0 {
+                workspace.update(cx, |workspace, _| {
+                    workspace.close_sessions(workspace.active.unwrap());
+                });
+            }
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.show_queued_result(Tab::Query(id), index, cx);
+                workspace.ask_refresh_stale(cx);
+                workspace.refresh_stale(window, cx);
+                let profile = workspace.profile().unwrap();
+                if index == 0 {
+                    let parked = profile.session.refresh_on_connect.as_ref().unwrap();
+                    assert_eq!((parked.query, parked.index), (id, Some(0)));
+                    workspace.show_queued_result(Tab::Query(id), 1, cx);
+                } else {
+                    let tab = profile.session.query_tab(id).unwrap();
+                    assert!(matches!(tab.shown().0, QueryState::Running { .. }));
+                }
+                workspace.persist_buffer(cx).unwrap();
+            });
+            assert_saved();
+            settle(cx);
+            workspace.update(cx, |workspace, cx| {
+                workspace.show_queued_result(Tab::Query(id), index, cx);
+            });
+            query_tab(&workspace, cx, |tab, _, cx| {
+                let (state, grid) = tab.shown();
+                assert!(matches!(state, QueryState::Failed(_)));
+                assert_eq!(grid.read(cx).delegate().cell(0, 1), Some(name));
+            });
+            workspace.read_with(cx, |workspace, cx| workspace.persist_buffer(cx).unwrap());
+            assert_saved();
+        }
+        workspace.update_in(cx, |workspace, window, cx| {
+            let session = &mut workspace.profile_mut().unwrap().session;
+            let tab = session.query_tab_mut(id).unwrap();
+            tab.query = QueryState::Idle;
+            tab.hydrated = false;
+            tab.queued_results = tab.stored(true).queued_results;
+            workspace.hydrate_tab(Tab::Query(id), window, cx);
+        });
+        query_tab(&workspace, cx, |tab, _, cx| {
+            let queue = tab.queue.as_ref().unwrap();
+            assert_eq!(queue.done.len(), 2);
+            assert_ne!(queue.done[0].grid, tab.results);
+            assert_eq!(queue.done[1].grid, tab.results);
+            for (finished, (name, original)) in
+                queue.done.iter().zip([("wren", &first), ("tit", &second)])
+            {
+                let grid = finished.grid.read(cx).delegate();
+                assert_eq!(grid.cell(0, 1), Some(name));
+                assert_eq!(grid.captured(), Some(original.captured));
+                assert_eq!(Some(&finished.sql), original.last_query.as_ref());
+            }
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+#[ignore = "requires the repository development database configured through dbdelve_MONGO_URL"]
+fn live_empty_mongo_results_refresh_the_statement_that_produced_them(cx: &mut TestAppContext) {
+    let url = std::env::var("dbdelve_MONGO_URL").expect("dbdelve_MONGO_URL is required");
+    let config = ConnectionConfig::from_url(&url).unwrap();
+    let connection = crate::db::Connection::open(config).unwrap();
+    crate::IGNORE_ENVIRONMENT.set(true);
+    store::tests::with_home(|| {
+        let directory = store::dbdelve_directory().unwrap();
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(
+            directory.join("profiles.toml"),
+            r#"
+            [settings]
+            check_for_updates = false
+            [[profiles]]
+            id = "mongo"
+            name = "Mongo"
+            engine = "mongodb"
+            host = ""
+            database = ""
+            user = ""
+            mode = "read-only"
+            "#,
+        )
+        .unwrap();
+        let (workspace, cx) = launch(cx);
+        cx.executor().allow_parking();
+        workspace.update(cx, |workspace, cx| {
+            workspace.active = workspace
+                .profiles
+                .iter()
+                .position(|profile| profile.id == "mongo");
+            workspace.profile_mut().unwrap().state = ProfileState::Connected(Box::new(connection));
+            cx.notify();
+        });
+        settle(cx);
+        let id = query_tab(&workspace, cx, |tab, _, _| tab.id);
+        let key = store::query_grid_key(id);
+        let restore = |cx: &mut VisualTestContext, queued_results| {
+            workspace.update_in(cx, |workspace, window, cx| {
+                let tab = workspace
+                    .profile_mut()
+                    .unwrap()
+                    .session
+                    .query_tab_mut(id)
+                    .unwrap();
+                tab.query = QueryState::Idle;
+                tab.hydrated = false;
+                tab.last_query = None;
+                tab.queue = None;
+                tab.queued_results = queued_results;
+                workspace.hydrate_tab(Tab::Query(id), window, cx);
+                cx.notify();
+            });
+            settle(cx);
+        };
+        let confirm_refresh = |cx: &mut VisualTestContext| {
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.ask_refresh_stale(cx);
+                workspace.refresh_stale(window, cx);
+            });
+            settle(cx);
+        };
+        let refresh = |cx: &mut VisualTestContext| {
+            confirm_refresh(cx);
+            query_tab(&workspace, cx, |tab, _, cx| {
+                let (state, grid) = tab.shown();
+                match state {
+                    QueryState::Complete { rows, .. } => assert_eq!(*rows, 0),
+                    QueryState::Failed(error) => panic!("refresh failed: {error}"),
+                    _ => panic!("refresh never completed"),
+                }
+                assert!(grid.read(cx).delegate().captured().is_none());
+            });
+        };
+
+        // Selectors match nothing on the seeded development database, and
+        // the test's statements only read it.
+        let nonempty = "db.getCollectionNames()";
+        let empty = "db.dbdelve_refresh.find({ _id: { $in: [] } })";
+        let distinct = "db.dbdelve_refresh.distinct('_id', { _id: { $in: [] } })";
+        let count = "db.dbdelve_refresh.countDocuments()";
+        for (previous, statement) in [
+            (None, empty),
+            (Some(nonempty), empty),
+            (Some(nonempty), distinct),
+        ] {
+            if let Some(previous) = previous {
+                run_in_front(&workspace, cx, previous);
+                query_tab(&workspace, cx, |tab, _, cx| {
+                    assert!(tab.results.read(cx).delegate().fetched_rows() > 0);
+                });
+            }
+            workspace.update(cx, |workspace, cx| {
+                workspace
+                    .profile_mut()
+                    .unwrap()
+                    .session
+                    .query_tab_mut(id)
+                    .unwrap()
+                    .results_hidden = true;
+                cx.notify();
+            });
+            run_in_front(&workspace, cx, statement);
+            assert!(!query_tab(&workspace, cx, |tab, _, _| tab.results_hidden));
+            workspace.read_with(cx, |workspace, cx| workspace.persist_buffer(cx).unwrap());
+            let stored = store::read_grid("mongo", &key).unwrap();
+            assert_eq!(stored.last_query.as_deref(), Some(statement));
+            assert!(stored.empty_document_rows);
+            restore(cx, 0);
+            refresh(cx);
+            assert_eq!(
+                history_sql(&workspace, cx).first().map(String::as_str),
+                Some(statement)
+            );
+        }
+
+        // A snapshot written before columnless results had provenance may
+        // name an earlier run. A later save must not make that source valid.
+        let mut old = store::read_grid("mongo", &key).unwrap();
+        old.empty_document_rows = false;
+        old.last_query = Some(nonempty.into());
+        store::write_grid("mongo", &key, &old).unwrap();
+        restore(cx, 0);
+        assert!(query_tab(&workspace, cx, |tab, _, _| tab
+            .last_query
+            .is_none()));
+
+        for selection in [
+            format!("{nonempty};\n{empty}"),
+            format!("{nonempty};\n{empty};\n{count}"),
+        ] {
+            workspace.update_in(cx, |workspace, window, cx| {
+                let editor = workspace
+                    .profile()
+                    .unwrap()
+                    .session
+                    .active_query_tab()
+                    .unwrap()
+                    .editor
+                    .clone();
+                editor.update(cx, |input, cx| {
+                    input.set_value(&selection, window, cx);
+                    input.focus(window, cx);
+                });
+            });
+            cx.simulate_keystrokes("secondary-a secondary-enter");
+            settle(cx);
+            let (count, last) = query_tab(&workspace, cx, |tab, _, _| {
+                let queue = tab.queue.as_ref().unwrap();
+                assert!(
+                    queue
+                        .done
+                        .iter()
+                        .all(|entry| matches!(entry.state, QueryState::Complete { .. }))
+                );
+                (queue.done.len(), queue.done.last().unwrap().sql.clone())
+            });
+            assert_eq!(
+                query_tab(&workspace, cx, |tab, _, _| tab.last_query.clone()),
+                Some(last)
+            );
+            workspace.read_with(cx, |workspace, cx| workspace.persist_buffer(cx).unwrap());
+            restore(cx, count);
+            workspace.update(cx, |workspace, cx| {
+                workspace.show_queued_result(Tab::Query(id), 1, cx)
+            });
+            settle(cx);
+            if count == 3 {
+                let connected = workspace.update(cx, |workspace, _| {
+                    std::mem::replace(
+                        &mut workspace.profile_mut().unwrap().state,
+                        ProfileState::Idle,
+                    )
+                });
+                confirm_refresh(cx);
+                query_tab(&workspace, cx, |tab, _, cx| {
+                    assert!(matches!(tab.query, QueryState::Complete { rows: 1, .. }));
+                    assert!(tab.shown().1.read(cx).delegate().captured().is_some());
+                });
+                workspace.update(cx, |workspace, _| {
+                    workspace.profile_mut().unwrap().state = connected;
+                });
+            }
+            refresh(cx);
+            assert!(history_sql(&workspace, cx)[0].starts_with(empty));
+            assert_eq!(
+                query_tab(&workspace, cx, |tab, _, _| tab.switcher_selected()),
+                Some(1)
+            );
+        }
+
+        run_in_front(&workspace, cx, "db.dbdelve_refresh.find().explain()");
+        query_tab(&workspace, cx, |tab, _, _| {
+            assert!(tab.plan_shown().is_some());
+            assert!(tab.last_query.is_none());
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn opening_json_stages_and_leaves_the_row_panels_edit(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, THREE_BIRDS);
+        let id = open_own_table(&workspace, cx, "birds");
+        let grid = relation_grid(&workspace, cx, id);
+        let editing = |cx: &mut VisualTestContext| {
+            workspace.update(cx, |workspace, _| {
+                workspace
+                    .active_row_panel()
+                    .is_some_and(|(_, editing, _)| *editing)
+            })
+        };
+        focus_grid(&grid, cx);
+        ring_on(&grid, cx, 0, 1);
+        settle(cx);
+        press(cx, "secondary-shift-e");
+        assert!(editing(cx));
+
+        // What Edit holds is staged on the way, and a staged edit keeps JSON
+        // shut.
+        let input = workspace.read_with(cx, |workspace, _| {
+            let inputs = workspace.row_panel.inputs.as_ref().expect("Edit mode");
+            inputs.fields[1].as_ref().expect("an input").input.clone()
+        });
+        cx.update(|window, cx| {
+            input.update(cx, |input, cx| input.set_value("robin", window, cx));
+        });
+        settle(cx);
+        click_selector(cx, "json-results");
+        assert!(cx.debug_bounds("json-result-pane").is_none());
+        assert_eq!(pending_of(&grid, cx), 1);
+        assert_eq!(
+            shown_notice(&workspace, cx).as_deref(),
+            Some("Finish editing to show the result as JSON")
+        );
+
+        focus_grid(&grid, cx);
+        cx.dispatch_action(crate::actions::DiscardEdits);
+        settle(cx);
+        assert!(editing(cx));
+        click_selector(cx, "json-results");
+        assert!(cx.debug_bounds("json-result-pane").is_some());
+        assert!(!editing(cx), "JSON leaves Edit");
+        press(cx, "secondary-shift-e");
+        assert!(cx.debug_bounds("json-result-pane").is_some());
+        assert!(!editing(cx));
+        assert_eq!(
+            shown_notice(&workspace, cx).as_deref(),
+            Some("Switch to Table to edit a row.")
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn json_preview_keeps_edits_in_the_table(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, THREE_BIRDS);
+        let id = open_own_table(&workspace, cx, "birds");
+        let grid = relation_grid(&workspace, cx, id);
+        let history = history_sql(&workspace, cx);
+        stage(
+            &grid,
+            cx,
+            0,
+            1,
+            crate::result_grid::NewValue::Value("robin".into()),
+        );
+        settle(cx);
+        click_selector(cx, "json-results");
+        assert!(cx.debug_bounds("json-result-pane").is_none());
+        assert_eq!(pending_of(&grid, cx), 1);
+
+        focus_grid(&grid, cx);
+        cx.dispatch_action(crate::actions::DiscardEdits);
+        settle(cx);
+        click_selector(cx, "json-results");
+        assert!(cx.debug_bounds("json-result-pane").is_some());
+        let json_focused = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                workspace
+                    .read(cx)
+                    .profile()
+                    .unwrap()
+                    .session
+                    .json_results()
+                    .unwrap()
+                    .editor
+                    .focus_handle(cx)
+                    .is_focused(window)
+            })
+        };
+        assert!(json_focused(cx));
+        cx.simulate_keystrokes("secondary-k r");
+        settle(cx);
+        assert!(json_focused(cx));
+        click_selector(cx, "copy-json-results");
+        let text = cx.read_from_clipboard().unwrap().text().unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&text).unwrap(),
+            serde_json::json!([
+                {"id": 1, "name": "wren", "n": 1},
+                {"id": 2, "name": "tit", "n": 2},
+                {"id": 3, "name": "kite", "n": 3}
+            ])
+        );
+        new_row_directly(&workspace, cx);
+        assert!(workspace.read_with(cx, |workspace, _| {
+            workspace.profile().unwrap().session.insert_form.is_none()
+        }));
+        click_selector(cx, "table-results");
+        assert_eq!(history_sql(&workspace, cx), history);
+        assert_eq!(
+            on_disk("select name from birds where id = 1").as_deref(),
+            Some("wren")
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn json_preview_hides_and_refuses_row_imports(cx: &mut TestAppContext) {
+    use crate::actions::{ImportRows, MenuImportRowsFromClipboard};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, THREE_BIRDS);
+        open_own_table(&workspace, cx, "birds");
+        let offered = |cx: &mut VisualTestContext| {
+            let labels = palette_listing(&workspace, cx);
+            [
+                workspace.read_with(cx, |workspace, _| workspace.menu_imports_rows),
+                cx.debug_bounds("import-rows").is_some(),
+                labels
+                    .iter()
+                    .any(|label| label == "Import Rows into birds…"),
+                labels
+                    .iter()
+                    .any(|label| label == "Import Rows into birds from Clipboard…"),
+            ]
+        };
+        assert_eq!(offered(cx), [true; 4]);
+
+        click_selector(cx, "json-results");
+        assert_eq!(offered(cx), [false; 4]);
+        cx.dispatch_action(ImportRows);
+        settle(cx);
+        assert!(!cx.did_prompt_for_paths());
+        assert_eq!(
+            shown_notice(&workspace, cx).as_deref(),
+            Some("Switch to Table to import rows.")
+        );
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("name\nfinch\n".into()));
+        cx.dispatch_action(ImportRowsFromClipboard);
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), None);
+        assert_eq!(
+            shown_notice(&workspace, cx).as_deref(),
+            Some("Switch to Table to import rows.")
+        );
+        cx.dispatch_action(MenuImportRowsFromClipboard);
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), None);
+
+        click_selector(cx, "table-results");
+        assert_eq!(offered(cx), [true; 4]);
+        cx.dispatch_action(ImportRows);
+        assert!(cx.did_prompt_for_paths());
+        cx.simulate_path_prompt_response(|_| None);
+        settle(cx);
+        cx.dispatch_action(MenuImportRowsFromClipboard);
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("import-rows"));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn the_palette_offers_insert_only_in_table_view_even_without_rows(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, "create table birds (name text);");
+        open_own_table(&workspace, cx, "birds");
+        let insert = |cx: &mut VisualTestContext| {
+            palette_listing(&workspace, cx)
+                .iter()
+                .any(|label| label == "Insert…")
+        };
+        assert!(insert(cx));
+        click_selector(cx, "json-results");
+        assert!(!insert(cx));
+        click_selector(cx, "table-results");
+        assert!(insert(cx));
         quit(workspace, cx);
     });
 }
@@ -7671,6 +11201,7 @@ fn users_tab_on(
         schema: String::new(),
         name: crate::sidebar::USERS_AND_ROLES.into(),
         kind: None,
+        export_format: Default::default(),
         body: ObjectBody::Users {
             view,
             query: QueryState::Idle,
@@ -8895,7 +12426,7 @@ fn a_session_changed_behind_the_save_panel_is_not_asked_about_the_table(cx: &mut
         let mut export = |changed: bool, name: &str| {
             let path = directory.join(name);
             workspace.update(cx, |workspace, cx| {
-                workspace.export_results(crate::export::FileAs::Inserts, cx);
+                workspace.export_results(crate::export::ExportFormat::Inserts, cx);
             });
             settle(cx);
             if changed {
@@ -8944,8 +12475,7 @@ fn the_export_question_takes_the_keyboard_and_hands_it_back_when_dismissed(
 
         for (dismiss, typed) in [("escape", " "), ("tab tab enter", "x")] {
             workspace.update(cx, |workspace, cx| {
-                workspace
-                    .export_results(crate::export::FileAs::Rows(crate::export::Format::Csv), cx);
+                workspace.export_results(crate::export::ExportFormat::Csv, cx);
             });
             settle(cx);
             workspace.read_with(cx, |workspace, _| {
@@ -9116,6 +12646,7 @@ fn a_database_switch_closes_the_schema_export_and_waits_for_a_running_export(
         workspace.update(cx, |workspace, _| {
             workspace.profile_mut().unwrap().session.exporting = Some(crate::session::Exporting {
                 file: "schema.sql".into(),
+                format: crate::export::ExportFormat::Csv,
                 started: std::time::Instant::now(),
                 progress: Default::default(),
             });
@@ -9762,6 +13293,7 @@ fn an_odbc_profile_saves_and_restores_as_it_was(cx: &mut TestAppContext) {
                 statement_timeout: timeout,
                 ssm: None,
                 proxy: None,
+                kubernetes: None,
                 ssh,
             })
         };
@@ -9781,6 +13313,7 @@ fn an_odbc_profile_saves_and_restores_as_it_was(cx: &mut TestAppContext) {
                         identity_file: None,
                         run_as: None,
                         passphrase: String::new(),
+                        password: String::new(),
                     })
                 ),
             ]
@@ -10200,6 +13733,229 @@ fn form_error(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Opti
         let form = workspace.read(cx).form.as_ref().unwrap();
         form.config(cx).err()
     })
+}
+
+/// A pasted URL that asks for AWS IAM selects it, since the picker reads the
+/// Options field. While it is selected the form sends neither user nor
+/// password, and keeps both for the switch back.
+#[gpui::test]
+fn aws_iam_is_read_from_the_options_and_hides_the_login_it_replaces(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        cx.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.new_connection_in(None, window, cx);
+            });
+        });
+        settle(cx);
+        set_form_value(
+            &workspace,
+            cx,
+            |form| &form.url,
+            "mongodb+srv://cluster.example.net/?authSource=%24external\
+             &authMechanism=MONGODB-AWS&retryWrites=true",
+        );
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.fill_from_url(window, cx)
+        });
+        settle(cx);
+        let mongo = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| {
+                let form = workspace.read(cx).form.as_ref().unwrap();
+                match form.config(cx).unwrap().1 {
+                    ConnectionConfig::MongoDb(mongo) => (form.uses_aws_iam(cx), mongo),
+                    other => panic!("{other:?}"),
+                }
+            })
+        };
+
+        set_form_value(&workspace, cx, |form| &form.user, "ada");
+        set_form_value(&workspace, cx, |form| &form.password, "stale");
+        set_form_value(&workspace, cx, |form| &form.aws_profile, "sso/Developer");
+        set_form_value(&workspace, cx, |form| &form.aws_region, "eu-west-3");
+        let (aws_iam, config) = mongo(cx);
+        assert!(aws_iam && config.srv);
+        assert_eq!(
+            (config.server.user.as_str(), config.server.password.as_str()),
+            ("", "")
+        );
+        assert_eq!(
+            (config.aws_profile.as_str(), config.aws_region.as_str()),
+            ("sso/Developer", "eu-west-3")
+        );
+
+        // A profile picked from the menu is an identity the last test never
+        // tried, so its result goes.
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.form.as_mut().unwrap().test = Some(ConnectionTest::Passed(None));
+            workspace.pick_aws_profile("other".into(), window, cx);
+            let form = workspace.form.as_ref().unwrap();
+            assert!(form.test.is_none());
+            assert_eq!(form.aws_profile.read(cx).value(), "other");
+        });
+
+        // Focus sent to Password, as leaving a tunnel sends it, lands on a
+        // field that is drawn: Password is not, and nothing focused is no
+        // keyboard at all.
+        workspace.update(cx, |workspace, cx| {
+            let form = workspace.form.as_mut().unwrap();
+            form.needs_focus = Some(form.password.clone());
+            cx.notify();
+        });
+        settle(cx);
+        cx.update(|window, cx| {
+            let form = workspace.read(cx).form.as_ref().unwrap();
+            assert!(form.aws_profile.focus_handle(cx).is_focused(window));
+        });
+
+        let options = crate::db::with_aws_iam(&config.options, false);
+        assert_eq!(options, "retryWrites=true");
+        set_form_value(&workspace, cx, |form| &form.options, &options);
+        let (aws_iam, config) = mongo(cx);
+        assert!(!aws_iam);
+        assert_eq!(
+            (config.server.user.as_str(), config.server.password.as_str()),
+            ("ada", "stale")
+        );
+        assert_eq!(
+            (config.aws_profile.as_str(), config.aws_region.as_str()),
+            ("", "")
+        );
+
+        // The picker itself: it puts back the mechanism and source it
+        // replaced, and moves Encryption off a default that checks no
+        // certificate, but not off a mode that was picked.
+        set_form_value(
+            &workspace,
+            cx,
+            |form| &form.options,
+            "authSource=admin&authMechanism=SCRAM-SHA-256",
+        );
+        let picked = |aws_iam: bool, cx: &mut VisualTestContext| {
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.pick_authentication(aws_iam, window, cx);
+                let form = workspace.form.as_ref().unwrap();
+                (form.options.read(cx).value().to_string(), form.sslmode)
+            })
+        };
+        workspace.update(cx, |workspace, _| {
+            workspace
+                .form
+                .as_mut()
+                .unwrap()
+                .set_sslmode(crate::db::SslMode::Prefer);
+        });
+        let aws = "authMechanism=MONGODB-AWS&authSource=%24external".to_string();
+        assert_eq!(
+            picked(true, cx),
+            (aws.clone(), crate::db::SslMode::VerifyFull)
+        );
+        // Chosen again, which must not forget what to put back.
+        assert_eq!(picked(true, cx).0, aws);
+        // Back with the mode it moved off, which suited the other login.
+        assert_eq!(
+            picked(false, cx),
+            (
+                "authSource=admin&authMechanism=SCRAM-SHA-256".to_string(),
+                crate::db::SslMode::Prefer
+            )
+        );
+        // The same mode, once the user chose it, is theirs.
+        workspace.update(cx, |workspace, _| {
+            workspace.form.as_mut().unwrap().sslmode_picked = true;
+        });
+        assert_eq!(picked(true, cx), (aws.clone(), crate::db::SslMode::Prefer));
+        picked(false, cx);
+        workspace.update(cx, |workspace, _| {
+            workspace
+                .form
+                .as_mut()
+                .unwrap()
+                .set_sslmode(crate::db::SslMode::Require);
+        });
+        assert_eq!(picked(true, cx), (aws, crate::db::SslMode::Require));
+
+        // And with it off, the form refuses what the connect would.
+        workspace.update(cx, |workspace, cx| {
+            let form = workspace.form.as_mut().unwrap();
+            form.set_sslmode(crate::db::SslMode::Disable);
+            assert_eq!(
+                form.config(cx).err().as_deref(),
+                Some(crate::db::AWS_NEEDS_TLS)
+            );
+            form.set_sslmode(crate::db::SslMode::Require);
+        });
+
+        // Typed into Options, the mechanism moves Encryption as the picker
+        // does, and typing it away puts the mode back.
+        set_form_value(&workspace, cx, |form| &form.options, "");
+        let options = workspace.update(cx, |workspace, _| {
+            let form = workspace.form.as_mut().unwrap();
+            form.sslmode_picked = false;
+            form.sslmode_before_aws = None;
+            form.set_sslmode(crate::db::SslMode::Prefer);
+            form.options.clone()
+        });
+        cx.update(|window, cx| options.focus_handle(cx).focus(window, cx));
+        cx.simulate_input("authMechanism=MONGODB-AWS");
+        settle(cx);
+        let sslmode = |cx: &mut VisualTestContext| {
+            workspace.update(cx, |workspace, _| workspace.form.as_ref().unwrap().sslmode)
+        };
+        assert_eq!(sslmode(cx), crate::db::SslMode::VerifyFull);
+        cx.simulate_input("2");
+        settle(cx);
+        assert_eq!(sslmode(cx), crate::db::SslMode::Prefer);
+
+        // Another cluster's URL brings none of this one's identity with it.
+        workspace.update_in(cx, |workspace, window, cx| {
+            let form = workspace.form.as_mut().unwrap();
+            form.options_before_aws = Some("authSource=admin".into());
+            form.sslmode_before_aws = Some(crate::db::SslMode::Prefer);
+            let region = form.aws_region.clone();
+            region.update(cx, |input, cx| input.set_value("eu-west-3", window, cx));
+            workspace.fill_from_url(window, cx)
+        });
+        settle(cx);
+        cx.update(|_, cx| {
+            let form = workspace.read(cx).form.as_ref().unwrap();
+            assert_eq!(form.options_before_aws, None);
+            // Or leaving AWS IAM would undo the mode the URL asked for.
+            assert_eq!(form.sslmode_before_aws, None);
+            assert_eq!(form.aws_profile.read(cx).value(), "");
+            assert_eq!(form.aws_region.read(cx).value(), "");
+        });
+
+        quit(workspace, cx);
+    });
+}
+
+/// The AWS profile and region survive the save a running app makes, which
+/// writes each profile from its live config rather than from what it read.
+#[gpui::test]
+fn a_saved_mongodb_profile_keeps_its_aws_profile_and_region(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_with_profiles(
+            cx,
+            "[[profiles]]\nid = 'atlas'\nname = 'Atlas'\nengine = 'mongodb'\n\
+             host = 'cluster.example.net'\ndatabase = ''\nuser = ''\nsrv = true\n\
+             options = 'authMechanism=MONGODB-AWS&authSource=%24external'\n\
+             aws_profile = 'company-sso/DeveloperAccess'\naws_region = 'eu-west-3'\n",
+        );
+        workspace.update(cx, |workspace, cx| workspace.remember_profiles(cx));
+        let file = store::dbdelve_directory().unwrap().join("profiles.toml");
+        let saved = std::fs::read_to_string(file).unwrap();
+        let aws: Vec<&str> = saved.lines().filter(|line| line.contains("aws_")).collect();
+        assert_eq!(
+            aws,
+            [
+                "aws_profile = \"company-sso/DeveloperAccess\"",
+                "aws_region = \"eu-west-3\""
+            ],
+            "{saved}"
+        );
+        quit(workspace, cx);
+    });
 }
 
 /// A new server form starts on the engine's own host, typed in and editable,
@@ -10919,6 +14675,2104 @@ fn the_driver_properties_row_is_drawn_only_where_the_engine_lists_some(cx: &mut 
 }
 
 #[gpui::test]
+fn an_upgraded_profile_file_loads_every_profile_hidden_and_saves_it_unchanged(
+    cx: &mut TestAppContext,
+) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_with_profiles(
+            cx,
+            &format!(
+                "{}{}",
+                sqlite_profile("first", "First", ""),
+                sqlite_profile("second", "Second", "")
+            ),
+        );
+        assert!(!agent_visible(&workspace, cx, "first"));
+        assert!(!agent_visible(&workspace, cx, "second"));
+        quit(workspace, cx);
+
+        let text =
+            std::fs::read_to_string(store::dbdelve_directory().unwrap().join("profiles.toml"))
+                .unwrap();
+        assert!(!text.contains("agent_visible"), "{text}");
+    });
+}
+
+#[gpui::test]
+fn making_a_profile_visible_needs_the_prompt_and_survives_a_save(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_with_profiles(
+            cx,
+            &format!(
+                "{}{}",
+                sqlite_profile("first", "First", ""),
+                sqlite_profile("second", "Second", "")
+            ),
+        );
+        let set = |workspace: &Entity<Workspace>, cx: &mut VisualTestContext, id: &str, on| {
+            workspace.update(cx, |workspace, cx| workspace.set_agent_visible(id, on, cx));
+        };
+
+        // No dialog open: asking changes nothing, in memory or on disk.
+        set(&workspace, cx, "first", true);
+        assert!(!agent_visible(&workspace, cx, "first"));
+        assert!(!saved_visible("first"));
+
+        // A dialog open for another profile grants nothing to this one, and
+        // is not used up by the refusal.
+        workspace.update(cx, |workspace, _| {
+            workspace.agent_visibility_prompt = Some("second".into());
+        });
+        set(&workspace, cx, "first", true);
+        assert!(!agent_visible(&workspace, cx, "first"));
+        workspace.read_with(cx, |workspace, _| {
+            assert_eq!(workspace.agent_visibility_prompt.as_deref(), Some("second"));
+        });
+
+        // A prompt for a profile that does not exist grants nothing at all.
+        set(&workspace, cx, "missing", true);
+        assert!(!saved_visible("second"));
+
+        // The prompt for this profile grants it, once, and the grant is saved.
+        set(&workspace, cx, "second", true);
+        assert!(agent_visible(&workspace, cx, "second"));
+        assert!(saved_visible("second"));
+        workspace.read_with(cx, |workspace, _| {
+            assert_eq!(workspace.agent_visibility_prompt, None);
+        });
+        set(&workspace, cx, "first", true);
+        assert!(!agent_visible(&workspace, cx, "first"));
+
+        // Hiding needs no prompt and lands at once.
+        set(&workspace, cx, "second", false);
+        assert!(!agent_visible(&workspace, cx, "second"));
+        assert!(!saved_visible("second"));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_mode_change_keeps_visibility_and_an_engine_change_hides(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) =
+            launch_with_profiles(cx, &sqlite_profile("dev", "Dev", "agent_visible = true"));
+        let index = workspace.update(cx, |workspace, cx| {
+            let index = workspace
+                .profiles
+                .iter()
+                .position(|profile| profile.id == "dev")
+                .expect("the saved profile is restored");
+            workspace.activate(index, cx);
+            index
+        });
+        cx.run_until_parked();
+        assert!(agent_visible(&workspace, cx, "dev"));
+
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_mode(crate::sql::Mode::Full, cx)
+        });
+        assert!(agent_visible(&workspace, cx, "dev"));
+
+        let save = |workspace: &Entity<Workspace>,
+                    cx: &mut VisualTestContext,
+                    name: &str,
+                    duckdb: bool| {
+            workspace.update_in(cx, |workspace, window, cx| {
+                let config = if duckdb {
+                    crate::db::ConnectionConfig::duckdb(
+                        store::dbdelve_directory()
+                            .unwrap()
+                            .join("never-created.duckdb")
+                            .display()
+                            .to_string(),
+                        0,
+                    )
+                } else {
+                    workspace.profiles[index].config.clone()
+                };
+                workspace.save_profile("dev", name.into(), config, None, window, cx);
+            });
+        };
+        let notice = |workspace: &Entity<Workspace>, cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, _| {
+                workspace
+                    .profile()
+                    .and_then(|profile| profile.session.notice.clone())
+            })
+        };
+
+        // A new name on the same engine is not a reason to hide anything.
+        save(&workspace, cx, "Renamed", false);
+        assert!(agent_visible(&workspace, cx, "dev"));
+        assert!(
+            !notice(&workspace, cx)
+                .unwrap_or_default()
+                .starts_with("Renamed is hidden from agents")
+        );
+        assert!(saved_visible("dev"));
+
+        // A new engine invalidates what the dialog stated, so it hides and says so.
+        save(&workspace, cx, "Dev", true);
+        assert!(!agent_visible(&workspace, cx, "dev"));
+        assert_eq!(
+            notice(&workspace, cx).as_deref(),
+            Some("Dev is hidden from agents because its engine changed.")
+        );
+        assert!(!saved_visible("dev"));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_profile_read_as_postgres_by_the_fallback_loads_hidden_and_is_saved_hidden(
+    cx: &mut TestAppContext,
+) {
+    store::tests::with_home(|| {
+        // `note__toml_private` sends the file through the plain decode, which
+        // reads an engine this build cannot open as Postgres. The key is not a
+        // field, so it is dropped and the launch save round-trips cleanly.
+        let profiles = format!(
+            "{}\
+             [[profiles]]\nid = \"gone\"\nname = \"Gone\"\nhost = \"h\"\ndatabase = \"d\"\n\
+             user = \"u\"\nengine = \"zz-unknown\"\nagent_visible = true\n\
+             note__toml_private = 1\n\n\
+             [[profiles]]\nid = \"odd\"\nname = \"Odd\"\nhost = \"h\"\ndatabase = \"d\"\n\
+             user = \"u\"\nengine = \"generic\"\nagent_visible = true\n\n\
+             {}",
+            sqlite_profile("kept", "Kept", "agent_visible = true"),
+            sqlite_profile("later", "Later", ""),
+        );
+        let (workspace, cx) = launch_with_profiles(cx, &profiles);
+
+        for id in ["gone", "odd"] {
+            workspace.read_with(cx, |workspace, _| {
+                let profile = workspace
+                    .profiles
+                    .iter()
+                    .find(|profile| profile.id == id)
+                    .expect("the profile was restored");
+                assert_eq!(profile.config.engine(), Engine::Postgres, "{id} fell back");
+                assert!(
+                    profile
+                        .session
+                        .notice
+                        .as_deref()
+                        .is_some_and(|notice| notice.contains("Reading it as Postgres.")),
+                    "{id} says it was read as Postgres"
+                );
+            });
+        }
+
+        assert!(
+            !agent_visible(&workspace, cx, "gone"),
+            "gone is hidden once read as Postgres"
+        );
+        assert!(!agent_visible(&workspace, cx, "odd"), "odd is hidden too");
+        assert!(agent_visible(&workspace, cx, "kept"));
+        assert!(!agent_visible(&workspace, cx, "later"));
+
+        // Straight after launch, with no action: the hide is on disk, and the
+        // profile after the narrowed ones was not lost to an early save.
+        assert!(!saved_visible("gone"), "gone is saved hidden");
+        assert!(!saved_visible("odd"), "odd is saved hidden");
+        assert!(saved_visible("kept"), "a readable profile keeps its grant");
+        let saved = store::peek_profiles(&[]).expect("profiles.toml reads back");
+        for id in ["kept", "gone", "odd", "later"] {
+            assert!(
+                saved.profiles.iter().any(|profile| profile.id == id),
+                "{id} survives the launch save"
+            );
+        }
+        workspace.read_with(cx, |workspace, _| {
+            assert!(
+                workspace.agent.visibility_choices.is_empty(),
+                "the launch save leaves no pending choice"
+            );
+        });
+
+        workspace.update(cx, |workspace, cx| workspace.remember_profiles(cx));
+        assert!(!agent_visible(&workspace, cx, "gone"));
+        assert!(!saved_visible("gone"), "a later save keeps the hide");
+
+        // Another window grants it afterwards; this window adopts, not undoes.
+        let mut list = store::peek_profiles(&[]).expect("profiles.toml reads back");
+        list.profiles
+            .iter_mut()
+            .find(|profile| profile.id == "gone")
+            .expect("the profile was saved")
+            .agent_visible = true;
+        store::save_profiles(&list).expect("the other window saves");
+        workspace.update(cx, |workspace, cx| workspace.remember_profiles(cx));
+        assert!(agent_visible(&workspace, cx, "gone"));
+        assert!(saved_visible("gone"), "the other window's grant survives");
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn an_unedited_save_keeps_visibility_and_a_new_host_hides(cx: &mut TestAppContext) {
+    use super::agent::AgentLookup;
+
+    store::tests::with_home(|| {
+        // Snowflake has a host and no password slot, so neither the save nor the
+        // reconnect reaches the keychain, and its connect fails on the missing
+        // key before it reaches the network.
+        let (workspace, cx) = launch_with_profiles(
+            cx,
+            "[[profiles]]\nid = \"warehouse\"\nname = \"Warehouse\"\n\
+             host = \"dev.example.invalid\"\ndatabase = \"ANALYTICS\"\nuser = \"TIM\"\n\
+             engine = \"snowflake\"\naccount = \"myorg-myaccount\"\n\
+             private_key = \"/no-such-dir/dbdelve-e2e.p8\"\nagent_visible = true\n",
+        );
+        let index = workspace.update(cx, |workspace, cx| {
+            let index = workspace
+                .profiles
+                .iter()
+                .position(|profile| profile.id == "warehouse")
+                .expect("the saved profile is restored");
+            workspace.activate(index, cx);
+            index
+        });
+        cx.run_until_parked();
+        assert!(agent_visible(&workspace, cx, "warehouse"));
+        let notice = |workspace: &Entity<Workspace>, cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, _| {
+                workspace
+                    .profile()
+                    .and_then(|profile| profile.session.notice.clone())
+            })
+        };
+
+        // The edit form submitted as it opened leaves the connection alone.
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.edit_profile(index, window, cx);
+            workspace.submit_connection(&SubmitConnection, window, cx);
+        });
+        workspace.read_with(cx, |workspace, _| assert!(workspace.form.is_none()));
+        assert!(agent_visible(&workspace, cx, "warehouse"));
+        assert!(saved_visible("warehouse"));
+        assert!(
+            !notice(&workspace, cx)
+                .unwrap_or_default()
+                .starts_with("Warehouse is hidden from agents")
+        );
+
+        // A new host alone points the consent at a server the owner did not name.
+        workspace.update_in(cx, |workspace, window, cx| {
+            let mut config = workspace.profiles[index].config.clone();
+            if let ConnectionConfig::Snowflake(account) = &mut config {
+                account.host = Some("prod.example.invalid".into());
+            }
+            workspace.save_profile("warehouse", "Warehouse".into(), config, None, window, cx);
+        });
+        assert!(!agent_visible(&workspace, cx, "warehouse"));
+        assert!(!saved_visible("warehouse"));
+        workspace.read_with(cx, |workspace, _| {
+            assert!(matches!(
+                workspace.agent_profile("Warehouse"),
+                Err(AgentLookup::NotAvailable)
+            ));
+        });
+        assert_eq!(
+            notice(&workspace, cx).as_deref(),
+            Some("Warehouse is hidden from agents because its connection changed.")
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_hidden_profile_and_a_missing_one_answer_byte_for_byte_the_same(cx: &mut TestAppContext) {
+    use super::agent::AgentLookup;
+
+    store::tests::with_home(|| {
+        let visible = "agent_visible = true";
+        let (workspace, cx) = launch_with_profiles(
+            cx,
+            &[
+                sqlite_profile("prod-hidden", "Prod", ""),
+                sqlite_profile("prod", "Prod", visible),
+                sqlite_profile("secret", "Secret", ""),
+                sqlite_profile("staging", "Staging", visible),
+                sqlite_profile("twin-1", "Twin", visible),
+                sqlite_profile("twin-2", "Twin", visible),
+                sqlite_profile("cafe", "Caf\u{e9}", visible),
+                // An engine this build cannot open is held back from the
+                // profile list, whatever it says about itself.
+                "[[profiles]]\nid = \"legacy\"\nname = \"Legacy\"\nhost = \"\"\ndatabase = \"\"\n\
+                 user = \"\"\nengine = \"plugin:odbc\"\nagent_visible = true\n"
+                    .to_string(),
+            ]
+            .concat(),
+        );
+        workspace.read_with(cx, |workspace, _| {
+            assert!(
+                workspace
+                    .profiles
+                    .iter()
+                    .all(|profile| profile.id != "legacy"),
+                "a profile this build cannot open is not in the list"
+            );
+
+            let unanswered = [
+                "Secret",
+                "Missing",
+                "secret",
+                "Secre",
+                "Secret ",
+                "Legacy",
+                "",
+                "Cafe\u{301}",
+            ]
+            .map(|name| match workspace.agent_profile(name) {
+                Err(AgentLookup::NotAvailable) => (
+                    format!("{:?}", AgentLookup::NotAvailable),
+                    AgentLookup::NotAvailable.to_string(),
+                ),
+                Err(other) => panic!("{name:?} answered {other:?}"),
+                Ok(profile) => panic!("{name:?} resolved to {}", profile.id),
+            });
+            assert!(
+                unanswered.iter().all(|answer| *answer == unanswered[0]),
+                "{unanswered:?}"
+            );
+
+            assert_eq!(
+                workspace.agent_profile("Prod").map(|p| p.id.as_str()),
+                Ok("prod")
+            );
+            assert_eq!(
+                workspace.agent_profile("Staging").map(|p| p.id.as_str()),
+                Ok("staging")
+            );
+            assert_eq!(
+                workspace.agent_profile("Caf\u{e9}").map(|p| p.id.as_str()),
+                Ok("cafe")
+            );
+
+            let twin = workspace.agent_profile("Twin").map(|p| p.id.as_str());
+            assert_eq!(twin, Err(AgentLookup::Ambiguous));
+            assert_ne!(
+                AgentLookup::Ambiguous.to_string(),
+                AgentLookup::NotAvailable.to_string()
+            );
+            for lookup in [AgentLookup::NotAvailable, AgentLookup::Ambiguous] {
+                let text = lookup.to_string();
+                for name in ["Secret", "Missing", "Twin", "Prod", "Legacy"] {
+                    assert!(!text.contains(name), "{text}");
+                }
+            }
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn an_unreadable_profile_file_is_read_again_on_the_next_refresh(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) =
+            launch_with_profiles(cx, &sqlite_profile("dev", "Dev", "agent_visible = true"));
+        let path = store::dbdelve_directory().unwrap().join("profiles.toml");
+        std::fs::write(&path, "not = = toml").expect("the file is writable");
+
+        workspace.update(cx, |workspace, cx| workspace.adopt_saved_visibility(cx));
+        assert!(agent_visible(&workspace, cx, "dev"), "nothing was read");
+        workspace.read_with(cx, |workspace, _| {
+            assert_ne!(
+                workspace.agent.visibility_stamp,
+                store::profiles_stamp(),
+                "a failed read is not cached as seen, so the next call reads again"
+            );
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_profile_removed_in_another_window_is_hidden_here_and_kept(cx: &mut TestAppContext) {
+    use super::agent::AgentLookup;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_with_profiles(
+            cx,
+            &format!(
+                "{}{}",
+                sqlite_profile("dev", "Dev", "agent_visible = true"),
+                sqlite_profile("other", "Other", "")
+            ),
+        );
+        assert!(agent_visible(&workspace, cx, "dev"));
+
+        let mut list = store::peek_profiles(&[]).expect("profiles.toml reads back");
+        list.profiles.retain(|profile| profile.id != "dev");
+        store::save_profiles(&list).expect("the other window saves");
+
+        workspace.update(cx, |workspace, cx| workspace.adopt_saved_visibility(cx));
+        // `agent_visible` finds it, so it is still in this window's list.
+        assert!(!agent_visible(&workspace, cx, "dev"));
+        workspace.read_with(cx, |workspace, _| {
+            assert!(matches!(
+                workspace.agent_profile("Dev"),
+                Err(AgentLookup::NotAvailable)
+            ));
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_grant_saved_under_a_repeated_id_is_not_taken_on(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_with_profiles(cx, &sqlite_profile("dev", "Dev", ""));
+        assert!(!agent_visible(&workspace, cx, "dev"));
+
+        // Another window's file holds the id twice, the first entry granted
+        // for this very target: which entry the grant was for cannot be said.
+        let mut list = store::peek_profiles(&[]).expect("profiles.toml reads back");
+        let mut granted = list.profiles[0].clone();
+        granted.agent_visible = true;
+        let mut twin = granted.clone();
+        twin.name = "Twin".into();
+        list.profiles = vec![granted, twin];
+        store::save_profiles(&list).expect("the other window saves");
+        workspace.update(cx, |workspace, cx| workspace.adopt_saved_visibility(cx));
+        assert!(!agent_visible(&workspace, cx, "dev"));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_grant_saved_for_another_target_is_not_taken_on(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) =
+            launch_with_profiles(cx, &sqlite_profile("dev", "Dev", "agent_visible = true"));
+        assert!(agent_visible(&workspace, cx, "dev"));
+
+        // The same grant, for the same file: still taken on.
+        let mut list = store::peek_profiles(&[]).expect("profiles.toml reads back");
+        store::save_profiles(&list).expect("the other window saves");
+        workspace.update(cx, |workspace, cx| workspace.adopt_saved_visibility(cx));
+        assert!(agent_visible(&workspace, cx, "dev"));
+
+        // Another window moved it to another file and granted it there.
+        let moved = list
+            .profiles
+            .iter_mut()
+            .find(|profile| profile.id == "dev")
+            .expect("the profile was saved");
+        moved.path = Some("/elsewhere/other.db".into());
+        moved.agent_visible = true;
+        store::save_profiles(&list).expect("the other window saves");
+        workspace.update(cx, |workspace, cx| workspace.adopt_saved_visibility(cx));
+        assert!(
+            !agent_visible(&workspace, cx, "dev"),
+            "this window's copy still reaches the old file"
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_failed_save_keeps_the_hide_and_the_kill_switch_for_the_next(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) =
+            launch_with_profiles(cx, &sqlite_profile("dev", "Dev", "agent_visible = true"));
+        let path = store::dbdelve_directory().unwrap().join("profiles.toml");
+        let mut list = store::peek_profiles(&[]).expect("profiles.toml reads back");
+        list.settings
+            .as_mut()
+            .expect("the launch save wrote settings")
+            .agent_access = Some(true);
+        // A directory where the file goes: every write to it fails.
+        std::fs::remove_file(&path).expect("the file is removable");
+        std::fs::create_dir(&path).expect("the directory is creatable");
+
+        workspace.update(cx, |workspace, cx| {
+            workspace.agent.access_choice = Some(false);
+            workspace.set_agent_visible("dev", false, cx);
+        });
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.agent.visibility_choices.contains("dev"));
+            assert_eq!(workspace.agent.access_choice, Some(false));
+        });
+
+        // The file comes back still granting both; the next save writes the
+        // two choices over it rather than taking its grant back on.
+        std::fs::remove_dir(&path).expect("the directory is removable");
+        store::save_profiles(&list).expect("the file is writable again");
+        workspace.update(cx, |workspace, cx| workspace.remember_profiles(cx));
+        assert!(!agent_visible(&workspace, cx, "dev"));
+        assert!(!saved_visible("dev"));
+        let saved = store::peek_profiles(&[]).expect("profiles.toml reads back");
+        assert_eq!(saved.settings.and_then(|s| s.agent_access), Some(false));
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.agent.visibility_choices.is_empty());
+            assert_eq!(workspace.agent.access_choice, None);
+        });
+        quit(workspace, cx);
+    });
+}
+
+/// Launches one hidden SQLite profile `dev`, has another window grant it for
+/// the target this one still has, then saves `edit` of its config from this
+/// window: the grant must not carry over to what the edit points at.
+fn assert_edit_hides_a_grant_not_taken_on_yet(
+    cx: &mut TestAppContext,
+    edit: impl FnOnce(&mut ConnectionConfig),
+) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_with_profiles(cx, &sqlite_profile("dev", "Dev", ""));
+        assert!(!agent_visible(&workspace, cx, "dev"));
+
+        let mut list = store::peek_profiles(&[]).expect("profiles.toml reads back");
+        list.profiles
+            .iter_mut()
+            .find(|profile| profile.id == "dev")
+            .expect("the profile was saved")
+            .agent_visible = true;
+        store::save_profiles(&list).expect("the other window saves");
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            let mut config = workspace
+                .profiles
+                .iter()
+                .find(|profile| profile.id == "dev")
+                .expect("the profile is open")
+                .config
+                .clone();
+            edit(&mut config);
+            workspace.save_profile("dev", "Dev".into(), config, None, window, cx);
+        });
+        assert!(!agent_visible(&workspace, cx, "dev"));
+        assert!(!saved_visible("dev"));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_new_target_hides_a_grant_this_window_had_not_taken_on_yet(cx: &mut TestAppContext) {
+    assert_edit_hides_a_grant_not_taken_on_yet(cx, |config| {
+        let ConnectionConfig::Sqlite { path, .. } = config else {
+            panic!("the profile is SQLite");
+        };
+        let other = store::dbdelve_directory()
+            .expect("the test home has a data directory")
+            .join("other.db");
+        std::fs::write(&other, b"").expect("the second file is written");
+        *path = other.display().to_string();
+    });
+}
+
+#[gpui::test]
+fn a_timeout_edit_hides_a_grant_this_window_had_not_taken_on_yet(cx: &mut TestAppContext) {
+    // A timeout is a change `needs_reconnect` sees and `retargets` does not.
+    assert_edit_hides_a_grant_not_taken_on_yet(cx, |config| {
+        let ConnectionConfig::Sqlite {
+            statement_timeout, ..
+        } = config
+        else {
+            panic!("the profile is SQLite");
+        };
+        *statement_timeout += 1;
+    });
+}
+
+#[gpui::test]
+fn switching_the_database_hides_the_profile_from_agents(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        // Snowflake, as in `an_unedited_save_keeps_visibility_and_a_new_host_hides`:
+        // its connect fails on the missing key before it reaches the network.
+        let (workspace, cx) = launch_with_profiles(
+            cx,
+            "[[profiles]]\nid = \"warehouse\"\nname = \"Warehouse\"\n\
+             host = \"dev.example.invalid\"\ndatabase = \"ANALYTICS\"\nuser = \"TIM\"\n\
+             engine = \"snowflake\"\naccount = \"myorg-myaccount\"\n\
+             private_key = \"/no-such-dir/dbdelve-e2e.p8\"\nagent_visible = true\n",
+        );
+        workspace.update(cx, |workspace, cx| workspace.activate(0, cx));
+        cx.run_until_parked();
+        assert!(agent_visible(&workspace, cx, "warehouse"));
+
+        // Asking for the database it is on already changes nothing.
+        workspace.update_in(cx, |workspace, window, cx| {
+            assert!(workspace.set_database("ANALYTICS".into(), window, cx));
+        });
+        assert!(agent_visible(&workspace, cx, "warehouse"));
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            assert!(workspace.set_database("FINANCE".into(), window, cx));
+        });
+        assert!(!agent_visible(&workspace, cx, "warehouse"));
+        assert!(!saved_visible("warehouse"));
+        workspace.read_with(cx, |workspace, _| {
+            assert_eq!(
+                workspace
+                    .profile()
+                    .and_then(|profile| profile.session.notice.as_deref()),
+                Some("Warehouse is hidden from agents because its database changed.")
+            );
+        });
+
+        // A grant no save has written yet, so the file has no say in it, is
+        // dropped by the switch all the same.
+        let path = store::dbdelve_directory().unwrap().join("profiles.toml");
+        std::fs::remove_file(&path).expect("the file is removable");
+        std::fs::create_dir(&path).expect("the directory is creatable");
+        workspace.update(cx, |workspace, cx| {
+            workspace.agent_visibility_prompt = Some("warehouse".into());
+            workspace.set_agent_visible("warehouse", true, cx);
+        });
+        assert!(agent_visible(&workspace, cx, "warehouse"));
+        workspace.update_in(cx, |workspace, window, cx| {
+            assert!(workspace.set_database("ANALYTICS".into(), window, cx));
+        });
+        assert!(!agent_visible(&workspace, cx, "warehouse"));
+        std::fs::remove_dir(&path).expect("the directory is removable");
+
+        // A prompt open for the profile when it is withdrawn goes with it, so
+        // answering it cannot grant the new target.
+        workspace.update(cx, |workspace, _| {
+            workspace.agent_visibility_prompt = Some("warehouse".into());
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            assert!(workspace.set_database("FINANCE".into(), window, cx));
+        });
+        assert_eq!(visibility_prompt(&workspace, cx), None);
+        workspace.update(cx, |workspace, cx| workspace.confirm_agent_visibility(cx));
+        assert!(!agent_visible(&workspace, cx, "warehouse"));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_repeated_id_is_never_offered_to_agents(cx: &mut TestAppContext) {
+    use super::agent::AgentLookup;
+
+    store::tests::with_home(|| {
+        let visible = "agent_visible = true";
+        let (workspace, cx) = launch_with_profiles(
+            cx,
+            &[
+                sqlite_profile("twin", "Hidden", ""),
+                sqlite_profile("twin", "Shown", visible),
+                sqlite_profile("pair", "Left", visible),
+                sqlite_profile("pair", "Right", visible),
+                sqlite_profile("solo", "Solo", visible),
+            ]
+            .concat(),
+        );
+        workspace.read_with(cx, |workspace, _| {
+            assert_eq!(
+                workspace.profiles.iter().filter(|p| p.id == "twin").count(),
+                2,
+                "both entries are restored"
+            );
+            for name in ["Shown", "Left", "Right"] {
+                assert!(
+                    matches!(
+                        workspace.agent_profile(name),
+                        Err(AgentLookup::NotAvailable)
+                    ),
+                    "{name} shares its id"
+                );
+            }
+            assert_eq!(
+                workspace.agent_profile("Solo").map(|p| p.id.as_str()),
+                Ok("solo")
+            );
+        });
+        quit(workspace, cx);
+    });
+}
+
+fn visibility_prompt(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Option<String> {
+    workspace.read_with(cx, |workspace, _| workspace.agent_visibility_prompt.clone())
+}
+
+#[gpui::test]
+fn making_a_profile_visible_goes_through_the_dialog_that_opens_on_cancel(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_with_profiles(cx, &sqlite_profile("only", "Only", ""));
+
+        run_command(&workspace, cx, Command::ShowToAgents(0));
+        assert_eq!(
+            front_dialog(&workspace, cx),
+            Some("agent-visibility"),
+            "{}",
+            surface(&workspace, cx)
+        );
+        assert_eq!(ringed_button(&workspace, cx), 1);
+        assert!(!agent_visible(&workspace, cx, "only"));
+
+        // An `enter` carried over from the palette row lands on Cancel.
+        press(cx, "enter");
+        assert_eq!(front_dialog(&workspace, cx), None);
+        assert!(!agent_visible(&workspace, cx, "only"));
+        assert!(!saved_visible("only"));
+
+        run_command(&workspace, cx, Command::ShowToAgents(0));
+        assert_eq!(ringed_button(&workspace, cx), 1);
+        press(cx, "right");
+        assert_eq!(ringed_button(&workspace, cx), 0);
+        press(cx, "enter");
+        assert_eq!(front_dialog(&workspace, cx), None);
+        assert_eq!(visibility_prompt(&workspace, cx), None);
+        assert!(agent_visible(&workspace, cx, "only"));
+        assert!(saved_visible("only"));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn the_visibility_dialog_names_the_commit_wait_and_only_conditionally_in_wal(
+    cx: &mut TestAppContext,
+) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_with_profiles(cx, &sqlite_profile("only", "Only", ""));
+        let database = store::dbdelve_directory()
+            .expect("the test home has a data directory")
+            .join("e2e.db");
+        let blocks = |workspace: &Entity<Workspace>, cx: &mut VisualTestContext| {
+            run_command(workspace, cx, Command::ShowToAgents(0));
+            let blocks =
+                workspace.read_with(cx, |workspace, _| workspace.agent_visibility_blocks_commits);
+            workspace.update(cx, |workspace, _| workspace.agent_visibility_prompt = None);
+            blocks
+        };
+
+        rusqlite::Connection::open(&database)
+            .and_then(|connection| connection.execute_batch("CREATE TABLE t (id INTEGER);"))
+            .expect("the schema must apply");
+        assert_eq!(blocks(&workspace, cx), Some(true));
+
+        // In WAL the wait is said conditionally, not left out: the journal
+        // can be switched back after the dialog read it.
+        rusqlite::Connection::open(&database)
+            .and_then(|connection| connection.execute_batch("PRAGMA journal_mode = WAL;"))
+            .expect("the journal mode must change");
+        assert_eq!(blocks(&workspace, cx), Some(false));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn hiding_a_profile_takes_one_action_and_no_dialog(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) =
+            launch_with_profiles(cx, &sqlite_profile("only", "Only", "agent_visible = true"));
+        assert!(agent_visible(&workspace, cx, "only"));
+
+        run_command(&workspace, cx, Command::HideFromAgents(0));
+        assert_eq!(front_dialog(&workspace, cx), None);
+        assert!(!agent_visible(&workspace, cx, "only"));
+        assert!(!saved_visible("only"));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn dismissing_the_visibility_dialog_grants_nothing_and_hands_the_keyboard_back(
+    cx: &mut TestAppContext,
+) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_with_profiles(cx, &sqlite_profile("only", "Only", ""));
+
+        // `escape`, and `enter` on the Cancel the ring opens on.
+        for (dismiss, typed) in [("escape", "x"), ("enter", "y")] {
+            run_command(&workspace, cx, Command::ShowToAgents(0));
+            assert_eq!(
+                front_dialog(&workspace, cx),
+                Some("agent-visibility"),
+                "{}",
+                surface(&workspace, cx)
+            );
+            let before = buffer(&workspace, cx);
+            press(cx, dismiss);
+            assert_eq!(front_dialog(&workspace, cx), None, "{dismiss} left it up");
+            assert!(!agent_visible(&workspace, cx, "only"), "after {dismiss}");
+            assert!(!saved_visible("only"), "after {dismiss}");
+            assert_eq!(visibility_prompt(&workspace, cx), None, "after {dismiss}");
+            assert!(editor_has_keyboard(&workspace, cx), "after {dismiss}");
+            cx.simulate_input(typed);
+            settle(cx);
+            assert_eq!(buffer(&workspace, cx), format!("{before}{typed}"));
+        }
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_dialog_left_open_over_a_removed_profile_grants_nothing(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_with_profiles(
+            cx,
+            &format!(
+                "{}{}",
+                sqlite_profile("first", "First", ""),
+                sqlite_profile("second", "Second", "")
+            ),
+        );
+        run_command(&workspace, cx, Command::ShowToAgents(0));
+        assert_eq!(
+            front_dialog(&workspace, cx),
+            Some("agent-visibility"),
+            "{}",
+            surface(&workspace, cx)
+        );
+
+        workspace.update(cx, |workspace, cx| workspace.remove_profile(0, cx));
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), None);
+
+        workspace.update(cx, |workspace, cx| workspace.confirm_agent_visibility(cx));
+        assert!(!agent_visible(&workspace, cx, "second"));
+        assert!(!saved_visible("second"));
+        assert_eq!(visibility_prompt(&workspace, cx), None);
+        quit(workspace, cx);
+    });
+}
+
+/// A palette row's text box clips what runs past it, so a marker laid out past
+/// the box's right edge is drawn nowhere: a reachable connection then reads as
+/// hidden. `debug_bounds` records the laid-out bounds even when an ancestor
+/// clips, so the assertion is on where the marker sits, not whether it exists.
+#[gpui::test]
+fn a_visible_connection_keeps_its_marker_in_view_however_long_its_path_or_name(
+    cx: &mut TestAppContext,
+) {
+    store::tests::with_home(|| {
+        let path = format!("{}/database.sqlite", "/a_long_folder_names_".repeat(9));
+        assert!(path.len() >= 200);
+        let long_name = "a_connection_named_at_great_length_".repeat(4);
+        assert!(long_name.len() >= 120);
+        let table = |id: &str, name: &str, path: &str| {
+            format!(
+                "[[profiles]]\nid = {id:?}\nname = {name:?}\nhost = \"\"\ndatabase = \"\"\n\
+                 user = \"\"\nengine = \"sqlite\"\npath = {path:?}\nagent_visible = true\n"
+            )
+        };
+        let (workspace, cx) = launch_with_profiles(
+            cx,
+            &[
+                table("long-path", "Short", &path),
+                table("long-name", &long_name, &path),
+                table("control", "Control", "c.db"),
+            ]
+            .concat(),
+        );
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.open_connections(window, cx)
+        });
+        settle(cx);
+
+        // `debug_bounds` takes a `'static` selector; a test's few rows can leak.
+        let bounds =
+            |selector: String, cx: &mut VisualTestContext| cx.debug_bounds(selector.leak());
+        let drawn: Vec<usize> = (0..32)
+            .filter(|at| bounds(format!("palette-row-marker-{at}"), cx).is_some())
+            .collect();
+        let ids = ["long-path", "long-name", "control"];
+        assert_eq!(
+            drawn.len(),
+            ids.len(),
+            "a marker is laid out on each visible connection row, at {drawn:?}"
+        );
+        for (at, id) in drawn.into_iter().zip(ids) {
+            let marker = bounds(format!("palette-row-marker-{at}"), cx).expect("counted above");
+            let text = bounds(format!("palette-row-text-{at}"), cx)
+                .unwrap_or_else(|| panic!("{id}: the row's text box is drawn"));
+            assert!(
+                text.left() <= marker.left() && marker.right() <= text.right(),
+                "{id}: the marker spans {:?}..{:?}, outside its text box {:?}..{:?}",
+                marker.left(),
+                marker.right(),
+                text.left(),
+                text.right()
+            );
+            if id != "long-name" {
+                let detail = bounds(format!("palette-row-detail-{at}"), cx)
+                    .unwrap_or_else(|| panic!("{id}: the endpoint is drawn"));
+                assert!(
+                    detail.size.width > gpui::px(0.),
+                    "{id}: the endpoint was squeezed to nothing"
+                );
+                assert!(
+                    marker.right() <= detail.left(),
+                    "{id}: the endpoint starts at {:?}, before the marker's end at {:?}",
+                    detail.left(),
+                    marker.right()
+                );
+            }
+        }
+        quit(workspace, cx);
+    });
+}
+
+/// One call as a process on this machine makes it: connect to the socket, send
+/// `frame` and a newline, read until the app closes the connection. On a thread
+/// of its own, because the window answers only while the test drives it.
+#[cfg(unix)]
+fn raw_call(path: &std::path::Path, frame: &str) -> std::thread::JoinHandle<String> {
+    use std::io::{Read, Write};
+
+    let path = path.to_path_buf();
+    let frame = format!("{frame}\n");
+    std::thread::spawn(move || {
+        let mut stream =
+            std::os::unix::net::UnixStream::connect(&path).expect("the socket accepts a client");
+        stream
+            .write_all(frame.as_bytes())
+            .expect("the frame is written");
+        let mut answer = String::new();
+        stream
+            .read_to_string(&mut answer)
+            .expect("the app answers or closes");
+        answer
+    })
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn an_agent_lists_the_visible_connections_by_name_and_engine_over_the_socket(
+    cx: &mut TestAppContext,
+) {
+    use std::os::unix::fs::PermissionsExt;
+
+    use crate::agent::{Reply, Status};
+    use crate::session::ProfileState;
+
+    store::tests::with_home(|| {
+        let visible = "agent_visible = true";
+        let (workspace, cx) = launch_with_profiles(
+            cx,
+            &[
+                sqlite_profile("orders", "Orders", visible),
+                sqlite_profile("billing", "Billing", visible),
+                sqlite_profile("secret", "Secret", ""),
+            ]
+            .concat(),
+        );
+        cx.executor().allow_parking();
+        let states = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, _| {
+                workspace
+                    .profiles
+                    .iter()
+                    .map(|profile| matches!(profile.state, ProfileState::Idle))
+                    .collect::<Vec<_>>()
+            })
+        };
+        let before = states(cx);
+
+        let path = crate::agent::tests::short_socket_path();
+        workspace
+            .update(cx, |workspace, cx| {
+                workspace.set_ai_features(true, cx);
+                workspace.start_bridge_at(path.clone(), cx)
+            })
+            .expect("the socket binds");
+        let client = raw_call(&path, &frame(r#""kind":"call","tool":"list_connections""#));
+        drive_until(cx, |_| client.is_finished());
+        let answer = client.join().expect("the client thread finished");
+
+        let reply: Reply = serde_json::from_str(answer.trim_end()).expect("one answer frame");
+        assert_eq!(reply.status, Status::Executed);
+        let listed: serde_json::Value =
+            serde_json::from_str(&reply.text).expect("the text is JSON");
+        let named: Vec<(&str, &str)> = listed["connections"]
+            .as_array()
+            .expect("the connections are a list")
+            .iter()
+            .map(|listed| {
+                (
+                    listed["name"].as_str().unwrap_or_default(),
+                    listed["engine"].as_str().unwrap_or_default(),
+                )
+            })
+            .collect();
+        assert_eq!(named, [("Orders", "sqlite"), ("Billing", "sqlite")]);
+        for word in ["Secret", "path", ".db", "host", "user"] {
+            assert!(!reply.text.contains(word), "{word}: {}", reply.text);
+        }
+        assert_eq!(states(cx), before, "listing opened or changed nothing");
+        let mode = std::fs::metadata(path.parent().expect("the socket has a directory"))
+            .expect("the directory exists")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700);
+
+        // Dropping the bridge stops the listener; the pump would otherwise
+        // outlive the window.
+        workspace.update(cx, |workspace, _| workspace.agent.bridge.take());
+        quit(workspace, cx);
+        let _ = std::fs::remove_dir_all(path.parent().expect("the socket has a directory"));
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn the_window_holds_a_presence_for_as_long_as_the_connection_is_open(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_with_profiles(
+            cx,
+            &sqlite_profile("orders", "Orders", "agent_visible = true"),
+        );
+        cx.executor().allow_parking();
+        let path = crate::agent::tests::short_socket_path();
+        workspace
+            .update(cx, |workspace, cx| {
+                workspace.set_ai_features(true, cx);
+                workspace.start_bridge_at(path.clone(), cx)
+            })
+            .expect("the socket binds");
+        let open = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, _| workspace.agent.presence.len())
+        };
+
+        let mut stream =
+            std::os::unix::net::UnixStream::connect(&path).expect("the socket accepts a client");
+        std::io::Write::write_all(&mut stream, format!("{}\n", presence()).as_bytes())
+            .expect("the frame is written");
+        drive_until(cx, |cx| open(cx) == 1);
+        drop(stream);
+        drive_until(cx, |cx| open(cx) == 0);
+
+        workspace.update(cx, |workspace, _| workspace.agent.bridge.take());
+        quit(workspace, cx);
+        let _ = std::fs::remove_dir_all(path.parent().expect("the socket has a directory"));
+    });
+}
+
+/// An agent's call arriving at the window as the socket would hand it over,
+/// without a socket: no thread crosses the test scheduler. Answers the id it
+/// was given and the end its answer will come out of.
+fn inject_call(
+    workspace: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+    tool: crate::agent::tools::Tool,
+    connection: Option<&str>,
+) -> (
+    crate::agent::CallId,
+    std::sync::mpsc::Receiver<crate::agent::Reply>,
+) {
+    inject_call_with(
+        workspace,
+        cx,
+        tool,
+        connection,
+        crate::agent::CallArgs::default(),
+    )
+}
+
+/// [`inject_call`] for a call that carries arguments beyond its connection.
+fn inject_call_with(
+    workspace: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+    tool: crate::agent::tools::Tool,
+    connection: Option<&str>,
+    args: crate::agent::CallArgs,
+) -> (
+    crate::agent::CallId,
+    std::sync::mpsc::Receiver<crate::agent::Reply>,
+) {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let id = crate::agent::CallId(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    let (reply, answers) = std::sync::mpsc::sync_channel(1);
+    let call = crate::agent::Inbound::Call {
+        id,
+        tool,
+        connection: connection.map(str::to_string),
+        args,
+        reply,
+        gone: Default::default(),
+    };
+    workspace.update(cx, |workspace, cx| workspace.on_agent_message(call, cx));
+    (id, answers)
+}
+
+/// An `execute_sql` call for `Orders` carrying `sql`, injected.
+fn inject_sql(
+    workspace: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+    connection: &str,
+    sql: &str,
+) -> std::sync::mpsc::Receiver<crate::agent::Reply> {
+    inject_call_with(
+        workspace,
+        cx,
+        crate::agent::tools::Tool::ExecuteSql,
+        Some(connection),
+        crate::agent::CallArgs {
+            sql: Some(sql.to_string()),
+            ..Default::default()
+        },
+    )
+    .1
+}
+
+/// The app launched on a visible SQLite profile `Orders` (id `orders`) holding
+/// a database `schema` has been run against, and a hidden one `Secret` on the
+/// same file. `extra` is more scalar keys for `Orders`, such as its mode. The
+/// profile is never connected: the file is written before anything opens it.
+fn agent_sqlite<'a>(
+    cx: &'a mut TestAppContext,
+    schema: &str,
+    extra: &str,
+) -> (Entity<Workspace>, &'a mut VisualTestContext) {
+    let (workspace, cx) = launch_with_profiles(
+        cx,
+        // The app connects the first profile at launch, and `Orders` is to be
+        // one the user never connected.
+        &[
+            sqlite_profile("secret", "Secret", ""),
+            sqlite_profile(
+                "orders",
+                "Orders",
+                &format!("agent_visible = true\n{extra}"),
+            ),
+        ]
+        .concat(),
+    );
+    let database = store::dbdelve_directory()
+        .expect("the test home has a data directory")
+        .join("e2e.db");
+    rusqlite::Connection::open(&database)
+        .and_then(|connection| connection.execute_batch(schema))
+        .expect("the schema must apply");
+    (workspace, cx)
+}
+
+const ORDERS_SCHEMA: &str = "CREATE TABLE t (id INTEGER PRIMARY KEY, email TEXT);\
+     INSERT INTO t VALUES (1, 'a@x'), (2, NULL), (3, 'c@x');";
+
+fn rows_in_orders() -> i64 {
+    let database = store::dbdelve_directory()
+        .expect("the test home has a data directory")
+        .join("e2e.db");
+    rusqlite::Connection::open(database)
+        .and_then(|connection| connection.query_row("SELECT count(*) FROM t", [], |row| row.get(0)))
+        .expect("the table is readable")
+}
+
+fn pending_calls(
+    workspace: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+) -> Vec<crate::agent::CallId> {
+    workspace.read_with(cx, |workspace, _| {
+        workspace.agent.calls.iter().map(|call| call.id).collect()
+    })
+}
+
+/// An `execute_sql` call of [`UPDATE_ONE`] for `connection`, injected: what a
+/// Read-write profile holds for a person. Unlike [`inject_approval`] it does
+/// not say what happens to the call, so it serves a refusal and several waiting
+/// calls as well.
+fn inject_update(
+    workspace: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+    connection: Option<&str>,
+) -> (
+    crate::agent::CallId,
+    std::sync::mpsc::Receiver<crate::agent::Reply>,
+) {
+    inject_call_with(
+        workspace,
+        cx,
+        crate::agent::tools::Tool::ExecuteSql,
+        connection,
+        crate::agent::CallArgs {
+            sql: Some(UPDATE_ONE.to_string()),
+            ..Default::default()
+        },
+    )
+}
+
+/// An `execute_sql` call the gate holds for approval, injected. The call is
+/// pending when this returns.
+fn inject_approval(
+    workspace: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+    connection: &str,
+    sql: &str,
+) -> (
+    crate::agent::CallId,
+    std::sync::mpsc::Receiver<crate::agent::Reply>,
+) {
+    let (id, answers) = inject_call_with(
+        workspace,
+        cx,
+        crate::agent::tools::Tool::ExecuteSql,
+        Some(connection),
+        crate::agent::CallArgs {
+            sql: Some(sql.to_string()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(pending_calls(workspace, cx), [id], "the call is held");
+    (id, answers)
+}
+
+/// What a person does to approve the call in front: let the dialog be drawn,
+/// wait out the arm, and click Approve.
+fn approve_front(cx: &mut VisualTestContext) {
+    settle(cx);
+    cx.executor().advance_clock(super::agent::ARM_DELAY);
+    settle(cx);
+    let approve = cx
+        .debug_bounds("agent-approval-approve")
+        .expect("the dialog draws Approve");
+    cx.simulate_click(approve.center(), gpui::Modifiers::default());
+    settle(cx);
+}
+
+/// What `Orders`' file holds as the email of row `id`.
+fn email_of(id: i64) -> Option<String> {
+    let database = store::dbdelve_directory()
+        .expect("the test home has a data directory")
+        .join("e2e.db");
+    rusqlite::Connection::open(database)
+        .and_then(|connection| {
+            connection.query_row("SELECT email FROM t WHERE id = ?1", [id], |row| row.get(0))
+        })
+        .expect("the row is readable")
+}
+
+const UPDATE_ONE: &str = "UPDATE t SET email = 'z@x' WHERE id = 1";
+
+/// The lines of the agent audit file as they were written. A file that does
+/// not exist reads as no lines.
+#[cfg(unix)]
+fn audit_lines() -> Vec<serde_json::Value> {
+    let path = store::dbdelve_directory()
+        .expect("the test home has a data directory")
+        .join(store::AGENT_AUDIT_FILE);
+    match std::fs::read_to_string(&path) {
+        Ok(text) => text
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("a line of the audit is JSON"))
+            .collect(),
+        // Nothing recorded yet. Any other failure is not an empty audit.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => panic!("the audit at {} could not be read: {error}", path.display()),
+    }
+}
+
+#[gpui::test]
+fn an_approval_for_an_unknown_or_hidden_connection_is_refused_with_the_lookup_text(
+    cx: &mut TestAppContext,
+) {
+    use crate::agent::{Reply, Status};
+
+    store::tests::with_home(|| {
+        let visible = VISIBLE_RW;
+        let (workspace, cx) = launch_with_profiles(
+            cx,
+            &[
+                sqlite_profile("orders", "Orders", visible),
+                sqlite_profile("secret", "Secret", ""),
+                sqlite_profile("dup-1", "Dup", visible),
+                sqlite_profile("dup-2", "Dup", visible),
+            ]
+            .concat(),
+        );
+        let refused = |text: &str| Reply {
+            status: Status::RefusedByGate,
+            text: text.to_string(),
+        };
+
+        for name in [Some("Secret"), Some("Nope"), Some("orders"), None] {
+            let (_, answers) = inject_update(&workspace, cx, name);
+            assert_eq!(
+                answers.try_recv().ok(),
+                Some(refused("no agent-visible connection has that name")),
+                "{name:?}"
+            );
+        }
+        let (_, answers) = inject_update(&workspace, cx, Some("Dup"));
+        assert_eq!(
+            answers.try_recv().ok(),
+            Some(refused(
+                "more than one agent-visible connection has that name"
+            ))
+        );
+        assert!(pending_calls(&workspace, cx).is_empty());
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn an_unanswered_approval_expires_after_the_fixed_wait(cx: &mut TestAppContext) {
+    use std::{sync::mpsc::TryRecvError, time::Duration};
+
+    use crate::agent::{EXPIRY, Reply, Status};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "mode = \"read-write\"");
+        let (id, answers) = inject_approval(&workspace, cx, "Orders", UPDATE_ONE);
+        assert_eq!(pending_calls(&workspace, cx), [id]);
+        assert_eq!(answers.try_recv().err(), Some(TryRecvError::Empty));
+
+        cx.executor().advance_clock(EXPIRY - Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(pending_calls(&workspace, cx), [id]);
+        assert_eq!(answers.try_recv().err(), Some(TryRecvError::Empty));
+
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        assert_eq!(
+            answers.try_recv().ok(),
+            Some(Reply {
+                status: Status::Expired,
+                text: "Nobody answered the approval in DBDelve within 5 minutes; the statement was not run. Ask the user before sending it again."
+                    .to_string(),
+            })
+        );
+        assert!(pending_calls(&workspace, cx).is_empty());
+        assert!(answers.try_recv().is_err(), "nothing else is ever sent");
+        assert_eq!(email_of(1).as_deref(), Some("a@x"), "the statement ran");
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn an_approval_after_its_caller_hung_up_starts_nothing(cx: &mut TestAppContext) {
+    use std::{io::Write, os::unix::net::UnixStream, time::Duration};
+
+    use crate::agent::Status;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "mode = \"read-write\"");
+        cx.executor().allow_parking();
+        let path = crate::agent::tests::short_socket_path();
+        workspace
+            .update(cx, |workspace, cx| {
+                workspace.set_ai_features(true, cx);
+                workspace.start_bridge_at(path.clone(), cx)
+            })
+            .expect("the socket binds");
+        let mut client = UnixStream::connect(&path).expect("the socket accepts a client");
+        client
+            .write_all(format!("{}\n", update_orders()).as_bytes())
+            .expect("the frame is written");
+        drive_until(cx, |cx| pending_calls(&workspace, cx).len() == 1);
+        let id = pending_calls(&workspace, cx)[0];
+        settle(cx);
+        cx.executor().advance_clock(super::agent::ARM_DELAY);
+        settle(cx);
+        assert_eq!(
+            workspace.read_with(cx, |workspace, _| workspace.agent.armed),
+            Some(id),
+            "the approval is drawn and armed"
+        );
+
+        // The caller leaves and the window, not being run, does not hear it:
+        // the person's click lands in the moment between the two. The socket's
+        // watcher marks the call's flag on its own thread; it is polled
+        // without driving the window, so the click comes only once it is set.
+        let gone = workspace.read_with(cx, |workspace, _| {
+            workspace.agent.calls[0].approval.gone().clone()
+        });
+        drop(client);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !gone.load(std::sync::atomic::Ordering::Acquire) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the watcher never marked the caller gone"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            pending_calls(&workspace, cx),
+            [id],
+            "the window has not heard"
+        );
+
+        workspace.update(cx, |workspace, cx| workspace.approve_call(id, cx));
+        settle(cx);
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.agent.writes.is_empty(), "a write was started");
+            assert!(workspace.agent.lanes.is_empty(), "a connection was opened");
+        });
+        let entries: Vec<_> = agent_log(&workspace, cx)
+            .into_iter()
+            .filter(|entry| entry.id == id)
+            .collect();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].status, Status::Cancelled);
+        assert!(entries[0].requester_gone);
+        assert_eq!(email_of(1).as_deref(), Some("a@x"));
+        assert!(
+            audit_lines()
+                .iter()
+                .all(|line| !(line["id"] == id.0 && line["phase"] == "started")),
+            "nothing was recorded as started"
+        );
+        quit(workspace, cx);
+        let _ = std::fs::remove_dir_all(path.parent().expect("the socket has a directory"));
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn hanging_up_withdraws_the_approval(cx: &mut TestAppContext) {
+    use std::{
+        io::{ErrorKind, Read, Write},
+        os::unix::net::UnixStream,
+        time::Duration,
+    };
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "mode = \"read-write\"");
+        cx.executor().allow_parking();
+        let path = crate::agent::tests::short_socket_path();
+        workspace
+            .update(cx, |workspace, cx| {
+                workspace.set_ai_features(true, cx);
+                workspace.start_bridge_at(path.clone(), cx)
+            })
+            .expect("the socket binds");
+        let held = format!("{}\n", update_orders());
+        let held = held.as_bytes();
+        let connect = || {
+            let mut stream = UnixStream::connect(&path).expect("the socket accepts a client");
+            stream.write_all(held).expect("the frame is written");
+            stream
+        };
+
+        let mut first = connect();
+        drive_until(cx, |cx| pending_calls(&workspace, cx).len() == 1);
+        let first_id = pending_calls(&workspace, cx)[0];
+        let mut second = connect();
+        drive_until(cx, |cx| pending_calls(&workspace, cx).len() == 2);
+        let second_id = pending_calls(&workspace, cx)[1];
+        assert_ne!(first_id, second_id);
+
+        // A caller that stops sending and waiting: it has hung up, and what it
+        // is owed is no answer at all.
+        first
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("the timeout is set");
+        first
+            .shutdown(std::net::Shutdown::Write)
+            .expect("the write half closes");
+        drive_until(cx, |cx| pending_calls(&workspace, cx).len() == 1);
+        assert_eq!(pending_calls(&workspace, cx), [second_id]);
+        let mut nothing = Vec::new();
+        first
+            .read_to_end(&mut nothing)
+            .expect("the connection ends");
+        assert!(nothing.is_empty(), "a withdrawn approval is sent nothing");
+        assert_eq!(email_of(1).as_deref(), Some("a@x"));
+        second
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .expect("the timeout is set");
+        let silent = second.read(&mut [0u8; 1]).expect_err("nothing was sent");
+        assert!(matches!(
+            silent.kind(),
+            ErrorKind::WouldBlock | ErrorKind::TimedOut
+        ));
+
+        // Stopping the bridge leaves a pending call to the window, which
+        // drops it: its caller sees the connection end with no answer. The
+        // timeout goes on first: macOS refuses `SO_RCVTIMEO` with EINVAL on
+        // a socket whose peer has already closed.
+        second
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("the timeout is set");
+        workspace.update(cx, |workspace, _| {
+            workspace.agent.bridge.take();
+            workspace.agent.calls.clear();
+        });
+        let mut rest = Vec::new();
+        second.read_to_end(&mut rest).expect("the connection ends");
+        assert!(rest.is_empty());
+        quit(workspace, cx);
+        let _ = std::fs::remove_dir_all(path.parent().expect("the socket has a directory"));
+    });
+}
+
+/// What `agent_access` reads as in the file, which is what the next launch
+/// would act on.
+#[cfg(unix)]
+fn saved_agent_access() -> Option<bool> {
+    store::peek_profiles(&[])
+        .expect("profiles.toml reads back")
+        .settings
+        .and_then(|settings| settings.agent_access)
+}
+
+/// The labels of the palette's agent access row, which is one row or none: the
+/// registration row is there whatever the access, and has its own test.
+#[cfg(unix)]
+fn agent_access_rows(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec<String> {
+    workspace.read_with(cx, |workspace, _| {
+        crate::palette::agent_items(workspace)
+            .into_iter()
+            .map(|item| item.label)
+            .filter(|label| label != "Copy Claude Code registration")
+            .collect()
+    })
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn copying_the_registration_puts_the_line_on_the_clipboard_and_says_so(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_with_profiles(
+            cx,
+            &sqlite_profile("orders", "Orders", "agent_visible = true"),
+        );
+        assert!(workspace.read_with(cx, |workspace, _| {
+            crate::palette::agent_items(workspace)
+                .iter()
+                .any(|item| item.label == "Copy Claude Code registration")
+        }));
+
+        run_command(&workspace, cx, Command::CopyAgentRegistration);
+        let line = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .expect("the line was copied");
+        // The name and the option depend on the variant this process runs
+        // under; the shape around them does not.
+        assert!(line.starts_with("claude mcp add --scope user "), "{line}");
+        assert!(line.ends_with("' mcp"), "{line}");
+        assert!(line.contains(" -- '/"), "{line}");
+        let notice = workspace.read_with(cx, |workspace, _| {
+            workspace
+                .profile()
+                .and_then(|profile| profile.session.notice.clone())
+        });
+        assert_eq!(
+            notice.as_deref(),
+            Some("Copied the Claude Code registration line.")
+        );
+    });
+}
+
+/// The frame of an `execute_sql` call for `Orders` that the gate holds for
+/// approval on a Read-write profile.
+#[cfg(unix)]
+fn update_orders() -> String {
+    frame(
+        r#""kind":"call","tool":"execute_sql","connection":"Orders","args":{"sql":"UPDATE t SET email = 'z@x' WHERE id = 1"}"#,
+    )
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn turning_agent_access_on_listens_and_turning_it_off_leaves_nothing_listening(
+    cx: &mut TestAppContext,
+) {
+    use std::os::unix::{fs::PermissionsExt, net::UnixStream};
+
+    use crate::agent::{Reply, Status};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) =
+            launch_with_profiles(cx, &sqlite_profile("orders", "Orders", VISIBLE_RW));
+        cx.executor().allow_parking();
+        let path = crate::agent::socket_path().expect("the test home gives a socket path");
+        assert_eq!(agent_access_rows(&workspace, cx), ["Turn agent access on"]);
+        assert_eq!(saved_agent_access(), None);
+
+        run_command(&workspace, cx, Command::TurnOnAgentAccess);
+        assert!(workspace.read_with(cx, |workspace, _| workspace.agent.bridge.is_some()));
+        assert!(path.exists(), "the socket is bound at the derived path");
+        let mode = std::fs::metadata(path.parent().expect("the socket has a directory"))
+            .expect("the directory exists")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700);
+        assert_eq!(saved_agent_access(), Some(true));
+        assert_eq!(
+            agent_access_rows(&workspace, cx),
+            ["Disconnect agents and turn access off"]
+        );
+
+        // Another setting's save writes back what the file holds, not a copy
+        // this window made at launch.
+        workspace.update(cx, |workspace, cx| workspace.set_color_titlebar(false, cx));
+        assert_eq!(saved_agent_access(), Some(true));
+
+        let listed = raw_call(&path, &frame(r#""kind":"call","tool":"list_connections""#));
+        drive_until(cx, |_| listed.is_finished());
+        let reply: Reply = serde_json::from_str(
+            listed
+                .join()
+                .expect("the client thread finished")
+                .trim_end(),
+        )
+        .expect("one answer frame");
+        assert_eq!(reply.status, Status::Executed);
+        assert!(reply.text.contains("Orders"), "{}", reply.text);
+
+        let held = raw_call(&path, &update_orders());
+        drive_until(cx, |cx| pending_calls(&workspace, cx).len() == 1);
+
+        run_command(&workspace, cx, Command::DisconnectAgents);
+        drive_until(cx, |_| held.is_finished());
+        assert_eq!(
+            held.join().expect("the client thread finished").trim_end(),
+            r#"{"status":"rejected","text":"Agent access was turned off in DBDelve."}"#
+        );
+        assert!(pending_calls(&workspace, cx).is_empty());
+        assert!(workspace.read_with(cx, |workspace, _| workspace.agent.bridge.is_none()));
+        assert!(
+            std::fs::symlink_metadata(&path).is_err(),
+            "no file is left at the socket path"
+        );
+        assert!(UnixStream::connect(&path).is_err());
+        assert_eq!(saved_agent_access(), Some(false));
+        assert_eq!(agent_access_rows(&workspace, cx), ["Turn agent access on"]);
+
+        workspace.update(cx, |workspace, cx| workspace.set_color_titlebar(true, cx));
+        assert_eq!(saved_agent_access(), Some(false));
+
+        // Pressed again with nothing listening, it changes nothing and says
+        // nothing.
+        workspace.update(cx, |workspace, _| workspace.clear_notice());
+        run_command(&workspace, cx, Command::DisconnectAgents);
+        assert_eq!(saved_agent_access(), Some(false));
+        assert_eq!(shown_notice(&workspace, cx), None);
+
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn a_kill_switch_that_cannot_save_keeps_the_lock_and_refuses_every_call(cx: &mut TestAppContext) {
+    use crate::agent::{Reply, Status};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) =
+            launch_with_profiles(cx, &sqlite_profile("orders", "Orders", VISIBLE_RW));
+        cx.executor().allow_parking();
+        let path = crate::agent::socket_path().expect("the test home gives a socket path");
+        run_command(&workspace, cx, Command::TurnOnAgentAccess);
+        assert_eq!(saved_agent_access(), Some(true));
+
+        // A directory where the file goes: the save of `false` fails.
+        let file = store::dbdelve_directory().unwrap().join("profiles.toml");
+        let list = store::peek_profiles(&[]).expect("profiles.toml reads back");
+        std::fs::remove_file(&file).expect("the file is removable");
+        std::fs::create_dir(&file).expect("the directory is creatable");
+        run_command(&workspace, cx, Command::DisconnectAgents);
+        assert!(
+            workspace.read_with(cx, |workspace, _| workspace.agent.bridge.is_some()),
+            "the serving lock is kept while the file may still say true"
+        );
+        assert!(
+            shown_notice(&workspace, cx).is_some_and(|notice| notice.starts_with(
+                "Agent access could not be saved as off, so DBDelve keeps the socket"
+            )),
+            "{:?}",
+            shown_notice(&workspace, cx)
+        );
+
+        // Nothing the kept socket hears is taken on.
+        let listed = raw_call(&path, &frame(r#""kind":"call","tool":"list_connections""#));
+        drive_until(cx, |_| listed.is_finished());
+        let reply: Reply = serde_json::from_str(
+            listed
+                .join()
+                .expect("the client thread finished")
+                .trim_end(),
+        )
+        .expect("one answer frame");
+        assert_eq!(reply.status, Status::Rejected);
+        assert_eq!(reply.text, "Agent access was turned off in DBDelve.");
+
+        // Pressed again once the file can be written, it saves and lets go.
+        std::fs::remove_dir(&file).expect("the directory is removable");
+        store::save_profiles(&list).expect("the file is writable again");
+        run_command(&workspace, cx, Command::DisconnectAgents);
+        assert!(workspace.read_with(cx, |workspace, _| workspace.agent.bridge.is_none()));
+        assert_eq!(saved_agent_access(), Some(false));
+        quit(workspace, cx);
+    });
+}
+
+/// Another window of the same variant, as far as the socket can tell: a
+/// listener bound at the derived path, whose messages the test holds. Dropping
+/// it is that window closing.
+#[cfg(unix)]
+fn another_window() -> (
+    crate::agent::Listener,
+    tokio::sync::mpsc::UnboundedReceiver<crate::agent::Inbound>,
+) {
+    let path = crate::agent::socket_path().expect("the test home gives a socket path");
+    let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+    match crate::agent::listen(&path, sender) {
+        Ok(listener) => (listener, receiver),
+        Err(_) => panic!("the stand-in window binds the socket"),
+    }
+}
+
+/// What another window's own access action leaves in the shared settings file.
+#[cfg(unix)]
+fn another_window_saves_agent_access(choice: bool) {
+    let mut list = store::peek_profiles(&[]).expect("profiles.toml reads back");
+    list.settings
+        .get_or_insert_with(Default::default)
+        .agent_access = Some(choice);
+    store::save_profiles(&list).expect("profiles.toml is written");
+}
+
+#[cfg(unix)]
+const ALREADY_SERVED: &str = "Another DBDelve window is already serving agents.";
+
+#[cfg(unix)]
+const STILL_SERVED: &str = "Agent access was turned off. Another DBDelve window is still serving agents; they stay connected until that window closes or its own kill switch is used.";
+
+#[cfg(unix)]
+fn listening(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> bool {
+    workspace.read_with(cx, |workspace, _| workspace.agent.bridge.is_some())
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn a_saved_agent_access_listens_at_launch_and_quit_removes_the_socket(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let path = crate::agent::socket_path().expect("the test home gives a socket path");
+        let profile = sqlite_profile("orders", "Orders", "agent_visible = true");
+        // The second is the next launch from the file the first quit left,
+        // untouched; the last two are a file that says off and one that says
+        // nothing.
+        for (setting, saved, listens) in [
+            (
+                Some("ai_features = true\nagent_access = true"),
+                Some(true),
+                true,
+            ),
+            (None, Some(true), true),
+            (Some("agent_access = true"), Some(true), false),
+            (
+                Some("ai_features = true\nagent_access = false"),
+                Some(false),
+                false,
+            ),
+            (Some(""), None, false),
+        ] {
+            let (workspace, cx) = match setting {
+                Some(setting) => launch_with_settings(cx, setting, &profile),
+                None => launch(cx),
+            };
+            cx.executor().allow_parking();
+            assert_eq!(listening(&workspace, cx), listens, "{setting:?}");
+            assert_eq!(path.exists(), listens, "{setting:?}");
+            assert_eq!(
+                agent_access_rows(&workspace, cx),
+                [if listens {
+                    "Disconnect agents and turn access off"
+                } else {
+                    "Turn agent access on"
+                }]
+            );
+
+            quit(workspace, cx);
+            assert!(
+                std::fs::symlink_metadata(&path).is_err(),
+                "{setting:?}: quitting leaves no socket file"
+            );
+            assert_eq!(saved_agent_access(), saved, "{setting:?}");
+        }
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn a_second_window_leaves_a_live_socket_alone_and_says_so(cx: &mut TestAppContext) {
+    use std::os::unix::net::UnixStream;
+
+    store::tests::with_home(|| {
+        let path = crate::agent::socket_path().expect("the test home gives a socket path");
+        let (first_window, _received) = another_window();
+        let (workspace, cx) = launch_with_settings(
+            cx,
+            "ai_features = true\nagent_access = true",
+            &sqlite_profile("orders", "Orders", "agent_visible = true"),
+        );
+        cx.executor().allow_parking();
+
+        assert!(!listening(&workspace, cx));
+        assert_eq!(
+            shown_notice(&workspace, cx).as_deref(),
+            Some(ALREADY_SERVED)
+        );
+        assert_eq!(saved_agent_access(), Some(true), "a decline writes nothing");
+        assert!(
+            UnixStream::connect(&path).is_ok(),
+            "the first window still accepts"
+        );
+
+        workspace.update(cx, |workspace, _| workspace.clear_notice());
+        run_command(&workspace, cx, Command::TurnOnAgentAccess);
+        assert!(!listening(&workspace, cx));
+        assert_eq!(
+            shown_notice(&workspace, cx).as_deref(),
+            Some(ALREADY_SERVED)
+        );
+        assert_eq!(saved_agent_access(), Some(true));
+        assert!(UnixStream::connect(&path).is_ok());
+
+        drop(first_window);
+        run_command(&workspace, cx, Command::TurnOnAgentAccess);
+        assert!(listening(&workspace, cx));
+        assert!(UnixStream::connect(&path).is_ok());
+        assert_eq!(saved_agent_access(), Some(true));
+
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn the_kill_switch_holds_across_two_windows_of_the_same_variant(cx: &mut TestAppContext) {
+    use std::os::unix::net::UnixStream;
+
+    store::tests::with_home(|| {
+        let path = crate::agent::socket_path().expect("the test home gives a socket path");
+        let (first_window, mut received) = another_window();
+        let (workspace, cx) = launch_with_settings(
+            cx,
+            "ai_features = true\nagent_access = true",
+            &sqlite_profile("orders", "Orders", "agent_visible = true"),
+        );
+        cx.executor().allow_parking();
+        assert!(!listening(&workspace, cx));
+        assert_eq!(
+            shown_notice(&workspace, cx).as_deref(),
+            Some(ALREADY_SERVED)
+        );
+
+        // R-02: this window reaches none of the first window's agents, and
+        // says so, while still saving that access is off for every launch.
+        let press = |cx: &mut VisualTestContext| {
+            workspace.update(cx, |workspace, _| workspace.clear_notice());
+            run_command(&workspace, cx, Command::DisconnectAgents);
+        };
+        press(cx);
+        assert_eq!(shown_notice(&workspace, cx).as_deref(), Some(STILL_SERVED));
+        assert_eq!(saved_agent_access(), Some(false));
+        assert!(
+            UnixStream::connect(&path).is_ok(),
+            "the first window is left serving"
+        );
+        assert!(
+            received.try_recv().is_err(),
+            "nothing was sent to the first window"
+        );
+        press(cx);
+        assert_eq!(shown_notice(&workspace, cx).as_deref(), Some(STILL_SERVED));
+        assert_eq!(saved_agent_access(), Some(false));
+
+        // T-04-22: the other window's turn-on and kill switch each survive an
+        // unrelated save made here.
+        let toggle_titlebar = |cx: &mut VisualTestContext| {
+            workspace.update(cx, |workspace, cx| {
+                let color = workspace.settings.color_titlebar;
+                workspace.set_color_titlebar(!color, cx)
+            });
+        };
+        another_window_saves_agent_access(true);
+        toggle_titlebar(cx);
+        assert_eq!(saved_agent_access(), Some(true));
+        another_window_saves_agent_access(false);
+        drop(first_window);
+        toggle_titlebar(cx);
+        assert_eq!(saved_agent_access(), Some(false));
+        assert!(!listening(&workspace, cx));
+        assert!(UnixStream::connect(&path).is_err());
+
+        // The other window turned access on and quit: nothing serves, and
+        // the kill saves off and has nothing to add.
+        another_window_saves_agent_access(true);
+        press(cx);
+        assert_eq!(saved_agent_access(), Some(false));
+        assert_eq!(shown_notice(&workspace, cx), None);
+        let file = store::dbdelve_directory()
+            .expect("the test home has a data directory")
+            .join("profiles.toml");
+        let written = || {
+            std::fs::metadata(&file)
+                .and_then(|metadata| metadata.modified())
+                .expect("profiles.toml has a modification time")
+        };
+        let before = written();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        press(cx);
+        assert_eq!(written(), before, "nothing is written the second time");
+        assert_eq!(shown_notice(&workspace, cx), None);
+
+        quit(workspace, cx);
+        let (workspace, cx) = launch(cx);
+        assert!(!listening(&workspace, cx));
+        assert!(std::fs::symlink_metadata(&path).is_err());
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+fn presence() -> String {
+    frame(r#""kind":"presence""#)
+}
+
+#[cfg(unix)]
+const REJECTED: &str = r#"{"status":"rejected","text":"Agent access was turned off in DBDelve."}"#;
+
+#[cfg(unix)]
+#[gpui::test]
+fn the_kill_switch_rejects_every_pending_call_before_it_closes_the_socket(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) =
+            launch_with_profiles(cx, &sqlite_profile("orders", "Orders", VISIBLE_RW));
+        cx.executor().allow_parking();
+        run_command(&workspace, cx, Command::TurnOnAgentAccess);
+        let path = crate::agent::socket_path().expect("the test home gives a socket path");
+
+        let held = [
+            raw_call(&path, &update_orders()),
+            raw_call(&path, &update_orders()),
+        ];
+        drive_until(cx, |cx| pending_calls(&workspace, cx).len() == 2);
+        let presence = raw_call(&path, &presence());
+        drive_until(cx, |cx| {
+            workspace.read_with(cx, |workspace, _| workspace.agent.presence.len() == 1)
+        });
+        // A waiting approval's dialog holds the keyboard, so the chord is pressed
+        // from inside it, and has to reach the workspace from there.
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("agent-approval"));
+        assert!(dialog_has_keyboard(&workspace, cx));
+
+        cx.simulate_keystrokes("secondary-shift-k");
+        drive_until(cx, |_| {
+            held.iter().all(|call| call.is_finished()) && presence.is_finished()
+        });
+        for call in held {
+            // A whole frame, then the end of the connection: a bare end of
+            // file would read as an empty string.
+            assert_eq!(
+                call.join().expect("the client thread finished"),
+                format!("{REJECTED}\n")
+            );
+        }
+        assert_eq!(
+            presence.join().expect("the client thread finished"),
+            "",
+            "a presence is closed, and is sent nothing"
+        );
+        assert!(pending_calls(&workspace, cx).is_empty());
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), None);
+        assert!(editor_has_keyboard(&workspace, cx));
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.agent.presence.is_empty());
+            assert!(workspace.agent.bridge.is_none());
+        });
+        assert!(std::fs::symlink_metadata(&path).is_err());
+        assert_eq!(saved_agent_access(), Some(false));
+
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn the_kill_switch_answers_its_chord_on_every_surface(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let path = crate::agent::socket_path().expect("the test home gives a socket path");
+
+        // No profile: the welcome surface. A runner whose `PG*` variables make
+        // a profile in front of it drives the main pane instead, which has
+        // the same binding; the form is driven below either way.
+        let (workspace, cx) =
+            launch_with_settings(cx, "ai_features = true\nagent_access = true", "");
+        cx.executor().allow_parking();
+        assert!(listening(&workspace, cx));
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.focus.focus(window, cx)
+        });
+        settle(cx);
+        cx.simulate_keystrokes("secondary-shift-k");
+        settle(cx);
+        assert!(!listening(&workspace, cx));
+        assert!(std::fs::symlink_metadata(&path).is_err());
+        assert_eq!(saved_agent_access(), Some(false));
+        quit(workspace, cx);
+
+        // The connection form, opened over a profile.
+        let (workspace, cx) = launch_with_settings(
+            cx,
+            "ai_features = true\nagent_access = true",
+            &sqlite_profile("orders", "Orders", "agent_visible = true"),
+        );
+        cx.executor().allow_parking();
+        assert!(listening(&workspace, cx));
+        run_command(&workspace, cx, Command::NewConnection);
+        assert!(workspace.read_with(cx, |workspace, _| workspace.form.is_some()));
+        cx.simulate_keystrokes("secondary-shift-k");
+        settle(cx);
+        assert!(!listening(&workspace, cx));
+        assert!(std::fs::symlink_metadata(&path).is_err());
+        assert_eq!(saved_agent_access(), Some(false));
+        quit(workspace, cx);
+    });
+}
+
+/// Escape answers the agent's dialog drawn over the connection form, and
+/// leaves what was typed into the form standing.
+#[cfg(unix)]
+#[gpui::test]
+fn escape_over_the_connection_form_answers_the_agents_dialog_first(cx: &mut TestAppContext) {
+    use crate::agent::policy::{PolicyLevel, PolicyRow};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) =
+            launch_with_profiles(cx, &sqlite_profile("orders", "Orders", VISIBLE_RW));
+        cx.executor().allow_parking();
+        run_command(&workspace, cx, Command::TurnOnAgentAccess);
+        run_command(&workspace, cx, Command::NewConnection);
+        let form_open = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, _| workspace.form.is_some())
+        };
+        assert!(form_open(cx));
+
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_agent_policy(PolicyRow::ExecuteSqlWrites, PolicyLevel::Auto, cx);
+        });
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("agent-writes-auto"));
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), None);
+        assert!(form_open(cx), "the confirmation closes, not the form");
+        assert_eq!(
+            workspace.read_with(cx, |workspace, _| workspace
+                .settings
+                .agent_policy
+                .get(PolicyRow::ExecuteSqlWrites)),
+            PolicyLevel::Ask
+        );
+
+        let path = crate::agent::socket_path().expect("the test home gives a socket path");
+        let held = raw_call(&path, &update_orders());
+        drive_until(cx, |cx| pending_calls(&workspace, cx).len() == 1);
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("agent-approval"));
+        cx.simulate_keystrokes("escape");
+        drive_until(cx, |_| held.is_finished());
+        let answer = held.join().expect("the client thread finished");
+        assert!(answer.contains(r#""status":"rejected""#), "{answer}");
+        assert!(form_open(cx), "the approval is denied, not the form closed");
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn a_click_on_an_empty_table_takes_the_keyboard_for_a_paste(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) =
@@ -11006,31 +16860,976 @@ fn the_ways_to_import_show_only_where_rows_can_be_imported(cx: &mut TestAppConte
 }
 
 #[gpui::test]
-fn file_exports_from_the_menu_ask_for_the_right_file(cx: &mut TestAppContext) {
+fn file_exports_from_the_menu_ask_for_the_selected_formats_file(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
-        let (workspace, cx) =
-            launch_on_sqlite_holding(cx, "create table birds (id integer primary key);");
+        let (workspace, cx) = launch_on_sqlite_holding(
+            cx,
+            "create table birds (id integer primary key); insert into birds values (1);",
+        );
         cx.executor().allow_parking();
         cx.simulate_input("select * from birds");
         cx.simulate_keystrokes("secondary-enter");
         settle(cx);
+        let directory = store::dbdelve_directory()
+            .expect("the test home has a data directory")
+            .join("selected-formats");
+        std::fs::create_dir_all(&directory).unwrap();
 
-        for (downs, name) in [(3, "results.csv"), (4, "results.json"), (5, "results.sql")] {
+        use crate::export::ExportFormat::*;
+        // The extension alone cannot tell the three `.txt` formats apart, so
+        // each file also opens as its own format does.
+        for (format, name, opening) in [
+            (Tsv, "results.tsv", "id\n1"),
+            (Csv, "results.csv", "id\n1"),
+            (Json, "results.json", "["),
+            (Inserts, "results.sql", "INSERT INTO"),
+            (Markdown, "results.md", "| id"),
+            (UnicodeTable, "results.txt", "┌"),
+            (AsciiTable, "results.txt", "+"),
+            (OneRow, "results.txt", "1"),
+        ] {
+            workspace.update(cx, |workspace, cx| workspace.set_export_format(format, cx));
+            settle(cx);
             super::exports::SUGGESTED_NAMES.with_borrow_mut(Vec::clear);
             let bounds = cx
                 .debug_bounds("export-results")
                 .expect("Export button is drawn");
             cx.simulate_click(bounds.center(), gpui::Modifiers::default());
             settle(cx);
-            for _ in 0..downs {
-                cx.simulate_keystrokes("down");
-            }
+            // "Copy to clipboard", then "Export to file".
+            cx.simulate_keystrokes("down down");
             press(cx, "enter");
-            cx.simulate_new_path_selection(|_| None);
-            settle(cx);
+            let path = directory.join(format!("{format:?}-{name}"));
+            let chosen = path.clone();
+            cx.simulate_new_path_selection(|_| Some(chosen));
+            for _ in 0..500 {
+                settle(cx);
+                if path.exists() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
             let asked = super::exports::SUGGESTED_NAMES.with_borrow(Clone::clone);
-            assert_eq!(asked, [name], "{downs} downs");
+            assert_eq!(asked, [name], "{format:?}");
+            let written = std::fs::read_to_string(&path).expect("the file is written");
+            assert!(written.starts_with(opening), "{format:?} wrote {written:?}");
         }
+
+        quit(workspace, cx);
+    });
+}
+
+/// The selector beside Export belongs to its tab: a new tab starts at TSV, a
+/// pick lasts through a re-run, and Ctrl+C writes in it, except for one cell,
+/// which copies its own value.
+#[gpui::test]
+fn the_export_selector_survives_a_rerun_and_ctrl_c_follows_it(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(
+            cx,
+            "create table people (id integer primary key, name text);
+             insert into people values (1, 'ana'), (2, 'bo'), (3, 'cy'), (4, 'di');",
+        );
+        cx.executor().allow_parking();
+        cx.simulate_input("select * from people order by id");
+        cx.simulate_keystrokes("secondary-enter");
+        settle(cx);
+        let format = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, _| workspace.export_format())
+        };
+        assert_eq!(format(cx), crate::export::ExportFormat::Tsv);
+        assert!(cx.debug_bounds("export-format").is_some());
+
+        // One `down` per entry up to Markdown's, wherever the list puts it.
+        let markdown = crate::export::ExportFormat::ALL
+            .iter()
+            .position(|format| *format == crate::export::ExportFormat::Markdown)
+            .expect("the selector lists Markdown");
+        let bounds = cx.debug_bounds("export-format").unwrap();
+        cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+        settle(cx);
+        cx.simulate_keystrokes(&"down ".repeat(markdown + 1));
+        press(cx, "enter");
+        assert_eq!(format(cx), crate::export::ExportFormat::Markdown);
+
+        cx.simulate_keystrokes("secondary-enter");
+        settle(cx);
+        assert_eq!(format(cx), crate::export::ExportFormat::Markdown);
+
+        let cell = |row: usize, col: usize, cx: &mut VisualTestContext| {
+            let header: &'static str = format!("column-header-{col}").leak();
+            let gutter: &'static str = format!("row-number-{row}").leak();
+            let x = cx
+                .debug_bounds(header)
+                .expect("the column is drawn")
+                .center()
+                .x;
+            let y = cx
+                .debug_bounds(gutter)
+                .expect("the row is drawn")
+                .center()
+                .y;
+            gpui::point(x, y)
+        };
+        let copied = |cx: &mut VisualTestContext| {
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .expect("something was copied")
+        };
+        let from = cell(1, 1, cx);
+        cx.simulate_click(from, gpui::Modifiers::default());
+        let to = cell(3, 1, cx);
+        cx.simulate_click(to, gpui::Modifiers::secondary_key());
+        settle(cx);
+        cx.simulate_keystrokes("secondary-c");
+        assert_eq!(copied(cx), "| name |\n| ---- |\n| bo   |\n| di   |");
+
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_export_format(crate::export::ExportFormat::OneRow, cx)
+        });
+        settle(cx);
+        cx.simulate_keystrokes("secondary-c");
+        assert_eq!(copied(cx), "'bo', 'di'");
+
+        // One cell is its own value, in any format.
+        let only = cell(1, 1, cx);
+        cx.simulate_click(only, gpui::Modifiers::default());
+        settle(cx);
+        cx.simulate_keystrokes("secondary-c");
+        assert_eq!(copied(cx), "bo");
+
+        quit(workspace, cx);
+    });
+}
+
+/// Whether a dropdown's menu is up.
+fn menu_is_up(cx: &mut VisualTestContext) -> bool {
+    cx.update(|window, _| {
+        window
+            .context_stack()
+            .iter()
+            .any(|context| context.contains("PopupMenu"))
+    })
+}
+
+/// The CSV Options dialog from the palette, driven by the keyboard alone:
+/// Tab reaches each control, a dropdown opens on `space` and picks on `enter`,
+/// `enter` in the NULL field applies, and `escape` cancels.
+#[gpui::test]
+fn escape_closes_the_csv_options_and_keeps_the_missing_file_question_under_them(
+    cx: &mut TestAppContext,
+) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        let gone = store::home().unwrap().join("gone.sql");
+        workspace.update(cx, |workspace, cx| {
+            workspace.profile_mut().unwrap().session.pending_forget = Some(gone.clone());
+            cx.notify();
+        });
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("forget-file"));
+        cx.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| workspace.open_csv_options(window, cx))
+        });
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("csv-options"));
+
+        press(cx, "escape");
+        assert_eq!(front_dialog(&workspace, cx), Some("forget-file"));
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.csv_options.is_none());
+            assert_eq!(
+                workspace
+                    .profile()
+                    .unwrap()
+                    .session
+                    .pending_forget
+                    .as_deref(),
+                Some(gone.as_path())
+            );
+        });
+        press(cx, "escape");
+        assert_eq!(front_dialog(&workspace, cx), None);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn escape_answers_the_agent_confirmations_over_the_csv_options_first(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        let gone = store::home().unwrap().join("gone.sql");
+        workspace.update(cx, |workspace, cx| {
+            workspace.profile_mut().unwrap().session.pending_forget = Some(gone.clone());
+            cx.notify();
+        });
+        cx.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| workspace.open_csv_options(window, cx))
+        });
+        workspace.update(cx, |workspace, cx| {
+            workspace.agent_visibility_prompt = Some(workspace.profile().unwrap().id.clone());
+            workspace.agent_writes_auto_prompt = true;
+            cx.notify();
+        });
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("agent-writes-auto"));
+
+        press(cx, "escape");
+        assert_eq!(front_dialog(&workspace, cx), Some("agent-visibility"));
+        press(cx, "escape");
+        assert_eq!(front_dialog(&workspace, cx), Some("csv-options"));
+        press(cx, "escape");
+        assert_eq!(front_dialog(&workspace, cx), Some("forget-file"));
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.csv_options.is_none());
+            assert!(!workspace.agent_writes_auto_prompt);
+            assert_eq!(workspace.agent_visibility_prompt, None);
+        });
+        press(cx, "escape");
+        assert_eq!(front_dialog(&workspace, cx), None);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn csv_options_are_set_from_the_keyboard_and_escape_keeps_the_ones_in_force(
+    cx: &mut TestAppContext,
+) {
+    use crate::export::{Delimited, ExportFormat};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(
+            cx,
+            "create table people (id integer primary key, name text);
+             insert into people values (1, 'ana'), (2, null);",
+        );
+        cx.executor().allow_parking();
+        cx.simulate_input("select * from people order by id");
+        cx.simulate_keystrokes("secondary-enter");
+        settle(cx);
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_export_format(ExportFormat::Csv, cx)
+        });
+        settle(cx);
+        let draft = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, cx| {
+                workspace
+                    .csv_options
+                    .as_ref()
+                    .map(|dialog| dialog.draft(cx))
+            })
+        };
+        let in_force = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, _| workspace.settings.csv_export.clone())
+        };
+        let label = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, _| {
+                super::exports::export_label(
+                    workspace.export_format(),
+                    &workspace.settings.csv_export,
+                )
+            })
+        };
+        assert_eq!(label(cx), "CSV");
+        let open = |cx: &mut VisualTestContext| {
+            cx.simulate_keystrokes("secondary-shift-p");
+            settle(cx);
+            cx.simulate_input("Export: CSV Options");
+            press(cx, "enter");
+            assert_eq!(front_dialog(&workspace, cx), Some("csv-options"));
+            assert!(dialog_has_keyboard(&workspace, cx));
+        };
+        // A dropdown's `downs`th entry, counting the first as one.
+        let pick = |downs: usize, cx: &mut VisualTestContext| {
+            press(cx, "space");
+            assert!(menu_is_up(cx), "space opened no list");
+            cx.simulate_keystrokes(&"down ".repeat(downs));
+            press(cx, "enter");
+            assert!(!menu_is_up(cx));
+        };
+
+        open(cx);
+        assert_eq!(draft(cx), Some(Ok(Delimited::default())));
+        // Comma, Semicolon, Tab, Pipe, then Custom.
+        cx.simulate_keystrokes("tab");
+        settle(cx);
+        pick(2, cx);
+        assert_eq!(draft(cx).unwrap().unwrap().delimiter, ';');
+        // Empty field, then Custom text, whose field comes next.
+        cx.simulate_keystrokes("tab");
+        settle(cx);
+        pick(2, cx);
+        cx.simulate_keystrokes("tab");
+        settle(cx);
+        cx.simulate_input("NULL");
+        settle(cx);
+        assert_eq!(draft(cx).unwrap().unwrap().null, "NULL");
+        press(cx, "enter");
+        assert_eq!(front_dialog(&workspace, cx), None);
+        assert!(workspace.read_with(cx, |workspace, _| workspace.csv_options.is_none()));
+        let applied = Delimited {
+            delimiter: ';',
+            null: "NULL".into(),
+            ..Delimited::default()
+        };
+        assert_eq!(in_force(cx), applied);
+        // What the selector's button reads, `Export as: …`; the label is read
+        // off the workspace because the test platform draws no text to read.
+        assert!(cx.debug_bounds("export-format").is_some());
+        assert_eq!(label(cx), "CSV ; •");
+
+        // A change escaped is a change dropped.
+        open(cx);
+        assert_eq!(draft(cx), Some(Ok(applied.clone())));
+        cx.simulate_keystrokes("tab");
+        settle(cx);
+        pick(4, cx);
+        assert_eq!(draft(cx).unwrap().unwrap().delimiter, '|');
+        press(cx, "escape");
+        assert_eq!(front_dialog(&workspace, cx), None);
+        assert!(workspace.read_with(cx, |workspace, _| workspace.csv_options.is_none()));
+        assert_eq!(in_force(cx), applied);
+        assert_eq!(label(cx), "CSV ; •");
+
+        quit(workspace, cx);
+    });
+}
+
+/// The CSV options as `profiles.toml` holds them now.
+fn saved_csv_options() -> crate::export::Delimited {
+    let saved = store::peek_profiles(&[]).expect("the file reads");
+    super::restored_csv_export(
+        saved
+            .settings
+            .as_ref()
+            .and_then(|settings| settings.csv_export.as_ref()),
+    )
+}
+
+/// Another window's Apply stands through a save here of something else, and
+/// this window takes it on; this window's own Apply is what it then writes.
+#[gpui::test]
+fn a_save_keeps_the_csv_options_another_window_applied(cx: &mut TestAppContext) {
+    use crate::export::Delimited;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        workspace.update(cx, |workspace, cx| assert!(workspace.remember_profiles(cx)));
+        let theirs = Delimited {
+            delimiter: ';',
+            ..Delimited::default()
+        };
+        let mut saved = store::peek_profiles(&[]).expect("the file reads");
+        saved
+            .settings
+            .as_mut()
+            .expect("settings are saved")
+            .csv_export = super::stored_csv_export(&theirs);
+        store::save_profiles(&saved).expect("the file is writable");
+
+        workspace.update(cx, |workspace, cx| assert!(workspace.remember_profiles(cx)));
+        assert_eq!(saved_csv_options(), theirs);
+        workspace.read_with(cx, |workspace, _| {
+            assert_eq!(workspace.settings.csv_export, theirs);
+        });
+
+        cx.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| workspace.open_csv_options(window, cx))
+        });
+        workspace.update(cx, |workspace, cx| {
+            workspace.csv_options.as_mut().unwrap().header = false;
+            workspace.apply_csv_options(cx);
+        });
+        let ours = Delimited {
+            header: false,
+            ..theirs
+        };
+        assert_eq!(saved_csv_options(), ours);
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.csv_options.is_none());
+            assert_eq!(workspace.settings.csv_export, ours);
+            assert_eq!(workspace.csv_export_choice, None);
+        });
+        quit(workspace, cx);
+    });
+}
+
+/// The dialog opens on what `profiles.toml` holds, and an export takes it on
+/// as it starts, so options another window applied are neither shown stale
+/// nor written away by an Apply here. This window's own unsaved ones stand.
+#[gpui::test]
+fn the_csv_options_open_on_what_another_window_applied(cx: &mut TestAppContext) {
+    use crate::export::Delimited;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        workspace.update(cx, |workspace, cx| assert!(workspace.remember_profiles(cx)));
+        let theirs = Delimited {
+            delimiter: ';',
+            ..Delimited::default()
+        };
+        let mut saved = store::peek_profiles(&[]).expect("the file reads");
+        saved
+            .settings
+            .as_mut()
+            .expect("settings are saved")
+            .csv_export = super::stored_csv_export(&theirs);
+        store::save_profiles(&saved).expect("the file is writable");
+
+        cx.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| workspace.open_csv_options(window, cx))
+        });
+        workspace.update(cx, |workspace, cx| {
+            let dialog = workspace.csv_options.as_mut().unwrap();
+            assert_eq!(dialog.draft(cx), Ok(theirs.clone()));
+            dialog.header = false;
+            workspace.apply_csv_options(cx);
+        });
+        let ours = Delimited {
+            header: false,
+            ..theirs.clone()
+        };
+        assert_eq!(saved_csv_options(), ours);
+
+        // What an export does as it starts.
+        saved.settings.as_mut().unwrap().csv_export = super::stored_csv_export(&theirs);
+        store::save_profiles(&saved).expect("the file is writable");
+        workspace.update(cx, |workspace, _| {
+            workspace.adopt_saved_csv_export();
+            assert_eq!(workspace.settings.csv_export, theirs);
+            workspace.csv_export_choice = Some(ours.clone());
+            workspace.settings.csv_export = ours.clone();
+            workspace.adopt_saved_csv_export();
+            assert_eq!(workspace.settings.csv_export, ours);
+        });
+        quit(workspace, cx);
+    });
+}
+
+/// Options another window applies while the dialog is open here are kept by
+/// Apply wherever this dialog left an option alone, and a mix of the two that
+/// would not read back is refused rather than stored.
+#[gpui::test]
+fn apply_keeps_what_another_window_applied_while_the_dialog_was_open(cx: &mut TestAppContext) {
+    use crate::export::Delimited;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        workspace.update(cx, |workspace, cx| assert!(workspace.remember_profiles(cx)));
+        let open = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                workspace.update(cx, |workspace, cx| workspace.open_csv_options(window, cx))
+            });
+        };
+        let another_window_applies = |options: &Delimited| {
+            let mut saved = store::peek_profiles(&[]).expect("the file reads");
+            saved
+                .settings
+                .as_mut()
+                .expect("settings are saved")
+                .csv_export = super::stored_csv_export(options);
+            store::save_profiles(&saved).expect("the file is writable");
+        };
+        let theirs = Delimited {
+            delimiter: ';',
+            ..Delimited::default()
+        };
+
+        // Only the header is changed here: their delimiter stands.
+        open(cx);
+        another_window_applies(&theirs);
+        workspace.update(cx, |workspace, cx| {
+            workspace.csv_options.as_mut().unwrap().header = false;
+            workspace.apply_csv_options(cx);
+        });
+        let both = Delimited {
+            header: false,
+            ..theirs.clone()
+        };
+        assert_eq!(saved_csv_options(), both);
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.csv_options.is_none());
+            assert_eq!(workspace.settings.csv_export, both);
+            assert_eq!(workspace.csv_export_choice, None);
+        });
+
+        // A NULL text typed here that holds the delimiter they have since
+        // picked: nothing is stored, and theirs are the ones in force.
+        another_window_applies(&Delimited::default());
+        open(cx);
+        another_window_applies(&theirs);
+        workspace.update_in(cx, |workspace, window, cx| {
+            let dialog = workspace.csv_options.as_mut().unwrap();
+            dialog.null_custom = true;
+            dialog
+                .null_input
+                .update(cx, |input, cx| input.set_value("a;b", window, cx));
+            assert!(dialog.draft(cx).is_ok());
+            workspace.apply_csv_options(cx);
+        });
+        assert_eq!(saved_csv_options(), theirs);
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.csv_options.is_some());
+            assert_eq!(workspace.settings.csv_export, theirs);
+            assert_eq!(workspace.csv_export_choice, None);
+            assert!(
+                workspace
+                    .profile()
+                    .unwrap()
+                    .session
+                    .notice
+                    .as_deref()
+                    .is_some_and(|notice| notice.starts_with("The CSV options were not applied"))
+            );
+        });
+        quit(workspace, cx);
+    });
+}
+
+/// On the welcome surface the dialog goes up over the project-name field, so
+/// `escape` closes it and leaves the name being typed; the next one drops it.
+#[gpui::test]
+fn escape_closes_the_csv_options_before_the_project_name_under_them(cx: &mut TestAppContext) {
+    // A `PG*` connection from the environment opens in place of the welcome
+    // surface, as CI's live-test job sets.
+    if ["PGHOST", "PGPORT", "PGDATABASE", "PGUSER"]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some())
+    {
+        return;
+    }
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        run_command(&workspace, cx, Command::NewProject);
+        workspace.read_with(cx, |workspace, _| assert!(workspace.project_name.is_some()));
+        run_command(&workspace, cx, Command::CsvExportOptions);
+        assert_eq!(front_dialog(&workspace, cx), Some("csv-options"));
+
+        press(cx, "escape");
+        assert_eq!(front_dialog(&workspace, cx), None);
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.csv_options.is_none());
+            assert!(workspace.project_name.is_some());
+        });
+        press(cx, "escape");
+        workspace.read_with(cx, |workspace, _| assert!(workspace.project_name.is_none()));
+        quit(workspace, cx);
+    });
+}
+
+/// The connection form does not draw the dialog, so opening it puts the
+/// dialog away rather than leaving it to come back when the form closes.
+#[gpui::test]
+fn the_connection_form_puts_the_csv_options_away(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        run_command(&workspace, cx, Command::CsvExportOptions);
+        assert_eq!(front_dialog(&workspace, cx), Some("csv-options"));
+        run_command(&workspace, cx, Command::NewConnection);
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.form.is_some());
+            assert!(workspace.csv_options.is_none());
+        });
+        press(cx, "escape");
+        workspace.read_with(cx, |workspace, _| assert!(workspace.form.is_none()));
+        assert_eq!(front_dialog(&workspace, cx), None);
+        quit(workspace, cx);
+    });
+}
+
+/// Apply puts in force only options the file has taken: one it could not
+/// save leaves the dialog open over them and the options in force as they were.
+#[gpui::test]
+fn csv_options_the_file_cannot_take_are_not_put_in_force(cx: &mut TestAppContext) {
+    use crate::export::Delimited;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        let path = store::dbdelve_directory().unwrap().join("profiles.toml");
+        let _ = std::fs::remove_file(&path);
+        std::fs::create_dir(&path).expect("the directory is creatable");
+        cx.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| workspace.open_csv_options(window, cx))
+        });
+        workspace.update(cx, |workspace, cx| {
+            workspace.csv_options.as_mut().unwrap().header = false;
+            workspace.apply_csv_options(cx);
+        });
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.csv_options.is_some());
+            assert_eq!(workspace.settings.csv_export, Delimited::default());
+            assert_eq!(workspace.csv_export_choice, None);
+            assert!(workspace.profile().unwrap().session.notice.is_some());
+        });
+
+        std::fs::remove_dir(&path).expect("the directory is removable");
+        workspace.update(cx, |workspace, cx| workspace.apply_csv_options(cx));
+        let headerless = Delimited {
+            header: false,
+            ..Delimited::default()
+        };
+        assert_eq!(saved_csv_options(), headerless);
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.csv_options.is_none());
+            assert_eq!(workspace.settings.csv_export, headerless);
+        });
+        quit(workspace, cx);
+    });
+}
+
+/// The CSV Options shape files only: `cmd+c` in CSV writes the bytes it wrote
+/// under the defaults, whatever options are in force, while Export to file
+/// writes with them.
+#[gpui::test]
+fn ctrl_c_in_csv_ignores_the_csv_options(cx: &mut TestAppContext) {
+    use crate::export::{Delimited, ExportFormat, LineEnd, Quoting};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(
+            cx,
+            "create table people (id integer primary key, name text, note text);
+             insert into people values (1, 'ana', 'a,b'), (2, null, 'NULL'), (3, 'cy', '');",
+        );
+        cx.executor().allow_parking();
+        cx.simulate_input("select * from people order by id");
+        cx.simulate_keystrokes("secondary-enter");
+        settle(cx);
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_export_format(ExportFormat::Csv, cx)
+        });
+        settle(cx);
+        let set_options = |options: Delimited, cx: &mut VisualTestContext| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.csv_export_choice = Some(options.clone());
+                workspace.settings.csv_export = options;
+                cx.notify();
+            });
+            settle(cx);
+        };
+        // Every row, picked at the gutter, then copied with `cmd+c`.
+        let copy = |cx: &mut VisualTestContext| {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string("before".into()));
+            let first = cx.debug_bounds("row-number-0").unwrap().center();
+            cx.simulate_click(first, gpui::Modifiers::default());
+            let last = cx.debug_bounds("row-number-2").unwrap().center();
+            cx.simulate_click(last, gpui::Modifiers::shift());
+            settle(cx);
+            cx.simulate_keystrokes("secondary-c");
+            settle(cx);
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .expect("something was copied")
+        };
+
+        let default = copy(cx);
+        assert_eq!(
+            default, "id,name,note\n1,ana,\"a,b\"\n2,,NULL\n3,cy,\"\"\n",
+            "the selection is all three rows, in CSV"
+        );
+        set_options(
+            Delimited {
+                delimiter: ';',
+                header: false,
+                null: "NULL".into(),
+                quote: Quoting::All,
+                line_end: LineEnd::CrLf,
+            },
+            cx,
+        );
+        assert_eq!(copy(cx), default);
+
+        // The same options shape the file the Export menu writes.
+        let path = store::dbdelve_directory().unwrap().join("people.csv");
+        let bounds = cx
+            .debug_bounds("export-results")
+            .expect("Export button is drawn");
+        cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+        settle(cx);
+        // "Copy to clipboard", then "Export to file".
+        cx.simulate_keystrokes("down down");
+        press(cx, "enter");
+        let chosen = path.clone();
+        cx.simulate_new_path_selection(|_| Some(chosen));
+        for _ in 0..500 {
+            settle(cx);
+            if path.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("the file is written"),
+            "\"1\";\"ana\";\"a,b\"\r\n\"2\";NULL;\"NULL\"\r\n\"3\";\"cy\";\"\"\r\n"
+        );
+
+        quit(workspace, cx);
+    });
+}
+
+/// A relation tab of `birds` with the selector on INSERTs and two rows
+/// picked at the gutter, ready for a copy that waits on the table.
+fn birds_tab_with_two_rows_picked(
+    workspace: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+) -> Entity<gpui_component::table::TableState<crate::result_grid::ResultGrid>> {
+    let row = explorer_row(workspace, "relation-main\0birds", cx).center();
+    cx.simulate_click(row, gpui::Modifiers::default());
+    settle(cx);
+    workspace.update(cx, |workspace, cx| {
+        workspace.set_export_format(crate::export::ExportFormat::Inserts, cx)
+    });
+    settle(cx);
+    let gutter = |row: usize, cx: &mut VisualTestContext| {
+        let selector: &'static str = format!("row-number-{row}").leak();
+        cx.debug_bounds(selector)
+            .expect("the row is drawn")
+            .center()
+    };
+    let first = gutter(0, cx);
+    cx.simulate_click(first, gpui::Modifiers::default());
+    let second = gutter(1, cx);
+    cx.simulate_click(second, gpui::Modifiers::secondary_key());
+    settle(cx);
+    cx.update(|_, cx| {
+        workspace
+            .read(cx)
+            .profile()
+            .unwrap()
+            .session
+            .active_results()
+            .unwrap()
+            .clone()
+    })
+}
+
+const COPY_BIRDS: &str = "create table birds (id integer primary key, name text);
+     insert into birds values (1, 'wren'), (2, 'tit'), (3, 'kite');";
+
+/// A copy as INSERTs of rows reads what the server fills of the table first,
+/// and remembers it. One cell is its own value and asks the server nothing.
+#[gpui::test]
+fn only_a_copy_of_rows_as_inserts_reads_the_table(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, COPY_BIRDS);
+        cx.executor().allow_parking();
+        let results = birds_tab_with_two_rows_picked(&workspace, cx);
+        let knows = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| results.read(cx).delegate().knows_table_fills())
+        };
+        assert!(!knows(cx));
+
+        // One cell, whatever the selector says.
+        let header: &'static str = "column-header-1";
+        let x = cx
+            .debug_bounds(header)
+            .expect("the column is drawn")
+            .center()
+            .x;
+        let y = cx
+            .debug_bounds("row-number-2")
+            .expect("the row is drawn")
+            .center()
+            .y;
+        cx.simulate_click(gpui::point(x, y), gpui::Modifiers::default());
+        settle(cx);
+        cx.simulate_keystrokes("secondary-c");
+        settle(cx);
+        assert_eq!(
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
+            Some("kite")
+        );
+        assert!(!knows(cx), "one cell waited on the table");
+
+        // Two rows.
+        let first = cx.debug_bounds("row-number-0").unwrap().center();
+        cx.simulate_click(first, gpui::Modifiers::default());
+        let second = cx.debug_bounds("row-number-1").unwrap().center();
+        cx.simulate_click(second, gpui::Modifiers::secondary_key());
+        settle(cx);
+        cx.simulate_keystrokes("secondary-c");
+        settle(cx);
+        let copied = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .expect("something was copied");
+        assert!(
+            copied.contains("INSERT INTO \"main\".\"birds\""),
+            "{copied}"
+        );
+        assert!(knows(cx), "the table was read and remembered");
+
+        quit(workspace, cx);
+    });
+}
+
+/// Whatever lands on the clipboard while a copy reads the table is newer than
+/// the copy, so the copy does not overwrite it. The SQL editor's own copy, the
+/// row panel's, Copy Plan and Copy DDL never count as copies.
+#[gpui::test]
+fn a_copy_that_waits_on_the_table_does_not_overwrite_a_later_copy(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, COPY_BIRDS);
+        cx.executor().allow_parking();
+        birds_tab_with_two_rows_picked(&workspace, cx);
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("before".into()));
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.copy_selection(&crate::actions::CopySelection, window, cx)
+        });
+        // Not settled yet, so the lookup has not answered.
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("newer".into()));
+        settle(cx);
+        assert_eq!(
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
+            Some("newer")
+        );
+        quit(workspace, cx);
+    });
+}
+
+/// A rerun or a sort that replaces the rows a copy was asked on drops the copy,
+/// and says so, rather than writing rows the user no longer sees there.
+#[gpui::test]
+fn a_copy_that_waits_on_the_table_is_dropped_when_its_rows_are_replaced(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, COPY_BIRDS);
+        cx.executor().allow_parking();
+        let results = birds_tab_with_two_rows_picked(&workspace, cx);
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("before".into()));
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.copy_selection(&crate::actions::CopySelection, window, cx)
+        });
+        results.update(cx, |table, _| {
+            table.delegate_mut().sort_in_memory(vec![(1, false)])
+        });
+        settle(cx);
+        assert_eq!(
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
+            Some("before")
+        );
+        workspace.read_with(cx, |workspace, _| {
+            let notice = workspace.profile().unwrap().session.notice.clone();
+            assert!(
+                notice.is_some_and(|notice| notice.contains("The copy was dropped")),
+                "the drop was silent"
+            );
+        });
+        quit(workspace, cx);
+    });
+}
+
+/// The save panel is modeless: a warning for a name chosen once another
+/// surface is in front waits on the profile whose export it is.
+#[gpui::test]
+fn an_extension_warning_waits_on_the_profile_that_asked(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(
+            cx,
+            "create table birds (id integer primary key);
+             insert into birds values (1);",
+        );
+        cx.simulate_input("select * from birds");
+        cx.simulate_keystrokes("secondary-enter");
+        settle(cx);
+        let directory = store::dbdelve_directory().expect("the test home has a data directory");
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_export_format(crate::export::ExportFormat::Csv, cx);
+            workspace.export_results(crate::export::ExportFormat::Csv, cx);
+        });
+        settle(cx);
+        workspace.update(cx, |workspace, cx| {
+            workspace.active = None;
+            cx.notify();
+        });
+        let chosen = directory.join("rows.json");
+        cx.simulate_new_path_selection(|_| Some(chosen));
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), None);
+        workspace.update(cx, |workspace, cx| {
+            workspace.active = Some(0);
+            cx.notify();
+        });
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("extension-mismatch"));
+        quit(workspace, cx);
+    });
+}
+
+/// A name that ends like another format's file asks before it is written, and
+/// either saves the selected format under it or goes back to the save panel.
+#[gpui::test]
+fn a_name_ending_like_another_format_asks_before_it_is_written(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(
+            cx,
+            "create table birds (id integer primary key);
+             insert into birds values (1);",
+        );
+        cx.executor().allow_parking();
+        cx.simulate_input("select * from birds");
+        cx.simulate_keystrokes("secondary-enter");
+        settle(cx);
+        let directory = store::dbdelve_directory().expect("the test home has a data directory");
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_export_format(crate::export::ExportFormat::Csv, cx)
+        });
+        let export_to = |name: &str, cx: &mut VisualTestContext| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.export_results(crate::export::ExportFormat::Csv, cx);
+            });
+            settle(cx);
+            let chosen = directory.join(name);
+            cx.simulate_new_path_selection(|_| Some(chosen));
+            settle(cx);
+        };
+        let wait_for = |path: &std::path::Path, cx: &mut VisualTestContext| {
+            for _ in 0..500 {
+                settle(cx);
+                if path.exists() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            std::fs::read_to_string(path).expect("the file is written")
+        };
+        let click = |selector: &'static str, cx: &mut VisualTestContext| {
+            let bounds = cx.debug_bounds(selector).expect("the button is drawn");
+            cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+            settle(cx);
+        };
+
+        // Save anyway: the file holds the selected format, whatever it is named.
+        export_to("rows.json", cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("extension-mismatch"));
+        assert!(!directory.join("rows.json").exists());
+        click("extension-mismatch-1", cx);
+        assert_eq!(front_dialog(&workspace, cx), None);
+        assert_eq!(wait_for(&directory.join("rows.json"), cx), "id\n1\n");
+
+        // Go back: nothing is written and the panel asks again, for the name.
+        super::exports::SUGGESTED_NAMES.with_borrow_mut(Vec::clear);
+        export_to("again.json", cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("extension-mismatch"));
+        click("extension-mismatch-0", cx);
+        assert_eq!(front_dialog(&workspace, cx), None);
+        assert!(!directory.join("again.json").exists());
+        let asked = super::exports::SUGGESTED_NAMES.with_borrow(Clone::clone);
+        assert_eq!(asked, ["results.csv", "again.json"]);
+        let chosen = directory.join("again.csv");
+        cx.simulate_new_path_selection(|_| Some(chosen));
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), None);
+        assert_eq!(wait_for(&directory.join("again.csv"), cx), "id\n1\n");
+
+        // An extension that is no known format's is nobody's to warn about.
+        export_to("rows.txt", cx);
+        assert_eq!(front_dialog(&workspace, cx), None);
+        assert_eq!(wait_for(&directory.join("rows.txt"), cx), "id\n1\n");
 
         quit(workspace, cx);
     });
@@ -11051,14 +17850,10 @@ fn copy_results_formats_work_from_menu_and_palette_and_restore_focus(cx: &mut Te
         settle(cx);
 
         let read_clipboard = |cx: &mut VisualTestContext| {
-            let item = cx.read_from_clipboard().expect("copy writes the clipboard");
-            let metadata = item.entries().iter().find_map(|entry| match entry {
-                gpui::ClipboardEntry::String(string) => string.metadata.clone(),
-                _ => None,
-            });
-            (item.text().unwrap(), metadata)
+            cx.update(|_, cx| crate::views::read_clipboard(cx))
+                .expect("copy writes the clipboard")
         };
-        let expected = |format: crate::export::ClipboardFormat, cx: &mut VisualTestContext| {
+        let expected = |format: crate::export::ExportFormat, cx: &mut VisualTestContext| {
             workspace.read_with(cx, |workspace, cx| {
                 let grid = workspace
                     .profile()
@@ -11068,7 +17863,9 @@ fn copy_results_formats_work_from_menu_and_palette_and_restore_focus(cx: &mut Te
                     .unwrap()
                     .read(cx)
                     .delegate();
-                format.render(Engine::Sqlite, grid.result()).unwrap()
+                format
+                    .render(Engine::Sqlite, &workspace.insert_target(cx), grid.result())
+                    .unwrap()
             })
         };
         let open_menu = |cx: &mut VisualTestContext| {
@@ -11093,28 +17890,23 @@ fn copy_results_formats_work_from_menu_and_palette_and_restore_focus(cx: &mut Te
                 cx.simulate_click(row, gpui::Modifiers::default());
                 settle(cx);
             }
-            open_menu(cx);
-            cx.simulate_keystrokes("down");
-            press(cx, "enter");
-            assert_eq!(
-                read_clipboard(cx).0,
-                expected(crate::export::ClipboardFormat::Tsv, cx)
-            );
-
-            for (ix, format) in crate::export::ClipboardFormat::ALL.into_iter().enumerate() {
+            for format in crate::export::ExportFormat::ALL {
+                workspace.update(cx, |workspace, cx| workspace.set_export_format(format, cx));
+                settle(cx);
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string("before menu".into()));
+                let (_, stale) = read_clipboard(cx);
+                assert!(stale.is_none(), "an earlier copy's rows stay with its text");
                 open_menu(cx);
-                cx.simulate_keystrokes("down down");
-                settle(cx);
-                // The menu hangs off the right edge, so its submenu opens leftwards.
-                cx.simulate_keystrokes("left");
-                settle(cx);
-                for _ in 0..ix {
-                    cx.simulate_keystrokes("down");
-                }
+                // "Copy to clipboard", in the format the selector shows.
+                cx.simulate_keystrokes("down");
                 press(cx, "enter");
                 let (text, metadata) = read_clipboard(cx);
                 assert_eq!(text, expected(format, cx), "menu {format:?}");
+                if format == crate::export::ExportFormat::Html {
+                    // The same markup is offered as HTML and as text.
+                    let html = cx.update(|_, cx| crate::views::copied_html(cx));
+                    assert_eq!(html.as_deref(), Some(text.as_str()));
+                }
                 let metadata = metadata.expect("all successful table copies carry original rows");
                 let metadata: serde_json::Value = serde_json::from_str(&metadata).unwrap();
                 assert_eq!(metadata["rows"][0]["note"], serde_json::Value::Null);
@@ -11146,7 +17938,7 @@ fn copy_results_formats_work_from_menu_and_palette_and_restore_focus(cx: &mut Te
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string("before palette".into()));
                 cx.simulate_keystrokes("secondary-shift-p");
                 settle(cx);
-                cx.simulate_input(&format!("Copy results as {}", format.label()));
+                cx.simulate_input("Copy results to clipboard");
                 press(cx, "enter");
                 assert_eq!(read_clipboard(cx).0, text, "palette {format:?}");
             }
@@ -11164,7 +17956,11 @@ fn copy_results_formats_work_from_menu_and_palette_and_restore_focus(cx: &mut Te
                     "Escape returns a live dispatch path"
                 );
             });
-            // The existing copy action still defaults to TSV after a table format was used.
+            // The existing copy action still defaults to TSV after a table format
+            // was used. Copy Results has no default chord, so it is dispatched
+            // once the chord has moved the keyboard to the results; a sentinel
+            // first, so a copy that did nothing cannot pass on an earlier one.
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string("before copy".into()));
             cx.simulate_keystrokes("secondary-k r");
             settle(cx);
             cx.update(|window, cx| {
@@ -11172,7 +17968,7 @@ fn copy_results_formats_work_from_menu_and_palette_and_restore_focus(cx: &mut Te
             });
             assert_eq!(
                 read_clipboard(cx).0,
-                expected(crate::export::ClipboardFormat::Tsv, cx)
+                expected(crate::export::ExportFormat::Tsv, cx)
             );
             if !object_tab {
                 assert_eq!(buffer(&workspace, cx), sql);
@@ -11197,7 +17993,7 @@ fn copy_results_formats_work_from_menu_and_palette_and_restore_focus(cx: &mut Te
                 workspace.update(cx, |_, cx| cx.notify());
                 settle(cx);
                 assert!(cx.debug_bounds("export-results").is_none());
-                for format in crate::export::ClipboardFormat::ALL {
+                for format in crate::export::ExportFormat::ALL {
                     workspace.update(cx, |workspace, cx| workspace.copy_results_as(format, cx));
                     assert_eq!(read_clipboard(cx).0, expected(format, cx));
                     assert!(!read_clipboard(cx).0.contains("pending"));
@@ -11238,7 +18034,11 @@ fn refused_table_copies_preserve_the_clipboard(cx: &mut TestAppContext) {
                 crate::result_grid::ResultGrid::new(result, crate::sql::Mode::ReadOnly);
         });
         cx.write_to_clipboard(gpui::ClipboardItem::new_string("previous clipboard".into()));
-        for format in crate::export::ClipboardFormat::ALL.into_iter().skip(2) {
+        for format in [
+            crate::export::ExportFormat::Markdown,
+            crate::export::ExportFormat::UnicodeTable,
+            crate::export::ExportFormat::AsciiTable,
+        ] {
             workspace.update(cx, |workspace, cx| workspace.copy_results_as(format, cx));
             assert_eq!(
                 cx.read_from_clipboard().unwrap().text().as_deref(),
@@ -11264,7 +18064,7 @@ fn refused_table_copies_preserve_the_clipboard(cx: &mut TestAppContext) {
             );
         });
         workspace.update(cx, |workspace, cx| {
-            workspace.copy_results_as(crate::export::ClipboardFormat::AsciiTable, cx);
+            workspace.copy_results_as(crate::export::ExportFormat::AsciiTable, cx);
         });
         let item = cx.read_from_clipboard().unwrap();
         assert_eq!(
@@ -11305,7 +18105,7 @@ fn refused_table_copies_preserve_the_clipboard(cx: &mut TestAppContext) {
             .streaming(0),
         ] {
             grid.update(cx, |grid, _| *grid.delegate_mut() = result);
-            for format in crate::export::ClipboardFormat::ALL {
+            for format in crate::export::ExportFormat::ALL {
                 workspace.update(cx, |workspace, cx| workspace.copy_results_as(format, cx));
                 assert_eq!(
                     cx.read_from_clipboard().unwrap().text().as_deref(),
@@ -11607,6 +18407,6125 @@ fn a_connect_that_fails_leaves_no_saved_filter_waiting(cx: &mut TestAppContext) 
     });
 }
 
+/// The call the approval dialog is about.
+fn front_approval_id(
+    workspace: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+) -> Option<crate::agent::CallId> {
+    workspace.read_with(cx, |workspace, _| {
+        workspace.front_approval().map(|call| call.id)
+    })
+}
+
+fn denied() -> crate::agent::Reply {
+    crate::agent::Reply {
+        status: crate::agent::Status::Rejected,
+        text: "The statement was denied in DBDelve and was not run. Don't send it again; ask the user what they want instead.".to_string(),
+    }
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn an_approved_statement_waits_for_the_human_and_runs_only_after_approve(cx: &mut TestAppContext) {
+    use crate::{agent::Status, session::ProfileState, sql::Mode};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "mode = \"read-write\"");
+        cx.executor().allow_parking();
+        run_command(&workspace, cx, Command::TurnOnAgentAccess);
+        let path = crate::agent::socket_path().expect("the test home gives a socket path");
+
+        let shim = crate::agent::shim::testing::call_through_the_shim(
+            path,
+            "execute_sql",
+            serde_json::json!({ "connection": "Orders", "sql": UPDATE_ONE }),
+        );
+        drive_until(cx, |cx| pending_calls(&workspace, cx).len() == 1);
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("agent-approval"));
+        assert!(!shim.is_finished(), "the agent waits for the human");
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.agent.lanes.is_empty(), "a connection was opened");
+            assert!(workspace.agent.writes.is_empty(), "a write was started");
+        });
+        assert_eq!(email_of(1).as_deref(), Some("a@x"));
+
+        approve_front(cx);
+        drive_until(cx, |_| shim.is_finished());
+        let result = shim.join().expect("the shim's thread ends");
+        assert_eq!(result["isError"], false, "{result}");
+        assert_eq!(
+            result["content"][0]["text"],
+            "status: executed\nThe server reported 1 row affected."
+        );
+        assert_eq!(email_of(1).as_deref(), Some("z@x"));
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.agent.writes.is_empty());
+            assert!(workspace.agent.lanes.is_empty());
+            let orders = workspace
+                .profiles
+                .iter()
+                .find(|profile| profile.id == "orders")
+                .expect("the profile was restored");
+            assert!(
+                matches!(orders.state, ProfileState::Idle),
+                "approving a write connected the user's profile"
+            );
+            let entry = workspace.agent.log.front().expect("the call is logged");
+            assert_eq!(entry.status, Status::Executed);
+            assert_eq!(
+                entry.verdict,
+                Some(super::agent::AuditVerdict::Approve {
+                    mode: Mode::ReadWrite,
+                    expiry: None
+                })
+            );
+        });
+        assert!(editor_has_keyboard(&workspace, cx));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn an_approved_ddl_says_it_ran_not_that_no_row_changed(cx: &mut TestAppContext) {
+    use crate::agent::Status;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "mode = \"read-write\"");
+        for (sql, text) in [
+            ("CREATE INDEX i ON t (email)", "The statement ran."),
+            (
+                "UPDATE t SET email = 'q' WHERE id > 1",
+                "The server reported 2 rows affected.",
+            ),
+        ] {
+            let (_, answers) = inject_approval(&workspace, cx, "Orders", sql);
+            approve_front(cx);
+            let answer = answer_of(cx, &answers);
+            assert_eq!(answer.status, Status::Executed, "{sql}: {}", answer.text);
+            assert_eq!(answer.text, text, "{sql}");
+        }
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn an_approved_write_that_fails_answers_and_records_the_same_words(cx: &mut TestAppContext) {
+    use crate::agent::Status;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "mode = \"read-write\"");
+        let (id, answers) = inject_approval(&workspace, cx, "Orders", "UPDATE missing SET a = 1");
+        approve_front(cx);
+        let answer = answer_of(cx, &answers);
+        assert_eq!(answer.status, Status::Failed, "{}", answer.text);
+        assert!(!answer.text.is_empty());
+
+        let lines = audit_of(id);
+        let outcome = lines.last().expect("the call was audited");
+        assert_eq!(outcome["phase"], "outcome");
+        assert_eq!(outcome["status"], "failed");
+        assert_eq!(outcome["error"], answer.text.as_str(), "{outcome}");
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn approve_is_inert_until_armed(cx: &mut TestAppContext) {
+    use std::{sync::mpsc::TryRecvError, time::Duration};
+
+    use super::agent::ARM_DELAY;
+    use crate::agent::Status;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "mode = \"read-write\"");
+        let (id, answers) = inject_approval(&workspace, cx, "Orders", UPDATE_ONE);
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("agent-approval"));
+        let state = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, _| {
+                (workspace.agent.revealed, workspace.agent.armed)
+            })
+        };
+        assert_eq!(state(cx), (Some(id), None), "the dialog was revealed");
+
+        let approve = cx
+            .debug_bounds("agent-approval-approve")
+            .expect("the dialog draws Approve");
+        cx.simulate_click(approve.center(), gpui::Modifiers::default());
+        settle(cx);
+        workspace.update(cx, |workspace, cx| workspace.approve_call(id, cx));
+        assert_eq!(pending_calls(&workspace, cx), [id]);
+        assert_eq!(answers.try_recv().err(), Some(TryRecvError::Empty));
+        assert_eq!(email_of(1).as_deref(), Some("a@x"));
+
+        cx.executor()
+            .advance_clock(ARM_DELAY - Duration::from_millis(1));
+        settle(cx);
+        assert_eq!(state(cx).1, None, "armed a millisecond early");
+        cx.executor().advance_clock(Duration::from_millis(1));
+        settle(cx);
+        assert_eq!(state(cx).1, Some(id));
+
+        approve_front(cx);
+        let answer = answer_of(cx, &answers);
+        assert_eq!(answer.status, Status::Executed, "{}", answer.text);
+        assert_eq!(email_of(1).as_deref(), Some("z@x"));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn an_approval_covered_by_another_dialog_is_not_armed_until_it_is_shown_again(
+    cx: &mut TestAppContext,
+) {
+    use std::time::Duration;
+
+    use super::agent::ARM_DELAY;
+    use crate::actions::ShowAgentActivity;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "mode = \"read-write\"");
+        let (id, _answers) = inject_approval(&workspace, cx, "Orders", UPDATE_ONE);
+        settle(cx);
+        let armed = |cx: &mut VisualTestContext| workspace.read_with(cx, |w, _| w.agent.armed);
+
+        cx.update(|window, cx| window.dispatch_action(Box::new(ShowAgentActivity), cx));
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("agent-audit"));
+        cx.executor()
+            .advance_clock(ARM_DELAY + Duration::from_millis(1));
+        settle(cx);
+        assert_eq!(
+            armed(cx),
+            None,
+            "armed under a dialog the person is reading"
+        );
+
+        workspace.update(cx, |workspace, cx| workspace.close_agent_audit(cx));
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("agent-approval"));
+        assert_eq!(armed(cx), None, "armed the moment it was uncovered");
+        cx.executor()
+            .advance_clock(ARM_DELAY - Duration::from_millis(1));
+        settle(cx);
+        assert_eq!(armed(cx), None);
+        cx.executor().advance_clock(Duration::from_millis(1));
+        settle(cx);
+        assert_eq!(armed(cx), Some(id));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn an_approval_under_the_palette_is_not_armed_until_the_palette_closes(cx: &mut TestAppContext) {
+    use std::time::Duration;
+
+    use super::agent::ARM_DELAY;
+    use crate::actions::CommandPalette;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "mode = \"read-write\"");
+        let armed = |cx: &mut VisualTestContext| workspace.read_with(cx, |w, _| w.agent.armed);
+        let open_palette = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| window.dispatch_action(Box::new(CommandPalette), cx));
+            settle(cx);
+            assert!(workspace.read_with(cx, |w, _| w.palette.is_some()));
+        };
+        let close_palette = |cx: &mut VisualTestContext| {
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.close_palette(window, cx)
+            });
+            settle(cx);
+        };
+
+        // A call that arrives under the palette.
+        open_palette(cx);
+        let (id, _answers) = inject_approval(&workspace, cx, "Orders", UPDATE_ONE);
+        settle(cx);
+        assert_eq!(
+            workspace.read_with(cx, |w, _| w.agent.attended),
+            Some(id),
+            "the window asks for attention all the same"
+        );
+        cx.executor()
+            .advance_clock(ARM_DELAY + Duration::from_millis(1));
+        settle(cx);
+        assert_eq!(armed(cx), None, "armed under the palette");
+
+        close_palette(cx);
+        assert_eq!(armed(cx), None, "armed the moment the palette closed");
+        cx.executor()
+            .advance_clock(ARM_DELAY - Duration::from_millis(1));
+        settle(cx);
+        assert_eq!(armed(cx), None);
+        cx.executor().advance_clock(Duration::from_millis(1));
+        settle(cx);
+        assert_eq!(armed(cx), Some(id));
+
+        // The palette opened over an armed approval disarms it until it closes.
+        open_palette(cx);
+        assert_eq!(armed(cx), None, "still armed under the palette");
+        close_palette(cx);
+        assert_eq!(armed(cx), None);
+        cx.executor().advance_clock(ARM_DELAY);
+        settle(cx);
+        assert_eq!(armed(cx), Some(id));
+        quit(workspace, cx);
+    });
+}
+
+/// A press and release of the left button at `at`, with the counts a person's
+/// double click or a window-activating click carries.
+fn mouse_press(
+    cx: &mut VisualTestContext,
+    at: gpui::Point<gpui::Pixels>,
+    count: usize,
+    first: bool,
+) {
+    cx.simulate_event(gpui::MouseDownEvent {
+        button: gpui::MouseButton::Left,
+        position: at,
+        modifiers: gpui::Modifiers::default(),
+        click_count: count,
+        first_mouse: first,
+    });
+    cx.simulate_event(gpui::MouseUpEvent {
+        button: gpui::MouseButton::Left,
+        position: at,
+        modifiers: gpui::Modifiers::default(),
+        click_count: count,
+    });
+    settle(cx);
+}
+
+/// Approve's centre, once it is drawn.
+fn approve_centre(cx: &mut VisualTestContext) -> gpui::Point<gpui::Pixels> {
+    cx.debug_bounds("agent-approval-approve")
+        .expect("the dialog draws Approve")
+        .center()
+}
+
+#[gpui::test]
+fn a_double_or_activating_click_never_approves(cx: &mut TestAppContext) {
+    use std::sync::mpsc::TryRecvError;
+
+    use crate::agent::Status;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "mode = \"read-write\"");
+        let (id, answers) = inject_approval(&workspace, cx, "Orders", UPDATE_ONE);
+        settle(cx);
+        cx.executor().advance_clock(super::agent::ARM_DELAY);
+        settle(cx);
+        assert_eq!(workspace.read_with(cx, |w, _| w.agent.armed), Some(id));
+
+        let at = approve_centre(cx);
+        for (count, first) in [(2, false), (1, true)] {
+            mouse_press(cx, at, count, first);
+            assert_eq!(pending_calls(&workspace, cx), [id], "{count} {first}");
+            assert_eq!(
+                answers.try_recv().err(),
+                Some(TryRecvError::Empty),
+                "{count} {first}"
+            );
+            assert_eq!(email_of(1).as_deref(), Some("a@x"), "{count} {first}");
+        }
+
+        mouse_press(cx, at, 1, false);
+        let answer = answer_of(cx, &answers);
+        assert_eq!(answer.status, Status::Executed, "{}", answer.text);
+        assert_eq!(email_of(1).as_deref(), Some("z@x"));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_revealed_approval_arms_again(cx: &mut TestAppContext) {
+    use std::{sync::mpsc::TryRecvError, time::Duration};
+
+    use super::agent::ARM_DELAY;
+    use crate::{actions::ShowAgentActivity, agent::Status};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "mode = \"read-write\"");
+        let (id, answers) = inject_approval(&workspace, cx, "Orders", UPDATE_ONE);
+        settle(cx);
+        cx.executor().advance_clock(ARM_DELAY);
+        settle(cx);
+        let armed = |cx: &mut VisualTestContext| workspace.read_with(cx, |w, _| w.agent.armed);
+        assert_eq!(armed(cx), Some(id), "armed the first time");
+
+        cx.update(|window, cx| window.dispatch_action(Box::new(ShowAgentActivity), cx));
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("agent-audit"));
+        workspace.update(cx, |workspace, cx| workspace.close_agent_audit(cx));
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("agent-approval"));
+        assert_eq!(armed(cx), None, "armed the moment it was uncovered");
+
+        let at = approve_centre(cx);
+        mouse_press(cx, at, 1, false);
+        assert_eq!(pending_calls(&workspace, cx), [id], "approved while inert");
+        assert_eq!(answers.try_recv().err(), Some(TryRecvError::Empty));
+        assert_eq!(email_of(1).as_deref(), Some("a@x"));
+
+        cx.executor()
+            .advance_clock(ARM_DELAY - Duration::from_millis(1));
+        settle(cx);
+        assert_eq!(armed(cx), None, "armed a millisecond early");
+        cx.executor().advance_clock(Duration::from_millis(1));
+        settle(cx);
+        assert_eq!(armed(cx), Some(id));
+
+        let at = approve_centre(cx);
+        mouse_press(cx, at, 1, false);
+        let answer = answer_of(cx, &answers);
+        assert_eq!(answer.status, Status::Executed, "{}", answer.text);
+        assert_eq!(email_of(1).as_deref(), Some("z@x"));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn the_next_approval_is_inert_after_the_first_is_answered(cx: &mut TestAppContext) {
+    use std::{sync::mpsc::TryRecvError, time::Duration};
+
+    use super::agent::ARM_DELAY;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "mode = \"read-write\"");
+        let (first, first_answers) = inject_approval(&workspace, cx, "Orders", UPDATE_ONE);
+        let (second, second_answers) = inject_call_with(
+            &workspace,
+            cx,
+            crate::agent::tools::Tool::ExecuteSql,
+            Some("Orders"),
+            crate::agent::CallArgs {
+                sql: Some(UPDATE_ONE.to_string()),
+                ..Default::default()
+            },
+        );
+        settle(cx);
+        cx.executor().advance_clock(ARM_DELAY);
+        settle(cx);
+        let armed = |cx: &mut VisualTestContext| workspace.read_with(cx, |w, _| w.agent.armed);
+        assert_eq!(armed(cx), Some(first));
+
+        workspace.update(cx, |workspace, cx| workspace.deny_call(first, cx));
+        settle(cx);
+        assert_eq!(first_answers.try_recv().ok(), Some(denied()));
+        assert_eq!(pending_calls(&workspace, cx), [second]);
+        assert_eq!(front_dialog(&workspace, cx), Some("agent-approval"));
+        assert_eq!(armed(cx), None, "the next call inherited the arm");
+
+        let at = approve_centre(cx);
+        mouse_press(cx, at, 1, false);
+        assert_eq!(pending_calls(&workspace, cx), [second]);
+        assert_eq!(second_answers.try_recv().err(), Some(TryRecvError::Empty));
+        assert_eq!(email_of(1).as_deref(), Some("a@x"));
+
+        cx.executor()
+            .advance_clock(ARM_DELAY - Duration::from_millis(1));
+        settle(cx);
+        assert_eq!(armed(cx), None, "armed a millisecond early");
+        cx.executor().advance_clock(Duration::from_millis(1));
+        settle(cx);
+        assert_eq!(armed(cx), Some(second));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn approving_nothing_changes_nothing(cx: &mut TestAppContext) {
+    use std::sync::mpsc::TryRecvError;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "mode = \"read-write\"");
+        let shape = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |w, _| {
+                (w.agent.calls.len(), w.agent.log.len(), w.agent.writes.len())
+            })
+        };
+        let before = shape(cx);
+        workspace.update(cx, |workspace, cx| {
+            assert!(
+                !workspace.deny_front_approval(cx),
+                "escape spent on nothing"
+            );
+            workspace.approve_call(crate::agent::CallId(u64::MAX), cx);
+        });
+        assert_eq!(shape(cx), before, "nothing pending");
+
+        let (id, answers) = inject_approval(&workspace, cx, "Orders", UPDATE_ONE);
+        settle(cx);
+        cx.executor().advance_clock(super::agent::ARM_DELAY);
+        settle(cx);
+        workspace.update(cx, |workspace, cx| {
+            workspace.approve_call(crate::agent::CallId(u64::MAX), cx)
+        });
+        assert_eq!(pending_calls(&workspace, cx), [id], "an id never issued");
+        assert_eq!(answers.try_recv().err(), Some(TryRecvError::Empty));
+
+        workspace.update(cx, |workspace, cx| workspace.deny_call(id, cx));
+        settle(cx);
+        assert_eq!(answers.try_recv().ok(), Some(denied()));
+        let denied_shape = shape(cx);
+        workspace.update(cx, |workspace, cx| {
+            workspace.approve_call(id, cx);
+            assert!(!workspace.deny_front_approval(cx));
+        });
+        assert_eq!(shape(cx), denied_shape, "a call already denied");
+        // Its reply was sent once and the call dropped with it.
+        assert_eq!(answers.try_recv().err(), Some(TryRecvError::Disconnected));
+        assert_eq!(email_of(1).as_deref(), Some("a@x"));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn attention_is_asked_once_per_approval(cx: &mut TestAppContext) {
+    use crate::actions::ShowAgentActivity;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "mode = \"read-write\"");
+        let attended =
+            |cx: &mut VisualTestContext| workspace.read_with(cx, |w, _| w.agent.attended);
+        settle(cx);
+        assert_eq!(attended(cx), None, "asked with nothing to approve");
+
+        let (first, _first_answers) = inject_approval(&workspace, cx, "Orders", UPDATE_ONE);
+        settle(cx);
+        assert_eq!(attended(cx), Some(first));
+
+        // Covered and revealed again: the same call, so no second request.
+        cx.update(|window, cx| window.dispatch_action(Box::new(ShowAgentActivity), cx));
+        settle(cx);
+        workspace.update(cx, |workspace, cx| workspace.close_agent_audit(cx));
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("agent-approval"));
+        assert_eq!(
+            workspace.read_with(cx, |w, _| w.agent.revealed),
+            Some(first)
+        );
+        assert_eq!(attended(cx), Some(first));
+
+        let (second, _second_answers) = inject_call_with(
+            &workspace,
+            cx,
+            crate::agent::tools::Tool::ExecuteSql,
+            Some("Orders"),
+            crate::agent::CallArgs {
+                sql: Some(UPDATE_ONE.to_string()),
+                ..Default::default()
+            },
+        );
+        settle(cx);
+        assert_eq!(
+            attended(cx),
+            Some(first),
+            "asked for a call behind the front"
+        );
+
+        workspace.update(cx, |workspace, cx| workspace.deny_call(first, cx));
+        settle(cx);
+        assert_eq!(attended(cx), Some(second));
+
+        workspace.update(cx, |workspace, cx| workspace.deny_call(second, cx));
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), None);
+        assert_eq!(attended(cx), Some(second), "asked with nothing to approve");
+        quit(workspace, cx);
+    });
+}
+
+#[test]
+fn the_approval_surface_animates_nothing() {
+    let forms = include_str!("forms.rs");
+    let from = forms
+        .find("fn render_agent_approval")
+        .expect("the approval render exists");
+    let render = &forms[from..];
+    let render = &render[..render
+        .find("\n    pub(crate) fn ")
+        .expect("another method follows the render")];
+    for moving in [
+        "with_animation",
+        "Animation::",
+        "smooth_scroll",
+        "Spinner",
+        "request_animation_frame",
+    ] {
+        assert!(
+            !render.contains(moving),
+            "the approval surface holds {moving}"
+        );
+    }
+
+    let agent = include_str!("agent.rs");
+    let from = agent.find("fn reveal_approval").expect("the reveal exists");
+    let reveal = &agent[from..];
+    let reveal = &reveal[..reveal
+        .find("\n    pub(crate) fn ")
+        .expect("another method follows the reveal")];
+    assert_eq!(reveal.matches("request_attention").count(), 1);
+    assert!(
+        !reveal.contains("activate"),
+        "the reveal takes the window forward"
+    );
+    for (file, text) in [
+        ("forms.rs", forms),
+        ("mod.rs", include_str!("mod.rs")),
+        ("tabs.rs", include_str!("tabs.rs")),
+    ] {
+        assert!(
+            !text.contains("request_attention"),
+            "{file} asks for attention"
+        );
+    }
+}
+
+#[gpui::test]
+fn the_approval_draws_every_line_of_a_long_statement(cx: &mut TestAppContext) {
+    use crate::sql::{AgentVerdict, agent_gate};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "mode = \"read-write\"");
+        // The carriage return after the last token, not inside a comment,
+        // which the gate may refuse as unreadable.
+        let comments = (0..299)
+            .map(|n| format!("-- line {n}"))
+            .collect::<Vec<_>>()
+            .join("\r\n");
+        let sql = format!("{comments}\r\n{UPDATE_ONE}\r");
+        assert!(
+            matches!(
+                agent_gate(Engine::Sqlite, &sql, crate::sql::Mode::ReadWrite),
+                AgentVerdict::Approve(..)
+            ),
+            "the statement is one the gate holds for approval"
+        );
+        inject_approval(&workspace, cx, "Orders", &sql);
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("agent-approval"));
+
+        let block = cx
+            .debug_bounds("agent-approval-sql")
+            .expect("the statement block is drawn");
+        assert!(
+            f32::from(block.size.height) <= theme::layout::APPROVAL_TEXT_MAX_HEIGHT,
+            "the block is {:?} tall",
+            block.size.height
+        );
+        for line in [0, 299] {
+            assert!(
+                cx.debug_bounds(format!("agent-approval-line-{line}").leak())
+                    .is_some(),
+                "line {line} has no element"
+            );
+        }
+        assert!(cx.debug_bounds("agent-approval-label").is_some());
+        assert!(cx.debug_bounds("agent-approval-size").is_some());
+        let window = cx.update(|window, _| window.viewport_size());
+        let window =
+            gpui::Bounds::from_corners(gpui::point(gpui::px(0.), gpui::px(0.)), window.into());
+        for button in ["agent-approval-0", "agent-approval-approve"] {
+            let bounds = cx.debug_bounds(button).expect("the button is drawn");
+            assert!(
+                window.contains(&bounds.origin) && window.contains(&bounds.bottom_right()),
+                "{button} at {bounds:?} is outside the window {window:?}"
+            );
+        }
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn on_a_short_window_the_approval_keeps_deny_and_approve_on_screen(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        // A file not in WAL mode, so the write carries its lock fact too.
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "mode = \"read-write\"");
+        let comments = (0..299)
+            .map(|n| format!("-- line {n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        inject_approval(
+            &workspace,
+            cx,
+            "Orders",
+            &format!("{comments}\n{UPDATE_ONE}"),
+        );
+        // A second call, so "1 more waiting" is drawn as well.
+        inject_update(&workspace, cx, Some("Orders"));
+        cx.simulate_resize(gpui::size(gpui::px(1024.), gpui::px(600.)));
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("agent-approval"));
+        assert!(cx.debug_bounds("agent-approval-waiting").is_some());
+
+        let window = cx.update(|window, _| window.viewport_size());
+        assert_eq!(f32::from(window.height), 600.);
+        let window =
+            gpui::Bounds::from_corners(gpui::point(gpui::px(0.), gpui::px(0.)), window.into());
+        for button in ["agent-approval-0", "agent-approval-approve"] {
+            let bounds = cx.debug_bounds(button).expect("the button is drawn");
+            assert!(
+                window.contains(&bounds.origin) && window.contains(&bounds.bottom_right()),
+                "{button} at {bounds:?} is outside the window {window:?}"
+            );
+        }
+        let block = cx
+            .debug_bounds("agent-approval-sql")
+            .expect("the statement block is drawn");
+        assert!(
+            f32::from(block.size.height) > 40.,
+            "the statement is squeezed to {:?}",
+            block.size.height
+        );
+        let bar = cx
+            .debug_bounds("agent-approval-scrollbar")
+            .expect("the statement block draws a scrollbar");
+        assert_eq!(bar, block, "the scrollbar lies over the statement block");
+
+        // The scrollbar over it does not take the wheel from the statement.
+        let offset = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |w, _| {
+                w.approval_scroll
+                    .borrow()
+                    .as_ref()
+                    .map(|(_, handle)| handle.offset().y)
+            })
+        };
+        assert_eq!(offset(cx), Some(gpui::px(0.)));
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position: block.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(-120.))),
+            modifiers: gpui::Modifiers::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+        });
+        settle(cx);
+        assert!(
+            offset(cx).is_some_and(|y| y < gpui::px(0.)),
+            "the wheel did not scroll the statement: {:?}",
+            offset(cx)
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[test]
+fn the_approval_draws_its_own_statement_not_the_audit_copy() {
+    let forms = include_str!("forms.rs");
+    let from = forms
+        .find("fn render_agent_approval")
+        .expect("the approval render exists");
+    let render = &forms[from..];
+    let render = &render[..render
+        .find("\n    pub(crate) fn ")
+        .expect("another method follows the render")];
+    // rustfmt breaks the call's arguments onto lines of their own.
+    let render = render.split_whitespace().collect::<String>();
+    assert!(
+        render.contains("code_lines_visible(&approval.sql"),
+        "{render}"
+    );
+    assert!(!render.contains("agent.log"));
+    assert!(!render.contains("code_lines(&"));
+}
+
+#[gpui::test]
+fn the_approval_states_its_facts_and_how_many_more_wait(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "mode = \"read-write\"");
+        inject_approval(&workspace, cx, "Orders", UPDATE_ONE);
+        inject_update(&workspace, cx, Some("Orders"));
+        settle(cx);
+        assert_eq!(pending_calls(&workspace, cx).len(), 2);
+        assert_eq!(front_dialog(&workspace, cx), Some("agent-approval"));
+        assert!(cx.debug_bounds("agent-approval-facts").is_some());
+        assert!(
+            cx.debug_bounds("agent-approval-waiting").is_some(),
+            "two wait and the count says so"
+        );
+
+        assert!(workspace.update(cx, |workspace, cx| workspace.deny_front_approval(cx)));
+        settle(cx);
+        assert_eq!(pending_calls(&workspace, cx).len(), 1);
+        assert!(cx.debug_bounds("agent-approval-facts").is_some());
+        assert!(
+            cx.debug_bounds("agent-approval-waiting").is_none(),
+            "nothing waits behind the last"
+        );
+        quit(workspace, cx);
+    });
+}
+
+/// A statement whose first frame is past the wire's limit never reaches a
+/// dialog: the app's socket server closes the connection, and the shim refuses
+/// the call before it opens one. A statement within the limit is shown.
+#[cfg(unix)]
+#[gpui::test]
+fn a_statement_past_the_frame_limit_is_refused_before_any_dialog(cx: &mut TestAppContext) {
+    use std::{
+        io::{Read, Write},
+        os::unix::net::UnixStream,
+        time::Duration,
+    };
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "mode = \"read-write\"");
+        cx.executor().allow_parking();
+        run_command(&workspace, cx, Command::TurnOnAgentAccess);
+        let path = crate::agent::socket_path().expect("the test home gives a socket path");
+        let update =
+            |filler: usize| format!("UPDATE t SET email = '{}' WHERE id = 1", "x".repeat(filler));
+        let nothing_happened = |cx: &mut VisualTestContext| {
+            settle(cx);
+            assert!(pending_calls(&workspace, cx).is_empty());
+            assert_eq!(front_dialog(&workspace, cx), None);
+            assert!(workspace.read_with(cx, |workspace, _| workspace.agent.log.is_empty()));
+            assert!(audit_lines().is_empty());
+            assert_eq!(email_of(1).as_deref(), Some("a@x"));
+        };
+
+        // The app's own boundary, which every client meets: 64 KiB is
+        // `wire::FRAME_LIMIT`, and this is a first frame past it.
+        let sql = update(70_000);
+        let long = format!(
+            "{}\n",
+            frame(&format!(
+                r#""kind":"call","tool":"execute_sql","connection":"Orders","args":{{"sql":"{sql}"}}"#
+            ))
+        );
+        assert!(long.len() > 64 * 1024);
+        let mut client = UnixStream::connect(&path).expect("the socket accepts a client");
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("the timeout is set");
+        // The server stops reading at its limit and closes, so the tail of
+        // the write may meet a closed socket.
+        let _ = client.write_all(long.as_bytes());
+        let mut heard = Vec::new();
+        // The connection must close: an end of file, or a reset, which is how
+        // some systems report a close with bytes unread. A timeout is a
+        // connection left open.
+        match client.read_to_end(&mut heard) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+            Err(error) => panic!("the oversized frame's connection did not close: {error}"),
+        }
+        assert!(heard.is_empty(), "the app answered an oversized frame");
+        nothing_happened(cx);
+
+        // The same call through the shim, which refuses it first.
+        let shim = crate::agent::shim::testing::call_through_the_shim(
+            path.clone(),
+            "execute_sql",
+            serde_json::json!({ "connection": "Orders", "sql": sql }),
+        );
+        drive_until(cx, |_| shim.is_finished());
+        let refused = shim.join().expect("the shim's thread ends");
+        assert_eq!(refused["code"], -32602, "{refused}");
+        let message = refused["message"].as_str().unwrap_or_default();
+        assert!(message.contains("65536"), "{message}");
+        nothing_happened(cx);
+
+        // A statement within the limit is the front approval, whole.
+        let within = crate::agent::shim::testing::call_through_the_shim(
+            path,
+            "execute_sql",
+            serde_json::json!({ "connection": "Orders", "sql": update(60_000) }),
+        );
+        drive_until(cx, |cx| pending_calls(&workspace, cx).len() == 1);
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("agent-approval"));
+        assert!(cx.debug_bounds("agent-approval-size").is_some());
+        assert!(workspace.update(cx, |workspace, cx| workspace.deny_front_approval(cx)));
+        drive_until(cx, |_| within.is_finished());
+        let answered = within.join().expect("the shim's thread ends");
+        assert_eq!(answered["isError"], true, "{answered}");
+        assert_eq!(email_of(1).as_deref(), Some("a@x"));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn an_approval_for_a_profile_hidden_in_another_window_is_not_run(cx: &mut TestAppContext) {
+    use crate::agent::{Reply, Status};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "mode = \"read-write\"");
+        let (_, answers) = inject_approval(&workspace, cx, "Orders", UPDATE_ONE);
+        settle(cx);
+        cx.executor().advance_clock(super::agent::ARM_DELAY);
+        settle(cx);
+        save_visibility_as_another_window("orders", false);
+        approve_front(cx);
+        assert_eq!(
+            answer_of(cx, &answers),
+            Reply {
+                status: Status::Rejected,
+                text: super::agent::NO_LONGER_AVAILABLE.to_string(),
+            }
+        );
+        assert_eq!(email_of(1).as_deref(), Some("a@x"));
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.agent.writes.is_empty(), "a write was started");
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn an_approved_write_touches_no_tab_grid_buffer_or_history(cx: &mut TestAppContext) {
+    use crate::{agent::Status, session::ProfileState};
+
+    store::tests::with_home(|| {
+        // `Secret` is the user's own session on the file the agent writes. It
+        // is picked by id and brought in front: a `PG*` connection from the
+        // environment, as CI's live-test job sets, would be in front instead.
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "mode = \"read-write\"");
+        let secret = workspace.read_with(cx, |workspace, _| {
+            workspace
+                .profiles
+                .iter()
+                .position(|profile| profile.id == "secret")
+                .expect("Secret is in the list")
+        });
+        workspace.update(cx, |workspace, cx| workspace.activate(secret, cx));
+        settle(cx);
+        workspace.read_with(cx, |workspace, _| {
+            let profile = workspace.profile().expect("a profile is in front");
+            assert_eq!(profile.id, "secret");
+            assert!(profile.connection().is_some(), "Secret is connected");
+        });
+        // The tab in front is backed by the user's own `.sql` file and holds
+        // an unsaved edit: the write must neither save, reload nor clear it.
+        let path = user_sql_file("mine.sql", "SELECT 1;");
+        open_sql_file(&workspace, cx, &path);
+        assert!(editor_has_keyboard(&workspace, cx));
+        cx.simulate_input("-- ");
+        settle(cx);
+        let record = |cx: &mut VisualTestContext| {
+            let shape = workspace.read_with(cx, |workspace, _| {
+                let profile = workspace.profile().expect("a profile is in front");
+                (
+                    profile.id.clone(),
+                    profile.session.queries.len(),
+                    profile.session.objects.len(),
+                    profile.session.active,
+                )
+            });
+            (
+                shape,
+                buffer(&workspace, cx),
+                front_file(&workspace, cx),
+                front_dirty(&workspace, cx),
+                std::fs::read_to_string(&path).expect("the file is there"),
+                store::history("secret").len(),
+                store::history("orders").len(),
+            )
+        };
+        let before = record(cx);
+        assert_eq!(before.0.0, "secret");
+        assert_eq!(before.1, "-- SELECT 1;");
+        assert_eq!(before.2.as_deref(), Some(path.as_path()));
+        assert!(before.3, "the edit is unsaved");
+        assert_eq!(before.4, "SELECT 1;");
+
+        let (_, answers) = inject_approval(&workspace, cx, "Orders", UPDATE_ONE);
+        approve_front(cx);
+        let answer = answer_of(cx, &answers);
+        assert_eq!(answer.status, Status::Executed, "{}", answer.text);
+        settle(cx);
+
+        assert_eq!(record(cx), before);
+        workspace.read_with(cx, |workspace, _| {
+            let orders = workspace
+                .profiles
+                .iter()
+                .find(|profile| profile.id == "orders")
+                .expect("the profile was restored");
+            assert!(matches!(orders.state, ProfileState::Idle));
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn agent_audit_writes_started_before_the_write_and_the_outcome_after(cx: &mut TestAppContext) {
+    use crate::agent::Status;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "mode = \"read-write\"");
+        let (id, answers) = inject_approval(&workspace, cx, "Orders", UPDATE_ONE);
+        assert!(
+            audit_lines().is_empty(),
+            "a statement not yet approved is not written"
+        );
+        approve_front(cx);
+        let answer = answer_of(cx, &answers);
+        assert_eq!(answer.status, Status::Executed, "{}", answer.text);
+
+        let lines = audit_lines();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        let (started, outcome) = (&lines[0], &lines[1]);
+        assert_eq!(started["phase"], "started");
+        assert_eq!(started["decision"], "approved");
+        assert_eq!(started["sql"], UPDATE_ONE);
+        assert!(started.get("status").is_none(), "{started}");
+        assert_eq!(outcome["phase"], "outcome");
+        assert_eq!(outcome["status"], "executed");
+        assert_eq!(outcome["sql"], UPDATE_ONE);
+        for line in &lines {
+            assert_eq!(line["v"], 1);
+            assert_eq!(line["id"], id.0);
+            assert_eq!(line["session"], started["session"]);
+            assert_eq!(line["tool"], "execute_sql");
+            assert_eq!(line["profile"], "Orders");
+            assert_eq!(line["engine"], Engine::Sqlite.as_str());
+            let mut without_sql = line.clone();
+            without_sql
+                .as_object_mut()
+                .expect("a line is an object")
+                .remove("sql");
+            assert!(
+                !without_sql.to_string().contains("z@x"),
+                "the statement's text is outside its field: {line}"
+            );
+        }
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn agent_audit_keeps_an_approved_statement_whole(cx: &mut TestAppContext) {
+    use crate::agent::Status;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "mode = \"read-write\"");
+        let statement = format!("UPDATE t SET email = '{}' WHERE id = 1", "x".repeat(5000));
+        assert!(statement.chars().count() > super::agent::AUDIT_SQL_CAP);
+        let (_, answers) = inject_approval(&workspace, cx, "Orders", &statement);
+        approve_front(cx);
+        let answer = answer_of(cx, &answers);
+        assert_eq!(answer.status, Status::Executed, "{}", answer.text);
+
+        let lines = audit_lines();
+        assert_eq!(lines.len(), 2, "{} lines", lines.len());
+        for line in &lines {
+            assert_eq!(line["sql"], statement.as_str(), "{}", line["phase"]);
+        }
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn agent_audit_failure_runs_nothing(cx: &mut TestAppContext) {
+    use crate::agent::{Reply, Status};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "mode = \"read-write\"");
+        // A directory where the file belongs: nothing can be appended to it.
+        let log = store::dbdelve_directory()
+            .expect("the test home has a data directory")
+            .join(store::AGENT_AUDIT_FILE);
+        std::fs::create_dir_all(&log).expect("the obstacle is creatable");
+
+        let (_, answers) = inject_approval(&workspace, cx, "Orders", UPDATE_ONE);
+        approve_front(cx);
+        assert_eq!(
+            answer_of(cx, &answers),
+            Reply {
+                status: Status::Failed,
+                text: super::agent::NOT_RECORDED.to_string(),
+            }
+        );
+        assert_eq!(email_of(1).as_deref(), Some("a@x"));
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.agent.writes.is_empty(), "a write was started");
+            assert!(workspace.agent.lanes.is_empty());
+            let entry = workspace.agent.log.front().expect("the call is logged");
+            assert_eq!(entry.status, Status::Failed);
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn agent_audit_records_every_call_reads_included(cx: &mut TestAppContext) {
+    use crate::agent::{Status, tools::Tool};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "mode = \"read-write\"");
+        cx.executor().allow_parking();
+        let (_, _unknown) = inject_call_with(
+            &workspace,
+            cx,
+            Tool::ExecuteSql,
+            Some("Nope"),
+            crate::agent::CallArgs {
+                sql: Some("SELECT 1".to_string()),
+                ..Default::default()
+            },
+        );
+        let (_, listing) = inject_call(&workspace, cx, Tool::ListConnections, None);
+        assert_eq!(answer_of(cx, &listing).status, Status::Executed);
+        let answers = inject_sql(&workspace, cx, "Orders", "SELECT id FROM t ORDER BY id");
+        assert_eq!(answer_of(cx, &answers).status, Status::Executed);
+        let answers = inject_sql(&workspace, cx, "Orders", "DROP TABLE t");
+        assert_eq!(answer_of(cx, &answers).status, Status::RefusedByGate);
+        let (held, _answers) = inject_approval(&workspace, cx, "Orders", UPDATE_ONE);
+        workspace.update(cx, |workspace, cx| workspace.deny_call(held, cx));
+
+        let lines = audit_lines();
+        let shape: Vec<_> = lines
+            .iter()
+            .map(|line| {
+                (
+                    line["phase"].as_str().unwrap_or_default().to_string(),
+                    line["status"].as_str().map(str::to_string),
+                )
+            })
+            .collect();
+        let line =
+            |phase: &str, status: Option<&str>| (phase.to_string(), status.map(str::to_string));
+        assert_eq!(
+            shape,
+            [
+                line("outcome", Some("refused_by_gate")),
+                line("outcome", Some("executed")),
+                line("started", None),
+                line("outcome", Some("executed")),
+                line("outcome", Some("refused_by_gate")),
+                line("outcome", Some("rejected")),
+            ],
+            "{lines:?}"
+        );
+        assert_eq!(lines[3]["shown"], 3);
+        assert_eq!(lines[5]["decision"], "rejected");
+        for line in lines.iter().filter(|line| line["phase"] == "started") {
+            assert!(line.get("status").is_none(), "{line}");
+        }
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn agent_audit_never_records_a_row_value(cx: &mut TestAppContext) {
+    use crate::agent::Status;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "");
+        cx.executor().allow_parking();
+        let answers = inject_sql(&workspace, cx, "Orders", "SELECT email FROM t WHERE id = 1");
+        assert_eq!(answer_of(cx, &answers).status, Status::Executed);
+        let path = store::dbdelve_directory()
+            .expect("the test home has a data directory")
+            .join(store::AGENT_AUDIT_FILE);
+        let text = std::fs::read_to_string(path).expect("the read was written");
+        assert!(text.contains("SELECT email"), "{text}");
+        assert!(
+            !text.contains("a@x"),
+            "a row value reached the file: {text}"
+        );
+        quit(workspace, cx);
+    });
+}
+
+/// A write that runs for `running` of the test clock and then fails with
+/// `message`, as Redis answers.
+#[cfg(unix)]
+fn runs_then_fails(
+    running: std::time::Duration,
+    message: &str,
+    executor: &gpui::BackgroundExecutor,
+) -> gpui::Task<super::agent_write::Wrote> {
+    let executor = executor.clone();
+    let message = message.to_string();
+    executor.clone().spawn(async move {
+        executor.timer(running).await;
+        super::agent_write::Wrote::Done {
+            hidden: Vec::new(),
+            result: Err(crate::db::DbError {
+                message,
+                position: None,
+            }),
+        }
+    })
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn only_a_write_dbdelve_stopped_waiting_for_says_its_outcome_is_not_known(cx: &mut TestAppContext) {
+    use std::time::Duration;
+
+    use crate::agent::Status;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_with_profiles(
+            cx,
+            &[
+                sqlite_profile("secret", "Secret", ""),
+                "[[profiles]]\nid = \"keys\"\nname = \"Keys\"\nhost = \"127.0.0.1\"\n\
+                 database = \"0\"\nuser = \"\"\nengine = \"redis\"\nagent_visible = true\n\
+                 mode = \"read-write\"\nstatement_timeout = 1\n"
+                    .to_string(),
+            ]
+            .concat(),
+        );
+        let answer_after = |workspace: &Entity<Workspace>,
+                            cx: &mut VisualTestContext,
+                            runner: super::agent_write::WriteRunner| {
+            workspace.update(cx, |workspace, _| {
+                workspace.agent.write_runner = Some(runner)
+            });
+            let (_, answers) = inject_call_with(
+                workspace,
+                cx,
+                crate::agent::tools::Tool::ExecuteSql,
+                Some("Keys"),
+                crate::agent::CallArgs {
+                    sql: Some("SET k v".to_string()),
+                    ..Default::default()
+                },
+            );
+            approve_front(cx);
+            cx.executor().advance_clock(Duration::from_secs(5));
+            settle(cx);
+            let answer = answers.try_recv().expect("the write answered");
+            assert_eq!(answer.status, Status::Failed);
+            answer.text
+        };
+
+        // The server's own refusal, however late it came, is its answer.
+        let refused = answer_after(&workspace, cx, |executor, _, _, _, _| {
+            runs_then_fails(
+                Duration::from_secs(3),
+                "WRONGTYPE Operation against a key holding the wrong kind of value",
+                executor,
+            )
+        });
+        assert!(!refused.contains("is not known"), "{refused}");
+
+        // DBDelve's own timer gave up on a reply, however soon.
+        let stopped = answer_after(&workspace, cx, |executor, _, _, _, _| {
+            runs_then_fails(
+                Duration::ZERO,
+                "Stopped after the statement timeout of 1 seconds. The session closed with \
+                 it, and anything it held, a MULTI or a WATCH, is gone.",
+                executor,
+            )
+        });
+        assert!(stopped.contains("is not known"), "{stopped}");
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn agent_audit_keeps_no_row_value_or_host_from_a_failed_write(cx: &mut TestAppContext) {
+    use super::agent_write::Wrote;
+    use crate::{agent::Status, db::DbError};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "mode = \"read-write\"");
+        cx.executor().allow_parking();
+        let fail_with = |workspace: &Entity<Workspace>,
+                         cx: &mut VisualTestContext,
+                         runner: super::agent_write::WriteRunner| {
+            workspace.update(cx, |workspace, _| {
+                workspace.agent.write_runner = Some(runner)
+            });
+            let (id, answers) = inject_update(workspace, cx, Some("Orders"));
+            approve_front(cx);
+            let answer = answer_of(cx, &answers);
+            assert_eq!(answer.status, Status::Failed);
+            let logged = workspace.read_with(cx, |workspace, _| {
+                workspace
+                    .agent
+                    .log
+                    .front()
+                    .and_then(|entry| entry.error.clone())
+            });
+            (id, answer.text, logged)
+        };
+
+        let (id, answer, logged) = fail_with(&workspace, cx, |_, _, _, _, _| {
+            gpui::Task::ready(Wrote::Done {
+                hidden: Vec::new(),
+                result: Err(DbError {
+                    message: "duplicate key value violates unique constraint \"t_email_key\"\n\
+                              Key (email)=(a@x) already exists."
+                        .to_string(),
+                    position: None,
+                }),
+            })
+        });
+        assert!(answer.contains("Key (email)=(a@x)"), "{answer}");
+        let kept = "duplicate key value violates unique constraint …";
+        assert_eq!(logged.as_deref(), Some(kept));
+        let outcome = audit_of(id).pop().expect("the outcome was written");
+        assert_eq!(outcome["error"], kept);
+
+        let (id, answer, logged) = fail_with(&workspace, cx, |_, _, _, _, _| {
+            gpui::Task::ready(Wrote::NotOpened {
+                hidden: vec!["db.internal".to_string()],
+                error: DbError {
+                    message: "could not reach db.internal as 'alice'".to_string(),
+                    position: None,
+                },
+            })
+        });
+        assert!(
+            answer.starts_with(super::agent_read::OPEN_FAILED),
+            "{answer}"
+        );
+        assert!(answer.contains("could not reach [hidden]"), "{answer}");
+        assert!(!answer.contains("db.internal"), "{answer}");
+        let kept = "could not reach [hidden] as …";
+        assert_eq!(logged.as_deref(), Some(kept));
+        let outcome = audit_of(id).pop().expect("the outcome was written");
+        assert_eq!(outcome["error"], kept);
+
+        // A password command's error may echo what it printed: none of it is
+        // kept, as on the read path.
+        let (id, answer, logged) = fail_with(&workspace, cx, |_, _, _, _, _| {
+            gpui::Task::ready(Wrote::NotOpened {
+                hidden: Vec::new(),
+                error: DbError {
+                    message: "The password command failed: hunter2-leaked".to_string(),
+                    position: None,
+                },
+            })
+        });
+        assert!(
+            answer.starts_with(super::agent_read::OPEN_FAILED),
+            "{answer}"
+        );
+        assert!(!answer.contains("hunter2"), "{answer}");
+        let kept = super::agent_read::audited_open_error(
+            "The password command failed: hunter2-leaked",
+            &[],
+        );
+        assert!(!kept.contains("hunter2"), "{kept}");
+        assert_eq!(logged.as_deref(), Some(kept.as_str()));
+        let outcome = audit_of(id).pop().expect("the outcome was written");
+        assert_eq!(outcome["error"], kept);
+
+        let file = serde_json::to_string(&audit_lines()).expect("the lines encode");
+        for value in ["a@x", "db.internal", "alice", "hunter2-leaked"] {
+            assert!(!file.contains(value), "{value} reached the file: {file}");
+        }
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn agent_audit_cuts_a_read_and_keeps_an_approval_whole(cx: &mut TestAppContext) {
+    use super::agent::{AUDIT_SQL_CAP, SQL_CLIPPED};
+    use crate::agent::Status;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "mode = \"read-write\"");
+        cx.executor().allow_parking();
+        let comment = format!("/* {} */", "x".repeat(5000));
+        let read = format!("SELECT id FROM t {comment}");
+        let answers = inject_sql(&workspace, cx, "Orders", &read);
+        assert_eq!(answer_of(cx, &answers).status, Status::Executed);
+        let cut = format!(
+            "{}{SQL_CLIPPED}",
+            read.chars().take(AUDIT_SQL_CAP).collect::<String>()
+        );
+        let lines = audit_lines();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        for line in &lines {
+            assert_eq!(line["sql"], cut.as_str(), "{}", line["phase"]);
+        }
+
+        let write = format!("{UPDATE_ONE} {comment}");
+        let (id, answers) = inject_approval(&workspace, cx, "Orders", &write);
+        approve_front(cx);
+        assert_eq!(answer_of(cx, &answers).status, Status::Executed);
+        let lines = audit_of(id);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        for line in &lines {
+            assert_eq!(line["sql"], write.as_str(), "{}", line["phase"]);
+        }
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn agent_audit_pairs_lines_by_call_in_the_order_they_happened(cx: &mut TestAppContext) {
+    use crate::agent::Status;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "mode = \"read-write\"");
+        cx.executor().allow_parking();
+        let (a, write) = running_write(&workspace, cx);
+        let read = inject_sql(&workspace, cx, "Orders", "SELECT id FROM t");
+        assert_eq!(answer_of(cx, &read).status, Status::Executed);
+        land_write(cx);
+        assert_eq!(answer_of(cx, &write).status, Status::Executed);
+
+        let lines = audit_lines();
+        let order: Vec<_> = lines
+            .iter()
+            .map(|line| {
+                (
+                    line["id"] == a.0,
+                    line["phase"].as_str().unwrap_or_default().to_string(),
+                )
+            })
+            .collect();
+        let step = |is_a: bool, phase: &str| (is_a, phase.to_string());
+        assert_eq!(
+            order,
+            [
+                step(true, "started"),
+                step(false, "started"),
+                step(false, "outcome"),
+                step(true, "outcome"),
+            ],
+            "{lines:?}"
+        );
+        for line in &lines {
+            assert_eq!(line["session"], lines[0]["session"]);
+        }
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn enter_never_approves_an_approval(cx: &mut TestAppContext) {
+    use std::sync::mpsc::TryRecvError;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) =
+            launch_with_profiles(cx, &sqlite_profile("orders", "Orders", VISIBLE_RW));
+        let (id, answers) = inject_update(&workspace, cx, Some("Orders"));
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("agent-approval"));
+        assert_eq!(ringed_button(&workspace, cx), 0);
+
+        for key in ["right", "left", "tab"] {
+            press(cx, key);
+            assert_eq!(
+                front_dialog(&workspace, cx),
+                Some("agent-approval"),
+                "{key}"
+            );
+            assert_eq!(ringed_button(&workspace, cx), 0, "{key}");
+            assert_eq!(pending_calls(&workspace, cx), [id], "{key}");
+            assert_eq!(answers.try_recv().err(), Some(TryRecvError::Empty), "{key}");
+        }
+
+        press(cx, "enter");
+        assert_eq!(answers.try_recv().ok(), Some(denied()));
+        assert_eq!(front_dialog(&workspace, cx), None);
+        assert!(pending_calls(&workspace, cx).is_empty());
+        assert!(editor_has_keyboard(&workspace, cx));
+
+        let (_, answers) = inject_update(&workspace, cx, Some("Orders"));
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("agent-approval"));
+        press(cx, "escape");
+        assert_eq!(answers.try_recv().ok(), Some(denied()));
+        assert_eq!(front_dialog(&workspace, cx), None);
+        assert!(editor_has_keyboard(&workspace, cx));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_closed_approval_hands_the_keyboard_back(cx: &mut TestAppContext) {
+    use crate::agent::{EXPIRY, Inbound, Reply, Status};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "mode = \"read-write\"");
+
+        // Approved.
+        let (_, answers) = inject_approval(&workspace, cx, "Orders", UPDATE_ONE);
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("agent-approval"));
+        approve_front(cx);
+        assert_eq!(answer_of(cx, &answers).status, Status::Executed);
+        assert_eq!(front_dialog(&workspace, cx), None);
+        assert!(editor_has_keyboard(&workspace, cx));
+
+        // Denied.
+        let (id, answers) = inject_update(&workspace, cx, Some("Orders"));
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("agent-approval"));
+        workspace.update(cx, |workspace, cx| workspace.deny_call(id, cx));
+        settle(cx);
+        assert_eq!(answers.try_recv().ok(), Some(denied()));
+        assert_eq!(front_dialog(&workspace, cx), None);
+        assert!(editor_has_keyboard(&workspace, cx));
+        assert_eq!(logged_gone(&workspace, cx, id), [false]);
+
+        // Hung up.
+        let (id, answers) = inject_update(&workspace, cx, Some("Orders"));
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("agent-approval"));
+        workspace.update(cx, |workspace, cx| {
+            workspace.on_agent_message(Inbound::Hangup { id }, cx)
+        });
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), None);
+        assert!(
+            answers.try_recv().is_err(),
+            "a hung-up call is sent nothing"
+        );
+        assert!(editor_has_keyboard(&workspace, cx));
+        assert_eq!(logged_gone(&workspace, cx, id), [true]);
+
+        // Expired.
+        let (_, answers) = inject_update(&workspace, cx, Some("Orders"));
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("agent-approval"));
+        cx.executor()
+            .advance_clock(EXPIRY + std::time::Duration::from_secs(1));
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), None);
+        assert_eq!(
+            answers.try_recv().ok().map(|reply| reply.status),
+            Some(Status::Expired)
+        );
+        assert!(editor_has_keyboard(&workspace, cx));
+
+        // Cut off. No bridge runs here: the kill switch answers every pending
+        // call first, with or without one.
+        let (_, answers) = inject_update(&workspace, cx, Some("Orders"));
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("agent-approval"));
+        run_command(&workspace, cx, Command::DisconnectAgents);
+        assert_eq!(front_dialog(&workspace, cx), None);
+        assert_eq!(
+            answers.try_recv().ok(),
+            Some(Reply {
+                status: Status::Rejected,
+                text: "Agent access was turned off in DBDelve.".to_string(),
+            })
+        );
+        assert!(editor_has_keyboard(&workspace, cx));
+        // The kill switch decided nothing for the person.
+        assert_eq!(
+            workspace.read_with(cx, |workspace, _| workspace
+                .agent
+                .log
+                .front()
+                .and_then(|entry| entry.decision)),
+            Some(super::agent::Decision::Withdrawn)
+        );
+
+        // Hidden from agents: the profile is the second, after `Secret`.
+        let (_, answers) = inject_update(&workspace, cx, Some("Orders"));
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("agent-approval"));
+        run_command(&workspace, cx, Command::HideFromAgents(1));
+        settle(cx);
+        assert_eq!(answers.try_recv().ok(), Some(swept()));
+        assert_eq!(front_dialog(&workspace, cx), None);
+        assert!(editor_has_keyboard(&workspace, cx));
+        assert_eq!(email_of(1).as_deref(), Some("z@x"), "only the approved ran");
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn approvals_are_shown_oldest_first(cx: &mut TestAppContext) {
+    use std::sync::mpsc::TryRecvError;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) =
+            launch_with_profiles(cx, &sqlite_profile("orders", "Orders", VISIBLE_RW));
+        let (first, first_answers) = inject_update(&workspace, cx, Some("Orders"));
+        let (second, second_answers) = inject_update(&workspace, cx, Some("Orders"));
+        let (third, third_answers) = inject_update(&workspace, cx, Some("Orders"));
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("agent-approval"));
+        assert_eq!(front_approval_id(&workspace, cx), Some(first));
+
+        workspace.update(cx, |workspace, cx| workspace.deny_call(first, cx));
+        settle(cx);
+        assert_eq!(first_answers.try_recv().ok(), Some(denied()));
+        assert_eq!(pending_calls(&workspace, cx), [second, third]);
+        assert_eq!(front_approval_id(&workspace, cx), Some(second));
+        assert_eq!(front_dialog(&workspace, cx), Some("agent-approval"));
+        assert_eq!(
+            second_answers.try_recv().err(),
+            Some(TryRecvError::Empty),
+            "the second approval was answered by the first's denial"
+        );
+
+        workspace.update(cx, |workspace, cx| workspace.deny_call(second, cx));
+        settle(cx);
+        assert_eq!(second_answers.try_recv().ok(), Some(denied()));
+        assert_eq!(front_approval_id(&workspace, cx), Some(third));
+        assert_eq!(third_answers.try_recv().err(), Some(TryRecvError::Empty));
+        quit(workspace, cx);
+    });
+}
+
+fn swept() -> crate::agent::Reply {
+    crate::agent::Reply {
+        status: crate::agent::Status::Rejected,
+        text: "The connection is no longer available to agents.".to_string(),
+    }
+}
+
+#[gpui::test]
+fn hiding_a_profile_rejects_its_pending_calls_and_no_others(cx: &mut TestAppContext) {
+    use std::sync::mpsc::TryRecvError;
+
+    store::tests::with_home(|| {
+        let visible = VISIBLE_RW;
+        let (workspace, cx) = launch_with_profiles(
+            cx,
+            &[
+                sqlite_profile("a", "Shop", visible),
+                sqlite_profile("b", "Shop", ""),
+                sqlite_profile("o", "Orders", visible),
+                sqlite_profile("r", "Reports", visible),
+            ]
+            .concat(),
+        );
+        let (first_shop, first_shop_answers) = inject_update(&workspace, cx, Some("Shop"));
+        let (orders, orders_answers) = inject_update(&workspace, cx, Some("Orders"));
+        let (second_shop, second_shop_answers) = inject_update(&workspace, cx, Some("Shop"));
+        let (reports, reports_answers) = inject_update(&workspace, cx, Some("Reports"));
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("agent-approval"));
+        assert_eq!(front_approval_id(&workspace, cx), Some(first_shop));
+
+        // Hiding the profile that is already hidden answers nothing.
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_agent_visible("b", false, cx)
+        });
+        assert_eq!(
+            pending_calls(&workspace, cx),
+            [first_shop, orders, second_shop, reports]
+        );
+
+        run_command(&workspace, cx, Command::HideFromAgents(0));
+        assert_eq!(first_shop_answers.try_recv().ok(), Some(swept()));
+        assert_eq!(second_shop_answers.try_recv().ok(), Some(swept()));
+        assert!(first_shop_answers.try_recv().is_err(), "answered twice");
+        assert!(second_shop_answers.try_recv().is_err(), "answered twice");
+        assert_eq!(pending_calls(&workspace, cx), [orders, reports]);
+        assert_eq!(orders_answers.try_recv().err(), Some(TryRecvError::Empty));
+        assert_eq!(reports_answers.try_recv().err(), Some(TryRecvError::Empty));
+        assert_eq!(front_approval_id(&workspace, cx), Some(orders));
+        assert_eq!(front_dialog(&workspace, cx), Some("agent-approval"));
+
+        // Nothing waits on Reports once its approval is denied, so hiding it sends
+        // nothing and says nothing.
+        workspace.update(cx, |workspace, cx| workspace.deny_call(orders, cx));
+        workspace.update(cx, |workspace, cx| workspace.deny_call(reports, cx));
+        assert_eq!(orders_answers.try_recv().ok(), Some(denied()));
+        assert_eq!(reports_answers.try_recv().ok(), Some(denied()));
+        workspace.update(cx, |workspace, _| workspace.clear_notice());
+        run_command(&workspace, cx, Command::HideFromAgents(3));
+        assert!(!agent_visible(&workspace, cx, "r"));
+        assert!(reports_answers.try_recv().is_err());
+        assert_eq!(shown_notice(&workspace, cx), None);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn removing_a_profile_rejects_its_pending_calls(cx: &mut TestAppContext) {
+    use std::sync::mpsc::TryRecvError;
+
+    store::tests::with_home(|| {
+        let visible = VISIBLE_RW;
+        let (workspace, cx) = launch_with_profiles(
+            cx,
+            &[
+                sqlite_profile("o", "Orders", visible),
+                sqlite_profile("r", "Reports", visible),
+            ]
+            .concat(),
+        );
+        let (orders, orders_answers) = inject_update(&workspace, cx, Some("Orders"));
+        let (reports, reports_answers) = inject_update(&workspace, cx, Some("Reports"));
+        settle(cx);
+        assert_eq!(front_approval_id(&workspace, cx), Some(orders));
+
+        workspace.update(cx, |workspace, cx| workspace.remove_profile(0, cx));
+        settle(cx);
+        assert_eq!(orders_answers.try_recv().ok(), Some(swept()));
+        assert_eq!(pending_calls(&workspace, cx), [reports]);
+        assert_eq!(reports_answers.try_recv().err(), Some(TryRecvError::Empty));
+        assert_eq!(front_approval_id(&workspace, cx), Some(reports));
+        assert_eq!(front_dialog(&workspace, cx), Some("agent-approval"));
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+fn agent_mark_state(
+    workspace: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+) -> Option<crate::ui::AgentMark> {
+    workspace.read_with(cx, |workspace, _| workspace.agent_mark_state())
+}
+
+/// Whether the mark drew itself in the last frame, in either state.
+#[cfg(unix)]
+fn agent_mark_drawn(cx: &mut VisualTestContext) -> bool {
+    cx.debug_bounds("agent-mark-listening").is_some()
+        || cx.debug_bounds("agent-mark-connected").is_some()
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn the_agent_mark_is_absent_off_dim_listening_and_lit_when_connected(cx: &mut TestAppContext) {
+    use crate::{
+        agent::{ConnId, Inbound},
+        ui::AgentMark,
+    };
+
+    store::tests::with_home(|| {
+        let (workspace, cx) =
+            launch_with_profiles(cx, &sqlite_profile("orders", "Orders", VISIBLE_RW));
+        cx.executor().allow_parking();
+        workspace.update(cx, |workspace, cx| workspace.activate(0, cx));
+        settle(cx);
+        assert!(workspace.read_with(cx, |workspace, _| workspace.profile().is_some()));
+
+        assert!(!agent_mark_drawn(cx), "access is off");
+        assert_eq!(agent_mark_state(&workspace, cx), None);
+
+        run_command(&workspace, cx, Command::TurnOnAgentAccess);
+        assert_eq!(agent_mark_state(&workspace, cx), Some(AgentMark::Listening));
+        assert!(cx.debug_bounds("agent-mark-listening").is_some());
+        assert!(cx.debug_bounds("agent-mark-connected").is_none());
+
+        workspace.update(cx, |workspace, cx| {
+            workspace.on_agent_message(Inbound::PresenceOpened { conn: ConnId(1) }, cx)
+        });
+        settle(cx);
+        assert_eq!(
+            agent_mark_state(&workspace, cx),
+            Some(AgentMark::Connected { waiting: 0 })
+        );
+        assert!(cx.debug_bounds("agent-mark-connected").is_some());
+        assert!(cx.debug_bounds("agent-mark-listening").is_none());
+
+        let (id, _answers) = inject_update(&workspace, cx, Some("Orders"));
+        settle(cx);
+        assert_eq!(
+            agent_mark_state(&workspace, cx),
+            Some(AgentMark::Connected { waiting: 1 })
+        );
+
+        workspace.update(cx, |workspace, cx| workspace.deny_call(id, cx));
+        workspace.update(cx, |workspace, cx| {
+            workspace.on_agent_message(Inbound::PresenceClosed { conn: ConnId(1) }, cx)
+        });
+        settle(cx);
+        assert_eq!(agent_mark_state(&workspace, cx), Some(AgentMark::Listening));
+        assert!(cx.debug_bounds("agent-mark-listening").is_some());
+
+        run_command(&workspace, cx, Command::DisconnectAgents);
+        assert_eq!(agent_mark_state(&workspace, cx), None);
+        assert!(!agent_mark_drawn(cx), "the kill switch takes the mark away");
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn the_agent_mark_is_in_every_titlebar(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        // No saved profile: the welcome surface, unless the runner's `PG*`
+        // variables put a profile in front, which has the main titlebar.
+        let (workspace, cx) =
+            launch_with_settings(cx, "ai_features = true\nagent_access = true", "");
+        cx.executor().allow_parking();
+        assert!(cx.debug_bounds("agent-mark-listening").is_some());
+        quit(workspace, cx);
+
+        // A profile in front, then the connection form over it.
+        let (workspace, cx) = launch_with_settings(
+            cx,
+            "ai_features = true\nagent_access = true",
+            &sqlite_profile("orders", "Orders", "agent_visible = true"),
+        );
+        cx.executor().allow_parking();
+        workspace.update(cx, |workspace, cx| workspace.activate(0, cx));
+        settle(cx);
+        assert!(workspace.read_with(cx, |workspace, _| workspace.profile().is_some()));
+        assert!(cx.debug_bounds("agent-mark-listening").is_some());
+
+        run_command(&workspace, cx, Command::NewConnection);
+        assert!(workspace.read_with(cx, |workspace, _| workspace.form.is_some()));
+        assert!(cx.debug_bounds("agent-mark-listening").is_some());
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn the_agent_mark_lights_when_a_running_shim_finds_access_turned_on(cx: &mut TestAppContext) {
+    use std::time::Duration;
+
+    use crate::ui::AgentMark;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_with_profiles(
+            cx,
+            &sqlite_profile("orders", "Orders", "agent_visible = true"),
+        );
+        cx.executor().allow_parking();
+        workspace.update(cx, |workspace, cx| workspace.activate(0, cx));
+        settle(cx);
+        let path = crate::agent::socket_path().expect("the test home gives a socket path");
+        let presence = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, _| workspace.agent.presence.len())
+        };
+
+        // Claude Code already has DBDelve loaded: the shim runs and retries
+        // against a socket nothing listens at.
+        let shim = crate::agent::shim::testing::idle_shim(path, Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(200));
+        settle(cx);
+        assert!(!agent_mark_drawn(cx));
+        assert_eq!(presence(cx), 0);
+
+        run_command(&workspace, cx, Command::TurnOnAgentAccess);
+        drive_until(cx, |cx| {
+            agent_mark_state(&workspace, cx) == Some(AgentMark::Connected { waiting: 0 })
+        });
+        // No call was made: the agent is there because its shim is.
+        assert!(pending_calls(&workspace, cx).is_empty());
+        assert!(shim.lines_after_handshake().is_empty());
+        settle(cx);
+        assert!(cx.debug_bounds("agent-mark-connected").is_some());
+
+        run_command(&workspace, cx, Command::DisconnectAgents);
+        std::thread::sleep(Duration::from_millis(200));
+        cx.run_until_parked();
+        assert!(!agent_mark_drawn(cx));
+        assert_eq!(presence(cx), 0);
+        assert!(
+            !listening(&workspace, cx),
+            "the shim's retries bound nothing"
+        );
+
+        drop(shim);
+        quit(workspace, cx);
+    });
+}
+
+fn agent_log(
+    workspace: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+) -> Vec<super::agent::LogEntry> {
+    workspace.read_with(cx, |workspace, _| {
+        workspace.agent.log.iter().cloned().collect()
+    })
+}
+
+#[gpui::test]
+fn every_finished_call_is_logged_once_and_the_log_is_capped(cx: &mut TestAppContext) {
+    use std::time::Duration;
+
+    use crate::agent::{EXPIRY, Inbound, Status, tools::Tool};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) =
+            launch_with_profiles(cx, &sqlite_profile("orders", "Orders", VISIBLE_RW));
+        let (listed, _listed_answers) = inject_call(&workspace, cx, Tool::ListConnections, None);
+        // A name the agent made up, with a bell in it and far too long.
+        let made_up = format!("Nope\u{7}{}", "x".repeat(80));
+        let (refused, _refused_answers) = inject_update(&workspace, cx, Some(&made_up));
+        let (expired, _expired_answers) = inject_update(&workspace, cx, Some("Orders"));
+        cx.executor().advance_clock(EXPIRY + Duration::from_secs(1));
+        cx.run_until_parked();
+        let (hung_up, _hung_up_answers) = inject_update(&workspace, cx, Some("Orders"));
+        workspace.update(cx, |workspace, cx| {
+            workspace.on_agent_message(Inbound::Hangup { id: hung_up }, cx)
+        });
+        let (denied, _denied_answers) = inject_update(&workspace, cx, Some("Orders"));
+        workspace.update(cx, |workspace, cx| workspace.deny_call(denied, cx));
+
+        let log = agent_log(&workspace, cx);
+        assert_eq!(
+            log.iter().map(|entry| entry.status).collect::<Vec<_>>(),
+            [
+                Status::Rejected,
+                Status::Cancelled,
+                Status::Expired,
+                Status::RefusedByGate,
+                Status::Executed
+            ]
+        );
+        assert_eq!(
+            log.iter().map(|entry| entry.id).collect::<Vec<_>>(),
+            [denied, hung_up, expired, refused, listed]
+        );
+        let asked = log[3]
+            .asked
+            .as_deref()
+            .expect("the refusal keeps what was asked");
+        assert_eq!(asked.chars().count(), 64);
+        assert!(asked.starts_with("Nope") && !asked.chars().any(char::is_control));
+        assert_eq!(log[3].resolved, None);
+        for entry in &log[..3] {
+            assert_eq!(entry.resolved.as_deref(), Some("Orders"));
+            assert_eq!(entry.asked, None);
+        }
+        // What `list_connections` answered is not kept: not the text, nor a
+        // name it listed.
+        assert_eq!((&log[4].resolved, &log[4].asked), (&None, &None));
+        assert!(!format!("{:?}", log[4]).contains("engine"));
+
+        for _ in 0..25 {
+            inject_call(&workspace, cx, Tool::ListConnections, None);
+        }
+        // Thirty entries are held; one fewer than the cap evicts nothing, and
+        // the oldest, `listed`, is still the last of them.
+        for _ in 0..(super::agent::AUDIT_CAP - 1 - 5 - 25) {
+            inject_call(&workspace, cx, Tool::ListConnections, None);
+        }
+        let log = agent_log(&workspace, cx);
+        assert_eq!(log.len(), super::agent::AUDIT_CAP - 1);
+        assert_eq!(log.last().map(|entry| entry.id), Some(listed));
+        inject_call(&workspace, cx, Tool::ListConnections, None);
+        let log = agent_log(&workspace, cx);
+        assert_eq!(log.len(), super::agent::AUDIT_CAP);
+        assert_eq!(log.last().map(|entry| entry.id), Some(listed));
+        // The next call is the one that evicts, and it evicts the oldest.
+        inject_call(&workspace, cx, Tool::ListConnections, None);
+        let log = agent_log(&workspace, cx);
+        assert_eq!(log.len(), super::agent::AUDIT_CAP);
+        assert!(log.iter().all(|entry| entry.id != listed));
+        let mut ids: Vec<_> = log.iter().map(|entry| entry.id.0).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(
+            ids.len(),
+            super::agent::AUDIT_CAP,
+            "a call was logged twice"
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn an_answer_nobody_was_waiting_for_is_logged_as_having_no_requester(cx: &mut TestAppContext) {
+    use crate::agent::{CallId, Inbound, Status};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) =
+            launch_with_profiles(cx, &sqlite_profile("orders", "Orders", VISIBLE_RW));
+        let (id, _answers) = inject_update(&workspace, cx, Some("Orders"));
+        workspace.update(cx, |workspace, cx| workspace.deny_call(id, cx));
+        let log = agent_log(&workspace, cx);
+        assert_eq!(
+            (log.len(), log[0].status, log[0].requester_gone),
+            (1, Status::Rejected, false)
+        );
+
+        // An id nothing logged is not a call this window answered.
+        workspace.update(cx, |workspace, cx| {
+            workspace.on_agent_message(
+                Inbound::Undelivered {
+                    id: CallId(u64::MAX),
+                },
+                cx,
+            )
+        });
+        let log = agent_log(&workspace, cx);
+        assert_eq!((log.len(), log[0].requester_gone), (1, false));
+
+        workspace.update(cx, |workspace, cx| {
+            workspace.on_agent_message(Inbound::Undelivered { id }, cx)
+        });
+        let log = agent_log(&workspace, cx);
+        assert_eq!(
+            (log.len(), log[0].status, log[0].requester_gone),
+            (1, Status::Rejected, true)
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[test]
+fn a_log_line_reads_age_tool_connection_outcome_and_whether_anyone_was_waiting() {
+    use super::{agent::LogEntry, agent_log_label};
+    use crate::agent::{CallId, Status, tools::Tool};
+
+    let entry = LogEntry {
+        at: 1_000_000,
+        id: CallId(1),
+        tool: Tool::ExecuteSql,
+        resolved: None,
+        asked: Some("Nope".to_string()),
+        status: Status::RefusedByGate,
+        requester_gone: false,
+        verdict: None,
+        sql: None,
+        shown: None,
+        total: None,
+        elapsed_ms: 0,
+        error: None,
+        decision: None,
+    };
+    assert_eq!(
+        agent_log_label(&entry, 1_000_000 + 125_000),
+        "2m ago \u{b7} Run SQL \u{b7} asked for \"Nope\" \u{b7} blocked by DBDelve's safety rules"
+    );
+    let entry = LogEntry {
+        resolved: Some("Orders".to_string()),
+        asked: None,
+        status: Status::Executed,
+        requester_gone: true,
+        ..entry
+    };
+    assert_eq!(
+        agent_log_label(&entry, 1_000_000),
+        "moments ago \u{b7} Run SQL \u{b7} Orders \u{b7} ran \u{b7} the agent had left"
+    );
+    let entry = LogEntry {
+        resolved: None,
+        requester_gone: false,
+        tool: Tool::ListConnections,
+        ..entry
+    };
+    assert_eq!(
+        agent_log_label(&entry, 1_000_000),
+        "moments ago \u{b7} List connections \u{b7} ran"
+    );
+    let entry = LogEntry {
+        resolved: Some("Orders".to_string()),
+        tool: Tool::ExecuteSql,
+        decision: Some(super::agent::Decision::Approved),
+        ..entry
+    };
+    assert_eq!(
+        agent_log_label(&entry, 1_000_000),
+        "moments ago \u{b7} Run SQL \u{b7} Orders \u{b7} you approved \u{b7} ran"
+    );
+    let entry = LogEntry {
+        decision: None,
+        shown: Some(12),
+        ..entry
+    };
+    assert_eq!(
+        agent_log_label(&entry, 1_000_000),
+        "moments ago \u{b7} Run SQL \u{b7} Orders \u{b7} ran, 12 rows"
+    );
+    let entry = LogEntry {
+        status: Status::Failed,
+        shown: None,
+        error: Some("relation \"order_item\" does not exist\nhint: …".to_string()),
+        ..entry
+    };
+    assert_eq!(
+        agent_log_label(&entry, 1_000_000),
+        "moments ago \u{b7} Run SQL \u{b7} Orders \u{b7} failed: relation \"order_item\" does not exist"
+    );
+}
+
+#[gpui::test]
+fn every_agent_call_is_audited_with_its_verdict_and_never_its_rows(cx: &mut TestAppContext) {
+    use crate::agent::{Status, result::Total, tools::Tool};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(
+            cx,
+            "CREATE TABLE t (v TEXT); INSERT INTO t VALUES ('secret-cell-value');",
+            "",
+        );
+        cx.executor().allow_parking();
+        let sql = "SELECT v FROM t";
+        let (id, answers) = inject_call_with(
+            &workspace,
+            cx,
+            Tool::ExecuteSql,
+            Some("Orders"),
+            crate::agent::CallArgs {
+                sql: Some(sql.to_string()),
+                ..Default::default()
+            },
+        );
+        let reply = answer_of(cx, &answers);
+        assert_eq!(reply.status, Status::Executed, "{}", reply.text);
+        assert!(reply.text.contains("secret-cell-value"), "{}", reply.text);
+        inject_call(&workspace, cx, Tool::ListConnections, None);
+
+        let log = agent_log(&workspace, cx);
+        let read = log
+            .iter()
+            .find(|entry| entry.id == id)
+            .expect("the read is audited");
+        assert_eq!(read.tool, Tool::ExecuteSql);
+        assert_eq!(read.resolved.as_deref(), Some("Orders"));
+        assert_eq!(read.status, Status::Executed);
+        assert_eq!(read.verdict, Some(super::agent::AuditVerdict::Run));
+        assert_eq!(read.sql.as_deref(), Some(sql));
+        assert_eq!((read.shown, read.total), (Some(1), Some(Total::Exact(1))));
+        assert!(!read.capped());
+        assert_eq!(read.error, None);
+        for entry in &log {
+            assert!(
+                !format!("{entry:?}").contains("secret-cell-value"),
+                "a row value reached the audit: {entry:?}"
+            );
+        }
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_refused_or_approval_needing_call_is_audited_with_its_reason(cx: &mut TestAppContext) {
+    use super::agent::AuditVerdict;
+    use crate::{actions::ShowAgentActivity, agent::Status, sql::Mode};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "mode = \"read-write\"");
+        let insert = "INSERT INTO t VALUES (9, 'z')";
+        let drop = "DROP TABLE t";
+        let (held, _held_answers) = inject_approval(&workspace, cx, "Orders", insert);
+        inject_sql(&workspace, cx, "Orders", drop);
+        cx.run_until_parked();
+
+        // The refusal is logged at once; the held statement waits for a person.
+        let log = agent_log(&workspace, cx);
+        let refusal = "DROP is refused for agent statements";
+        assert_eq!(log.len(), 1);
+        assert_eq!(
+            (log[0].status, log[0].verdict.clone(), log[0].sql.as_deref()),
+            (
+                Status::RefusedByGate,
+                Some(AuditVerdict::Refuse(refusal.to_string())),
+                Some(drop)
+            )
+        );
+        workspace.update(cx, |workspace, cx| workspace.deny_call(held, cx));
+
+        let log = agent_log(&workspace, cx);
+        // Newest first: the denied INSERT, then the DROP.
+        assert_eq!(log.len(), 2);
+        assert_eq!(
+            (log[0].status, log[0].verdict.clone(), log[0].sql.as_deref()),
+            (
+                Status::Rejected,
+                Some(AuditVerdict::Approve {
+                    mode: Mode::ReadWrite,
+                    expiry: None
+                }),
+                Some(insert)
+            )
+        );
+        for entry in &log {
+            assert_eq!((entry.shown, entry.total), (None, None), "{entry:?}");
+        }
+
+        assert_eq!(
+            log[1].verdict.as_ref().map(|v| v.line()),
+            Some(format!("Refused: {refusal}"))
+        );
+        assert_eq!(
+            log[0].verdict.as_ref().map(|v| v.line()).as_deref(),
+            Some("Needs approval at Read-write")
+        );
+        // The dialog draws both entries with their statements.
+        cx.update(|window, cx| window.dispatch_action(Box::new(ShowAgentActivity), cx));
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("agent-audit"));
+        assert!(cx.debug_bounds("agent-audit-sql").is_some());
+        quit(workspace, cx);
+    });
+}
+
+#[test]
+fn an_entry_is_capped_when_the_agent_was_given_fewer_rows_than_there_were() {
+    use super::agent::LogEntry;
+    use crate::agent::{CallId, Status, result::Total, tools::Tool};
+
+    let entry = LogEntry {
+        at: 0,
+        id: CallId(1),
+        tool: Tool::ExecuteSql,
+        resolved: None,
+        asked: None,
+        status: Status::Executed,
+        requester_gone: false,
+        verdict: None,
+        sql: None,
+        shown: Some(100),
+        total: Some(Total::Exact(100)),
+        elapsed_ms: 0,
+        error: None,
+        decision: None,
+    };
+    assert!(!entry.capped());
+    let more = LogEntry {
+        total: Some(Total::Exact(101)),
+        ..entry.clone()
+    };
+    assert!(more.capped());
+    let stopped = LogEntry {
+        total: Some(Total::AtLeast(100)),
+        ..entry.clone()
+    };
+    assert!(stopped.capped());
+    let none = LogEntry {
+        shown: None,
+        total: None,
+        ..entry
+    };
+    assert!(!none.capped());
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn escape_closes_the_agent_audit_before_the_project_naming_under_it(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        run_command(&workspace, cx, Command::NewConnection);
+        workspace.update(cx, |workspace, cx| {
+            workspace
+                .form
+                .as_mut()
+                .expect("the form is open")
+                .naming_project = true;
+            workspace.show_agent_activity(cx);
+        });
+        settle(cx);
+
+        cx.dispatch_action(crate::actions::ShowEditor);
+        settle(cx);
+        workspace.read_with(cx, |workspace, _| {
+            assert!(!workspace.agent_audit_open, "the dialog on top went first");
+            assert!(
+                workspace
+                    .form
+                    .as_ref()
+                    .is_some_and(|form| form.naming_project),
+                "the naming under it was left as it was"
+            );
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn the_agent_audit_opens_from_the_popover_and_hands_the_keyboard_back(cx: &mut TestAppContext) {
+    use crate::{actions::ShowAgentActivity, agent::Status};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "");
+        cx.executor().allow_parking();
+        workspace.update(cx, |workspace, cx| workspace.activate(0, cx));
+        settle(cx);
+        run_command(&workspace, cx, Command::TurnOnAgentAccess);
+        settle(cx);
+        assert!(editor_has_keyboard(&workspace, cx));
+
+        // What the popover's item dispatches.
+        let open = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| window.dispatch_action(Box::new(ShowAgentActivity), cx));
+            settle(cx);
+        };
+        open(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("agent-audit"));
+        assert!(dialog_has_keyboard(&workspace, cx));
+        assert!(
+            cx.debug_bounds("agent-audit-empty").is_some(),
+            "an empty audit says so"
+        );
+        press(cx, "escape");
+        assert_eq!(front_dialog(&workspace, cx), None);
+        assert!(editor_has_keyboard(&workspace, cx));
+
+        let sql = "SELECT id FROM t";
+        let answers = inject_sql(&workspace, cx, "Orders", sql);
+        assert_eq!(answer_of(cx, &answers).status, Status::Executed);
+        settle(cx);
+        open(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("agent-audit"));
+        assert!(cx.debug_bounds("agent-audit-empty").is_none());
+        assert!(
+            cx.debug_bounds("agent-audit-sql").is_some(),
+            "the statement is drawn"
+        );
+        assert_eq!(
+            agent_log(&workspace, cx)[0].sql.as_deref(),
+            Some(sql),
+            "what is drawn is what the agent sent"
+        );
+        // Its one button closes it too.
+        press(cx, "enter");
+        assert_eq!(front_dialog(&workspace, cx), None);
+        assert!(editor_has_keyboard(&workspace, cx));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn the_audit_lists_calls_newest_first_by_when_they_ended(cx: &mut TestAppContext) {
+    use std::time::Instant;
+
+    use crate::agent::{Inbound, tools::Tool};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) =
+            launch_with_profiles(cx, &sqlite_profile("orders", "Orders", VISIBLE_RW));
+        let began = Instant::now();
+        let (first, _first_answers) = inject_call(&workspace, cx, Tool::ListConnections, None);
+        let (second, _second_answers) = inject_call(&workspace, cx, Tool::ListConnections, None);
+        let (third, _third_answers) = inject_update(&workspace, cx, Some("Orders"));
+        workspace.update(cx, |workspace, cx| workspace.deny_call(third, cx));
+        let ended: Vec<_> = agent_log(&workspace, cx)
+            .iter()
+            .map(|entry| entry.id)
+            .collect();
+        assert_eq!(ended, [third, second, first]);
+
+        // A hangup for a call that is over adds nothing and moves nothing.
+        workspace.update(cx, |workspace, cx| {
+            workspace.on_agent_message(Inbound::Hangup { id: first }, cx)
+        });
+        let after: Vec<_> = agent_log(&workspace, cx)
+            .iter()
+            .map(|entry| entry.id)
+            .collect();
+        assert_eq!(after, ended);
+
+        let waited = began.elapsed().as_millis() as u64;
+        for entry in agent_log(&workspace, cx) {
+            assert!(entry.elapsed_ms <= waited, "{entry:?} after {waited} ms");
+        }
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn the_agent_popover_turns_access_off(cx: &mut TestAppContext) {
+    use crate::agent::{ConnId, Inbound};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_with_profiles(
+            cx,
+            &sqlite_profile("orders", "Orders", "agent_visible = true"),
+        );
+        cx.executor().allow_parking();
+        workspace.update(cx, |workspace, cx| workspace.activate(0, cx));
+        settle(cx);
+        run_command(&workspace, cx, Command::TurnOnAgentAccess);
+        workspace.update(cx, |workspace, cx| {
+            workspace.on_agent_message(Inbound::PresenceOpened { conn: ConnId(1) }, cx)
+        });
+        settle(cx);
+        let popover_open = |cx: &mut VisualTestContext| cx.debug_bounds("agent-popover").is_some();
+        assert!(!popover_open(cx));
+
+        let mark = cx
+            .debug_bounds("agent-mark-connected")
+            .expect("an attached agent lights the mark");
+        cx.simulate_click(mark.center(), gpui::Modifiers::default());
+        settle(cx);
+        assert!(popover_open(cx), "clicking the mark opened no popover");
+
+        let disconnect = cx
+            .debug_bounds("agent-popover-disconnect")
+            .expect("popover shows Disconnect agents");
+        cx.simulate_click(disconnect.center(), gpui::Modifiers::default());
+        settle(cx);
+        assert!(!popover_open(cx));
+        assert!(!listening(&workspace, cx));
+        assert!(workspace.read_with(cx, |workspace, _| workspace.agent.presence.is_empty()));
+        assert!(!agent_mark_drawn(cx));
+        assert_eq!(saved_agent_access(), Some(false));
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn turning_access_off_from_the_mark_while_an_approval_waits_rejects_it_and_closes_the_dialog(
+    cx: &mut TestAppContext,
+) {
+    store::tests::with_home(|| {
+        let (workspace, cx) =
+            launch_with_profiles(cx, &sqlite_profile("orders", "Orders", VISIBLE_RW));
+        cx.executor().allow_parking();
+        workspace.update(cx, |workspace, cx| workspace.activate(0, cx));
+        settle(cx);
+        run_command(&workspace, cx, Command::TurnOnAgentAccess);
+        let (_, answers) = inject_update(&workspace, cx, Some("Orders"));
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("agent-approval"));
+
+        // The dialog stops under the titlebar, so the click reaches the mark.
+        let mark = cx
+            .debug_bounds("agent-mark-connected")
+            .expect("a waiting call lights the mark");
+        cx.simulate_click(mark.center(), gpui::Modifiers::default());
+        settle(cx);
+        assert!(
+            cx.debug_bounds("agent-popover").is_some(),
+            "the dialog took the click meant for the mark"
+        );
+        assert_eq!(
+            answers.try_recv().err(),
+            Some(std::sync::mpsc::TryRecvError::Empty),
+            "opening the popover answered the approval"
+        );
+
+        let disconnect = cx
+            .debug_bounds("agent-popover-disconnect")
+            .expect("popover shows Disconnect agents");
+        cx.simulate_click(disconnect.center(), gpui::Modifiers::default());
+        settle(cx);
+        assert_eq!(
+            answers.try_recv().ok(),
+            Some(crate::agent::Reply {
+                status: crate::agent::Status::Rejected,
+                text: "Agent access was turned off in DBDelve.".to_string(),
+            })
+        );
+        assert!(pending_calls(&workspace, cx).is_empty());
+        assert_eq!(front_dialog(&workspace, cx), None);
+        assert!(!listening(&workspace, cx));
+        assert!(editor_has_keyboard(&workspace, cx));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_click_on_the_approval_backdrop_below_the_titlebar_does_not_approve(cx: &mut TestAppContext) {
+    use std::sync::mpsc::TryRecvError;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) =
+            launch_with_profiles(cx, &sqlite_profile("orders", "Orders", VISIBLE_RW));
+        let (id, answers) = inject_update(&workspace, cx, Some("Orders"));
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("agent-approval"));
+
+        let just_below_the_titlebar = gpui::point(
+            gpui::px(12.),
+            gpui::px(crate::theme::layout::TITLEBAR_HEIGHT + 12.),
+        );
+        cx.simulate_click(just_below_the_titlebar, gpui::Modifiers::default());
+        settle(cx);
+
+        assert_eq!(answers.try_recv().err(), Some(TryRecvError::Empty));
+        assert_eq!(pending_calls(&workspace, cx), [id]);
+        assert_eq!(front_dialog(&workspace, cx), Some("agent-approval"));
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn another_windows_visibility_is_answered_and_kept_and_only_this_windows_own_choice_overrides_it(
+    cx: &mut TestAppContext,
+) {
+    use crate::agent::{Reply, Status};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_with_profiles(
+            cx,
+            &[
+                sqlite_profile("orders", "Orders", "agent_visible = true"),
+                sqlite_profile("billing", "Billing", ""),
+            ]
+            .concat(),
+        );
+        cx.executor().allow_parking();
+
+        // Another window hides Orders and, through its own dialog, shows
+        // Billing. Only the file says so.
+        let file = store::dbdelve_directory()
+            .expect("the test home has a data directory")
+            .join("profiles.toml");
+        let text = std::fs::read_to_string(&file).expect("profiles.toml reads");
+        let text = text.replace("agent_visible = true\n", "").replace(
+            "name = \"Billing\"\n",
+            "name = \"Billing\"\nagent_visible = true\n",
+        );
+        std::fs::write(&file, text).expect("profiles.toml is written");
+        assert!(saved_visible("billing") && !saved_visible("orders"));
+
+        // The window serving agents answers with the file's flags.
+        let path = crate::agent::tests::short_socket_path();
+        workspace
+            .update(cx, |workspace, cx| {
+                workspace.set_ai_features(true, cx);
+                workspace.start_bridge_at(path.clone(), cx)
+            })
+            .expect("the socket binds");
+        let client = raw_call(&path, &frame(r#""kind":"call","tool":"list_connections""#));
+        drive_until(cx, |_| client.is_finished());
+        let answer = client.join().expect("the client thread finished");
+        let reply: Reply = serde_json::from_str(answer.trim_end()).expect("one answer frame");
+        assert_eq!(reply.status, Status::Executed);
+        let listed: serde_json::Value = serde_json::from_str(&reply.text).expect("JSON");
+        let names: Vec<&str> = listed["connections"]
+            .as_array()
+            .expect("the connections are a list")
+            .iter()
+            .filter_map(|listed| listed["name"].as_str())
+            .collect();
+        assert_eq!(names, ["Billing"]);
+
+        // A save for something else entirely writes the other window's flags
+        // back as they are.
+        workspace.update(cx, |workspace, cx| workspace.remember_profiles(cx));
+        assert!(!saved_visible("orders") && saved_visible("billing"));
+        assert!(!agent_visible(&workspace, cx, "orders"));
+        assert!(agent_visible(&workspace, cx, "billing"));
+
+        // This window's own hide is the one that is written.
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_agent_visible("billing", false, cx)
+        });
+        assert!(!saved_visible("billing"));
+
+        workspace.update(cx, |workspace, _| workspace.agent.bridge.take());
+        quit(workspace, cx);
+        let _ = std::fs::remove_dir_all(path.parent().expect("the socket has a directory"));
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn an_agent_reads_rows_through_the_shim_on_a_connection_of_its_own(cx: &mut TestAppContext) {
+    use crate::session::ProfileState;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "");
+        cx.executor().allow_parking();
+        run_command(&workspace, cx, Command::TurnOnAgentAccess);
+        let path = crate::agent::socket_path().expect("the test home gives a socket path");
+        let untouched = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, _| {
+                let orders = workspace
+                    .profiles
+                    .iter()
+                    .find(|profile| profile.id == "orders")
+                    .expect("the profile was restored");
+                (
+                    matches!(orders.state, ProfileState::Idle),
+                    orders.session.queries.len(),
+                    orders.session.objects.len(),
+                )
+            })
+        };
+        let before = untouched(cx);
+        assert!(before.0, "the user never connected Orders");
+
+        let shim = crate::agent::shim::testing::call_through_the_shim(
+            path,
+            "execute_sql",
+            serde_json::json!({
+                "connection": "Orders",
+                "sql": "SELECT id, email FROM t ORDER BY id",
+            }),
+        );
+        drive_until(cx, |_| shim.is_finished());
+        let result = shim.join().expect("the shim's thread ends");
+        assert_eq!(result["isError"], false, "{result}");
+        let text = result["content"][0]["text"]
+            .as_str()
+            .expect("a result carries text");
+        assert!(
+            text.starts_with("status: executed\ntruncated: none (3 rows)\ncolumns: "),
+            "{text}"
+        );
+        assert!(text.contains("\n[1,\"a@x\"]\n"), "{text}");
+        assert!(text.contains("\n[2,null]\n"), "{text}");
+
+        assert_eq!(
+            untouched(cx),
+            before,
+            "the agent's read moved the user's profile"
+        );
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.agent.calls.is_empty(), "a read asks nobody");
+            assert_eq!(workspace.agent.lanes.len(), 1);
+            let orders = workspace
+                .profiles
+                .iter()
+                .find(|profile| profile.id == "orders")
+                .expect("the profile was restored");
+            let lane = workspace
+                .agent
+                .lanes
+                .get("orders")
+                .expect("the read opened a lane for Orders");
+            assert!(lane.opened_from == orders.config);
+        });
+
+        workspace.update(cx, |workspace, _| workspace.agent.bridge.take());
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn an_agent_walks_a_catalog_through_the_shim(cx: &mut TestAppContext) {
+    use crate::{
+        agent::{Status, tools::Tool},
+        session::ProfileState,
+    };
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(
+            cx,
+            "CREATE TABLE a (id INTEGER PRIMARY KEY);\
+             CREATE TABLE b (id INTEGER PRIMARY KEY);\
+             CREATE VIEW v AS SELECT id FROM a;",
+            "",
+        );
+        cx.executor().allow_parking();
+        run_command(&workspace, cx, Command::TurnOnAgentAccess);
+        let path = crate::agent::socket_path().expect("the test home gives a socket path");
+        let untouched = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, _| {
+                let orders = workspace
+                    .profiles
+                    .iter()
+                    .find(|profile| profile.id == "orders")
+                    .expect("the profile was restored");
+                (
+                    matches!(orders.state, ProfileState::Idle),
+                    orders.session.queries.len(),
+                    orders.session.objects.len(),
+                )
+            })
+        };
+        let before = untouched(cx);
+        assert!(before.0, "the user never connected Orders");
+        let mut call = |tool: &str, arguments: serde_json::Value| {
+            let shim =
+                crate::agent::shim::testing::call_through_the_shim(path.clone(), tool, arguments);
+            drive_until(cx, |_| shim.is_finished());
+            let result = shim.join().expect("the shim's thread ends");
+            (
+                result["isError"] == true,
+                result["content"][0]["text"]
+                    .as_str()
+                    .expect("a result carries text")
+                    .to_string(),
+            )
+        };
+
+        let (failed, schemas) = call("list_schemas", serde_json::json!({"connection": "Orders"}));
+        assert!(!failed, "{schemas}");
+        assert!(
+            schemas.starts_with("status: executed\ntruncated: none (1 row)\ncolumns: "),
+            "{schemas}"
+        );
+        assert!(schemas.ends_with("\n[\"main\"]\n"), "{schemas}");
+
+        let (failed, tables) = call(
+            "list_tables",
+            serde_json::json!({"connection": "Orders", "schema": "main"}),
+        );
+        assert!(!failed, "{tables}");
+        assert!(
+            tables.starts_with(
+                "status: executed\ntruncated: none\n\
+                 note: rows is null where the server keeps no estimate, which does not mean empty.\n\
+                 tables: "
+            ),
+            "{tables}"
+        );
+        assert!(
+            tables
+                .lines()
+                .last()
+                .is_some_and(|line| line.starts_with("routines: ")),
+            "{tables}"
+        );
+        let rows: Vec<&str> = tables
+            .lines()
+            .filter(|line| line.starts_with("[\""))
+            .collect();
+        assert_eq!(rows.len(), 3, "{tables}");
+        assert!(rows[0].starts_with("[\"a\",\"table\",null,"), "{tables}");
+        assert!(rows[1].starts_with("[\"b\",\"table\",null,"), "{tables}");
+        assert!(rows[2].starts_with("[\"v\",\"view\",null,"), "{tables}");
+
+        let (failed, missing) = call(
+            "list_tables",
+            serde_json::json!({"connection": "Orders", "schema": "nope"}),
+        );
+        assert!(failed, "{missing}");
+        assert_eq!(
+            missing,
+            format!("status: failed\n{}", super::agent_read::NO_SUCH_SCHEMA)
+        );
+
+        let log = agent_log(&workspace, cx);
+        assert_eq!(
+            log.iter()
+                .map(|entry| (entry.tool, entry.status))
+                .collect::<Vec<_>>(),
+            [
+                (Tool::ListTables, Status::Failed),
+                (Tool::ListTables, Status::Executed),
+                (Tool::ListSchemas, Status::Executed),
+            ]
+        );
+        for entry in &log {
+            assert!(entry.verdict.is_none() && entry.sql.is_none(), "{entry:?}");
+        }
+        assert_eq!(log[1].shown, Some(3));
+        assert_eq!(log[2].shown, Some(1));
+
+        assert_eq!(
+            untouched(cx),
+            before,
+            "the agent's catalog read moved the user's profile"
+        );
+
+        workspace.update(cx, |workspace, _| workspace.agent.bridge.take());
+        quit(workspace, cx);
+    });
+}
+
+const DESCRIBED_SCHEMA: &str = "CREATE TABLE teams (id INTEGER PRIMARY KEY);\
+     CREATE TABLE t (id INTEGER PRIMARY KEY, email TEXT NOT NULL DEFAULT 'x', \
+     team INTEGER REFERENCES teams(id));\
+     CREATE UNIQUE INDEX t_email ON t (email);";
+
+#[cfg(unix)]
+#[gpui::test]
+fn an_agent_describes_a_table_through_the_shim(cx: &mut TestAppContext) {
+    use crate::{
+        agent::{Status, tools::Tool},
+        session::ProfileState,
+    };
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, DESCRIBED_SCHEMA, "");
+        cx.executor().allow_parking();
+        run_command(&workspace, cx, Command::TurnOnAgentAccess);
+        let path = crate::agent::socket_path().expect("the test home gives a socket path");
+        let shim = crate::agent::shim::testing::call_through_the_shim(
+            path,
+            "describe_table",
+            serde_json::json!({"connection": "Orders", "schema": "main", "table": "t"}),
+        );
+        drive_until(cx, |_| shim.is_finished());
+        let result = shim.join().expect("the shim's thread ends");
+        assert_eq!(result["isError"], false, "{result}");
+        let text = result["content"][0]["text"]
+            .as_str()
+            .expect("a result carries text");
+        assert!(text.starts_with("status: executed\ntruncated: "), "{text}");
+        let lines: Vec<&str> = text.lines().collect();
+        let after = |label: &str| {
+            let at = lines
+                .iter()
+                .position(|line| line.starts_with(&format!("{label}: ")))
+                .unwrap_or_else(|| panic!("no `{label}` table in {text}"));
+            &lines[at + 1..]
+        };
+        let columns = after("columns");
+        assert_eq!(columns[0], "[\"id\",\"INTEGER\",false,null]", "{text}");
+        assert_eq!(columns[1], "[\"email\",\"TEXT\",false,\"'x'\"]", "{text}");
+        assert_eq!(columns[2], "[\"team\",\"INTEGER\",true,null]", "{text}");
+        assert_eq!(after("primary_key")[0], "[\"id\"]", "{text}");
+        assert_eq!(
+            after("foreign_keys")[0],
+            "[\"team\",\"main\",\"teams\",\"id\"]",
+            "{text}"
+        );
+        assert!(
+            after("indexes")
+                .iter()
+                .any(|line| line.starts_with("[\"t_email\",\"unique\",")),
+            "{text}"
+        );
+
+        let log = agent_log(&workspace, cx);
+        assert_eq!(
+            log.iter()
+                .map(|entry| (entry.tool, entry.status))
+                .collect::<Vec<_>>(),
+            [(Tool::DescribeTable, Status::Executed)]
+        );
+        assert!(
+            log[0].verdict.is_none() && log[0].sql.is_none(),
+            "{:?}",
+            log[0]
+        );
+        workspace.read_with(cx, |workspace, _| {
+            let orders = workspace
+                .profiles
+                .iter()
+                .find(|profile| profile.id == "orders")
+                .expect("the profile was restored");
+            assert!(
+                matches!(orders.state, ProfileState::Idle),
+                "the agent's describe moved the user's profile"
+            );
+        });
+        workspace.update(cx, |workspace, _| workspace.agent.bridge.take());
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn an_agent_describes_a_table_and_an_unknown_name_reads_as_missing(cx: &mut TestAppContext) {
+    use crate::agent::{CallArgs, Status, tools::Tool};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, DESCRIBED_SCHEMA, "");
+        cx.executor().allow_parking();
+        let mut describe = |schema: &str, table: &str| {
+            let (_, answers) = inject_call_with(
+                &workspace,
+                cx,
+                Tool::DescribeTable,
+                Some("Orders"),
+                CallArgs {
+                    schema: Some(schema.to_string()),
+                    table: Some(table.to_string()),
+                    ..CallArgs::default()
+                },
+            );
+            let mut reply = None;
+            drive_until(cx, |_| {
+                reply = reply.take().or_else(|| answers.try_recv().ok());
+                reply.is_some()
+            });
+            reply.expect("the call answered")
+        };
+
+        let held = describe("main", "t");
+        assert_eq!(held.status, Status::Executed, "{}", held.text);
+        for (schema, table) in [
+            ("main", "nope"),
+            ("other", "t"),
+            ("MAIN", "t"),
+            ("main", "T"),
+        ] {
+            let missing = describe(schema, table);
+            assert_eq!(missing.status, Status::Failed, "{schema}.{table}");
+            assert_eq!(
+                missing.text,
+                super::agent_read::NOT_IN_CATALOG,
+                "{schema}.{table}"
+            );
+        }
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_catalog_call_for_a_hidden_or_unknown_connection_is_refused_and_opens_nothing(
+    cx: &mut TestAppContext,
+) {
+    use crate::agent::{Status, tools::Tool};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "");
+        for (tool, name) in [
+            (Tool::ListSchemas, "Secret"),
+            (Tool::ListTables, "Secret"),
+            (Tool::ListSchemas, "Nope"),
+        ] {
+            let (_, answers) = inject_call_with(
+                &workspace,
+                cx,
+                tool,
+                Some(name),
+                crate::agent::CallArgs {
+                    schema: Some("main".to_string()),
+                    ..Default::default()
+                },
+            );
+            let reply = answers.try_recv().expect("a refusal is answered at once");
+            assert_eq!(
+                reply.status,
+                Status::RefusedByGate,
+                "{name}: {}",
+                reply.text
+            );
+        }
+        workspace.read_with(cx, |workspace, _| assert!(workspace.agent.lanes.is_empty()));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_misnamed_table_is_answered_with_the_tables_named_like_it(cx: &mut TestAppContext) {
+    use crate::agent::Status;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(
+            cx,
+            "CREATE TABLE order_items (id INTEGER PRIMARY KEY);\
+             CREATE TABLE accounts (id INTEGER PRIMARY KEY);",
+            "",
+        );
+        cx.executor().allow_parking();
+        let answers = inject_sql(&workspace, cx, "Orders", "SELECT * FROM order_item");
+        let reply = answer_of(cx, &answers);
+        assert_eq!(reply.status, Status::Failed, "{}", reply.text);
+        assert!(
+            reply.text.ends_with(
+                "\nhint: no table is named order_item; tables with similar names: \
+                 main.order_items."
+            ),
+            "{}",
+            reply.text
+        );
+        // An error about no table reads no catalog and says nothing more.
+        let answers = inject_sql(&workspace, cx, "Orders", "SELECT 1 +");
+        let reply = answer_of(cx, &answers);
+        assert!(!reply.text.contains("hint:"), "{}", reply.text);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_read_keeps_the_first_rows_and_runs_as_written(cx: &mut TestAppContext) {
+    use crate::agent::Status;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(
+            cx,
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, email TEXT);\
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 150) \
+             INSERT INTO t (id) SELECT i FROM n;",
+            "",
+        );
+        cx.executor().allow_parking();
+        let mut read = |sql: &str| {
+            let answers = inject_sql(&workspace, cx, "Orders", sql);
+            let mut reply = None;
+            drive_until(cx, |_| {
+                reply = reply.take().or_else(|| answers.try_recv().ok());
+                reply.is_some()
+            });
+            reply.expect("the read answered")
+        };
+
+        let long = read("SELECT id FROM t ORDER BY id");
+        assert_eq!(long.status, Status::Executed, "{}", long.text);
+        assert!(
+            long.text.starts_with(
+                "truncated: 100 of at least 100 rows shown (row cap)\nnote: More rows"
+            ),
+            "{}",
+            long.text
+        );
+        let row_lines = |text: &str| text.lines().filter(|line| line.starts_with('[')).count();
+        assert_eq!(row_lines(&long.text), 100, "{}", long.text);
+
+        let limited = read("SELECT id FROM t ORDER BY id LIMIT 3");
+        assert_eq!(limited.status, Status::Executed, "{}", limited.text);
+        assert!(
+            limited.text.starts_with("truncated: none (3 rows)\n"),
+            "{}",
+            limited.text
+        );
+        assert_eq!(row_lines(&limited.text), 3, "{}", limited.text);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_statement_that_needs_approval_waits_and_opens_nothing(cx: &mut TestAppContext) {
+    use std::sync::mpsc::TryRecvError;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "mode = \"read-write\"");
+        let (id, answers) =
+            inject_approval(&workspace, cx, "Orders", "INSERT INTO t VALUES (9, 'z')");
+        cx.run_until_parked();
+        assert_eq!(answers.try_recv().err(), Some(TryRecvError::Empty));
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.agent.lanes.is_empty(), "a connection was opened");
+            assert!(workspace.agent.writes.is_empty(), "a write was started");
+        });
+        assert_eq!(pending_calls(&workspace, cx), [id]);
+        assert_eq!(rows_in_orders(), 3);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_refused_statement_answers_the_reason_it_was_refused(cx: &mut TestAppContext) {
+    use crate::agent::Status;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "");
+        for (connection, sql, reason) in [
+            (
+                "Orders",
+                "DROP TABLE t",
+                "DROP is refused for agent statements",
+            ),
+            ("Orders", "SELECT 1; SELECT 2", "more than one statement"),
+            (
+                "Secret",
+                "SELECT 1",
+                "no agent-visible connection has that name",
+            ),
+        ] {
+            let answers = inject_sql(&workspace, cx, connection, sql);
+            cx.run_until_parked();
+            let reply = answers.try_recv().expect("the gate answers at once");
+            assert_eq!(reply.status, Status::RefusedByGate, "{sql}");
+            assert_eq!(reply.text, reason, "{sql}");
+        }
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.agent.lanes.is_empty(), "a connection was opened");
+        });
+        assert_eq!(rows_in_orders(), 3);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn an_empty_statement_is_refused_without_opening_a_connection(cx: &mut TestAppContext) {
+    use crate::agent::Status;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "mode = \"read-write\"");
+        for sql in ["", "   "] {
+            let answers = inject_sql(&workspace, cx, "Orders", sql);
+            cx.run_until_parked();
+            let reply = answers.try_recv().expect("the gate answers at once");
+            assert_eq!(reply.status, Status::RefusedByGate, "{sql:?}");
+            assert_eq!(reply.text, "there is no statement to run", "{sql:?}");
+        }
+        assert!(pending_calls(&workspace, cx).is_empty());
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.agent.calls.is_empty(), "a call was held");
+            assert!(workspace.agent.lanes.is_empty(), "a connection was opened");
+        });
+        quit(workspace, cx);
+    });
+}
+
+/// Whether `text` holds `name` with a character outside a name on each side.
+fn names_whole(text: &str, name: &str) -> bool {
+    let in_a_name = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    text.match_indices(name).any(|(at, _)| {
+        !text[..at].chars().next_back().is_some_and(in_a_name)
+            && !text[at + name.len()..]
+                .chars()
+                .next()
+                .is_some_and(in_a_name)
+    })
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn a_failed_statement_answers_the_servers_words_without_the_path(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "");
+        cx.executor().allow_parking();
+        run_command(&workspace, cx, Command::TurnOnAgentAccess);
+        let socket = crate::agent::socket_path().expect("the test home gives a socket path");
+        let database = store::dbdelve_directory()
+            .expect("the test home has a data directory")
+            .join("e2e.db")
+            .display()
+            .to_string();
+        let ask = |cx: &mut VisualTestContext, sql: String| {
+            let shim = crate::agent::shim::testing::call_through_the_shim(
+                socket.clone(),
+                "execute_sql",
+                serde_json::json!({ "connection": "Orders", "sql": sql }),
+            );
+            drive_until(cx, |_| shim.is_finished());
+            let result = shim.join().expect("the shim's thread ends");
+            result["content"][0]["text"]
+                .as_str()
+                .expect("a result carries text")
+                .to_string()
+        };
+
+        // The agent names the database file itself, so the server's message
+        // repeats it.
+        let failed = ask(cx, format!("SELECT * FROM \"{database}\""));
+        assert!(failed.starts_with("status: failed"), "{failed}");
+        assert!(failed.contains("no such table"), "{failed}");
+        assert!(failed.contains("[hidden]"), "{failed}");
+        assert!(!names_whole(&failed, &database), "{failed}");
+        workspace.read_with(cx, |workspace, _| {
+            assert!(!workspace.agent.lanes.contains_key("orders"));
+        });
+
+        let fresh = ask(cx, "SELECT 1".to_string());
+        assert!(fresh.starts_with("status: executed"), "{fresh}");
+
+        workspace.update(cx, |workspace, _| workspace.agent.bridge.take());
+        quit(workspace, cx);
+    });
+}
+
+// Unix only: Windows will not remove a file another handle holds open.
+#[cfg(unix)]
+#[gpui::test]
+fn a_connection_that_will_not_open_answers_a_fixed_sentence(cx: &mut TestAppContext) {
+    use crate::agent::Status;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "");
+        cx.executor().allow_parking();
+        // A directory where the database file was: nothing can open it.
+        let database = store::dbdelve_directory()
+            .expect("the test home has a data directory")
+            .join("e2e.db");
+        std::fs::remove_file(&database).expect("the database file is there");
+        std::fs::create_dir(&database).expect("a directory takes its place");
+        let answers = inject_sql(&workspace, cx, "Orders", "SELECT 1");
+        let mut reply = None;
+        drive_until(cx, |_| {
+            reply = reply.take().or_else(|| answers.try_recv().ok());
+            reply.is_some()
+        });
+        let reply = reply.expect("the call answered");
+        assert_eq!(reply.status, Status::Failed);
+        assert!(
+            reply.text.starts_with(super::agent_read::OPEN_FAILED),
+            "{}",
+            reply.text
+        );
+        assert!(
+            !names_whole(&reply.text, &database.display().to_string()),
+            "{}",
+            reply.text
+        );
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.agent.lanes.is_empty());
+        });
+        quit(workspace, cx);
+    });
+}
+
+// Unix only: Windows will not remove a file another handle holds open.
+#[cfg(unix)]
+#[gpui::test]
+fn a_failed_call_audits_the_servers_words_without_the_path(cx: &mut TestAppContext) {
+    use crate::agent::Status;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "");
+        cx.executor().allow_parking();
+        let database = store::dbdelve_directory()
+            .expect("the test home has a data directory")
+            .join("e2e.db");
+        let read = |cx: &mut VisualTestContext, sql: &str| {
+            let answers = inject_sql(&workspace, cx, "Orders", sql);
+            let mut reply = None;
+            drive_until(cx, |_| {
+                reply = reply.take().or_else(|| answers.try_recv().ok());
+                reply.is_some()
+            });
+            reply.expect("the call answered")
+        };
+
+        // The statement names the file, so the server's words repeat it.
+        let named = format!("SELECT * FROM \"{}\"", database.display());
+        let failed = read(cx, &named);
+        assert_eq!(failed.status, Status::Failed, "{}", failed.text);
+        assert!(
+            !names_whole(&failed.text, &database.display().to_string()),
+            "{}",
+            failed.text
+        );
+        let missing = read(cx, "SELECT * FROM missing");
+        assert_eq!(missing.status, Status::Failed, "{}", missing.text);
+        let log = agent_log(&workspace, cx);
+        assert_eq!(log[0].sql.as_deref(), Some("SELECT * FROM missing"));
+        let error = log[0].error.as_deref().expect("the failure is audited");
+        assert!(error.contains("no such table: missing"), "{error}");
+        let error = log[1].error.as_deref().expect("the failure is audited");
+        assert!(error.contains("no such table"), "{error}");
+        assert!(
+            !names_whole(error, &database.display().to_string()),
+            "the audit keeps the path: {error}"
+        );
+
+        // A directory where the database file was: nothing can open it.
+        std::fs::remove_file(&database).expect("the database file is there");
+        std::fs::create_dir(&database).expect("a directory takes its place");
+        let reply = read(cx, "SELECT 1");
+        assert_eq!(reply.status, Status::Failed);
+        assert!(
+            reply.text.starts_with(super::agent_read::OPEN_FAILED),
+            "{}",
+            reply.text
+        );
+        assert!(
+            !names_whole(&reply.text, &database.display().to_string()),
+            "{}",
+            reply.text
+        );
+        let log = agent_log(&workspace, cx);
+        let opened = log[0]
+            .error
+            .as_deref()
+            .expect("the open failure is audited");
+        assert!(!opened.is_empty());
+        assert!(
+            !names_whole(opened, &database.display().to_string()),
+            "the audit keeps the path: {opened}"
+        );
+        for entry in &log {
+            assert_eq!(entry.status, Status::Failed);
+        }
+        assert!(
+            reply.text.len() > super::agent_read::OPEN_FAILED.len(),
+            "the scrubbed open reason should reach the agent: {}",
+            reply.text
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_long_statement_is_clipped_in_the_audit_on_a_character_boundary(cx: &mut TestAppContext) {
+    use super::agent::{AUDIT_SQL_CAP, SQL_CLIPPED};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "");
+        cx.executor().allow_parking();
+        let sql = format!("SELECT '{}'", "\u{2026}".repeat(5000));
+        let answers = inject_sql(&workspace, cx, "Orders", &sql);
+        let mut reply = None;
+        drive_until(cx, |_| {
+            reply = reply.take().or_else(|| answers.try_recv().ok());
+            reply.is_some()
+        });
+        let log = agent_log(&workspace, cx);
+        let kept = log[0].sql.as_deref().expect("the statement is audited");
+        assert_eq!(
+            kept.chars().count(),
+            AUDIT_SQL_CAP + SQL_CLIPPED.chars().count()
+        );
+        assert!(kept.ends_with(SQL_CLIPPED));
+        assert!(sql.starts_with(&kept[..kept.len() - SQL_CLIPPED.len()]));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_read_that_outlasts_the_agent_timeout_is_stopped(cx: &mut TestAppContext) {
+    use crate::agent::Status;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "statement_timeout = 1");
+        cx.executor().allow_parking();
+        let database = store::dbdelve_directory()
+            .expect("the test home has a data directory")
+            .join("e2e.db")
+            .display()
+            .to_string();
+        // Real time: the connection's own timer interrupts the statement.
+        let read = |cx: &mut VisualTestContext, sql: &str| {
+            let answers = inject_sql(&workspace, cx, "Orders", sql);
+            let mut reply = None;
+            drive_until(cx, |_| {
+                reply = reply.take().or_else(|| answers.try_recv().ok());
+                reply.is_some()
+            });
+            reply.expect("the read answered")
+        };
+
+        let started = std::time::Instant::now();
+        let runaway = read(
+            cx,
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) \
+             SELECT count(*) FROM n",
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "the runaway ran {:?}",
+            started.elapsed()
+        );
+        assert_eq!(runaway.status, Status::Failed, "{}", runaway.text);
+        assert!(!names_whole(&runaway.text, &database), "{}", runaway.text);
+        workspace.read_with(cx, |workspace, _| {
+            assert!(!workspace.agent.lanes.contains_key("orders"));
+        });
+
+        let fresh = read(cx, "SELECT 1");
+        assert_eq!(fresh.status, Status::Executed, "{}", fresh.text);
+        quit(workspace, cx);
+    });
+}
+
+/// What an injected read answered, waiting on the executor for it.
+fn answer_of(
+    cx: &mut VisualTestContext,
+    answers: &std::sync::mpsc::Receiver<crate::agent::Reply>,
+) -> crate::agent::Reply {
+    let mut reply = None;
+    drive_until(cx, |_| {
+        reply = reply.take().or_else(|| answers.try_recv().ok());
+        reply.is_some()
+    });
+    reply.expect("the call answered")
+}
+
+/// The statuses the log holds for `id`.
+fn logged(
+    workspace: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+    id: crate::agent::CallId,
+) -> Vec<crate::agent::Status> {
+    workspace.read_with(cx, |workspace, _| {
+        workspace
+            .agent
+            .log
+            .iter()
+            .filter(|entry| entry.id == id)
+            .map(|entry| entry.status)
+            .collect()
+    })
+}
+
+/// Whether each log entry of call `id` says its caller left.
+fn logged_gone(
+    workspace: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+    id: crate::agent::CallId,
+) -> Vec<bool> {
+    workspace.read_with(cx, |workspace, _| {
+        workspace
+            .agent
+            .log
+            .iter()
+            .filter(|entry| entry.id == id)
+            .map(|entry| entry.requester_gone)
+            .collect()
+    })
+}
+
+#[gpui::test]
+fn calls_on_one_profile_run_one_at_a_time_in_arrival_order(cx: &mut TestAppContext) {
+    use crate::agent::{Status, tools::Tool};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "");
+        cx.executor().allow_parking();
+        let sql = |sql: &str| crate::agent::CallArgs {
+            sql: Some(sql.to_string()),
+            ..Default::default()
+        };
+        let (first, first_answers) = inject_call_with(
+            &workspace,
+            cx,
+            Tool::ExecuteSql,
+            Some("Orders"),
+            sql("SELECT 1"),
+        );
+        let (second, second_answers) = inject_call_with(
+            &workspace,
+            cx,
+            Tool::ExecuteSql,
+            Some("Orders"),
+            sql("SELECT 2"),
+        );
+        workspace.read_with(cx, |workspace, _| {
+            let lane = workspace.agent.lanes.get("orders").expect("a lane");
+            assert_eq!(lane.running.as_ref().map(|running| running.id), Some(first));
+            assert_eq!(
+                lane.waiting
+                    .iter()
+                    .map(|waiting| waiting.id)
+                    .collect::<Vec<_>>(),
+                [second]
+            );
+        });
+
+        let one = answer_of(cx, &first_answers);
+        let two = answer_of(cx, &second_answers);
+        assert_eq!(one.status, Status::Executed, "{}", one.text);
+        assert_eq!(two.status, Status::Executed, "{}", two.text);
+        assert!(one.text.contains("[\"1\"]"), "{}", one.text);
+        assert!(two.text.contains("[\"2\"]"), "{}", two.text);
+        // Newest first: the second ended after the first.
+        workspace.read_with(cx, |workspace, _| {
+            let ended: Vec<_> = workspace.agent.log.iter().map(|entry| entry.id).collect();
+            assert_eq!(ended, [second, first]);
+            let lane = workspace.agent.lanes.get("orders").expect("a lane");
+            assert!(lane.running.is_none() && lane.waiting.is_empty());
+            assert!(lane.connection.is_some());
+        });
+        quit(workspace, cx);
+    });
+}
+
+/// `agent_sqlite`'s two profiles with a DuckDB profile `Ducks`, visible to the
+/// agent, on a file of its own. Answers the file's path.
+fn agent_duckdb<'a>(
+    cx: &'a mut TestAppContext,
+    path: &str,
+) -> (Entity<Workspace>, &'a mut VisualTestContext) {
+    agent_duckdb_with(cx, path, "")
+}
+
+/// [`agent_duckdb`] with more scalar keys for `Ducks`, such as its mode.
+fn agent_duckdb_with<'a>(
+    cx: &'a mut TestAppContext,
+    path: &str,
+    extra: &str,
+) -> (Entity<Workspace>, &'a mut VisualTestContext) {
+    launch_with_profiles(
+        cx,
+        &[
+            sqlite_profile("secret", "Secret", ""),
+            format!(
+                "[[profiles]]\nid = \"ducks\"\nname = \"Ducks\"\nhost = \"\"\ndatabase = \"\"\n\
+                 user = \"\"\nengine = \"duckdb\"\npath = {path:?}\nagent_visible = true\n{extra}\n"
+            ),
+        ]
+        .concat(),
+    )
+}
+
+// Unix only: DuckDB locks its file per handle on Windows, so a second
+// instance in the same process cannot open it; on Unix the lock is per process.
+#[cfg(unix)]
+#[gpui::test]
+fn an_agent_read_on_a_duckdb_file_sees_the_latest_commit(cx: &mut TestAppContext) {
+    use crate::agent::Status;
+
+    store::tests::with_home(|| {
+        let directory = store::dbdelve_directory().expect("the test home has a data directory");
+        std::fs::create_dir_all(&directory).expect("the data directory must be creatable");
+        let path = directory.join("ducks.duckdb").display().to_string();
+        // The user's own instance, held open for the whole test.
+        let user = ::duckdb::Connection::open(&path).expect("the file opens");
+        user.execute_batch("CREATE TABLE t (id INTEGER); INSERT INTO t VALUES (1)")
+            .expect("the schema applies");
+        let (workspace, cx) = agent_duckdb(cx, &path);
+        cx.executor().allow_parking();
+
+        let count = |cx: &mut VisualTestContext| {
+            let answers = inject_sql(&workspace, cx, "Ducks", "SELECT count(*) FROM t");
+            let answer = answer_of(cx, &answers);
+            assert_eq!(answer.status, Status::Executed, "{}", answer.text);
+            workspace.read_with(cx, |workspace, _| {
+                let lane = workspace.agent.lanes.get("ducks");
+                assert!(
+                    lane.is_none_or(|lane| lane.connection.is_none()),
+                    "a DuckDB read keeps no connection"
+                );
+            });
+            answer.text
+        };
+        let first = count(cx);
+        assert!(first.contains("\n[1]\n"), "{first}");
+        user.execute_batch("INSERT INTO t VALUES (2)")
+            .expect("the user commits a row");
+        let second = count(cx);
+        assert!(second.contains("\n[2]\n"), "{second}");
+        drop(user);
+        quit(workspace, cx);
+    });
+}
+
+/// A DuckDB profile `Ducks` (Read-only) beside a CSV `rows.csv` of three rows,
+/// both under the test home. Answers the workspace, the user's own instance of
+/// the file (held open for the whole test) and the CSV's path.
+#[cfg(unix)]
+fn agent_duckdb_with_csv(
+    cx: &mut TestAppContext,
+) -> (
+    Entity<Workspace>,
+    &mut VisualTestContext,
+    ::duckdb::Connection,
+    String,
+) {
+    let directory = store::dbdelve_directory().expect("the test home has a data directory");
+    std::fs::create_dir_all(&directory).expect("the data directory must be creatable");
+    let path = directory.join("ducks.duckdb").display().to_string();
+    let csv = directory.join("rows.csv");
+    std::fs::write(&csv, "id\n1\n2\n3\n").expect("the CSV is writable");
+    let user = ::duckdb::Connection::open(&path).expect("the file opens");
+    user.execute_batch("CREATE TABLE t (id INTEGER)")
+        .expect("the schema applies");
+    let (workspace, cx) = agent_duckdb(cx, &path);
+    cx.executor().allow_parking();
+    (workspace, cx, user, csv.display().to_string())
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn an_approved_read_of_a_file_runs_read_only_and_answers_rows(cx: &mut TestAppContext) {
+    use crate::{agent::Status, sql::Mode};
+
+    store::tests::with_home(|| {
+        let (workspace, cx, user, csv) = agent_duckdb_with_csv(cx);
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_agent_policy(
+                crate::agent::policy::PolicyRow::ExecuteSqlSensitiveReads,
+                crate::agent::policy::PolicyLevel::Ask,
+                cx,
+            );
+        });
+        let (id, answers) = inject_approval(
+            &workspace,
+            cx,
+            "Ducks",
+            &format!("SELECT count(*) AS n FROM '{csv}'"),
+        );
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("agent-approval"));
+        assert_eq!(
+            answers.try_recv().err(),
+            Some(std::sync::mpsc::TryRecvError::Empty),
+            "the read waits for the human"
+        );
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.agent.lanes.is_empty(), "a connection was opened");
+            assert!(workspace.agent.writes.is_empty(), "a write was started");
+        });
+
+        approve_front(cx);
+        let answer = answer_of(cx, &answers);
+        assert_eq!(answer.status, Status::Executed, "{}", answer.text);
+        assert!(
+            answer
+                .text
+                .starts_with("truncated: none (1 row)\ncolumns: [{\"name\":\"n\""),
+            "{}",
+            answer.text
+        );
+        assert!(answer.text.ends_with("\n[3]\n"), "{}", answer.text);
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.agent.writes.is_empty(), "a write was started");
+            let entry = workspace.agent.log.front().expect("the call is logged");
+            assert_eq!(entry.status, Status::Executed);
+            assert_eq!(
+                entry.verdict,
+                Some(super::agent::AuditVerdict::Approve {
+                    mode: Mode::ReadOnly,
+                    expiry: None
+                })
+            );
+        });
+        let lines = audit_lines();
+        let phase_of = |phase: &str| {
+            lines
+                .iter()
+                .position(|line| line["id"] == id.0 && line["phase"] == phase)
+                .unwrap_or_else(|| panic!("no {phase} line for the call: {lines:?}"))
+        };
+        let (started, outcome) = (phase_of("started"), phase_of("outcome"));
+        assert!(started < outcome, "the start is recorded before the end");
+        assert_eq!(lines[started]["decision"], "approved");
+        assert_eq!(lines[outcome]["decision"], "approved");
+        drop(user);
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn an_approved_read_that_cannot_be_recorded_does_not_run(cx: &mut TestAppContext) {
+    use crate::agent::{Reply, Status};
+
+    store::tests::with_home(|| {
+        let (workspace, cx, user, csv) = agent_duckdb_with_csv(cx);
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_agent_policy(
+                crate::agent::policy::PolicyRow::ExecuteSqlSensitiveReads,
+                crate::agent::policy::PolicyLevel::Ask,
+                cx,
+            );
+        });
+        // A directory where the file belongs: nothing can be appended to it.
+        let log = store::dbdelve_directory()
+            .expect("the test home has a data directory")
+            .join(store::AGENT_AUDIT_FILE);
+        std::fs::create_dir_all(&log).expect("the obstacle is creatable");
+
+        let (_, answers) = inject_approval(
+            &workspace,
+            cx,
+            "Ducks",
+            &format!("SELECT count(*) AS n FROM '{csv}'"),
+        );
+        approve_front(cx);
+        assert_eq!(
+            answer_of(cx, &answers),
+            Reply {
+                status: Status::Failed,
+                text: super::agent::NOT_RECORDED.to_string(),
+            }
+        );
+        workspace.read_with(cx, |workspace, _| {
+            assert!(
+                workspace
+                    .agent
+                    .lanes
+                    .get("ducks")
+                    .is_none_or(|lane| lane.running.is_none() && lane.waiting.is_empty()),
+                "a read was handed to the lane"
+            );
+            assert!(workspace.agent.writes.is_empty(), "a write was started");
+            let entry = workspace.agent.log.front().expect("the call is logged");
+            assert_eq!(entry.status, Status::Failed);
+        });
+        drop(user);
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn a_read_shown_at_read_write_and_lowered_to_read_only_is_not_run(cx: &mut TestAppContext) {
+    use crate::{
+        agent::{Reply, Status},
+        sql::Mode,
+    };
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "mode = \"read-write\"");
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_agent_policy(
+                crate::agent::policy::PolicyRow::ExecuteSqlSensitiveReads,
+                crate::agent::policy::PolicyLevel::Ask,
+                cx,
+            );
+        });
+        // An unlisted function asks at Read-write and runs at Read-only, so
+        // the lowered profile would give this statement another verdict.
+        let (id, answers) = inject_approval(&workspace, cx, "Orders", "SELECT my_udf(1)");
+        settle(cx);
+        workspace.update(cx, |workspace, cx| {
+            workspace.active = Some(
+                workspace
+                    .profiles
+                    .iter()
+                    .position(|profile| profile.id == "orders")
+                    .expect("Orders is in the list"),
+            );
+            workspace.set_mode(Mode::ReadOnly, cx);
+        });
+        approve_front(cx);
+        assert_eq!(
+            answer_of(cx, &answers),
+            Reply {
+                status: Status::RefusedByGate,
+                text: super::agent::CHANGED_SINCE_SHOWN.to_string(),
+            }
+        );
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.agent.lanes.is_empty(), "a lane was opened");
+            assert!(workspace.agent.writes.is_empty(), "a write was started");
+        });
+        assert!(
+            !audit_lines()
+                .iter()
+                .any(|line| line["id"] == id.0 && line["phase"] == "started"),
+            "a call that did not run was recorded as started"
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn a_read_waiting_its_turn_is_not_run_once_its_policy_row_denies_it(cx: &mut TestAppContext) {
+    use crate::agent::{
+        Reply, Status,
+        policy::{PolicyLevel, PolicyRow, sql_class_denied_text},
+    };
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "");
+        cx.executor().allow_parking();
+        // A read that holds the lane, so the next one waits behind it.
+        workspace.update(cx, |workspace, _| {
+            workspace.agent.opener = Some(|executor, _, _| executor.spawn(std::future::pending()));
+        });
+        let (_, first_answers) = inject_orders_read(&workspace, cx, "SELECT 1");
+        let (id, answers) = inject_orders_read(&workspace, cx, "SELECT 2");
+        workspace.read_with(cx, |workspace, _| {
+            let lane = workspace.agent.lanes.get("orders").expect("a lane");
+            assert_eq!(lane.waiting.len(), 1, "the second read waits its turn");
+        });
+
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_agent_policy(PolicyRow::ExecuteSqlReads, PolicyLevel::Deny, cx);
+        });
+        workspace.update(cx, |workspace, _| workspace.agent.opener = None);
+        cx.executor()
+            .advance_clock(super::agent_read::CALL_DEADLINE + std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(answer_of(cx, &first_answers).status, Status::Failed);
+        assert_eq!(
+            answer_of(cx, &answers),
+            Reply {
+                status: Status::RefusedByPolicy,
+                text: sql_class_denied_text(PolicyRow::ExecuteSqlReads),
+            }
+        );
+        assert_eq!(logged(&workspace, cx, id), [Status::RefusedByPolicy]);
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn an_approved_read_waiting_its_turn_is_not_run_once_the_mode_changes(cx: &mut TestAppContext) {
+    use crate::{
+        agent::{Reply, Status},
+        sql::Mode,
+    };
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "mode = \"read-write\"");
+        cx.executor().allow_parking();
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_agent_policy(
+                crate::agent::policy::PolicyRow::ExecuteSqlSensitiveReads,
+                crate::agent::policy::PolicyLevel::Ask,
+                cx,
+            );
+        });
+        // A read that holds the lane, so the approved one waits behind it.
+        workspace.update(cx, |workspace, _| {
+            workspace.agent.opener = Some(|executor, _, _| executor.spawn(std::future::pending()));
+        });
+        let (_, first_answers) = inject_orders_read(&workspace, cx, "SELECT 1");
+        let (id, answers) = inject_approval(&workspace, cx, "Orders", "SELECT my_udf(1)");
+        approve_front(cx);
+        workspace.read_with(cx, |workspace, _| {
+            let lane = workspace.agent.lanes.get("orders").expect("a lane");
+            assert_eq!(lane.waiting.len(), 1, "the approved read waits its turn");
+        });
+
+        // Lowered while it waits: the gate would no longer give it the verdict
+        // the person approved.
+        workspace.update(cx, |workspace, cx| {
+            workspace.active = Some(
+                workspace
+                    .profiles
+                    .iter()
+                    .position(|profile| profile.id == "orders")
+                    .expect("Orders is in the list"),
+            );
+            workspace.set_mode(Mode::ReadOnly, cx);
+        });
+        workspace.update(cx, |workspace, _| workspace.agent.opener = None);
+        cx.executor()
+            .advance_clock(super::agent_read::CALL_DEADLINE + std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(answer_of(cx, &first_answers).status, Status::Failed);
+        assert_eq!(
+            answer_of(cx, &answers),
+            Reply {
+                status: Status::RefusedByGate,
+                text: super::agent::CHANGED_SINCE_SHOWN.to_string(),
+            }
+        );
+        assert_eq!(logged(&workspace, cx, id), [Status::RefusedByGate]);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_read_waiting_its_turn_is_not_run_once_another_window_hid_the_profile(cx: &mut TestAppContext) {
+    use crate::agent::Status;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "");
+        cx.executor().allow_parking();
+        workspace.update(cx, |workspace, _| {
+            workspace.agent.opener = Some(|executor, _, _| executor.spawn(std::future::pending()));
+        });
+        let (_, first_answers) = inject_orders_read(&workspace, cx, "SELECT 1");
+        let (second, second_answers) = inject_orders_read(&workspace, cx, "SELECT 2");
+
+        // Another window hides it; no call arrives here to read the file.
+        let mut list = store::peek_profiles(&[]).expect("profiles.toml reads back");
+        list.profiles
+            .iter_mut()
+            .find(|profile| profile.id == "orders")
+            .expect("the profile was saved")
+            .agent_visible = false;
+        store::save_profiles(&list).expect("the other window saves");
+
+        workspace.update(cx, |workspace, _| workspace.agent.opener = None);
+        cx.executor()
+            .advance_clock(super::agent_read::CALL_DEADLINE + std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(answer_of(cx, &first_answers).status, Status::Failed);
+        let two = answer_of(cx, &second_answers);
+        assert_eq!(two.status, Status::Rejected, "{}", two.text);
+        assert_eq!(logged(&workspace, cx, second), [Status::Rejected]);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_read_waiting_its_turn_is_not_run_on_another_target(cx: &mut TestAppContext) {
+    use crate::agent::Status;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "");
+        cx.executor().allow_parking();
+        workspace.update(cx, |workspace, _| {
+            workspace.agent.opener = Some(|executor, _, _| executor.spawn(std::future::pending()));
+        });
+        let (_, first_answers) = inject_orders_read(&workspace, cx, "SELECT 1");
+        let (second, second_answers) = inject_orders_read(&workspace, cx, "SELECT 2");
+
+        // The profile now reaches another file, by a path that hides nothing
+        // (a picked database found gone at connect is one).
+        workspace.update(cx, |workspace, _| {
+            let orders = workspace
+                .profiles
+                .iter_mut()
+                .find(|profile| profile.id == "orders")
+                .expect("Orders is in the list");
+            if let ConnectionConfig::Sqlite { path, .. } = &mut orders.config {
+                *path = "/elsewhere/other.db".into();
+            }
+            workspace.agent.opener = None;
+        });
+        cx.executor()
+            .advance_clock(super::agent_read::CALL_DEADLINE + std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(answer_of(cx, &first_answers).status, Status::Failed);
+        let two = answer_of(cx, &second_answers);
+        assert_eq!(two.status, Status::Rejected, "{}", two.text);
+        assert_eq!(logged(&workspace, cx, second), [Status::Rejected]);
+        quit(workspace, cx);
+    });
+}
+
+/// What Approve answers when the call in front is armed, its pending
+/// statement is made `pending` and the call is approved in the same update,
+/// so no frame is drawn between the two.
+fn approve_with_pending(
+    workspace: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+    id: crate::agent::CallId,
+    pending: &str,
+) {
+    settle(cx);
+    cx.executor().advance_clock(super::agent::ARM_DELAY);
+    settle(cx);
+    workspace.update(cx, |workspace, cx| {
+        let call = workspace
+            .agent
+            .calls
+            .iter_mut()
+            .find(|call| call.id == id)
+            .expect("the call is pending");
+        *call.approval.sql_mut().expect("the call carries SQL") = pending.to_string();
+        workspace.approve_call(id, cx);
+    });
+    settle(cx);
+}
+
+#[track_caller]
+fn assert_cancelled_as_changed(
+    workspace: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+    id: crate::agent::CallId,
+    answers: &std::sync::mpsc::Receiver<crate::agent::Reply>,
+) {
+    use crate::agent::{Reply, Status};
+
+    assert_eq!(
+        answer_of(cx, answers),
+        Reply {
+            status: Status::RefusedByGate,
+            text: super::agent::CHANGED_SINCE_SHOWN.to_string(),
+        }
+    );
+    workspace.read_with(cx, |workspace, _| {
+        assert!(workspace.agent.writes.is_empty(), "a write was started");
+        assert!(workspace.agent.lanes.is_empty(), "a lane was opened");
+    });
+    // The audit is written only where an agent can reach the app.
+    #[cfg(not(unix))]
+    let _ = id;
+    #[cfg(unix)]
+    assert!(
+        !audit_lines()
+            .iter()
+            .any(|line| line["id"] == id.0 && line["phase"] == "started"),
+        "a call that did not run was recorded as started"
+    );
+}
+
+#[gpui::test]
+fn a_one_byte_difference_cancels_the_approval(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "mode = \"read-write\"");
+        let (id, answers) = inject_approval(&workspace, cx, "Orders", UPDATE_ONE);
+        approve_with_pending(
+            &workspace,
+            cx,
+            id,
+            "UPDATE t SET email = 'z@x' WHERE id = 2",
+        );
+        assert_cancelled_as_changed(&workspace, cx, id, &answers);
+        assert_eq!(email_of(1).as_deref(), Some("a@x"));
+        assert_eq!(email_of(2), None);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_differently_encoded_statement_cancels_the_approval(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        // Equality is byte for byte: no normalisation, folding or trimming.
+        let precomposed = "UPDATE t SET email = '\u{e9}' WHERE id = 1";
+        let decomposed = "UPDATE t SET email = 'e\u{301}' WHERE id = 1";
+        let spaced = "UPDATE t SET email = 'z@x' WHERE id = 1 ";
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "mode = \"read-write\"");
+        for (drawn, pending) in [
+            (precomposed, decomposed),
+            (spaced, UPDATE_ONE),
+            (UPDATE_ONE, spaced),
+        ] {
+            let (id, answers) = inject_approval(&workspace, cx, "Orders", drawn);
+            approve_with_pending(&workspace, cx, id, pending);
+            assert_cancelled_as_changed(&workspace, cx, id, &answers);
+            assert_eq!(email_of(1).as_deref(), Some("a@x"), "{drawn:?}");
+        }
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn an_approval_never_drawn_never_runs(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "mode = \"read-write\"");
+        let (id, answers) = inject_approval(&workspace, cx, "Orders", UPDATE_ONE);
+        settle(cx);
+        cx.executor().advance_clock(super::agent::ARM_DELAY);
+        settle(cx);
+        workspace.update(cx, |workspace, cx| {
+            // As if the dialog had never drawn this call.
+            *workspace.approval_shown.borrow_mut() = None;
+            workspace.approve_call(id, cx);
+        });
+        settle(cx);
+        assert_cancelled_as_changed(&workspace, cx, id, &answers);
+        assert_eq!(email_of(1).as_deref(), Some("a@x"));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_lowered_mode_cancels_the_approval(cx: &mut TestAppContext) {
+    use crate::sql::Mode;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "mode = \"read-write\"");
+        let (id, answers) = inject_approval(&workspace, cx, "Orders", UPDATE_ONE);
+        settle(cx);
+        workspace.update(cx, |workspace, cx| {
+            workspace.active = Some(
+                workspace
+                    .profiles
+                    .iter()
+                    .position(|profile| profile.id == "orders")
+                    .expect("Orders is in the list"),
+            );
+            workspace.set_mode(Mode::ReadOnly, cx);
+        });
+        approve_front(cx);
+        assert_cancelled_as_changed(&workspace, cx, id, &answers);
+        assert_eq!(email_of(1).as_deref(), Some("a@x"));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_changed_connection_cancels_the_approval(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "mode = \"read-write\"");
+        let (id, answers) = inject_approval(&workspace, cx, "Orders", UPDATE_ONE);
+        settle(cx);
+        workspace.update(cx, |workspace, _| {
+            let profile = workspace
+                .profiles
+                .iter_mut()
+                .find(|profile| profile.id == "orders")
+                .expect("Orders is in the list");
+            profile.config = profile.config.clone().with_statement_timeout(7);
+        });
+        approve_front(cx);
+        assert_cancelled_as_changed(&workspace, cx, id, &answers);
+        assert_eq!(email_of(1).as_deref(), Some("a@x"));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn an_approval_for_a_profile_hidden_at_approve_is_rejected(cx: &mut TestAppContext) {
+    use crate::agent::{Reply, Status};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "mode = \"read-write\"");
+        let (id, answers) = inject_approval(&workspace, cx, "Orders", UPDATE_ONE);
+        settle(cx);
+        cx.executor().advance_clock(super::agent::ARM_DELAY);
+        settle(cx);
+        // Hidden on the field, without the sweep that would end the call.
+        workspace.update(cx, |workspace, cx| {
+            let profile = workspace
+                .profiles
+                .iter_mut()
+                .find(|profile| profile.id == "orders")
+                .expect("Orders is in the list");
+            profile.agent_visible = false;
+            workspace.approve_call(id, cx);
+        });
+        settle(cx);
+        assert_eq!(
+            answer_of(cx, &answers),
+            Reply {
+                status: Status::Rejected,
+                text: super::agent::NO_LONGER_AVAILABLE.to_string(),
+            }
+        );
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.agent.writes.is_empty(), "a write was started");
+            assert!(workspace.agent.lanes.is_empty(), "a lane was opened");
+        });
+        assert_eq!(email_of(1).as_deref(), Some("a@x"));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn an_agent_write_on_duckdb_is_refused_before_it_is_shown(cx: &mut TestAppContext) {
+    use crate::agent::{Reply, Status};
+
+    store::tests::with_home(|| {
+        let directory = store::dbdelve_directory().expect("the test home has a data directory");
+        std::fs::create_dir_all(&directory).expect("the data directory must be creatable");
+        let path = directory.join("ducks.duckdb").display().to_string();
+        // The user's own instance, held open for the whole test.
+        let user = ::duckdb::Connection::open(&path).expect("the file opens");
+        user.execute_batch("CREATE TABLE t (id INTEGER)")
+            .expect("the schema applies");
+        let (workspace, cx) = agent_duckdb_with(cx, &path, "mode = \"read-write\"");
+        cx.executor().allow_parking();
+
+        let answers = inject_sql(&workspace, cx, "Ducks", "CREATE INDEX i ON t (id)");
+        let answer = answer_of(cx, &answers);
+        assert_eq!(
+            answer,
+            Reply {
+                status: Status::RefusedByGate,
+                text: crate::db::DUCKDB_WRITE_REFUSED.to_string(),
+            }
+        );
+        settle(cx);
+        assert_ne!(front_dialog(&workspace, cx), Some("agent-approval"));
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.agent.calls.is_empty(), "the write was held");
+            assert!(workspace.agent.lanes.is_empty(), "a connection was opened");
+            assert!(workspace.agent.writes.is_empty(), "a write was started");
+        });
+        let indexes: i64 = user
+            .query_row(
+                "SELECT count(*) FROM duckdb_indexes() WHERE index_name = 'i'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("the catalog reads");
+        assert_eq!(indexes, 0);
+        drop(user);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn an_agent_read_on_an_in_memory_duckdb_profile_is_refused_by_name(cx: &mut TestAppContext) {
+    use crate::agent::Status;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_duckdb(cx, "");
+        cx.executor().allow_parking();
+        let answers = inject_sql(&workspace, cx, "Ducks", "SELECT 1");
+        let answer = answer_of(cx, &answers);
+        assert_eq!(answer.status, Status::RefusedByGate, "{}", answer.text);
+        assert_eq!(
+            answer.text,
+            "This connection is an in-memory DuckDB database, which has no separate connection an agent can read."
+        );
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.agent.lanes.is_empty(), "nothing was opened");
+            let entry = workspace.agent.log.front().expect("the refusal is logged");
+            assert_eq!(entry.status, Status::RefusedByGate);
+            assert_eq!(entry.resolved.as_deref(), Some("Ducks"));
+            assert!(
+                matches!(&entry.verdict, Some(crate::workspace::agent::AuditVerdict::Refuse(reason)) if reason.contains("in-memory DuckDB")),
+                "{:?}",
+                entry.verdict
+            );
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn an_in_memory_duckdb_profile_refuses_a_read_it_would_hold_before_asking_anyone(
+    cx: &mut TestAppContext,
+) {
+    use crate::{
+        agent::Status,
+        sql::{AgentVerdict, Mode, agent_gate},
+    };
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_duckdb(cx, "");
+        cx.executor().allow_parking();
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_agent_policy(
+                crate::agent::policy::PolicyRow::ExecuteSqlSensitiveReads,
+                crate::agent::policy::PolicyLevel::Ask,
+                cx,
+            );
+        });
+        let sql = "SELECT * FROM 'data.csv'";
+        assert!(
+            matches!(
+                agent_gate(Engine::DuckDb, sql, Mode::ReadOnly),
+                AgentVerdict::Approve(..)
+            ),
+            "the gate holds a read of a file for a person"
+        );
+        let (id, answers) = inject_call_with(
+            &workspace,
+            cx,
+            crate::agent::tools::Tool::ExecuteSql,
+            Some("Ducks"),
+            crate::agent::CallArgs {
+                sql: Some(sql.to_string()),
+                ..Default::default()
+            },
+        );
+        let answer = answer_of(cx, &answers);
+        assert_eq!(answer.status, Status::RefusedByGate, "{}", answer.text);
+        assert!(answer.text.contains("in-memory DuckDB"), "{}", answer.text);
+        settle(cx);
+        assert_ne!(front_dialog(&workspace, cx), Some("agent-approval"));
+        assert!(
+            pending_calls(&workspace, cx).is_empty(),
+            "the read was held"
+        );
+        let lines = audit_of(id);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0]["phase"], "outcome");
+        assert!(lines[0].get("decision").is_none(), "{lines:?}");
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn hanging_up_a_waiting_read_never_starts_it(cx: &mut TestAppContext) {
+    use std::sync::mpsc::TryRecvError;
+
+    use crate::agent::{Inbound, Status};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "");
+        cx.executor().allow_parking();
+        let (first, first_answers) = inject_call_with(
+            &workspace,
+            cx,
+            crate::agent::tools::Tool::ExecuteSql,
+            Some("Orders"),
+            crate::agent::CallArgs {
+                sql: Some("SELECT 1".to_string()),
+                ..Default::default()
+            },
+        );
+        let (second, second_answers) = inject_call_with(
+            &workspace,
+            cx,
+            crate::agent::tools::Tool::ExecuteSql,
+            Some("Orders"),
+            crate::agent::CallArgs {
+                sql: Some("SELECT 2".to_string()),
+                ..Default::default()
+            },
+        );
+        workspace.update(cx, |workspace, cx| {
+            workspace.on_agent_message(Inbound::Hangup { id: second }, cx)
+        });
+        assert_eq!(
+            second_answers.try_recv().err(),
+            Some(TryRecvError::Disconnected),
+            "nothing is sent to a caller that hung up"
+        );
+        workspace.read_with(cx, |workspace, _| {
+            let lane = workspace.agent.lanes.get("orders").expect("a lane");
+            assert!(lane.waiting.is_empty());
+            assert_eq!(lane.running.as_ref().map(|running| running.id), Some(first));
+        });
+
+        let one = answer_of(cx, &first_answers);
+        assert_eq!(one.status, Status::Executed, "{}", one.text);
+        cx.run_until_parked();
+        assert_eq!(logged(&workspace, cx, second), [Status::Cancelled]);
+        assert_eq!(logged_gone(&workspace, cx, second), [true]);
+        assert_eq!(logged(&workspace, cx, first), [Status::Executed]);
+        assert_eq!(logged_gone(&workspace, cx, first), [false]);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn hanging_up_a_running_read_cancels_it_and_frees_the_lane(cx: &mut TestAppContext) {
+    use std::sync::mpsc::TryRecvError;
+
+    use crate::agent::{Inbound, Status};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "");
+        cx.executor().allow_parking();
+        let (first, first_answers) = inject_call_with(
+            &workspace,
+            cx,
+            crate::agent::tools::Tool::ExecuteSql,
+            Some("Orders"),
+            crate::agent::CallArgs {
+                sql: Some("SELECT 1".to_string()),
+                ..Default::default()
+            },
+        );
+        workspace.update(cx, |workspace, cx| {
+            workspace.on_agent_message(Inbound::Hangup { id: first }, cx)
+        });
+        assert_eq!(logged(&workspace, cx, first), [Status::Cancelled]);
+        assert_eq!(logged_gone(&workspace, cx, first), [true]);
+        workspace.read_with(cx, |workspace, _| {
+            assert!(
+                workspace.agent.lanes.get("orders").is_none_or(|lane| {
+                    lane.running.is_none() && lane.waiting.is_empty() && lane.connection.is_none()
+                }),
+                "the read's lane still holds it"
+            );
+        });
+
+        // The read's late result changes nothing.
+        cx.run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        cx.run_until_parked();
+        assert_eq!(
+            first_answers.try_recv().err(),
+            Some(TryRecvError::Disconnected)
+        );
+        assert_eq!(logged(&workspace, cx, first), [Status::Cancelled]);
+
+        let (_, next_answers) = inject_call_with(
+            &workspace,
+            cx,
+            crate::agent::tools::Tool::ExecuteSql,
+            Some("Orders"),
+            crate::agent::CallArgs {
+                sql: Some("SELECT 3".to_string()),
+                ..Default::default()
+            },
+        );
+        let next = answer_of(cx, &next_answers);
+        assert_eq!(next.status, Status::Executed, "{}", next.text);
+        assert!(next.text.contains("[\"3\"]"), "{}", next.text);
+        quit(workspace, cx);
+    });
+}
+
+/// Whether the read running on `profile_id`'s lane holds the connection a
+/// cancel would be sent to, stepping the scheduler one task at a time until it
+/// does or the read has answered. The test scheduler runs a statement inline,
+/// so a statement that is still running cannot be waited on here; what can be
+/// shown is that the connection is reachable before the statement is sent.
+fn connection_is_held_before_the_statement_runs(
+    workspace: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+    profile_id: &str,
+    answers: &std::sync::mpsc::Receiver<crate::agent::Reply>,
+) -> bool {
+    loop {
+        let held = workspace.read_with(cx, |workspace, _| {
+            workspace
+                .agent
+                .lanes
+                .get(profile_id)
+                .and_then(|lane| lane.running.as_ref())
+                .is_some_and(|running| running.holds_connection())
+        });
+        if held {
+            return true;
+        }
+        if answers.try_recv().is_ok() || !cx.executor().tick() {
+            return false;
+        }
+    }
+}
+
+#[gpui::test]
+fn the_first_read_of_a_lane_can_be_cancelled_on_the_connection_it_opened(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "");
+        cx.executor().allow_parking();
+        let (_, answers) = inject_orders_read(&workspace, cx, "SELECT 1");
+        workspace.read_with(cx, |workspace, _| {
+            let lane = workspace.agent.lanes.get("orders").expect("a lane");
+            assert!(lane.connection.is_none(), "the lane starts cold");
+        });
+        assert!(
+            connection_is_held_before_the_statement_runs(&workspace, cx, "orders", &answers),
+            "a hangup, the deadline, a hide or the kill switch would have no connection to cancel on"
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_duckdb_read_can_be_cancelled_on_the_connection_it_opened(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let directory = store::dbdelve_directory().expect("the test home has a data directory");
+        std::fs::create_dir_all(&directory).expect("the data directory must be creatable");
+        let path = directory.join("ducks.duckdb").display().to_string();
+        ::duckdb::Connection::open(&path)
+            .and_then(|connection| connection.execute_batch("CREATE TABLE t (id INTEGER)"))
+            .expect("the schema applies");
+        let (workspace, cx) = agent_duckdb(cx, &path);
+        cx.executor().allow_parking();
+        let answers = inject_sql(&workspace, cx, "Ducks", "SELECT count(*) FROM t");
+        assert!(
+            connection_is_held_before_the_statement_runs(&workspace, cx, "ducks", &answers),
+            "a DuckDB lane keeps no connection, so only the running call can hand one to a cancel"
+        );
+        quit(workspace, cx);
+    });
+}
+
+/// How many times, and as which backend, [`open_live_postgres`] opened.
+static LIVE_OPENS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static LIVE_BACKEND: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The compose Postgres from the `PG*` variables, as the live tests reach it.
+fn live_postgres() -> crate::db::ConnectionConfig {
+    let var = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name} is required"));
+    crate::db::ConnectionConfig::postgres(crate::db::ServerConfig {
+        host: var("PGHOST"),
+        port: std::env::var("PGPORT")
+            .ok()
+            .map(|port| port.parse().expect("PGPORT must be a number")),
+        database: var("PGDATABASE"),
+        user: var("PGUSER"),
+        password: std::env::var("PGPASSWORD").unwrap_or_default(),
+        sslmode: crate::db::SslMode::Disable,
+        ..crate::db::ServerConfig::default()
+    })
+}
+
+/// An [`agent_read::Opener`](super::agent_read::Opener) that opens the live
+/// Postgres whatever profile asked, and remembers which backend it got.
+fn open_live_postgres(
+    executor: &gpui::BackgroundExecutor,
+    _: crate::db::ConnectionConfig,
+    _: String,
+) -> gpui::Task<Result<(crate::db::Connection, Vec<String>), crate::db::DbError>> {
+    use std::sync::atomic::Ordering;
+
+    super::spawn_blocking(executor, || {
+        let connection = crate::db::Connection::open_for_agent(live_postgres())?;
+        let backend = connection.query(
+            "SELECT pg_backend_pid()",
+            &crate::db::CancelToken::default(),
+            crate::db::Fetch::default(),
+        )?;
+        let backend = backend.rows[0].get(0).unwrap_or_default().parse();
+        LIVE_BACKEND.store(backend.unwrap_or_default(), Ordering::SeqCst);
+        LIVE_OPENS.fetch_add(1, Ordering::SeqCst);
+        Ok((connection, Vec::new()))
+    })
+}
+
+#[gpui::test]
+#[ignore = "requires the compose databases"]
+fn live_a_read_reopens_the_session_a_server_dropped_while_the_lane_was_idle(
+    cx: &mut TestAppContext,
+) {
+    use std::sync::atomic::Ordering;
+
+    use crate::agent::Status;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "");
+        cx.executor().allow_parking();
+        workspace.update(cx, |workspace, _| {
+            workspace.agent.opener = Some(open_live_postgres);
+        });
+        LIVE_OPENS.store(0, Ordering::SeqCst);
+
+        let (_, answers) = inject_orders_read(&workspace, cx, "SELECT 1");
+        let first = answer_of(cx, &answers);
+        assert_eq!(first.status, Status::Executed, "{}", first.text);
+        assert_eq!(LIVE_OPENS.load(Ordering::SeqCst), 1);
+
+        // The server ends the session while nobody is using it.
+        let other = crate::db::Connection::open(live_postgres()).expect("a second session opens");
+        other
+            .query(
+                &format!(
+                    "SELECT pg_terminate_backend({})",
+                    LIVE_BACKEND.load(Ordering::SeqCst)
+                ),
+                &crate::db::CancelToken::default(),
+                crate::db::Fetch::default(),
+            )
+            .expect("the backend is terminated");
+
+        let (_, answers) = inject_orders_read(&workspace, cx, "SELECT 2");
+        let second = answer_of(cx, &answers);
+        assert_eq!(second.status, Status::Executed, "{}", second.text);
+        assert!(second.text.contains("[2]"), "{}", second.text);
+        assert_eq!(LIVE_OPENS.load(Ordering::SeqCst), 2, "one reopen");
+        quit(workspace, cx);
+    });
+}
+
+/// An `execute_sql` call on `Orders` carrying `sql`, injected, with its id.
+fn inject_orders_read(
+    workspace: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+    sql: &str,
+) -> (
+    crate::agent::CallId,
+    std::sync::mpsc::Receiver<crate::agent::Reply>,
+) {
+    inject_call_with(
+        workspace,
+        cx,
+        crate::agent::tools::Tool::ExecuteSql,
+        Some("Orders"),
+        crate::agent::CallArgs {
+            sql: Some(sql.to_string()),
+            ..Default::default()
+        },
+    )
+}
+
+#[gpui::test]
+fn a_hung_open_ends_its_call_at_the_deadline_and_frees_the_lane(cx: &mut TestAppContext) {
+    use std::{sync::mpsc::TryRecvError, time::Duration};
+
+    use super::agent_read::CALL_DEADLINE;
+    use crate::agent::Status;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "");
+        cx.executor().allow_parking();
+        workspace.update(cx, |workspace, _| {
+            workspace.agent.opener = Some(|executor, _, _| executor.spawn(std::future::pending()));
+        });
+        let (first, first_answers) = inject_orders_read(&workspace, cx, "SELECT 1");
+        let (_, second_answers) = inject_orders_read(&workspace, cx, "SELECT 2");
+
+        cx.executor()
+            .advance_clock(CALL_DEADLINE - Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(first_answers.try_recv().err(), Some(TryRecvError::Empty));
+        assert_eq!(second_answers.try_recv().err(), Some(TryRecvError::Empty));
+
+        workspace.update(cx, |workspace, _| workspace.agent.opener = None);
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        let one = answer_of(cx, &first_answers);
+        assert_eq!(one.status, Status::Failed);
+        assert_eq!(one.text, "The call did not finish within 60 seconds.");
+        assert_eq!(logged(&workspace, cx, first), [Status::Failed]);
+
+        let two = answer_of(cx, &second_answers);
+        assert_eq!(two.status, Status::Executed, "{}", two.text);
+        assert!(two.text.contains("[\"2\"]"), "{}", two.text);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_structure_call_past_deadline_stops_its_statement_on_the_server(cx: &mut TestAppContext) {
+    use std::{
+        io::{Read, Write},
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        },
+        time::Duration,
+    };
+
+    use super::agent_read::CALL_DEADLINE;
+    use crate::{
+        agent::{CallArgs, Status, tools::Tool},
+        db::{CancelToken, Connection, ConnectionConfig, Fetch, ServerConfig, SslMode},
+    };
+
+    fn write_packet(stream: &mut std::net::TcpStream, seq: u8, payload: &[u8]) {
+        let len = payload.len();
+        let header = [
+            (len & 0xff) as u8,
+            ((len >> 8) & 0xff) as u8,
+            ((len >> 16) & 0xff) as u8,
+            seq,
+        ];
+        let _ = stream.write_all(&header);
+        let _ = stream.write_all(payload);
+    }
+
+    fn read_packet(stream: &mut std::net::TcpStream) -> Option<(u8, Vec<u8>)> {
+        let mut header = [0u8; 4];
+        stream.read_exact(&mut header).ok()?;
+        let len = (header[0] as usize) | ((header[1] as usize) << 8) | ((header[2] as usize) << 16);
+        let mut payload = vec![0u8; len];
+        stream.read_exact(&mut payload).ok()?;
+        Some((header[3], payload))
+    }
+
+    fn write_result_set(
+        stream: &mut std::net::TcpStream,
+        seq: u8,
+        columns: &[&str],
+        rows: &[Vec<&[u8]>],
+    ) {
+        let mut s = seq.wrapping_add(1);
+        write_packet(stream, s, &[columns.len() as u8]);
+        s = s.wrapping_add(1);
+        for name in columns {
+            let mut def = Vec::new();
+            for field in ["def", "", "", "", *name, *name] {
+                def.push(field.len() as u8);
+                def.extend_from_slice(field.as_bytes());
+            }
+            def.extend_from_slice(&[
+                0x0c, 0x21, 0x00, 0x40, 0x00, 0x00, 0x00, 0xfd, 0x00, 0x00, 0x00, 0x00, 0x00,
+            ]);
+            write_packet(stream, s, &def);
+            s = s.wrapping_add(1);
+        }
+        write_packet(stream, s, &[0xfe, 0, 0, 2, 0]);
+        s = s.wrapping_add(1);
+        for row in rows {
+            let mut buf = Vec::new();
+            for cell in row {
+                buf.push(cell.len() as u8);
+                buf.extend_from_slice(cell);
+            }
+            write_packet(stream, s, &buf);
+            s = s.wrapping_add(1);
+        }
+        write_packet(stream, s, &[0xfe, 0, 0, 2, 0]);
+    }
+
+    fn send_handshake(stream: &mut std::net::TcpStream, connection_id: u32) {
+        let mut body = Vec::new();
+        body.push(0x0a);
+        body.extend_from_slice(b"5.6.21\0");
+        body.extend_from_slice(&connection_id.to_le_bytes());
+        body.extend_from_slice(&[1u8; 8]);
+        body.push(0x00);
+        body.extend_from_slice(&0x8205u16.to_le_bytes());
+        body.push(0x21);
+        body.extend_from_slice(&0x0002u16.to_le_bytes());
+        body.extend_from_slice(&0x0008u16.to_le_bytes());
+        body.push(21);
+        body.extend_from_slice(&[0u8; 10]);
+        body.extend_from_slice(&[2u8; 12]);
+        body.push(0x00);
+        body.extend_from_slice(b"mysql_native_password\0");
+        write_packet(stream, 0, &body);
+        let _ = read_packet(stream);
+        write_packet(stream, 2, &[0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00]);
+    }
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let processlist: Arc<Mutex<Vec<(u32, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let (stalled_tx, stalled_rx) = mpsc::channel::<()>();
+    let (kill_tx, kill_rx) = mpsc::channel::<()>();
+    let shutdown = Arc::new(AtomicBool::new(false));
+
+    let pl_server = Arc::clone(&processlist);
+    let shutdown_server = Arc::clone(&shutdown);
+    let server = std::thread::spawn(move || {
+        let _ = listener.set_nonblocking(true);
+        let mut next_id = 42u32;
+        let kill_rx = Arc::new(Mutex::new(Some(kill_rx)));
+        let stalled_tx = Arc::new(Mutex::new(Some(stalled_tx)));
+        let mut threads = Vec::new();
+        while !shutdown_server.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let id = next_id;
+                    next_id += 1;
+                    let pl = Arc::clone(&pl_server);
+                    let kill_tx = kill_tx.clone();
+                    let kill_rx = Arc::clone(&kill_rx);
+                    let stalled_tx = Arc::clone(&stalled_tx);
+                    threads.push(std::thread::spawn(move || {
+                        send_handshake(&mut stream, id);
+                        while let Some((seq, payload)) = read_packet(&mut stream) {
+                            if payload.first() == Some(&0x01) {
+                                break;
+                            }
+                            if payload.first() != Some(&0x03) {
+                                write_packet(
+                                    &mut stream,
+                                    seq.wrapping_add(1),
+                                    &[0x00, 0, 0, 2, 0, 0, 0],
+                                );
+                                continue;
+                            }
+                            let sql = String::from_utf8_lossy(&payload[1..]).into_owned();
+                            let upper = sql.to_ascii_uppercase();
+                            if upper.starts_with("KILL QUERY ") {
+                                let target: u32 = upper
+                                    .trim_start_matches("KILL QUERY ")
+                                    .trim()
+                                    .parse()
+                                    .unwrap_or(0);
+                                pl.lock().unwrap().retain(|(tid, _)| *tid != target);
+                                let _ = kill_tx.send(());
+                                write_packet(
+                                    &mut stream,
+                                    seq.wrapping_add(1),
+                                    &[0x00, 0, 0, 2, 0, 0, 0],
+                                );
+                            } else if upper.contains("INFORMATION_SCHEMA.PROCESSLIST") {
+                                let active: Vec<(String, String)> = pl
+                                    .lock()
+                                    .unwrap()
+                                    .iter()
+                                    .map(|(tid, info)| (tid.to_string(), info.clone()))
+                                    .collect();
+                                let rows: Vec<Vec<&[u8]>> = active
+                                    .iter()
+                                    .map(|(tid, info)| vec![tid.as_bytes(), info.as_bytes()])
+                                    .collect();
+                                write_result_set(&mut stream, seq, &["ID", "INFO"], &rows);
+                            } else if upper.starts_with("SHOW FULL COLUMNS FROM") {
+                                pl.lock().unwrap().push((id, sql.clone()));
+                                if let Some(tx) = stalled_tx.lock().unwrap().take() {
+                                    let _ = tx.send(());
+                                }
+                                if let Some(rx) = kill_rx.lock().unwrap().take() {
+                                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                                }
+                                pl.lock().unwrap().retain(|(tid, _)| *tid != id);
+                                let mut err = vec![0xff];
+                                err.extend_from_slice(&1317u16.to_le_bytes());
+                                err.extend_from_slice(b"#70100Query execution was interrupted");
+                                write_packet(&mut stream, seq.wrapping_add(1), &err);
+                            } else if upper.starts_with("SHOW FULL TABLES FROM") {
+                                write_result_set(
+                                    &mut stream,
+                                    seq,
+                                    &["Tables_in_shop", "Table_type"],
+                                    &[vec![b"orders", b"BASE TABLE"]],
+                                );
+                            } else if upper.contains("INFORMATION_SCHEMA.SCHEMATA") {
+                                write_result_set(
+                                    &mut stream,
+                                    seq,
+                                    &["name", "is_current"],
+                                    &[vec![b"shop", b"1"]],
+                                );
+                            } else if upper.starts_with("SHOW GRANTS") {
+                                write_result_set(
+                                    &mut stream,
+                                    seq,
+                                    &["Grants"],
+                                    &[vec![b"GRANT ALL PRIVILEGES ON *.* TO 'root'@'localhost'"]],
+                                );
+                            } else if upper.contains("MAX_ALLOWED_PACKET") {
+                                write_result_set(
+                                    &mut stream,
+                                    seq,
+                                    &["max_allowed_packet"],
+                                    &[vec![b"4194304"]],
+                                );
+                            } else {
+                                write_packet(
+                                    &mut stream,
+                                    seq.wrapping_add(1),
+                                    &[0x00, 0, 0, 2, 0, 0, 0],
+                                );
+                            }
+                        }
+                    }));
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+        for thread in threads {
+            let _ = thread.join();
+        }
+    });
+
+    store::tests::with_home(|| {
+        let mysql_config = ConnectionConfig::MySql(ServerConfig {
+            host: "127.0.0.1".into(),
+            port: Some(port),
+            database: "shop".into(),
+            user: "root".into(),
+            sslmode: SslMode::Disable,
+            // Profile timeout 0 -> agent_timeout 30s; our mock clock triggers
+            // CALL_DEADLINE immediately while wall-clock stays < 1s.
+            statement_timeout: 0,
+            ..ServerConfig::default()
+        });
+        let (workspace, cx) = launch_with_profiles(
+            cx,
+            &format!(
+                "{}\n[[profiles]]\nid = \"shop\"\nname = \"Shop\"\nengine = \"mysql\"\nhost = \"127.0.0.1\"\nport = {port}\ndatabase = \"shop\"\nuser = \"root\"\nsslmode = \"disable\"\nmode = \"read-only\"\nagent_visible = true\n",
+                sqlite_profile("secret", "Secret", ""),
+            ),
+        );
+        cx.executor().allow_parking();
+        workspace.update(cx, |workspace, _| {
+            let shop = workspace
+                .profiles
+                .iter_mut()
+                .find(|profile| profile.id == "shop")
+                .expect("Shop profile loaded");
+            // Keep the test off the OS keychain: non-empty password skips `store::password`.
+            if let Some(slot) = shop.config.password_mut() {
+                *slot = "test".into();
+            }
+            let shop = workspace
+                .profiles
+                .iter()
+                .find(|profile| profile.id == "shop")
+                .expect("Shop profile loaded");
+            assert!(
+                workspace.agent_privileged_warning(shop).is_some(),
+                "root profile should carry a privileged-account warning"
+            );
+        });
+
+        let (_, answers) = inject_call_with(
+            &workspace,
+            cx,
+            Tool::DescribeTable,
+            Some("Shop"),
+            CallArgs {
+                schema: Some("shop".into()),
+                table: Some("orders".into()),
+                ..Default::default()
+            },
+        );
+
+        // Advance until the agent connection is opened and held on the lane,
+        // before the test executor runs the blocking closure inline on this
+        // thread.
+        assert!(
+            connection_is_held_before_the_statement_runs(&workspace, cx, "shop", &answers),
+            "agent connection should be opened and held on the lane"
+        );
+        let (conn, cancel) = workspace.update(cx, |workspace, _| {
+            workspace
+                .agent
+                .lanes
+                .get_mut("shop")
+                .and_then(|lane| lane.running.as_mut())
+                .and_then(|running| running.take_work_for_thread())
+                .expect("running call holds connection and cancel token")
+        });
+
+        // Run the structure call on a real OS thread so it is genuinely
+        // in-flight on the mock MySQL server when CALL_DEADLINE fires on this
+        // thread.
+        let structure_thread =
+            std::thread::spawn(move || conn.structure_cancellable("shop", "orders", &cancel));
+
+        stalled_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("structure call should reach SHOW FULL COLUMNS");
+        assert!(
+            !processlist.lock().unwrap().is_empty(),
+            "SHOW FULL COLUMNS should be active in PROCESSLIST before deadline"
+        );
+
+        cx.executor()
+            .advance_clock(CALL_DEADLINE + Duration::from_secs(1));
+        cx.run_until_parked();
+
+        let reply = answer_of(cx, &answers);
+        assert_eq!(reply.status, Status::Failed, "{}", reply.text);
+        assert!(
+            reply
+                .text
+                .starts_with("The call did not finish within 60 seconds."),
+            "{}",
+            reply.text
+        );
+        assert!(
+            reply
+                .text
+                .contains("The statement was stopped on the server."),
+            "{}",
+            reply.text
+        );
+
+        let err = structure_thread
+            .join()
+            .expect("structure thread joins")
+            .expect_err("server-side structure statement should be interrupted");
+        assert!(
+            err.message.contains("Query execution was interrupted"),
+            "{}",
+            err.message
+        );
+
+        // Assert via PROCESSLIST on a fresh connection that no DBDelve statement
+        // remains running on the server after the agent call returned.
+        let observer = Connection::open(mysql_config).expect("observer connects to mock server");
+        let pl = observer
+            .query(
+                "SELECT ID, INFO FROM information_schema.PROCESSLIST",
+                &CancelToken::default(),
+                Fetch {
+                    skip_edit_target: true,
+                    ..Fetch::default()
+                },
+            )
+            .expect("PROCESSLIST query succeeds");
+        assert!(
+            pl.rows.is_empty(),
+            "no server-side statement should remain in PROCESSLIST, found {} rows",
+            pl.rows.len()
+        );
+
+        quit(workspace, cx);
+    });
+
+    shutdown.store(true, Ordering::Release);
+    server.join().unwrap();
+}
+
+#[gpui::test]
+fn a_deadline_and_a_hangup_on_the_same_call_end_it_once(cx: &mut TestAppContext) {
+    use std::{sync::mpsc::TryRecvError, time::Duration};
+
+    use super::agent_read::CALL_DEADLINE;
+    use crate::agent::{Inbound, Status};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "");
+        cx.executor().allow_parking();
+        workspace.update(cx, |workspace, _| {
+            workspace.agent.opener = Some(|executor, _, _| executor.spawn(std::future::pending()));
+        });
+        let (first, first_answers) = inject_orders_read(&workspace, cx, "SELECT 1");
+        workspace.update(cx, |workspace, cx| {
+            workspace.on_agent_message(Inbound::Hangup { id: first }, cx)
+        });
+        cx.executor()
+            .advance_clock(CALL_DEADLINE + Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(logged(&workspace, cx, first), [Status::Cancelled]);
+        assert_eq!(
+            first_answers.try_recv().err(),
+            Some(TryRecvError::Disconnected),
+            "nothing is sent after the hangup"
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn a_running_read_is_not_a_waiting_approval(cx: &mut TestAppContext) {
+    use crate::{agent::Status, ui::AgentMark};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "");
+        cx.executor().allow_parking();
+        let path = crate::agent::tests::short_socket_path();
+        workspace
+            .update(cx, |workspace, cx| {
+                workspace.set_ai_features(true, cx);
+                workspace.start_bridge_at(path.clone(), cx)
+            })
+            .expect("the socket binds");
+        assert_eq!(agent_mark_state(&workspace, cx), Some(AgentMark::Listening));
+
+        let answers = inject_sql(&workspace, cx, "Orders", "SELECT 1");
+        workspace.read_with(cx, |workspace, _| {
+            let lane = workspace.agent.lanes.get("orders").expect("a lane");
+            assert!(lane.running.is_some(), "the read is running");
+            assert!(workspace.front_approval().is_none());
+            assert!(workspace.agent.calls.is_empty());
+        });
+        assert_eq!(
+            agent_mark_state(&workspace, cx),
+            Some(AgentMark::Connected { waiting: 0 })
+        );
+        // A frame with the read still running: no dialog goes up for it.
+        cx.update(|window, cx| window.simulate_next_frame(cx));
+        assert_eq!(front_dialog(&workspace, cx), None);
+
+        let reply = answer_of(cx, &answers);
+        assert_eq!(reply.status, Status::Executed, "{}", reply.text);
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), None);
+        assert_eq!(agent_mark_state(&workspace, cx), Some(AgentMark::Listening));
+
+        workspace.update(cx, |workspace, _| workspace.agent.bridge.take());
+        quit(workspace, cx);
+        let _ = std::fs::remove_dir_all(path.parent().expect("the socket has a directory"));
+    });
+}
+
+/// An `execute_sql` call on `connection`, injected, with its id.
+fn inject_read(
+    workspace: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+    connection: &str,
+    sql: &str,
+) -> (
+    crate::agent::CallId,
+    std::sync::mpsc::Receiver<crate::agent::Reply>,
+) {
+    inject_call_with(
+        workspace,
+        cx,
+        crate::agent::tools::Tool::ExecuteSql,
+        Some(connection),
+        crate::agent::CallArgs {
+            sql: Some(sql.to_string()),
+            ..Default::default()
+        },
+    )
+}
+
+/// The app launched on visible `Orders` and `Billing` over one database that
+/// `schema` has been run against. Neither is connected for the user.
+fn orders_and_billing<'a>(
+    cx: &'a mut TestAppContext,
+    schema: &str,
+) -> (Entity<Workspace>, &'a mut VisualTestContext) {
+    let visible = "agent_visible = true";
+    let (workspace, cx) = launch_with_profiles(
+        cx,
+        &[
+            sqlite_profile("secret", "Secret", ""),
+            sqlite_profile("orders", "Orders", visible),
+            sqlite_profile("billing", "Billing", visible),
+        ]
+        .concat(),
+    );
+    rusqlite::Connection::open(
+        store::dbdelve_directory()
+            .expect("the test home has a data directory")
+            .join("e2e.db"),
+    )
+    .and_then(|connection| connection.execute_batch(schema))
+    .expect("the schema must apply");
+    (workspace, cx)
+}
+
+fn no_lane_for(workspace: &Entity<Workspace>, cx: &mut VisualTestContext, id: &str) -> bool {
+    workspace.read_with(cx, |workspace, _| !workspace.agent.lanes.contains_key(id))
+}
+
+#[gpui::test]
+fn hiding_or_removing_a_profile_ends_its_reads_and_drops_its_connection(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = orders_and_billing(cx, ORDERS_SCHEMA);
+        cx.executor().allow_parking();
+        let (running, running_answers) = inject_read(&workspace, cx, "Orders", "SELECT 1");
+        let (waiting, waiting_answers) = inject_read(&workspace, cx, "Orders", "SELECT 2");
+        let (_, billing_answers) = inject_read(&workspace, cx, "Billing", "SELECT 3");
+
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_agent_visible("orders", false, cx)
+        });
+        assert_eq!(running_answers.try_recv().ok(), Some(swept()));
+        assert_eq!(waiting_answers.try_recv().ok(), Some(swept()));
+        assert!(no_lane_for(&workspace, cx, "orders"));
+        assert_eq!(
+            logged(&workspace, cx, running),
+            [crate::agent::Status::Rejected]
+        );
+        assert_eq!(
+            logged(&workspace, cx, waiting),
+            [crate::agent::Status::Rejected]
+        );
+        // Billing is another profile's lane, and it answers as it would have.
+        let billing = answer_of(cx, &billing_answers);
+        assert_eq!(
+            billing.status,
+            crate::agent::Status::Executed,
+            "{}",
+            billing.text
+        );
+        assert!(running_answers.try_recv().is_err(), "answered twice");
+        cx.run_until_parked();
+        assert!(no_lane_for(&workspace, cx, "orders"));
+
+        // Removal reaches a lane that has its connection, too.
+        let (first, first_answers) = inject_read(&workspace, cx, "Billing", "SELECT 4");
+        let (second, second_answers) = inject_read(&workspace, cx, "Billing", "SELECT 5");
+        workspace.update(cx, |workspace, cx| {
+            let index = workspace
+                .profiles
+                .iter()
+                .position(|profile| profile.id == "billing")
+                .expect("Billing is in the list");
+            workspace.remove_profile(index, cx)
+        });
+        assert_eq!(first_answers.try_recv().ok(), Some(swept()));
+        assert_eq!(second_answers.try_recv().ok(), Some(swept()));
+        assert!(no_lane_for(&workspace, cx, "billing"));
+        assert_eq!(logged(&workspace, cx, first).len(), 1);
+        assert_eq!(logged(&workspace, cx, second).len(), 1);
+        cx.run_until_parked();
+        assert!(first_answers.try_recv().is_err(), "answered twice");
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_hide_adopted_from_another_window_ends_the_running_read(cx: &mut TestAppContext) {
+    use crate::agent::tools::Tool;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = orders_and_billing(cx, ORDERS_SCHEMA);
+        cx.executor().allow_parking();
+        let (id, answers) = inject_read(&workspace, cx, "Orders", "SELECT 1");
+        workspace.read_with(cx, |workspace, _| {
+            assert!(
+                workspace
+                    .agent
+                    .lanes
+                    .get("orders")
+                    .is_some_and(|lane| lane.running.is_some())
+            );
+        });
+
+        // Another window hides Orders: only the file says so.
+        let file = store::dbdelve_directory()
+            .expect("the test home has a data directory")
+            .join("profiles.toml");
+        let text = std::fs::read_to_string(&file).expect("profiles.toml reads");
+        let text = text.replacen("agent_visible = true\n", "", 1);
+        std::fs::write(&file, text).expect("profiles.toml is written");
+        assert!(!saved_visible("orders"));
+
+        let (_, listed) = inject_call(&workspace, cx, Tool::ListConnections, None);
+        assert!(listed.try_recv().is_ok());
+        assert_eq!(answers.try_recv().ok(), Some(swept()));
+        assert!(no_lane_for(&workspace, cx, "orders"));
+        assert_eq!(logged(&workspace, cx, id), [crate::agent::Status::Rejected]);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_read_after_a_hide_saved_by_another_window_is_refused_at_once(cx: &mut TestAppContext) {
+    use crate::agent::Status;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = orders_and_billing(cx, ORDERS_SCHEMA);
+        cx.executor().allow_parking();
+        let (_, first) = inject_read(&workspace, cx, "Orders", "SELECT 1");
+        assert_eq!(answer_of(cx, &first).status, Status::Executed);
+
+        // Another window hides Orders: only the file says so.
+        let file = store::dbdelve_directory()
+            .expect("the test home has a data directory")
+            .join("profiles.toml");
+        let text = std::fs::read_to_string(&file).expect("profiles.toml reads");
+        std::fs::write(&file, text.replacen("agent_visible = true\n", "", 1))
+            .expect("profiles.toml is written");
+
+        // The file changed, so the very next read takes the hide on.
+        let (_, second) = inject_read(&workspace, cx, "Orders", "SELECT 2");
+        let second = answer_of(cx, &second);
+        assert_eq!(second.status, Status::RefusedByGate, "{}", second.text);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn the_kill_switch_ends_every_running_read(cx: &mut TestAppContext) {
+    use crate::agent::{Reply, Status};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = orders_and_billing(cx, ORDERS_SCHEMA);
+        cx.executor().allow_parking();
+        let (_, orders) = inject_read(&workspace, cx, "Orders", "SELECT 1");
+        let (_, waiting) = inject_read(&workspace, cx, "Orders", "SELECT 2");
+        let (_, billing) = inject_read(&workspace, cx, "Billing", "SELECT 3");
+
+        workspace.update(cx, |workspace, cx| workspace.disconnect_agents(cx));
+        let turned_off = Reply {
+            status: Status::Rejected,
+            text: "Agent access was turned off in DBDelve.".to_string(),
+        };
+        for answers in [&orders, &waiting, &billing] {
+            assert_eq!(answers.try_recv().ok(), Some(turned_off.clone()));
+        }
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.agent.lanes.is_empty());
+        });
+        cx.run_until_parked();
+        for answers in [&orders, &waiting, &billing] {
+            assert!(answers.try_recv().is_err(), "answered twice");
+        }
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_profile_whose_connection_changed_is_reopened_for_the_next_read(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(
+            cx,
+            "CREATE TABLE t (v TEXT); INSERT INTO t VALUES ('one');",
+            "",
+        );
+        cx.executor().allow_parking();
+        let other = store::dbdelve_directory()
+            .expect("the test home has a data directory")
+            .join("other.db");
+        rusqlite::Connection::open(&other)
+            .and_then(|connection| {
+                connection.execute_batch("CREATE TABLE t (v TEXT); INSERT INTO t VALUES ('two');")
+            })
+            .expect("the second file is written");
+
+        let (_, answers) = inject_read(&workspace, cx, "Orders", "SELECT v FROM t");
+        let first = answer_of(cx, &answers);
+        assert!(first.text.contains("[\"one\"]"), "{}", first.text);
+
+        // The connection changes in place, with no hide.
+        workspace.update(cx, |workspace, _| {
+            let orders = workspace
+                .profiles
+                .iter_mut()
+                .find(|profile| profile.id == "orders")
+                .expect("the profile was restored");
+            let crate::db::ConnectionConfig::Sqlite { path, .. } = &mut orders.config else {
+                panic!("Orders is a SQLite profile");
+            };
+            *path = other.display().to_string();
+        });
+        let (_, answers) = inject_read(&workspace, cx, "Orders", "SELECT v FROM t");
+        let second = answer_of(cx, &answers);
+        assert!(second.text.contains("[\"two\"]"), "{}", second.text);
+        workspace.read_with(cx, |workspace, _| {
+            let orders = workspace
+                .profiles
+                .iter()
+                .find(|profile| profile.id == "orders")
+                .expect("the profile was restored");
+            let lane = workspace.agent.lanes.get("orders").expect("a lane");
+            assert!(lane.opened_from == orders.config);
+            assert!(lane.connection.is_some());
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn an_agent_read_leaves_the_users_open_transaction_alone(cx: &mut TestAppContext) {
+    use crate::session::ProfileState;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(
+            cx,
+            "PRAGMA journal_mode=wal; CREATE TABLE t (id INTEGER); \
+             INSERT INTO t VALUES (1), (2);",
+            "mode = \"read-write\"",
+        );
+        cx.executor().allow_parking();
+        workspace.update(cx, |workspace, cx| {
+            let index = workspace
+                .profiles
+                .iter()
+                .position(|profile| profile.id == "orders")
+                .expect("Orders is in the list");
+            workspace.activate(index, cx);
+        });
+        drive_until(cx, |cx| {
+            workspace.read_with(cx, |workspace, _| {
+                workspace
+                    .profile()
+                    .is_some_and(|profile| matches!(profile.state, ProfileState::Connected(_)))
+            })
+        });
+
+        let run = |cx: &mut VisualTestContext, sql: &str| {
+            cx.simulate_keystrokes("secondary-a");
+            cx.simulate_input(sql);
+            cx.simulate_keystrokes("secondary-enter");
+            settle(cx);
+        };
+        run(cx, "BEGIN");
+        run(cx, "INSERT INTO t VALUES (3)");
+        let user = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, _| {
+                let profile = workspace.profile().expect("Orders is in front");
+                (
+                    profile.in_transaction,
+                    profile.generation,
+                    matches!(profile.state, ProfileState::Connected(_)),
+                )
+            })
+        };
+        let before = user(cx);
+        assert!(before.0, "the user's transaction is open");
+
+        let count = |cx: &mut VisualTestContext| {
+            let (_, answers) = inject_read(&workspace, cx, "Orders", "SELECT count(*) FROM t");
+            answer_of(cx, &answers)
+        };
+        let seen = count(cx);
+        assert_eq!(seen.status, crate::agent::Status::Executed, "{}", seen.text);
+        assert!(
+            seen.text.contains("[\"2\"]"),
+            "only committed rows: {}",
+            seen.text
+        );
+        assert_eq!(
+            user(cx),
+            before,
+            "the agent's read moved the user's session"
+        );
+
+        run(cx, "COMMIT");
+        query_tab(&workspace, cx, |tab, _, _| match &tab.query {
+            QueryState::Complete { .. } => {}
+            QueryState::Failed(error) => panic!("the commit failed: {error}"),
+            _ => panic!("the commit never completed"),
+        });
+        assert!(!user(cx).0, "the commit closed the transaction");
+        let after = count(cx);
+        assert!(after.text.contains("[\"3\"]"), "{}", after.text);
+        quit(workspace, cx);
+    });
+}
+
+const EXPLAINED_SCHEMA: &str = "CREATE TABLE a (id INTEGER PRIMARY KEY);\
+     CREATE TABLE b (id INTEGER PRIMARY KEY, a_id INTEGER, x INTEGER);\
+     CREATE INDEX b_x ON b (x);";
+
+const EXPLAINED_QUERY: &str = "SELECT * FROM a JOIN b ON a.id = b.a_id WHERE b.x = 1";
+
+/// An `explain_query` call for `Orders`, injected, and its answer.
+fn explain_call(
+    workspace: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+    sql: &str,
+    analyze: Option<bool>,
+) -> crate::agent::Reply {
+    let (_, answers) = inject_call_with(
+        workspace,
+        cx,
+        crate::agent::tools::Tool::ExplainQuery,
+        Some("Orders"),
+        crate::agent::CallArgs {
+            sql: Some(sql.to_string()),
+            analyze,
+            ..Default::default()
+        },
+    );
+    answer_of(cx, &answers)
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn an_agent_explains_a_query_and_reads_findings_first(cx: &mut TestAppContext) {
+    use crate::{
+        agent::{Status, tools::Tool},
+        workspace::agent::AuditVerdict,
+    };
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, EXPLAINED_SCHEMA, "");
+        cx.executor().allow_parking();
+        run_command(&workspace, cx, Command::TurnOnAgentAccess);
+        let path = crate::agent::socket_path().expect("the test home gives a socket path");
+        let shim = crate::agent::shim::testing::call_through_the_shim(
+            path,
+            "explain_query",
+            serde_json::json!({"connection": "Orders", "sql": EXPLAINED_QUERY}),
+        );
+        drive_until(cx, |_| shim.is_finished());
+        let result = shim.join().expect("the shim's thread ends");
+        assert_eq!(result["isError"], false, "{result}");
+        let text = result["content"][0]["text"]
+            .as_str()
+            .expect("a result carries text");
+        let body = text
+            .strip_prefix("status: executed\n")
+            .unwrap_or_else(|| panic!("not executed: {text}"));
+        let lines: Vec<&str> = body.lines().collect();
+        let at = |start: &str| {
+            lines
+                .iter()
+                .position(|line| line.starts_with(start))
+                .unwrap_or_else(|| panic!("no `{start}` line in {text}"))
+        };
+        let (truncated, plan, findings, tree) = (
+            at("truncated:"),
+            at("plan: engine=sqlite analyzed=no"),
+            at("findings"),
+            at("tree:"),
+        );
+        assert!(
+            truncated < plan && plan < findings && findings < tree,
+            "{text}"
+        );
+        assert!(
+            lines[tree..].iter().any(|line| line.contains("n0")),
+            "{text}"
+        );
+
+        let log = agent_log(&workspace, cx);
+        assert_eq!(
+            log.iter()
+                .map(|entry| (entry.tool, entry.status))
+                .collect::<Vec<_>>(),
+            [(Tool::ExplainQuery, Status::Executed)]
+        );
+        let sql = log[0]
+            .sql
+            .as_deref()
+            .expect("the audit holds the statement");
+        assert!(sql.starts_with("EXPLAIN QUERY PLAN SELECT"), "{sql}");
+        assert_eq!(log[0].verdict, Some(AuditVerdict::Run));
+        assert!(log[0].error.is_none(), "{:?}", log[0]);
+        workspace.update(cx, |workspace, _| workspace.agent.bridge.take());
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_plain_plan_of_an_update_changes_nothing(cx: &mut TestAppContext) {
+    use crate::agent::Status;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(
+            cx,
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT);\
+             INSERT INTO t VALUES (1, 'one'), (2, 'two'), (3, 'three');",
+            "mode = \"read-write\"",
+        );
+        let values = || -> Vec<String> {
+            let database = store::dbdelve_directory()
+                .expect("the test home has a data directory")
+                .join("e2e.db");
+            let connection = rusqlite::Connection::open(database).expect("the database opens");
+            let mut statement = connection
+                .prepare("SELECT v FROM t ORDER BY id")
+                .expect("the table is readable");
+            statement
+                .query_map([], |row| row.get(0))
+                .expect("the rows read")
+                .collect::<Result<_, _>>()
+                .expect("every value is text")
+        };
+        let before = values();
+        let reply = explain_call(&workspace, cx, "UPDATE t SET v = 'changed'", None);
+        assert_eq!(reply.status, Status::Executed, "{}", reply.text);
+        assert!(reply.text.contains("tree:"), "{}", reply.text);
+        assert_eq!(values(), before, "a plain plan changed the table");
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn an_omitted_analyze_explains_exactly_as_false(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, EXPLAINED_SCHEMA, "");
+        let omitted = explain_call(&workspace, cx, EXPLAINED_QUERY, None);
+        let asked_false = explain_call(&workspace, cx, EXPLAINED_QUERY, Some(false));
+        assert_eq!(
+            omitted.status,
+            crate::agent::Status::Executed,
+            "{}",
+            omitted.text
+        );
+        assert_eq!(omitted.status, asked_false.status);
+        assert_eq!(omitted.text, asked_false.text);
+        let log = agent_log(&workspace, cx);
+        assert_eq!(log.len(), 2);
+        assert!(log[0].sql.is_some());
+        assert_eq!(log[0].sql, log[1].sql);
+        quit(workspace, cx);
+    });
+}
+
+/// Whether `text` holds `name` as a whole token in any ASCII case: a token
+/// character is one of `[A-Za-z0-9_]`, and `name` is not part of a longer run of
+/// them. Written here rather than borrowed from the scrub so the test does not
+/// trust the code it checks.
+fn names_whole_any_case(text: &str, name: &str) -> bool {
+    let in_a_name = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let (text, name) = (text.to_ascii_lowercase(), name.to_ascii_lowercase());
+    text.match_indices(&name).any(|(at, _)| {
+        !text[..at].chars().next_back().is_some_and(in_a_name)
+            && !text[at + name.len()..]
+                .chars()
+                .next()
+                .is_some_and(in_a_name)
+    })
+}
+
+/// `profiles.toml` as another window would save it after `change`.
+fn save_as_another_window(change: impl FnOnce(&mut toml::Table)) {
+    let file = store::dbdelve_directory()
+        .expect("the test home has a data directory")
+        .join("profiles.toml");
+    let mut saved: toml::Table = std::fs::read_to_string(&file)
+        .expect("profiles.toml reads")
+        .parse()
+        .expect("profiles.toml parses");
+    change(&mut saved);
+    std::fs::write(
+        &file,
+        toml::to_string(&saved).expect("profiles.toml serializes"),
+    )
+    .expect("profiles.toml is written");
+}
+
+#[gpui::test]
+fn the_serving_window_takes_on_a_policy_and_a_mode_saved_in_another(cx: &mut TestAppContext) {
+    use crate::agent::{
+        Status,
+        policy::{PolicyLevel, PolicyRow},
+    };
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "mode = \"read-write\"");
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_ai_features(true, cx);
+            workspace.set_agent_policy(PolicyRow::ExecuteSqlWrites, PolicyLevel::Auto, cx);
+            workspace.confirm_agent_writes_auto(cx);
+        });
+        settle(cx);
+
+        // Writes set back to Ask elsewhere: the next write waits.
+        save_as_another_window(|saved| {
+            saved["settings"]
+                .as_table_mut()
+                .expect("settings are saved")
+                .remove("agent_policy");
+        });
+        let (_, _answers) = inject_approval(&workspace, cx, "Orders", UPDATE_ONE);
+        settle(cx);
+        assert_eq!(pending_calls(&workspace, cx).len(), 1, "the write waits");
+        assert_eq!(email_of(1).as_deref(), Some("a@x"));
+        workspace.read_with(cx, |workspace, _| {
+            assert_eq!(
+                workspace
+                    .settings
+                    .agent_policy
+                    .get(PolicyRow::ExecuteSqlWrites),
+                PolicyLevel::Ask
+            );
+        });
+        // A save here keeps the other window's choice.
+        workspace.update(cx, |workspace, cx| workspace.remember_profiles(cx));
+        let saved =
+            std::fs::read_to_string(store::dbdelve_directory().unwrap().join("profiles.toml"))
+                .unwrap();
+        assert!(!saved.contains("execute_sql_writes"), "{saved}");
+
+        // Lowered to Read-only elsewhere: the next write is refused, though
+        // this window's own badge still says Read-write.
+        save_as_another_window(|saved| {
+            let profile = saved["profiles"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|profile| profile["id"].as_str() == Some("orders"))
+                .and_then(toml::Value::as_table_mut)
+                .unwrap();
+            profile.insert("mode".into(), "read-only".into());
+        });
+        let (_, answers) = inject_update(&workspace, cx, Some("Orders"));
+        assert_eq!(answer_of(cx, &answers).status, Status::RefusedByGate);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_save_here_writes_only_what_this_window_changed(cx: &mut TestAppContext) {
+    use crate::agent::policy::{PolicyLevel, PolicyRow};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "mode = \"read-write\"");
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_ai_features(true, cx);
+            workspace.set_agent_policy(PolicyRow::ExecuteSqlWrites, PolicyLevel::Auto, cx);
+            workspace.confirm_agent_writes_auto(cx);
+        });
+        settle(cx);
+        let saved = || {
+            std::fs::read_to_string(store::dbdelve_directory().unwrap().join("profiles.toml"))
+                .unwrap()
+        };
+
+        // Writes set back to Ask elsewhere, and before any call reads that, one
+        // other row changed here: the save keeps the other window's Ask.
+        save_as_another_window(|saved| {
+            saved["settings"]
+                .as_table_mut()
+                .expect("settings are saved")
+                .remove("agent_policy");
+        });
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_agent_policy(PolicyRow::OpenTabs, PolicyLevel::Deny, cx);
+        });
+        let file = saved();
+        assert!(!file.contains("execute_sql_writes"), "{file}");
+        assert!(file.contains("open_tabs = \"deny\""), "{file}");
+
+        // Lowered to Read-only elsewhere, then a save here for another reason:
+        // the file keeps Read-only.
+        save_as_another_window(|saved| {
+            let profile = saved["profiles"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|profile| profile["id"].as_str() == Some("orders"))
+                .and_then(toml::Value::as_table_mut)
+                .unwrap();
+            profile.insert("mode".into(), "read-only".into());
+        });
+        workspace.update(cx, |workspace, cx| workspace.remember_profiles(cx));
+        let file = saved();
+        assert!(file.contains("mode = \"read-only\""), "{file}");
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn a_call_that_finds_access_turned_off_elsewhere_is_answered_so(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) =
+            launch_with_profiles(cx, &sqlite_profile("orders", "Orders", VISIBLE_RW));
+        cx.executor().allow_parking();
+        let path = crate::agent::socket_path().expect("the test home gives a socket path");
+        run_command(&workspace, cx, Command::TurnOnAgentAccess);
+        assert!(workspace.read_with(cx, |workspace, _| workspace.agent.bridge.is_some()));
+
+        save_as_another_window(|saved| {
+            saved["settings"]
+                .as_table_mut()
+                .expect("settings are saved")
+                .remove("ai_features");
+        });
+        let held = raw_call(&path, &update_orders());
+        drive_until(cx, |_| held.is_finished());
+        assert_eq!(
+            held.join().expect("the client thread finished").trim_end(),
+            r#"{"status":"rejected","text":"Agent access was turned off in DBDelve."}"#
+        );
+        assert!(pending_calls(&workspace, cx).is_empty(), "nothing waits");
+        assert!(workspace.read_with(cx, |workspace, _| workspace.agent.bridge.is_none()));
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn a_save_that_finds_access_turned_off_elsewhere_stops_serving(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) =
+            launch_with_profiles(cx, &sqlite_profile("orders", "Orders", VISIBLE_RW));
+        cx.executor().allow_parking();
+        let path = crate::agent::socket_path().expect("the test home gives a socket path");
+        run_command(&workspace, cx, Command::TurnOnAgentAccess);
+        assert!(workspace.read_with(cx, |workspace, _| workspace.agent.bridge.is_some()));
+
+        save_as_another_window(|saved| {
+            saved["settings"]
+                .as_table_mut()
+                .expect("settings are saved")
+                .remove("ai_features");
+        });
+        // Something unrelated is saved here first: its read of the file is
+        // the one that finds access turned off.
+        workspace.update(cx, |workspace, cx| workspace.remember_profiles(cx));
+        assert!(workspace.read_with(cx, |workspace, _| workspace.agent.bridge.is_none()));
+
+        let held = raw_call(&path, &update_orders());
+        drive_until(cx, |_| held.is_finished());
+        assert!(pending_calls(&workspace, cx).is_empty(), "nothing waits");
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn a_queued_tab_open_is_refused_once_access_is_found_turned_off(cx: &mut TestAppContext) {
+    use crate::agent::{
+        CallArgs, Reply, Status,
+        policy::{PolicyLevel, PolicyRow},
+        tools::Tool,
+    };
+
+    store::tests::with_home(|| {
+        let (workspace, cx) =
+            launch_with_profiles(cx, &sqlite_profile("orders", "Orders", VISIBLE_RW));
+        cx.executor().allow_parking();
+        run_command(&workspace, cx, Command::TurnOnAgentAccess);
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_agent_policy(PolicyRow::OpenTabs, PolicyLevel::Auto, cx);
+        });
+        settle(cx);
+        let tabs = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, _| {
+                workspace
+                    .profile()
+                    .map_or(0, |profile| profile.session.queries.len())
+            })
+        };
+        let before = tabs(cx);
+
+        // Queued for the window, and drained when the update ends; another
+        // window turns access off in between.
+        let (reply, answers) = std::sync::mpsc::sync_channel(1);
+        let call = crate::agent::Inbound::Call {
+            id: crate::agent::CallId(u64::MAX),
+            tool: Tool::OpenQueryTab,
+            connection: Some("Orders".to_string()),
+            args: CallArgs {
+                sql: Some("SELECT 1;".to_string()),
+                ..Default::default()
+            },
+            reply,
+            gone: Default::default(),
+        };
+        workspace.update(cx, |workspace, cx| {
+            workspace.on_agent_message(call, cx);
+            assert_eq!(
+                workspace.agent.pending_ui_actions.len(),
+                1,
+                "the open is queued"
+            );
+            save_as_another_window(|saved| {
+                saved["settings"]
+                    .as_table_mut()
+                    .expect("settings are saved")
+                    .remove("ai_features");
+            });
+        });
+        settle(cx);
+        assert_eq!(
+            answer_of(cx, &answers),
+            Reply {
+                status: Status::Rejected,
+                text: "Agent access was turned off in DBDelve.".to_string(),
+            }
+        );
+        assert_eq!(tabs(cx), before, "no tab was opened");
+        quit(workspace, cx);
+    });
+}
+
+/// `profiles.toml` as another window would leave it with profile `id` saved
+/// as agent-visible or not.
+fn save_visibility_as_another_window(id: &str, visible: bool) {
+    let file = store::dbdelve_directory()
+        .expect("the test home has a data directory")
+        .join("profiles.toml");
+    let mut saved: toml::Table = std::fs::read_to_string(&file)
+        .expect("profiles.toml reads")
+        .parse()
+        .expect("profiles.toml parses");
+    let profile = saved["profiles"]
+        .as_array_mut()
+        .expect("profiles are an array")
+        .iter_mut()
+        .find(|profile| profile["id"].as_str() == Some(id))
+        .and_then(toml::Value::as_table_mut)
+        .expect("the profile is saved");
+    if visible {
+        profile.insert("agent_visible".into(), true.into());
+    } else {
+        profile.remove("agent_visible");
+    }
+    std::fs::write(
+        &file,
+        toml::to_string(&saved).expect("profiles.toml serializes"),
+    )
+    .expect("profiles.toml is written");
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn list_connections_names_each_engine_by_name_and_engine_only(cx: &mut TestAppContext) {
+    use crate::agent::Status;
+
+    store::tests::with_home(|| {
+        let fixture = include_str!("../testdata/every-engine.toml");
+        let configs = super::restored(fixture);
+        let mut stored: toml::Table = fixture.parse().expect("the fixture parses");
+        let mut profiles = stored
+            .remove("profiles")
+            .and_then(|profiles| match profiles {
+                toml::Value::Array(profiles) => Some(profiles),
+                _ => None,
+            })
+            .expect("the fixture holds profiles");
+        // What the agent should be told about each profile, taken from the
+        // fixture and the config the window restores from it.
+        let mut expected = Vec::new();
+        let mut identifying = Vec::new();
+        for profile in &mut profiles {
+            let table = profile.as_table_mut().expect("a profile is a table");
+            table.insert("agent_visible".into(), true.into());
+            let id = table["id"].as_str().expect("a profile has an id");
+            let config = &configs
+                .iter()
+                .find(|(restored, _)| restored == id)
+                .expect("every profile restores")
+                .1;
+            identifying.extend(config.identifying_text());
+            expected.push(serde_json::json!({
+                "name": table["name"].as_str().expect("a profile has a name"),
+                "engine": config.engine().as_str(),
+            }));
+        }
+        assert!(expected.len() >= 13, "the fixture shrank: {expected:?}");
+        assert!(
+            identifying.iter().any(|text| text == "sa"),
+            "SQL Server's two-letter user is among what is scanned for"
+        );
+        let only_profiles = toml::Table::from_iter([("profiles".to_string(), profiles.into())]);
+        let (workspace, cx) = launch_with_profiles(
+            cx,
+            &toml::to_string(&only_profiles).expect("the profiles serialize"),
+        );
+        cx.executor().allow_parking();
+        run_command(&workspace, cx, Command::TurnOnAgentAccess);
+        let socket = crate::agent::socket_path().expect("the test home gives a socket path");
+
+        let shim = crate::agent::shim::testing::call_through_the_shim(
+            socket,
+            "list_connections",
+            serde_json::json!({}),
+        );
+        drive_until(cx, |_| shim.is_finished());
+        let result = shim.join().expect("the shim's thread ends");
+        assert_eq!(result["isError"], false, "{result}");
+        let text = result["content"][0]["text"]
+            .as_str()
+            .expect("a result carries text");
+        let body = text
+            .strip_prefix(&format!("status: {}\n", Status::Executed.as_str()))
+            .unwrap_or_else(|| panic!("not executed: {text}"));
+
+        let listed: serde_json::Value = serde_json::from_str(body).expect("the body is JSON");
+        let listed = listed["connections"]
+            .as_array()
+            .expect("the connections are a list");
+        assert_eq!(listed.len(), expected.len(), "{body}");
+        // What the window shows of a connection, and nothing about where it
+        // is or how to get in.
+        let shown = [
+            "active", "database", "engine", "mode", "name", "project", "schema", "state", "tabs",
+        ];
+        for (entry, wanted) in listed.iter().zip(&expected) {
+            let entry = entry.as_object().expect("a connection is an object");
+            for key in entry.keys() {
+                assert!(shown.contains(&key.as_str()), "{key}: {entry:?}");
+            }
+            assert_eq!(entry["name"], wanted["name"]);
+            assert_eq!(entry["engine"], wanted["engine"]);
+        }
+
+        // With the names the user chose, the engines and the databases (which
+        // list_databases names too) taken out, nothing about where a database
+        // is, or how to get in, is left to find.
+        let mut left = body.to_string();
+        for entry in listed {
+            for key in ["name", "engine", "database"] {
+                if let Some(value) = entry.get(key) {
+                    let value = serde_json::to_string(value).expect("a value serializes");
+                    left = left.replacen(&value, "", 1);
+                }
+            }
+        }
+        for text in &identifying {
+            assert!(!names_whole_any_case(&left, text), "{text:?} in {left}");
+        }
+
+        workspace.update(cx, |workspace, _| workspace.agent.bridge.take());
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn list_connections_reads_empty_byte_exact_and_after_a_hide_elsewhere(cx: &mut TestAppContext) {
+    use crate::agent::{CallArgs, Status, tools::Tool};
+
+    store::tests::with_home(|| {
+        let name = "Ünï \"q\"";
+        let (workspace, cx) = launch_with_profiles(cx, &sqlite_profile("odd", name, ""));
+        cx.executor().allow_parking();
+        let listed = |cx: &mut VisualTestContext| {
+            let (_, answers) = inject_call(&workspace, cx, Tool::ListConnections, None);
+            answer_of(cx, &answers)
+        };
+
+        let none = listed(cx);
+        assert_eq!(
+            (none.status, none.text.as_str()),
+            (Status::Executed, r#"{"connections":[]}"#)
+        );
+
+        // Another window shows it.
+        save_visibility_as_another_window("odd", true);
+        let shown = listed(cx);
+        assert_eq!(shown.status, Status::Executed);
+        assert!(
+            shown
+                .text
+                .starts_with(r#"{"connections":[{"name":"Ünï \"q\"","engine":"sqlite","#),
+            "{}",
+            shown.text
+        );
+
+        let schemas = |cx: &mut VisualTestContext, asked: &str| {
+            let (_, answers) = inject_call_with(
+                &workspace,
+                cx,
+                Tool::ListSchemas,
+                Some(asked),
+                CallArgs::default(),
+            );
+            answer_of(cx, &answers)
+        };
+        let found = schemas(cx, name);
+        assert_eq!(found.status, Status::Executed, "{}", found.text);
+        for spelling in [
+            "ünï \"q\"",
+            "ÜNÏ \"Q\"",
+            " Ünï \"q\"",
+            "Ünï \"q\" ",
+            // The same letters, composed the other way.
+            "U\u{308}ni\u{308} \"q\"",
+        ] {
+            let refused = schemas(cx, spelling);
+            assert_eq!(refused.status, Status::RefusedByGate, "{spelling:?}");
+            assert_eq!(
+                refused.text, "no agent-visible connection has that name",
+                "{spelling:?}"
+            );
+        }
+
+        // Another window hides it again before the next call.
+        save_visibility_as_another_window("odd", false);
+        let hidden = listed(cx);
+        assert_eq!(
+            (hidden.status, hidden.text.as_str()),
+            (Status::Executed, r#"{"connections":[]}"#)
+        );
+        workspace.read_with(cx, |workspace, _| {
+            assert!(!workspace.profiles[0].agent_visible);
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn the_catalog_tools_search_list_keys_and_routines_through_the_window(cx: &mut TestAppContext) {
+    use crate::agent::{CallArgs, Status, tools::Tool};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(
+            cx,
+            "CREATE TABLE orders (id INTEGER PRIMARY KEY);\
+             CREATE TABLE order_items (id INTEGER PRIMARY KEY, \
+                 order_id INTEGER REFERENCES orders (id));",
+            "",
+        );
+        let mut ask = |tool, args: CallArgs| {
+            let (_, answers) = inject_call_with(&workspace, cx, tool, Some("Orders"), args);
+            answer_of(cx, &answers)
+        };
+        let schema = |schema: &str| CallArgs {
+            schema: Some(schema.to_string()),
+            ..CallArgs::default()
+        };
+
+        let found = ask(
+            Tool::SearchSchema,
+            CallArgs {
+                query: Some("items".to_string()),
+                ..CallArgs::default()
+            },
+        );
+        assert_eq!(found.status, Status::Executed, "{}", found.text);
+        assert!(
+            found.text.contains(r#"["main","order_items","table"]"#),
+            "{}",
+            found.text
+        );
+        assert!(!found.text.contains(r#""orders""#), "{}", found.text);
+
+        let orders = ask(
+            Tool::DescribeTable,
+            CallArgs {
+                table: Some("orders".to_string()),
+                ..schema("main")
+            },
+        );
+        assert_eq!(orders.status, Status::Executed, "{}", orders.text);
+        assert!(
+            orders
+                .text
+                .contains(r#"["main","order_items","[\"order_id\"]","[\"id\"]"]"#),
+            "{}",
+            orders.text
+        );
+
+        let tables = ask(Tool::ListTables, schema("main"));
+        assert_eq!(tables.status, Status::Executed, "{}", tables.text);
+        assert!(
+            tables
+                .text
+                .lines()
+                .last()
+                .is_some_and(|line| line.starts_with("routines: ")),
+            "{}",
+            tables.text
+        );
+
+        let missing = ask(
+            Tool::DescribeRoutine,
+            CallArgs {
+                routine: Some("f".to_string()),
+                ..schema("main")
+            },
+        );
+        assert_eq!(
+            (missing.status, missing.text.as_str()),
+            (Status::Failed, super::agent_read::NO_SUCH_ROUTINE)
+        );
+        let elsewhere = ask(Tool::ListTables, schema("nope"));
+        assert_eq!(
+            (elsewhere.status, elsewhere.text.as_str()),
+            (Status::Failed, super::agent_read::NO_SUCH_SCHEMA)
+        );
+        quit(workspace, cx);
+    });
+}
+
+const MOVED_SCHEMA: &str = "CREATE TABLE a (id INTEGER PRIMARY KEY, email TEXT NOT NULL);\
+     CREATE UNIQUE INDEX a_email ON a (email);\
+     CREATE VIEW v AS SELECT id FROM a;\
+     INSERT INTO a VALUES (1, 'x@y'), (2, 'z@y');";
+
+#[gpui::test]
+fn no_reply_dbdelve_writes_depends_on_where_the_file_is(cx: &mut TestAppContext) {
+    use crate::agent::{CallArgs, Reply, tools::Tool};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, MOVED_SCHEMA, "");
+        cx.executor().allow_parking();
+        let home = store::dbdelve_directory().expect("the test home has a data directory");
+        let first = home.join("e2e.db");
+        // Another directory with another name, holding the same bytes.
+        let elsewhere = home.join("moved-away-from-here");
+        std::fs::create_dir(&elsewhere).expect("the directory is made");
+        let second = elsewhere.join("orders-copy.sqlite");
+        std::fs::copy(&first, &second).expect("the database is copied");
+
+        // The agent names the file in one statement, so the server's own
+        // message repeats it.
+        let calls = |path: &str| -> Vec<(Tool, CallArgs)> {
+            let args = |schema: Option<&str>, table: Option<&str>, sql: Option<&str>| CallArgs {
+                schema: schema.map(str::to_string),
+                table: table.map(str::to_string),
+                sql: sql.map(str::to_string),
+                ..CallArgs::default()
+            };
+            vec![
+                (Tool::ListConnections, args(None, None, None)),
+                (Tool::ListSchemas, args(None, None, None)),
+                (Tool::ListTables, args(Some("main"), None, None)),
+                (Tool::ListTables, args(Some("nope"), None, None)),
+                (Tool::DescribeTable, args(Some("main"), Some("a"), None)),
+                (Tool::DescribeTable, args(Some("main"), Some("nope"), None)),
+                (
+                    Tool::ExecuteSql,
+                    args(None, None, Some("SELECT id, email FROM a ORDER BY id")),
+                ),
+                (
+                    Tool::ExecuteSql,
+                    args(None, None, Some(&format!("SELECT * FROM \"{path}\""))),
+                ),
+                (
+                    Tool::ExplainQuery,
+                    args(None, None, Some("SELECT * FROM a WHERE email = 'x'")),
+                ),
+            ]
+        };
+        let mut ask = |path: &std::path::Path| -> Vec<Reply> {
+            workspace.update(cx, |workspace, _| {
+                let orders = workspace
+                    .profiles
+                    .iter_mut()
+                    .find(|profile| profile.id == "orders")
+                    .expect("the profile was restored");
+                let crate::db::ConnectionConfig::Sqlite { path: stored, .. } = &mut orders.config
+                else {
+                    panic!("Orders is a SQLite profile");
+                };
+                *stored = path.display().to_string();
+            });
+            // Saved too, as an edit is: a grant is adopted only for the
+            // target the file names.
+            let mut list = store::peek_profiles(&[]).expect("profiles.toml reads back");
+            list.profiles
+                .iter_mut()
+                .find(|profile| profile.id == "orders")
+                .expect("the profile was saved")
+                .path = Some(path.display().to_string());
+            store::save_profiles(&list).expect("the profile file is writable");
+            calls(&path.display().to_string())
+                .into_iter()
+                .map(|(tool, args)| {
+                    let connection = (tool != Tool::ListConnections).then_some("Orders");
+                    let (_, answers) = inject_call_with(&workspace, cx, tool, connection, args);
+                    answer_of(cx, &answers)
+                })
+                .collect()
+        };
+        let there = ask(&first);
+        let here = ask(&second);
+
+        assert_eq!(there.len(), here.len());
+        let stored_and_expanded = |path: &std::path::Path| {
+            let stored = path.display().to_string();
+            let expanded = store::home_expanded(&stored).display().to_string();
+            [stored, expanded]
+        };
+        let paths: Vec<String> = [&first, &second]
+            .into_iter()
+            .flat_map(|path| stored_and_expanded(path))
+            .collect();
+        for (at, (a, b)) in there.iter().zip(&here).enumerate() {
+            assert_eq!(a, b, "call {at} answered differently for the moved file");
+            for path in &paths {
+                assert!(
+                    !names_whole_any_case(&a.text, path),
+                    "call {at} names {path}: {}",
+                    a.text
+                );
+                assert!(
+                    !names_whole_any_case(&b.text, path),
+                    "call {at} names {path}: {}",
+                    b.text
+                );
+            }
+        }
+        // The replies were real answers, not two matching refusals.
+        let statuses: Vec<_> = there.iter().map(|reply| reply.status).collect();
+        use crate::agent::Status::{Executed, Failed};
+        assert_eq!(
+            statuses,
+            [
+                Executed, Executed, Executed, Failed, Executed, Failed, Executed, Failed, Executed
+            ],
+            "{there:#?}"
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_cell_the_agents_statement_selects_is_returned_as_is(cx: &mut TestAppContext) {
+    use crate::agent::Status;
+
+    store::tests::with_home(|| {
+        let own_path = store::dbdelve_directory()
+            .expect("the test home has a data directory")
+            .join("e2e.db")
+            .display()
+            .to_string();
+        let (workspace, cx) = agent_sqlite(
+            cx,
+            &format!("CREATE TABLE t (note TEXT); INSERT INTO t VALUES ('{own_path}');"),
+            "",
+        );
+        cx.executor().allow_parking();
+        let answers = inject_sql(&workspace, cx, "Orders", "SELECT note FROM t");
+        let reply = answer_of(cx, &answers);
+        assert_eq!(reply.status, Status::Executed, "{}", reply.text);
+        // The database's own data, so DBDelve leaves it exactly as stored.
+        let row = serde_json::to_string(&[&own_path]).expect("a row serializes");
+        assert!(
+            reply.text.lines().any(|line| line == row),
+            "{row} is not a line of {}",
+            reply.text
+        );
+        quit(workspace, cx);
+    });
+}
+
+/// D-26: a reply builder is handed what the database holds, never what a
+/// profile says about where it is or how to get in.
+#[test]
+fn no_reply_builder_takes_a_connection_config_or_a_profile() {
+    let source = include_str!("agent_read.rs");
+    for builder in [
+        "schemas_text",
+        "tables_text",
+        "structure_text",
+        "plan_reply",
+    ] {
+        let start = source
+            .find(&format!("fn {builder}("))
+            .unwrap_or_else(|| panic!("{builder} is gone from agent_read.rs"));
+        let signature = &source[start..start + source[start..].find('{').expect("a body")];
+        for held in ["ConnectionConfig", "Profile"] {
+            assert!(!signature.contains(held), "{builder} takes {held}");
+        }
+    }
+}
+
 fn disconnect(cx: &mut VisualTestContext) {
     cx.update(|window, cx| window.dispatch_action(Box::new(Disconnect), cx));
     settle(cx);
@@ -11733,7 +24652,7 @@ fn disconnect_leads_home_and_a_relaunch_stays_there(cx: &mut TestAppContext) {
         drop(workspace);
         let mut relaunched = None;
         let (_, cx) = cx.cx.add_window_view(|window, cx| {
-            let entity = cx.new(|cx| Workspace::new(Vec::new(), window, cx));
+            let entity = cx.new(|cx| Workspace::new(Vec::new(), Vec::new(), window, cx));
             relaunched = Some(entity.clone());
             Root::new(entity, window, cx)
         });
@@ -11938,6 +24857,7 @@ fn disconnect_is_refused_while_an_export_runs(cx: &mut TestAppContext) {
             let profile = workspace.profile_mut().expect("a connection in front");
             profile.session.exporting = Some(crate::session::Exporting {
                 file: "birds.csv".into(),
+                format: crate::export::ExportFormat::Csv,
                 started: std::time::Instant::now(),
                 progress: Default::default(),
             });
@@ -13143,7 +26063,7 @@ fn a_diagram_card_resizes_from_its_corner_and_a_double_click_there_gives_its_siz
 fn relaunch(cx: &mut VisualTestContext) -> (Entity<Workspace>, &mut VisualTestContext) {
     let mut relaunched = None;
     let (_, cx) = cx.cx.add_window_view(|window, cx| {
-        let entity = cx.new(|cx| Workspace::new(Vec::new(), window, cx));
+        let entity = cx.new(|cx| Workspace::new(Vec::new(), Vec::new(), window, cx));
         relaunched = Some(entity.clone());
         Root::new(entity, window, cx)
     });
@@ -13498,6 +26418,36 @@ fn exported_file(path: &std::path::Path, cx: &mut VisualTestContext) -> Vec<u8> 
 }
 
 #[gpui::test]
+fn a_diagram_spanning_databases_keeps_its_schema_names_on_export(cx: &mut TestAppContext) {
+    use crate::diagram::{index::Scene, layout, tests::three_schemas};
+    use crate::diagram_view::{Load, Ready};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, DIAGRAM_SCHEMA);
+        let view = show_diagram(&workspace, cx);
+        // A current database need not contain the schemas in the catalog.
+        workspace.update(cx, |workspace, _| {
+            workspace.profile_mut().unwrap().databases.current = Some("unrelated".into());
+        });
+        view.update(cx, |view, cx| {
+            let graph = three_schemas();
+            let scene = Scene::new(layout::schema(&graph, false));
+            view.set_load(Load::Ready(Box::new(Ready::new(graph, scene))), cx);
+        });
+        settle(cx);
+        super::exports::SUGGESTED_NAMES.with_borrow_mut(Vec::clear);
+        pick_diagram_export(2, cx);
+        cx.simulate_new_path_selection(|_| None);
+        settle(cx);
+        assert_eq!(
+            super::exports::SUGGESTED_NAMES.with_borrow(Clone::clone),
+            ["a-b-c.svg"]
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn the_diagram_export_menu_writes_the_drawing_to_the_file_picked(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite_holding(cx, DIAGRAM_SCHEMA);
@@ -13811,6 +26761,81 @@ fn proxy_selection_preserves_fields_and_moves_focus(cx: &mut TestAppContext) {
     });
 }
 
+/// An edit says which secrets are saved without ever holding them: a saved one
+/// is a placeholder over an empty field, its button marks it to be removed on
+/// save and back, and typing over it saves the typed one instead.
+#[gpui::test]
+fn an_edit_says_which_secrets_are_saved_and_never_holds_them(cx: &mut TestAppContext) {
+    use crate::connection_form::SecretField;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        let config = ConnectionConfig::Postgres(crate::db::PostgresConfig {
+            server: crate::db::ServerConfig {
+                host: "private.example.test".into(),
+                user: "reader".into(),
+                ssh: Some(crate::db::SshTunnel {
+                    host: "bastion".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.create_profile(
+                "Tunnelled".into(),
+                config,
+                None,
+                crate::sql::Mode::ReadOnly,
+                crate::connection_form::Origin::Form,
+                window,
+                cx,
+            );
+            let profile = workspace.profiles.last().unwrap();
+            let mut form = ConnectionForm::editing(profile, window, cx);
+            form.show_saved([Some(true), Some(false), Some(true), None], window, cx);
+            let shown = |form: &ConnectionForm, field, cx: &App| {
+                let input = form.secret_input(field).read(cx);
+                (
+                    input.unmask_value().to_string(),
+                    input.presentation().placeholder().to_string(),
+                )
+            };
+            assert_eq!(
+                shown(&form, SecretField::Password, cx),
+                (String::new(), "Saved".to_owned())
+            );
+            assert_eq!(shown(&form, SecretField::SshPassword, cx).1, "Saved");
+            assert_eq!(shown(&form, SecretField::SshPassphrase, cx).1, "Optional");
+            assert!(form.offers_removal(SecretField::Password, cx));
+            assert!(!form.offers_removal(SecretField::SshPassphrase, cx));
+            assert!(form.removed(cx).is_empty());
+
+            // A pass with the saved one says nothing once it is to be removed.
+            form.test = Some(ConnectionTest::Passed(None));
+            form.toggle_removing(SecretField::Password, window, cx);
+            assert!(form.test.is_none());
+            assert_eq!(shown(&form, SecretField::Password, cx).1, "Removed on save");
+            assert_eq!(form.removed(cx), [SecretField::Password]);
+
+            // Typed over, the saved one is replaced, not removed.
+            form.toggle_removing(SecretField::SshPassword, window, cx);
+            form.ssh_password
+                .update(cx, |input, cx| input.set_value("typed", window, cx));
+            assert_eq!(form.removed(cx), [SecretField::Password]);
+            let (_, edited) = form.config(cx).unwrap();
+            assert_eq!(edited.ssh().unwrap().password, "typed");
+            assert_eq!(edited.password(), Some(""));
+
+            form.toggle_removing(SecretField::Password, window, cx);
+            assert!(form.removed(cx).is_empty());
+            assert_eq!(shown(&form, SecretField::Password, cx).1, "Saved");
+        });
+        quit(workspace, cx);
+    });
+}
+
 #[gpui::test]
 fn proxy_form_reopens_with_the_same_route(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
@@ -13875,6 +26900,420 @@ fn proxy_form_reopens_with_the_same_route(cx: &mut TestAppContext) {
                 })
             );
         });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn cloud_sql_form_keeps_encryption_and_a_picked_instance_sets_its_ip(cx: &mut TestAppContext) {
+    use crate::connection_form::{K8sCache, K8sDiscovery};
+    use crate::db::{CloudSqlIp, SslMode, cloudsql::SqlInstance};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        cx.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.new_connection_in(None, window, cx)
+            })
+        });
+        settle(cx);
+
+        let select = |cx: &mut VisualTestContext, id: &'static str| {
+            let bounds = cx.debug_bounds(id).expect("option drawn");
+            cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+            settle(cx);
+        };
+        let scroll = |cx: &mut VisualTestContext, anchor: &'static str, dy: f32| {
+            let bounds = cx.debug_bounds(anchor).expect("anchor drawn");
+            cx.simulate_event(gpui::ScrollWheelEvent {
+                position: bounds.center(),
+                delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px(dy))),
+                modifiers: gpui::Modifiers::default(),
+                touch_phase: gpui::TouchPhase::Moved,
+            });
+            settle(cx);
+        };
+
+        select(cx, "tunnel-kind-5");
+        let sslmode = |cx: &mut VisualTestContext| {
+            workspace.update(cx, |workspace, _| workspace.form.as_ref().unwrap().sslmode)
+        };
+        assert_eq!(sslmode(cx), SslMode::Prefer);
+        assert!(cx.debug_bounds("cloud-sql-explore").is_some());
+        assert!(cx.debug_bounds("host").is_some());
+        let instance = workspace.update(cx, |workspace, _| {
+            workspace.form.as_ref().unwrap().cloud_sql_instance.clone()
+        });
+        assert!(cx.update(|window, cx| instance.focus_handle(cx).is_focused(window)));
+
+        let listed = |name: &str, version: &str, ips: Vec<CloudSqlIp>| SqlInstance {
+            connection_name: name.into(),
+            version: version.into(),
+            region: "europe-west6".into(),
+            state: "RUNNABLE".into(),
+            ips,
+        };
+        workspace.update(cx, |workspace, cx| {
+            let form = workspace.form.as_mut().unwrap();
+            let key = form.cloud_sql_list_key(cx);
+            form.cloud_sql_instances = Some(K8sCache {
+                pending: None,
+                key,
+                state: K8sDiscovery::Loaded(vec![
+                    listed("p:europe-west6:my", "MYSQL_8_0", vec![CloudSqlIp::Public]),
+                    listed(
+                        "p:europe-west6:pg",
+                        "POSTGRES_16",
+                        vec![CloudSqlIp::Private],
+                    ),
+                ]),
+            });
+            cx.notify();
+        });
+        settle(cx);
+        assert!(cx.debug_bounds("cloud-sql-instance-chip-0").is_some());
+        assert!(cx.debug_bounds("cloud-sql-instance-chip-1").is_some());
+
+        // A list fetched for another project is not shown for this one.
+        let project = workspace.update(cx, |workspace, _| {
+            workspace.form.as_ref().unwrap().cloud_sql_project.clone()
+        });
+        cx.update(|window, cx| project.update(cx, |i, cx| i.set_value("other", window, cx)));
+        settle(cx);
+        assert!(cx.debug_bounds("cloud-sql-instance-chip-0").is_none());
+        cx.update(|window, cx| project.update(cx, |i, cx| i.set_value("", window, cx)));
+        settle(cx);
+        assert!(cx.debug_bounds("cloud-sql-instance-chip-0").is_some());
+
+        scroll(cx, "tunnel-kind-5", -320.0);
+        // The tile's engine sorts first: chip 0 is the Postgres instance.
+        select(cx, "cloud-sql-instance-chip-0");
+        workspace.update(cx, |workspace, cx| {
+            let form = workspace.form.as_ref().unwrap();
+            assert_eq!(
+                form.cloud_sql_instance.read(cx).value().as_ref(),
+                "p:europe-west6:pg"
+            );
+            assert_eq!(form.cloud_sql_ip, CloudSqlIp::Private);
+        });
+        assert!(cx.update(|window, cx| instance.focus_handle(cx).is_focused(window)));
+
+        // An IP type saved by a newer build survives picking an instance.
+        workspace.update(cx, |workspace, _| {
+            workspace.form.as_mut().unwrap().cloud_sql_unknown_ip = Some("future".into());
+        });
+        select(cx, "cloud-sql-instance-chip-1");
+        workspace.update(cx, |workspace, cx| {
+            let form = workspace.form.as_ref().unwrap();
+            assert_eq!(
+                form.cloud_sql_instance.read(cx).value().as_ref(),
+                "p:europe-west6:my"
+            );
+            assert_eq!(form.cloud_sql_unknown_ip.as_deref(), Some("future"));
+            assert_eq!(form.cloud_sql_ip, CloudSqlIp::Private);
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn kubernetes_form_keeps_login_separate_from_forward_and_reopens(cx: &mut TestAppContext) {
+    use crate::connection_form::{K8sCache, K8sDiscovery};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        cx.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.new_connection_in(None, window, cx)
+            })
+        });
+        settle(cx);
+
+        let select = |cx: &mut VisualTestContext, id: &'static str| {
+            let bounds = cx.debug_bounds(id).expect("option drawn");
+            cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+            settle(cx);
+        };
+        let scroll = |cx: &mut VisualTestContext, anchor: &'static str, dy: f32| {
+            let bounds = cx.debug_bounds(anchor).expect("anchor drawn");
+            cx.simulate_event(gpui::ScrollWheelEvent {
+                position: bounds.center(),
+                delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px(dy))),
+                modifiers: gpui::Modifiers::default(),
+                touch_phase: gpui::TouchPhase::Moved,
+            });
+            settle(cx);
+        };
+
+        assert!(cx.debug_bounds("host").is_some());
+        // Never consult the machine's kubeconfig. A failed lookup proves a fetch ran.
+        workspace.update_in(cx, |workspace, window, cx| {
+            let form = workspace.form.as_mut().unwrap();
+            form.k8s_kubectl.update(cx, |i, cx| {
+                i.set_value(
+                    std::env::temp_dir().to_string_lossy().into_owned(),
+                    window,
+                    cx,
+                )
+            });
+        });
+        select(cx, "tunnel-kind-4");
+        select(cx, "tunnel-kind-0");
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        select(cx, "tunnel-kind-4");
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        settle(cx);
+        workspace.update(cx, |workspace, cx| {
+            let form = workspace.form.as_mut().unwrap();
+            assert!(matches!(
+                form.k8s_contexts_state(cx),
+                Some(K8sDiscovery::Failed(_))
+            ));
+            let tools_key = form.k8s_tools_key(cx);
+            form.k8s_contexts = Some(K8sCache {
+                pending: None,
+                key: tools_key,
+                state: K8sDiscovery::Loaded(crate::db::k8s::KubeConfigSummary {
+                    current_context: Some("prod".into()),
+                    contexts: vec![crate::db::k8s::KubeContext {
+                        name: "prod".into(),
+                        cluster: "cluster".into(),
+                        namespace: Some("db".into()),
+                    }],
+                }),
+            });
+            cx.notify();
+        });
+        settle(cx);
+        assert!(cx.debug_bounds("host").is_some());
+        let k8s_context = cx.update(|_, cx| {
+            workspace
+                .read(cx)
+                .form
+                .as_ref()
+                .unwrap()
+                .k8s_context
+                .clone()
+        });
+        assert!(cx.update(|window, cx| k8s_context.focus_handle(cx).is_focused(window)));
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            let form = workspace.form.as_mut().unwrap();
+            form.k8s_context
+                .update(cx, |i, cx| i.set_value("prod", window, cx));
+            assert_eq!(form.k8s_resource_key(cx).unwrap().3, "db");
+            form.k8s_context
+                .update(cx, |i, cx| i.set_value("other", window, cx));
+            assert!(form.k8s_resource_key(cx).is_none());
+            form.k8s_namespace
+                .update(cx, |i, cx| i.set_value("custom", window, cx));
+            form.k8s_context
+                .update(cx, |i, cx| i.set_value("prod", window, cx));
+            assert_eq!(form.k8s_resource_key(cx).unwrap().3, "custom");
+            form.k8s_namespace
+                .update(cx, |i, cx| i.set_value("", window, cx));
+            let ns_key = form.k8s_namespace_key(cx).unwrap();
+            let res_key = form.k8s_resource_key(cx).unwrap();
+            form.k8s_namespaces = Some(K8sCache {
+                pending: None,
+                key: ns_key,
+                state: K8sDiscovery::Loaded(vec!["db".into()]),
+            });
+            form.k8s_resources = Some(K8sCache {
+                pending: None,
+                key: res_key,
+                state: K8sDiscovery::Loaded(vec![crate::db::k8s::K8sResource {
+                    name: "pg-rw".into(),
+                    ports: vec![
+                        crate::db::k8s::K8sPort {
+                            port: 5432,
+                            name: Some("postgresql".into()),
+                        },
+                        crate::db::k8s::K8sPort {
+                            port: 9187,
+                            name: Some("metrics".into()),
+                        },
+                    ],
+                }]),
+            });
+            form.k8s_resource
+                .update(cx, |i, cx| i.set_value("pg-rw", window, cx));
+            form.user
+                .update(cx, |i, cx| i.set_value("reader", window, cx));
+            cx.notify();
+        });
+        settle(cx);
+
+        assert!(cx.debug_bounds("k8s-port-chip-0").is_some());
+        assert!(cx.debug_bounds("k8s-port-chip-1").is_some());
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            let form = workspace.form.as_mut().unwrap();
+            form.k8s_port
+                .update(cx, |i, cx| i.set_value("91", window, cx));
+            cx.notify();
+        });
+        settle(cx);
+        assert!(cx.debug_bounds("k8s-port-chip-0").is_some());
+        assert!(cx.debug_bounds("k8s-port-chip-1").is_none());
+
+        scroll(cx, "tunnel-kind-4", -320.0);
+        select(cx, "k8s-port-chip-0");
+        assert_eq!(
+            cx.update(|_, cx| {
+                workspace
+                    .read(cx)
+                    .form
+                    .as_ref()
+                    .unwrap()
+                    .k8s_port
+                    .read(cx)
+                    .value()
+                    .to_string()
+            }),
+            "9187"
+        );
+
+        let (loaded, port, resource) = workspace.update_in(cx, |workspace, window, cx| {
+            let form = workspace.form.as_mut().unwrap();
+            form.k8s_port
+                .update(cx, |i, cx| i.set_value("09187", window, cx));
+            let loaded = form.k8s_resources.take();
+            cx.notify();
+            (loaded, form.k8s_port.clone(), form.k8s_resource.clone())
+        });
+        settle(cx);
+        select(cx, "k8s-explore-resources");
+        workspace.update(cx, |workspace, cx| {
+            workspace.form.as_mut().unwrap().k8s_resources = loaded;
+            workspace.refresh_k8s_palette(cx);
+        });
+        settle(cx);
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        assert!(cx.update(|window, cx| port.focus_handle(cx).is_focused(window)));
+        assert_eq!(cx.update(|_, cx| port.read(cx).value().to_string()), "9187");
+
+        // A superseded debounce for the same key cannot replace the loaded list.
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        settle(cx);
+        assert!(workspace.read_with(cx, |workspace, cx| matches!(
+            workspace.form.as_ref().unwrap().k8s_resources_state(cx),
+            Some(K8sDiscovery::Loaded(_))
+        )));
+        workspace.update_in(cx, |workspace, window, cx| {
+            let form = workspace.form.as_mut().unwrap();
+            form.k8s_port
+                .update(cx, |i, cx| i.set_value("15432", window, cx));
+            cx.notify();
+        });
+        settle(cx);
+        assert!(cx.debug_bounds("k8s-port-chip-0").is_none());
+
+        select(cx, "k8s-explore-resources");
+        assert!(workspace.read_with(cx, |workspace, cx| matches!(
+            workspace.form.as_ref().unwrap().k8s_resources_state(cx),
+            Some(K8sDiscovery::Failed(_))
+        )));
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        assert!(cx.update(|window, cx| resource.focus_handle(cx).is_focused(window)));
+
+        workspace.update(cx, |workspace, cx| {
+            let form = workspace.form.as_mut().unwrap();
+            if let Some(mut key) = form.k8s_resource_key(cx) {
+                key.4 = crate::db::K8sResourceKind::Pod;
+                form.k8s_resources = Some(K8sCache {
+                    pending: None,
+                    key,
+                    state: K8sDiscovery::Loaded(Vec::new()),
+                });
+            }
+        });
+        select(cx, "k8s-kind-1");
+        let built = workspace.read_with(cx, |workspace, cx| {
+            workspace.form.as_ref().unwrap().config(cx).unwrap()
+        });
+        let server = built.1.server().unwrap();
+        assert_eq!(server.host, "localhost");
+        assert_eq!(server.port, None);
+        let k8s = server.kubernetes.as_ref().unwrap();
+        assert_eq!(k8s.context, "prod");
+        assert_eq!(k8s.namespace, "db");
+        assert_eq!(k8s.resource_kind, crate::db::K8sResourceKind::Pod);
+        assert_eq!(k8s.resource, "pg-rw");
+        assert_eq!(k8s.remote_port, 15432);
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            let form = workspace.form.as_mut().unwrap();
+            form.password_command
+                .update(cx, |i, cx| i.set_value("token %HOSTNAME%", window, cx));
+            form.host.update(cx, |i, cx| i.set_value("", window, cx));
+            assert!(form.server(cx).is_err());
+            form.host
+                .update(cx, |i, cx| i.set_value("db.example.test", window, cx));
+            assert_eq!(form.server(cx).unwrap().host, "db.example.test");
+        });
+        settle(cx);
+        assert!(cx.debug_bounds("host").is_some());
+
+        scroll(cx, "k8s-kind-1", 320.0);
+        select(cx, "tunnel-kind-0");
+        assert!(cx.debug_bounds("host").is_some());
+
+        workspace.update(cx, |workspace, cx| {
+            workspace
+                .form
+                .as_mut()
+                .unwrap()
+                .set_target(crate::db::Target::built_in(Engine::MongoDb));
+            cx.notify();
+        });
+        settle(cx);
+        assert!(cx.debug_bounds("tunnel-kind-4").is_none());
+
+        let saved_k8s = crate::db::K8sTunnel {
+            kubeconfig: Some("/tmp/kc".into()),
+            ..crate::db::k8s::test_tunnel()
+        };
+        let config = ConnectionConfig::Postgres(crate::db::PostgresConfig {
+            server: crate::db::ServerConfig {
+                host: "db.example.test".into(),
+                password_command: Some(crate::db::PasswordCommand {
+                    command: "token %HOSTNAME%".into(),
+                    expires: 0,
+                }),
+                port: Some(5432),
+                user: "reader".into(),
+                kubernetes: Some(saved_k8s.clone()),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.create_profile(
+                "Cluster PG".into(),
+                config,
+                None,
+                crate::sql::Mode::ReadOnly,
+                crate::connection_form::Origin::Form,
+                window,
+                cx,
+            );
+            let profile = workspace.profiles.last().unwrap();
+            let mut form = ConnectionForm::editing(profile, window, cx);
+            form.set_target(crate::db::Target::built_in(Engine::MongoDb));
+            assert_eq!(form.active_transport(), Transport::Direct);
+            form.set_target(crate::db::Target::built_in(Engine::Postgres));
+            assert_eq!(form.active_transport(), Transport::Kubernetes);
+            let (_, restored) = form.config(cx).unwrap();
+            assert_eq!(restored.kubernetes(), Some(&saved_k8s));
+            assert_eq!(restored.server().unwrap().host, "db.example.test");
+        });
+
         quit(workspace, cx);
     });
 }
@@ -14237,6 +27676,50 @@ fn ssm_setup_long_paths_keep_one_line_at_larger_ui_fonts(cx: &mut TestAppContext
                 cx,
             );
         });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn cloud_sql_advanced_collapse_restores_focus_and_keeps_paths(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(1800.)));
+        let (input, instance) = cx.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.new_connection_in(None, window, cx);
+                let form = workspace.form.as_mut().unwrap();
+                form.transport = Transport::CloudSql;
+                form.cloud_sql_advanced = true;
+                form.cloud_sql_proxy.update(cx, |input, cx| {
+                    input.set_value("keep-this-path", window, cx)
+                });
+                (
+                    form.cloud_sql_proxy.clone(),
+                    form.cloud_sql_instance.clone(),
+                )
+            })
+        });
+        settle(cx);
+        cx.update(|window, cx| window.focus(&input.focus_handle(cx), cx));
+        let bounds = cx
+            .debug_bounds("cloud-sql-advanced")
+            .expect("Advanced drawn");
+        cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+        settle(cx);
+        assert!(cx.update(|window, cx| instance.focus_handle(cx).is_focused(window)));
+        assert_eq!(
+            cx.update(|_, cx| input.read(cx).value().to_string()),
+            "keep-this-path"
+        );
+
+        let bounds = cx.debug_bounds("tunnel-kind-0").expect("Direct drawn");
+        cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+        settle(cx);
+        let host = workspace.read_with(cx, |workspace, _| {
+            workspace.form.as_ref().unwrap().host.clone()
+        });
+        assert!(cx.update(|window, cx| host.focus_handle(cx).is_focused(window)));
         quit(workspace, cx);
     });
 }
@@ -14959,7 +28442,7 @@ fn adding_renaming_and_removing_a_connection_redraws_the_connections_tree(cx: &m
 
         // A duplicate is a form until it is saved, and the save adds the row.
         workspace.update_in(cx, |workspace, window, cx| {
-            workspace.duplicate_profile(0, window, cx);
+            workspace.duplicate_profile(0, None, window, cx);
         });
         settle(cx);
         workspace.update_in(cx, |workspace, window, cx| {
@@ -16166,7 +29649,7 @@ fn a_query_lands_after_its_window_closes(cx: &mut TestAppContext) {
 fn launch_again(cx: &mut VisualTestContext) -> (Entity<Workspace>, &mut VisualTestContext) {
     let mut relaunched = None;
     let (_, cx) = cx.cx.add_window_view(|window, cx| {
-        let entity = cx.new(|cx| Workspace::new(Vec::new(), window, cx));
+        let entity = cx.new(|cx| Workspace::new(Vec::new(), Vec::new(), window, cx));
         relaunched = Some(entity.clone());
         Root::new(entity, window, cx)
     });
@@ -16597,6 +30080,7 @@ fn an_export_of_another_databases_table_reads_it_there(cx: &mut TestAppContext) 
             workspace.start_export(
                 &id,
                 generation,
+                crate::export::ExportFormat::Csv,
                 refetch,
                 crate::export::InsertTarget::default(),
                 path.clone(),
@@ -18731,28 +32215,58 @@ fn user_sql_file(name: &str, text: &str) -> std::path::PathBuf {
     path
 }
 
-/// `path` opened as a dropped file is, waited on until its tab is in front:
-/// the file is read on the blocking pool, which the test scheduler does not
-/// own.
+/// `path` opened as a dropped file is, waited on until its tab is in front.
 fn open_sql_file(
     workspace: &Entity<Workspace>,
     cx: &mut VisualTestContext,
     path: &std::path::Path,
 ) {
-    cx.executor().allow_parking();
+    drop_files(workspace, cx, vec![path.to_path_buf()]);
+    wait_for(workspace, cx, path, front_query_file);
+}
+
+fn drop_files(
+    workspace: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+    paths: Vec<std::path::PathBuf>,
+) {
     cx.update(|window, cx| {
-        workspace.update(cx, |workspace, cx| {
-            workspace.open_files(vec![path.to_path_buf()], window, cx)
-        });
+        workspace.update(cx, |workspace, cx| workspace.open_files(paths, window, cx));
     });
+}
+
+/// Waits for what `front` reads to be `path`: a dropped file is read on the
+/// blocking pool, which the test scheduler does not own.
+fn wait_for(
+    workspace: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+    path: &std::path::Path,
+    front: impl Fn(&Workspace) -> Option<std::path::PathBuf>,
+) {
+    cx.executor().allow_parking();
     for _ in 0..500 {
         settle(cx);
-        if front_file(workspace, cx).as_deref() == Some(path) {
+        if workspace
+            .read_with(cx, |workspace, _| front(workspace))
+            .as_deref()
+            == Some(path)
+        {
             return;
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    panic!("{} never opened", path.display());
+    panic!("{} never came to the front", path.display());
+}
+
+/// The file bound to the tab in front.
+fn front_query_file(workspace: &Workspace) -> Option<std::path::PathBuf> {
+    let tab = workspace.profile()?.session.active_query_tab()?;
+    Some(tab.file.as_ref()?.path.clone())
+}
+
+/// The file of the profile in front.
+fn front_database(workspace: &Workspace) -> Option<std::path::PathBuf> {
+    Some(workspace.profile()?.config.file()?.into())
 }
 
 fn front_file(
@@ -18763,6 +32277,180 @@ fn front_file(
         let tab = workspace.profile()?.session.active_query_tab()?;
         Some(tab.file.as_ref()?.path.clone())
     })
+}
+
+#[gpui::test]
+fn a_dropped_database_file_connects_in_its_own_profile_and_a_second_drop_finds_it(
+    cx: &mut TestAppContext,
+) {
+    // Left alone, CI's live job puts a connection from `PG*` among these.
+    crate::IGNORE_ENVIRONMENT.set(true);
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        let shop =
+            crate::sql_file::canonical(&store::home().expect("the test home")).join("shop.sqlite");
+        rusqlite::Connection::open(&shop)
+            .and_then(|connection| connection.execute_batch("CREATE TABLE t (x);"))
+            .expect("the database must be creatable");
+        let drop_on = |cx: &mut VisualTestContext, path: &std::path::Path| {
+            drop_files(&workspace, cx, vec![path.to_path_buf()]);
+            wait_for(&workspace, cx, path, front_database);
+        };
+        let front = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, _| {
+                let profile = workspace.profile().expect("a profile in front");
+                (
+                    profile.config.file().map(str::to_string),
+                    profile.mode,
+                    workspace.profiles.len(),
+                )
+            })
+        };
+
+        drop_on(cx, &shop);
+        assert_eq!(
+            front(cx),
+            (
+                Some(shop.display().to_string()),
+                crate::sql::Mode::ReadOnly,
+                2
+            ),
+            "a new file gets a Read-only profile of its own, in front"
+        );
+
+        let e2e = store::dbdelve_directory()
+            .expect("the data directory")
+            .join("e2e.db");
+        drop_on(cx, &e2e);
+        drop_on(cx, &shop);
+        assert_eq!(
+            front(cx),
+            (
+                Some(shop.display().to_string()),
+                crate::sql::Mode::ReadOnly,
+                2
+            ),
+            "dropping either file again brings its profile back rather than making one"
+        );
+
+        let archive = shop.with_file_name("archive.db");
+        std::fs::create_dir(&archive).expect("the directory must be creatable");
+        let query = user_sql_file("query.sql", "SELECT 1;");
+        drop_files(&workspace, cx, vec![archive, query.clone()]);
+        wait_for(&workspace, cx, &query, front_query_file);
+        assert_eq!(
+            workspace.read_with(cx, |workspace, _| {
+                workspace
+                    .profile()
+                    .and_then(|profile| profile.session.notice.clone())
+            }),
+            Some("archive.db is not a database file DBDelve can open.".to_string()),
+            "a database refused stays said after the SQL file dropped with it opens"
+        );
+        quit(workspace, cx);
+    });
+}
+
+/// A second drop of a new file, made before the first has been read, finds
+/// the profile the first made rather than making another.
+#[gpui::test]
+fn two_drops_of_one_new_file_at_once_make_one_profile(cx: &mut TestAppContext) {
+    // Left alone, CI's live job puts a connection from `PG*` among these.
+    crate::IGNORE_ENVIRONMENT.set(true);
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        let shop =
+            crate::sql_file::canonical(&store::home().expect("the test home")).join("shop.sqlite");
+        rusqlite::Connection::open(&shop)
+            .and_then(|connection| connection.execute_batch("CREATE TABLE t (x);"))
+            .expect("the database must be creatable");
+        drop_files(&workspace, cx, vec![shop.clone()]);
+        drop_files(&workspace, cx, vec![shop.clone()]);
+        wait_for(&workspace, cx, &shop, front_database);
+        settle(cx);
+        assert_eq!(
+            workspace.read_with(cx, |workspace, _| workspace.profiles.len()),
+            2
+        );
+        quit(workspace, cx);
+    });
+}
+
+/// A SQL file whose read stalls, as one on a hung mount does, holds back
+/// only itself: the database dropped with it connects in front meanwhile.
+#[cfg(unix)]
+#[gpui::test]
+fn a_database_dropped_with_a_stalled_sql_file_comes_to_the_front_first(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        let home = crate::sql_file::canonical(&store::home().expect("the test home"));
+        let shop = home.join("shop.sqlite");
+        rusqlite::Connection::open(&shop)
+            .and_then(|connection| connection.execute_batch("CREATE TABLE t (x);"))
+            .expect("the database must be creatable");
+        // Opening a pipe to read waits until something opens it to write.
+        let stalled = home.join("stalled.sql");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&stalled)
+            .status()
+            .expect("mkfifo must run");
+        assert!(made.success());
+
+        // The read has to stall on a thread of its own rather than the test's,
+        // and only ticks drain around it: settling waits for it.
+        cx.executor().allow_parking();
+        let threaded = ThreadedBlocking::new();
+        let tick_until =
+            |cx: &mut VisualTestContext,
+             path: &std::path::Path,
+             front: fn(&Workspace) -> Option<std::path::PathBuf>| {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while workspace
+                    .read_with(cx, |workspace, _| front(workspace))
+                    .as_deref()
+                    != Some(path)
+                {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "{} never came to the front",
+                        path.display()
+                    );
+                    cx.executor().tick();
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            };
+        drop_files(&workspace, cx, vec![shop.clone(), stalled.clone()]);
+        tick_until(cx, &shop, front_database);
+
+        // Written to and closed, the pipe reads as empty and the read ends.
+        drop(std::fs::OpenOptions::new().write(true).open(&stalled));
+        tick_until(cx, &stalled, front_query_file);
+        drop(threaded);
+        quit(workspace, cx);
+    });
+}
+
+/// macOS sends what a launch from Finder opens before the app has finished
+/// launching, so it waits for the window, and is handed over from inside
+/// `Application::run`'s closure, which holds the app.
+#[gpui::test]
+fn a_database_file_sent_before_the_window_opens_once_it_is_ready(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        let shop =
+            crate::sql_file::canonical(&store::home().expect("the test home")).join("shop.sqlite");
+        rusqlite::Connection::open(&shop)
+            .and_then(|connection| connection.execute_batch("CREATE TABLE t (x);"))
+            .expect("the database must be creatable");
+        let opener = super::Opener::default();
+        opener.open(vec![shop.clone()]);
+        let window = cx.update(|window, _| window.window_handle());
+        let weak = workspace.downgrade();
+        // The app borrowed and no window updating, as in `run`'s closure.
+        cx.cx.update(|cx| opener.ready(window, weak, cx));
+        wait_for(&workspace, cx, &shop, front_database);
+        quit(workspace, cx);
+    });
 }
 
 fn front_dirty(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> bool {
@@ -21499,6 +35187,76 @@ fn leaving_an_edited_row_sends_its_update(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn an_agents_tab_open_does_not_send_a_row_left_edited(cx: &mut TestAppContext) {
+    use crate::{
+        agent::{
+            CallArgs, Reply, Status,
+            policy::{PolicyLevel, PolicyRow},
+            tools::Tool,
+        },
+        result_grid::NewValue,
+    };
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, THREE_BIRDS);
+        let (_, grid) = open_in_row_mode(&workspace, cx);
+        stage(&grid, cx, 0, 1, NewValue::Value("robin".into()));
+        workspace.update(cx, |workspace, cx| {
+            if let Some(profile) = workspace.profile_mut() {
+                profile.agent_visible = true;
+            }
+            workspace.set_agent_policy(PolicyRow::OpenTabs, PolicyLevel::Auto, cx);
+        });
+        save_visibility_as_another_window("e2e", true);
+
+        let (_, answers) = inject_call_with(
+            &workspace,
+            cx,
+            Tool::OpenQueryTab,
+            Some("E2E"),
+            CallArgs {
+                sql: Some("SELECT 1;".to_string()),
+                ..Default::default()
+            },
+        );
+        settle(cx);
+        assert_eq!(
+            on_disk("select name from birds where id = 1").as_deref(),
+            Some("wren"),
+            "the row was not sent"
+        );
+        assert_eq!(
+            answer_of(cx, &answers),
+            Reply {
+                status: Status::Failed,
+                text: super::agent_workspace::ROW_EDITED.to_string(),
+            }
+        );
+        assert_eq!(pending_of(&grid, cx), 1, "the edit stays");
+
+        // Opening a tab on another connection would close the form.
+        run_command(&workspace, cx, Command::NewConnection);
+        let (_, answers) = inject_call_with(
+            &workspace,
+            cx,
+            Tool::OpenQueryTab,
+            Some("E2E"),
+            CallArgs {
+                sql: Some("SELECT 1;".to_string()),
+                ..Default::default()
+            },
+        );
+        settle(cx);
+        assert_eq!(
+            answer_of(cx, &answers).text,
+            super::agent_workspace::FORM_OPEN
+        );
+        assert!(workspace.read_with(cx, |workspace, _| workspace.form.is_some()));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn draft_mode_sends_nothing_when_the_row_is_left(cx: &mut TestAppContext) {
     use crate::result_grid::NewValue;
 
@@ -21736,6 +35494,45 @@ fn escape_reverts_the_dirty_row(cx: &mut TestAppContext) {
             Some("wren")
         );
         assert_eq!(ring_of(&grid, cx).map(|(row, _)| row), Some(0));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn revert_cell_drops_one_staged_edit_and_keeps_the_rows_other(cx: &mut TestAppContext) {
+    use crate::result_grid::NewValue;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, THREE_BIRDS);
+        let (_, grid) = open_in_classic_mode(&workspace, cx);
+        focus_grid(&grid, cx);
+        ring_on(&grid, cx, 0, 1);
+        stage(&grid, cx, 0, 1, NewValue::Value("owl".into()));
+        stage(&grid, cx, 0, 2, NewValue::Value("9".into()));
+        assert_eq!(pending_of(&grid, cx), 2);
+
+        // What closing the palette leaves behind, which a query tab would hand
+        // to its editor on the next render.
+        workspace.update(cx, |workspace, _| {
+            workspace.profile_mut().unwrap().session.editor_needs_focus = true;
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.revert_cell(&crate::RevertCell, window, cx)
+        });
+        settle(cx);
+        workspace.read_with(cx, |workspace, _| {
+            assert!(!workspace.profile().unwrap().session.editor_needs_focus);
+        });
+        assert_eq!(pending_of(&grid, cx), 1, "only the ringed cell's edit goes");
+        grid.read_with(cx, |grid, _| {
+            assert_eq!(grid.delegate().pending_value(0, 1), None);
+            assert!(grid.delegate().pending_value(0, 2).is_some());
+        });
+        assert_eq!(ring_of(&grid, cx), Some((0, 1)));
+
+        // The grid kept the keyboard, so the next chord still lands.
+        press(cx, "secondary-backspace");
+        assert_eq!(pending_of(&grid, cx), 2);
         quit(workspace, cx);
     });
 }
@@ -24989,6 +38786,29 @@ fn draft_by_default(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) {
 
 /// `BIRDS` with no rows: a table whose grid has nothing to draw until a row is added.
 const EMPTY_BIRDS: &str = "create table birds (id integer primary key, name text not null);";
+
+#[gpui::test]
+fn reopening_filter_after_removing_its_focused_editor(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, EMPTY_BIRDS);
+        open_own_table(&workspace, cx, "birds");
+        click_selector(cx, "add-filter");
+        click_selector(cx, "filter-value");
+        cx.simulate_input("id");
+        settle(cx);
+        click_selector(cx, "remove-filter-0");
+        assert!(cx.debug_bounds("remove-filter-0").is_none());
+        click_selector(cx, "add-filter");
+        assert!(cx.debug_bounds("remove-filter-0").is_some());
+        click_selector(cx, "filter-value");
+        cx.dispatch_action(crate::actions::ClearFilter);
+        settle(cx);
+        assert!(cx.debug_bounds("remove-filter-0").is_none());
+        click_selector(cx, "add-filter");
+        assert!(cx.debug_bounds("remove-filter-0").is_some());
+        quit(workspace, cx);
+    });
+}
 
 /// In a Draft view Delete row is a mark on the selected rows: nothing is
 /// asked and nothing is sent, and pressing it again takes the mark back.
@@ -30641,6 +44461,49 @@ fn live_a_failed_postgres_transaction_only_rolls_back(cx: &mut TestAppContext) {
     });
 }
 
+/// Against the Postgres the environment names: Select Database, which the
+/// titlebar's database menu shares, lists over a session of its own while a
+/// transaction is open, so a failed one does not refuse it and a failing
+/// listing could not fail the user's.
+#[gpui::test]
+fn live_select_database_lists_beside_a_failed_postgres_transaction(cx: &mut TestAppContext) {
+    if std::env::var_os("PGHOST").is_none() {
+        return;
+    }
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        cx.executor().allow_parking();
+        settle(cx);
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_mode(crate::sql::Mode::Full, cx)
+        });
+        settle(cx);
+        toggle_auto_commit(cx);
+        cx.update(|window, cx| {
+            let editor = workspace
+                .read(cx)
+                .profile()
+                .and_then(|profile| profile.session.active_query_tab())
+                .expect("a query tab")
+                .editor
+                .clone();
+            editor.update(cx, |input, cx| input.set_value("SELECT 1/0", window, cx));
+        });
+        cx.dispatch_action(crate::actions::RunQuery);
+        settle(cx);
+        assert!(workspace.read_with(cx, |w, _| w.profile().unwrap().transaction_failed()));
+
+        cx.dispatch_action(crate::actions::SelectDatabase);
+        settle(cx);
+        assert_eq!(profile_notice(&workspace, cx), None);
+        assert!(matches!(
+            palette_mode(&workspace, cx),
+            Some(PaletteMode::Database)
+        ));
+        quit(workspace, cx);
+    });
+}
+
 #[gpui::test]
 fn the_auto_prompt_leaves_auto_off_when_its_commit_is_not_sent(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
@@ -32755,6 +46618,7 @@ fn idle_disconnect_waits_for_unfinished_work(cx: &mut TestAppContext) {
             |profile, _| {
                 profile.session.exporting = Some(Exporting {
                     file: "out.csv".to_string(),
+                    format: crate::export::ExportFormat::Csv,
                     started: std::time::Instant::now(),
                     progress: Default::default(),
                 });
@@ -32959,7 +46823,7 @@ fn a_relation_export_from_a_row_of_a_database_the_connection_left_is_refused(
         // landed under its open menu.
         workspace.update(cx, |workspace, cx| {
             workspace.export_relation(
-                crate::export::FileAs::Rows(crate::export::Format::Csv),
+                crate::export::ExportFormat::Csv,
                 Some("db_a".into()),
                 "main".into(),
                 "orders".into(),
@@ -33422,6 +47286,1199 @@ fn select_database_keeps_a_catalog_listing_every_database_and_reads_the_one_move
     });
 }
 
+#[gpui::test]
+fn home_draws_an_agents_approval_and_the_visibility_dialog(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "mode = \"read-write\"");
+        disconnect(cx);
+        assert!(workspace.read_with(cx, |workspace, _| workspace.profile().is_none()));
+
+        run_command(&workspace, cx, Command::ShowToAgents(0));
+        assert_eq!(front_dialog(&workspace, cx), Some("agent-visibility"));
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), None);
+
+        let (_, answers) = inject_approval(&workspace, cx, "Orders", UPDATE_ONE);
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("agent-approval"));
+        approve_front(cx);
+        assert_eq!(
+            answer_of(cx, &answers).status,
+            crate::agent::Status::Executed
+        );
+        assert_eq!(email_of(1).as_deref(), Some("z@x"));
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn a_held_update_says_how_many_rows_it_matches(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        // In WAL mode, where a reader holds up no writer.
+        let schema = format!("PRAGMA journal_mode=wal; {ORDERS_SCHEMA}");
+        let (workspace, cx) = agent_sqlite(cx, &schema, "mode = \"read-write\"");
+        cx.executor().allow_parking();
+        let matched = |workspace: &Entity<Workspace>, cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, _| {
+                match &workspace.agent.calls[0].approval {
+                    super::agent::Approval::Sql(approval) => approval.matched,
+                    super::agent::Approval::Tool(_) => None,
+                }
+            })
+        };
+        inject_approval(
+            &workspace,
+            cx,
+            "Orders",
+            "UPDATE t SET email = 'q' WHERE id > 1",
+        );
+        drive_until(cx, |cx| {
+            matched(&workspace, cx) != Some(super::agent::Matched::Counting)
+        });
+        assert_eq!(
+            matched(&workspace, cx),
+            Some(super::agent::Matched::Rows(2))
+        );
+        let facts = cx
+            .debug_bounds("agent-approval-facts")
+            .expect("the approval shows its facts");
+        assert!(facts.size.height > gpui::px(0.));
+        // Nothing was changed by counting.
+        assert_eq!(email_of(2), None);
+    });
+}
+
+#[gpui::test]
+fn a_held_statement_shows_the_agents_reason_and_where_it_runs(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "mode = \"read-write\"");
+        let (id, _answers) = inject_call_with(
+            &workspace,
+            cx,
+            crate::agent::tools::Tool::ExecuteSql,
+            Some("Orders"),
+            crate::agent::CallArgs {
+                sql: Some(UPDATE_ONE.to_string()),
+                reason: Some("Fix the email the user reported.".to_string()),
+                client: Some("claude-code\u{7}".to_string()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(pending_calls(&workspace, cx), [id], "the call is held");
+        settle(cx);
+        let reason = cx
+            .debug_bounds("agent-approval-reason")
+            .expect("the dialog shows the agent's reason");
+        assert!(reason.size.height > gpui::px(0.));
+        assert!(cx.debug_bounds("agent-approval-client").is_some());
+        workspace.read_with(cx, |workspace, _| {
+            let super::agent::Approval::Sql(approval) = &workspace.agent.calls[0].approval else {
+                panic!("an SQL approval waits");
+            };
+            assert_eq!(
+                approval.reason.as_deref(),
+                Some("Fix the email the user reported.")
+            );
+            assert_eq!(approval.client.as_deref(), Some("claude-code"));
+        });
+    });
+}
+
+#[gpui::test]
+fn a_held_update_is_not_counted_where_the_count_would_hold_up_the_write(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        // A rollback-journal file: a reader holds off the writer's commit.
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "mode = \"read-write\"");
+        inject_approval(
+            &workspace,
+            cx,
+            "Orders",
+            "UPDATE t SET email = 'q' WHERE id > 1",
+        );
+        settle(cx);
+        workspace.read_with(cx, |workspace, _| {
+            let super::agent::Approval::Sql(approval) = &workspace.agent.calls[0].approval else {
+                panic!("an SQL approval waits");
+            };
+            assert_eq!(approval.matched, None);
+        });
+    });
+}
+
+/// How long the stand-in write runner holds an approved write before it opens
+/// anything: the test moves the clock to let it start and land.
+#[cfg(unix)]
+const WRITE_HOLD: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// A write that stays running for `hold` of the test scheduler's time and then
+/// runs for real, so a test decides when it starts and lands.
+#[cfg(unix)]
+fn held_write(
+    hold: std::time::Duration,
+    executor: &gpui::BackgroundExecutor,
+    config: ConnectionConfig,
+    profile_id: String,
+    sql: String,
+    engine: Engine,
+) -> gpui::Task<super::agent_write::Wrote> {
+    let executor = executor.clone();
+    executor.clone().spawn(async move {
+        executor.timer(hold).await;
+        super::agent_write::open_for_write(&executor, config, profile_id, sql, engine).await
+    })
+}
+
+/// Approved writes are held for [`WRITE_HOLD`] before they run.
+#[cfg(unix)]
+fn hold_writes(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) {
+    workspace.update(cx, |workspace, _| {
+        workspace.agent.write_runner = Some(|executor, config, id, sql, engine| {
+            held_write(WRITE_HOLD, executor, config, id, sql, engine)
+        });
+    });
+}
+
+#[cfg(unix)]
+fn writes_running(
+    workspace: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+) -> Vec<crate::agent::CallId> {
+    workspace.read_with(cx, |workspace, _| {
+        workspace
+            .agent
+            .writes
+            .iter()
+            .map(|write| write.id)
+            .collect()
+    })
+}
+
+/// The audit lines of one call, in the order they were written.
+#[cfg(unix)]
+fn audit_of(id: crate::agent::CallId) -> Vec<serde_json::Value> {
+    audit_lines()
+        .into_iter()
+        .filter(|line| line["id"] == id.0)
+        .collect()
+}
+
+#[cfg(unix)]
+fn executed() -> crate::agent::Reply {
+    crate::agent::Reply {
+        status: crate::agent::Status::Executed,
+        text: "The server reported 1 row affected.".to_string(),
+    }
+}
+
+/// A held write approved and running, with its call's reply channel.
+#[cfg(unix)]
+fn running_write(
+    workspace: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+) -> (
+    crate::agent::CallId,
+    std::sync::mpsc::Receiver<crate::agent::Reply>,
+) {
+    hold_writes(workspace, cx);
+    let (id, answers) = inject_update(workspace, cx, Some("Orders"));
+    approve_front(cx);
+    assert_eq!(writes_running(workspace, cx), [id], "the write is running");
+    assert_eq!(email_of(1).as_deref(), Some("a@x"), "and has not landed");
+    (id, answers)
+}
+
+/// Let the held write start, run and land.
+#[cfg(unix)]
+fn land_write(cx: &mut VisualTestContext) {
+    cx.executor().advance_clock(WRITE_HOLD);
+    settle(cx);
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn a_hangup_while_a_write_runs_lets_it_finish_and_audits_no_requester(cx: &mut TestAppContext) {
+    use crate::agent::{Inbound, Status};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "mode = \"read-write\"");
+        let (id, answers) = running_write(&workspace, cx);
+
+        workspace.update(cx, |workspace, cx| {
+            workspace.on_agent_message(Inbound::Hangup { id }, cx)
+        });
+        assert_eq!(
+            writes_running(&workspace, cx),
+            [id],
+            "a hangup stops nothing"
+        );
+        assert!(answers.try_recv().is_err(), "nothing was said yet");
+
+        land_write(cx);
+        assert_eq!(email_of(1).as_deref(), Some("z@x"));
+        assert_eq!(answers.try_recv().ok(), Some(executed()));
+        let entry = agent_log(&workspace, cx)
+            .into_iter()
+            .find(|entry| entry.id == id)
+            .expect("the call is logged");
+        assert_eq!(entry.status, Status::Executed);
+        assert!(entry.requester_gone);
+        let lines = audit_of(id);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines[0]["phase"], "started");
+        assert_eq!(lines[1]["phase"], "outcome");
+        assert_eq!(lines[1]["requester_gone"], true);
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn a_hangup_the_window_has_not_heard_still_marks_a_running_write_as_gone(cx: &mut TestAppContext) {
+    use crate::agent::Status;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "mode = \"read-write\"");
+        hold_writes(&workspace, cx);
+        let (id, answers) = inject_update(&workspace, cx, Some("Orders"));
+        // The socket's own flag, as its watcher sets it, and no `Hangup` for
+        // the window to hear.
+        let gone = workspace.read_with(cx, |workspace, _| {
+            workspace.agent.calls[0].approval.gone().clone()
+        });
+        approve_front(cx);
+        assert_eq!(writes_running(&workspace, cx), [id]);
+        gone.store(true, std::sync::atomic::Ordering::Release);
+
+        land_write(cx);
+        assert_eq!(email_of(1).as_deref(), Some("z@x"));
+        assert_eq!(answers.try_recv().ok(), Some(executed()));
+        let entry = agent_log(&workspace, cx)
+            .into_iter()
+            .find(|entry| entry.id == id)
+            .expect("the call is logged");
+        assert_eq!(entry.status, Status::Executed);
+        assert!(
+            entry.requester_gone,
+            "known from the flag, not from Undelivered"
+        );
+        assert_eq!(audit_of(id)[1]["requester_gone"], true);
+        quit(workspace, cx);
+    });
+}
+
+/// A write that answers `ran <sql>` after as many seconds of the test clock as
+/// the statement's last word says.
+#[cfg(unix)]
+fn held_by_its_last_word(
+    executor: &gpui::BackgroundExecutor,
+    _: ConnectionConfig,
+    _: String,
+    sql: String,
+    _: Engine,
+) -> gpui::Task<super::agent_write::Wrote> {
+    let seconds = sql
+        .rsplit(' ')
+        .next()
+        .and_then(|word| word.parse().ok())
+        .unwrap_or(0);
+    let executor = executor.clone();
+    executor.clone().spawn(async move {
+        executor
+            .timer(std::time::Duration::from_secs(seconds))
+            .await;
+        super::agent_write::Wrote::Done {
+            hidden: Vec::new(),
+            result: Ok(format!("ran {sql}")),
+        }
+    })
+}
+
+/// An update approved in bridge `session` as call `id`, held for `hold` seconds.
+#[cfg(unix)]
+fn approved_in_session(
+    workspace: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+    session: u64,
+    id: crate::agent::CallId,
+    hold: u64,
+) -> std::sync::mpsc::Receiver<crate::agent::Reply> {
+    workspace.update(cx, |workspace, _| workspace.agent.session = session);
+    let (reply, answers) = std::sync::mpsc::sync_channel(1);
+    let call = crate::agent::Inbound::Call {
+        id,
+        tool: crate::agent::tools::Tool::ExecuteSql,
+        connection: Some("Orders".to_string()),
+        args: crate::agent::CallArgs {
+            sql: Some(format!("{UPDATE_ONE} -- {hold}")),
+            ..Default::default()
+        },
+        reply,
+        gone: Default::default(),
+    };
+    workspace.update(cx, |workspace, cx| workspace.on_agent_message(call, cx));
+    approve_front(cx);
+    answers
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn writes_of_two_bridges_with_one_id_each_end_as_their_own(cx: &mut TestAppContext) {
+    use crate::agent::{CallId, Inbound};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "mode = \"read-write\"");
+        workspace.update(cx, |workspace, _| {
+            workspace.agent.write_runner = Some(held_by_its_last_word)
+        });
+        // The earlier bridge's write lands last, then first.
+        for (id, earlier, later) in [(CallId(9001), 20, 10), (CallId(9002), 10, 20)] {
+            let (old, new) = (id.0 * 10, id.0 * 10 + 1);
+            let old_answers = approved_in_session(&workspace, cx, old, id, earlier);
+            let new_answers = approved_in_session(&workspace, cx, new, id, later);
+
+            // The later bridge's caller hangs up: only its own write hears it.
+            workspace.update(cx, |workspace, cx| {
+                workspace.on_agent_message(Inbound::Hangup { id }, cx)
+            });
+            let gone: Vec<(u64, bool)> = workspace.read_with(cx, |workspace, _| {
+                workspace
+                    .agent
+                    .writes
+                    .iter()
+                    .map(|write| (write.session, write.requester_gone))
+                    .collect()
+            });
+            assert_eq!(gone, [(old, false), (new, true)]);
+
+            cx.executor()
+                .advance_clock(std::time::Duration::from_secs(30));
+            settle(cx);
+            assert!(writes_running(&workspace, cx).is_empty());
+            for (answers, hold) in [(old_answers, earlier), (new_answers, later)] {
+                assert_eq!(
+                    answers.try_recv().expect("each write answered").text,
+                    format!("ran {UPDATE_ONE} -- {hold}")
+                );
+            }
+            let mut outcomes: Vec<_> = audit_of(id)
+                .into_iter()
+                .filter(|line| line["phase"] == "outcome")
+                .map(|line| (line["session"].as_u64(), line["requester_gone"].as_bool()))
+                .collect();
+            outcomes.sort();
+            assert_eq!(
+                outcomes,
+                [(Some(old), Some(false)), (Some(new), Some(true))]
+            );
+        }
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn the_kill_switch_rejects_waiting_approvals_and_lets_a_running_write_finish(
+    cx: &mut TestAppContext,
+) {
+    use crate::agent::{Reply, Status};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "mode = \"read-write\"");
+        let (running, running_answers) = running_write(&workspace, cx);
+        let (waiting, waiting_answers) = inject_update(&workspace, cx, Some("Orders"));
+        assert_eq!(pending_calls(&workspace, cx), [waiting]);
+
+        run_command(&workspace, cx, Command::DisconnectAgents);
+        assert_eq!(
+            waiting_answers.try_recv().ok(),
+            Some(Reply {
+                status: Status::Rejected,
+                text: "Agent access was turned off in DBDelve.".to_string(),
+            })
+        );
+        assert!(pending_calls(&workspace, cx).is_empty());
+        assert_eq!(writes_running(&workspace, cx), [running]);
+        assert!(
+            running_answers.try_recv().is_err(),
+            "the write was not answered"
+        );
+
+        land_write(cx);
+        assert_eq!(email_of(1).as_deref(), Some("z@x"));
+        assert_eq!(running_answers.try_recv().ok(), Some(executed()));
+        assert_eq!(
+            audit_of(running).last().expect("an outcome")["phase"],
+            "outcome"
+        );
+        assert_eq!(
+            audit_of(running).last().expect("an outcome")["status"],
+            "executed"
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn hiding_a_profile_rejects_its_waiting_approvals_and_lets_its_running_write_finish(
+    cx: &mut TestAppContext,
+) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "mode = \"read-write\"");
+        let (running, running_answers) = running_write(&workspace, cx);
+        let (waiting, waiting_answers) = inject_update(&workspace, cx, Some("Orders"));
+        assert_eq!(pending_calls(&workspace, cx), [waiting]);
+
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_agent_visible("orders", false, cx)
+        });
+        settle(cx);
+        assert_eq!(waiting_answers.try_recv().ok(), Some(swept()));
+        assert!(pending_calls(&workspace, cx).is_empty());
+        assert_eq!(writes_running(&workspace, cx), [running]);
+        assert!(
+            running_answers.try_recv().is_err(),
+            "the write was not answered"
+        );
+
+        land_write(cx);
+        assert_eq!(email_of(1).as_deref(), Some("z@x"));
+        assert_eq!(running_answers.try_recv().ok(), Some(executed()));
+        assert_eq!(
+            audit_of(running).last().expect("an outcome")["status"],
+            "executed"
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn a_deadline_never_ends_an_approved_write(cx: &mut TestAppContext) {
+    use super::agent_read::CALL_DEADLINE;
+    use std::time::Duration;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "mode = \"read-write\"");
+        workspace.update(cx, |workspace, _| {
+            workspace.agent.write_runner = Some(|executor, config, id, sql, engine| {
+                held_write(Duration::from_secs(90), executor, config, id, sql, engine)
+            });
+        });
+        let (id, answers) = inject_update(&workspace, cx, Some("Orders"));
+        approve_front(cx);
+        assert_eq!(writes_running(&workspace, cx), [id]);
+
+        cx.executor()
+            .advance_clock(CALL_DEADLINE + Duration::from_secs(1));
+        settle(cx);
+        assert_eq!(
+            writes_running(&workspace, cx),
+            [id],
+            "the read deadline passed"
+        );
+        assert!(answers.try_recv().is_err(), "nothing has been replied");
+        assert_eq!(email_of(1).as_deref(), Some("a@x"));
+
+        cx.executor()
+            .advance_clock(Duration::from_secs(90) - CALL_DEADLINE);
+        settle(cx);
+        assert!(writes_running(&workspace, cx).is_empty());
+        assert_eq!(answers.try_recv().ok(), Some(executed()));
+        assert_eq!(email_of(1).as_deref(), Some("z@x"));
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn quitting_with_a_running_write_asks_nothing_and_leaves_its_started_line(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "mode = \"read-write\"");
+        let (id, _answers) = running_write(&workspace, cx);
+        assert_eq!(front_dialog(&workspace, cx), None, "no dialog is up");
+
+        quit(workspace, cx);
+        let lines = audit_of(id);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0]["phase"], "started");
+        assert_eq!(email_of(1).as_deref(), Some("a@x"), "the write never ran");
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn a_waiting_approval_holds_no_connection_and_no_task_but_its_timers(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "mode = \"read-write\"");
+        let (id, _answers) = inject_update(&workspace, cx, Some("Orders"));
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("agent-approval"));
+
+        // GPUI's test scheduler is asked directly: a parked run returns while
+        // timers are pending too, so it cannot show that nothing is queued on
+        // the background executor.
+        let scheduler = cx.cx.dispatcher.scheduler().clone();
+        let nothing_on_the_background_executor = || {
+            assert_eq!(
+                scheduler.pending_task_counts().1,
+                0,
+                "a background task is queued"
+            );
+            assert!(
+                !scheduler.tick_background_only(),
+                "the background executor has work"
+            );
+        };
+        nothing_on_the_background_executor();
+
+        cx.executor().advance_clock(super::agent::ARM_DELAY);
+        settle(cx);
+        assert_eq!(
+            workspace.read_with(cx, |workspace, _| workspace.agent.armed),
+            Some(id),
+            "the arm fired"
+        );
+        nothing_on_the_background_executor();
+
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.agent.lanes.is_empty(), "a connection was opened");
+            assert!(workspace.agent.writes.is_empty(), "a write was started");
+        });
+        assert_eq!(pending_calls(&workspace, cx), [id]);
+        assert_eq!(email_of(1).as_deref(), Some("a@x"));
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn a_running_write_keeps_the_agent_mark_lit(cx: &mut TestAppContext) {
+    use crate::ui::AgentMark;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "mode = \"read-write\"");
+        // The socket's own threads touch the scheduler's wakers when the
+        // bridge ends.
+        cx.executor().allow_parking();
+        let path = crate::agent::tests::short_socket_path();
+        workspace
+            .update(cx, |workspace, cx| {
+                workspace.set_ai_features(true, cx);
+                workspace.start_bridge_at(path.clone(), cx)
+            })
+            .expect("the socket binds");
+        assert_eq!(agent_mark_state(&workspace, cx), Some(AgentMark::Listening));
+
+        running_write(&workspace, cx);
+        assert_eq!(
+            agent_mark_state(&workspace, cx),
+            Some(AgentMark::Connected { waiting: 0 }),
+            "no shim is attached and nothing waits, and a write runs"
+        );
+
+        land_write(cx);
+        assert_eq!(agent_mark_state(&workspace, cx), Some(AgentMark::Listening));
+        quit(workspace, cx);
+        let _ = std::fs::remove_dir_all(path.parent().expect("the socket has a directory"));
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn ai_features_settings_tab_renders_and_switches_act(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_with_profiles(
+            cx,
+            &sqlite_profile("orders", "Orders", "agent_visible = true"),
+        );
+        cx.executor().allow_parking();
+        workspace.update(cx, |workspace, cx| workspace.activate(0, cx));
+        settle(cx);
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.open_ai_settings(window, cx);
+        });
+        settle(cx);
+
+        // AI Features is off by default: MCP server buttons and mark are absent.
+        assert!(!workspace.read_with(cx, |w, _| w.settings.ai_features));
+        assert!(cx.debug_bounds("settings-ai-features").is_some());
+        assert!(cx.debug_bounds("settings-mcp-on").is_none());
+        assert!(!agent_mark_drawn(cx));
+
+        // Flip AI Features on: MCP server controls appear, mark stays absent
+        // until the server is turned on.
+        let toggle = cx
+            .debug_bounds("settings-ai-features")
+            .expect("master switch");
+        cx.simulate_click(toggle.center(), gpui::Modifiers::default());
+        settle(cx);
+        assert!(workspace.read_with(cx, |w, _| w.settings.ai_features));
+        assert!(cx.debug_bounds("settings-mcp-on").is_some());
+        assert!(!agent_mark_drawn(cx));
+
+        // Turn MCP server On -> bridge listens and titlebar mark appears.
+        let on_btn = cx.debug_bounds("settings-mcp-on").expect("MCP On button");
+        cx.simulate_click(on_btn.center(), gpui::Modifiers::default());
+        settle(cx);
+        assert!(listening(&workspace, cx));
+        assert!(agent_mark_drawn(cx));
+
+        // Turn MCP server Off -> bridge stops and titlebar mark disappears.
+        let off_btn = cx.debug_bounds("settings-mcp-off").expect("MCP Off button");
+        cx.simulate_click(off_btn.center(), gpui::Modifiers::default());
+        settle(cx);
+        assert!(!listening(&workspace, cx));
+        assert!(!agent_mark_drawn(cx));
+
+        // Turn MCP server back On, then flip AI Features Off -> stops server
+        // and hides mark.
+        let on_btn = cx.debug_bounds("settings-mcp-on").expect("MCP On button");
+        cx.simulate_click(on_btn.center(), gpui::Modifiers::default());
+        settle(cx);
+        assert!(agent_mark_drawn(cx));
+        let toggle = cx
+            .debug_bounds("settings-ai-features")
+            .expect("master switch");
+        cx.simulate_click(toggle.center(), gpui::Modifiers::default());
+        settle(cx);
+        assert!(!workspace.read_with(cx, |w, _| w.settings.ai_features));
+        assert!(!listening(&workspace, cx));
+        assert!(!agent_mark_drawn(cx));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn the_ai_settings_tab_sets_what_agents_may_do(cx: &mut TestAppContext) {
+    use crate::agent::policy::{PolicyLevel, PolicyRow};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_with_profiles(
+            cx,
+            &sqlite_profile("orders", "Orders", "agent_visible = true"),
+        );
+        workspace.update(cx, |workspace, cx| workspace.set_ai_features(true, cx));
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.open_ai_settings(window, cx);
+        });
+        settle(cx);
+        for row in PolicyRow::ALL {
+            for level in row.choices() {
+                let selector: &'static str =
+                    format!("settings-policy-{}-{}", row.slug(), level.slug()).leak();
+                assert!(cx.debug_bounds(selector).is_some(), "{selector}");
+            }
+        }
+        let deny = cx
+            .debug_bounds("settings-policy-open_tabs-deny")
+            .expect("the Open tabs row offers Deny");
+        cx.simulate_click(deny.center(), gpui::Modifiers::default());
+        settle(cx);
+        workspace.read_with(cx, |workspace, _| {
+            assert_eq!(
+                workspace.settings.agent_policy.get(PolicyRow::OpenTabs),
+                PolicyLevel::Deny
+            );
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn escape_closes_the_agent_popover_and_returns_focus(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_with_profiles(
+            cx,
+            &sqlite_profile("orders", "Orders", "agent_visible = true"),
+        );
+        cx.executor().allow_parking();
+        workspace.update(cx, |workspace, cx| workspace.activate(0, cx));
+        settle(cx);
+        run_command(&workspace, cx, Command::TurnOnAgentAccess);
+        settle(cx);
+
+        let mark = cx
+            .debug_bounds("agent-mark-listening")
+            .expect("mark is drawn");
+        cx.simulate_click(mark.center(), gpui::Modifiers::default());
+        settle(cx);
+        assert!(cx.debug_bounds("agent-popover").is_some());
+
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        assert!(cx.debug_bounds("agent-popover").is_none());
+        assert!(
+            editor_has_keyboard(&workspace, cx),
+            "Escape must hand focus back to the editor"
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn policy_deny_refuses_and_audits_and_ask_read_runs_on_approve(cx: &mut TestAppContext) {
+    use crate::agent::{
+        CallArgs, Status,
+        policy::{PolicyLevel, PolicyRow},
+        tools::Tool,
+    };
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "mode = \"read-write\"");
+        cx.executor().allow_parking();
+
+        // 1. Denied schema tool is refused with `refused_by_policy` and audited.
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_agent_policy(PolicyRow::Schema, PolicyLevel::Deny, cx);
+        });
+        let (id, answers) = inject_call_with(
+            &workspace,
+            cx,
+            Tool::ListTables,
+            Some("Orders"),
+            CallArgs {
+                schema: Some("main".to_string()),
+                ..Default::default()
+            },
+        );
+        let reply = answer_of(cx, &answers);
+        assert_eq!(reply.status, Status::RefusedByPolicy, "{}", reply.text);
+        let lines = audit_of(id);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0]["status"], "refused_by_policy");
+
+        // 2. Default Sensitive reads = Deny refuses unlisted function calls.
+        let (id, answers) = inject_call_with(
+            &workspace,
+            cx,
+            Tool::ExecuteSql,
+            Some("Orders"),
+            CallArgs {
+                sql: Some("SELECT my_udf(1)".to_string()),
+                ..Default::default()
+            },
+        );
+        let reply = answer_of(cx, &answers);
+        assert_eq!(reply.status, Status::RefusedByPolicy, "{}", reply.text);
+        assert_eq!(audit_of(id)[0]["status"], "refused_by_policy");
+
+        // 3. Schema tool set to Ask opens the approval dialog naming the tool
+        //    and runs on Approve.
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_agent_policy(PolicyRow::Schema, PolicyLevel::Ask, cx);
+        });
+        let (_, answers) = inject_call_with(
+            &workspace,
+            cx,
+            Tool::ListConnections,
+            None,
+            CallArgs::default(),
+        );
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("agent-approval"));
+        assert!(cx.debug_bounds("agent-approval-tool-args").is_some());
+        approve_front(cx);
+        let reply = answer_of(cx, &answers);
+        assert_eq!(reply.status, Status::Executed, "{}", reply.text);
+        assert!(reply.text.contains("Orders"), "{}", reply.text);
+
+        // 4. execute_sql Reads set to Ask waits for Approve and runs on Approve.
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_agent_policy(PolicyRow::ExecuteSqlReads, PolicyLevel::Ask, cx);
+        });
+        let (_, answers) = inject_call_with(
+            &workspace,
+            cx,
+            Tool::ExecuteSql,
+            Some("Orders"),
+            CallArgs {
+                sql: Some("SELECT 1".to_string()),
+                ..Default::default()
+            },
+        );
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("agent-approval"));
+        approve_front(cx);
+        let reply = answer_of(cx, &answers);
+        assert_eq!(reply.status, Status::Executed, "{}", reply.text);
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn setting_writes_to_auto_asks_confirmation_and_cancel_keeps_ask(cx: &mut TestAppContext) {
+    use crate::agent::{
+        Status,
+        policy::{PolicyLevel, PolicyRow},
+    };
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "mode = \"read-write\"");
+        cx.executor().allow_parking();
+        run_command(&workspace, cx, Command::TurnOnAgentAccess);
+        settle(cx);
+
+        // Open popover and click Writes -> Auto.
+        let mark = cx
+            .debug_bounds("agent-mark-listening")
+            .expect("mark is drawn");
+        cx.simulate_click(mark.center(), gpui::Modifiers::default());
+        settle(cx);
+        let auto_btn = cx
+            .debug_bounds("policy-execute_sql_writes-auto")
+            .expect("Writes Auto button");
+        cx.simulate_click(auto_btn.center(), gpui::Modifiers::default());
+        settle(cx);
+
+        // Confirmation dialog appears with Cancel as the default ring choice.
+        assert_eq!(front_dialog(&workspace, cx), Some("agent-writes-auto"));
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), None);
+        assert_eq!(
+            workspace.read_with(cx, |w, _| w
+                .settings
+                .agent_policy
+                .get(PolicyRow::ExecuteSqlWrites)),
+            PolicyLevel::Ask,
+            "Cancel must leave Writes on Ask"
+        );
+
+        // Now confirm setting Writes to Auto, and verify an UPDATE runs without
+        // waiting for approval.
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_agent_policy(PolicyRow::ExecuteSqlWrites, PolicyLevel::Auto, cx);
+        });
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("agent-writes-auto"));
+        workspace.update(cx, |workspace, cx| {
+            workspace.confirm_agent_writes_auto(cx);
+        });
+        settle(cx);
+        assert_eq!(
+            workspace.read_with(cx, |w, _| w
+                .settings
+                .agent_policy
+                .get(PolicyRow::ExecuteSqlWrites)),
+            PolicyLevel::Auto
+        );
+
+        let answers = inject_sql(
+            &workspace,
+            cx,
+            "Orders",
+            "CREATE TABLE auto_write_check (id integer)",
+        );
+        let reply = answer_of(cx, &answers);
+        assert_eq!(reply.status, Status::Executed, "{}", reply.text);
+        assert_eq!(front_dialog(&workspace, cx), None);
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn workspace_tools_respect_visibility_boundary_and_inspect_tabs(cx: &mut TestAppContext) {
+    use crate::agent::{
+        CallArgs, Status,
+        policy::{PolicyLevel, PolicyRow},
+        tools::Tool,
+    };
+
+    store::tests::with_home(|| {
+        // `agent_sqlite` creates profiles[0] = "Secret" (hidden, active at launch)
+        // and profiles[1] = "Orders" (agent_visible = true).
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "mode = \"read-only\"");
+        cx.executor().allow_parking();
+
+        // 0. While the hidden "Secret" connection is active, list_connections
+        //    marks no connection active and never discloses "Secret".
+        let (_, answers) = inject_call_with(
+            &workspace,
+            cx,
+            Tool::ListConnections,
+            None,
+            CallArgs::default(),
+        );
+        let reply = answer_of(cx, &answers);
+        assert_eq!(reply.status, Status::Executed, "{}", reply.text);
+        assert!(!reply.text.contains("Secret"), "{}", reply.text);
+        let initial: serde_json::Value = serde_json::from_str(&reply.text).expect("json");
+        assert_eq!(initial["connections"].as_array().map(Vec::len), Some(1));
+        assert_eq!(initial["connections"][0]["name"], "Orders");
+        assert_eq!(initial["connections"][0]["active"], false, "{initial}");
+        assert_eq!(initial["connections"][0]["mode"], "Read-only", "{initial}");
+
+        workspace.update(cx, |workspace, cx| workspace.activate(1, cx));
+        settle(cx);
+
+        // Put user text into the active "Orders" query tab.
+        workspace.update_in(cx, |workspace, window, cx| {
+            let editor = workspace
+                .profile()
+                .unwrap()
+                .session
+                .active_query_tab()
+                .unwrap()
+                .editor
+                .clone();
+            editor.update(cx, |editor, cx| {
+                editor.set_value("-- private draft\nSELECT 1;".to_string(), window, cx);
+            });
+        });
+
+        // 1. The visible connection in front is marked active.
+        let (_, answers) = inject_call_with(
+            &workspace,
+            cx,
+            Tool::ListConnections,
+            None,
+            CallArgs::default(),
+        );
+        let reply = answer_of(cx, &answers);
+        assert_eq!(reply.status, Status::Executed, "{}", reply.text);
+        let state: serde_json::Value = serde_json::from_str(&reply.text).expect("json");
+        assert_eq!(state["connections"][0]["name"], "Orders");
+        assert_eq!(state["connections"][0]["active"], true, "{state}");
+
+        // 2. list_tabs returns metadata without leaking SQL text (Auto by default).
+        let (_, answers) = inject_call_with(
+            &workspace,
+            cx,
+            Tool::ListTabs,
+            Some("Orders"),
+            CallArgs::default(),
+        );
+        let reply = answer_of(cx, &answers);
+        assert_eq!(reply.status, Status::Executed, "{}", reply.text);
+        assert!(
+            !reply.text.contains("private draft"),
+            "list_tabs must not leak buffer SQL: {}",
+            reply.text
+        );
+        let listed: serde_json::Value = serde_json::from_str(&reply.text).expect("json");
+        let tab_id = listed["tabs"][0]["tab_id"]
+            .as_str()
+            .expect("tab_id")
+            .to_string();
+        assert!(tab_id.starts_with("query:"), "{tab_id}");
+
+        // 3. read_query_tab defaults to Ask and returns buffer SQL after Approve.
+        let (_, answers) = inject_call_with(
+            &workspace,
+            cx,
+            Tool::ReadQueryTab,
+            Some("Orders"),
+            CallArgs {
+                tab_id: Some(tab_id.clone()),
+                ..Default::default()
+            },
+        );
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("agent-approval"));
+        approve_front(cx);
+        let reply = answer_of(cx, &answers);
+        assert_eq!(reply.status, Status::Executed, "{}", reply.text);
+        let read: serde_json::Value = serde_json::from_str(&reply.text).expect("json");
+        assert_eq!(read["sql"], "-- private draft\nSELECT 1;");
+
+        // 4. Hiding "Orders" hides it completely from list_connections.
+        workspace.update(cx, |workspace, cx| {
+            let id = workspace.profiles[1].id.clone();
+            workspace.set_agent_visible(&id, false, cx);
+        });
+        let (_, answers) = inject_call_with(
+            &workspace,
+            cx,
+            Tool::ListConnections,
+            None,
+            CallArgs::default(),
+        );
+        let reply = answer_of(cx, &answers);
+        assert_eq!(reply.status, Status::Executed, "{}", reply.text);
+        let hidden_state: serde_json::Value = serde_json::from_str(&reply.text).expect("json");
+        assert_eq!(
+            hidden_state["connections"].as_array().map(Vec::len),
+            Some(0)
+        );
+
+        // Hidden connection is also refused by list_tabs.
+        let (_, answers) = inject_call_with(
+            &workspace,
+            cx,
+            Tool::ListTabs,
+            Some("Orders"),
+            CallArgs::default(),
+        );
+        let reply = answer_of(cx, &answers);
+        assert_eq!(reply.status, Status::RefusedByGate, "{}", reply.text);
+
+        // Policy Deny refuses list_connections.
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_agent_policy(PolicyRow::Schema, PolicyLevel::Deny, cx);
+        });
+        let (_, answers) = inject_call_with(
+            &workspace,
+            cx,
+            Tool::ListConnections,
+            None,
+            CallArgs::default(),
+        );
+        let reply = answer_of(cx, &answers);
+        assert_eq!(reply.status, Status::RefusedByPolicy, "{}", reply.text);
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn workspace_tools_open_tabs_without_touching_user_buffer(cx: &mut TestAppContext) {
+    use crate::agent::{
+        CallArgs, Status,
+        policy::{PolicyLevel, PolicyRow},
+        tools::{TableView, Tool},
+    };
+
+    store::tests::with_home(|| {
+        // profiles[1] is "Orders" (agent_visible = true).
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "mode = \"read-only\"");
+        cx.executor().allow_parking();
+        workspace.update(cx, |workspace, cx| workspace.activate(1, cx));
+        settle(cx);
+
+        let original_sql = "-- keep my query intact\nSELECT 1;";
+        let original_tab_id = workspace.update_in(cx, |workspace, window, cx| {
+            let tab = workspace
+                .profile()
+                .unwrap()
+                .session
+                .active_query_tab()
+                .unwrap();
+            let id = format!("query:{}", tab.id);
+            let editor = tab.editor.clone();
+            editor.update(cx, |editor, cx| {
+                editor.set_value(original_sql.to_string(), window, cx);
+            });
+            id
+        });
+
+        // 1. open_query_tab defaults to Ask, opens a NEW tab without executing,
+        //    and never overwrites the existing user buffer (Hard Rule 1).
+        let (_, answers) = inject_call_with(
+            &workspace,
+            cx,
+            Tool::OpenQueryTab,
+            Some("Orders"),
+            CallArgs {
+                sql: Some("SELECT * FROM items LIMIT 5;".to_string()),
+                ..Default::default()
+            },
+        );
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("agent-approval"));
+        approve_front(cx);
+        settle(cx);
+        let reply = answer_of(cx, &answers);
+        assert_eq!(reply.status, Status::Executed, "{}", reply.text);
+        let opened: serde_json::Value = serde_json::from_str(&reply.text).expect("json");
+        let new_tab_id = opened["tab_id"].as_str().expect("tab_id").to_string();
+        assert_ne!(new_tab_id, original_tab_id);
+        assert_eq!(opened["executed"], false);
+
+        // Verify original buffer is untouched and new tab has the SQL in Idle state.
+        workspace.read_with(cx, |workspace, cx| {
+            let session = &workspace.profile().unwrap().session;
+            assert_eq!(session.queries.len(), 2);
+            assert_eq!(
+                session.queries[0].editor.read(cx).value().as_str(),
+                original_sql
+            );
+            assert_eq!(
+                session.queries[1].editor.read(cx).value().as_str(),
+                "SELECT * FROM items LIMIT 5;"
+            );
+            assert!(matches!(session.queries[1].query, QueryState::Idle));
+        });
+
+        // 2. With open tabs on Auto, open_table opens each view and leaves
+        //    the user's buffer as it was.
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_agent_policy(PolicyRow::OpenTabs, PolicyLevel::Auto, cx);
+        });
+        let mut open = |view, table: Option<&str>| {
+            let (_, answers) = inject_call_with(
+                &workspace,
+                cx,
+                Tool::OpenTable,
+                Some("Orders"),
+                CallArgs {
+                    schema: Some("main".to_string()),
+                    table: table.map(str::to_string),
+                    view,
+                    ..Default::default()
+                },
+            );
+            settle(cx);
+            answer_of(cx, &answers)
+        };
+        // Structure, which runs no read of its own.
+        let reply = open(Some(TableView::Structure), Some("orders"));
+        assert_eq!(reply.status, Status::Executed, "{}", reply.text);
+        let table_tab: serde_json::Value = serde_json::from_str(&reply.text).expect("json");
+        assert_eq!(table_tab["kind"], "structure");
+        // The diagram needs no table.
+        let reply = open(Some(TableView::Diagram), None);
+        assert_eq!(reply.status, Status::Executed, "{}", reply.text);
+        // Data and structure do.
+        let reply = open(None, None);
+        assert_eq!(reply.status, Status::Failed, "{}", reply.text);
+
+        workspace.read_with(cx, |workspace, cx| {
+            let session = &workspace.profile().unwrap().session;
+            assert_eq!(
+                session.queries[0].editor.read(cx).value().as_str(),
+                original_sql
+            );
+        });
+
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn the_export_questions_buttons_sit_inside_its_card(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_input(
+            "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 5000) \
+             SELECT x FROM n",
+        );
+        cx.simulate_keystrokes("secondary-enter");
+        settle(cx);
+        workspace.update(cx, |workspace, cx| {
+            workspace.export_results(crate::export::ExportFormat::Csv, cx);
+        });
+        settle(cx);
+        let card = cx
+            .debug_bounds("pending-export-dialog")
+            .expect("the question is drawn");
+        for choice in ["pending-export-0", "pending-export-1", "pending-export-2"] {
+            let bounds = cx.debug_bounds(choice).expect("every button is drawn");
+            assert!(
+                card.contains(&bounds.origin) && card.contains(&bounds.bottom_right()),
+                "{choice} {bounds:?} is outside the card {card:?}"
+            );
+        }
+        quit(workspace, cx);
+    });
+}
+
 #[cfg(all(unix, any(target_os = "macos", target_env = "gnu")))]
 #[derive(Clone, Copy, Debug)]
 enum SsmCleanupScenario {
@@ -33436,6 +48493,20 @@ enum SsmCleanupScenario {
 thread_local! {
     pub(super) static THREADED_BLOCKING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
+/// Blocking work on threads of its own while this lives.
+struct ThreadedBlocking;
+impl ThreadedBlocking {
+    fn new() -> Self {
+        THREADED_BLOCKING.set(true);
+        Self
+    }
+}
+impl Drop for ThreadedBlocking {
+    fn drop(&mut self) {
+        THREADED_BLOCKING.set(false);
+    }
+}
+
 pub(super) fn threaded_work<T: Send + 'static>(
     executor: &gpui::BackgroundExecutor,
     work: impl FnOnce() -> T + Send + 'static,
@@ -33460,18 +48531,6 @@ pub(super) fn threaded_work<T: Send + 'static>(
 #[cfg(all(unix, any(target_os = "macos", target_env = "gnu")))]
 fn ssm_cleanup_lifecycle(cx: &mut TestAppContext, scenario: SsmCleanupScenario) {
     use std::os::unix::fs::PermissionsExt;
-    struct ThreadedBlocking;
-    impl ThreadedBlocking {
-        fn new() -> Self {
-            THREADED_BLOCKING.set(true);
-            Self
-        }
-    }
-    impl Drop for ThreadedBlocking {
-        fn drop(&mut self) {
-            THREADED_BLOCKING.set(false);
-        }
-    }
     // Left alone, CI's live job would open a real connection from `PG*`
     // before the fake tools are in place.
     crate::IGNORE_ENVIRONMENT.set(true);
@@ -33838,6 +48897,69 @@ fn ssm_cleanup_reopens_from_the_keyboard_during_row_import(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+fn the_export_status_shows_while_exporting_and_a_click_cancels_it(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_input("SELECT 1");
+        cx.simulate_keystrokes("secondary-enter");
+        settle(cx);
+        let progress = std::sync::Arc::new(crate::session::ExportProgress::default());
+        progress
+            .rows
+            .store(12_345, std::sync::atomic::Ordering::Relaxed);
+        workspace.update(cx, |workspace, cx| {
+            let session = &mut workspace.profile_mut().unwrap().session;
+            session.notice = Some("An earlier notice".into());
+            session.exporting = Some(crate::session::Exporting {
+                file: "out.json".into(),
+                format: crate::export::ExportFormat::Json,
+                started: std::time::Instant::now(),
+                progress: progress.clone(),
+            });
+            cx.notify();
+        });
+        settle(cx);
+        let line = cx
+            .debug_bounds("status-notice")
+            .expect("the running export takes the notice line");
+        let status = cx
+            .debug_bounds("export-status")
+            .expect("the notice line shows the running export");
+        assert!(
+            line.contains(&status.origin) && line.contains(&status.bottom_right()),
+            "the export status {status:?} sits on the notice line {line:?}"
+        );
+        assert!(
+            status.origin.x > line.center().x,
+            "the export status {status:?} sits at the right end, above the Export buttons"
+        );
+        let bar = cx.debug_bounds("status-bar").expect("the bar is drawn");
+        assert!(
+            !bar.contains(&status.origin),
+            "the export status left the status bar"
+        );
+        click_selector(cx, "cancel-export");
+        assert!(
+            progress
+                .cancelled
+                .load(std::sync::atomic::Ordering::Relaxed),
+            "the click cancels the export"
+        );
+        workspace.update(cx, |workspace, cx| {
+            workspace.profile_mut().unwrap().session.exporting = None;
+            cx.notify();
+        });
+        settle(cx);
+        assert!(cx.debug_bounds("export-status").is_none());
+        assert!(
+            cx.debug_bounds("status-notice").is_some(),
+            "the earlier notice shows again once the export ends"
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn the_titlebar_waits_on_a_dialog_while_the_cleanup_notice_does_not(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite_holding(cx, "create table birds (name text);");
@@ -33866,6 +48988,95 @@ fn the_titlebar_waits_on_a_dialog_while_the_cleanup_notice_does_not(cx: &mut Tes
         click_selector(cx, "cleanup-dismiss-0");
         workspace.read_with(cx, |w, _| assert!(w.cleanup.records()[0].dismissed));
         assert_eq!(front_dialog(&workspace, cx), Some("import-rows"));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_cancelled_export_of_every_row_leaves_no_file(cx: &mut TestAppContext) {
+    // The export has to run beside the test to be cancelled part way, rather
+    // than as one blocking task that holds the test's own thread to its end.
+    let _threaded = ThreadedBlocking::new();
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        // A directory of its own, so whatever the writer staged beside the
+        // file is all that could be left in it.
+        let directory = store::dbdelve_directory()
+            .expect("the test home has a data directory")
+            .join("cancelled-export");
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("cancelled.csv");
+        workspace.update(cx, |workspace, cx| {
+            let (id, generation) = {
+                let profile = workspace.profile().unwrap();
+                (profile.id.clone(), profile.generation)
+            };
+            // Far more rows than the test would wait for.
+            let refetch = crate::session::Refetch {
+                sql: "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n \
+                      WHERE x < 500000000) SELECT x FROM n"
+                    .into(),
+                generated: false,
+                binding: None,
+            };
+            workspace.start_export(
+                &id,
+                generation,
+                crate::export::ExportFormat::Csv,
+                refetch,
+                crate::export::InsertTarget::default(),
+                path.clone(),
+                cx,
+            );
+            assert!(
+                workspace.profile().unwrap().session.exporting.is_some(),
+                "the export started"
+            );
+        });
+        // Cancelled only once the writer has staged its hidden file, so there
+        // is something for the cancel to clean up.
+        let staged = |directory: &std::path::Path| {
+            std::fs::read_dir(directory).unwrap().any(|entry| {
+                entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".partial")
+            })
+        };
+        // Polled on the disk alone: the executor has no moment to settle while
+        // the export feeds its writer, until it is cancelled.
+        cx.executor().allow_parking();
+        for _ in 0..500 {
+            if staged(&directory) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(staged(&directory), "the writer never staged a file");
+        workspace.update(cx, |workspace, cx| workspace.cancel_export(cx));
+        for _ in 0..500 {
+            settle(cx);
+            if workspace.read_with(cx, |workspace, _| {
+                workspace.profile().unwrap().session.exporting.is_none()
+            }) {
+                break;
+            }
+        }
+        workspace.read_with(cx, |workspace, _| {
+            let session = &workspace.profile().unwrap().session;
+            assert!(session.exporting.is_none());
+            let notice = session.notice.as_deref().unwrap_or_default();
+            assert!(
+                notice.contains("The export was cancelled. Nothing was written to"),
+                "the notice was {notice:?}"
+            );
+        });
+        let left: Vec<_> = std::fs::read_dir(&directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert!(left.is_empty(), "the export left {left:?} behind");
         quit(workspace, cx);
     });
 }
@@ -33954,7 +49165,8 @@ fn ssm_cleanup_delivery_survives_originating_workspace_release(cx: &mut TestAppC
     store::tests::with_home(|| {
         let (workspace, cx) = launch(cx);
         let attempt = crate::db::ConnectAttempt::default();
-        let other = cx.update(|window, cx| cx.new(|cx| Workspace::new(Vec::new(), window, cx)));
+        let other =
+            cx.update(|window, cx| cx.new(|cx| Workspace::new(Vec::new(), Vec::new(), window, cx)));
         let weak = other.downgrade();
         other.update(cx, |w, cx| w.observe_ssm_cleanup(&attempt, cx));
         drop(other);
@@ -34288,6 +49500,443 @@ fn ssm_cleanup_stale_dismiss_does_not_hide_the_next_record(cx: &mut TestAppConte
         );
         assert!(manager.records()[0].dismissed);
         assert!(!manager.records()[1].dismissed);
+        quit(workspace, cx);
+    });
+}
+
+/// The keys the folder-tree tests put in a Redis preview.
+const KEY_TREE_KEYS: [(&str, &str); 3] = [
+    ("app:db:one", "string"),
+    ("app:db:two", "string"),
+    ("app:cache:x", "string"),
+];
+
+/// `KEY_TREE_KEYS` as Redis answers `SCAN`: the key, its type, its TTL, a value.
+fn key_tree_result() -> crate::db::QueryResult {
+    let column = |name: &str| crate::db::Column {
+        name: name.into(),
+        data_type: Some("text".into()),
+    };
+    crate::db::QueryResult {
+        columns: vec![
+            column("key"),
+            column("type"),
+            column("ttl"),
+            column("value"),
+        ],
+        rows: crate::db::rows(
+            KEY_TREE_KEYS
+                .iter()
+                .map(|(key, kind)| {
+                    vec![
+                        Some((*key).to_string()),
+                        Some((*kind).to_string()),
+                        Some("-1".to_string()),
+                        Some("value".to_string()),
+                    ]
+                })
+                .collect(),
+        ),
+        ..Default::default()
+    }
+}
+
+/// A relation tab of `name` whose grid holds `key_tree_result`, put behind the
+/// editor and made active, its tree enabled and synced. No statement is run.
+fn key_tree_tab(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut gpui::Context<Workspace>,
+    name: &str,
+    result: crate::db::QueryResult,
+) -> u64 {
+    let rows = result.rows.len();
+    let results = crate::result_grid::new_grid(window, cx);
+    results.update(cx, |table, _| {
+        *table.delegate_mut() =
+            crate::result_grid::ResultGrid::new(result, crate::sql::Mode::ReadOnly);
+    });
+    let profile = workspace.profile_mut().expect("a connection is in front");
+    let id = profile.session.next_object_id;
+    profile.session.next_object_id += 1;
+    profile.session.objects.push(crate::session::ObjectTab {
+        id,
+        database: None,
+        schema: "0".into(),
+        name: name.into(),
+        kind: None,
+        body: ObjectBody::Relation {
+            structure: crate::session::StructureState::Loading,
+            results,
+            query: QueryState::Complete {
+                rows,
+                bytes: 0,
+                elapsed: std::time::Duration::ZERO,
+                rows_affected: None,
+                messages: Vec::new(),
+            },
+            sort: Vec::new(),
+            sorting: crate::session::Sorting::Client(Vec::new()),
+            edit_mode: crate::session::EditMode::default(),
+            filter: String::new(),
+            filters: Vec::new(),
+            next_join: crate::filter::Conjunction::default(),
+            limit: None,
+            offset: 0,
+            stale: false,
+            hydrated: true,
+            row_panel_folded: false,
+            row_panel_editing: false,
+            row_panel_filter: Default::default(),
+            row_panel_split: cx.new(|_| gpui_component::resizable::ResizableState::default()),
+            result_views: Default::default(),
+            count: crate::session::RowCount::Unasked,
+            sent_from: None,
+            key_tree: crate::key_tree::KeyTreeState::new(
+                crate::key_tree::DEFAULT_DELIMITER.to_string(),
+            ),
+            key_tree_focus: cx.focus_handle(),
+            key_delimiter_input: None,
+        },
+        export_format: Default::default(),
+    });
+    profile.session.active = Tab::Object(id);
+    workspace.toggle_key_tree(true, window, cx);
+    id
+}
+
+/// The relation tab `id` of `workspace`, which is in front.
+fn key_tree_relation(workspace: &Workspace, id: u64) -> &ObjectBody {
+    &workspace
+        .profile()
+        .and_then(|profile| profile.session.objects.iter().find(|tab| tab.id == id))
+        .expect("the relation tab is open")
+        .body
+}
+
+/// The tree of tab `id`: its visible labels, where its ring is, and its grid.
+fn key_tree_state(
+    workspace: &Workspace,
+    id: u64,
+) -> (
+    Vec<String>,
+    Option<usize>,
+    Entity<gpui_component::table::TableState<crate::result_grid::ResultGrid>>,
+) {
+    let ObjectBody::Relation {
+        key_tree, results, ..
+    } = key_tree_relation(workspace, id)
+    else {
+        panic!("the tab is a relation");
+    };
+    let tree = key_tree.tree.as_ref().expect("the tree is built");
+    let labels = key_tree
+        .visible
+        .iter()
+        .map(
+            |row| match tree.node(row.node_index).expect("a visible node") {
+                crate::key_tree::KeyNode::Folder { segment, .. }
+                | crate::key_tree::KeyNode::Key { segment, .. } => segment.clone(),
+            },
+        )
+        .collect();
+    (labels, key_tree.cursor, results.clone())
+}
+
+/// A Redis profile in front with one key-tree tab, its list focused so keys
+/// reach the tree. Redis needs no server: the rows are the test's own.
+fn launch_key_tree(cx: &mut TestAppContext) -> (Entity<Workspace>, &mut VisualTestContext, u64) {
+    // This fixture brings its own Redis profile. CI's live job exports `PG*`,
+    // and a connection from those would otherwise be put in front of it and
+    // take the tab, which is on a connection with no key tree at all.
+    crate::IGNORE_ENVIRONMENT.set(true);
+    let (workspace, cx) = launch_with_profiles(
+        cx,
+        "[[profiles]]\nid = \"cache\"\nname = \"Cache\"\nhost = \"127.0.0.1\"\nport = 1\n\
+         database = \"0\"\nuser = \"\"\nengine = \"redis\"\n",
+    );
+    let id = workspace.update_in(cx, |workspace, window, cx| {
+        let id = key_tree_tab(workspace, window, cx, "keys", key_tree_result());
+        cx.notify();
+        id
+    });
+    settle(cx);
+    workspace.update_in(cx, |workspace, window, cx| {
+        let ObjectBody::Relation { key_tree_focus, .. } = key_tree_relation(workspace, id) else {
+            panic!("the tab is a relation");
+        };
+        key_tree_focus.focus(window, cx);
+    });
+    settle(cx);
+    (workspace, cx, id)
+}
+
+#[gpui::test]
+fn the_key_tree_arrows_step_the_ring_and_select_keys(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx, id) = launch_key_tree(cx);
+        let state =
+            |cx: &mut VisualTestContext| workspace.read_with(cx, |w, _| key_tree_state(w, id));
+        let selected = |cx: &mut VisualTestContext| {
+            let (_, _, grid) = state(cx);
+            grid.read_with(cx, |table, _| table.delegate().selected_row())
+        };
+        // Nothing is reached until an arrow moves the ring.
+        assert_eq!(state(cx).0, vec!["app"]);
+        assert_eq!(state(cx).1, None);
+        assert_eq!(selected(cx), None);
+        // The Table/JSON switch is about the grid Tree mode replaces, so it is
+        // not offered over the list.
+        assert!(
+            !workspace.read_with(cx, |workspace, cx| workspace
+                .profile()
+                .expect("a connection is in front")
+                .session
+                .offers_result_views(cx)),
+            "Tree offers no Table/JSON switch"
+        );
+
+        cx.simulate_keystrokes("down");
+        settle(cx);
+        assert_eq!(state(cx).1, Some(0), "the ring is on the folder");
+        assert_eq!(selected(cx), None, "a folder selects no row");
+
+        // Right opens the folder, in Tree, without going back to Flat.
+        cx.simulate_keystrokes("right");
+        settle(cx);
+        assert_eq!(state(cx).0, vec!["app", "cache", "db"]);
+
+        cx.simulate_keystrokes("down");
+        settle(cx);
+        cx.simulate_keystrokes("right");
+        settle(cx);
+        assert_eq!(state(cx).0, vec!["app", "cache", "x", "db"]);
+
+        cx.simulate_keystrokes("down");
+        settle(cx);
+        assert_eq!(state(cx).1, Some(2), "the ring is on the key");
+        assert_eq!(selected(cx), Some(2), "the key is selected in the grid");
+        assert!(
+            workspace.read_with(cx, |workspace, _| workspace.row_panel.on_screen.get()),
+            "the inspector shows the key the ring is on"
+        );
+
+        // Back up to the folder: it names no row, so the key is no longer
+        // selected either, and the inspector cannot keep showing one the ring
+        // has left.
+        cx.simulate_keystrokes("up");
+        settle(cx);
+        assert_eq!(
+            state(cx).1,
+            Some(1),
+            "the ring is on the folder above the key"
+        );
+        assert_eq!(selected(cx), None, "a folder selects no row");
+        cx.simulate_keystrokes("down");
+        settle(cx);
+        assert_eq!(state(cx).1, Some(2));
+        assert_eq!(selected(cx), Some(2), "the key is selected again");
+
+        // Flat and back to Tree: the ring is dropped so it follows the grid's
+        // selection (row 2, left by the tree) rather than a stale position.
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.toggle_key_tree(false, window, cx)
+        });
+        settle(cx);
+        assert!(
+            workspace.read_with(cx, |workspace, cx| workspace
+                .profile()
+                .expect("a connection is in front")
+                .session
+                .offers_result_views(cx)),
+            "Flat offers the grid's Table/JSON switch again"
+        );
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.toggle_key_tree(true, window, cx)
+        });
+        settle(cx);
+        assert_eq!(state(cx).1, None, "the ring follows the grid again");
+        assert_eq!(selected(cx), Some(2), "the selection is kept");
+        cx.simulate_keystrokes("down");
+        settle(cx);
+        assert_eq!(state(cx).1, Some(3), "the first arrow starts from the key");
+        cx.simulate_keystrokes("up");
+        settle(cx);
+        assert_eq!(state(cx).1, Some(2));
+
+        // A result the tree was not rebuilt from names other rows: the arrow
+        // does nothing rather than selecting by an index that moved.
+        let (_, _, grid) = state(cx);
+        grid.update(cx, |grid, _| {
+            *grid.delegate_mut() =
+                crate::result_grid::ResultGrid::new(key_tree_result(), crate::sql::Mode::ReadOnly);
+        });
+        settle(cx);
+        cx.simulate_keystrokes("down");
+        settle(cx);
+        assert_eq!(state(cx).1, Some(2), "the obsolete tree is not stepped");
+        assert_eq!(selected(cx), None, "nor does it select a row");
+
+        quit(workspace, cx);
+    });
+}
+
+/// `count` keys under ten roots, so their tree is taller than the list.
+fn many_key_tree_keys(count: usize) -> Vec<(String, String)> {
+    (0..count)
+        .map(|i| (format!("ns{}:{i}", i % 10), "string".to_string()))
+        .collect()
+}
+
+/// A Redis preview of `keys`: the key, its type, its TTL, a value.
+fn key_tree_result_of(keys: &[(String, String)]) -> crate::db::QueryResult {
+    let column = |name: &str| crate::db::Column {
+        name: name.into(),
+        data_type: Some("text".into()),
+    };
+    crate::db::QueryResult {
+        columns: vec![
+            column("key"),
+            column("type"),
+            column("ttl"),
+            column("value"),
+        ],
+        rows: crate::db::rows(
+            keys.iter()
+                .map(|(key, kind)| {
+                    vec![
+                        Some(key.clone()),
+                        Some(kind.clone()),
+                        Some("-1".to_string()),
+                        Some("value".to_string()),
+                    ]
+                })
+                .collect(),
+        ),
+        ..Default::default()
+    }
+}
+
+/// Replace tab `id`'s rows with `result`, open every root folder, and rebuild
+/// its tree, so the list is long enough to scroll.
+fn fill_scrolling_tree(
+    workspace: &mut Workspace,
+    cx: &mut gpui::Context<Workspace>,
+    id: u64,
+    result: crate::db::QueryResult,
+) {
+    let ObjectBody::Relation { results, .. } = &mut workspace
+        .profile_mut()
+        .expect("a connection is in front")
+        .session
+        .objects
+        .iter_mut()
+        .find(|tab| tab.id == id)
+        .expect("the tab is open")
+        .body
+    else {
+        panic!("a relation");
+    };
+    results.update(cx, |table, _| {
+        *table.delegate_mut() =
+            crate::result_grid::ResultGrid::new(result, crate::sql::Mode::ReadOnly);
+    });
+    // Built for the new rows first, then the roots it names are opened, since
+    // the previous tree's folders say nothing about these.
+    workspace.sync_key_tree(id, cx);
+    let ObjectBody::Relation { key_tree, .. } = &mut workspace
+        .profile_mut()
+        .unwrap()
+        .session
+        .objects
+        .iter_mut()
+        .find(|tab| tab.id == id)
+        .unwrap()
+        .body
+    else {
+        panic!("a relation");
+    };
+    let roots: Vec<String> = match key_tree.tree.as_ref().and_then(|tree| tree.node(0)) {
+        Some(crate::key_tree::KeyNode::Folder { children, .. }) => {
+            let tree = key_tree.tree.as_ref().unwrap();
+            children
+                .iter()
+                .filter_map(|child| match tree.node(*child)? {
+                    crate::key_tree::KeyNode::Folder { prefix, .. } => Some(prefix.clone()),
+                    crate::key_tree::KeyNode::Key { .. } => None,
+                })
+                .collect()
+        }
+        _ => Vec::new(),
+    };
+    for prefix in roots {
+        key_tree.toggle_folder(&prefix);
+    }
+}
+
+#[gpui::test]
+fn each_key_tree_tab_keeps_its_own_scroll(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx, first) = launch_key_tree(cx);
+        workspace.update(cx, |workspace, cx| {
+            fill_scrolling_tree(
+                workspace,
+                cx,
+                first,
+                key_tree_result_of(&many_key_tree_keys(300)),
+            );
+        });
+        let second = workspace.update_in(cx, |workspace, window, cx| {
+            let id = key_tree_tab(
+                workspace,
+                window,
+                cx,
+                "keys2",
+                key_tree_result_of(&many_key_tree_keys(300)),
+            );
+            fill_scrolling_tree(
+                workspace,
+                cx,
+                id,
+                key_tree_result_of(&many_key_tree_keys(300)),
+            );
+            cx.notify();
+            id
+        });
+        settle(cx);
+        assert!(workspace.read_with(cx, |workspace, _| {
+            let (labels, ..) = key_tree_state(workspace, first);
+            labels.len() > 20
+        }));
+
+        use gpui_component::scroll::ScrollbarHandle as _;
+        let handle = |workspace: &Workspace, id: u64| {
+            let ObjectBody::Relation { key_tree, .. } = key_tree_relation(workspace, id) else {
+                panic!("a relation");
+            };
+            key_tree.scroll.clone()
+        };
+        // Each tab scrolled somewhere of its own.
+        let first_scroll = workspace.read_with(cx, |w, _| handle(w, first));
+        first_scroll.set_offset(gpui::point(gpui::px(0.0), gpui::px(-200.0)));
+        let second_scroll = workspace.read_with(cx, |w, _| handle(w, second));
+        second_scroll.set_offset(gpui::point(gpui::px(0.0), gpui::px(-50.0)));
+        settle(cx);
+
+        // Away to the other tab and back: each list found its own offset, so
+        // neither took the other's.
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.activate_tab(Tab::Object(second), window, cx);
+        });
+        settle(cx);
+        assert_eq!(first_scroll.offset().y, gpui::px(-200.0));
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.activate_tab(Tab::Object(first), window, cx);
+        });
+        settle(cx);
+        assert_eq!(first_scroll.offset().y, gpui::px(-200.0));
+        assert_eq!(second_scroll.offset().y, gpui::px(-50.0));
+
         quit(workspace, cx);
     });
 }

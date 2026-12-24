@@ -101,12 +101,12 @@ fn entries(directory: &Path) -> Result<Vec<PathBuf>, String> {
 /// connections: those still come in, and the report says why they have none.
 fn read_project_file(data_sources: &Path, credentials: &Path, report: &mut Report) {
     let credentials = match fs::read(credentials) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Value::Null,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Some(Value::Null),
         read => match read
             .map_err(|error| error.to_string())
             .and_then(|bytes| decrypt(&bytes))
         {
-            Ok(credentials) => credentials,
+            Ok(credentials) => Some(credentials),
             Err(_) => {
                 if !report
                     .notes
@@ -115,7 +115,7 @@ fn read_project_file(data_sources: &Path, credentials: &Path, report: &mut Repor
                 {
                     report.notes.push(UNREADABLE_CREDENTIALS.to_string());
                 }
-                Value::Null
+                None
             }
         },
     };
@@ -125,7 +125,7 @@ fn read_project_file(data_sources: &Path, credentials: &Path, report: &mut Repor
             serde_json::from_slice::<Value>(&bytes).map_err(|error| error.to_string())
         });
     match document {
-        Ok(document) => read_connections(&document, &credentials, report),
+        Ok(document) => read_connections(&document, credentials.as_ref(), report),
         Err(error) => report.skipped.push(Skipped {
             name: data_sources.display().to_string(),
             reason: format!("could not be read: {error}"),
@@ -147,13 +147,21 @@ fn decrypt(bytes: &[u8]) -> Result<Value, String> {
     serde_json::from_slice(plaintext).map_err(|error| error.to_string())
 }
 
-fn read_connections(document: &Value, credentials: &Value, report: &mut Report) {
+/// `credentials` is `None` when the file that holds them could not be read.
+fn read_connections(document: &Value, credentials: Option<&Value>, report: &mut Report) {
     let Some(connections) = document.get("connections").and_then(Value::as_object) else {
         return;
     };
     for (id, connection) in connections {
         let name = text(connection.get("name")).unwrap_or_else(|| id.clone());
-        match import(name.clone(), connection, credentials.get(id)) {
+        let login = credentials.and_then(|credentials| credentials.get(id));
+        match import(name.clone(), connection, login) {
+            Ok(imported) if credentials.is_none() && imported.config.signs_with_aws() => {
+                report.skipped.push(Skipped {
+                    name,
+                    reason: super::UNREAD_AWS_LOGIN.into(),
+                });
+            }
             Ok(imported) => report.imported.push(imported),
             Err(reason) => report.skipped.push(Skipped { name, reason }),
         }
@@ -408,6 +416,7 @@ fn ssh(handler: &Value, login: Option<&Value>, notes: &mut Vec<String>) -> Optio
         identity_file,
         run_as: None,
         passphrase: String::new(),
+        password: String::new(),
     })
 }
 
@@ -707,6 +716,23 @@ mod tests {
     }
 
     #[test]
+    fn an_aws_connection_is_skipped_when_the_credentials_could_not_be_read() {
+        let url = json!({
+            "url": "mongodb+srv://cluster.example.net/?authMechanism=MONGODB-AWS",
+            "configurationType": "URL",
+        });
+        let document = json!({ "connections": { "a": connection("mongodb", "mongo", url) } });
+        let read = |credentials: Option<&Value>| {
+            let mut report = Report::default();
+            read_connections(&document, credentials, &mut report);
+            (report.imported.len(), report.skipped.len())
+        };
+        // No credentials file is a login that has none.
+        assert_eq!(read(Some(&Value::Null)), (1, 0));
+        assert_eq!(read(None), (0, 1));
+    }
+
+    #[test]
     fn a_mongodb_url_connection_reads_srv_and_options_and_takes_the_login_from_credentials() {
         let url = json!({
             "url": "mongodb+srv://cluster0.example.mongodb.net/app?authSource=admin&tls=true",
@@ -972,6 +998,7 @@ mod tests {
                     identity_file: Some("~/.ssh/id_ed25519".into()),
                     run_as: None,
                     passphrase: String::new(),
+                    password: String::new(),
                 }),
                 vec![]
             )
@@ -986,6 +1013,7 @@ mod tests {
                     identity_file: None,
                     run_as: None,
                     passphrase: String::new(),
+                    password: String::new(),
                 }),
                 vec![]
             )
