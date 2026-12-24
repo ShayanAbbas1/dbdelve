@@ -453,7 +453,7 @@ pub struct ResultGrid {
     sortable: bool,
     /// Where each row held sat in the result the server sent, for a sort in
     /// memory to break ties by and to return to when its last key is clicked
-    /// away. Empty until the first such sort, which is every row where it was.
+    /// away. Empty means every row is where it was.
     fetched: Vec<usize>,
     /// The cell a keystroke acts on. dbdelve's, not the library's: gpui-component
     /// tracks a selected row *or* a selected column as mutually exclusive
@@ -672,14 +672,29 @@ impl SortValue<'_> {
             (Self::Number(a), Self::Number(b)) => a.total_cmp(b),
             // Case folded, so a column of names does not put every capital
             // ahead of every lowercase letter.
-            (Self::Text(a), Self::Text(b)) => a
-                .chars()
-                .flat_map(char::to_lowercase)
-                .cmp(b.chars().flat_map(char::to_lowercase)),
+            (Self::Text(a), Self::Text(b)) => text_order(a, b),
             (Self::Number(_), Self::Text(_)) => Ordering::Less,
             (Self::Text(_), Self::Number(_)) => Ordering::Greater,
         }
     }
+}
+
+/// Most comparisons stop in an ASCII prefix. At the first non-ASCII byte,
+/// compare both remaining strings as before: a lowercase mapping can expand
+/// to several characters or even match an ASCII letter (K and k).
+fn text_order(a: &str, b: &str) -> Ordering {
+    for (i, (x, y)) in a.bytes().zip(b.bytes()).enumerate() {
+        if !x.is_ascii() || !y.is_ascii() {
+            return a[i..]
+                .chars()
+                .flat_map(char::to_lowercase)
+                .cmp(b[i..].chars().flat_map(char::to_lowercase));
+        }
+        if !x.eq_ignore_ascii_case(&y) {
+            return x.to_ascii_lowercase().cmp(&y.to_ascii_lowercase());
+        }
+    }
+    a.len().cmp(&b.len())
 }
 
 /// One changed cell, held beside the fetched value rather than over it.
@@ -1058,6 +1073,7 @@ impl ResultGrid {
 
     /// The rows streamed in, for the finished result to be built around.
     pub fn take_rows(&mut self) -> Vec<db::Row> {
+        self.fetched.clear();
         std::mem::take(&mut Arc::make_mut(&mut self.result).rows)
     }
 
@@ -2443,30 +2459,48 @@ impl ResultGrid {
     /// small one, and a descending sort that opens on a screen of NULLs has
     /// buried what it was asked for.
     fn client_order(&self, keys: &[(usize, bool)]) -> Vec<usize> {
-        // Read once per row rather than once per comparison: parsing a number
-        // n log n times over is most of the cost of a sort.
-        let values: Vec<Vec<Option<SortValue<'_>>>> = (0..self.result.rows.len())
-            .map(|row| {
-                keys.iter()
-                    .map(|&(col, _)| self.sort_value(row, col))
-                    .collect()
+        let rows = self.result.rows.len();
+        if keys.is_empty() {
+            // Each row has a unique server position. Invert that permutation
+            // directly, including any rows appended since the last sort.
+            let mut order = vec![0; rows];
+            for row in 0..rows {
+                order[self.fetched_at(row)] = row;
+            }
+            return order;
+        }
+        // Parse numbers once per row. A buffer per key keeps the primary
+        // values together and avoids a heap allocation for every row.
+        let values: Vec<_> = keys
+            .iter()
+            .map(|&(col, ascending)| {
+                let column: Vec<_> = (0..rows).map(|row| self.sort_value(row, col)).collect();
+                (column, ascending)
             })
             .collect();
-        let mut order: Vec<usize> = (0..values.len()).collect();
+        let mut order: Vec<usize> = (0..rows).collect();
         order.sort_by(|&a, &b| {
-            keys.iter()
-                .zip(values[a].iter().zip(&values[b]))
-                .map(|(&(_, ascending), pair)| match pair {
+            values
+                .iter()
+                .map(|(column, ascending)| match (&column[a], &column[b]) {
                     (None, None) => Ordering::Equal,
                     (None, Some(_)) => Ordering::Greater,
                     (Some(_), None) => Ordering::Less,
-                    (Some(x), Some(y)) if ascending => x.order(y),
+                    (Some(x), Some(y)) if *ascending => x.order(y),
                     (Some(x), Some(y)) => y.order(x),
                 })
                 .find(|ordering| ordering.is_ne())
                 .unwrap_or_else(|| self.fetched_at(a).cmp(&self.fetched_at(b)))
         });
         order
+    }
+
+    pub fn rows_id(&self) -> u64 {
+        self.rows_id
+    }
+
+    pub(crate) fn fetched_revision(&self) -> (u64, u64) {
+        (self.rows_id, self.replaced)
     }
 
     /// Put the rows held here in `keys`' order. Nothing is fetched or run:
@@ -2478,21 +2512,38 @@ impl ResultGrid {
     /// ring, the row selection and an open input are
     /// dropped, as a sort the server runs drops them by replacing the grid:
     /// each names a position, and a different row is there now.
-    pub fn rows_id(&self) -> u64 {
-        self.rows_id
-    }
-
-    pub(crate) fn fetched_revision(&self) -> (u64, u64) {
-        (self.rows_id, self.replaced)
-    }
-
     pub fn sort_in_memory(&mut self, keys: Vec<(usize, bool)>) {
-        let order = self.client_order(&keys);
+        // A view in client mode also comes here on every fresh result with
+        // no keys selected. Leave those rows shared with the JSON view.
+        if self.result.rows.len() > 1 && (!keys.is_empty() || !self.fetched.is_empty()) {
+            self.reorder_rows(&keys);
+        }
+        self.active = None;
+        self.editing = None;
+        self.pointer_row = None;
+        self.clear_row_selection();
+        self.rows_id = next_rows_id();
+        self.sort = keys;
+        // A sort in memory asks nothing of the statement, so every header
+        // takes a click.
+        self.sortable = true;
+    }
+
+    fn reorder_rows(&mut self, keys: &[(usize, bool)]) {
+        let order = self.client_order(keys);
+        if keys.is_empty() {
+            self.fetched = Vec::new();
+        }
+        if order.iter().copied().eq(0..order.len()) {
+            return;
+        }
         let mut moved_to = vec![0; order.len()];
         for (to, &from) in order.iter().enumerate() {
             moved_to[from] = to;
         }
-        self.fetched = order.iter().map(|&row| self.fetched_at(row)).collect();
+        if !keys.is_empty() {
+            self.fetched = order.iter().map(|&row| self.fetched_at(row)).collect();
+        }
         let result = Arc::make_mut(&mut self.result);
         reorder(&mut result.rows, &order);
         // All or none, as a snapshot restores them.
@@ -2518,15 +2569,6 @@ impl ResultGrid {
         if let Some((row, _, _)) = &mut self.closed_input {
             *row = moved(*row);
         }
-        self.active = None;
-        self.editing = None;
-        self.pointer_row = None;
-        self.clear_row_selection();
-        self.rows_id = next_rows_id();
-        self.sort = keys;
-        // A sort in memory asks nothing of the statement, so every header
-        // takes a click.
-        self.sortable = true;
     }
 }
 
@@ -6797,6 +6839,64 @@ mod tests {
         let grid = typed_column(Some("int4"), &[None, Some("2"), Some("1")]);
         assert_eq!(sorted(&grid, &[(0, true)]), [Some("1"), Some("2"), None]);
         assert_eq!(sorted(&grid, &[(0, false)]), [Some("2"), Some("1"), None]);
+    }
+
+    #[test]
+    fn text_order_matches_unicode_lowercase_across_an_ascii_prefix() {
+        let values = [
+            "",
+            "A",
+            "a",
+            "Ab",
+            "a_",
+            "aK",
+            "AK",
+            "aİ",
+            "Ai\u{307}",
+            "ΣΣ",
+            "Σς",
+            "東京",
+            "🦀",
+        ];
+        for a in values {
+            for b in values {
+                let expected = a
+                    .chars()
+                    .flat_map(char::to_lowercase)
+                    .cmp(b.chars().flat_map(char::to_lowercase));
+                assert_eq!(text_order(a, b), expected, "{a:?} vs {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_in_memory_sort_that_moves_nothing_keeps_the_shared_result() {
+        let mut grid = four_row_grid();
+        let result = grid.shared_result();
+        grid.sort_in_memory(Vec::new());
+        assert!(Arc::ptr_eq(&result, &grid.shared_result()));
+        grid.set_active(2, 0);
+        grid.sort_in_memory(vec![(0, true)]);
+        assert!(Arc::ptr_eq(&result, &grid.shared_result()));
+        assert_eq!(grid.active(), None);
+        assert_eq!(grid.sort(), &[(0, true)]);
+    }
+
+    #[test]
+    fn clearing_a_client_sort_restores_streamed_rows_after_a_sorted_prefix() {
+        let mut grid = four_row_grid();
+        grid.sort_in_memory(vec![(0, false)]);
+        grid.append_rows(rows(vec![vec![Some("4".into())]]));
+        grid.sort_in_memory(Vec::new());
+        assert_eq!(
+            column_values(&grid, 0),
+            [Some("0"), Some("1"), Some("2"), Some("3"), Some("4")]
+        );
+        grid.sort_in_memory(vec![(0, false)]);
+        let _ = grid.take_rows();
+        grid.append_rows(rows(vec![vec![Some("5".into())]]));
+        grid.sort_in_memory(Vec::new());
+        assert_eq!(column_values(&grid, 0), [Some("5")]);
     }
 
     #[test]
