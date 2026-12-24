@@ -142,7 +142,7 @@ turso_core = "=0.8.2"
 # Keychain the Postgres path reads. That divergence is deliberate and recorded
 # in the multi-engine spec, section 4.3: it fails loudly rather than quietly
 # accepting less than the sslmode asked for.
-mysql = { version = "28", default-features = false, features = [
+mysql = { version = "28.0.3", default-features = false, features = [
     "minimal-rust",
     "buffer-pool",
     "rustls-tls-ring",
