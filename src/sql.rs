@@ -5579,6 +5579,7 @@ pub(crate) fn name_at(
     let parsed = SqlParser::parse_sql(dialect.as_ref(), statement).ok()?;
     let mut visitor = RelationAt {
         at,
+        postgres: engine.spec().sql.parser_dialect == ParserDialect::PostgreSql,
         aliases: Vec::new(),
     };
     let name = parsed.visit(&mut visitor).break_value()??;
@@ -5605,10 +5606,19 @@ pub(crate) fn name_at(
 
 struct RelationAt {
     at: Location,
-    aliases: Vec<String>,
+    postgres: bool,
+    aliases: Vec<(String, Location)>,
 }
 
 impl RelationAt {
+    fn identifier(&self, ident: &sqlparser::ast::Ident) -> String {
+        if self.postgres && ident.quote_style.is_some() {
+            ident.value.clone()
+        } else {
+            ident.value.to_ascii_lowercase()
+        }
+    }
+
     fn covers(&self, name: &ObjectName) -> bool {
         use sqlparser::ast::Spanned;
         let span = name.span();
@@ -5635,11 +5645,17 @@ impl Visitor for RelationAt {
 
     fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<Self::Break> {
         if let Some(with) = &query.with {
-            self.aliases.extend(
-                with.cte_tables
-                    .iter()
-                    .map(|cte| cte.alias.name.value.clone()),
-            );
+            for cte in &with.cte_tables {
+                // PostgreSQL's non-recursive WITH exposes an alias only to
+                // later definitions and the body. RECURSIVE exposes them all.
+                let visible = if self.postgres && !with.recursive {
+                    cte.closing_paren_token.0.span.end
+                } else {
+                    Location::new(0, 0)
+                };
+                self.aliases
+                    .push((self.identifier(&cte.alias.name), visible));
+            }
         }
         ControlFlow::Continue(())
     }
@@ -5656,13 +5672,15 @@ impl Visitor for RelationAt {
         if !self.covers(name) {
             return ControlFlow::Continue(());
         }
-        if let [ObjectNamePart::Identifier(ident)] = name.0.as_slice()
-            && self
+        if let [ObjectNamePart::Identifier(ident)] = name.0.as_slice() {
+            let key = self.identifier(ident);
+            if self
                 .aliases
                 .iter()
-                .any(|alias| alias.eq_ignore_ascii_case(&ident.value))
-        {
-            return ControlFlow::Break(None);
+                .any(|(alias, visible)| *visible <= self.at && *alias == key)
+            {
+                return ControlFlow::Break(None);
+            }
         }
         ControlFlow::Break(Some(name.clone()))
     }
@@ -16115,6 +16133,34 @@ mod tests {
             .map(|part| (part.value, part.quoted))
             .collect();
         Some((sql[range].to_string(), parts))
+    }
+
+    #[test]
+    fn postgres_relation_links_honor_cte_scope_and_quoted_case() {
+        let linked = |sql| name_at_caret(Engine::Postgres, sql).is_some();
+        assert!(linked(
+            "WITH birds AS (SELECT * FROM bir|ds) SELECT * FROM birds"
+        ));
+        assert!(!linked(
+            "WITH birds AS (SELECT * FROM birds) SELECT * FROM bir|ds"
+        ));
+        assert!(!linked(
+            "WITH RECURSIVE birds AS (SELECT * FROM bir|ds) SELECT * FROM birds"
+        ));
+        assert!(!linked(
+            "WITH birds AS (SELECT 1), b AS (SELECT * FROM bir|ds) SELECT * FROM b"
+        ));
+        assert!(linked(
+            "WITH b AS (SELECT * FROM bir|ds), birds AS (SELECT 1) SELECT * FROM b"
+        ));
+        assert!(linked(r#"WITH "Birds" AS (SELECT 1) SELECT * FROM bir|ds"#));
+        assert!(!linked(
+            r#"WITH "Birds" AS (SELECT 1) SELECT * FROM "Bir|ds""#
+        ));
+        assert!(!linked(
+            r#"WITH BIRDS AS (SELECT 1) SELECT * FROM "bir|ds""#
+        ));
+        assert!(linked(r#"WITH birds AS (SELECT 1) SELECT * FROM "Bir|ds""#));
     }
 
     #[test]

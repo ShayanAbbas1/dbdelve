@@ -1109,32 +1109,41 @@ impl DefinitionProvider for RelationLinks {
         _: &mut Window,
         cx: &mut App,
     ) -> Task<Result<Vec<LocationLink>>> {
-        let link = self.workspace.upgrade().and_then(|workspace| {
-            let workspace = workspace.read(cx);
-            let profile = workspace.profile()?;
-            let (catalog, binding) = workspace.linked_catalog(&self.profile)?;
-            let buffer = text.to_string();
-            let (range, parts) = sql::name_at(profile.config.engine(), &buffer, offset)?;
-            let schema_in = match binding {
-                Some(binding) if profile.config.target().catalog_lists_databases() => {
-                    Some(binding.database.clone())
-                }
-                Some(binding) => binding.schema.clone(),
-                None => profile.schema_in(),
-            };
-            let (schema, relation) = relation_named(catalog, &parts, schema_in.as_deref())?;
-            Some(LocationLink {
-                origin_selection_range: Some(lsp_types::Range {
-                    start: text.offset_to_position(range.start),
-                    end: text.offset_to_position(range.end),
-                }),
-                target_uri: relation_uri(&schema.name, &relation.name)?,
-                target_range: lsp_types::Range::default(),
-                target_selection_range: lsp_types::Range::default(),
-            })
-        });
+        let link = self
+            .workspace
+            .upgrade()
+            .and_then(|workspace| relation_link(workspace.read(cx), &self.profile, text, offset));
         Task::ready(Ok(link.into_iter().collect()))
     }
+}
+
+fn relation_link(
+    workspace: &Workspace,
+    id: &str,
+    text: &Rope,
+    offset: usize,
+) -> Option<LocationLink> {
+    let profile = workspace.profile()?;
+    let (catalog, binding) = workspace.linked_catalog(id)?;
+    let buffer = text.to_string();
+    let (range, parts) = sql::name_at(profile.config.engine(), &buffer, offset)?;
+    let schema_in = match binding {
+        Some(binding) if profile.config.target().catalog_lists_databases() => {
+            Some(binding.database.clone())
+        }
+        Some(binding) => binding.schema.clone(),
+        None => profile.schema_in(),
+    };
+    let (schema, relation) = relation_named(catalog, &parts, schema_in.as_deref())?;
+    Some(LocationLink {
+        origin_selection_range: Some(lsp_types::Range {
+            start: text.offset_to_position(range.start),
+            end: text.offset_to_position(range.end),
+        }),
+        target_uri: relation_uri(range, &schema.name, &relation.name)?,
+        target_range: lsp_types::Range::default(),
+        target_selection_range: lsp_types::Range::default(),
+    })
 }
 
 /// Opens the relation a [`RelationLinks`] link names, as the explorer opens
@@ -1146,15 +1155,33 @@ pub fn show_relation(
 ) -> ShowDocumentHandler {
     Rc::new(
         move |params: &ShowDocumentParams, window: &mut Window, cx: &mut App| {
-            let Some((schema, name)) = relation_of(&params.uri) else {
+            let Some((start, schema, name)) = relation_of(&params.uri) else {
                 return false;
             };
+            let uri = params.uri.clone();
             let (profile, workspace) = (profile.clone(), workspace.clone());
             // The editor is mid-update here, and opening a tab reads it.
             window.defer(cx, move |window, cx| {
                 workspace
                     .update(cx, |workspace, cx| {
-                        workspace.open_relation_named(&profile, query, &schema, &name, window, cx)
+                        // An edit may leave the editor's cached hover link in
+                        // place. Its full range and target must still agree.
+                        let current = workspace
+                            .profile()
+                            .and_then(|front| front.session.active_query_tab())
+                            .filter(|tab| tab.id == query)
+                            .and_then(|tab| {
+                                relation_link(
+                                    workspace,
+                                    &profile,
+                                    tab.editor.read(cx).text(),
+                                    start,
+                                )
+                            });
+                        if current.is_some_and(|link| link.target_uri == uri) {
+                            workspace
+                                .open_relation_named(&profile, query, &schema, &name, window, cx)
+                        }
                     })
                     .ok();
             });
@@ -1167,19 +1194,23 @@ pub fn show_relation(
 /// that any a server allows survives the URI's grammar.
 const RELATION_LINK: &str = "dbdelve:relation/";
 
-fn relation_uri(schema: &str, name: &str) -> Option<lsp_types::Uri> {
+fn relation_uri(range: Range<usize>, schema: &str, name: &str) -> Option<lsp_types::Uri> {
     let link = format!(
-        "{RELATION_LINK}{}/{}",
+        "{RELATION_LINK}{}/{}/{}/{}",
+        range.start,
+        range.end,
         hex::encode(schema),
         hex::encode(name)
     );
     link.parse().ok()
 }
 
-fn relation_of(uri: &lsp_types::Uri) -> Option<(String, String)> {
-    let (schema, name) = uri.as_str().strip_prefix(RELATION_LINK)?.split_once('/')?;
+fn relation_of(uri: &lsp_types::Uri) -> Option<(usize, String, String)> {
+    let (start, rest) = uri.as_str().strip_prefix(RELATION_LINK)?.split_once('/')?;
+    let (_, names) = rest.split_once('/')?;
+    let (schema, name) = names.split_once('/')?;
     let text = |encoded: &str| String::from_utf8(hex::decode(encoded).ok()?).ok();
-    Some((text(schema)?, text(name)?))
+    Some((start.parse().ok()?, text(schema)?, text(name)?))
 }
 
 /// The relation a dotted name names, as the catalog lists it: `schema.name`,
@@ -3043,10 +3074,10 @@ mod tests {
 
     #[test]
     fn a_relation_link_carries_any_name_back_whole() {
-        let uri = relation_uri("my schema", "a/b.c\"d").expect("a link is a valid URI");
+        let uri = relation_uri(3..18, "my schema", "a/b.c\"d").expect("a link is a valid URI");
         assert_eq!(
             relation_of(&uri),
-            Some(("my schema".to_string(), "a/b.c\"d".to_string()))
+            Some((3, "my schema".to_string(), "a/b.c\"d".to_string()))
         );
         let other = "https://example.com".parse().expect("a valid URI");
         assert_eq!(relation_of(&other), None);

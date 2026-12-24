@@ -1713,9 +1713,10 @@ one waiting on a column ignores whatever is typed into it.
   inside its database's loaded catalog. A bare name matches in any
   case and a quoted one exactly, and one listed in several schemas resolves to
   the session's schema (`Profile::schema_in`) or to nothing, never a guess.
-  Anything else is an ordinary click. The link carries the names hex-encoded
-  in a `dbdelve:relation/` URI, and the open is deferred, because the editor is
-  mid-update when its handler runs.
+  Anything else is an ordinary click. The link carries the byte range and
+  hex-encoded names in a `dbdelve:relation/` URI. The editor is mid-update
+  when its handler runs, so the deferred open resolves the range again to
+  reject a stale hover after an edit.
 
 ## Storage and platforms
 

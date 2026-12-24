@@ -2046,6 +2046,24 @@ fn a_secondary_click_on_a_relations_name_in_the_buffer_opens_it(cx: &mut TestApp
         let birds = over("birds", cx);
         cx.simulate_mouse_move(birds, None, secondary);
         settle(cx);
+        // The pointer stays over the same range after an edit.
+        cx.update(|window, cx| {
+            editor.update(cx, |editor, cx| {
+                editor.set_value("SELECT name FROM notes", window, cx)
+            });
+        });
+        settle(cx);
+        cx.simulate_click(birds, secondary);
+        settle(cx);
+        assert_eq!(front_relation(&workspace, cx), None);
+
+        cx.update(|window, cx| {
+            editor.update(cx, |editor, cx| editor.set_value(sql, window, cx));
+        });
+        settle(cx);
+        cx.simulate_mouse_move(column, None, secondary);
+        cx.simulate_mouse_move(birds, None, secondary);
+        settle(cx);
         cx.simulate_click(birds, secondary);
         settle(cx);
         assert_eq!(
