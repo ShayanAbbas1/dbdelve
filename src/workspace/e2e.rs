@@ -8370,29 +8370,32 @@ fn rebinding_a_chord_survives_a_changed_or_missing_release(cx: &mut TestAppConte
         cx.update(|window, _| window.activate_window());
         cx.simulate_keystrokes("secondary-,");
         settle(cx);
-        for lost_focus in [false, true] {
+        for (stroke, release) in [
+            ("ctrl-~", Some("ctrl-`")),
+            ("ctrl-+", Some("ctrl-=")),
+            ("ctrl-~", None),
+        ] {
             workspace.update_in(cx, |workspace, window, cx| {
-                workspace.apply_rebind("close_all_tabs", "ctrl-~ w".into(), cx);
+                workspace.apply_rebind("close_all_tabs", format!("{stroke} w"), cx);
                 workspace.start_rebind("close_all_tabs", window, cx);
             });
             settle(cx);
-            cx.simulate_keystrokes("ctrl-~");
-            if lost_focus {
+            cx.simulate_keystrokes(stroke);
+            if let Some(key) = release {
+                cx.simulate_event(gpui::KeyUpEvent {
+                    keystroke: gpui::Keystroke::parse(key).unwrap(),
+                });
+            } else {
                 cx.deactivate_window();
                 settle(cx);
                 cx.update(|window, _| window.activate_window());
                 settle(cx);
-            } else {
-                // Shift was released before grave.
-                cx.simulate_event(gpui::KeyUpEvent {
-                    keystroke: gpui::Keystroke::parse("ctrl-`").unwrap(),
-                });
             }
-            press(cx, "ctrl-~");
+            press(cx, stroke);
             workspace.read_with(cx, |workspace, _| {
                 assert_eq!(
                     workspace.settings.custom_keybindings["close_all_tabs"],
-                    "ctrl-~ ctrl-~"
+                    format!("{stroke} {stroke}")
                 );
             });
         }

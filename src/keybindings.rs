@@ -80,6 +80,24 @@ pub(crate) fn is_modifier(key: &str) -> bool {
     matches!(key, "shift" | "control" | "alt" | "platform" | "function")
 }
 
+/// XKB reports a translated symbol on key-up. GPUI omits the scan code,
+/// so also accept the shifted and plain symbols of the same US layout key.
+/// This comparison only ends repeat suppression. Bindings keep their symbols.
+pub(crate) fn released_prefix_key(held: &str, released: &str) -> bool {
+    if held == released {
+        return true;
+    }
+    let ([down], [up]) = (held.as_bytes(), released.as_bytes()) else {
+        return false;
+    };
+    const PLAIN: &[u8] = br#"`1234567890-=[]\;',./"#;
+    const SHIFT: &[u8] = br##"~!@#$%^&*()_+{}|:"<>?"##;
+    PLAIN
+        .iter()
+        .zip(SHIFT)
+        .any(|(a, b)| (down == a && up == b) || (down == b && up == a))
+}
+
 /// Whether GPUI can read `chord` back. `KeyBinding::new` panics on one it
 /// cannot, and the overrides come off disk -- a hand-edited `profiles.toml`
 /// gets its default back rather than a launch that dies on the keymap.

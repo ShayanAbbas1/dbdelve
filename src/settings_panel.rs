@@ -760,11 +760,7 @@ pub(crate) fn render_settings_panel(
                     // A press of ~ can therefore end with a release of grave.
                     if let Some(capture) = &mut workspace.rebinding
                         && let Some(held) = capture.held_key.as_deref()
-                        && (held == event.keystroke.key
-                            || matches!(
-                                (held, event.keystroke.key.as_str()),
-                                ("~", "`") | ("`", "~")
-                            ))
+                        && keybindings::released_prefix_key(held, &event.keystroke.key)
                     {
                         capture.held_key = None;
                     }
