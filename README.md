@@ -132,9 +132,11 @@ InterSystems IRIS, Microsoft Access and more. See
 
   ![The ER diagram of the public schema: accounts in focus, joined to orders by a one-to-many edge, the rest of the tables dimmed, and a minimap in the corner](assets/screenshots/diagram.png)
 
-- **See spatial data on a map.** A PostGIS `geometry` or `geography` value
-  draws on a map in the row panel, and the Map view draws a column's every
-  fetched row at once; click a shape to select its row. The street map under
+- **See spatial data on a map.** The row panel displays PostGIS `geometry`
+  and `geography` values and native Oracle `SDO_GEOMETRY` values. Oracle
+  supports points, straight lines, polygons and their multi-geometries.
+  Curves and measured geometries show a marker. Map view draws the fetched
+  rows of a column together. Click a shape to select its row. The street map under
   it loads from OpenStreetMap only after you allow it.
 
   ![The Map view of city_sightings: a grid of polygons from the block column drawn over a street map of southern Paris](assets/screenshots/map.png)

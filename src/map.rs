@@ -228,11 +228,11 @@ const POINT_SCALE: f64 = TILE_SIZE * (1u32 << 14) as f64;
 const MAX_LATITUDE: f64 = 85.051_128_779_806_59;
 
 impl Crs {
-    /// Geography is always degrees, and so is geometry in SRID 4326; any
+    /// Geography and WGS 84 (4326 or Oracle 8307) use degrees. Any
     /// other SRID is a plane. With none (the Postgres render leaves 4326 off,
     /// and other engines write none), degrees is a guess that holds while
     /// every coordinate fits on the globe.
-    // ponytail: every SRID but 4326 draws as a plane, so a geographic one
+    // ponytail: other known SRIDs draw as a plane, so a geographic one
     // (4269, 4258) gets no street map, and 3857, which is the street map's own
     // projection, gets none either. Asking `spatial_ref_sys` which SRIDs are
     // geographic, and drawing 3857 straight onto the tiles, is the upgrade.
@@ -242,6 +242,10 @@ impl Crs {
         }
         match geometry.srid {
             Some(4326) => return Self::LonLat,
+            // 8307 belongs to Oracle's catalog, not the EPSG namespace.
+            Some(8307) if data_type.eq_ignore_ascii_case("MDSYS.SDO_GEOMETRY") => {
+                return Self::LonLat;
+            }
             Some(srid) if srid != 0 => return Self::Planar,
             _ => {}
         }
@@ -983,6 +987,9 @@ mod tests {
         let far = "POINT (500000 4000000)";
         assert_eq!(detect("geography", far), Crs::LonLat);
         assert_eq!(detect("geometry", far), Crs::Planar);
+        let legacy = "SRID=8307;POINT (10 20)";
+        assert_eq!(detect("MDSYS.SDO_GEOMETRY", legacy), Crs::LonLat);
+        assert_eq!(detect("geometry", legacy), Crs::Planar);
         assert_eq!(detect("geometry", "POINT (-122.4 37.8)"), Crs::LonLat);
         assert_eq!(detect("geometry", "POINT (10 91)"), Crs::Planar);
     }
