@@ -71,9 +71,9 @@ use crate::{
     scroller::{SmoothScrollable, scroll_to, smooth, smooth_for, smooth_scoped},
     selectable::SelectableStyledText,
     session::{
-        Conflict, EditMode, Explained, FileBinding, ObjectBody, ObjectTab, Profile, ProfileState,
-        QueryState, QueryTab, ResultView, Said, Session, StructureState, Tab, insert_left_out,
-        query_label, result_pane_is_expanded,
+        Conflict, EditMode, Explained, FileBinding, ObjectBody, ObjectTab, OpenRoutine, Profile,
+        ProfileState, QueryState, QueryTab, ResultView, Said, Session, StructureState, Tab,
+        insert_left_out, query_label, result_pane_is_expanded,
     },
     sidebar::ViewMode,
     sql::Mode,
@@ -85,7 +85,7 @@ use crate::{
         group_thousands, icon_button, icon_label_button, key_hint, keycap_text, kind_color,
         object_icon, reconnect_button, row_icon, section_label,
     },
-    workspace::error_in_buffer,
+    workspace::{DdlText, error_in_buffer},
 };
 
 /// What the row panel needs that is not part of any one tab: whether it is
@@ -1625,7 +1625,11 @@ fn render_routine(
 ) -> AnyElement {
     let t = *theme(cx);
     let code = fonts(cx).editor.clone();
-    let ObjectBody::Routine(routine) = &tab.body else {
+    let ObjectBody::Routine(OpenRoutine {
+        routine,
+        definition,
+    }) = &tab.body
+    else {
         return div().into_any_element();
     };
     let kind = match routine.kind {
@@ -1634,7 +1638,21 @@ fn render_routine(
     };
 
     let workspace = cx.entity().downgrade();
-    let (name, definition) = (routine.name.clone(), routine.definition.clone());
+    let name = routine.name.clone();
+    let copied = match definition {
+        DdlText::Ready(text) => text.clone(),
+        DdlText::Loading | DdlText::Failed(_) => String::new(),
+    };
+    let shown = match definition {
+        DdlText::Loading => div()
+            .text_color(t.text_muted)
+            .child("Reading the definition…"),
+        DdlText::Failed(message) => div()
+            .debug_selector(|| "routine-failed".into())
+            .text_color(t.danger)
+            .child(message.clone()),
+        DdlText::Ready(text) => div().font_family(code).child(text.clone()),
+    };
 
     div()
         .size_full()
@@ -1675,12 +1693,12 @@ fn render_routine(
                         .child(
                             button("copy-routine", "Copy", Tone::Quiet, Control::Compact, t)
                                 .debug_selector(|| "copy-routine".into())
-                                .disabled(definition.is_empty())
+                                .disabled(copied.is_empty())
                                 .on_click(move |_, _, cx| {
                                     _ = workspace.update(cx, |workspace, cx| {
                                         workspace.copy_routine_definition(
                                             &name,
-                                            definition.clone(),
+                                            copied.clone(),
                                             cx,
                                         );
                                     });
@@ -1696,8 +1714,7 @@ fn render_routine(
                 .overflow_y_scroll()
                 .smooth_scroll(&smooth_scoped("routine-definition", scope, cx))
                 .p(px(layout::SPACE_LG))
-                .font_family(code)
-                .child(routine.definition.clone()),
+                .child(shown),
         )
         .into_any_element()
 }
