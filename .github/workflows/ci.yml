@@ -303,6 +303,12 @@ jobs:
       - name: test
         run: cargo test
       - *plugins
+      - *vendor-changed
+      # The patched adapter has a main-thread AppKit test harness outside
+      # the default workspace members.
+      - name: AccessKit view lifecycle
+        if: steps.vendor.outputs.changed == 'true'
+        run: cargo test --locked -p accesskit_macos --test integration
 
   windows:
     runs-on: windows-latest

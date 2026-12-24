@@ -52,7 +52,7 @@ use crate::{
     structure_grid::StructureGrid,
     theme::ConnectionColor,
     ui::row_readout,
-    workspace::SchemaExportDialog,
+    workspace::{DdlText, SchemaExportDialog},
 };
 
 /// Asked by a keep-alive ping once it holds its session: whether the session
@@ -4707,7 +4707,7 @@ impl ObjectTab {
 }
 
 /// What the explorer -- or a session read back from disk -- hands over to open
-/// a tab. A routine arrives whole, because its body is already in the catalog.
+/// a tab. A routine arrives as the catalog has it.
 pub(crate) enum OpenedObject {
     Relation {
         schema: String,
@@ -4971,7 +4971,7 @@ pub(crate) enum ObjectBody {
         /// A filter edited since names no tab, and Data falls back to any.
         origin: Option<String>,
     },
-    Routine(Routine),
+    Routine(OpenRoutine),
     /// A schema's ER diagram. One per schema: the table in focus and where
     /// the cards are are the view's state, not the tab's identity.
     Diagram {
@@ -5047,6 +5047,14 @@ pub(crate) fn relation_rows(
         true => Some(row_readout(rows, rows)),
         false => (rows > 0).then(|| format!("\u{2248}{}", row_readout(rows, rows))),
     }
+}
+
+/// A routine as its tab shows it.
+pub(crate) struct OpenRoutine {
+    pub(crate) routine: Routine,
+    /// The catalog's own, or read when the tab is shown where the catalog has
+    /// only the body (`Target::reads_routine_ddl`).
+    pub(crate) definition: DdlText,
 }
 
 pub(crate) enum StructureState {
