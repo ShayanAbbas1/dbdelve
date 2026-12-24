@@ -1899,6 +1899,31 @@ fn split_screen_replaces_only_the_focused_pane_and_closes_to_its_peer(cx: &mut T
 }
 
 #[gpui::test]
+fn split_screen_resizes_and_stays_with_its_connection(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = a_in_front_of_b(cx, "view_mode = \"complex\"");
+        click_selector(cx, "toggle-split");
+        let left = cx.debug_bounds("focus-other-pane").unwrap();
+        let edge = gpui::point(left.right(), left.center().y);
+        drag(cx, edge, edge + gpui::point(gpui::px(60.), gpui::px(0.)));
+        assert!(cx.debug_bounds("focus-other-pane").unwrap().right() > left.right());
+
+        activate_by_id(&workspace, cx, "b");
+        assert!(cx.debug_bounds("focus-other-pane").is_none());
+        activate_by_id(&workspace, cx, "a");
+        assert!(cx.debug_bounds("focus-other-pane").is_some());
+        workspace.update_in(cx, |w, window, cx| {
+            let other = w.profile().unwrap().session.split.unwrap().other;
+            w.close_chip(w.active.unwrap(), other, window, cx);
+        });
+        settle(cx);
+        assert!(cx.debug_bounds("focus-other-pane").is_none());
+        assert!(editor_has_keyboard(&workspace, cx));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn the_move_tab_chords_reorder_the_strip(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite(cx);
