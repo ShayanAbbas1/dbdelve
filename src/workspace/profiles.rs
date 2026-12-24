@@ -844,6 +844,9 @@ impl Workspace {
             form.auto_name = name.clone();
         }
 
+        // Switch credential slots before taking references to the fields.
+        // A pasted server password must never replace a warehouse token.
+        form.set_target(crate::db::Target::built_in(config.engine()));
         // Only the fields the URL's own engine has. Blanking the others would
         // throw away a half-typed connection to a different database, which the
         // user never asked to lose by pasting a URL.
@@ -918,7 +921,6 @@ impl Workspace {
             input.update(cx, |input, cx| input.set_value(value, window, cx));
         }
 
-        let engine = config.engine();
         let sslmode = config.server().map(|server| server.sslmode);
         let has_server = config.server().is_some();
         let srv = mongo.is_some_and(|mongo| mongo.srv);
@@ -927,9 +929,6 @@ impl Workspace {
             if mongo.is_some() {
                 form.options_before_aws = None;
             }
-            // A URL for another kind of engine unmounts the field it was
-            // pasted into, and `set_target` hands focus on.
-            form.set_target(crate::db::Target::built_in(engine));
             form.srv = srv;
             if has_server {
                 form.auto_host = None;

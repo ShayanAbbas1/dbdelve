@@ -66,6 +66,8 @@ mod xlsx;
 pub use builtins::{Builtin, BuiltinKind};
 #[cfg(test)]
 pub(crate) use clickhouse::mock as clickhouse_mock;
+#[cfg(test)]
+pub(crate) use databricks::mock as databricks_mock;
 pub use duckdb::{IN_MEMORY as DUCKDB_IN_MEMORY, is_in_memory as duckdb_in_memory};
 pub use external::ExternalConfig;
 #[cfg(test)]
@@ -1075,21 +1077,20 @@ impl Engine {
     /// Whether this engine's statement timeout is DBDelve's own timer around
     /// the driver call, rather than a bound the server keeps. A statement
     /// stopped that way is only no longer waited for: the server may still
-    /// apply it. MongoDB and Redis are such engines. Postgres, MySQL,
+    /// apply it. MongoDB, Redis and Databricks are such engines. Postgres, MySQL,
     /// MariaDB, ClickHouse and Snowflake cancel on the server; SQL Server
     /// closes the connection, which rolls the statement back; the file engines
     /// interrupt the statement in the driver; a plugin's driver owns its own.
     pub fn times_out_on_the_client(self) -> bool {
         // Every engine named, so a new one is a decision rather than a default.
         match self {
-            Self::MongoDb | Self::Redis => true,
+            Self::MongoDb | Self::Redis | Self::Databricks => true,
             Self::Postgres
             | Self::MySql
             | Self::MariaDb
             | Self::Sqlite
             | Self::Turso
             | Self::DuckDb
-            | Self::Databricks
             | Self::Snowflake
             | Self::ClickHouse
             | Self::SqlServer
@@ -10329,7 +10330,7 @@ mod tests {
         for engine in Engine::ALL {
             assert_eq!(
                 engine.times_out_on_the_client(),
-                matches!(engine, Engine::MongoDb | Engine::Redis),
+                matches!(engine, Engine::MongoDb | Engine::Redis | Engine::Databricks),
                 "{engine:?}"
             );
         }

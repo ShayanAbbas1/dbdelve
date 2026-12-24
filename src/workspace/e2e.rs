@@ -14007,6 +14007,20 @@ fn databricks_warehouse_credentials_use_the_password_slot_only(cx: &mut TestAppC
         assert!(form_error(&workspace, cx).is_some());
         set_form_value(&workspace, cx, |f| &f.password, "replacement");
         assert_eq!(form_error(&workspace, cx), None);
+        set_form_value(
+            &workspace,
+            cx,
+            |f| &f.url,
+            "postgres://ada:from-url@pg.example.com/orders",
+        );
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.fill_from_url(window, cx)
+        });
+        assert_eq!(form_value(&workspace, cx, |f| &f.password), "from-url");
+        update_form(&workspace, cx, |form| {
+            form.set_target(crate::db::Target::built_in(Engine::Databricks))
+        });
+        assert_eq!(form_value(&workspace, cx, |f| &f.password), "replacement");
         quit(workspace, cx);
     });
 }
@@ -38097,6 +38111,53 @@ fn bring_forward(workspace: &Entity<Workspace>, cx: &mut VisualTestContext, tab:
         workspace.update(cx, |workspace, cx| workspace.activate_tab(tab, window, cx));
     });
     settle(cx);
+}
+
+#[gpui::test]
+fn databricks_mock_opens_a_read_only_table_and_fetches_the_next_chunk(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        crate::IGNORE_ENVIRONMENT.set(true);
+        let mock = crate::db::databricks_mock::Warehouse::start();
+        let (workspace, cx) = launch_with_profiles(
+            cx,
+            &format!(
+                "{}[[profiles]]\nid='lake'\nname='Lake'\nengine='databricks'\nhost={:?}\ndatabase='main'\nuser=''\nwarehouse='0123456789abcdef'\n",
+                sqlite_profile("orders", "Orders", ""),
+                mock.host()
+            ),
+        );
+        cx.executor().allow_parking();
+        workspace.update(cx, |workspace, _| {
+            let profile = workspace
+                .profiles
+                .iter_mut()
+                .find(|p| p.id == "lake")
+                .unwrap();
+            *profile.config.password_mut().unwrap() = "synthetic-token".into();
+        });
+        activate_by_id(&workspace, cx, "lake");
+        drive_until(cx, |cx| {
+            workspace.read_with(cx, |workspace, _| {
+                workspace.catalog().is_some_and(|catalog| {
+                    catalog
+                        .schemas
+                        .iter()
+                        .any(|s| s.name == "main" && s.relations.iter().any(|r| r.name == "people"))
+                })
+            })
+        });
+        let id = open_own_table(&workspace, cx, "people");
+        drive_until(cx, |cx| {
+            settle(cx);
+            relation_grid(&workspace, cx, id)
+                .read_with(cx, |grid, _| grid.delegate().result().rows.len() == 2)
+        });
+        let grid = relation_grid(&workspace, cx, id);
+        assert_eq!(first_column(&grid, cx), ["1", "2"]);
+        assert_eq!(front_edit_mode(&workspace, cx), None);
+        assert_eq!(drawn(cx, &["edit-mode"]), [false]);
+        quit(workspace, cx);
+    });
 }
 
 /// A Snowflake relation tab, opened on the recorded mock, which no result of

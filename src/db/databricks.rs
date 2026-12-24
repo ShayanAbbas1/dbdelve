@@ -95,18 +95,28 @@ pub struct Connection {
 
 impl Connection {
     pub fn open(config: &DatabricksConfig) -> Result<Self, DbError> {
+        let url = config.endpoint()?;
+        let agent = ureq::Agent::config_builder()
+            .https_only(true)
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .timeout_connect(Some(Duration::from_secs(15)))
+            .timeout_global(Some(Duration::from_secs(60)))
+            .user_agent(crate::channel::user_agent())
+            .build()
+            .into();
+        #[cfg(test)]
+        let (url, agent) = match mock::port(config) {
+            Some(port) => (
+                format!("http://127.0.0.1:{port}/api/2.0/sql/statements"),
+                ureq::Agent::config_builder().proxy(None).build().into(),
+            ),
+            None => (url, agent),
+        };
         let connection = Self {
-            url: config.endpoint()?,
+            url,
             config: Arc::new(config.clone()),
-            agent: ureq::Agent::config_builder()
-                .https_only(true)
-                .max_redirects(0)
-                .http_status_as_error(false)
-                .timeout_connect(Some(Duration::from_secs(15)))
-                .timeout_global(Some(Duration::from_secs(60)))
-                .user_agent(crate::channel::user_agent())
-                .build()
-                .into(),
+            agent,
             schema: Arc::new(Mutex::new(config.schema.clone())),
         };
         connection.query_with("SELECT 1", &CancelToken::default(), Fetch::default())?;
@@ -295,7 +305,11 @@ impl Connection {
                             "Databricks closed the statement before the result was read.",
                         ));
                     }
-                    _ => return Err(invalid()),
+                    _ => {
+                        return Err(lost_reply(
+                            "Databricks did not report a valid statement state.",
+                        ));
+                    }
                 }
                 if deadline.is_some_and(|d| Instant::now() >= d) {
                     let _ = self.stop(&id);
@@ -342,14 +356,33 @@ impl Connection {
     }
 
     pub fn catalog_cancellable(&self, cancel: &CancelToken) -> Result<Catalog, DbError> {
-        let sql = "SELECT table_schema AS schema_name, table_name AS relation_name, \
-            CASE WHEN table_type = 'VIEW' THEN 'view' WHEN table_type = 'MATERIALIZED_VIEW' \
-            THEN 'materialized_view' ELSE 'table' END AS relation_kind FROM information_schema.tables \
-            ORDER BY table_schema, table_name";
-        assemble_catalog(
-            self.generated(sql, cancel, Fetch::default())?,
-            QueryResult::default(),
-        )
+        // The system information schema spans catalogs. Restrict both sides
+        // of the join and keep visible schemas even without visible tables.
+        let sql = "SELECT s.schema_name AS schema_name, t.table_name AS relation_name, \
+            CASE WHEN t.table_type = 'VIEW' THEN 'view' WHEN t.table_type = 'MATERIALIZED_VIEW' \
+            THEN 'materialized_view' ELSE 'table' END AS relation_kind \
+            FROM information_schema.schemata s LEFT JOIN information_schema.tables t \
+            ON t.table_catalog = s.catalog_name AND t.table_schema = s.schema_name \
+            WHERE s.catalog_name = current_catalog() ORDER BY s.schema_name, t.table_name";
+        let mut tables = self.generated(sql, cancel, Fetch::default())?;
+        let empty = tables
+            .rows
+            .iter()
+            .filter(|row| row.get(1).is_none())
+            .map(|row| {
+                Ok(super::Schema {
+                    name: row.get(0).ok_or_else(invalid)?.into(),
+                    relations: Vec::new(),
+                    routines: Vec::new(),
+                    sequences: Vec::new(),
+                })
+            })
+            .collect::<Result<Vec<_>, DbError>>()?;
+        tables.rows.retain(|row| row.get(1).is_some());
+        let mut catalog = assemble_catalog(tables, QueryResult::default())?;
+        catalog.schemas.extend(empty);
+        catalog.schemas.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(catalog)
     }
 
     pub fn structure_cancellable(
@@ -361,7 +394,7 @@ impl Connection {
         let mut body = self.config.statement(
             None,
             "SELECT column_name, full_data_type, is_nullable, column_default, comment \
-            FROM information_schema.columns WHERE table_schema = :schema_name AND table_name = :table_name ORDER BY ordinal_position",
+            FROM information_schema.columns WHERE table_catalog = current_catalog() AND table_schema = :schema_name AND table_name = :table_name ORDER BY ordinal_position",
         );
         body["parameters"] =
             json!([{"name":"schema_name","value":schema},{"name":"table_name","value":relation}]);
@@ -494,6 +527,9 @@ fn decode(
 }
 
 #[cfg(test)]
+pub(crate) mod mock;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -622,121 +658,165 @@ mod tests {
                 .stopped_waiting()
         );
     }
-    use std::io::{BufRead, BufReader, Read, Write};
-    use std::net::TcpListener;
 
-    fn fixture() -> (Connection, TcpListener) {
-        let socket = TcpListener::bind("127.0.0.1:0").unwrap();
-        let config = config();
-        let connection = Connection {
-            url: format!(
-                "http://{}/api/2.0/sql/statements",
-                socket.local_addr().unwrap()
-            ),
-            agent: ureq::Agent::config_builder()
-                .proxy(None)
-                .timeout_global(Some(Duration::from_secs(10)))
-                .build()
-                .into(),
-            config: Arc::new(config),
-            schema: Arc::new(Mutex::new(None)),
-        };
-        (connection, socket)
+    fn connected(mock: &mock::Warehouse) -> Connection {
+        Connection::open(&DatabricksConfig {
+            host: mock.host(),
+            ..config()
+        })
+        .unwrap()
     }
 
     #[test]
-    fn a_missing_statement_id_leaves_the_outcome_unknown() {
-        let (connection, socket) = fixture();
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = socket.accept().unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
-            let mut reader = BufReader::new(&mut stream);
-            let mut size = 0;
-            for header in reader.by_ref().lines() {
-                let line = header.unwrap().to_ascii_lowercase();
-                if line.is_empty() {
-                    break;
-                }
-                if let Some(length) = line.strip_prefix("content-length:") {
-                    size = length.trim().parse().unwrap();
-                }
-            }
-            reader.read_exact(&mut vec![0; size]).unwrap();
-            stream
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
-                .unwrap();
-        });
-        let result = connection.query_with(
-            "UPDATE t SET n = 2",
-            &CancelToken::default(),
-            Fetch::default(),
-        );
-        server.join().unwrap();
-        assert!(result.err().unwrap().lost_reply());
+    fn a_missing_statement_id_or_state_leaves_the_outcome_unknown() {
+        let mock = mock::Warehouse::start();
+        let connection = connected(&mock);
+        let cancel = CancelToken::default();
+        for sql in [
+            "UPDATE missing_id SET n = 2",
+            "UPDATE missing_status SET n = 2",
+        ] {
+            let err = connection
+                .query_with(sql, &cancel, Fetch::default())
+                .unwrap_err();
+            assert!(err.lost_reply());
+            assert!(cancel.0.lock().unwrap().handles.is_empty());
+        }
     }
 
     #[test]
     fn a_cancel_before_the_handle_arrives_cannot_undo_a_finished_write() {
-        let (connection, socket) = fixture();
-        let cancel = CancelToken::default();
-        let pending = cancel.clone();
-        let server = std::thread::spawn(move || {
-            for (path, response) in [
-                (
-                    "POST /api/2.0/sql/statements ",
-                    json!({"statement_id":"abc-123","status":{"state":"PENDING"}}),
-                ),
-                ("POST /api/2.0/sql/statements/abc-123/cancel ", json!({})),
-                (
-                    "GET /api/2.0/sql/statements/abc-123 ",
-                    json!({"statement_id":"abc-123","status":{"state":"SUCCEEDED"},
-                    "manifest":{"total_row_count":1,"schema":{"columns":[{"name":"num_affected_rows"}]}},
-                    "result":{"row_offset":0,"chunk_index":0,"data_array":[["1"]]}}),
-                ),
-            ] {
-                let (mut stream, _) = socket.accept().unwrap();
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(5)))
-                    .unwrap();
-                let mut reader = BufReader::new(&mut stream);
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                assert!(line.starts_with(path), "{line}");
-                let mut authorized = false;
-                let mut len = 0;
-                for header in reader.by_ref().lines() {
-                    let header = header.unwrap();
-                    if header.is_empty() {
-                        break;
-                    }
-                    if let Some((key, value)) = header.split_once(':') {
-                        if key.eq_ignore_ascii_case("authorization") {
-                            authorized = value.trim() == "Bearer synthetic-token";
-                        }
-                        if key.eq_ignore_ascii_case("content-length") {
-                            len = value.trim().parse().unwrap();
-                        }
-                    }
-                }
-                assert!(authorized);
-                let mut body = vec![0; len];
-                reader.read_exact(&mut body).unwrap();
-                if path == "POST /api/2.0/sql/statements " {
-                    let request: Value = serde_json::from_slice(&body).unwrap();
-                    assert_eq!(request["statement"], "UPDATE t SET n = 2");
-                    pending.ask();
-                }
-                let text = response.to_string();
-                write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",text.len()).unwrap();
-            }
-        });
-        let result = connection
-            .query_with("UPDATE t SET n = 2", &cancel, Fetch::default())
+        let mock = mock::Warehouse::start();
+        let result = connected(&mock)
+            .query_with("UPDATE t SET n = 2", &mock.cancel, Fetch::default())
             .unwrap();
         assert_eq!(result.rows[0].get(0), Some("1"));
-        assert!(cancel.0.lock().unwrap().handles.is_empty());
-        server.join().unwrap();
+        assert!(mock.cancel.0.lock().unwrap().handles.is_empty());
+    }
+
+    #[test]
+    fn databricks_warehouse_browse_and_fetch_across_pages() {
+        let mock = mock::Warehouse::start();
+        let connection = connected(&mock);
+        let cancel = CancelToken::default();
+        let catalog = connection.catalog_cancellable(&cancel).unwrap();
+        assert_eq!(catalog.schemas[0].name, "empty");
+        assert!(catalog.schemas[0].relations.is_empty());
+        assert_eq!(
+            catalog.schemas[1].relations[1].kind,
+            crate::db::RelationKind::View
+        );
+        let structure = connection
+            .structure_cancellable("main", "people", &cancel)
+            .unwrap();
+        assert_eq!(structure.columns[0].data_type, "BIGINT");
+        assert!(structure.columns[1].nullable);
+        connection.set_schema(Some("empty"));
+        let schema = connection
+            .query_with("SELECT current_schema()", &cancel, Fetch::default())
+            .unwrap();
+        assert_eq!(schema.rows[0].get(0), Some("empty"));
+        let rows = connection
+            .generated("SELECT * FROM `main`.`people`", &cancel, Fetch::default())
+            .unwrap();
+        assert_eq!(rows.rows[0].get(1), Some("Ada"));
+        assert_eq!(rows.rows[1].get(1), None);
+    }
+
+    fn live_connection() -> Connection {
+        let required = |key| {
+            std::env::var(key)
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| panic!("Set {key} for the live warehouse test"))
+        };
+        let config = DatabricksConfig {
+            host: required("DATABRICKS_HOST"),
+            token: required("DATABRICKS_TOKEN"),
+            warehouse_id: required("DATABRICKS_WAREHOUSE_ID"),
+            catalog: required("DATABRICKS_CATALOG"),
+            statement_timeout: 120,
+            ..Default::default()
+        };
+        assert!(mock::port(&config).is_none(), "Live tests require HTTPS");
+        Connection::open(&config).expect("warehouse connection")
+    }
+
+    #[test]
+    #[ignore = "requires an authorized Databricks SQL warehouse"]
+    fn live_databricks_catalog_columns_and_schema() {
+        let connection = live_connection();
+        let cancel = CancelToken::default();
+        let catalog = connection.catalog_cancellable(&cancel).unwrap();
+        let schema = catalog
+            .schemas
+            .iter()
+            .find(|s| s.name == "information_schema")
+            .expect("catalog information schema");
+        assert!(schema.relations.iter().any(|r| r.name == "tables"));
+        let structure = connection
+            .structure_cancellable(&schema.name, "tables", &cancel)
+            .unwrap();
+        assert!(
+            structure
+                .columns
+                .iter()
+                .any(|c| c.name.eq_ignore_ascii_case("table_catalog"))
+        );
+        connection.set_schema(Some(&schema.name));
+        let result = connection
+            .query_with(
+                "SELECT current_catalog(), current_schema(), CAST(NULL AS STRING)",
+                &cancel,
+                Fetch::default(),
+            )
+            .unwrap();
+        assert!(
+            result.rows[0]
+                .get(0)
+                .unwrap()
+                .eq_ignore_ascii_case(&connection.config.catalog)
+        );
+        assert_eq!(result.rows[0].get(1), Some(schema.name.as_str()));
+        assert_eq!(result.rows[0].get(2), None);
+        let rows = connection
+            .query_with(
+                "SELECT table_name FROM tables WHERE table_catalog = current_catalog() LIMIT 1",
+                &cancel,
+                Fetch::default(),
+            )
+            .unwrap();
+        assert_eq!(rows.rows.len(), 1);
+    }
+
+    #[test]
+    #[ignore = "requires an authorized Databricks SQL warehouse"]
+    fn live_databricks_cancel_and_reuse() {
+        let connection = live_connection();
+        let reply = connection
+            .request(
+                "",
+                Some(&connection.config.statement(None, "SELECT 1")),
+                None,
+            )
+            .unwrap();
+        let id = reply["statement_id"].as_str().unwrap();
+        connection.stop(id).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let state = connection
+                .request(&format!("/{id}"), None, Some(deadline))
+                .unwrap();
+            match state["status"]["state"].as_str() {
+                // A fast read can legitimately finish before the cancel arrives.
+                Some("CANCELED" | "SUCCEEDED") => break,
+                Some("PENDING" | "RUNNING") => std::thread::sleep(Duration::from_millis(350)),
+                _ => panic!("unexpected state after cancellation"),
+            }
+        }
+        let result = connection
+            .query_with("SELECT 2", &CancelToken::default(), Fetch::default())
+            .unwrap();
+        assert_eq!(result.rows[0].get(0), Some("2"));
     }
 }
