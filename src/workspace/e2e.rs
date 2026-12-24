@@ -44509,6 +44509,126 @@ fn the_servers_word_on_the_transaction_outranks_what_was_sent(cx: &mut TestAppCo
 }
 
 #[gpui::test]
+fn postgres_mode_changes_wait_for_object_queries_and_counts(cx: &mut TestAppContext) {
+    use crate::{session::RowCount, sql::Mode};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_a_writable_t(cx);
+        open_own_table(&workspace, cx, "t");
+        as_postgres(&workspace, cx);
+        workspace.update(cx, |workspace, cx| {
+            let sent = workspace.held.len();
+            for counting in [false, true] {
+                let profile = workspace.profile_mut().unwrap();
+                let ObjectBody::Relation { query, count, .. } =
+                    &mut profile.session.objects[0].body
+                else {
+                    panic!("expected the table tab");
+                };
+                let started = std::time::Instant::now();
+                if counting {
+                    *query = QueryState::Idle;
+                    *count = RowCount::Counting {
+                        filter: String::new(),
+                        started,
+                        cancel: CancelToken::default(),
+                        cancelling: false,
+                    };
+                } else {
+                    *query = QueryState::Running {
+                        started,
+                        cancelling: None,
+                        cancel: CancelToken::default(),
+                    };
+                }
+                profile.session.notice = None;
+                workspace.set_mode(Mode::ReadOnly, cx);
+                let profile = workspace.profile().unwrap();
+                assert_eq!(profile.mode, Mode::Full);
+                assert!(
+                    profile
+                        .session
+                        .notice
+                        .as_deref()
+                        .unwrap()
+                        .contains("running query")
+                );
+                assert_eq!(workspace.held.len(), sent);
+            }
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn postgres_mode_failures_follow_only_the_originating_session(cx: &mut TestAppContext) {
+    use crate::session::{Bound, BoundSession};
+
+    store::tests::with_home(|| {
+        crate::IGNORE_ENVIRONMENT.set(true);
+        let profiles =
+            sqlite_profile("first", "First", "") + &sqlite_profile("second", "Second", "");
+        let (workspace, cx) = launch_connections(cx, "", "", &profiles);
+        settle(cx);
+        as_postgres(&workspace, cx);
+        workspace.update(cx, |workspace, cx| {
+            let profile = workspace.profile_mut().unwrap();
+            let (id, generation) = (profile.id.clone(), profile.generation);
+            let other = Bound::new(profile.connection().unwrap());
+            profile
+                .bound
+                .insert("other".into(), BoundSession::Open(other.clone()));
+            let stamp = profile.holds.stamp();
+            let bound_stamp = other.holds.stamp();
+            workspace.active = Some(1);
+            workspace.profiles[1].session.notice = Some("unrelated".into());
+            let failed = |message: &str| {
+                Err(crate::db::DbError {
+                    message: message.into(),
+                    position: None,
+                })
+            };
+            workspace.finish_mode_hold(&id, generation, None, stamp, failed("own"), cx);
+            assert_eq!(workspace.profiles[0].session.notice.as_deref(), Some("own"));
+            workspace.finish_mode_hold(
+                &id,
+                generation,
+                Some(&other),
+                bound_stamp,
+                failed("bound"),
+                cx,
+            );
+            assert_eq!(
+                workspace.profiles[0].session.notice.as_deref(),
+                Some("bound")
+            );
+            workspace.profiles[0].bound.clear();
+            workspace.finish_mode_hold(
+                &id,
+                generation,
+                Some(&other),
+                bound_stamp,
+                failed("lost"),
+                cx,
+            );
+            let latest = workspace.profiles[0].holds.stamp();
+            workspace.finish_mode_hold(&id, generation, None, stamp, failed("overtaken"), cx);
+            workspace.finish_mode_hold(&id, generation + 1, None, latest, failed("replaced"), cx);
+            assert_eq!(
+                workspace.profiles[0].session.notice.as_deref(),
+                Some("bound")
+            );
+            assert_eq!(
+                workspace.profiles[1].session.notice.as_deref(),
+                Some("unrelated")
+            );
+            workspace.active = Some(0);
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn a_postgres_mode_upgrade_waits_for_the_user_to_end_the_transaction(cx: &mut TestAppContext) {
     use crate::sql::Mode;
 

@@ -5,8 +5,9 @@ use super::{
     profiles::{script_refused, startup_refused},
     *,
 };
-use crate::session::{PendingRun, Resume};
+use crate::session::{Bound, BoundSession, PendingRun, Resume};
 use crate::sql::Stop;
+use std::sync::Arc;
 
 impl Workspace {
     /// The only place a connection's mode changes. Single, because a later
@@ -38,7 +39,17 @@ impl Workspace {
                     .session
                     .queries
                     .iter()
-                    .any(|tab| matches!(tab.query, QueryState::Running { .. })));
+                    .any(|tab| matches!(tab.query, QueryState::Running { .. }))
+                || profile.session.objects.iter().any(|tab| match &tab.body {
+                    ObjectBody::Relation { query, count, .. } => {
+                        matches!(query, QueryState::Running { .. })
+                            || matches!(count, RowCount::Counting { .. })
+                    }
+                    ObjectBody::Users { query, .. } => matches!(query, QueryState::Running { .. }),
+                    ObjectBody::Routine(_)
+                    | ObjectBody::Structure { .. }
+                    | ObjectBody::Diagram { .. } => false,
+                }));
         if busy && (regate || (mode == Mode::ReadOnly) != (profile.mode == Mode::ReadOnly)) {
             let next = if !profile.any_transaction_open() {
                 "Wait for the running query to finish, then try again."
@@ -121,9 +132,6 @@ impl Workspace {
         // (`HoldLine`). A connect under way has no connection here at all; its
         // landing checks the mode again (`begin_connect`).
         let entering_read_only = mode == Mode::ReadOnly;
-        // A failed release leaves the session stricter than requested,
-        // but a rejected transaction default also needs a visible retry.
-        let report_failure = entering_read_only || needs_idle;
         let Some(profile) = self.profile() else {
             return;
         };
@@ -140,41 +148,42 @@ impl Workspace {
         let others = profile.sessions_to_hold();
         #[cfg(test)]
         self.held.push(others.len() + 1);
+        let own_id = id.clone();
         let stamp = holds.stamp();
-        let read_only_task = spawn_blocking(cx.background_executor(), {
-            let holds = holds.clone();
-            move || holds.send(stamp, || connection.set_read_only(entering_read_only))
+        let read_only_task = spawn_blocking(cx.background_executor(), move || {
+            holds.send(stamp, || connection.set_read_only(entering_read_only))
         });
         cx.spawn(async move |workspace, cx| {
             let result = read_only_task.await;
             _ = workspace.update(cx, |workspace, cx| {
-                if let Some(profile) = workspace.issued_to(&id, generation)
-                    && holds.is_latest(stamp)
-                {
-                    profile.held = matches!(result, Ok(true));
-                    cx.notify();
-                }
-                if let Err(error) = result
-                    && report_failure
-                {
-                    workspace.note(error.message, cx);
-                }
+                workspace.finish_mode_hold(&own_id, generation, None, stamp, result, cx);
             });
         })
         .detach();
 
         for session in others {
+            let id = id.clone();
             let stamp = session.holds.stamp();
-            let read_only_task = spawn_blocking(cx.background_executor(), move || {
-                session.holds.send(stamp, || {
-                    session.connection.set_read_only(entering_read_only)
-                })
+            let read_only_task = spawn_blocking(cx.background_executor(), {
+                let session = session.clone();
+                move || {
+                    session.holds.send(stamp, || {
+                        session.connection.set_read_only(entering_read_only)
+                    })
+                }
             });
             cx.spawn(async move |workspace, cx| {
-                if let Err(error) = read_only_task.await
-                    && report_failure
-                {
-                    _ = workspace.update(cx, |workspace, cx| workspace.note(error.message, cx));
+                if let Err(error) = read_only_task.await {
+                    _ = workspace.update(cx, |workspace, cx| {
+                        workspace.finish_mode_hold(
+                            &id,
+                            generation,
+                            Some(&session),
+                            stamp,
+                            Err(error),
+                            cx,
+                        );
+                    });
                 }
             })
             .detach();
@@ -182,6 +191,43 @@ impl Workspace {
         if regate && let Some(index) = self.active {
             self.reconnect(index, cx);
         }
+    }
+
+    /// Only the latest hold on a still-registered session can speak for it.
+    /// Its notice belongs to that profile even when another is now in front.
+    pub(super) fn finish_mode_hold(
+        &mut self,
+        id: &str,
+        generation: u64,
+        bound: Option<&Arc<Bound>>,
+        stamp: u64,
+        result: Result<bool, DbError>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(profile) = self.issued_to(id, generation) else {
+            return;
+        };
+        if let Some(session) = bound {
+            if !session.holds.is_latest(stamp)
+                || !profile.bound.values().any(
+                    |slot| matches!(slot, BoundSession::Open(open) if Arc::ptr_eq(open, session)),
+                )
+            {
+                return;
+            }
+        } else {
+            if !profile.holds.is_latest(stamp) {
+                return;
+            }
+            profile.held = matches!(result, Ok(true));
+        }
+        if let Err(error) = result
+            && (profile.mode == Mode::ReadOnly
+                || profile.config.engine().read_only_needs_idle_session())
+        {
+            profile.session.notice = Some(error.message);
+        }
+        cx.notify();
     }
 
     /// Whether this connection may do `mode`-level work, raising the prompt
