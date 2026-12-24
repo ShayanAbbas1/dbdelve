@@ -108,10 +108,14 @@ fn answer(stream: &mut TcpStream, pending: &CancelToken, cancelled: &mut bool) -
         .strip_prefix("/api/2.0/sql/statements")
         .unwrap();
     match (method, path) {
-        ("POST", "/update/cancel") => {
+        ("POST", "/update/cancel" | "/read/cancel") => {
             assert!(pending.is_asked());
             *cancelled = true;
             Some(json!({}))
+        }
+        ("GET", "/read") => {
+            assert!(*cancelled);
+            Some(json!({"statement_id":"read","status":{"state":"CANCELED"}}))
         }
         ("GET", "/update") => {
             assert!(*cancelled);
@@ -150,7 +154,7 @@ fn answer(stream: &mut TcpStream, pending: &CancelToken, cancelled: &mut bool) -
                         ]),
                     )
                 }
-                _ if sql.contains("information_schema.columns") => {
+                _ if sql.contains("information_schema.columns") && sql.contains(":table_name") => {
                     assert!(sql.contains("table_catalog = current_catalog()"));
                     assert_eq!(
                         body["parameters"],
@@ -171,6 +175,10 @@ fn answer(stream: &mut TcpStream, pending: &CancelToken, cancelled: &mut bool) -
                     )
                 }
                 "SELECT current_schema()" => result(&["schema"], json!([[body["schema"]]])),
+                "SELECT count(*) FROM information_schema.columns" => {
+                    pending.ask();
+                    json!({"statement_id":"read","status":{"state":"RUNNING"}})
+                }
                 "UPDATE t SET n = 2" => {
                     pending.ask();
                     json!({"statement_id":"update","status":{"state":"PENDING"}})

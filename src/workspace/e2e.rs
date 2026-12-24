@@ -13984,7 +13984,9 @@ fn databricks_warehouse_credentials_use_the_password_slot_only(cx: &mut TestAppC
         assert_eq!(form_value(&workspace, cx, |f| &f.database), "main");
         set_form_value(&workspace, cx, |f| &f.host, "https://db.example.com/path");
         assert!(form_error(&workspace, cx).is_some());
+        assert_eq!(form_value(&workspace, cx, |f| &f.password), "");
         set_form_value(&workspace, cx, |f| &f.host, "https://db.example.com/");
+        set_form_value(&workspace, cx, |f| &f.password, "test-warehouse-token");
         cx.update(|_, cx| {
             let form = workspace.read(cx).form.as_ref().unwrap();
             let (_, mut edited) = form.config(cx).unwrap();
@@ -14020,7 +14022,8 @@ fn databricks_warehouse_credentials_use_the_password_slot_only(cx: &mut TestAppC
         update_form(&workspace, cx, |form| {
             form.set_target(crate::db::Target::built_in(Engine::Databricks))
         });
-        assert_eq!(form_value(&workspace, cx, |f| &f.password), "replacement");
+        assert_eq!(form_value(&workspace, cx, |f| &f.password), "");
+        assert!(form_error(&workspace, cx).is_some());
         quit(workspace, cx);
     });
 }

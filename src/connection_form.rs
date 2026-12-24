@@ -757,6 +757,28 @@ impl ConnectionForm {
                 _ => {}
             },
         )];
+        // The host is shared across engines. A paste can change it while the
+        // warehouse credential is hidden in the inactive password slot.
+        let mut previous_host = crate::db::databricks_host(&host.read(cx).value());
+        subscriptions.push(
+            cx.observe_in(&host, window, move |workspace, host, window, cx| {
+                let current = crate::db::databricks_host(&host.read(cx).value());
+                if previous_host == current {
+                    return;
+                }
+                previous_host = current;
+                if let Some(form) = &workspace.form {
+                    let token = if form.target().fields() == Fields::Warehouse {
+                        &form.password
+                    } else {
+                        &form.other_password
+                    };
+                    if !token.read(cx).unmask_value().is_empty() {
+                        token.update(cx, |input, cx| input.set_value("", window, cx));
+                    }
+                }
+            }),
+        );
         // The header reads the display name, which does not change how the
         // connection opens and must keep any Test result.
         subscriptions.push(cx.subscribe(&name, |_, _, event: &InputEvent, cx| {

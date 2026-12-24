@@ -96,7 +96,18 @@ pub struct Connection {
 impl Connection {
     pub fn open(config: &DatabricksConfig) -> Result<Self, DbError> {
         let url = config.endpoint()?;
+        // Use the same system trust store as the other verified database
+        // connections, including locally installed enterprise authorities.
+        let certificates = crate::tls::root_certificates(None)
+            .map_err(|err| plain_error(format!("Could not configure TLS: {err}")))?
+            .iter()
+            .map(|der| ureq::tls::Certificate::from_der(der.as_ref()).to_owned())
+            .collect::<Vec<_>>();
+        let tls = ureq::tls::TlsConfig::builder()
+            .root_certs(ureq::tls::RootCerts::new_with_certs(&certificates))
+            .build();
         let agent = ureq::Agent::config_builder()
+            .tls_config(tls)
             .https_only(true)
             .max_redirects(0)
             .http_status_as_error(false)
@@ -682,6 +693,25 @@ mod tests {
             assert!(err.lost_reply());
             assert!(cancel.0.lock().unwrap().handles.is_empty());
         }
+    }
+
+    #[test]
+    fn a_cancelled_databricks_read_leaves_the_connection_usable() {
+        let mock = mock::Warehouse::start();
+        let connection = connected(&mock);
+        let error = connection
+            .query_with(
+                "SELECT count(*) FROM information_schema.columns",
+                &mock.cancel,
+                Fetch::default(),
+            )
+            .unwrap_err();
+        assert_eq!(error.message, "Cancelled.");
+        assert!(mock.cancel.0.lock().unwrap().handles.is_empty());
+        let result = connection
+            .query_with("SELECT 1", &CancelToken::default(), Fetch::default())
+            .unwrap();
+        assert_eq!(result.rows[0].get(0), Some("1"));
     }
 
     #[test]

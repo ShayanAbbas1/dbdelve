@@ -2,7 +2,8 @@
 
 Choose **Databricks** in New Connection. DBDelve uses the
 [Statement Execution API](https://docs.databricks.com/api/workspace/statementexecution)
-over HTTPS. There is no driver to install.
+over HTTPS. DBDelve verifies the workspace hostname and certificate using
+the system trust store. There is no driver to install.
 
 1. In your Databricks workspace, open **SQL Warehouses**, select a warehouse
    and open **Connection details**. Copy **Server hostname** into
