@@ -1292,6 +1292,7 @@ pub(crate) struct Session {
     pub(crate) objects: Vec<ObjectTab>,
     pub(crate) active: Tab,
     pub(crate) split: Option<TabSplit>,
+    pub(crate) split_size: Entity<ResizableState>,
     /// The order the strip was last left in, by a drag or by a tab opening at
     /// its end. Chips it does not mention -- every tab restored at launch,
     /// until either happens -- follow it, in their default order.
@@ -1977,6 +1978,7 @@ impl Session {
             objects: Vec::new(),
             active: Tab::Query(active),
             split: None,
+            split_size: cx.new(|_| ResizableState::default()),
             tab_order: Vec::new(),
             next_query_id,
             next_object_id: 0,

@@ -3053,12 +3053,16 @@ impl Workspace {
         // tab comes forward once it has landed (`AfterEdits::Activate`). A
         // Draft view is not asked, its draft stays with its tab. A tab just
         // closed holds no edits and mode, so `front_after_close` passes.
-        let front = self.profile().map(|profile| profile.session.active);
-        if let Some(front) = front
-            && front != tab
-            && self
-                .profile()
-                .is_some_and(|profile| profile.session.edit_mode(front) == EditMode::Row)
+        // A Row save can finish after the requested pane has closed.
+        let Some(profile) = self
+            .profile()
+            .filter(|profile| profile.session.is_open(tab))
+        else {
+            return;
+        };
+        let front = profile.session.active;
+        if front != tab
+            && profile.session.edit_mode(front) == EditMode::Row
             && self.held_for_edits(front, AfterEdits::Activate(tab), cx)
         {
             return;

@@ -147,9 +147,10 @@ InterSystems IRIS, Microsoft Access and more. See
 
 - **Split screen.** Click the two columns beside **+** or press `Ctrl+K S`
   (`Cmd+K S` on macOS) to open the neighbouring tab alongside the current
-  one. With only one tab, you get a new query. Drag the divider to resize,
-  click a pane to focus it, then pick another tab on that connection to
-  replace just that pane. Toggle the split off to keep both tabs open.
+  one. With only one tab, you get a new query. Each editor keeps **Run** in
+  its header so you can run both queries back to back without switching tabs.
+  Drag the divider to resize, or choose a tab on the same connection to
+  replace the focused pane. Toggle the split off to keep both tabs open.
 
   ![Two SQLite queries with their result grids side by side](assets/screenshots/split-screen.png)
 

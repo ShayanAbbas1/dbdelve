@@ -866,6 +866,8 @@ impl Workspace {
                 other,
                 active_right: false,
             });
+            // A Row save can delay activation, but the peer is visible now.
+            self.hydrate_tab(other, window, cx);
             self.activate_tab(other, window, cx);
         } else {
             self.new_query(&NewQuery, window, cx);

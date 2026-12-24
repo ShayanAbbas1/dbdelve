@@ -1878,6 +1878,37 @@ fn split_screen_keeps_both_buffers_and_runs_only_the_focused_one(cx: &mut TestAp
 }
 
 #[gpui::test]
+fn split_screen_run_buttons_target_their_own_buffer_on_the_first_click(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_resize(gpui::size(gpui::px(1280.), gpui::px(850.)));
+        let run = |cx: &mut VisualTestContext| -> &'static str {
+            query_tab(&workspace, cx, |tab, _, _| {
+                format!("run-query-{}", tab.id).leak()
+            })
+        };
+        cx.simulate_input("select 1");
+        let first = run(cx);
+        click_selector(cx, "toggle-split");
+        cx.simulate_input("select 2 union all select 3");
+        let second = run(cx);
+        let left = cx.debug_bounds(first).unwrap().center();
+        let right = cx.debug_bounds(second).unwrap().center();
+        assert!(left.x < right.x);
+        for (at, count) in [(left, 1), (right, 2), (left, 1)] {
+            cx.simulate_click(at, gpui::Modifiers::default());
+            settle(cx);
+            query_tab(&workspace, cx, |tab, _, _| {
+                assert!(matches!(tab.query, QueryState::Complete { rows, .. } if rows == count));
+            });
+            assert_eq!(cx.debug_bounds(first).unwrap().center(), left);
+            assert_eq!(cx.debug_bounds(second).unwrap().center(), right);
+        }
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn split_screen_replaces_only_the_focused_pane_and_closes_to_its_peer(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite_holding(cx, "create table items(id integer)");
@@ -1912,13 +1943,18 @@ fn split_screen_resizes_and_stays_with_its_connection(cx: &mut TestAppContext) {
         drag(cx, edge, edge + gpui::point(gpui::px(60.), gpui::px(0.)));
         assert!(cx.debug_bounds("focus-other-pane").unwrap().right() > left.right());
 
+        let resized = cx.debug_bounds("focus-other-pane").unwrap();
         activate_by_id(&workspace, cx, "b");
         assert!(cx.debug_bounds("focus-other-pane").is_none());
+        click_selector(cx, "toggle-split");
+        assert!(cx.debug_bounds("focus-other-pane").unwrap().right() < resized.right());
         activate_by_id(&workspace, cx, "a");
-        assert!(cx.debug_bounds("focus-other-pane").is_some());
+        assert_eq!(cx.debug_bounds("focus-other-pane").unwrap(), resized);
         workspace.update_in(cx, |w, window, cx| {
             let other = w.profile().unwrap().session.split.unwrap().other;
             w.close_chip(w.active.unwrap(), other, window, cx);
+            // Even a deferred activation cannot bring a closed peer back.
+            w.activate_tab(other, window, cx);
         });
         settle(cx);
         assert!(cx.debug_bounds("focus-other-pane").is_none());
