@@ -151,6 +151,8 @@ InterSystems IRIS, Microsoft Access and more. See
   click a pane to focus it, then pick another tab on that connection to
   replace just that pane. Toggle the split off to keep both tabs open.
 
+  ![Two SQLite queries with their result grids side by side](assets/screenshots/split-screen.png)
+
 - **Keyboard-first.** One palette for commands, tables, saved queries, history
   and connections, and every shortcut rebindable.
 

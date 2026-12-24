@@ -1854,8 +1854,12 @@ fn split_screen_keeps_both_buffers_and_runs_only_the_focused_one(cx: &mut TestAp
         query_tab(&workspace, cx, |tab, _, _| {
             assert!(matches!(tab.query, QueryState::Idle))
         });
-        // Keyboard focus can enter a mounted grid without a click.
+        // GPUI dispatches focus-in only in an active window. Keyboard
+        // traversal can reach the other grid without a pointer click.
+        cx.update(|window, _| window.activate_window());
+        settle(cx);
         cx.update(|window, cx| {
+            assert!(window.is_window_active());
             let session = &workspace.read(cx).profile().unwrap().session;
             session
                 .results(session.split.unwrap().other)
