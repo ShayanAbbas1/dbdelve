@@ -7514,10 +7514,38 @@ fn comparison_keeps_the_pinned_result_through_a_rerun_until_unpinned(cx: &mut Te
         click_selector(cx, "compare-results");
         assert!(cx.debug_bounds("comparison-grid").is_some());
         assert!(cx.debug_bounds("comparison-partial").is_some());
+        let grid_focus = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, cx| {
+                workspace
+                    .profile()
+                    .unwrap()
+                    .session
+                    .result_views()
+                    .unwrap()
+                    .comparison
+                    .as_ref()
+                    .unwrap()
+                    .grid_focus(cx)
+            })
+        };
+        let grid = grid_focus(cx).unwrap();
+        click_selector(cx, "table-results");
+        assert_eq!(grid_focus(cx), Some(grid));
+        run_in_front(&workspace, cx, "select 1 as id, 'owl' as name");
+        assert!(grid_focus(cx).is_none());
+        click_selector(cx, "compare-results");
+        let table = grid_focus(cx).unwrap();
+        cx.update(|window, cx| table.focus(window, cx));
+        settle(cx);
+        assert!(cx.update(|window, _| table.is_focused(window)));
+        drop(table);
         click_selector(cx, "pin-result");
         assert!(cx.debug_bounds("comparison-partial").is_none());
         assert!(cx.debug_bounds("comparison-grid").is_none());
         assert!(cx.debug_bounds("compare-key").is_none());
+        cx.simulate_keystrokes("secondary-k e");
+        settle(cx);
+        assert!(sidebar_has_keyboard(&workspace, cx));
         click_selector(cx, "table-results");
         assert!(cx.debug_bounds("pin-result").is_none());
         quit(workspace, cx);

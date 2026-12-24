@@ -14,6 +14,13 @@ pub(crate) struct Comparison {
     grid: Option<Entity<TableState<Changes>>>,
 }
 
+#[cfg(test)]
+impl Comparison {
+    pub(super) fn grid_focus(&self, cx: &App) -> Option<gpui::FocusHandle> {
+        self.grid.as_ref().map(|grid| grid.focus_handle(cx))
+    }
+}
+
 #[derive(Debug, PartialEq)]
 enum Change {
     Added(usize),
@@ -102,7 +109,7 @@ struct Changes {
 }
 
 impl Workspace {
-    fn toggle_result_pin(&mut self, cx: &mut Context<Self>) {
+    fn toggle_result_pin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = self.profile_mut().map(|p| &mut p.session) else {
             return;
         };
@@ -112,6 +119,10 @@ impl Workspace {
         let Some(results) = session.active_results() else {
             return;
         };
+        // Unpin removes the table while Compare itself stays mounted.
+        if session.comparison_focus.contains_focused(window, cx) {
+            session.view_focus.focus(window, cx);
+        }
         let pinned = results.read(cx).delegate().shared_result();
         if let Some(views) = session.result_views_mut(session.active) {
             views.comparison =
@@ -164,7 +175,7 @@ impl Workspace {
         else {
             return;
         };
-        let Some(after) = current.filter(|r| visible && !Arc::ptr_eq(r, &pin.pinned)) else {
+        let Some(after) = current.filter(|r| !Arc::ptr_eq(r, &pin.pinned)) else {
             pin.grid = None;
             return;
         };
@@ -173,6 +184,12 @@ impl Workspace {
             .as_ref()
             .is_some_and(|g| Arc::ptr_eq(&g.read(cx).delegate().after, &after))
         {
+            return;
+        }
+        // Keep the scroll position across view switches, but release a
+        // replaced result even if the user never returns to Compare.
+        if !visible {
+            pin.grid = None;
             return;
         }
         let before = pin.pinned.clone();
@@ -244,7 +261,9 @@ pub(crate) fn render_comparison(
             )
             .debug_selector(|| "pin-result".into())
             .disabled(!pinned && current.columns.is_empty())
-            .on_click(cx.listener(|workspace, _, _, cx| workspace.toggle_result_pin(cx))),
+            .on_click(
+                cx.listener(|workspace, _, window, cx| workspace.toggle_result_pin(window, cx)),
+            ),
         );
     let mut message =
         "Pin these fetched rows, then run another query in this tab and choose Compare."
@@ -368,6 +387,19 @@ fn value(cell: Option<&str>) -> String {
     }
 }
 
+fn compared_value(before: Option<&str>, after: Option<&str>) -> String {
+    if before == after {
+        return value(after);
+    }
+    let (left, right) = (value(before), value(after));
+    if left == right {
+        // The cue must fit even when the preview itself is ellipsized.
+        format!("Values differ · {right}")
+    } else {
+        format!("{left} → {right}")
+    }
+}
+
 impl TableDelegate for Changes {
     fn columns_count(&self, _: &App) -> usize {
         self.before.columns.len() + 1
@@ -424,13 +456,7 @@ impl TableDelegate for Changes {
             Change::Changed(j, i) => {
                 let before = field.and_then(|c| self.before.rows[j].get(c));
                 let after = field.and_then(|c| self.after.rows[i].get(c));
-                let text = field.map(|_| {
-                    if before == after {
-                        value(after)
-                    } else {
-                        format!("{} → {}", value(before), value(after))
-                    }
-                });
+                let text = field.map(|_| compared_value(before, after));
                 ("Changed", t.accent, text, before != after)
             }
         };
@@ -514,6 +540,21 @@ mod tests {
                 .unwrap_err()
                 .contains("same columns")
         );
+    }
+
+    #[test]
+    fn comparison_marks_different_values_with_the_same_preview() {
+        assert_eq!(
+            compared_value(Some("x\ny"), Some("x↵y")),
+            "Values differ · x↵y"
+        );
+        let prefix = "a".repeat(2048);
+        assert!(
+            compared_value(Some(&format!("{prefix}1")), Some(&format!("{prefix}2")))
+                .starts_with("Values differ")
+        );
+        assert_eq!(compared_value(Some("x"), Some("x")), "x");
+        assert_eq!(compared_value(Some("x"), Some("y")), "x → y");
     }
 
     #[test]
