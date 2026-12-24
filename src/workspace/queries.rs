@@ -2198,9 +2198,13 @@ impl Workspace {
         let id = profile.id.clone();
         let generation = profile.generation;
         let issued_under = profile.mode;
-        let holds = engine
-            .read_only_needs_idle_session()
-            .then(|| profile.holds.clone());
+        let primary = if engine.read_only_needs_idle_session() {
+            profile
+                .connection()
+                .map(|connection| (profile.holds.clone(), connection))
+        } else {
+            None
+        };
         let read_only = issued_under == Mode::ReadOnly;
         let alongside = lane.is_some();
         // A tab bound to a database -- a query tab opened with New Query Here,
@@ -3033,14 +3037,23 @@ impl Workspace {
         };
 
         cx.spawn(async move |workspace, cx| {
+            // The primary hold gates every tab. On failure probe that
+            // connection, even when the statement was for another database.
+            let failed_primary = match primary {
+                Some((holds, connection)) if !holds.wait_for_hold().await => Some(connection),
+                _ => None,
+            };
+            let primary_failed = failed_primary.is_some();
             // A bound tab with no session open for its database opens one
             // first, and keeps it where the tree and a Cancel find it before
             // anything is sent on it (`Workspace::keep_session`).
-            let mut ready = if let Some(message) = refusal {
+            let ready = if let Some(message) = refusal {
                 Err(DbError {
                     message,
                     position: None,
                 })
+            } else if let Some(connection) = failed_primary {
+                Ok((connection, None))
             } else {
                 match opens {
                     None => {
@@ -3100,25 +3113,27 @@ impl Workspace {
             };
             // A lost reply does not say whether SET took effect. Do not
             // dispatch under an unconfirmed mode, even on a bound session.
-            let mode_failed = match (&ready, holds) {
-                (Ok((_, bound)), Some(holds)) => {
-                    !holds.wait_for_hold().await || match bound {
-                        Some(session) => !session.holds.wait_for_hold().await,
-                        None => false,
-                    }
+            let mode_failed = primary_failed || match &ready {
+                Ok((_, Some(session))) if engine.read_only_needs_idle_session() => {
+                    !session.holds.wait_for_hold().await
                 }
                 _ => false,
             };
-            if mode_failed {
-                ready = Err(DbError {
-                    message: format!("{} the connection mode could not be confirmed. Choose the mode again or reconnect.", db::UNPLACED),
-                    position: None,
-                });
-            }
+            let loss_database = bound_db.as_ref().filter(|_| !primary_failed);
             // Blocks for as long as the server takes, and statements queued
             // behind it on the same session block on its lock, so none of them
             // may hold one of the executor's threads (`spawn_blocking`).
             let (result, lost, read_back, unknown, (applied, written), written_rows, bound) = match ready {
+                Ok((connection, bound)) if mode_failed => {
+                    // is_lost takes the session lock. Keep the identity for
+                    // the same cleanup as a failed statement, but send no SQL.
+                    let lost = spawn_blocking(cx.background_executor(), move || connection.is_lost()).await;
+                    let error = DbError {
+                        message: format!("{} the connection mode could not be confirmed. Choose the mode again or reconnect.", db::UNPLACED),
+                        position: None,
+                    };
+                    (Err(error), lost, None, false, (Vec::new(), 0), Vec::new(), bound)
+                }
                 Ok((connection, bound)) => {
                     let (result, lost, read_back, unknown, applied, written_rows) =
                         spawn_blocking(cx.background_executor(), {
@@ -3290,7 +3305,7 @@ impl Workspace {
                             // losing it takes that session out, so the next
                             // run opens another, and says nothing of the
                             // connection the profile is on.
-                            match (&bound_db, &bound) {
+                            match (loss_database, &bound) {
                                 (Some(database), Some(bound)) => {
                                     profile.lose_session(database, bound)
                                 }
@@ -3436,7 +3451,7 @@ impl Workspace {
                             }
                             // A tab closed mid-run has no slot, but the
                             // connection's row still has to say it failed.
-                            if lost && bound_db.is_none() {
+                            if lost && loss_database.is_none() {
                                 workspace.rebuild_connections(cx);
                             }
                             if role_change {
@@ -4017,7 +4032,7 @@ impl Workspace {
                     if let Tab::Object(object) = tab {
                         workspace.sync_key_tree_on(&id, generation, object, cx);
                     }
-                    if lost && bound_db.is_none() {
+                    if lost && loss_database.is_none() {
                         // The connection's row says it failed.
                         workspace.rebuild_connections(cx);
                     }

@@ -3393,8 +3393,7 @@ impl Render for Workspace {
                                 .map(|kind| kind.label())
                                 .chain(profile.confirmed_stale.then_some("stale rows"))
                                 .collect::<Vec<_>>();
-                            let failed = profile.config.engine().read_only_needs_idle_session()
-                                && profile.holds.failed();
+                            let failed = profile.mode_hold_failed();
                             ui::mode_pill(t, (!failed).then_some(mode))
                                 .dropdown_menu(move |menu, _, _| {
                                     let menu = Mode::ALL.into_iter().fold(menu, |menu, option| {

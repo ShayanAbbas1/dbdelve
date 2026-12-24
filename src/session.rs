@@ -793,6 +793,16 @@ impl Profile {
         }
     }
 
+    /// The titlebar shows one mode for the profile, including every
+    /// registered session its tabs can still run on.
+    pub(crate) fn mode_hold_failed(&self) -> bool {
+        self.config.engine().read_only_needs_idle_session()
+            && (self.holds.failed()
+                || self.bound.values().any(
+                    |slot| matches!(slot, BoundSession::Open(session) if session.holds.failed()),
+                ))
+    }
+
     /// Every session open for another database, which a read-only hold has
     /// to reach as well as the profile's own connection. A session still
     /// opening is not here; its landing applies the hold itself.

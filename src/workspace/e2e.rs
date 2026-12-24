@@ -44642,19 +44642,18 @@ fn postgres_mode_failures_follow_only_the_originating_session(cx: &mut TestAppCo
             };
             workspace.finish_mode_hold(&id, generation, None, stamp, failed("own"), cx);
             assert_eq!(workspace.profiles[0].session.notice.as_deref(), Some("own"));
-            workspace.finish_mode_hold(
-                &id,
-                generation,
-                Some(&other),
-                bound_stamp,
-                failed("bound"),
-                cx,
-            );
+            let failure = other
+                .holds
+                .send(bound_stamp, || failed("bound").map(|_| ()));
+            workspace.finish_mode_hold(&id, generation, Some(&other), bound_stamp, failure, cx);
+            assert!(!workspace.profiles[0].holds.failed());
+            assert!(workspace.profiles[0].mode_hold_failed());
             assert_eq!(
                 workspace.profiles[0].session.notice.as_deref(),
                 Some("bound")
             );
             workspace.profiles[0].bound.clear();
+            assert!(!workspace.profiles[0].mode_hold_failed());
             workspace.finish_mode_hold(
                 &id,
                 generation,
@@ -44715,6 +44714,82 @@ fn a_postgres_mode_upgrade_waits_for_the_user_to_end_the_transaction(cx: &mut Te
         run_in_front(&workspace, cx, "SELECT count(*) FROM t");
         assert_eq!(answer(&workspace, cx).as_deref(), Some("0"));
         run_in_front(&workspace, cx, "ROLLBACK");
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+#[ignore = "terminates its own test sessions on the compose Postgres"]
+fn live_postgres_mode_failure_recovers_lost_sessions(cx: &mut TestAppContext) {
+    use crate::{session::Binding, sql::Mode};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        cx.executor().allow_parking();
+        settle(cx);
+        // Bind to a second session of the test database. No additional
+        // database or permission to terminate anyone else's backend needed.
+        let database = std::env::var("PGDATABASE").unwrap();
+        workspace.update(cx, |workspace, _| {
+            let profile = workspace.profile_mut().unwrap();
+            let Tab::Query(tab) = profile.session.active else {
+                panic!("expected a query tab");
+            };
+            profile.session.query_tab_mut(tab).unwrap().binding = Some(Binding {
+                database: database.clone(),
+                schema: None,
+            });
+        });
+        run_in_front(&workspace, cx, "SELECT 1");
+
+        // Exercise both loss paths from the same bound tab.
+        for primary in [false, true] {
+            let connection = workspace.read_with(cx, |workspace, _| {
+                let profile = workspace.profile().unwrap();
+                if primary {
+                    profile.connection().unwrap()
+                } else {
+                    profile.connection_to_stop(profile.session.active).unwrap()
+                }
+            });
+            assert!(
+                connection
+                    .query(
+                        "SELECT pg_terminate_backend(pg_backend_pid())",
+                        &CancelToken::default(),
+                        Fetch::default(),
+                    )
+                    .is_err()
+            );
+            workspace.update(cx, |workspace, cx| {
+                workspace.set_mode(
+                    if primary {
+                        Mode::ReadWrite
+                    } else {
+                        Mode::ReadOnly
+                    },
+                    cx,
+                );
+            });
+            settle(cx);
+            workspace.update(cx, |workspace, cx| {
+                let profile = workspace.profile().unwrap();
+                assert!(profile.mode_hold_failed());
+                assert_eq!(profile.holds.failed(), primary);
+                workspace.execute_own("SELECT 2".into(), profile.session.active, None, cx);
+            });
+            settle(cx);
+            workspace.read_with(cx, |workspace, _| {
+                let profile = workspace.profile().unwrap();
+                assert!(!profile.bound.contains_key(&database));
+                assert_eq!(matches!(profile.state, ProfileState::Failed(_)), primary);
+            });
+            if !primary {
+                run_in_front(&workspace, cx, "SHOW transaction_read_only");
+                assert_eq!(answer(&workspace, cx).as_deref(), Some("on"));
+                assert!(workspace.read_with(cx, |w, _| !w.profile().unwrap().mode_hold_failed()));
+            }
+        }
         quit(workspace, cx);
     });
 }

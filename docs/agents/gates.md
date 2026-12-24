@@ -787,8 +787,11 @@ The core of the mode check is in `AGENTS.md`, "Connection modes". The detail:
   stops its queue and leaves any pending edit alone. The next statement
   waits for the session's hold before taking the connection, so an immediate
   `BEGIN` cannot race ahead of it. If the primary or target session's
-  hold failed, the statement stays unsent until a mode retry or reconnect
-  confirms the mode. A lost reply does not establish what the server applied.
+  hold failed, the statement stays unsent. A lost reply does not establish
+  what the server applied. The titlebar reports an unconfirmed mode for a
+  failure on any open session. A live session needs a mode retry or reconnect.
+  A confirmed loss follows normal query cleanup, so a lost bound session
+  reopens on the next run without disconnecting the profile.
 
 ## Startup script
 

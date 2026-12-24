@@ -173,18 +173,11 @@ impl Workspace {
                 }
             });
             cx.spawn(async move |workspace, cx| {
-                if let Err(error) = read_only_task.await {
-                    _ = workspace.update(cx, |workspace, cx| {
-                        workspace.finish_mode_hold(
-                            &id,
-                            generation,
-                            Some(&session),
-                            stamp,
-                            Err(error),
-                            cx,
-                        );
-                    });
-                }
+                // A successful retry can clear the titlebar warning too.
+                let result = read_only_task.await;
+                _ = workspace.update(cx, |workspace, cx| {
+                    workspace.finish_mode_hold(&id, generation, Some(&session), stamp, result, cx);
+                });
             })
             .detach();
         }
