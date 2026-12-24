@@ -801,10 +801,11 @@ impl Workspace {
             return;
         }
 
-        let Some(query) = self
-            .issued_to(&lane.profile, lane.generation)
-            .and_then(|profile| profile.session.query_tab_mut(id))
-        else {
+        let Some(profile) = self.issued_to(&lane.profile, lane.generation) else {
+            return;
+        };
+        let engine = profile.config.engine();
+        let Some(query) = profile.session.query_tab_mut(id) else {
             return;
         };
         let Some(queue) = &mut query.queue else {
@@ -3074,7 +3075,8 @@ impl Workspace {
                 .map(|entry| answered(entry, &result, feed.is_some(), started.elapsed(), target));
             // Only the extra grids need a window. The submission still lands
             // when that window has closed and the workspace is still alive.
-            let extra_count = result.as_ref().map_or(0, |result| result.rest.len());
+            let mut result = result;
+            let extra_count = result.as_mut().map_or(0, QueryResult::limit_result_grids);
             let extra_grids: Vec<_> = if extra_count == 0 {
                 Vec::new()
             } else {
@@ -3574,6 +3576,7 @@ impl Workspace {
                                 // the sets behind the first become results of
                                 // their own and have no business inside this
                                 // one's snapshot.
+                                result.keep_sets_with_grids(extra_grids.len());
                                 let rest = std::mem::take(&mut result.rest)
                                     .into_iter()
                                     .zip(extra_grids)

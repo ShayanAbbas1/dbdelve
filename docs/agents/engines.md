@@ -773,7 +773,7 @@ Decided, and not to be re-litigated:
   it once is not what the buffer says.
   Format Query reflows each batch alone with sqlformat's SQL Server dialect,
   which reads `[names]`, and leaves every `GO` line as written.
-- **A SQL Server batch keeps every result set it returns, not the last one.**
+- **A SQL Server batch collects its result sets in order.**
   Because the unit sent there is the batch, `SELECT 1; SELECT 2;` is one
   submission where on every other engine it is two, and a submission that kept
   only its last set would show one result where the others show two.
@@ -787,9 +787,10 @@ Decided, and not to be re-litigated:
   batch stays uneditable**. `Workspace::advance_queue` lands each extra set in
   the tab's queue as a `Finished` of its own, labelled `Result 2`, `Result 3`
   and so on, since a set after the first has no statement of its own to be
-  named after. The completion handler builds their grids in the workspace's
-  window as the sets arrive, because the SQL text cannot predict how many
-  sets a procedure or loop will return.
+  named after. The completion handler keeps the first 16 sets before building
+  grids, since the SQL text cannot predict how many sets a procedure or loop
+  will return. It reports omitted sets and still lands the first result and
+  records the query's outcome when no window is available for the extra grids.
 - **SQL Server's messages (`PRINT`, `RAISERROR` at severity 10 or less, a
   `USE`'s "Changed database context") are heard, not read.** tiberius 0.12.3
   drops INFO tokens from its stream and only logs a `tracing` event, so

@@ -32,8 +32,8 @@ use super::tunnel::{Tunnel, tunnelled};
 use super::{
     ApplyOutcome, ApplyStage, CancelToken, Catalog, Column, ColumnDefinition, DbError, EditTarget,
     Engine, Fetch, GraphCancel, IncomingKey, Index, IndexKind, NamedDefinition, QueryResult,
-    Relation, RelationKind, RowBuilder, RowMatch, Schema, SchemaGraph, Sending, ServerConfig,
-    Shown, Sizes, SslMode, Statistics, StepKind, Stopped, Structure, VerifiedStep,
+    RESULT_GRID_LIMIT, Relation, RelationKind, RowBuilder, RowMatch, Schema, SchemaGraph, Sending,
+    ServerConfig, Shown, Sizes, SslMode, Statistics, StepKind, Stopped, Structure, VerifiedStep,
     assemble_catalog, assemble_databases, assemble_foreign_keys, assemble_references,
     assemble_schema_graph, assemble_sequences, assemble_sizes, assemble_structure, non_utf8_error,
     optional_cell, plain_error, required_cell,
@@ -54,9 +54,6 @@ pub(super) const DEFAULT_PORT: u16 = 3306;
 /// hangs the background thread sending it forever, with nothing to show for
 /// it.
 const CANCEL_TIMEOUT_SECONDS: u64 = 5;
-
-/// The most grids one procedure call can add to the result picker.
-const CALL_RESULT_SET_LIMIT: usize = 16;
 
 /// The collation id MySQL uses for "no character set at all". A value in such a
 /// column is bytes, not text — but so is every number in the text protocol, so
@@ -2142,7 +2139,7 @@ impl Connection {
 
                 // Drain the remaining sets without keeping their rows. A
                 // procedure can still write or fail after returning a set.
-                if procedure && rest.len() == CALL_RESULT_SET_LIMIT - 1 {
+                if procedure && rest.len() == RESULT_GRID_LIMIT - 1 {
                     omitted_sets += 1;
                     for row in &mut set {
                         row.map_err(|error| query_error(&error))?;
@@ -2270,9 +2267,7 @@ impl Connection {
         }
         result.rest = rest;
         if omitted_sets > 0 {
-            result.notice = Some(format!(
-                "Showing the first {CALL_RESULT_SET_LIMIT} result sets. Omitted {omitted_sets} more."
-            ));
+            result.note_result_set_limit(omitted_sets);
         }
         Ok((result, probed))
     }
@@ -7397,23 +7392,23 @@ ORDER BY 1, 2
                     END WHILE;
                     SET @dbdelve_test_call_finished = 1;
                 END",
-                CALL_RESULT_SET_LIMIT + 2
+                RESULT_GRID_LIMIT + 2
             ))
             .unwrap();
 
         let result = connection.query("CALL dbdelve_test_many_results()", Fetch::default());
         connection.internal_query(drop).unwrap();
         let result = result.unwrap();
-        assert_eq!(result.rest.len(), CALL_RESULT_SET_LIMIT - 1);
+        assert_eq!(result.rest.len(), RESULT_GRID_LIMIT - 1);
         assert_eq!(result.rows[0].get(0), Some("1"));
-        let last = CALL_RESULT_SET_LIMIT.to_string();
+        let last = RESULT_GRID_LIMIT.to_string();
         assert_eq!(
             result.rest.last().unwrap().rows[0].get(0),
             Some(last.as_str())
         );
         assert_eq!(
             result.notice.as_deref(),
-            Some("Showing the first 16 result sets. Omitted 2 more.")
+            Some("The display limit is 16 result sets. Omitted 2 additional sets.")
         );
         let finished = connection
             .internal_query("SELECT @dbdelve_test_call_finished")

@@ -5047,6 +5047,9 @@ pub struct Reference {
     pub referenced_column: String,
 }
 
+/// The most result grids shown for one submission, including its first set.
+pub(crate) const RESULT_GRID_LIMIT: usize = 16;
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct QueryResult {
     pub columns: Vec<Column>,
@@ -5076,8 +5079,8 @@ pub struct QueryResult {
     pub notice: Option<String>,
     /// What the server said while running the submission, in the order it said
     /// it: SQL Server's `PRINT` and informational messages, Postgres notices,
-    /// MySQL warnings. The whole submission's, on its first result; the sets
-    /// in `rest` carry none.
+    /// MySQL warnings. The first result can also explain why some sets were
+    /// omitted. The sets in `rest` carry no messages of their own.
     pub messages: Vec<String>,
     /// Each cell's type, row by row, where a column's type is not every one of
     /// its cells': a MongoDB field holds whatever each document put there. The
@@ -5397,6 +5400,47 @@ pub fn render(cells: Vec<(usize, usize, String)>) -> Vec<(usize, usize, String, 
 }
 
 impl QueryResult {
+    /// Bound the number of grids the workspace can create from a submission.
+    pub(crate) fn limit_result_grids(&mut self) -> usize {
+        let extra_limit = RESULT_GRID_LIMIT - 1;
+        let omitted = self.rest.len().saturating_sub(extra_limit);
+        if omitted > 0 {
+            self.rest.truncate(extra_limit);
+            self.note_result_set_limit(omitted);
+        }
+        self.rest.len()
+    }
+
+    /// The first result can land without a window. Say what could not be shown.
+    pub(crate) fn keep_sets_with_grids(&mut self, extra_grids: usize) {
+        let omitted = self.rest.len().saturating_sub(extra_grids);
+        if omitted > 0 {
+            self.rest.truncate(extra_grids);
+            let sets = if omitted == 1 { "set" } else { "sets" };
+            self.note_result_sets(format!(
+                "Could not display {omitted} additional result {sets} because no window was available."
+            ));
+        }
+    }
+
+    pub(super) fn note_result_set_limit(&mut self, omitted: usize) {
+        let sets = if omitted == 1 { "set" } else { "sets" };
+        self.note_result_sets(format!(
+            "The display limit is {RESULT_GRID_LIMIT} result sets. Omitted {omitted} additional {sets}."
+        ));
+    }
+
+    fn note_result_sets(&mut self, message: String) {
+        match &mut self.notice {
+            Some(notice) => {
+                notice.push_str("\n\n");
+                notice.push_str(&message);
+            }
+            None => self.notice = Some(message.clone()),
+        }
+        self.messages.push(message);
+    }
+
     pub(crate) fn missing(&self, row: usize, col: usize) -> bool {
         self.cell_types.get(row).and_then(|types| types.get(col)) == Some(&MISSING)
     }
