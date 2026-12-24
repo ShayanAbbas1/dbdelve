@@ -30,7 +30,7 @@ const PIN_FILLED_DATA: IconData = IconData {
     ..*icondata_lu::LuPin
 };
 
-const ICONS: [(&str, &IconData); 100] = [
+const ICONS: &[(&str, &IconData)] = &[
     ("icons/git-fork.svg", icondata_lu::LuGitFork),
     ("icons/chevron-down.svg", icondata_lu::LuChevronDown),
     ("icons/chevron-right.svg", icondata_lu::LuChevronRight),
