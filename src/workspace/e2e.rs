@@ -8336,6 +8336,12 @@ fn rebinding_a_chord_ignores_repeats_until_key_up(cx: &mut TestAppContext) {
         let keystroke = gpui::Keystroke::parse("secondary-k").unwrap();
         let first = keystroke.unparse();
         for is_held in [false, true] {
+            if is_held {
+                // Releasing a key held before capture must not end K's repeat guard.
+                cx.simulate_event(gpui::KeyUpEvent {
+                    keystroke: gpui::Keystroke::parse("x").unwrap(),
+                });
+            }
             cx.simulate_event(gpui::KeyDownEvent {
                 keystroke: keystroke.clone(),
                 is_held,

@@ -759,7 +759,12 @@ pub(crate) fn render_settings_panel(
                     // XKB translates releases with the modifiers still down.
                     // A press of ~ can therefore end with a release of grave.
                     if let Some(capture) = &mut workspace.rebinding
-                        && !keybindings::is_modifier(&event.keystroke.key)
+                        && let Some(held) = capture.held_key.as_deref()
+                        && (held == event.keystroke.key
+                            || matches!(
+                                (held, event.keystroke.key.as_str()),
+                                ("~", "`") | ("`", "~")
+                            ))
                     {
                         capture.held_key = None;
                     }
