@@ -8262,7 +8262,7 @@ fn rebinding_a_chord_waits_for_the_next_key(cx: &mut TestAppContext) {
             settle(cx);
             cx.simulate_keystrokes("secondary-k");
             workspace.read_with(cx, |workspace, _| {
-                assert_eq!(workspace.rebinding.as_ref().unwrap().1, first);
+                assert_eq!(workspace.rebinding.as_ref().unwrap().prefix, first);
             });
         };
         capture(cx);
@@ -8283,6 +8283,14 @@ fn rebinding_a_chord_waits_for_the_next_key(cx: &mut TestAppContext) {
                 workspace.settings.custom_keybindings["close_all_tabs"],
                 first
             );
+            let notice = workspace
+                .profile()
+                .unwrap()
+                .session
+                .notice
+                .as_deref()
+                .unwrap();
+            assert!(notice.contains("longer shortcuts"));
         });
         capture(cx);
         cx.simulate_keystrokes("w");
@@ -8294,6 +8302,40 @@ fn rebinding_a_chord_waits_for_the_next_key(cx: &mut TestAppContext) {
             .custom_keybindings
             .unwrap();
         assert_eq!(saved["close_all_tabs"], format!("{first} w"));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn rebinding_a_chord_ignores_repeats_until_key_up(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_keystrokes("secondary-,");
+        settle(cx);
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.start_rebind("close_all_tabs", window, cx);
+        });
+        settle(cx);
+        let keystroke = gpui::Keystroke::parse("secondary-k").unwrap();
+        let first = keystroke.unparse();
+        for is_held in [false, true] {
+            cx.simulate_event(gpui::KeyDownEvent {
+                keystroke: keystroke.clone(),
+                is_held,
+                prefer_character_input: false,
+            });
+        }
+        workspace.read_with(cx, |workspace, _| {
+            assert_eq!(workspace.rebinding.as_ref().unwrap().prefix, first);
+        });
+        cx.simulate_event(gpui::KeyUpEvent { keystroke });
+        press(cx, "secondary-k");
+        workspace.read_with(cx, |workspace, _| {
+            assert_eq!(
+                workspace.settings.custom_keybindings["close_all_tabs"],
+                format!("{first} {first}")
+            );
+        });
         quit(workspace, cx);
     });
 }

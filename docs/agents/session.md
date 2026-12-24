@@ -1772,7 +1772,8 @@ one waiting on a column ignores whatever is typed into it.
   takes first. Every binding is rebindable from Settings (`keybindings.rs`), and
   a rebind takes effect on the next launch. The recorder intercepts keys
   before GPUI can assemble a chord, so it waits for another stroke when
-  the keys so far start a longer binding. Enter saves just the prefix and
+  the keys so far start a longer binding. It ignores repeats until key-up.
+  Enter saves just the prefix and warns if it may block longer shortcuts.
   Escape cancels. Linux XKB reports shifted punctuation as the resulting
   symbol, so Previous Connection uses Ctrl+~ there and yields to an existing
   override starting with that stroke.

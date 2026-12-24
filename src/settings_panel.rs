@@ -755,6 +755,13 @@ pub(crate) fn render_settings_panel(
             div()
                 .id("settings-panel")
                 .track_focus(&workspace.settings_focus)
+                .capture_key_up(cx.listener(|workspace, event: &gpui::KeyUpEvent, _, _| {
+                    if let Some(capture) = &mut workspace.rebinding
+                        && capture.held_key.as_ref() == Some(&event.keystroke.key)
+                    {
+                        capture.held_key = None;
+                    }
+                }))
                 .size_full()
                 .flex()
                 .flex_col()
@@ -1773,11 +1780,12 @@ fn render_keybinding(
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
     let id = spec.id;
-    if let Some((_, prefix)) = workspace
+    if let Some(capture) = workspace
         .rebinding
         .as_ref()
-        .filter(|(action, _)| *action == id)
+        .filter(|capture| capture.id == id)
     {
+        let prefix = &capture.prefix;
         return div()
             .text_size(px(layout::chrome(layout::TEXT_SM)))
             .text_color(t.accent)

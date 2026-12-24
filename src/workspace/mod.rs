@@ -316,6 +316,14 @@ pub(crate) struct PendingImport {
     pub(crate) project: Option<String>,
 }
 
+pub(crate) struct Rebinding {
+    pub(crate) id: &'static str,
+    pub(crate) prefix: String,
+    // GPUI's keystroke interceptor omits the repeat flag. The panel sees
+    // key-up, so two presses of the same key still count as two strokes.
+    pub(crate) held_key: Option<String>,
+}
+
 pub(crate) struct Workspace {
     pub(crate) profiles: Vec<Profile>,
     /// How many connections each mode change's read-only hold was handed to,
@@ -397,7 +405,7 @@ pub(crate) struct Workspace {
     /// theme or a font being picked -- and so hands the keyboard back there.
     pub(crate) palette_from_settings: bool,
     /// Action and unfinished chord. Closing the panel discards both.
-    pub(crate) rebinding: Option<(&'static str, String)>,
+    pub(crate) rebinding: Option<Rebinding>,
     /// Whether the explorer column is folded away. Not persisted: a hidden
     /// sidebar is a thing done for the next minute, not a preference.
     pub(crate) sidebar_hidden: bool,
@@ -1126,7 +1134,7 @@ impl Workspace {
             this.update(cx, |workspace, cx| {
                 // The palette opens over the panel and holds the keyboard
                 // while it does, as the connection form does in its place.
-                let Some((id, prefix)) = workspace.rebinding.as_ref().filter(|_| {
+                let Some(capture) = workspace.rebinding.as_mut().filter(|_| {
                     workspace.settings_open
                         && workspace.palette.is_none()
                         && workspace.form.is_none()
@@ -1148,26 +1156,31 @@ impl Workspace {
                 if keybindings::is_modifier(&keystroke.key) {
                     return;
                 }
+                cx.stop_propagation();
+                if capture.held_key.as_ref() == Some(&keystroke.key) {
+                    return;
+                }
+                let id = capture.id;
+                let mut chord = capture.prefix.clone();
                 if keystroke.key == "escape" {
                     workspace.cancel_rebind(cx);
-                } else if !prefix.is_empty() && keystroke.unparse() == "enter" {
-                    workspace.apply_rebind(id, prefix.clone(), cx);
+                } else if !chord.is_empty() && keystroke.unparse() == "enter" {
+                    workspace.apply_rebind(id, chord, cx);
                 } else {
                     // `unparse`, not `to_string` -- the latter is the glyphs
                     // a menu draws, and nothing reads those back.
-                    let mut chord = prefix.clone();
-                    if !prefix.is_empty() {
+                    if !chord.is_empty() {
                         chord.push(' ');
                     }
                     chord.push_str(&keystroke.unparse());
                     if keybindings::is_prefix(&chord, &workspace.settings.custom_keybindings) {
-                        workspace.rebinding = Some((id, chord));
+                        capture.prefix = chord;
+                        capture.held_key = Some(keystroke.key);
                         cx.notify();
                     } else {
                         workspace.apply_rebind(id, chord, cx);
                     }
                 }
-                cx.stop_propagation();
             })
             .ok();
         })
