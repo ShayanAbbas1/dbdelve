@@ -430,6 +430,40 @@ impl Workspace {
         else {
             return;
         };
+        // Keep the displayed page and controls together when metadata failed.
+        // An unknown key is different from a successfully read keyless table.
+        if connected
+            && page_needs_structure(profile.config.target(), structure, new_offset, &new_sort)
+        {
+            // The snapshot still shows the old page. A page turn cannot
+            // commit an offset until the pending metadata request succeeds.
+            // A refresh of the current page resumes on metadata arrival.
+            if matches!(structure, StructureState::Loading) {
+                if *offset != new_offset {
+                    self.note(
+                        "Wait for the table structure before changing pages.".into(),
+                        cx,
+                    );
+                }
+                return;
+            }
+            *stale = false;
+            let message = "Could not load the table key. Refresh the structure or choose a server sort before changing pages.";
+            match refuse(query, message) {
+                Some(note) => self.note(note, cx),
+                None => cx.notify(),
+            }
+            return;
+        }
+        // A deferred refresh may restore its rows on Cancel only while they
+        // still describe this request. A page turn can arrive before the key.
+        if *filter != new_filter
+            || *sort != new_sort
+            || *limit != new_limit
+            || *offset != new_offset
+        {
+            *stale = false;
+        }
         *filter = new_filter;
         *sort = new_sort;
         *limit = new_limit;
@@ -461,7 +495,15 @@ impl Workspace {
             // connection is not open. A reconnect reloads the tab in front,
             // and any other on its next visit. `stale` is left for the run the
             // structure's arrival makes, which is this one, deferred.
-            StructureState::Loading if engine.pages_by_key() && connected => return,
+            StructureState::Loading if engine.pages_by_key() && connected => {
+                // When the profile is in the background at completion,
+                // load_relation must still see a request to run on return.
+                // Only an unchanged refresh can retain a completed snapshot.
+                if !*stale && matches!(query, QueryState::Complete { .. }) {
+                    *query = QueryState::Idle;
+                }
+                return;
+            }
             _ => Vec::new(),
         };
 
@@ -1516,6 +1558,23 @@ impl Workspace {
         let routed = profile.connection_for(Tab::Object(id));
         if !routed.is_available() {
             return;
+        }
+        // On a retry, defer the current page exactly as on its first load.
+        // The completion handler will resume it once, even after a failure.
+        if let Some(ObjectBody::Relation {
+            structure,
+            offset,
+            sort,
+            ..
+        }) = profile
+            .session
+            .objects
+            .iter_mut()
+            .find(|tab| tab.id == id)
+            .map(|tab| &mut tab.body)
+            && page_needs_structure(profile.config.target(), structure, *offset, sort)
+        {
+            *structure = StructureState::Loading;
         }
         let profile_id = profile.id.clone();
         let generation = profile.generation;
@@ -3455,11 +3514,62 @@ fn relation_kind_label(kind: RelationKind) -> &'static str {
     }
 }
 
+/// A failed metadata read must not turn an unsorted page turn into a
+/// different arbitrary prefix. Keep the first preview available for diagnosis.
+fn page_needs_structure(
+    target: crate::db::Target,
+    structure: &StructureState,
+    offset: usize,
+    sort: &[SortKey],
+) -> bool {
+    target == crate::db::Target::built_in(crate::db::Engine::SqlServer)
+        && offset > 0
+        && sort.is_empty()
+        && matches!(
+            structure,
+            StructureState::Loading | StructureState::Failed(_)
+        )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     use crate::db::{Routine, RoutineKind, Schema};
+
+    #[test]
+    fn a_failed_sql_server_key_lookup_cannot_silently_page_an_arbitrary_prefix() {
+        use crate::db::{Engine, Target};
+        let server = Target::built_in(Engine::SqlServer);
+        let failed = StructureState::Failed("permission denied".into());
+        assert!(page_needs_structure(server, &failed, 10, &[]));
+        assert!(page_needs_structure(
+            server,
+            &StructureState::Loading,
+            10,
+            &[]
+        ));
+        let sort = [SortKey {
+            expression: "id".into(),
+            ascending: true,
+        }];
+        assert!(!page_needs_structure(server, &failed, 10, &sort));
+        assert!(!page_needs_structure(
+            server,
+            &StructureState::Loading,
+            10,
+            &sort
+        ));
+        assert!(!page_needs_structure(server, &failed, 0, &[]));
+        let keyless = StructureState::Loaded(Structure::default());
+        assert!(!page_needs_structure(server, &keyless, 10, &[]));
+        assert!(!page_needs_structure(
+            Target::built_in(Engine::Postgres),
+            &failed,
+            10,
+            &[]
+        ));
+    }
 
     fn stored(name: &str, routine: bool) -> store::StoredObject {
         store::StoredObject {
