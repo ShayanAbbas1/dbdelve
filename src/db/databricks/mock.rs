@@ -296,7 +296,9 @@ fn answer(stream: &mut TcpStream, pending: &CancelToken, cancelled: &mut bool) -
                     pending.ask();
                     json!({"statement_id":"update","status":{"state":"PENDING"}})
                 }
-                "UPDATE missing_id SET n = 2" => json!({}),
+                "SELECT * FROM missing_id"
+                | "UPDATE missing_id SET n = 2 WHERE id = 1"
+                | "UPDATE missing_id SET n = 2" => json!({}),
                 "UPDATE missing_status SET n = 2" => json!({"statement_id":"lost","status":{}}),
                 _ if sql.contains("people") => {
                     json!({"statement_id":"page","status":{"state":"PENDING"}})

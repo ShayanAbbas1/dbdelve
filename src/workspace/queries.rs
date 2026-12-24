@@ -3785,6 +3785,14 @@ impl Workspace {
                                 let landed = recorded.as_ref().map(|entry| {
                                     entry.failed(&error, started.elapsed(), cancel_landed)
                                 });
+                                // History keeps the original failure. Only the editor
+                                // needs this note; agents and imports report their own.
+                                if !generated && explain.is_none()
+                                    && let Some(warning) = target.editor_write_warning(&error, ran)
+                                {
+                                    error.message.push_str("\n\n");
+                                    error.message.push_str(warning);
+                                }
                                 // Into the user's statement, not the prefix
                                 // dbdelve put in front of it, which is on no
                                 // screen to count from.

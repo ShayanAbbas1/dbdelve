@@ -38190,6 +38190,26 @@ fn databricks_mock_opens_a_read_only_table_and_fetches_the_next_chunk(cx: &mut T
                 );
             }
         }
+        // The same missing receipt warrants a retry warning only for a write.
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_mode(crate::sql::Mode::ReadWrite, cx);
+        });
+        for (sql, warnings) in [
+            ("SELECT * FROM missing_id", 0),
+            ("UPDATE missing_id SET n = 2 WHERE id = 1", 1),
+        ] {
+            new_query_tab(&workspace, cx);
+            cx.simulate_input(sql);
+            cx.dispatch_action(crate::actions::RunQuery);
+            drive_until(cx, |cx| {
+                matches!(front_state(&workspace, cx), QueryState::Failed(_))
+            });
+            let QueryState::Failed(error) = front_state(&workspace, cx) else {
+                unreachable!()
+            };
+            assert!(error.lost_reply());
+            assert_eq!(error.message.matches("may still commit").count(), warnings);
+        }
         quit(workspace, cx);
     });
 }
