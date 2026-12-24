@@ -55,6 +55,9 @@ def suites(path):
         return {"windows", "vendor"}
     if path.startswith("vendor/"):
         return FULL
+    # The macOS updater tests package both real files with synthetic icons.
+    if path in {"assets/linux/install.sh", "assets/linux/dbdelve.desktop"}:
+        return {"linux", "macos"}
     if path.startswith("assets/linux/"):
         return {"linux"}
     if path.endswith(".ico") and path.startswith("assets/windows/"):

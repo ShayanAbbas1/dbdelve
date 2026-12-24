@@ -15,7 +15,9 @@ class Selection(unittest.TestCase):
         self.assertEqual(self.choose("README.md", "assets/screenshots/a.png"), set())
         self.assertEqual(self.choose("flake.lock", "nix/package.nix"), set())
         self.assertEqual(self.choose("src/completion.rs", "docs/agents/session.md"), {"linux"})
-        self.assertEqual(self.choose("assets/linux/dbdelve.desktop"), {"linux"})
+        for asset in ("install.sh", "dbdelve.desktop"):
+            self.assertEqual(self.choose("assets/linux/" + asset), {"linux", "macos"})
+        self.assertEqual(self.choose("assets/linux/icons/dbdelve-32.png"), {"linux"})
         self.assertEqual(self.choose("assets/themes/zed/ayu.json"), DESKTOP)
         self.assertEqual(self.choose("src/views.rs", "src/icons.rs"), DESKTOP)
         self.assertEqual(self.choose("src/views.rs", "src/workspace/e2e.rs"), APP)
