@@ -3020,6 +3020,8 @@ impl Workspace {
                         profile.session.notice = Some(unpicked.message.clone());
                     }
                     let reported = result.as_ref().ok().and_then(Reported::of);
+                    // A failed SET on the previous connection cannot gate the new one.
+                    profile.holds = Arc::default();
                     profile.held = result.is_ok();
                     profile.connected_script = ran_script;
                     profile.state = match result {

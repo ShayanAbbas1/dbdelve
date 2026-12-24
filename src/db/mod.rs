@@ -319,7 +319,7 @@ pub(crate) fn transaction_kept_open(error: &DbError) -> bool {
     error.message.ends_with(TRANSACTION_KEPT_OPEN)
 }
 
-const UNPLACED: &str = "The statement was not sent:";
+pub(crate) const UNPLACED: &str = "The statement was not sent:";
 
 /// An error from putting a bound tab's database and schema back, which is
 /// dbdelve's own call and not the user's statement: no byte of their text is

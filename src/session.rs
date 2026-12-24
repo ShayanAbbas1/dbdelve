@@ -237,7 +237,8 @@ pub(crate) struct Profile {
 #[derive(Default)]
 pub(crate) struct HoldLine {
     latest: AtomicU64,
-    finished: tokio::sync::watch::Sender<u64>,
+    /// The last completed stamp and whether its SET succeeded.
+    finished: tokio::sync::watch::Sender<(u64, bool)>,
     turn: Mutex<()>,
 }
 
@@ -263,16 +264,29 @@ impl HoldLine {
             return Ok(false);
         }
         let result = hold();
-        self.finished.send_replace(stamp);
+        self.finished.send_replace((stamp, result.is_ok()));
         result.map(|()| true)
+    }
+
+    pub(crate) fn failed(&self) -> bool {
+        let (stamp, succeeded) = *self.finished.borrow();
+        stamp != 0 && !succeeded
     }
 
     /// A BEGIN issued immediately after choosing a mode must not overtake
     /// its SET. Wait off the blocking pool that the SET itself needs.
-    pub(crate) async fn wait_for_hold(&self) {
+    /// False after a failure until a new hold succeeds. A fresh connection
+    /// was already held by the driver when it opened.
+    pub(crate) async fn wait_for_hold(&self) -> bool {
         let stamp = self.latest.load(Ordering::SeqCst);
+        if stamp == 0 {
+            return true;
+        }
         let mut finished = self.finished.subscribe();
-        let _ = finished.wait_for(|done| *done >= stamp).await;
+        finished
+            .wait_for(|(done, _)| *done >= stamp)
+            .await
+            .is_ok_and(|done| done.1)
     }
 }
 

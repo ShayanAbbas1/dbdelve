@@ -44509,6 +44509,58 @@ fn the_servers_word_on_the_transaction_outranks_what_was_sent(cx: &mut TestAppCo
 }
 
 #[gpui::test]
+fn postgres_mode_failure_stops_an_approved_write_until_retry(cx: &mut TestAppContext) {
+    use crate::sql::Mode;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_a_writable_t(cx);
+        as_postgres(&workspace, cx);
+        workspace.update(cx, |workspace, cx| workspace.set_mode(Mode::ReadOnly, cx));
+        settle(cx);
+        workspace.update(cx, |workspace, cx| {
+            let tab = workspace.profile().unwrap().session.active;
+            workspace.execute_own("INSERT INTO t VALUES (1)".into(), tab, None, cx);
+            assert!(workspace.profile().unwrap().session.pending_run.is_some());
+            workspace.approve_pending_run(cx);
+            // Before the queued run takes its turn, simulate a release
+            // applied by the server but whose reply was lost.
+            let profile = workspace.profile().unwrap();
+            assert_eq!(profile.mode, Mode::ReadWrite);
+            let stamp = profile.holds.stamp();
+            let result = profile.holds.send(stamp, || {
+                profile.connection().unwrap().set_read_only(false).unwrap();
+                Err(crate::db::DbError {
+                    message: "Lost SET reply".into(),
+                    position: None,
+                })
+            });
+            let (id, generation) = (profile.id.clone(), profile.generation);
+            assert!(profile.holds.failed());
+            workspace.finish_mode_hold(&id, generation, None, stamp, result, cx);
+        });
+        settle(cx);
+        query_tab(&workspace, cx, |tab, _, _| {
+            let QueryState::Failed(error) = &tab.query else {
+                panic!("the approved write should have been stopped");
+            };
+            assert!(crate::db::sent_nothing(error));
+            assert!(error.message.contains("mode could not be confirmed"));
+        });
+        // A refused BEGIN must not leave the profile too busy to retry.
+        workspace.update(cx, |workspace, cx| {
+            let tab = workspace.profile().unwrap().session.active;
+            workspace.execute_own("BEGIN".into(), tab, None, cx);
+        });
+        settle(cx);
+        assert!(!in_transaction(&workspace, cx));
+        workspace.update(cx, |workspace, cx| workspace.set_mode(Mode::ReadWrite, cx));
+        run_in_front(&workspace, cx, "SELECT count(*) FROM t");
+        assert_eq!(answer(&workspace, cx).as_deref(), Some("0"));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn postgres_mode_changes_wait_for_object_queries_and_counts(cx: &mut TestAppContext) {
     use crate::{session::RowCount, sql::Mode};
 

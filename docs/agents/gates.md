@@ -786,7 +786,9 @@ The core of the mode check is in `AGENTS.md`, "Connection modes". The detail:
   finish the transaction without opening the next one. A refused upgrade
   stops its queue and leaves any pending edit alone. The next statement
   waits for the session's hold before taking the connection, so an immediate
-  `BEGIN` cannot race ahead of it.
+  `BEGIN` cannot race ahead of it. If the primary or target session's
+  hold failed, the statement stays unsent until a mode retry or reconnect
+  confirms the mode. A lost reply does not establish what the server applied.
 
 ## Startup script
 

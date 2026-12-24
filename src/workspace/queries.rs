@@ -3036,7 +3036,7 @@ impl Workspace {
             // A bound tab with no session open for its database opens one
             // first, and keeps it where the tree and a Cancel find it before
             // anything is sent on it (`Workspace::keep_session`).
-            let ready = if let Some(message) = refusal {
+            let mut ready = if let Some(message) = refusal {
                 Err(DbError {
                     message,
                     position: None,
@@ -3098,17 +3098,28 @@ impl Workspace {
                     }
                 }
             };
+            // A lost reply does not say whether SET took effect. Do not
+            // dispatch under an unconfirmed mode, even on a bound session.
+            let mode_failed = match (&ready, holds) {
+                (Ok((_, bound)), Some(holds)) => {
+                    !holds.wait_for_hold().await || match bound {
+                        Some(session) => !session.holds.wait_for_hold().await,
+                        None => false,
+                    }
+                }
+                _ => false,
+            };
+            if mode_failed {
+                ready = Err(DbError {
+                    message: format!("{} the connection mode could not be confirmed. Choose the mode again or reconnect.", db::UNPLACED),
+                    position: None,
+                });
+            }
             // Blocks for as long as the server takes, and statements queued
             // behind it on the same session block on its lock, so none of them
             // may hold one of the executor's threads (`spawn_blocking`).
             let (result, lost, read_back, unknown, (applied, written), written_rows, bound) = match ready {
                 Ok((connection, bound)) => {
-                    if let Some(holds) = holds {
-                        match &bound {
-                            Some(session) => session.holds.wait_for_hold().await,
-                            None => holds.wait_for_hold().await,
-                        }
-                    }
                     let (result, lost, read_back, unknown, applied, written_rows) =
                         spawn_blocking(cx.background_executor(), {
                             let bound = bound.clone();
@@ -3330,7 +3341,11 @@ impl Workspace {
                         let outlived_end = result
                             .as_ref()
                             .is_ok_and(crate::db::transaction_still_open);
-                        if let Some((sent, lone, reopens, sent_at, since)) = &ending
+                        if mode_failed && let Some(at) = published {
+                            // SET only runs between transactions. A BEGIN
+                            // marked on submission never reached the server.
+                            profile.ended_by_server(at);
+                        } else if let Some((sent, lone, reopens, sent_at, since)) = &ending
                             && (lost || !profile.superseded(*sent_at))
                         {
                             commit_rolled_back = error.is_none()
