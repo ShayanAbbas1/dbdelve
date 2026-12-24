@@ -29,7 +29,17 @@ refused, because the certificate would be checked against the tunnel's address.
 ## What it does and does not do yet
 
 You can browse schemas, run SQL, inspect table structure and copy DDL.
-The grid is read-only. The SQL editor can run writes when the profile and
+Copy DDL and Show DDL use `DBMS_METADATA` for tables, views and materialized
+views. Oracle may restrict definitions outside your own schema.
+
+You can export query results to CSV and JSON. For SQL INSERT exports, prefer
+CSV or JSON when a value exceeds Oracle’s standard literal limit (4000 bytes
+of text or 2000 bytes of binary), or includes time zones or intervals. The
+exporter refuses those INSERTs. Check empty LOBs and unsupported column types
+before moving data. Result exports use the values displayed in the grid.
+
+Import Rows, DBeaver and TablePlus profile imports, SQL schema dumps and ER
+diagrams are unavailable for Oracle. The grid is read-only. The SQL editor can run writes when the profile and
 database permissions allow them.
 
 - After a write or a locking read such as `SELECT ... FOR UPDATE`, finish

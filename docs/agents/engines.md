@@ -1391,7 +1391,7 @@ Decided, and not to be re-litigated:
 ## Oracle
 
 Oracle runs on its own driver (`src/db/oracle.rs`, the vendored `oracledb`, see
-`stack.md`) and is at the **read-only tier**: `Abilities::NONE`, so no cell
+`stack.md`) and is at the **read-only tier** with Copy and Show DDL enabled. No cell
 edits, inserts or imports until the writes below are admitted. A profile's
 Database field is a **service name** (Easy Connect cannot name a SID), which is
 why the DBeaver and TablePlus importers still refuse Oracle: their connections
@@ -1424,9 +1424,9 @@ may name a SID, and an imported profile that cannot connect is worse than none.
   driver always does, so they ask for no less than the mode says. The
   certificate field is the wallet directory (`ewallet.pem`). Through a tunnel
   the three refuse by name: the driver verifies against the address it dials.
-- **Cancel** sends the driver's interrupt on plain TCP, and the session
-  survives. Over TLS it shuts the socket and the session is lost
-  (`Connection::is_lost`); `target::cancel_cost` tells the user.
+- **Cancel** targets the active run. A TCP session survives when the server
+  acknowledges the break. A late reply, an unacknowledged break or TLS
+  cancellation retires the session and rolls back outstanding work.
 - **Writes wait on** a transaction the apply can bracket (`BEGIN` opens a PL/SQL
   block, and a transaction opens itself with the first statement:
   `Transaction` has no Oracle spelling yet) and on the write gate reading

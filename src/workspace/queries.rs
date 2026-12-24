@@ -2993,7 +2993,7 @@ impl Workspace {
             // behind another tab's long statement.
             let failed = result.is_err() || matches!(read_back, Some(Err(_)));
             let apart = role_change && generated && verification.is_none() && binding.is_none();
-            let lost = !alongside && !apart && failed && connection.is_lost();
+            let lost = !alongside && !apart && connection.lost_after_query(failed);
             (
                 result,
                 lost,

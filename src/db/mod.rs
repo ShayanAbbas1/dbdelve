@@ -1343,6 +1343,14 @@ impl Engine {
         }
     }
 
+    /// Refuse SQL output when this engine cannot replay the displayed cell.
+    pub fn check_insert_value(self, value: &str, data_type: &str) -> Result<(), &'static str> {
+        if self == Self::Oracle {
+            oracle::check_insert_value(value, data_type)?;
+        }
+        Ok(())
+    }
+
     /// [`Hooks::fetched_literal`].
     pub fn fetched_literal(self, value: &str, data_type: &str) -> Option<String> {
         (self.spec().hooks.fetched_literal?)(value, data_type)
@@ -2830,7 +2838,7 @@ impl Connection {
             Self::Postgres(connection) => connection.query(sql, fetch),
             Self::MySql(connection) => connection.query(sql, fetch),
             Self::SqlServer(connection) => connection.query(sql, fetch),
-            Self::Oracle(connection) => connection.query(sql, fetch),
+            Self::Oracle(connection) => connection.query_with(sql, cancel, fetch),
             Self::Sqlite(connection) => connection.query(sql, fetch),
             Self::Turso(connection) => connection.query(sql, fetch),
             Self::DuckDb(connection) => connection.query(sql, fetch),
@@ -3349,7 +3357,7 @@ impl Connection {
             Self::Postgres(connection) => connection.catalog(),
             Self::MySql(connection) => connection.catalog(shown),
             Self::SqlServer(connection) => connection.catalog(),
-            Self::Oracle(connection) => connection.catalog(),
+            Self::Oracle(connection) => connection.catalog(&CancelToken::default()),
             Self::Sqlite(connection) => connection.catalog(),
             Self::Turso(connection) => connection.catalog(),
             Self::DuckDb(connection) => connection.catalog(),
@@ -3381,7 +3389,7 @@ impl Connection {
             Self::DuckDb(connection) => connection.catalog(),
             Self::Snowflake(connection) => connection.catalog_cancellable(cancel),
             Self::ClickHouse(connection) => connection.catalog_cancellable(shown, cancel),
-            Self::Oracle(connection) => connection.catalog(),
+            Self::Oracle(connection) => connection.catalog(cancel),
             Self::MongoDb(connection) => connection.catalog_cancellable(cancel),
             Self::Redis(connection) => connection.catalog(),
             Self::External(connection) => connection.catalog(),
@@ -3460,7 +3468,7 @@ impl Connection {
                 || connection.sequences_cancellable(cancel),
             ),
             Self::ClickHouse(_) => Ok(Catalog::default()),
-            Self::Oracle(connection) => connection.routines(),
+            Self::Oracle(connection) => connection.routines(cancel),
             Self::MongoDb(connection) => connection.routines(),
             Self::Redis(_) | Self::External(_) => Ok(Catalog::default()),
         }?;
@@ -3522,7 +3530,7 @@ impl Connection {
             Self::ClickHouse(connection) => {
                 connection.structure_cancellable(schema, relation, cancel)
             }
-            Self::Oracle(connection) => connection.structure(schema, relation),
+            Self::Oracle(connection) => connection.structure(schema, relation, cancel),
             Self::MongoDb(connection) => connection.structure_cancellable(schema, relation, cancel),
             Self::Redis(connection) => connection.structure(schema, relation),
             Self::External(connection) => connection.structure(schema, relation),
@@ -3551,7 +3559,7 @@ impl Connection {
                     connection.sequences()
                 })
             }
-            Self::Oracle(connection) => connection.routines(),
+            Self::Oracle(connection) => connection.routines(&CancelToken::default()),
             Self::Sqlite(connection) => connection.routines(),
             Self::Turso(connection) => connection.routines(),
             Self::DuckDb(connection) => {
@@ -3685,7 +3693,7 @@ impl Connection {
             Self::Postgres(connection) => connection.databases(),
             Self::MySql(connection) => connection.databases(),
             Self::SqlServer(connection) => connection.databases(),
-            Self::Oracle(connection) => connection.databases(),
+            Self::Oracle(connection) => connection.databases(&CancelToken::default()),
             Self::MongoDb(connection) => connection.databases(),
             Self::Redis(connection) => connection.databases(),
             Self::Snowflake(connection) => connection.databases(),
@@ -3818,7 +3826,9 @@ impl Connection {
             Self::Postgres(connection) => connection.structure(schema, relation),
             Self::MySql(connection) => connection.structure(schema, relation),
             Self::SqlServer(connection) => connection.structure(schema, relation),
-            Self::Oracle(connection) => connection.structure(schema, relation),
+            Self::Oracle(connection) => {
+                connection.structure(schema, relation, &CancelToken::default())
+            }
             Self::Sqlite(connection) => connection.structure(schema, relation),
             Self::Turso(connection) => connection.structure(schema, relation),
             Self::DuckDb(connection) => connection.structure(schema, relation),
@@ -3952,7 +3962,9 @@ impl Connection {
             Self::Postgres(connection) => connection.ddl(schema, relation, kind),
             Self::MySql(connection) => connection.ddl(schema, relation),
             Self::SqlServer(connection) => connection.ddl(schema, relation, kind),
-            Self::Oracle(connection) => connection.ddl(schema, relation),
+            Self::Oracle(connection) => {
+                connection.ddl(schema, relation, kind, &CancelToken::default())
+            }
             Self::Sqlite(connection) => connection.ddl(schema, relation),
             Self::Turso(connection) => connection.ddl(schema, relation),
             Self::DuckDb(connection) => connection.ddl(schema, relation),
@@ -4008,7 +4020,7 @@ impl Connection {
             Self::Postgres(connection) => connection.databases(),
             Self::MySql(connection) => connection.databases_cancellable(cancel),
             Self::SqlServer(connection) => connection.databases_cancellable(cancel),
-            Self::Oracle(connection) => connection.databases(),
+            Self::Oracle(connection) => connection.databases(cancel),
             Self::MongoDb(connection) => connection.databases(),
             Self::Redis(connection) => connection.databases(),
             Self::Snowflake(connection) => connection.databases_cancellable(cancel),
@@ -4046,7 +4058,7 @@ impl Connection {
             Self::ClickHouse(connection) => {
                 connection.ddl_cancellable(schema, relation, kind, cancel)
             }
-            Self::Oracle(connection) => connection.ddl(schema, relation),
+            Self::Oracle(connection) => connection.ddl(schema, relation, kind, cancel),
             Self::MongoDb(connection) => connection.ddl(schema, relation),
             Self::Redis(connection) => connection.ddl(schema, relation),
             Self::External(_) => Err(plain_error(
@@ -4141,7 +4153,12 @@ impl Connection {
             stops_alongside.then(|| {
                 alongside
                     .iter()
-                    .map(|connection| connection.cancel(&CancelToken::default()))
+                    .map(|connection| match connection {
+                        // The sending lock is already held. Re-entering
+                        // stop_alongside with this token would deadlock.
+                        Self::Oracle(oracle) => oracle.cancel(cancel),
+                        _ => connection.cancel(&CancelToken::default()),
+                    })
                     .fold(Ok(()), Result::and)
             })
         }) {
@@ -4151,7 +4168,7 @@ impl Connection {
             Self::Postgres(connection) => connection.cancel(),
             Self::MySql(connection) => connection.cancel(),
             Self::SqlServer(connection) => connection.cancel(),
-            Self::Oracle(connection) => connection.cancel(),
+            Self::Oracle(connection) => connection.cancel(cancel),
             Self::Sqlite(connection) => connection.cancel(),
             Self::Turso(connection) => connection.cancel(),
             Self::DuckDb(connection) => connection.cancel(),
@@ -4160,6 +4177,16 @@ impl Connection {
             Self::MongoDb(connection) => connection.cancel(cancel),
             Self::Redis(connection) => connection.cancel(),
             Self::External(connection) => connection.cancel(cancel),
+        }
+    }
+
+    /// A late Cancel can retire an Oracle session even on success. Checking
+    /// the flag costs no round trip and cannot wait on the next statement.
+    pub fn lost_after_query(&self, failed: bool) -> bool {
+        if failed {
+            self.is_lost()
+        } else {
+            matches!(self, Self::Oracle(connection) if connection.retired())
         }
     }
 

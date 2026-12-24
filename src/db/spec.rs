@@ -2580,8 +2580,14 @@ pub(crate) const ORACLE: EngineSpec = EngineSpec {
     },
     // The read-only tier: browsing and queries first. Editing waits for a
     // transaction the apply can bracket and a literal the write gate reads.
-    abilities: Abilities::NONE,
-    hooks: Hooks::NONE,
+    abilities: Abilities {
+        copies_ddl: true,
+        ..Abilities::NONE
+    },
+    hooks: Hooks {
+        fetched_literal: Some(oracle::fetched_literal),
+        ..Hooks::NONE
+    },
 };
 
 pub(crate) const GENERIC: EngineSpec = EngineSpec {

@@ -27,8 +27,9 @@ use oracledb::{ErrorKind, InterruptHandle, Interrupted, Metadata, Row as OracleR
 
 use super::tunnel::{Tunnel, tunnelled};
 use super::{
-    Catalog, Column, DbError, Fetch, QueryResult, Row, RowBuilder, ServerConfig, Stopped,
-    Structure, assemble_catalog, assemble_databases, assemble_structure, plain_error,
+    CANCELLED_UNSENT, CancelToken, Catalog, Column, DbError, Fetch, QueryResult, Row, RowBuilder,
+    ServerConfig, Stopped, Structure, assemble_catalog, assemble_databases, assemble_structure,
+    plain_error,
 };
 use crate::tls::SslMode;
 
@@ -178,13 +179,47 @@ pub struct Connection {
     tunnel: Option<Arc<Tunnel>>,
 }
 
-#[derive(Default, PartialEq, Eq)]
+#[derive(Default)]
 enum Call {
     #[default]
     Idle,
-    Running,
+    Running(CancelToken),
     Cancelling(Arc<()>),
     ShutDown,
+}
+
+impl Call {
+    /// Checked while holding the call lock. A Cancel either marks this run
+    /// before it starts or finds its own token installed when it takes the lock.
+    fn start(&mut self, cancel: &CancelToken) -> Result<(), DbError> {
+        if cancel.is_asked() {
+            return Err(plain_error(CANCELLED_UNSENT.into()));
+        }
+        *self = Self::Running(cancel.clone());
+        Ok(())
+    }
+
+    fn running(&self, cancel: &CancelToken) -> bool {
+        matches!(self, Self::Running(active) if active.is(cancel))
+    }
+
+    /// A reply can beat a break or a socket shutdown. Keep the reply, but
+    /// never invite a COMMIT on a session that cannot receive it.
+    fn finish(&self, result: &mut Result<QueryResult, DbError>) -> bool {
+        let retire = matches!(self, Self::Cancelling(_))
+            && !matches!(result, Err(error) if is_cancel(&error.message));
+        if (retire || matches!(self, Self::ShutDown))
+            && let Ok(ran) = result
+        {
+            ran.transaction_open = Some(false);
+            ran.notice = Some(
+                "The statement finished, but Cancel closed the Oracle session. \
+                 Any uncommitted work will be rolled back."
+                    .into(),
+            );
+        }
+        retire
+    }
 }
 
 impl Connection {
@@ -227,8 +262,12 @@ impl Connection {
 
     /// Whether the session behind a failed statement is gone: a Cancel shut its
     /// socket, or the driver says the line is dead.
-    pub fn is_lost(&self) -> bool {
+    pub fn retired(&self) -> bool {
         self.lost.load(Ordering::Relaxed)
+    }
+
+    pub fn is_lost(&self) -> bool {
+        self.retired()
             || self
                 .connection
                 .lock()
@@ -238,9 +277,10 @@ impl Connection {
     /// Stops the call in flight, from a thread of its own: the one running it
     /// holds the connection. Whether the session survives depends on the
     /// transport, and an engine tells the user so through [`Self::is_lost`].
-    pub fn cancel(&self) -> Result<(), DbError> {
+    pub fn cancel(&self, cancel: &CancelToken) -> Result<(), DbError> {
+        cancel.ask();
         let mut call = self.call.lock().unwrap_or_else(|error| error.into_inner());
-        if *call != Call::Running {
+        if !call.running(cancel) {
             return Ok(());
         }
         match self.interrupt.interrupt() {
@@ -277,6 +317,11 @@ impl Connection {
         let _ = self.interrupt.shutdown();
     }
 
+    #[cfg(test)]
+    fn query(&self, sql: &str, fetch: Fetch) -> Result<QueryResult, DbError> {
+        self.query_with(sql, &CancelToken::default(), fetch)
+    }
+
     /// Run one statement verbatim, keeping what `fetch` asks for of its rows;
     /// see [`super::Connection::query`].
     ///
@@ -284,22 +329,26 @@ impl Connection {
     /// statements leaves each without its `;`, which a SQL statement must not
     /// have here and a PL/SQL block must, so a block gets back the one it was
     /// cut from.
-    pub fn query(&self, sql: &str, fetch: Fetch) -> Result<QueryResult, DbError> {
+    pub fn query_with(
+        &self,
+        sql: &str,
+        cancel: &CancelToken,
+        fetch: Fetch,
+    ) -> Result<QueryResult, DbError> {
         let connection = self.connection.lock().map_err(|_| DbError {
             message: "The connection is unavailable after an earlier internal failure.".into(),
             position: None,
         })?;
-        let mut call = self.call.lock().unwrap_or_else(|error| error.into_inner());
+        // A shared lane unregisters under the sending lock. Even on an
+        // early return, release the call lock before dropping that guard.
         let held = fetch.hold()?;
-        *call = Call::Running;
-        drop(call);
-        let result = self.run(&connection, sql, fetch);
         let mut call = self.call.lock().unwrap_or_else(|error| error.into_inner());
-        // A normal reply can beat the break. Keep that result, but discard
-        // the session before its pending ORA-01013 reaches another query.
-        if matches!(*call, Call::Cancelling(_))
-            && !matches!(&result, Err(error) if is_cancel(&error.message))
-        {
+        call.start(cancel)?;
+        drop(call);
+        let mut result = self.run(&connection, sql, fetch);
+        let mut call = self.call.lock().unwrap_or_else(|error| error.into_inner());
+        // Do not let a pending ORA-01013 reach another query.
+        if call.finish(&mut result) {
             self.retire(&mut call);
         }
         *call = Call::Idle;
@@ -409,28 +458,36 @@ impl Connection {
     }
 
     /// A statement the catalog runs, with no feed and no limit.
-    fn internal_query(&self, sql: &str) -> Result<QueryResult, DbError> {
-        self.query(sql, Fetch::default())
+    fn internal_query(&self, sql: &str, cancel: &CancelToken) -> Result<QueryResult, DbError> {
+        self.query_with(sql, cancel, Fetch::default())
     }
 
-    pub fn databases(&self) -> Result<super::Databases, DbError> {
-        assemble_databases(&self.internal_query(DATABASES_SQL)?)
+    pub fn databases(&self, cancel: &CancelToken) -> Result<super::Databases, DbError> {
+        assemble_databases(&self.internal_query(DATABASES_SQL, cancel)?)
     }
 
-    pub fn catalog(&self) -> Result<Catalog, DbError> {
-        assemble_catalog(self.internal_query(RELATIONS_SQL)?, QueryResult::default())
+    pub fn catalog(&self, cancel: &CancelToken) -> Result<Catalog, DbError> {
+        assemble_catalog(
+            self.internal_query(RELATIONS_SQL, cancel)?,
+            QueryResult::default(),
+        )
     }
 
-    pub fn routines(&self) -> Result<Catalog, DbError> {
+    pub fn routines(&self, cancel: &CancelToken) -> Result<Catalog, DbError> {
         let routines = emptied(
-            self.internal_query(ROUTINES_SQL)?,
+            self.internal_query(ROUTINES_SQL, cancel)?,
             &["identity_arguments", "result_type", "definition"],
         )?;
         assemble_catalog(QueryResult::default(), routines)
     }
 
-    pub fn structure(&self, schema: &str, relation: &str) -> Result<Structure, DbError> {
-        let ask = |sql: &str| self.internal_query(&structure_sql(sql, schema, relation));
+    pub fn structure(
+        &self,
+        schema: &str,
+        relation: &str,
+        cancel: &CancelToken,
+    ) -> Result<Structure, DbError> {
+        let ask = |sql: &str| self.internal_query(&structure_sql(sql, schema, relation), cancel);
         assemble_structure(
             emptied(ask(STRUCTURE_COLUMNS_SQL)?, &["column_default"])?,
             ask(STRUCTURE_INDEXES_SQL)?,
@@ -438,29 +495,35 @@ impl Connection {
         )
     }
 
-    /// `DBMS_METADATA`'s text is a `CLOB`, read a slice at a time because a
-    /// SQL `VARCHAR2` holds 4000 bytes and a slice of 1000 characters is that
-    /// at most.
-    pub fn ddl(&self, schema: &str, relation: &str) -> Result<String, DbError> {
-        const SLICE: usize = 1000;
-        let mut ddl = String::new();
-        loop {
-            let sql = format!(
-                "SELECT DBMS_LOB.SUBSTR(DBMS_METADATA.GET_DDL('TABLE', {}, {}), {SLICE}, {}) AS \"ddl\" FROM DUAL",
-                literal(relation),
-                literal(schema),
-                ddl.chars().count() + 1,
-            );
-            let result = self.internal_query(&sql)?;
-            let Some(slice) = result.rows.first().and_then(|row| row.get(0)) else {
-                break;
-            };
-            if slice.is_empty() {
-                break;
-            }
-            ddl.push_str(slice);
-        }
-        Ok(ddl.trim().to_string())
+    /// Fetch the CLOB directly. The driver reads it as LONG text, avoiding
+    /// both SQL VARCHAR2 limits and offsets inside UTF-16 surrogate pairs.
+    pub fn ddl(
+        &self,
+        schema: &str,
+        relation: &str,
+        kind: super::RelationKind,
+        cancel: &CancelToken,
+    ) -> Result<String, DbError> {
+        let object_type = match kind {
+            super::RelationKind::Table | super::RelationKind::PartitionedTable => "TABLE",
+            super::RelationKind::View => "VIEW",
+            super::RelationKind::MaterializedView => "MATERIALIZED_VIEW",
+            _ => return Err(plain_error("Unsupported Oracle object type.".into())),
+        };
+        let sql = format!(
+            "SELECT DBMS_METADATA.GET_DDL('{object_type}', {}, {}) AS \"ddl\" FROM DUAL",
+            literal(relation),
+            literal(schema),
+        );
+        let result = self.internal_query(&sql, cancel)?;
+        result
+            .rows
+            .first()
+            .and_then(|row| row.get(0))
+            .map(str::trim)
+            .filter(|ddl| ddl.starts_with("CREATE"))
+            .map(str::to_owned)
+            .ok_or_else(|| plain_error("Oracle returned no readable definition.".into()))
     }
 
     /// A failed call as the user is told of it. A dead line is remembered, so
@@ -478,7 +541,7 @@ impl Connection {
 }
 
 fn call_error(error: &oracledb::Error, call: &Call) -> DbError {
-    if *call == Call::ShutDown
+    if matches!(call, Call::ShutDown)
         && matches!(
             error.kind(),
             ErrorKind::DeadConnection | ErrorKind::StreamOperation | ErrorKind::TlsOperation
@@ -541,6 +604,57 @@ fn literal(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 
+/// A STANDARD Oracle database accepts at most 4000 bytes per SQL text
+/// literal. A binary value takes two hex digits per byte. Do not emit SQL
+/// that would fail, or silently turn an empty LOB into NULL.
+pub(super) fn check_insert_value(value: &str, data_type: &str) -> Result<(), &'static str> {
+    let binary = matches!(
+        data_type.split('(').next(),
+        Some("RAW" | "LONG RAW" | "BLOB")
+    );
+    if binary {
+        let payload = value.strip_prefix("0x").unwrap_or_default();
+        if payload.is_empty()
+            || payload.len() > 4000
+            || !payload.len().is_multiple_of(2)
+            || !payload.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err("Cannot export this Oracle binary as an INSERT. Choose CSV or JSON.");
+        }
+    } else if value.len() > 4000 {
+        return Err("Value exceeds the Oracle SQL literal limit. Choose CSV or JSON.");
+    } else if data_type.contains("TIME ZONE") || data_type.starts_with("INTERVAL") {
+        return Err(
+            "Cannot replay this Oracle time zone or interval as an INSERT. Choose CSV or JSON.",
+        );
+    }
+    Ok(())
+}
+
+/// SQL exports start from the driver's display text. Oracle LONG is text,
+/// and its dates must be independent of the importing session's NLS settings.
+pub(super) fn fetched_literal(value: &str, data_type: &str) -> Option<String> {
+    let ty = data_type.to_ascii_uppercase();
+    let base = ty.split('(').next()?.trim();
+    match base {
+        "RAW" | "LONG RAW" | "BLOB" => {
+            let payload = value.strip_prefix("0x")?;
+            (payload.len().is_multiple_of(2) && payload.bytes().all(|c| c.is_ascii_hexdigit()))
+                .then(|| format!("HEXTORAW('{}')", payload))
+        }
+        "LONG" if value.parse::<f64>().is_ok() => Some(literal(value)),
+        "DATE" => Some(format!(
+            "TO_DATE({}, 'YYYY-MM-DD\"T\"HH24:MI:SS')",
+            literal(value)
+        )),
+        "TIMESTAMP" if !ty.contains("TIME ZONE") => Some(format!(
+            "TIMESTAMP {}",
+            literal(&value.replacen('T', " ", 1))
+        )),
+        _ => None,
+    }
+}
+
 fn query_error(error: &oracledb::Error) -> DbError {
     DbError {
         message: error.to_string(),
@@ -551,7 +665,8 @@ fn query_error(error: &oracledb::Error) -> DbError {
 /// Whether a failure is the interrupt a Cancel sent, which the caller shows as
 /// a cancellation rather than as an error.
 pub fn is_cancel(message: &str) -> bool {
-    message == SESSION_CANCELLED || message.contains(&format!("ORA-{CANCELLED:05}"))
+    matches!(message, SESSION_CANCELLED | CANCELLED_UNSENT)
+        || message.contains(&format!("ORA-{CANCELLED:05}"))
 }
 
 fn unreachable_through_a_tunnel(server: &ServerConfig) -> DbError {
@@ -713,6 +828,64 @@ mod tests {
         );
     }
 
+    #[test]
+    fn oracle_menus_offer_ddl_but_no_import_schema_dump_or_diagram() {
+        use crate::db::{Engine, RelationKind, Target};
+        let target = Target::built_in(Engine::Oracle);
+        for kind in [
+            RelationKind::Table,
+            RelationKind::View,
+            RelationKind::MaterializedView,
+        ] {
+            let [reads, _] = crate::explorer::relation_copies(target, "HR", "STAFF", kind);
+            assert!(reads.iter().any(|(label, _)| *label == "Copy DDL"));
+            assert!(!target.takes_imports(kind));
+        }
+        assert!(target.exports_schema().is_none());
+        assert!(!target.draws_diagrams());
+    }
+
+    #[test]
+    fn oracle_export_preserves_binary_and_numeric_looking_text() {
+        let engine = crate::db::Engine::Oracle;
+        for ty in ["RAW(8)", "BLOB", "LONG RAW"] {
+            assert_eq!(
+                engine.fetched_literal("0xDEAD", ty).as_deref(),
+                Some("HEXTORAW('DEAD')")
+            );
+        }
+        assert_eq!(
+            engine.fetched_literal("0007", "LONG").as_deref(),
+            Some("'0007'")
+        );
+        assert_eq!(engine.fetched_literal("0xDEAD", "VARCHAR2(8)"), None);
+    }
+
+    #[test]
+    fn oracle_insert_exports_refuse_lossy_or_oversized_values() {
+        use crate::export::{ExportFormat, InsertTarget};
+        for (ty, value) in [
+            ("LONG RAW", "0x".into()),
+            ("BLOB", format!("0x{}", "AB".repeat(2001))),
+            ("LONG", "é".repeat(2001)),
+            ("TIMESTAMP(3) WITH TIME ZONE", "2024-05-06T07:08:09".into()),
+        ] {
+            let result = QueryResult {
+                columns: vec![Column {
+                    name: "V".into(),
+                    data_type: Some(ty.into()),
+                }],
+                rows: vec![Row::new([Some(value.as_str())]).unwrap()],
+                ..QueryResult::default()
+            };
+            let render = |format: ExportFormat| {
+                format.render(crate::db::Engine::Oracle, &InsertTarget::default(), &result)
+            };
+            assert!(render(ExportFormat::Inserts).is_err(), "{ty}");
+            assert!(render(ExportFormat::Json).is_ok(), "{ty}");
+        }
+    }
+
     /// The server the `live_` tests talk to, from `dbdelve_ORACLE_URL`.
     fn live() -> Connection {
         let url = std::env::var("dbdelve_ORACLE_URL").expect("dbdelve_ORACLE_URL is required");
@@ -822,7 +995,7 @@ mod tests {
     #[test]
     #[ignore]
     fn live_the_catalog_lists_the_seeded_relations_and_no_dictionary() {
-        let catalog = live().catalog().unwrap();
+        let catalog = live().catalog(&CancelToken::default()).unwrap();
         let names: Vec<(&str, &str)> = catalog
             .schemas
             .iter()
@@ -844,7 +1017,9 @@ mod tests {
     #[test]
     #[ignore]
     fn live_structure_names_the_key_the_index_and_the_constraints() {
-        let structure = live().structure("DBDELVE", "ACCOUNTS").unwrap();
+        let structure = live()
+            .structure("DBDELVE", "ACCOUNTS", &CancelToken::default())
+            .unwrap();
         assert_eq!(structure.columns.len(), 5);
         assert_eq!(
             structure.columns[0].default.as_deref(),
@@ -862,7 +1037,9 @@ mod tests {
                 .iter()
                 .any(|i| i.name == "ACCOUNTS_EMAIL_UX")
         );
-        let orders = live().structure("DBDELVE", "ORDERS").unwrap();
+        let orders = live()
+            .structure("DBDELVE", "ORDERS", &CancelToken::default())
+            .unwrap();
         assert!(
             orders
                 .constraints
@@ -874,9 +1051,63 @@ mod tests {
     #[test]
     #[ignore]
     fn live_ddl_reads_back_in_full() {
-        let ddl = live().ddl("DBDELVE", "ACCOUNTS").unwrap();
+        let ddl = live()
+            .ddl(
+                "DBDELVE",
+                "ACCOUNTS",
+                crate::db::RelationKind::Table,
+                &CancelToken::default(),
+            )
+            .unwrap();
         assert!(ddl.starts_with("CREATE TABLE"), "{ddl}");
         assert!(ddl.contains("\"BALANCE\""), "{ddl}");
+    }
+
+    #[test]
+    #[ignore]
+    fn live_oracle_view_ddl_and_result_exports() {
+        use crate::db::{Engine, RelationKind};
+        use crate::export::{ExportFormat, InsertTarget};
+        let connection = live();
+        let ddl = connection
+            .ddl(
+                "DBDELVE",
+                "RICH_ACCOUNTS",
+                RelationKind::View,
+                &CancelToken::default(),
+            )
+            .unwrap();
+        assert!(
+            ddl.contains("VIEW") && ddl.contains("RICH_ACCOUNTS"),
+            "{ddl}"
+        );
+        let result = connection
+            .query(
+                "SELECT id, name, email FROM accounts ORDER BY id",
+                Fetch::default(),
+            )
+            .unwrap();
+        let export = |format: ExportFormat| {
+            format
+                .render(Engine::Oracle, &InsertTarget::default(), &result)
+                .unwrap()
+        };
+        let csv = export(ExportFormat::Csv);
+        assert_eq!(csv.lines().count(), 4);
+        assert_eq!(csv.lines().last(), Some("3,Alan Turing,"));
+        let rows: serde_json::Value = serde_json::from_str(&export(ExportFormat::Json)).unwrap();
+        assert_eq!(rows[0]["NAME"], "Ada Lovelace");
+        assert_eq!(rows[2].get("EMAIL"), Some(&serde_json::Value::Null));
+        let result = connection.query("SELECT c_date, c_ts, c_raw, c_blob, TO_CLOB('0007') AS digits FROM type_gallery WHERE id=1", Fetch::default()).unwrap();
+        for (index, column) in result.columns.iter().enumerate() {
+            let value = result.rows[0].get(index).unwrap();
+            let ty = column.data_type.as_deref().unwrap();
+            let sql = fetched_literal(value, ty).unwrap_or_else(|| literal(value));
+            let read = connection
+                .query(&format!("SELECT {sql} FROM dual"), Fetch::default())
+                .unwrap();
+            assert_eq!(read.rows[0].get(0), Some(value), "{ty}");
+        }
     }
 
     /// Reads, never writes, so it can be pointed at a database that is not the
@@ -885,12 +1116,12 @@ mod tests {
     #[ignore]
     fn live_every_listed_relation_can_be_described_and_read() {
         let connection = live();
-        let catalog = connection.catalog().unwrap();
+        let catalog = connection.catalog(&CancelToken::default()).unwrap();
         let mut checked = 0;
         for schema in &catalog.schemas {
             for relation in schema.relations.iter().take(5) {
                 let structure = connection
-                    .structure(&schema.name, &relation.name)
+                    .structure(&schema.name, &relation.name, &CancelToken::default())
                     .unwrap_or_else(|e| panic!("{}.{}: {e}", schema.name, relation.name));
                 let sql = format!(
                     "SELECT * FROM \"{}\".\"{}\"",
@@ -914,9 +1145,9 @@ mod tests {
         }
         assert!(checked > 0, "the catalog listed nothing to check");
         println!("checked {checked} relations");
-        let routines = connection.routines().unwrap();
+        let routines = connection.routines(&CancelToken::default()).unwrap();
         println!("routines in {} schemas", routines.schemas.len());
-        let databases = connection.databases().unwrap();
+        let databases = connection.databases(&CancelToken::default()).unwrap();
         assert_eq!(databases.names.len(), 1, "{databases:?}");
         let table = catalog
             .schemas
@@ -924,7 +1155,14 @@ mod tests {
             .flat_map(|schema| schema.relations.iter().map(move |r| (schema, r)))
             .find(|(_, relation)| relation.kind == crate::db::RelationKind::Table)
             .expect("a table to read the DDL of");
-        let ddl = connection.ddl(&table.0.name, &table.1.name).unwrap();
+        let ddl = connection
+            .ddl(
+                &table.0.name,
+                &table.1.name,
+                table.1.kind,
+                &CancelToken::default(),
+            )
+            .unwrap();
         assert!(ddl.starts_with("CREATE TABLE"), "{ddl}");
     }
 
@@ -957,13 +1195,19 @@ mod tests {
     fn live_a_cancel_stops_the_call_and_keeps_the_session_in_the_clear() {
         let connection = live();
         let stopper = connection.clone();
+        let cancel = CancelToken::default();
+        let token = cancel.clone();
         let started = Instant::now();
         let thread = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_secs(1));
-            stopper.cancel().unwrap();
+            stopper.cancel(&token).unwrap();
         });
         let error = connection
-            .query("BEGIN DBMS_SESSION.SLEEP(30); END", Fetch::default())
+            .query_with(
+                "BEGIN DBMS_SESSION.SLEEP(30); END",
+                &cancel,
+                Fetch::default(),
+            )
             .unwrap_err();
         thread.join().unwrap();
         assert!(is_cancel(&error.message), "{}", error.message);
@@ -978,10 +1222,75 @@ mod tests {
     }
 
     #[test]
+    #[ignore]
+    fn live_an_alongside_cancel_reaches_only_its_own_oracle_session() {
+        crate::db::at_once::a_cancel_stops_only_its_own(
+            &crate::db::Connection::Oracle(live()),
+            crate::db::Engine::Oracle,
+            "BEGIN DBMS_SESSION.SLEEP(30); END",
+            "BEGIN DBMS_SESSION.SLEEP(4); END",
+        );
+    }
+
+    #[test]
+    fn a_late_cancel_cannot_reach_the_next_call_or_start_a_cancelled_run() {
+        for first in [CancelToken::default(), CancelToken::alongside()] {
+            let mut call = Call::Idle;
+            call.start(&first).unwrap();
+            let delayed = first.clone();
+            assert!(call.running(&delayed));
+            let next = CancelToken::default();
+            call.start(&next).unwrap();
+            delayed.ask();
+            assert!(!call.running(&delayed));
+            assert!(call.running(&next));
+
+            let mut idle = Call::Idle;
+            let error = idle.start(&first).unwrap_err();
+            assert!(crate::db::sent_nothing(&error));
+            assert!(is_cancel(&error.message));
+            assert!(matches!(idle, Call::Idle));
+        }
+    }
+
+    #[test]
+    fn a_reply_that_beats_cancel_keeps_the_count_but_cannot_be_committed() {
+        for call in [
+            Call::Running(CancelToken::default()),
+            Call::Cancelling(Arc::new(())),
+            Call::ShutDown,
+        ] {
+            let mut result = Ok(QueryResult {
+                rows_affected: Some(3),
+                notice: Some("Run COMMIT".into()),
+                ..QueryResult::default()
+            });
+            assert_eq!(
+                call.finish(&mut result),
+                matches!(call, Call::Cancelling(_))
+            );
+            let ran = result.unwrap();
+            assert_eq!(ran.rows_affected, Some(3));
+            if matches!(call, Call::Running(_)) {
+                assert_eq!(ran.transaction_open, None);
+                assert_eq!(ran.notice.as_deref(), Some("Run COMMIT"));
+            } else {
+                assert_eq!(ran.transaction_open, Some(false));
+                let notice = ran.notice.unwrap();
+                assert!(notice.contains("rolled back") && !notice.contains("COMMIT"));
+            }
+        }
+        let mut acknowledged = Err(plain_error("ORA-01013".into()));
+        assert!(!Call::Cancelling(Arc::new(())).finish(&mut acknowledged));
+    }
+
+    #[test]
     fn an_interrupted_call_is_told_from_any_other_error() {
         let failure =
             oracledb::Error::from(std::io::Error::from(std::io::ErrorKind::ConnectionReset));
-        assert!(!is_cancel(&call_error(&failure, &Call::Running).message));
+        assert!(!is_cancel(
+            &call_error(&failure, &Call::Running(CancelToken::default())).message
+        ));
         assert!(is_cancel(&call_error(&failure, &Call::ShutDown).message));
         assert!(!is_cancel(&call_error(&failure, &Call::Idle).message));
         assert!(is_cancel(

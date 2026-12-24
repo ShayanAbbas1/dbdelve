@@ -589,11 +589,8 @@ pub fn cancel_cost(
              next command opens a new one."
                 .into(),
         ),
-        // Over TLS the driver can only shut the socket; in the clear it asks
-        // the server to stop the call, and the session stays.
         Engine::Oracle => Some(
-            "On an encrypted connection a cancel closes the session: a transaction it held is \
-             rolled back, and the next statement opens a new one."
+            "Cancel closes encrypted sessions and sessions that do not acknowledge the break. Uncommitted changes on a closed session roll back."
                 .into(),
         ),
         Engine::ClickHouse if !reads => Some(

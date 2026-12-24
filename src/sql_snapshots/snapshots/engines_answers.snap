@@ -1434,7 +1434,7 @@ source: src/sql_snapshots.rs
 [oracle] pages => |true|
 [oracle] pages_by_key => |true|
 [oracle] exact_row_estimates => |false|
-[oracle] copies_ddl => |false|
+[oracle] copies_ddl => |true|
 [oracle] switches_database => |false|
 [oracle] switches_database_in_session => |false|
 [oracle] picks_schema => |false|
