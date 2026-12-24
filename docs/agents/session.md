@@ -892,6 +892,18 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   (`result_grid::snap_back`) unless the user has moved on, and Esc puts the row
   back as fetched (`Workspace::revert_active_row`).
 
+  Revert Cell (`Workspace::revert_cell`, the cell menu and the palette; no
+  key, since Ctrl+Alt+Backspace ends an X11 session where that is enabled)
+  drops one staged cell and leaves the row's other
+  edits, in every edit mode and on a query tab alike, since they share the
+  grid's pending set. It asks what staging asks (`may_stage_into`): a batch
+  already on screen was generated from that set. It never touches an added
+  row's cell, which has no fetched value to return to, nor a cell out in a Row
+  send (`ResultGrid::can_revert`). A refused row keeps its mark until its last
+  edit goes (`discard_cell`), since the message says why the server refused
+  what is still staged. It changes the grid only: SQL an Apply already
+  appended to a query tab's buffer is the user's text and stays.
+
   Every action that would replace or leave the rows saves the dirty row first
   and goes ahead only when that save lands: a page turn, row limit, sort,
   filter, refresh, tab switch, tab close, a switch to Draft. This is

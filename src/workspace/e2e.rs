@@ -35449,6 +35449,45 @@ fn escape_reverts_the_dirty_row(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn revert_cell_drops_one_staged_edit_and_keeps_the_rows_other(cx: &mut TestAppContext) {
+    use crate::result_grid::NewValue;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, THREE_BIRDS);
+        let (_, grid) = open_in_classic_mode(&workspace, cx);
+        focus_grid(&grid, cx);
+        ring_on(&grid, cx, 0, 1);
+        stage(&grid, cx, 0, 1, NewValue::Value("owl".into()));
+        stage(&grid, cx, 0, 2, NewValue::Value("9".into()));
+        assert_eq!(pending_of(&grid, cx), 2);
+
+        // What closing the palette leaves behind, which a query tab would hand
+        // to its editor on the next render.
+        workspace.update(cx, |workspace, _| {
+            workspace.profile_mut().unwrap().session.editor_needs_focus = true;
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.revert_cell(&crate::RevertCell, window, cx)
+        });
+        settle(cx);
+        workspace.read_with(cx, |workspace, _| {
+            assert!(!workspace.profile().unwrap().session.editor_needs_focus);
+        });
+        assert_eq!(pending_of(&grid, cx), 1, "only the ringed cell's edit goes");
+        grid.read_with(cx, |grid, _| {
+            assert_eq!(grid.delegate().pending_value(0, 1), None);
+            assert!(grid.delegate().pending_value(0, 2).is_some());
+        });
+        assert_eq!(ring_of(&grid, cx), Some((0, 1)));
+
+        // The grid kept the keyboard, so the next chord still lands.
+        press(cx, "secondary-backspace");
+        assert_eq!(pending_of(&grid, cx), 2);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn a_refused_rows_mark_and_escape_follow_the_row_into_a_client_sort(cx: &mut TestAppContext) {
     use crate::{actions::SortColumn, result_grid::NewValue};
 
