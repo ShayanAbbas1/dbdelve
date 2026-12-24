@@ -39,6 +39,11 @@ pub(crate) enum Outcome {
     Cancelled {
         committed: usize,
     },
+    Unconfirmed {
+        message: String,
+        chunk: usize,
+        committed: usize,
+    },
     Failed {
         message: String,
         chunk: Option<usize>,
@@ -84,6 +89,19 @@ impl Outcome {
             Self::Cancelled { committed: 1 } => "Cancelled after 1 row was committed.".into(),
             Self::Cancelled { committed } => {
                 format!("Cancelled after {} were committed.", rows(*committed))
+            }
+            Self::Unconfirmed {
+                message,
+                chunk,
+                committed,
+            } => {
+                let covered = plan.lines(*chunk);
+                format!(
+                    "{message}\n\nEarlier chunks committed {}. The statement covering lines {}–{} may also have committed. Check {target} before retrying.",
+                    rows(*committed),
+                    covered.start(),
+                    covered.end()
+                )
             }
             Self::Failed {
                 message,
@@ -191,6 +209,14 @@ impl Run {
                 self.failure.get_or_insert((failure.error.message, None));
             }
             (Step::Chunk(chunk), Err(failure)) => {
+                if !self.atomic && (failure.error.lost_reply() || failure.error.stopped_waiting()) {
+                    self.outcome = Some(Outcome::Unconfirmed {
+                        message: failure.error.message,
+                        chunk,
+                        committed: self.inserted(),
+                    });
+                    return;
+                }
                 if !self.atomic {
                     self.partial = failure.applied as usize;
                 }

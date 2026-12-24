@@ -23,8 +23,10 @@ and permission to read the tables you want to browse. DBDelve lists the
 tables and views visible through the catalog's information schema.
 
 You can page, sort, filter and export results, including CSV and JSON files.
-The grid is read-only. Import Rows, SQL schema exports and entity-relationship
-diagrams are unavailable for Databricks connections.
+The grid is read-only. SQL schema export is unavailable. ER diagrams use
+visible Unity Catalog tables and declared keys in the current catalog. These
+constraints are informational. A missing declaration or limited visibility
+can leave a relationship off the diagram.
 SQL you type runs under the profile's connection mode and your Databricks
 permissions. Use an identity with read-only grants if you need the server
 to enforce read-only access.
@@ -34,6 +36,19 @@ transactions do not carry across requests. The API's inline results have
 a 25 MiB limit. Select fewer columns or narrow the query if it exceeds
 that limit. Editing the workspace host or duplicating the connection
 requires a fresh token.
+
+## Importing rows
+
+Choose **Import Rows** on a table to load CSV, TSV or JSON. Review the
+column mapping and generated INSERTs. You need Read-write or Full mode
+and permission to modify the table. Views do not support imports.
+DBDelve refuses generated imports when a schema, table or mapped column
+name contains a backtick.
+
+Each chunk commits independently. A failure or cancellation stops later
+chunks and leaves earlier commits in place. If a response is lost, check
+the table and warehouse query history before retrying. Replaying the same
+file can duplicate rows.
 
 ## Checking the driver
 
@@ -64,9 +79,22 @@ secret store and exclude it from screenshots, shell history and source control.
 Run the two ignored tests explicitly on a trusted checkout.
 
 ```sh
-cargo test --locked -- live_databricks_ --ignored --test-threads=1
+cargo test --locked -- live_databricks_catalog_columns_and_schema live_databricks_cancel_and_reuse --ignored --test-threads=1
 ```
 
 These tests check server authentication, catalog and column discovery,
 schema binding, SQL NULLs, cancellation and connection reuse. Public CI runs
-the mock tests and excludes both credentialed tests.
+the mock tests and excludes every credentialed test.
+
+### Optional live import and ER diagram check
+
+Use a separate empty schema whose name starts with `dbdelve_qa_`. Set
+`DATABRICKS_TEST_SCHEMA` to its name. The identity must be able to create
+Delta tables in this schema and read, write and drop its own tables.
+The following check creates two uniquely named tables, imports a CSV,
+reads it back and verifies a declared foreign key. It attempts to drop
+both tables on exit. Check the schema after an interrupted run.
+
+```sh
+cargo test --locked -- live_databricks_import_and_diagram --ignored
+```

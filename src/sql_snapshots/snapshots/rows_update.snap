@@ -896,7 +896,7 @@ source: src/sql_snapshots.rs
   = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
 
 [databricks] plain · single quote
-  |UPDATE `public`.`accounts` SET `Name` = 'it''s' WHERE `id` = '7'|
+  |UPDATE `public`.`accounts` SET `Name` = 'it\\u0027s' WHERE `id` = '7'|
   = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
 
 [databricks] plain · backslash
@@ -904,11 +904,11 @@ source: src/sql_snapshots.rs
   = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
 
 [databricks] plain · backslash before quote
-  |UPDATE `public`.`accounts` SET `Name` = '\\\\''' WHERE `id` = '7'|
+  |UPDATE `public`.`accounts` SET `Name` = '\\\\\\u0027' WHERE `id` = '7'|
   = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
 
 [databricks] plain · odd backslashes then quote
-  |UPDATE `public`.`accounts` SET `Name` = 'a\\\\\\\\\\\\''b' WHERE `id` = '7'|
+  |UPDATE `public`.`accounts` SET `Name` = 'a\\\\\\\\\\\\\\u0027b' WHERE `id` = '7'|
   = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
 
 [databricks] plain · unicode
@@ -977,7 +977,7 @@ source: src/sql_snapshots.rs
   = write_on=false select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
 
 [databricks] composite key
-  |UPDATE `public`.`accounts` SET `Name` = 'v' WHERE `id` = '7' AND `Region` = 'eu-west ''x'''|
+  |UPDATE `public`.`accounts` SET `Name` = 'v' WHERE `id` = '7' AND `Region` = 'eu-west \\u0027x\\u0027'|
   = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
 
 [databricks] binary key

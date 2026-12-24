@@ -1,5 +1,6 @@
 //! Databricks SQL Statement Execution over HTTPS. Each submission carries its
 //! catalog and schema: the API does not provide a persistent SQL session.
+mod graph;
 use super::{
     CancelToken, Catalog, Column, ColumnDefinition, DbError, Fetch, QueryResult, Row, Structure,
     assemble_catalog, lost_reply, plain_error, stopped_waiting,
@@ -195,6 +196,9 @@ impl Connection {
                 404 => error(
                     "Databricks could not find the warehouse or statement. Check the workspace and warehouse ID.",
                 ),
+                _ if path.is_empty() && (status.is_server_error() || status.as_u16() == 408) => {
+                    lost_reply("The warehouse did not confirm statement submission.")
+                }
                 _ => plain_error(format!("Databricks SQL returned HTTP {status}.")),
             });
         }
@@ -263,7 +267,7 @@ impl Connection {
         cancel: &CancelToken,
         fetch: Fetch,
     ) -> Result<QueryResult, DbError> {
-        self.submit(self.config.statement(schema, sql), cancel, fetch)
+        self.submit(self.config.statement(schema, sql), cancel, fetch, false)
     }
     pub fn generated(
         &self,
@@ -271,7 +275,12 @@ impl Connection {
         cancel: &CancelToken,
         fetch: Fetch,
     ) -> Result<QueryResult, DbError> {
-        self.query_bound(None, sql, cancel, fetch)
+        self.submit(
+            self.config.statement(None, sql),
+            cancel,
+            fetch,
+            sql.starts_with("INSERT INTO "),
+        )
     }
 
     fn submit(
@@ -279,6 +288,7 @@ impl Connection {
         body: Value,
         cancel: &CancelToken,
         fetch: Fetch,
+        import: bool,
     ) -> Result<QueryResult, DbError> {
         let _held = fetch.hold()?;
         if cancel.is_asked() {
@@ -316,7 +326,7 @@ impl Connection {
                         ));
                     }
                     Some("CLOSED") => {
-                        return Err(error(
+                        return Err(lost_reply(
                             "Databricks closed the statement before the result was read.",
                         ));
                     }
@@ -354,6 +364,21 @@ impl Connection {
                             lost_reply("Could not confirm the Databricks statement outcome.")
                         }
                     })?;
+            }
+            // An import needs only the acknowledgement. Once SUCCEEDED,
+            // a missing result or count must never invite a second INSERT.
+            if import {
+                let columns = &reply["manifest"]["schema"]["columns"];
+                let rows_affected = columns
+                    .as_array()
+                    .and_then(|fields| fields.iter().position(|c| c["name"] == "num_affected_rows"))
+                    .and_then(|index| reply["result"]["data_array"][0][index].as_str())
+                    .and_then(|count| count.parse().ok());
+                return Ok(QueryResult {
+                    rows_affected,
+                    elapsed: start.elapsed(),
+                    ..QueryResult::default()
+                });
             }
             let mut result = decode(reply, fetch, cancel, |index| {
                 self.request(&format!("/{id}/result/chunks/{index}"), None, deadline).map_err(|_| error("The statement succeeded. Could not fetch the remaining Databricks results."))
@@ -414,7 +439,7 @@ impl Connection {
         body["parameters"] =
             json!([{"name":"schema_name","value":schema},{"name":"table_name","value":relation}]);
         let columns = self
-            .submit(body, cancel, Fetch::default())?
+            .submit(body, cancel, Fetch::default(), false)?
             .rows
             .iter()
             .map(|row| {
@@ -559,12 +584,14 @@ mod tests {
     }
 
     #[test]
-    fn the_warehouse_offers_neither_imports_nor_schema_exports_or_diagrams() {
+    fn the_warehouse_offers_table_imports_and_diagrams_but_no_schema_export() {
         let target = crate::db::Target::built_in(crate::db::Engine::Databricks);
-        assert!(!target.takes_imports(crate::db::RelationKind::Table));
+        assert!(target.takes_imports(crate::db::RelationKind::Table));
+        assert!(!target.takes_inserts(crate::db::RelationKind::Table));
+        assert!(!target.takes_imports(crate::db::RelationKind::MaterializedView));
         assert!(!target.takes_imports(crate::db::RelationKind::View));
         assert!(target.exports_schema().is_none());
-        assert!(!target.draws_diagrams());
+        assert!(target.draws_diagrams());
     }
 
     #[test]
@@ -692,6 +719,71 @@ mod tests {
     }
 
     #[test]
+    fn databricks_import_reviews_and_gates_each_independent_chunk() {
+        use crate::db::{Engine, Target};
+        use crate::import_rows::{
+            Format, Options, Outcome, Plan, Run, Step, TargetColumn, prepare, send,
+        };
+        use crate::sql::Mode;
+
+        let mock = mock::Warehouse::start();
+        let connection = connected(&mock);
+        let engine = Engine::Databricks;
+        let target = Target::built_in(engine);
+        let cancel = CancelToken::default();
+        let structure = connection
+            .structure_cancellable("main", "people", &cancel)
+            .unwrap();
+        let columns = TargetColumn::from_structure(&structure, engine);
+        let csv = b"id,name\n3,O'Neil\\a\n4,\n5,lost\n6,never\n";
+        let options = Options::detected(Format::Csv, csv);
+        let checked = prepare(csv, &options, &columns, None, engine)
+            .unwrap()
+            .checked;
+        assert_eq!(checked.problems, []);
+        let mut plan = Plan::new(
+            engine,
+            "main".into(),
+            "people".into(),
+            checked,
+            &options,
+            engine.skips_duplicates(),
+        );
+        assert!(plan.begin.is_none());
+        assert!(!plan.skip);
+        plan.chunks = vec![0..2, 2..3, 3..4];
+        let first = plan.sql(Step::Chunk(0)).unwrap();
+        assert_eq!(plan.preview_sql().unwrap(), format!("{first};"));
+        connection.set_schema(Some("empty"));
+        let own = crate::db::Connection::Databricks(connection)
+            .apart()
+            .unwrap();
+        let submit = |sql: &str, mode| send(&own, target, sql, mode, &[], &cancel);
+        assert!(submit(&first, Mode::ReadOnly).is_err());
+        assert!(submit(&format!("{first}; DROP TABLE t"), Mode::Full).is_err());
+
+        let mut run = Run::new(vec![2, 1, 1], false);
+        assert_eq!(run.next(), Some(Step::Chunk(0)));
+        let accepted = submit(&first, Mode::ReadWrite).unwrap();
+        assert_eq!(accepted, Some(2));
+        run.landed(Step::Chunk(0), Ok(accepted));
+        let second = run.next().unwrap();
+        let sql = plan.sql(second).unwrap();
+        run.landed(second, submit(&sql, Mode::ReadWrite));
+        assert_eq!(run.next(), None);
+        let outcome = run.outcome().unwrap();
+        assert!(matches!(
+            outcome,
+            Outcome::Unconfirmed {
+                committed: 2,
+                chunk: 1,
+                ..
+            }
+        ));
+        assert!(outcome.summary(&plan).contains("may also have committed"));
+    }
+
+    #[test]
     fn a_missing_statement_id_or_state_leaves_the_outcome_unknown() {
         let mock = mock::Warehouse::start();
         let connection = connected(&mock);
@@ -764,6 +856,120 @@ mod tests {
             .unwrap();
         assert_eq!(rows.rows[0].get(1), Some("Ada"));
         assert_eq!(rows.rows[1].get(1), None);
+    }
+
+    #[test]
+    fn databricks_diagram_pairs_composite_columns_and_scopes_cancel() {
+        let mock = mock::Warehouse::start();
+        let connection = connected(&mock);
+        let closed = CancelToken::default();
+        connection.cancel(&closed).unwrap();
+        assert!(connection.schema_graph(&["main".into()], &closed).is_err());
+        let graph = connection
+            .schema_graph(&["main".into(), "other'".into()], &CancelToken::default())
+            .unwrap();
+        assert_eq!(graph.tables.len(), 2);
+        assert!(graph.tables[1].columns[0].primary);
+        assert!(!graph.tables[1].columns[0].unique);
+        assert!(graph.tables[0].columns[1].foreign);
+        assert_eq!(graph.keys.len(), 1);
+        assert_eq!(graph.keys[0].columns, [1, 0]);
+        assert_eq!(
+            graph.keys[0].referenced,
+            crate::db::KeyTarget::Table {
+                table: 1,
+                columns: vec![1, 0]
+            }
+        );
+    }
+
+    #[test]
+    #[ignore = "needs a disposable Unity Catalog schema and a writable SQL warehouse"]
+    fn live_databricks_import_and_diagram() {
+        use crate::db::{Engine, Target};
+        use crate::import_rows::{Format, Options, Plan, Step, TargetColumn, prepare, send};
+        use crate::sql::Mode;
+        let schema = std::env::var("DATABRICKS_TEST_SCHEMA").expect("Set DATABRICKS_TEST_SCHEMA");
+        assert!(
+            schema.starts_with("dbdelve_qa_")
+                && schema
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        );
+        let connection = live_connection();
+        let cancel = CancelToken::default();
+        let query = |sql: &str| {
+            connection
+                .generated(sql, &cancel, Fetch::default())
+                .unwrap()
+        };
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let people = format!("people_{nonce}");
+        let orders = format!("orders_{nonce}");
+        struct DropTable<'a>(&'a Connection, String);
+        impl Drop for DropTable<'_> {
+            fn drop(&mut self) {
+                let _ = self.0.generated(
+                    &format!("DROP TABLE {}", self.1),
+                    &CancelToken::default(),
+                    Fetch::default(),
+                );
+            }
+        }
+        let parent = format!("{schema}.{people}");
+        let child = format!("{schema}.{orders}");
+        query(&format!(
+            "CREATE TABLE {parent} (id BIGINT NOT NULL PRIMARY KEY, name STRING) USING DELTA"
+        ));
+        let _parent = DropTable(&connection, parent.clone());
+        query(&format!(
+            "CREATE TABLE {child} (buyer BIGINT, FOREIGN KEY (buyer) REFERENCES {parent}(id)) USING DELTA"
+        ));
+        let _child = DropTable(&connection, child);
+        let engine = Engine::Databricks;
+        let structure = connection
+            .structure_cancellable(&schema, &people, &cancel)
+            .unwrap();
+        let columns = TargetColumn::from_structure(&structure, engine);
+        let csv = b"id,name\n3,O'Neil\\a\n4,\n";
+        let options = Options::detected(Format::Csv, csv);
+        let checked = prepare(csv, &options, &columns, None, engine)
+            .unwrap()
+            .checked;
+        assert!(checked.problems.is_empty());
+        let plan = Plan::new(
+            engine,
+            schema.clone(),
+            people.clone(),
+            checked,
+            &options,
+            false,
+        );
+        let sql = plan.sql(Step::Chunk(0)).unwrap();
+        let own = crate::db::Connection::Databricks(connection.clone())
+            .apart()
+            .unwrap();
+        send(
+            &own,
+            Target::built_in(engine),
+            &sql,
+            Mode::ReadWrite,
+            &[],
+            &cancel,
+        )
+        .unwrap();
+        let result = query(&format!("SELECT id,name FROM {parent} ORDER BY id"));
+        assert_eq!(result.rows.len(), 2);
+        assert_eq!(result.rows[0].get(1), Some(r"O'Neil\a"));
+        assert_eq!(result.rows[1].get(1), None);
+        let graph = own.schema_graph(&[schema]).unwrap();
+        assert!(graph.keys.iter().any(|key| {
+            graph.tables[key.table as usize].name.as_ref() == orders &&
+            matches!(&key.referenced, crate::db::KeyTarget::Table{table,..} if graph.tables[*table as usize].name.as_ref() == people)
+        }));
     }
 
     fn live_connection() -> Connection {

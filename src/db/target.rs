@@ -403,10 +403,12 @@ impl Target {
         self.abilities().takes_inserts(kind)
     }
 
-    /// Whether Import Rows may insert a file's rows into a relation of
-    /// `kind`: where New row may, on a target that takes imports at all.
+    /// A reviewed import can own a session even on a read-only grid.
+    /// Other relation kinds still need New Row support.
     pub fn takes_imports(self, kind: RelationKind) -> bool {
-        self.abilities().imports && self.takes_inserts(kind)
+        self.abilities().imports
+            && (matches!(kind, RelationKind::Table | RelationKind::PartitionedTable)
+                || self.takes_inserts(kind))
     }
 
     /// Whether a relation has a definition [`super::Connection::ddl`] can
@@ -475,7 +477,7 @@ impl Target {
     }
 
     /// Whether a schema can be drawn as an ER diagram, through
-    /// [`super::Connection::schema_graph`], on a built-in driver. Never for a
+    /// [`super::Connection::schema_graph_with`], on a built-in driver. Never for a
     /// plugin: whether one draws depends on what it offered when it opened,
     /// so that is asked of the connection ([`super::Connection::draws_diagrams`]).
     pub fn draws_diagrams(self) -> bool {

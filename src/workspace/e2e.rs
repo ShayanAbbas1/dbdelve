@@ -38160,6 +38160,8 @@ fn databricks_mock_opens_a_read_only_table_and_fetches_the_next_chunk(cx: &mut T
         assert_eq!(front_edit_mode(&workspace, cx), None);
         assert_eq!(drawn(cx, &["edit-mode"]), [false]);
 
+        assert!(grid.read_with(cx, |grid, _| grid.delegate().takes_imports()));
+
         // Export the grid the user saw, including the NULL in the second chunk.
         use crate::export::ExportFormat;
         let directory = store::dbdelve_directory().unwrap();

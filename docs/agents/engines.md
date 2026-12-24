@@ -492,7 +492,9 @@ Decided, and not to be re-litigated:
   version 4 while it holds a token. A changed workspace needs a fresh token before Test
   or Save, and a duplicate starts without one. The profile file stores
   the catalog in `database` and the warehouse ID in `warehouse`.
-  The grid is read-only. A warehouse has no Read-only session hold, so
+  The grid is read-only. Import Rows targets tables only, with one reviewed
+  INSERT per chunk. A lost acknowledgement stops the import because retrying
+  could duplicate committed rows. A warehouse has no Read-only session hold, so
   use an identity with the intended grants. See [Databricks SQL](../databricks.md).
 - **Snowflake has no session, because it is spoken to over its SQL REST API.**
   It publishes no Rust driver. Each submission is one HTTPS request, so nothing

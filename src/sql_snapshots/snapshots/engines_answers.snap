@@ -1124,7 +1124,7 @@ source: src/sql_snapshots.rs
 [databricks] switches_database => |false|
 [databricks] switches_database_in_session => |false|
 [databricks] picks_schema => |true|
-[databricks] draws_diagrams => |false|
+[databricks] draws_diagrams => |true|
 [databricks] edits_query_rows => |false|
 [databricks] sort_clause => |an ORDER BY|
 [databricks] raw_filter_placeholder => |SQL…|
@@ -1133,9 +1133,9 @@ source: src/sql_snapshots.rs
 [databricks] reads_literal_offsets => |true|
 [databricks] backslash_escapes => |true|
 [databricks] takes_inserts Table => |false|
-[databricks] takes_imports Table => |false|
+[databricks] takes_imports Table => |true|
 [databricks] takes_inserts PartitionedTable => |false|
-[databricks] takes_imports PartitionedTable => |false|
+[databricks] takes_imports PartitionedTable => |true|
 [databricks] takes_inserts View => |false|
 [databricks] takes_imports View => |false|
 [databricks] takes_inserts MaterializedView => |false|

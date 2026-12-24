@@ -935,7 +935,7 @@ source: src/sql_snapshots.rs
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] filtered · []
-  |SELECT * FROM `public`.`accounts` WHERE `Name` = 'it''s' LIMIT 1000|
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] existing order · []
@@ -968,7 +968,7 @@ source: src/sql_snapshots.rs
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] filtered · [id asc]
-  |SELECT * FROM `public`.`accounts` WHERE `Name` = 'it''s' ORDER BY `id` ASC LIMIT 1000|
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC LIMIT 1000|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] existing order · [id asc]
@@ -1001,7 +1001,7 @@ source: src/sql_snapshots.rs
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] filtered · [Name desc]
-  |SELECT * FROM `public`.`accounts` WHERE `Name` = 'it''s' ORDER BY `Name` DESC LIMIT 1000|
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = 'it\\u0027s' ORDER BY `Name` DESC LIMIT 1000|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] existing order · [Name desc]
@@ -1034,7 +1034,7 @@ source: src/sql_snapshots.rs
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] filtered · [id asc, Name desc]
-  |SELECT * FROM `public`.`accounts` WHERE `Name` = 'it''s' ORDER BY `id` ASC, `Name` DESC LIMIT 1000|
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC, `Name` DESC LIMIT 1000|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] existing order · [id asc, Name desc]

@@ -114,6 +114,10 @@ impl EngineSpec {
             true => value.replace('\\', r"\\"),
             false => value.to_string(),
         };
+        // Protect literal backslashes above before introducing an escape.
+        if self.sql.unicode_apostrophe {
+            return format!("'{}'", value.replace('\'', r"\u0027"));
+        }
         let national = if self.sql.national_strings { "N" } else { "" };
         format!("{national}'{}'", value.replace('\'', "''"))
     }
@@ -444,6 +448,8 @@ pub struct SqlSpec {
     /// because `standard_conforming_strings` is on by default, and SQLite has
     /// no such notion at all.
     pub backslash_escapes: bool,
+    /// Spark concatenates adjacent literals, losing a doubled apostrophe.
+    pub unicode_apostrophe: bool,
     /// Whether a backslash inside a quoted identifier escapes the character
     /// after it, so a literal one has to survive as two.
     pub identifier_backslash_escapes: bool,
@@ -582,6 +588,7 @@ impl SqlSpec {
     pub const ANSI: Self = Self {
         identifier_quote: IdentifierQuote::Double,
         backslash_escapes: false,
+        unicode_apostrophe: false,
         identifier_backslash_escapes: false,
         identifier_folds_upper: false,
         break_text: BreakText::Unspelled,
@@ -1037,7 +1044,7 @@ pub struct Abilities {
     pub exact_row_estimates: bool,
     pub schema_switch_waits_for_transaction: bool,
     /// The catalog declares foreign keys that
-    /// [`Connection::schema_graph`](super::Connection::schema_graph) reads.
+    /// [`Connection::schema_graph_with`](super::Connection::schema_graph_with) reads.
     pub draws_diagrams: bool,
     /// The server's logins, roles and grants can be read and changed through
     /// [`Connection::roles`](super::Connection::roles) and the statements
@@ -2079,6 +2086,7 @@ pub(crate) const DATABRICKS: EngineSpec = EngineSpec {
     sql: SqlSpec {
         identifier_quote: IdentifierQuote::Backtick,
         backslash_escapes: true,
+        unicode_apostrophe: true,
         parser_dialect: ParserDialect::Databricks,
         stateless_requests: true,
         transactions: false,
@@ -2094,6 +2102,8 @@ pub(crate) const DATABRICKS: EngineSpec = EngineSpec {
         ..SqlSpec::ANSI
     },
     abilities: Abilities {
+        imports: true,
+        draws_diagrams: true,
         picks_schema: true,
         chunk_refusal: Some(
             "Databricks runs each request independently, so no transaction can span the chunks.",

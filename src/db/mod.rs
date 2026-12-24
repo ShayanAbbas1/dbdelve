@@ -3876,6 +3876,11 @@ impl Connection {
         }
     }
 
+    #[cfg(test)]
+    pub fn schema_graph(&self, schemas: &[String]) -> Result<SchemaGraph, DbError> {
+        self.schema_graph_with(schemas, &CancelToken::default())
+    }
+
     /// The tables and foreign keys of `schemas` in bulk, for the ER diagram:
     /// a few catalog statements for whole schemas rather than
     /// [`Connection::structure`]'s several per relation. Run it on a
@@ -3888,7 +3893,11 @@ impl Connection {
     /// key pairs would arrive twice and no single-column key would be unique.
     ///
     /// Asked only where [`Target::draws_diagrams`].
-    pub fn schema_graph(&self, schemas: &[String]) -> Result<SchemaGraph, DbError> {
+    pub fn schema_graph_with(
+        &self,
+        schemas: &[String],
+        cancel: &CancelToken,
+    ) -> Result<SchemaGraph, DbError> {
         let mut distinct: Vec<String> = Vec::with_capacity(schemas.len());
         for schema in schemas {
             if !distinct.contains(schema) {
@@ -3909,9 +3918,10 @@ impl Connection {
             Self::Turso(connection) => connection.schema_graph(schemas),
             Self::DuckDb(connection) => connection.schema_graph(schemas),
             Self::Snowflake(connection) => connection.schema_graph(schemas),
-            Self::Databricks(_) | Self::ClickHouse(_) | Self::MongoDb(_) | Self::Redis(_) => Err(
-                plain_error("This engine declares no foreign keys to draw.".into()),
-            ),
+            Self::Databricks(connection) => connection.schema_graph(schemas, cancel),
+            Self::ClickHouse(_) | Self::MongoDb(_) | Self::Redis(_) => Err(plain_error(
+                "This engine declares no foreign keys to draw.".into(),
+            )),
             Self::External(connection) => connection.schema_graph(schemas),
         }
     }
@@ -3979,7 +3989,7 @@ impl Connection {
         }
     }
 
-    /// Whether [`Self::schema_graph`] answers on this connection: what
+    /// Whether [`Self::schema_graph_with`] answers on this connection: what
     /// `target`, the profile's, says for a built-in driver, and for a plugin
     /// whether it offered `graph` when it opened, which `target` cannot know.
     pub fn draws_diagrams(&self, target: Target) -> bool {
@@ -8333,7 +8343,7 @@ mod tests {
     }
 
     #[test]
-    fn new_row_and_import_are_only_offered_on_writable_targets() {
+    fn new_row_and_import_are_independent_on_a_read_only_grid() {
         // Generic SQL is left out: it has no abilities of its own, since a
         // plugin target forces every write off.
         for engine in Target::tiles(&[]).map(|target| target.engine) {
@@ -8349,7 +8359,7 @@ mod tests {
             );
             assert_eq!(
                 Target::built_in(engine).takes_imports(RelationKind::Table),
-                !matches!(engine, Engine::Redis | Engine::Databricks),
+                engine != Engine::Redis,
                 "{engine:?}"
             );
         }

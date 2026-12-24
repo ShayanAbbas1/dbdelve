@@ -896,13 +896,15 @@ impl Workspace {
                 tracing::info!(?format, committed, "import cancelled")
             }
             // Its message can quote the cell values of the row that failed.
-            Outcome::Failed { committed, .. } => {
+            Outcome::Failed { committed, .. } | Outcome::Unconfirmed { committed, .. } => {
                 tracing::warn!(?format, committed, "import failed");
             }
         }
         let (schema, table) = (dialog.schema.clone(), dialog.table.clone());
         let (changed, closes) = match outcome {
-            Outcome::Imported { .. } => (true, true),
+            // A lost acknowledgement may hide a committed chunk. Refresh
+            // and require a fresh review before the file can be sent again.
+            Outcome::Imported { .. } | Outcome::Unconfirmed { .. } => (true, true),
             Outcome::Cancelled { committed } => (committed > 0, true),
             Outcome::Failed { committed, .. } => {
                 dialog.committed = committed;

@@ -420,7 +420,7 @@ source: src/sql_snapshots.rs
   = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None matches_key=exact:true superset:false subset:false other:false
 
 [databricks] composite
-  |DELETE FROM `public`.`accounts` WHERE `id` = '7' AND `Region` = 'eu-west ''x'''|
+  |DELETE FROM `public`.`accounts` WHERE `id` = '7' AND `Region` = 'eu-west \\u0027x\\u0027'|
   = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None matches_key=exact:true superset:false subset:false other:false
 
 [databricks] awkward column
@@ -431,11 +431,11 @@ source: src/sql_snapshots.rs
   (none)
 
 [databricks] value single quote
-  |DELETE FROM `public`.`accounts` WHERE `Name` = 'it''s'|
+  |DELETE FROM `public`.`accounts` WHERE `Name` = 'it\\u0027s'|
   = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None matches_key=exact:true superset:false subset:false other:false
 
 [databricks] value backslash before quote
-  |DELETE FROM `public`.`accounts` WHERE `Name` = '\\\\'''|
+  |DELETE FROM `public`.`accounts` WHERE `Name` = '\\\\\\u0027'|
   = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None matches_key=exact:true superset:false subset:false other:false
 
 [databricks] value unicode

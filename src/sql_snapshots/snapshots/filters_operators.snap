@@ -5381,15 +5381,15 @@ source: src/sql_snapshots.rs
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] Name Equals · single quote
-  |SELECT * FROM `public`.`accounts` WHERE `Name` = 'it''s' LIMIT 1000|
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] Name Equals · backslash before quote
-  |SELECT * FROM `public`.`accounts` WHERE `Name` = '\\\\''' LIMIT 1000|
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = '\\\\\\u0027' LIMIT 1000|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] Name Equals · odd backslashes then quote
-  |SELECT * FROM `public`.`accounts` WHERE `Name` = 'a\\\\\\\\\\\\''b' LIMIT 1000|
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = 'a\\\\\\\\\\\\\\u0027b' LIMIT 1000|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] Name Equals · unicode
@@ -5413,15 +5413,15 @@ source: src/sql_snapshots.rs
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] Name NotEquals · single quote
-  |SELECT * FROM `public`.`accounts` WHERE `Name` <> 'it''s' LIMIT 1000|
+  |SELECT * FROM `public`.`accounts` WHERE `Name` <> 'it\\u0027s' LIMIT 1000|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] Name NotEquals · backslash before quote
-  |SELECT * FROM `public`.`accounts` WHERE `Name` <> '\\\\''' LIMIT 1000|
+  |SELECT * FROM `public`.`accounts` WHERE `Name` <> '\\\\\\u0027' LIMIT 1000|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] Name NotEquals · odd backslashes then quote
-  |SELECT * FROM `public`.`accounts` WHERE `Name` <> 'a\\\\\\\\\\\\''b' LIMIT 1000|
+  |SELECT * FROM `public`.`accounts` WHERE `Name` <> 'a\\\\\\\\\\\\\\u0027b' LIMIT 1000|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] Name NotEquals · unicode
@@ -5445,15 +5445,15 @@ source: src/sql_snapshots.rs
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] Name Contains · single quote
-  |SELECT * FROM `public`.`accounts` WHERE CONTAINS(`Name`, 'it''s') LIMIT 1000|
+  |SELECT * FROM `public`.`accounts` WHERE CONTAINS(`Name`, 'it\\u0027s') LIMIT 1000|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] Name Contains · backslash before quote
-  |SELECT * FROM `public`.`accounts` WHERE CONTAINS(`Name`, '\\\\''') LIMIT 1000|
+  |SELECT * FROM `public`.`accounts` WHERE CONTAINS(`Name`, '\\\\\\u0027') LIMIT 1000|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] Name Contains · odd backslashes then quote
-  |SELECT * FROM `public`.`accounts` WHERE CONTAINS(`Name`, 'a\\\\\\\\\\\\''b') LIMIT 1000|
+  |SELECT * FROM `public`.`accounts` WHERE CONTAINS(`Name`, 'a\\\\\\\\\\\\\\u0027b') LIMIT 1000|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] Name Contains · unicode
@@ -5477,15 +5477,15 @@ source: src/sql_snapshots.rs
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] Name NotContains · single quote
-  |SELECT * FROM `public`.`accounts` WHERE NOT CONTAINS(`Name`, 'it''s') LIMIT 1000|
+  |SELECT * FROM `public`.`accounts` WHERE NOT CONTAINS(`Name`, 'it\\u0027s') LIMIT 1000|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] Name NotContains · backslash before quote
-  |SELECT * FROM `public`.`accounts` WHERE NOT CONTAINS(`Name`, '\\\\''') LIMIT 1000|
+  |SELECT * FROM `public`.`accounts` WHERE NOT CONTAINS(`Name`, '\\\\\\u0027') LIMIT 1000|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] Name NotContains · odd backslashes then quote
-  |SELECT * FROM `public`.`accounts` WHERE NOT CONTAINS(`Name`, 'a\\\\\\\\\\\\''b') LIMIT 1000|
+  |SELECT * FROM `public`.`accounts` WHERE NOT CONTAINS(`Name`, 'a\\\\\\\\\\\\\\u0027b') LIMIT 1000|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] Name NotContains · unicode
@@ -5509,15 +5509,15 @@ source: src/sql_snapshots.rs
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] Name StartsWith · single quote
-  |SELECT * FROM `public`.`accounts` WHERE STARTSWITH(`Name`, 'it''s') LIMIT 1000|
+  |SELECT * FROM `public`.`accounts` WHERE STARTSWITH(`Name`, 'it\\u0027s') LIMIT 1000|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] Name StartsWith · backslash before quote
-  |SELECT * FROM `public`.`accounts` WHERE STARTSWITH(`Name`, '\\\\''') LIMIT 1000|
+  |SELECT * FROM `public`.`accounts` WHERE STARTSWITH(`Name`, '\\\\\\u0027') LIMIT 1000|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] Name StartsWith · odd backslashes then quote
-  |SELECT * FROM `public`.`accounts` WHERE STARTSWITH(`Name`, 'a\\\\\\\\\\\\''b') LIMIT 1000|
+  |SELECT * FROM `public`.`accounts` WHERE STARTSWITH(`Name`, 'a\\\\\\\\\\\\\\u0027b') LIMIT 1000|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] Name StartsWith · unicode
@@ -5541,15 +5541,15 @@ source: src/sql_snapshots.rs
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] Name EndsWith · single quote
-  |SELECT * FROM `public`.`accounts` WHERE ENDSWITH(`Name`, 'it''s') LIMIT 1000|
+  |SELECT * FROM `public`.`accounts` WHERE ENDSWITH(`Name`, 'it\\u0027s') LIMIT 1000|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] Name EndsWith · backslash before quote
-  |SELECT * FROM `public`.`accounts` WHERE ENDSWITH(`Name`, '\\\\''') LIMIT 1000|
+  |SELECT * FROM `public`.`accounts` WHERE ENDSWITH(`Name`, '\\\\\\u0027') LIMIT 1000|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] Name EndsWith · odd backslashes then quote
-  |SELECT * FROM `public`.`accounts` WHERE ENDSWITH(`Name`, 'a\\\\\\\\\\\\''b') LIMIT 1000|
+  |SELECT * FROM `public`.`accounts` WHERE ENDSWITH(`Name`, 'a\\\\\\\\\\\\\\u0027b') LIMIT 1000|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] Name EndsWith · unicode
@@ -5573,15 +5573,15 @@ source: src/sql_snapshots.rs
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] Name Greater · single quote
-  |SELECT * FROM `public`.`accounts` WHERE `Name` > 'it''s' LIMIT 1000|
+  |SELECT * FROM `public`.`accounts` WHERE `Name` > 'it\\u0027s' LIMIT 1000|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] Name Greater · backslash before quote
-  |SELECT * FROM `public`.`accounts` WHERE `Name` > '\\\\''' LIMIT 1000|
+  |SELECT * FROM `public`.`accounts` WHERE `Name` > '\\\\\\u0027' LIMIT 1000|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] Name Greater · odd backslashes then quote
-  |SELECT * FROM `public`.`accounts` WHERE `Name` > 'a\\\\\\\\\\\\''b' LIMIT 1000|
+  |SELECT * FROM `public`.`accounts` WHERE `Name` > 'a\\\\\\\\\\\\\\u0027b' LIMIT 1000|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] Name Greater · unicode
@@ -5605,15 +5605,15 @@ source: src/sql_snapshots.rs
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] Name GreaterOrEqual · single quote
-  |SELECT * FROM `public`.`accounts` WHERE `Name` >= 'it''s' LIMIT 1000|
+  |SELECT * FROM `public`.`accounts` WHERE `Name` >= 'it\\u0027s' LIMIT 1000|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] Name GreaterOrEqual · backslash before quote
-  |SELECT * FROM `public`.`accounts` WHERE `Name` >= '\\\\''' LIMIT 1000|
+  |SELECT * FROM `public`.`accounts` WHERE `Name` >= '\\\\\\u0027' LIMIT 1000|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] Name GreaterOrEqual · odd backslashes then quote
-  |SELECT * FROM `public`.`accounts` WHERE `Name` >= 'a\\\\\\\\\\\\''b' LIMIT 1000|
+  |SELECT * FROM `public`.`accounts` WHERE `Name` >= 'a\\\\\\\\\\\\\\u0027b' LIMIT 1000|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] Name GreaterOrEqual · unicode
@@ -5637,15 +5637,15 @@ source: src/sql_snapshots.rs
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] Name Less · single quote
-  |SELECT * FROM `public`.`accounts` WHERE `Name` < 'it''s' LIMIT 1000|
+  |SELECT * FROM `public`.`accounts` WHERE `Name` < 'it\\u0027s' LIMIT 1000|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] Name Less · backslash before quote
-  |SELECT * FROM `public`.`accounts` WHERE `Name` < '\\\\''' LIMIT 1000|
+  |SELECT * FROM `public`.`accounts` WHERE `Name` < '\\\\\\u0027' LIMIT 1000|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] Name Less · odd backslashes then quote
-  |SELECT * FROM `public`.`accounts` WHERE `Name` < 'a\\\\\\\\\\\\''b' LIMIT 1000|
+  |SELECT * FROM `public`.`accounts` WHERE `Name` < 'a\\\\\\\\\\\\\\u0027b' LIMIT 1000|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] Name Less · unicode
@@ -5669,15 +5669,15 @@ source: src/sql_snapshots.rs
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] Name LessOrEqual · single quote
-  |SELECT * FROM `public`.`accounts` WHERE `Name` <= 'it''s' LIMIT 1000|
+  |SELECT * FROM `public`.`accounts` WHERE `Name` <= 'it\\u0027s' LIMIT 1000|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] Name LessOrEqual · backslash before quote
-  |SELECT * FROM `public`.`accounts` WHERE `Name` <= '\\\\''' LIMIT 1000|
+  |SELECT * FROM `public`.`accounts` WHERE `Name` <= '\\\\\\u0027' LIMIT 1000|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] Name LessOrEqual · odd backslashes then quote
-  |SELECT * FROM `public`.`accounts` WHERE `Name` <= 'a\\\\\\\\\\\\''b' LIMIT 1000|
+  |SELECT * FROM `public`.`accounts` WHERE `Name` <= 'a\\\\\\\\\\\\\\u0027b' LIMIT 1000|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] Name LessOrEqual · unicode
@@ -5713,14 +5713,14 @@ source: src/sql_snapshots.rs
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] Name InList · list
-  |SELECT * FROM `public`.`accounts` WHERE `Name` IN ('a', 'it''s', 'b') LIMIT 1000|
+  |SELECT * FROM `public`.`accounts` WHERE `Name` IN ('a', 'it\\u0027s', 'b') LIMIT 1000|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] Name InList · blank list
   (none)
 
 [databricks] Name NotInList · list
-  |SELECT * FROM `public`.`accounts` WHERE `Name` NOT IN ('a', 'it''s', 'b') LIMIT 1000|
+  |SELECT * FROM `public`.`accounts` WHERE `Name` NOT IN ('a', 'it\\u0027s', 'b') LIMIT 1000|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] Name NotInList · blank list
@@ -5742,15 +5742,15 @@ source: src/sql_snapshots.rs
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] we"ird Equals · single quote
-  |SELECT * FROM `public`.`accounts` WHERE `we"ird` = 'it''s' LIMIT 1000|
+  |SELECT * FROM `public`.`accounts` WHERE `we"ird` = 'it\\u0027s' LIMIT 1000|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] we"ird Equals · backslash before quote
-  |SELECT * FROM `public`.`accounts` WHERE `we"ird` = '\\\\''' LIMIT 1000|
+  |SELECT * FROM `public`.`accounts` WHERE `we"ird` = '\\\\\\u0027' LIMIT 1000|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] we"ird Equals · odd backslashes then quote
-  |SELECT * FROM `public`.`accounts` WHERE `we"ird` = 'a\\\\\\\\\\\\''b' LIMIT 1000|
+  |SELECT * FROM `public`.`accounts` WHERE `we"ird` = 'a\\\\\\\\\\\\\\u0027b' LIMIT 1000|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] we"ird Equals · unicode
@@ -5774,15 +5774,15 @@ source: src/sql_snapshots.rs
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] we"ird NotEquals · single quote
-  |SELECT * FROM `public`.`accounts` WHERE `we"ird` <> 'it''s' LIMIT 1000|
+  |SELECT * FROM `public`.`accounts` WHERE `we"ird` <> 'it\\u0027s' LIMIT 1000|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] we"ird NotEquals · backslash before quote
-  |SELECT * FROM `public`.`accounts` WHERE `we"ird` <> '\\\\''' LIMIT 1000|
+  |SELECT * FROM `public`.`accounts` WHERE `we"ird` <> '\\\\\\u0027' LIMIT 1000|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] we"ird NotEquals · odd backslashes then quote
-  |SELECT * FROM `public`.`accounts` WHERE `we"ird` <> 'a\\\\\\\\\\\\''b' LIMIT 1000|
+  |SELECT * FROM `public`.`accounts` WHERE `we"ird` <> 'a\\\\\\\\\\\\\\u0027b' LIMIT 1000|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] we"ird NotEquals · unicode
@@ -5806,15 +5806,15 @@ source: src/sql_snapshots.rs
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] we"ird Contains · single quote
-  |SELECT * FROM `public`.`accounts` WHERE CONTAINS(`we"ird`, 'it''s') LIMIT 1000|
+  |SELECT * FROM `public`.`accounts` WHERE CONTAINS(`we"ird`, 'it\\u0027s') LIMIT 1000|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] we"ird Contains · backslash before quote
-  |SELECT * FROM `public`.`accounts` WHERE CONTAINS(`we"ird`, '\\\\''') LIMIT 1000|
+  |SELECT * FROM `public`.`accounts` WHERE CONTAINS(`we"ird`, '\\\\\\u0027') LIMIT 1000|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] we"ird Contains · odd backslashes then quote
-  |SELECT * FROM `public`.`accounts` WHERE CONTAINS(`we"ird`, 'a\\\\\\\\\\\\''b') LIMIT 1000|
+  |SELECT * FROM `public`.`accounts` WHERE CONTAINS(`we"ird`, 'a\\\\\\\\\\\\\\u0027b') LIMIT 1000|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] we"ird Contains · unicode
@@ -5838,15 +5838,15 @@ source: src/sql_snapshots.rs
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] we"ird NotContains · single quote
-  |SELECT * FROM `public`.`accounts` WHERE NOT CONTAINS(`we"ird`, 'it''s') LIMIT 1000|
+  |SELECT * FROM `public`.`accounts` WHERE NOT CONTAINS(`we"ird`, 'it\\u0027s') LIMIT 1000|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] we"ird NotContains · backslash before quote
-  |SELECT * FROM `public`.`accounts` WHERE NOT CONTAINS(`we"ird`, '\\\\''') LIMIT 1000|
+  |SELECT * FROM `public`.`accounts` WHERE NOT CONTAINS(`we"ird`, '\\\\\\u0027') LIMIT 1000|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] we"ird NotContains · odd backslashes then quote
-  |SELECT * FROM `public`.`accounts` WHERE NOT CONTAINS(`we"ird`, 'a\\\\\\\\\\\\''b') LIMIT 1000|
+  |SELECT * FROM `public`.`accounts` WHERE NOT CONTAINS(`we"ird`, 'a\\\\\\\\\\\\\\u0027b') LIMIT 1000|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] we"ird NotContains · unicode
@@ -5870,15 +5870,15 @@ source: src/sql_snapshots.rs
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] we"ird StartsWith · single quote
-  |SELECT * FROM `public`.`accounts` WHERE STARTSWITH(`we"ird`, 'it''s') LIMIT 1000|
+  |SELECT * FROM `public`.`accounts` WHERE STARTSWITH(`we"ird`, 'it\\u0027s') LIMIT 1000|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] we"ird StartsWith · backslash before quote
-  |SELECT * FROM `public`.`accounts` WHERE STARTSWITH(`we"ird`, '\\\\''') LIMIT 1000|
+  |SELECT * FROM `public`.`accounts` WHERE STARTSWITH(`we"ird`, '\\\\\\u0027') LIMIT 1000|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] we"ird StartsWith · odd backslashes then quote
-  |SELECT * FROM `public`.`accounts` WHERE STARTSWITH(`we"ird`, 'a\\\\\\\\\\\\''b') LIMIT 1000|
+  |SELECT * FROM `public`.`accounts` WHERE STARTSWITH(`we"ird`, 'a\\\\\\\\\\\\\\u0027b') LIMIT 1000|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] we"ird StartsWith · unicode
@@ -5902,15 +5902,15 @@ source: src/sql_snapshots.rs
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] we"ird EndsWith · single quote
-  |SELECT * FROM `public`.`accounts` WHERE ENDSWITH(`we"ird`, 'it''s') LIMIT 1000|
+  |SELECT * FROM `public`.`accounts` WHERE ENDSWITH(`we"ird`, 'it\\u0027s') LIMIT 1000|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] we"ird EndsWith · backslash before quote
-  |SELECT * FROM `public`.`accounts` WHERE ENDSWITH(`we"ird`, '\\\\''') LIMIT 1000|
+  |SELECT * FROM `public`.`accounts` WHERE ENDSWITH(`we"ird`, '\\\\\\u0027') LIMIT 1000|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] we"ird EndsWith · odd backslashes then quote
-  |SELECT * FROM `public`.`accounts` WHERE ENDSWITH(`we"ird`, 'a\\\\\\\\\\\\''b') LIMIT 1000|
+  |SELECT * FROM `public`.`accounts` WHERE ENDSWITH(`we"ird`, 'a\\\\\\\\\\\\\\u0027b') LIMIT 1000|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] we"ird EndsWith · unicode
@@ -5934,15 +5934,15 @@ source: src/sql_snapshots.rs
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] we"ird Greater · single quote
-  |SELECT * FROM `public`.`accounts` WHERE `we"ird` > 'it''s' LIMIT 1000|
+  |SELECT * FROM `public`.`accounts` WHERE `we"ird` > 'it\\u0027s' LIMIT 1000|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] we"ird Greater · backslash before quote
-  |SELECT * FROM `public`.`accounts` WHERE `we"ird` > '\\\\''' LIMIT 1000|
+  |SELECT * FROM `public`.`accounts` WHERE `we"ird` > '\\\\\\u0027' LIMIT 1000|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] we"ird Greater · odd backslashes then quote
-  |SELECT * FROM `public`.`accounts` WHERE `we"ird` > 'a\\\\\\\\\\\\''b' LIMIT 1000|
+  |SELECT * FROM `public`.`accounts` WHERE `we"ird` > 'a\\\\\\\\\\\\\\u0027b' LIMIT 1000|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] we"ird Greater · unicode
@@ -5966,15 +5966,15 @@ source: src/sql_snapshots.rs
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] we"ird GreaterOrEqual · single quote
-  |SELECT * FROM `public`.`accounts` WHERE `we"ird` >= 'it''s' LIMIT 1000|
+  |SELECT * FROM `public`.`accounts` WHERE `we"ird` >= 'it\\u0027s' LIMIT 1000|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] we"ird GreaterOrEqual · backslash before quote
-  |SELECT * FROM `public`.`accounts` WHERE `we"ird` >= '\\\\''' LIMIT 1000|
+  |SELECT * FROM `public`.`accounts` WHERE `we"ird` >= '\\\\\\u0027' LIMIT 1000|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] we"ird GreaterOrEqual · odd backslashes then quote
-  |SELECT * FROM `public`.`accounts` WHERE `we"ird` >= 'a\\\\\\\\\\\\''b' LIMIT 1000|
+  |SELECT * FROM `public`.`accounts` WHERE `we"ird` >= 'a\\\\\\\\\\\\\\u0027b' LIMIT 1000|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] we"ird GreaterOrEqual · unicode
@@ -5998,15 +5998,15 @@ source: src/sql_snapshots.rs
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] we"ird Less · single quote
-  |SELECT * FROM `public`.`accounts` WHERE `we"ird` < 'it''s' LIMIT 1000|
+  |SELECT * FROM `public`.`accounts` WHERE `we"ird` < 'it\\u0027s' LIMIT 1000|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] we"ird Less · backslash before quote
-  |SELECT * FROM `public`.`accounts` WHERE `we"ird` < '\\\\''' LIMIT 1000|
+  |SELECT * FROM `public`.`accounts` WHERE `we"ird` < '\\\\\\u0027' LIMIT 1000|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] we"ird Less · odd backslashes then quote
-  |SELECT * FROM `public`.`accounts` WHERE `we"ird` < 'a\\\\\\\\\\\\''b' LIMIT 1000|
+  |SELECT * FROM `public`.`accounts` WHERE `we"ird` < 'a\\\\\\\\\\\\\\u0027b' LIMIT 1000|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] we"ird Less · unicode
@@ -6030,15 +6030,15 @@ source: src/sql_snapshots.rs
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] we"ird LessOrEqual · single quote
-  |SELECT * FROM `public`.`accounts` WHERE `we"ird` <= 'it''s' LIMIT 1000|
+  |SELECT * FROM `public`.`accounts` WHERE `we"ird` <= 'it\\u0027s' LIMIT 1000|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] we"ird LessOrEqual · backslash before quote
-  |SELECT * FROM `public`.`accounts` WHERE `we"ird` <= '\\\\''' LIMIT 1000|
+  |SELECT * FROM `public`.`accounts` WHERE `we"ird` <= '\\\\\\u0027' LIMIT 1000|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] we"ird LessOrEqual · odd backslashes then quote
-  |SELECT * FROM `public`.`accounts` WHERE `we"ird` <= 'a\\\\\\\\\\\\''b' LIMIT 1000|
+  |SELECT * FROM `public`.`accounts` WHERE `we"ird` <= 'a\\\\\\\\\\\\\\u0027b' LIMIT 1000|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] we"ird LessOrEqual · unicode
@@ -6074,14 +6074,14 @@ source: src/sql_snapshots.rs
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] we"ird InList · list
-  |SELECT * FROM `public`.`accounts` WHERE `we"ird` IN ('a', 'it''s', 'b') LIMIT 1000|
+  |SELECT * FROM `public`.`accounts` WHERE `we"ird` IN ('a', 'it\\u0027s', 'b') LIMIT 1000|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] we"ird InList · blank list
   (none)
 
 [databricks] we"ird NotInList · list
-  |SELECT * FROM `public`.`accounts` WHERE `we"ird` NOT IN ('a', 'it''s', 'b') LIMIT 1000|
+  |SELECT * FROM `public`.`accounts` WHERE `we"ird` NOT IN ('a', 'it\\u0027s', 'b') LIMIT 1000|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
 [databricks] we"ird NotInList · blank list

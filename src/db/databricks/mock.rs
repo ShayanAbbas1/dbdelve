@@ -142,6 +142,84 @@ fn answer(stream: &mut TcpStream, pending: &CancelToken, cancelled: &mut bool) -
             let sql = body["statement"].as_str().unwrap();
             Some(match sql {
                 "SELECT 1" => result(&["1"], json!([["1"]])),
+                r"INSERT INTO `main`.`people` (`id`, `name`) VALUES ('3', 'O\u0027Neil\\a'),
+('4', NULL)" => {
+                    assert!(body.get("schema").is_none());
+                    result(&["num_affected_rows"], json!([["2"]]))
+                }
+                "INSERT INTO `main`.`people` (`id`, `name`) VALUES ('5', 'lost')" => {
+                    json!({"statement_id":"unknown","status":{}})
+                }
+                _ if sql.starts_with("INSERT") => panic!("unexpected import {sql}"),
+                _ if sql.contains(":schema_0") => {
+                    assert!(sql.contains("table_catalog = current_catalog()"));
+                    assert!(sql.contains("IN (:schema_0"));
+                    assert!(!sql.contains("other'"));
+                    assert_eq!(
+                        body["parameters"][0],
+                        json!({"name":"schema_0","value":"main"})
+                    );
+                    if sql.contains("referential_constraints") {
+                        assert!(sql.contains("position_in_unique_constraint"));
+                        result(
+                            &[
+                                "table_schema",
+                                "table_name",
+                                "constraint_name",
+                                "column_name",
+                                "referenced_schema",
+                                "referenced_table",
+                                "referenced_column",
+                            ],
+                            json!([
+                                [
+                                    "main",
+                                    "orders",
+                                    "buyer",
+                                    "person_id",
+                                    "main",
+                                    "people",
+                                    "id"
+                                ],
+                                [
+                                    "main", "orders", "buyer", "region", "main", "people", "region"
+                                ]
+                            ]),
+                        )
+                    } else if sql.contains("table_constraints") {
+                        result(
+                            &[
+                                "table_schema",
+                                "table_name",
+                                "constraint_name",
+                                "column_name",
+                                "key_kind",
+                            ],
+                            json!([
+                                ["main", "people", "pk", "region", "primary"],
+                                ["main", "people", "pk", "id", "primary"]
+                            ]),
+                        )
+                    } else {
+                        assert!(sql.contains("MATERIALIZED_VIEW"));
+                        result(
+                            &[
+                                "table_schema",
+                                "table_name",
+                                "column_name",
+                                "data_type",
+                                "nullable",
+                            ],
+                            json!([
+                                ["main", "orders", "region", "STRING", "no"],
+                                ["main", "orders", "person_id", "BIGINT", "yes"],
+                                ["main", "people", "region", "STRING", "no"],
+                                ["main", "people", "id", "BIGINT", "no"],
+                                ["main", "people", "name", "STRING", "yes"]
+                            ]),
+                        )
+                    }
+                }
                 _ if sql.contains("information_schema.schemata") => {
                     assert!(sql.contains("s.catalog_name = current_catalog()"));
                     assert!(sql.contains("t.table_catalog = s.catalog_name"));

@@ -1288,7 +1288,7 @@ source: src/sql_snapshots.rs
   error: |This engine cannot skip rows that already exist.|
 
 [databricks] base · skip=false
-  |INSERT INTO `public`.`accounts` (`id`, `Name`, `flag`, `at`) VALUES ('1', 'it''s \\\\ é', 'true', '2024-01-02T03:04:05.123Z'),|
+  |INSERT INTO `public`.`accounts` (`id`, `Name`, `flag`, `at`) VALUES ('1', 'it\\u0027s \\\\ é', 'true', '2024-01-02T03:04:05.123Z'),|
   |('-2.5', NULL, 'false', '')|
   = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
 
@@ -1296,7 +1296,7 @@ source: src/sql_snapshots.rs
   error: |This engine cannot skip rows that already exist.|
 
 [databricks] json cell · skip=false
-  |INSERT INTO `public`.`accounts` (`id`, `doc`) VALUES ('1', '{"a":[1,"it''s",null,{"b":true}],"c":"x\\\\\\\\\\\\\\\\y"}')|
+  |INSERT INTO `public`.`accounts` (`id`, `doc`) VALUES ('1', '{"a":[1,"it\\u0027s",null,{"b":true}],"c":"x\\\\\\\\\\\\\\\\y"}')|
   = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
 
 [databricks] json cell · skip=true
@@ -1389,7 +1389,7 @@ source: src/sql_snapshots.rs
   error: |This engine cannot skip rows that already exist.|
 
 [databricks] relation plain · skip=false
-  |INSERT INTO `public`.`accounts` (`id`, `Name`, `flag`, `at`) VALUES ('1', 'it''s \\\\ é', 'true', '2024-01-02T03:04:05.123Z'),|
+  |INSERT INTO `public`.`accounts` (`id`, `Name`, `flag`, `at`) VALUES ('1', 'it\\u0027s \\\\ é', 'true', '2024-01-02T03:04:05.123Z'),|
   |('-2.5', NULL, 'false', '')|
   = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
 
@@ -1397,7 +1397,7 @@ source: src/sql_snapshots.rs
   error: |This engine cannot skip rows that already exist.|
 
 [databricks] relation quotes · skip=false
-  |INSERT INTO `my "odd" schema`.`it's ``tick`` "dq"` (`id`, `Name`, `flag`, `at`) VALUES ('1', 'it''s \\\\ é', 'true', '2024-01-02T03:04:05.123Z'),|
+  |INSERT INTO `my "odd" schema`.`it's ``tick`` "dq"` (`id`, `Name`, `flag`, `at`) VALUES ('1', 'it\\u0027s \\\\ é', 'true', '2024-01-02T03:04:05.123Z'),|
   |('-2.5', NULL, 'false', '')|
   = write_on=false select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
 
@@ -1405,7 +1405,7 @@ source: src/sql_snapshots.rs
   error: |This engine cannot skip rows that already exist.|
 
 [databricks] relation unicode · skip=false
-  |INSERT INTO `données`.`Ünïcødé 表` (`id`, `Name`, `flag`, `at`) VALUES ('1', 'it''s \\\\ é', 'true', '2024-01-02T03:04:05.123Z'),|
+  |INSERT INTO `données`.`Ünïcødé 表` (`id`, `Name`, `flag`, `at`) VALUES ('1', 'it\\u0027s \\\\ é', 'true', '2024-01-02T03:04:05.123Z'),|
   |('-2.5', NULL, 'false', '')|
   = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
 
@@ -1413,7 +1413,7 @@ source: src/sql_snapshots.rs
   error: |This engine cannot skip rows that already exist.|
 
 [databricks] relation reserved · skip=false
-  |INSERT INTO `select`.`order` (`id`, `Name`, `flag`, `at`) VALUES ('1', 'it''s \\\\ é', 'true', '2024-01-02T03:04:05.123Z'),|
+  |INSERT INTO `select`.`order` (`id`, `Name`, `flag`, `at`) VALUES ('1', 'it\\u0027s \\\\ é', 'true', '2024-01-02T03:04:05.123Z'),|
   |('-2.5', NULL, 'false', '')|
   = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
 
@@ -1421,7 +1421,7 @@ source: src/sql_snapshots.rs
   error: |This engine cannot skip rows that already exist.|
 
 [databricks] relation mixed case · skip=false
-  |INSERT INTO `Sales`.`OrderLines` (`id`, `Name`, `flag`, `at`) VALUES ('1', 'it''s \\\\ é', 'true', '2024-01-02T03:04:05.123Z'),|
+  |INSERT INTO `Sales`.`OrderLines` (`id`, `Name`, `flag`, `at`) VALUES ('1', 'it\\u0027s \\\\ é', 'true', '2024-01-02T03:04:05.123Z'),|
   |('-2.5', NULL, 'false', '')|
   = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
 
@@ -1429,7 +1429,7 @@ source: src/sql_snapshots.rs
   error: |This engine cannot skip rows that already exist.|
 
 [databricks] relation brackets and dots · skip=false
-  |INSERT INTO `[dbo]`.`a.b` (`id`, `Name`, `flag`, `at`) VALUES ('1', 'it''s \\\\ é', 'true', '2024-01-02T03:04:05.123Z'),|
+  |INSERT INTO `[dbo]`.`a.b` (`id`, `Name`, `flag`, `at`) VALUES ('1', 'it\\u0027s \\\\ é', 'true', '2024-01-02T03:04:05.123Z'),|
   |('-2.5', NULL, 'false', '')|
   = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
 
@@ -1437,7 +1437,7 @@ source: src/sql_snapshots.rs
   error: |This engine cannot skip rows that already exist.|
 
 [databricks] relation backslash · skip=false
-  |INSERT INTO `back\\slash`.`trail\\` (`id`, `Name`, `flag`, `at`) VALUES ('1', 'it''s \\\\ é', 'true', '2024-01-02T03:04:05.123Z'),|
+  |INSERT INTO `back\\slash`.`trail\\` (`id`, `Name`, `flag`, `at`) VALUES ('1', 'it\\u0027s \\\\ é', 'true', '2024-01-02T03:04:05.123Z'),|
   |('-2.5', NULL, 'false', '')|
   = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
 

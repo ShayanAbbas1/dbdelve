@@ -128,7 +128,7 @@ InterSystems IRIS, Microsoft Access and more. See
   rest, and several schemas share one diagram, each in its own frame. Click a
   table to light up what it joins, drag cards where you want them, and export
   the diagram as SVG, PNG or Mermaid. Postgres, MySQL, MariaDB, SQL Server,
-  SQLite, Turso, DuckDB and Snowflake.
+  SQLite, Turso, DuckDB, Snowflake and Databricks.
 
   ![The ER diagram of the public schema: accounts in focus, joined to orders by a one-to-many edge, the rest of the tables dimmed, and a minimap in the corner](assets/screenshots/diagram.png)
 
