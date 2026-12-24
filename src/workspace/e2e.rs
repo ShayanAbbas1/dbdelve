@@ -7540,6 +7540,10 @@ fn comparison_keeps_the_pinned_result_through_a_rerun_until_unpinned(cx: &mut Te
         assert!(cx.update(|window, _| table.is_focused(window)));
         drop(table);
         click_selector(cx, "pin-result");
+        let view = workspace.read_with(cx, |workspace, _| {
+            workspace.profile().unwrap().session.view_focus.clone()
+        });
+        assert!(cx.update(|window, _| view.is_focused(window)));
         assert!(cx.debug_bounds("comparison-partial").is_none());
         assert!(cx.debug_bounds("comparison-grid").is_none());
         assert!(cx.debug_bounds("compare-key").is_none());
