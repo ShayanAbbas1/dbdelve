@@ -1189,7 +1189,7 @@ impl ResultGrid {
         for row in self.fitted_rows..rows {
             for col in 0..self.columns.len() {
                 let shows = match self.shown(row, col) {
-                    Some(shown) => shown.chars().count(),
+                    Some(shown) => crate::selectable::value_chars(&shown),
                     None if self.missing(row, col) => 0,
                     None => NULL_LABEL.len(),
                 };
@@ -6062,7 +6062,10 @@ impl ResultGrid {
                     .whitespace_nowrap()
                     .text_ellipsis()
                     .when(numeric, |value| value.text_right())
-                    .child(cell.unwrap_or(keyword)),
+                    .child(crate::selectable::grid_value(
+                        cell.unwrap_or(keyword),
+                        muted.into(),
+                    )),
             )
             // A NULL is referenced by nothing, so it has no arrow either.
             .children(
@@ -10762,6 +10765,19 @@ mod tests {
 
         assert!(shown.chars().count() > CELL_DISPLAY_LIMIT);
         assert_eq!(shown.chars().count(), FIELD_DISPLAY_LIMIT + 1);
+    }
+
+    #[test]
+    fn group_separators_take_room_in_the_grid_but_copy_and_edit_as_one_byte() {
+        let raw = "é<GS>\x1d\x1d2110";
+        let mut grid = grid_of(&[Some(raw)]);
+        grid.click_cell(0, 0, false, false);
+        assert_eq!(grid.copy().unwrap().text().as_deref(), Some(raw));
+        let csv = grid.rows_as(FixedCopy::Csv).unwrap().text().unwrap();
+        assert!(csv.contains(raw));
+        assert_eq!(grid.edit_seed(0, 0), raw);
+        assert_eq!(grid.fields(0)[0].value.as_deref(), Some(raw));
+        assert_eq!(grid.widest[0], "é<GS><GS><GS>2110".chars().count());
     }
 
     #[test]
