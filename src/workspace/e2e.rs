@@ -1854,6 +1854,17 @@ fn split_screen_keeps_both_buffers_and_runs_only_the_focused_one(cx: &mut TestAp
         query_tab(&workspace, cx, |tab, _, _| {
             assert!(matches!(tab.query, QueryState::Idle))
         });
+        // Keyboard focus can enter a mounted grid without a click.
+        cx.update(|window, cx| {
+            let session = &workspace.read(cx).profile().unwrap().session;
+            session
+                .results(session.split.unwrap().other)
+                .unwrap()
+                .focus_handle(cx)
+                .focus(window, cx);
+        });
+        settle(cx);
+        assert_eq!(buffer(&workspace, cx), "select 1");
         click_selector(cx, "toggle-split");
         assert!(cx.debug_bounds("focus-other-pane").is_none());
         assert!(editor_has_keyboard(&workspace, cx));

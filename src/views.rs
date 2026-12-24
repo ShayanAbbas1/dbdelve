@@ -220,8 +220,9 @@ pub fn render_main_content(
 ) -> AnyElement {
     let session = &profile.session;
     let mut surface = |tab: Tab, cx: &mut Context<Workspace>| {
-        let active = tab == session.active;
-        let row_panel = active.then_some(row_panel);
+        // Only the focused tab owns the shared inspector inputs and
+        // commands. Its neighbour can still paint its own buffer and rows.
+        let row_panel = (tab == session.active).then_some(row_panel);
         let object = match tab {
             Tab::Object(id) => session.objects.iter().find(|object| object.id == id),
             Tab::Query(_) => None,
@@ -5060,6 +5061,8 @@ fn render_query_toolbar(
 
     control_row()
         .gap(px(layout::SPACE_SM))
+        .id("query-toolbar")
+        .overflow_x_scroll()
         // Between the buffer and this bar; the split's handle is under it.
         .border_t_1()
         .border_color(t.border)

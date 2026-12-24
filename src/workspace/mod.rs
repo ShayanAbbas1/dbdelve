@@ -1114,13 +1114,21 @@ impl Workspace {
         }
         // Keyboard traversal can reach a mounted grid without a pointer
         // click. Run must never target the editor across the divider.
-        cx.on_focus_in(&workspace.other_pane_focus, window, |workspace, window, cx| {
-            if let Some(split) = workspace.profile().and_then(|profile| profile.session.split) {
-                workspace.refocus_front();
-                workspace.activate_tab(split.other, window, cx);
-                cx.notify();
-            }
-        }).detach();
+        cx.on_focus_in(
+            &workspace.other_pane_focus,
+            window,
+            |workspace, window, cx| {
+                if let Some(split) = workspace
+                    .profile()
+                    .and_then(|profile| profile.session.split)
+                {
+                    workspace.refocus_front();
+                    workspace.activate_tab(split.other, window, cx);
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
         workspace.theme_reloads = Some(Self::reload_themes(window, cx));
         workspace.refresh_system_color_watch(window, cx);
 

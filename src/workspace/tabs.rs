@@ -11,7 +11,7 @@ use crate::actions::{
 use crate::explorer::Shortcut;
 use crate::map::{self, Crs, Layer};
 use crate::map_view::{MapView, Mount};
-use crate::session::{AfterEdits, PendingDiscard, ResultView};
+use crate::session::{AfterEdits, PendingDiscard, ResultView, TabSplit};
 use crate::sidebar::{ViewMode, connection_row};
 use crate::tab_drag::{self, Drag, Slot};
 
@@ -862,7 +862,10 @@ impl Workspace {
             return;
         }
         if let Some(other) = session.fallback(active) {
-            session.split = Some(crate::session::TabSplit { other, active_right: false });
+            session.split = Some(TabSplit {
+                other,
+                active_right: false,
+            });
             self.activate_tab(other, window, cx);
         } else {
             self.new_query(&NewQuery, window, cx);
@@ -870,7 +873,7 @@ impl Workspace {
             // pending Row save can delay bringing it forward.
             if let Some(profile) = self.profile_mut() {
                 let session = &mut profile.session;
-                session.split = session.fallback(session.active).map(|other| crate::session::TabSplit {
+                session.split = session.fallback(session.active).map(|other| TabSplit {
                     other,
                     active_right: session.active != active,
                 });
