@@ -8302,6 +8302,23 @@ fn rebinding_a_chord_waits_for_the_next_key(cx: &mut TestAppContext) {
             .custom_keybindings
             .unwrap();
         assert_eq!(saved["close_all_tabs"], format!("{first} w"));
+
+        // Saving the longer shortcut last must warn about the shorter one too.
+        workspace.update(cx, |workspace, cx| {
+            workspace.apply_rebind("focus_sidebar", first.clone(), cx);
+        });
+        capture(cx);
+        cx.simulate_keystrokes("w");
+        workspace.read_with(cx, |workspace, _| {
+            let notice = workspace
+                .profile()
+                .unwrap()
+                .session
+                .notice
+                .as_deref()
+                .unwrap();
+            assert!(notice.contains(&format!("Focus Sidebar uses {first}")));
+        });
         quit(workspace, cx);
     });
 }
@@ -8336,6 +8353,43 @@ fn rebinding_a_chord_ignores_repeats_until_key_up(cx: &mut TestAppContext) {
                 format!("{first} {first}")
             );
         });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn rebinding_a_chord_survives_a_changed_or_missing_release(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.update(|window, _| window.activate_window());
+        cx.simulate_keystrokes("secondary-,");
+        settle(cx);
+        for lost_focus in [false, true] {
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.apply_rebind("close_all_tabs", "ctrl-~ w".into(), cx);
+                workspace.start_rebind("close_all_tabs", window, cx);
+            });
+            settle(cx);
+            cx.simulate_keystrokes("ctrl-~");
+            if lost_focus {
+                cx.deactivate_window();
+                settle(cx);
+                cx.update(|window, _| window.activate_window());
+                settle(cx);
+            } else {
+                // Shift was released before grave.
+                cx.simulate_event(gpui::KeyUpEvent {
+                    keystroke: gpui::Keystroke::parse("ctrl-`").unwrap(),
+                });
+            }
+            press(cx, "ctrl-~");
+            workspace.read_with(cx, |workspace, _| {
+                assert_eq!(
+                    workspace.settings.custom_keybindings["close_all_tabs"],
+                    "ctrl-~ ctrl-~"
+                );
+            });
+        }
         quit(workspace, cx);
     });
 }

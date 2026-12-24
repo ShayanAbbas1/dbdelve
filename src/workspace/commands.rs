@@ -861,7 +861,16 @@ impl Workspace {
             .insert(id.to_string(), chord.clone());
         self.refilter_settings(cx);
         self.remember_profiles(cx);
-        let message = if keybindings::is_prefix(&chord, &self.settings.custom_keybindings) {
+        let bindings = &self.settings.custom_keybindings;
+        let shorter = chord.match_indices(' ').find_map(|(end, _)| {
+            let prefix = &chord[..end];
+            keybindings::conflict(prefix, context, id, bindings).map(|owner| (prefix, owner))
+        });
+        let message = if let Some((prefix, owner)) = shorter {
+            format!(
+                "Bound to {chord}. {owner} uses {prefix} and may block this shortcut after restart."
+            )
+        } else if keybindings::is_prefix(&chord, bindings) {
             format!(
                 "Bound to {chord}. After restart, longer shortcuts starting with {chord} may stop working."
             )

@@ -756,8 +756,10 @@ pub(crate) fn render_settings_panel(
                 .id("settings-panel")
                 .track_focus(&workspace.settings_focus)
                 .capture_key_up(cx.listener(|workspace, event: &gpui::KeyUpEvent, _, _| {
+                    // XKB translates releases with the modifiers still down.
+                    // A press of ~ can therefore end with a release of grave.
                     if let Some(capture) = &mut workspace.rebinding
-                        && capture.held_key.as_ref() == Some(&event.keystroke.key)
+                        && !keybindings::is_modifier(&event.keystroke.key)
                     {
                         capture.held_key = None;
                     }

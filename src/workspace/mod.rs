@@ -1236,6 +1236,9 @@ impl Workspace {
             if window.is_window_active() {
                 workspace.check_front_file(window, cx);
                 workspace.look_at_recent_files(cx);
+            } else if let Some(capture) = &mut workspace.rebinding {
+                // A release in another window never reaches this one.
+                capture.held_key = None;
             }
         })
         .detach();
