@@ -22,6 +22,7 @@ source: src/sql_snapshots.rs
 [postgres] pages_by_key => |false|
 [postgres] exact_row_estimates => |false|
 [postgres] copies_ddl => |true|
+[postgres] reads_routine_ddl => |false|
 [postgres] switches_database => |true|
 [postgres] switches_database_in_session => |false|
 [postgres] picks_schema => |true|
@@ -179,6 +180,7 @@ source: src/sql_snapshots.rs
 [mysql] pages_by_key => |false|
 [mysql] exact_row_estimates => |false|
 [mysql] copies_ddl => |true|
+[mysql] reads_routine_ddl => |true|
 [mysql] switches_database => |true|
 [mysql] switches_database_in_session => |false|
 [mysql] picks_schema => |false|
@@ -336,6 +338,7 @@ source: src/sql_snapshots.rs
 [mariadb] pages_by_key => |false|
 [mariadb] exact_row_estimates => |false|
 [mariadb] copies_ddl => |true|
+[mariadb] reads_routine_ddl => |true|
 [mariadb] switches_database => |true|
 [mariadb] switches_database_in_session => |false|
 [mariadb] picks_schema => |false|
@@ -493,6 +496,7 @@ source: src/sql_snapshots.rs
 [sqlite] pages_by_key => |false|
 [sqlite] exact_row_estimates => |false|
 [sqlite] copies_ddl => |true|
+[sqlite] reads_routine_ddl => |false|
 [sqlite] switches_database => |false|
 [sqlite] switches_database_in_session => |false|
 [sqlite] picks_schema => |false|
@@ -650,6 +654,7 @@ source: src/sql_snapshots.rs
 [turso] pages_by_key => |false|
 [turso] exact_row_estimates => |false|
 [turso] copies_ddl => |true|
+[turso] reads_routine_ddl => |false|
 [turso] switches_database => |false|
 [turso] switches_database_in_session => |false|
 [turso] picks_schema => |false|
@@ -807,6 +812,7 @@ source: src/sql_snapshots.rs
 [duckdb] pages_by_key => |false|
 [duckdb] exact_row_estimates => |false|
 [duckdb] copies_ddl => |true|
+[duckdb] reads_routine_ddl => |false|
 [duckdb] switches_database => |true|
 [duckdb] switches_database_in_session => |true|
 [duckdb] picks_schema => |true|
@@ -964,6 +970,7 @@ source: src/sql_snapshots.rs
 [snowflake] pages_by_key => |false|
 [snowflake] exact_row_estimates => |true|
 [snowflake] copies_ddl => |true|
+[snowflake] reads_routine_ddl => |false|
 [snowflake] switches_database => |true|
 [snowflake] switches_database_in_session => |false|
 [snowflake] picks_schema => |true|
@@ -1121,6 +1128,7 @@ source: src/sql_snapshots.rs
 [clickhouse] pages_by_key => |true|
 [clickhouse] exact_row_estimates => |false|
 [clickhouse] copies_ddl => |true|
+[clickhouse] reads_routine_ddl => |false|
 [clickhouse] switches_database => |true|
 [clickhouse] switches_database_in_session => |false|
 [clickhouse] picks_schema => |false|
@@ -1278,6 +1286,7 @@ source: src/sql_snapshots.rs
 [mssql] pages_by_key => |true|
 [mssql] exact_row_estimates => |false|
 [mssql] copies_ddl => |true|
+[mssql] reads_routine_ddl => |false|
 [mssql] switches_database => |true|
 [mssql] switches_database_in_session => |false|
 [mssql] picks_schema => |false|
@@ -1435,6 +1444,7 @@ source: src/sql_snapshots.rs
 [mongodb] pages_by_key => |false|
 [mongodb] exact_row_estimates => |false|
 [mongodb] copies_ddl => |true|
+[mongodb] reads_routine_ddl => |false|
 [mongodb] switches_database => |true|
 [mongodb] switches_database_in_session => |false|
 [mongodb] picks_schema => |false|
@@ -1592,6 +1602,7 @@ source: src/sql_snapshots.rs
 [redis] pages_by_key => |false|
 [redis] exact_row_estimates => |false|
 [redis] copies_ddl => |false|
+[redis] reads_routine_ddl => |false|
 [redis] switches_database => |true|
 [redis] switches_database_in_session => |false|
 [redis] picks_schema => |false|
@@ -1749,6 +1760,7 @@ source: src/sql_snapshots.rs
 [generic] pages_by_key => |false|
 [generic] exact_row_estimates => |false|
 [generic] copies_ddl => |false|
+[generic] reads_routine_ddl => |false|
 [generic] switches_database => |false|
 [generic] switches_database_in_session => |false|
 [generic] picks_schema => |false|
@@ -1906,6 +1918,7 @@ source: src/sql_snapshots.rs
 [oracle] pages_by_key => |true|
 [oracle] exact_row_estimates => |false|
 [oracle] copies_ddl => |false|
+[oracle] reads_routine_ddl => |false|
 [oracle] switches_database => |false|
 [oracle] switches_database_in_session => |false|
 [oracle] picks_schema => |false|

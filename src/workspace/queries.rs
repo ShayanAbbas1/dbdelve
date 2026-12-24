@@ -60,6 +60,25 @@ impl Workspace {
         })
     }
 
+    /// Whether the ring is on a cell holding a staged edit Revert cell can drop,
+    /// read off the grid for the reason [`Workspace::has_editable_cell`] is.
+    pub(crate) fn has_revertible_cell(&self, cx: &App) -> bool {
+        self.profile().is_some_and(|profile| {
+            let tab = profile.session.active;
+            // The gates `revert_cell` holds, so the palette never offers a
+            // command that would do nothing.
+            profile.session.shows_table(cx)
+                && !profile.session.shows_key_tree(tab)
+                && profile.session.may_stage_into(tab)
+                && profile.session.active_results().is_some_and(|results| {
+                    let grid = results.read(cx);
+                    grid.delegate()
+                        .active()
+                        .is_some_and(|(row, col)| grid.delegate().can_revert(row, col))
+                })
+        })
+    }
+
     /// How many rows Delete row would review: the rows selected, when every
     /// one can be named by its primary key, which is the whole of what makes
     /// it deletable, and 0 otherwise, or where several are selected and only

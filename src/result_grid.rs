@@ -1189,7 +1189,7 @@ impl ResultGrid {
         for row in self.fitted_rows..rows {
             for col in 0..self.columns.len() {
                 let shows = match self.shown(row, col) {
-                    Some(shown) => shown.chars().count(),
+                    Some(shown) => crate::selectable::value_chars(&shown),
                     None if self.missing(row, col) => 0,
                     None => NULL_LABEL.len(),
                 };
@@ -4000,6 +4000,38 @@ impl ResultGrid {
             .or_else(|| self.first_pending_row())
     }
 
+    /// Whether `(row, col)` holds a staged edit [`Self::discard_cell`] may
+    /// drop: not an added row's, which has no fetched value to return to, and
+    /// not one out in a Row send, which keeps its value until the server
+    /// answers.
+    pub fn can_revert(&self, row: usize, col: usize) -> bool {
+        self.added_index(row).is_none()
+            && !self.out_in_send(row, col)
+            && self.pending_at(row, col).is_some()
+    }
+
+    /// Drops `(row, col)`'s staged edit and an input open on it, leaving the
+    /// row's other edits. A refused row keeps its mark while any edit of it
+    /// remains: the message says why the server refused what is still staged.
+    pub fn discard_cell(&mut self, row: usize, col: usize) -> bool {
+        if !self.can_revert(row, col) {
+            return false;
+        }
+        self.pending
+            .retain(|edit| (edit.row, edit.col) != (row, col));
+        if !self.row_has_pending(row) {
+            self.forget_failure(row);
+        }
+        if self
+            .editing
+            .as_ref()
+            .is_some_and(|editing| (editing.row, editing.col) == (row, col))
+        {
+            self.editing = None;
+        }
+        true
+    }
+
     /// Drops every staged edit of `row` and an input open on it, leaving the
     /// other rows' edits. For a row the server no longer has, or one whose
     /// relation is read again.
@@ -5516,7 +5548,7 @@ impl TableDelegate for ResultGrid {
         let Some((row, col)) = self.active else {
             return menu;
         };
-        let stages: Vec<(&str, Box<dyn gpui::Action>)> = match self.editable(row, col) {
+        let mut stages: Vec<(&str, Box<dyn gpui::Action>)> = match self.editable(row, col) {
             false => Vec::new(),
             true => [
                 self.offers_null(col)
@@ -5530,6 +5562,12 @@ impl TableDelegate for ResultGrid {
             .flatten()
             .collect(),
         };
+        // Outside the editable test: a staged edit is a way back whether or not
+        // the cell would take another one, and a binary cell staged as text
+        // can read as not editable.
+        if self.can_revert(row, col) {
+            stages.push(("Revert Cell", Box::new(crate::RevertCell)));
+        }
 
         // Built here rather than through `PopupMenu::submenu`, which wants the
         // menu's own context and a delegate is handed the table's. The
@@ -6024,7 +6062,10 @@ impl ResultGrid {
                     .whitespace_nowrap()
                     .text_ellipsis()
                     .when(numeric, |value| value.text_right())
-                    .child(cell.unwrap_or(keyword)),
+                    .child(crate::selectable::grid_value(
+                        cell.unwrap_or(keyword),
+                        muted.into(),
+                    )),
             )
             // A NULL is referenced by nothing, so it has no arrow either.
             .children(
@@ -8834,6 +8875,71 @@ mod tests {
         assert!(!grid(db::Engine::SqlServer).editable(0, 1));
     }
 
+    /// Two editable value columns, so one row can hold two edits.
+    fn two_column_grid() -> ResultGrid {
+        ResultGrid::new(
+            QueryResult {
+                columns: vec![column("id"), column("note"), column("total")],
+                rows: rows(vec![vec![
+                    Some("7".into()),
+                    Some("first".into()),
+                    Some("1".into()),
+                ]]),
+                edit: Some(EditTarget {
+                    schema: "public".into(),
+                    table: "measurements".into(),
+                    columns: vec![Some("id".into()), Some("body".into()), Some("total".into())],
+                    keys: vec![0],
+                    ..Default::default()
+                }),
+                ..QueryResult::default()
+            },
+            Mode::ReadWrite,
+        )
+    }
+
+    #[test]
+    fn reverting_a_cell_leaves_the_rows_other_edits_and_its_refusal_until_the_last() {
+        let mut grid = two_column_grid();
+        assert!(grid.set_pending(0, 1, value("changed")));
+        assert!(grid.set_pending(0, 2, value("9")));
+        grid.set_send_failure(0, "refused".into());
+
+        assert!(grid.discard_cell(0, 1));
+        assert_eq!(grid.pending_value(0, 1), None);
+        assert_eq!(grid.pending_value(0, 2), Some(&value("9")));
+        assert!(
+            grid.send_failure().is_some(),
+            "still holds an edit it refused"
+        );
+
+        assert!(grid.discard_cell(0, 2));
+        assert!(!grid.row_has_pending(0));
+        assert!(grid.send_failure().is_none());
+    }
+
+    #[test]
+    fn a_cell_with_nothing_staged_a_cell_out_in_a_send_and_an_added_row_stay_as_they_are() {
+        let mut grid = two_column_grid();
+        assert!(!grid.can_revert(0, 1));
+        assert!(!grid.discard_cell(0, 1));
+
+        assert!(grid.set_pending(0, 1, value("changed")));
+        let sent = grid.pending_cells(0);
+        grid.begin_send(0, &sent);
+        assert!(!grid.discard_cell(0, 1), "the server is writing it");
+        assert_eq!(grid.pending_value(0, 1), Some(&value("changed")));
+        grid.end_send(false);
+
+        let added = grid.add_row().expect("a Read-write grid adds rows");
+        assert!(grid.set_pending(added, 1, value("new")));
+        assert!(
+            !grid.discard_cell(added, 1),
+            "no fetched value to return to"
+        );
+        assert_eq!(grid.pending_value(added, 1), Some(&value("new")));
+    }
+
     #[test]
     fn a_value_that_did_not_change_records_nothing() {
         // An input seeds itself with the fetched value, so opening an edit and
@@ -10659,6 +10765,19 @@ mod tests {
 
         assert!(shown.chars().count() > CELL_DISPLAY_LIMIT);
         assert_eq!(shown.chars().count(), FIELD_DISPLAY_LIMIT + 1);
+    }
+
+    #[test]
+    fn group_separators_take_room_in_the_grid_but_copy_and_edit_as_one_byte() {
+        let raw = "é<GS>\x1d\x1d2110";
+        let mut grid = grid_of(&[Some(raw)]);
+        grid.click_cell(0, 0, false, false);
+        assert_eq!(grid.copy().unwrap().text().as_deref(), Some(raw));
+        let csv = grid.rows_as(FixedCopy::Csv).unwrap().text().unwrap();
+        assert!(csv.contains(raw));
+        assert_eq!(grid.edit_seed(0, 0), raw);
+        assert_eq!(grid.fields(0)[0].value.as_deref(), Some(raw));
+        assert_eq!(grid.widest[0], "é<GS><GS><GS>2110".chars().count());
     }
 
     #[test]

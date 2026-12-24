@@ -1020,6 +1020,9 @@ pub struct Abilities {
     pub imports: bool,
     pub assigns_default: bool,
     pub copies_ddl: bool,
+    /// The catalog holds a routine's body alone, and its whole statement is a
+    /// read of its own ([`Connection::routine_ddl`](super::Connection::routine_ddl)).
+    pub reads_routine_ddl: bool,
     /// Whether a schema exports as one file of its DDL and rows, and how. `None`
     /// where the DDL does not run back as written.
     pub exports_schema: Option<SchemaExport>,
@@ -1061,6 +1064,7 @@ impl Abilities {
         imports: false,
         assigns_default: false,
         copies_ddl: false,
+        reads_routine_ddl: false,
         exports_schema: None,
         switches_database: false,
         switches_database_in_session: false,
@@ -1500,6 +1504,7 @@ pub(crate) const MYSQL: EngineSpec = EngineSpec {
         imports: true,
         assigns_default: true,
         copies_ddl: true,
+        reads_routine_ddl: true,
         exports_schema: Some(SchemaExport {
             names: DdlNames::Unqualified,
             foreign_keys: ForeignKeyReplay::ChecksOff,
@@ -1618,6 +1623,7 @@ pub(crate) const MARIADB: EngineSpec = EngineSpec {
         imports: true,
         assigns_default: true,
         copies_ddl: true,
+        reads_routine_ddl: true,
         exports_schema: Some(SchemaExport {
             names: DdlNames::Unqualified,
             foreign_keys: ForeignKeyReplay::ChecksOff,

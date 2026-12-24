@@ -415,6 +415,12 @@ impl Target {
         self.abilities().copies_ddl
     }
 
+    /// Whether a routine's whole statement is read with
+    /// [`super::Connection::routine_ddl`], the catalog holding only its body.
+    pub fn reads_routine_ddl(self) -> bool {
+        self.abilities().reads_routine_ddl
+    }
+
     /// Whether a schema exports as one file of SQL, and how its DDL names its
     /// tables and replay their foreign keys (see [`SchemaExport`]).
     pub fn exports_schema(self) -> Option<SchemaExport> {
