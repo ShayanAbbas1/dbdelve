@@ -233,6 +233,7 @@ pub fn render_main_content(
         match object {
             Some(tab) => render_object(
                 tab,
+                pane,
                 profile,
                 // A diagram reads the connection's own database, so a tab of
                 // another one offers none.
@@ -604,6 +605,7 @@ fn completion_target(editor: &Entity<EditorState>) -> Div {
 fn render_editor_surface(
     split: gpui::ElementId,
     editor: &Entity<EditorState>,
+    live: Option<Entity<EditorState>>,
     font_size: f32,
     query: &QueryState,
     banner: Option<AnyElement>,
@@ -617,6 +619,27 @@ fn render_editor_surface(
     // The editor is the prompt, one tone behind its results -- and one step
     // more transparent, since it is also one step further from the data.
     let buffer = completion_target(editor)
+        .when_some(live, |buffer, live| {
+            // Mouse dispatch places the caret in the preview. Copy it after
+            // that press and before keyboard focus returns to the document.
+            let preview = editor.clone();
+            buffer.capture_any_mouse_down(cx.listener(
+                move |_, event: &MouseDownEvent, window, cx| {
+                    if event.button != MouseButton::Left {
+                        return;
+                    }
+                    let (preview, live) = (preview.clone(), live.clone());
+                    cx.defer_in(window, move |workspace, _, cx| {
+                        if workspace.owns_query_editor(live.entity_id())
+                            && preview.read(cx).value() == live.read(cx).value()
+                        {
+                            let range = preview.read(cx).selected_range();
+                            live.update(cx, |state, cx| state.set_selected_range(range, cx));
+                        }
+                    });
+                },
+            ))
+        })
         .capture_action(copy_editor_selection::<input::Copy>(editor))
         .capture_action(copy_editor_selection::<input::Cut>(editor))
         .key_context("Editor")
@@ -747,6 +770,8 @@ fn render_query_surface(
             }
         }
         None => render_results(
+            pane,
+            Tab::Query(tab.id),
             profile.config.engine(),
             matches!(profile.state, ProfileState::Failed(_)),
             shown_state,
@@ -810,6 +835,7 @@ fn render_query_surface(
             gpui::SharedString::from(format!("{}-{}", profile.id, tab.id)),
         )),
         &editor,
+        (editor != tab.editor).then(|| tab.editor.clone()),
         editor_font_size,
         &tab.query,
         tab.file
@@ -1427,6 +1453,7 @@ fn round_count(value: f64) -> String {
 #[allow(clippy::too_many_arguments)]
 fn render_object(
     tab: &ObjectTab,
+    pane: usize,
     profile: &Profile,
     draws_diagrams: bool,
     disconnected: bool,
@@ -1553,6 +1580,8 @@ fn render_object(
             t,
         ))
         .child(div().flex_1().min_h_0().child(render_results(
+            pane,
+            Tab::Object(tab.id),
             engine,
             disconnected,
             query,
@@ -2188,6 +2217,8 @@ fn ring_to_library_first<A: gpui::Action>(
 /// which has no buffer.
 #[allow(clippy::too_many_arguments)]
 fn render_results(
+    pane: usize,
+    tab: Tab,
     engine: Engine,
     // A failure on a connection that is gone is answered by reconnecting,
     // not by editing the statement.
@@ -2211,6 +2242,27 @@ fn render_results(
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
     let t = *theme(cx);
+    let preview;
+    let preview_scope;
+    let (results, scope) = if row_panel.is_none()
+        && session
+            .split
+            .as_ref()
+            .is_some_and(|tree| tree.find(&|p| p.id != pane && p.tab == tab).is_some())
+    {
+        preview_scope = format!("{scope}-preview-{pane}");
+        preview = window.use_keyed_state(preview_scope.clone(), cx, |window, cx| {
+            TableState::new(ResultGrid::empty(), window, cx)
+        });
+        let grid = results.read(cx).delegate().preview();
+        preview.update(cx, |table, cx| {
+            *table.delegate_mut() = grid;
+            table.refresh(cx);
+        });
+        (&preview, preview_scope.as_str())
+    } else {
+        (results, scope)
+    };
     let grid = results.read(cx).delegate();
     let shown = if row_panel.is_some() {
         session.shown_view(cx)

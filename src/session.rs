@@ -2243,6 +2243,17 @@ impl Session {
     /// restored at launch are in no order but the default one, and pushing
     /// onto that would put the newest chip ahead of all of them.
     pub(crate) fn place_last(&mut self, key: TabKey) {
+        // A Row save can delay or refuse selection. The chip must still exist,
+        // including for restored objects that open without taking focus.
+        if let Some(tab) = self.tab_of(&key)
+            && let Some(group) = self
+                .split
+                .as_mut()
+                .and_then(|t| t.group_mut(self.active_pane))
+            && !group.tabs.contains(&tab)
+        {
+            group.tabs.push(tab);
+        }
         self.tab_order = placed_last(self.strip_order(), key);
     }
 
@@ -2304,6 +2315,12 @@ impl Session {
     /// looked at since launch has its snapshot read and its rows refreshed
     /// there and nowhere else.
     pub(crate) fn fallback(&self, closing: Tab) -> Option<Tab> {
+        self.view_fallback(closing)
+            .filter(|tab| *tab != closing)
+            .or_else(|| neighbour(&self.strip_tabs(), closing))
+    }
+
+    pub(crate) fn view_fallback(&self, closing: Tab) -> Option<Tab> {
         neighbour(&self.pane_tabs(), closing).or_else(|| {
             self.split
                 .as_ref()?
@@ -2363,7 +2380,15 @@ impl Session {
                 self.tab_order = keys;
                 self.active_pane = 0;
             }
-            other => self.split = other,
+            Some(tree) => {
+                if tree.get(self.active_pane).is_none()
+                    && let Some(first) = tree.find(&|_| true)
+                {
+                    self.active_pane = first.id;
+                }
+                self.split = Some(tree);
+            }
+            None => self.active_pane = 0,
         }
     }
 
@@ -2965,6 +2990,8 @@ pub(crate) enum AfterEdits {
     /// (or asked about, when the server refused it): a Draft view's draft stays
     /// with its tab, so a tab switch asks nothing.
     Activate(Tab),
+    /// Closing a view can leave the document in another group.
+    CloseView(gpui::FocusHandle),
     /// Only while the requested pane still exists when the save lands.
     FocusPane {
         pane: usize,
@@ -2992,7 +3019,7 @@ impl AfterEdits {
             Self::Run | Self::Rerun { .. } => ("Discard edits", "Running the statement"),
             // Reached only over a row the server refused: any other Row view's
             // row is sent first, and a Draft view is not asked.
-            Self::Activate(_) | Self::FocusPane { .. } => {
+            Self::Activate(_) | Self::FocusPane { .. } | Self::CloseView(_) => {
                 ("Discard edits", "Switching to another tab")
             }
             Self::EditMode(_) => ("Discard edits", "Switching the edit mode"),

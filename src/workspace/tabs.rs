@@ -2420,12 +2420,26 @@ impl Workspace {
 
     /// Only the final view goes through the document close and save prompts.
     fn close_shared_view(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(profile) = self.profile_mut().filter(|p| p.session.shared(tab)) else {
+        let Some(profile) = self.profile().filter(|p| p.session.shared(tab)) else {
+            return false;
+        };
+        let session = &profile.session;
+        if session.active == tab
+            && session.edit_mode(tab) == EditMode::Row
+            && let Some(group) = session
+                .split
+                .as_ref()
+                .and_then(|tree| tree.get(session.active_pane))
+            && self.held_for_edits(tab, AfterEdits::CloseView(group.focus.clone()), cx)
+        {
+            return true;
+        }
+        let Some(profile) = self.profile_mut() else {
             return false;
         };
         let session = &mut profile.session;
         let active = session.active == tab;
-        let next = session.fallback(tab);
+        let next = session.view_fallback(tab);
         session.detach(Some(session.active_pane), tab);
         if active {
             self.front_after_close(next, window, cx)
@@ -2978,6 +2992,17 @@ impl Workspace {
                 self.rerun_queued(tab, index, sql, cx);
             }
             AfterEdits::Activate(next) => self.activate_tab(next, window, cx),
+            AfterEdits::CloseView(focus) => {
+                if self.profile().is_some_and(|p| {
+                    p.session
+                        .split
+                        .as_ref()
+                        .and_then(|tree| tree.get(p.session.active_pane))
+                        .is_some_and(|group| group.focus == focus && group.tab == tab)
+                }) {
+                    self.close_shared_view(tab, window, cx);
+                }
+            }
             AfterEdits::FocusPane {
                 pane,
                 next,
