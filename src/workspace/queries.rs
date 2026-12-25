@@ -2667,6 +2667,7 @@ impl Workspace {
         // When this submission set the transaction state as it went: what
         // Manual's `BEGIN` takes back if a Cancel drops it unsent.
         let mut published = None;
+        let mut opened_here = false;
         // Not a bound tab's: what it leaves is left on the session of its
         // database, which is not the profile's own.
         if !generated
@@ -2716,7 +2717,8 @@ impl Workspace {
             } else {
                 profile.record_sent(&sql, leaves.transaction);
                 if let Some(open) = leaves.transaction {
-                    if open && !profile.in_transaction {
+                    opened_here = open && !profile.in_transaction;
+                    if opened_here {
                         profile.transaction_aborted = false;
                     }
                     profile.in_transaction = open;
@@ -2871,6 +2873,7 @@ impl Workspace {
         let reopened = matches!(routed, Routed::Open { .. }).then(|| sql::classify(engine, &sql));
         // What the status line says of it, once `work` has taken the statement.
         let row_statement = row_sent.as_ref().map(|_| sql.clone());
+        let run_token = cancel.clone();
         let work = move |connection: Connection, bound: Option<Arc<Bound>>| {
             let fetch = Fetch {
                 limit,
@@ -3091,6 +3094,24 @@ impl Workspace {
                 }
                 _ => false,
             };
+            // A native Cancel sent while SET was pending cannot stop SQL
+            // the server has not seen. Before dispatch, the same run must
+            // still own its slot on the same generation, with no Cancel.
+            let revoked = engine.read_only_needs_idle_session()
+                && !mode_failed && ready.is_ok()
+                && !matches!(workspace.update(cx, |workspace, _| {
+                    workspace.issued_to(&id, generation)
+                        .filter(|profile| matches!(profile.state, ProfileState::Connected(_)))
+                        .and_then(|profile| profile.session.slot_at(tab, lane.as_ref()))
+                        .is_some_and(|(state, _)| matches!(state,
+                            QueryState::Running { cancel, cancelling: None, .. } if cancel.is(&run_token)
+                        ))
+                }), Ok(true));
+            let ready = if revoked {
+                Err(DbError { message: db::CANCELLED_UNSENT.into(), position: None })
+            } else {
+                ready
+            };
             // Blocks for as long as the server takes, and statements queued
             // behind it on the same session block on its lock, so none of them
             // may hold one of the executor's threads (`spawn_blocking`).
@@ -3139,7 +3160,7 @@ impl Workspace {
                     ?elapsed,
                     "statement ran"
                 ),
-                Err(error) if db::is_cancel(target, error) => {
+                Err(error) if revoked || db::is_cancel(target, error) => {
                     tracing::info!(
                         connection = number,
                         engine = engine_label,
@@ -3171,7 +3192,10 @@ impl Workspace {
             // tab is there to count them.
             let mut unrecorded = recorded
                 .as_ref()
-                .map(|entry| answered(entry, &result, feed.is_some(), started.elapsed(), target));
+                .map(|entry| match &result {
+                    Err(error) if revoked => entry.failed(error, started.elapsed(), true),
+                    _ => answered(entry, &result, feed.is_some(), started.elapsed(), target),
+                });
             // Only the extra grids need a window. The submission still lands
             // when that window has closed and the workspace is still alive.
             let mut result = result;
@@ -3356,9 +3380,9 @@ impl Workspace {
                         let outlived_end = result
                             .as_ref()
                             .is_ok_and(crate::db::transaction_still_open);
-                        if mode_failed && let Some(at) = published {
-                            // SET only runs between transactions. A BEGIN
-                            // marked on submission never reached the server.
+                        if (mode_failed || revoked) && opened_here && let Some(at) = published {
+                            // Undo only a BEGIN this unsent run marked on
+                            // submission. An existing transaction stays open.
                             profile.ended_by_server(at);
                         } else if let Some((sent, lone, reopens, sent_at, since)) = &ending
                             && (lost || !profile.superseded(*sent_at))
@@ -3477,8 +3501,8 @@ impl Workspace {
                         let ran = statement.as_deref().unwrap_or_default();
                         // Read before the cost is appended to the message,
                         // which is what the engine's cancel is told by.
-                        let cancel_landed = cancelled
-                            && matches!(&result, Err(error) if db::is_cancel(target, error));
+                        let cancel_landed = revoked || (cancelled
+                            && matches!(&result, Err(error) if db::is_cancel(target, error)));
                         let result = match result {
                             Err(error)
                                 if cancelled

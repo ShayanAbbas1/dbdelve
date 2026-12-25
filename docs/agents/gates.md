@@ -809,7 +809,10 @@ The core of the mode check is in `AGENTS.md`, "Connection modes". The detail:
   reopens on the next run without disconnecting the profile.
 - **A requested write mode is not yet permission to write.** During a
   Postgres release, queued SQL waits for the primary and every registered
-  session. The agent opens its own session and another window can read the
+  session. Before dispatch, recheck the generation and the running tab's
+  token and cancellation state. A server-side Cancel sent during that wait
+  cannot stop a statement the server has yet to see.
+  The agent opens its own session and another window can read the
   saved profile, so both use `Profile::effective_mode`, which stays Read-only
   until all the latest holds succeed. Imports and grant edits use the same
   ceiling. A downgrade restricts access immediately. A successful retry,

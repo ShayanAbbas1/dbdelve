@@ -46713,6 +46713,72 @@ fn postgres_mode_failure_stops_an_approved_write_until_retry(cx: &mut TestAppCon
 }
 
 #[gpui::test]
+fn postgres_mode_wait_drops_writes_on_cancel_tab_close_and_reconnect(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_a_writable_t(cx);
+        let sqlite = workspace.read_with(cx, |w, _| w.profile().unwrap().config.clone());
+        as_postgres(&workspace, cx);
+        let park_write = |cx: &mut VisualTestContext| {
+            let (holds, stamp) = workspace.update(cx, |workspace, cx| {
+                let profile = workspace.profile().unwrap();
+                let holds = profile.holds.clone();
+                let stamp = holds.stamp();
+                let tab = profile.session.active;
+                workspace.execute_own("INSERT INTO t VALUES (1)".into(), tab, None, cx);
+                (holds, stamp)
+            });
+            // Poll through to the pending SET without advancing the running
+            // tab's clock. Only this test can release the waiting statement.
+            while cx.executor().tick() {}
+            query_tab(&workspace, cx, |tab, _, _| {
+                assert!(matches!(tab.query, QueryState::Running { .. }));
+            });
+            assert_eq!(rows_in_orders(), 0);
+            move |cx: &mut VisualTestContext| {
+                assert!(holds.send(stamp, || Ok(())).unwrap());
+                settle(cx);
+            }
+        };
+
+        let release = park_write(cx);
+        workspace.update(cx, |workspace, cx| workspace.cancel_front(cx));
+        release(cx);
+        query_tab(&workspace, cx, |tab, _, _| {
+            let QueryState::Failed(error) = &tab.query else {
+                panic!("the cancelled write should have been dropped");
+            };
+            assert_eq!(error.message, crate::db::CANCELLED_UNSENT);
+        });
+        assert_eq!(rows_in_orders(), 0);
+
+        workspace.update_in(cx, |w, window, cx| w.open_query_tab(None, window, cx));
+        let release = park_write(cx);
+        workspace.update_in(cx, |workspace, window, cx| {
+            let Tab::Query(id) = workspace.profile().unwrap().session.active else {
+                panic!("expected a query tab");
+            };
+            workspace.close_buffer(id, window, cx);
+            assert!(workspace.profile().unwrap().session.query_tab(id).is_none());
+        });
+        release(cx);
+        assert_eq!(rows_in_orders(), 0);
+
+        let release = park_write(cx);
+        workspace.update(cx, |workspace, cx| {
+            // Reopen the same file. The retired session still has a live
+            // handle and a late INSERT would be visible to either connection.
+            workspace.profile_mut().unwrap().config = sqlite;
+            workspace.reconnect(0, cx);
+        });
+        release(cx);
+        assert_eq!(rows_in_orders(), 0);
+        run_in_front(&workspace, cx, "SELECT count(*) FROM t");
+        assert_eq!(answer(&workspace, cx).as_deref(), Some("0"));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn postgres_mode_upgrade_keeps_auto_writes_read_only_until_confirmed(cx: &mut TestAppContext) {
     use crate::{
         agent::{
