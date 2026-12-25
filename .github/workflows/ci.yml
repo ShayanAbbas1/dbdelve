@@ -1,40 +1,12 @@
 name: ci
 
-# The push to main is what gives a new PR a cache to start from: a PR can only
-# restore caches saved by itself or by the default branch, so without it every
-# PR's first run compiled every dependency from scratch.
+# GitHub's path filters stop at 300 files. Use the checked-out merge instead.
 on:
   pull_request:
-    paths:
-      - "src/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "vendor/**"
-      - "plugins/**"
-      - "build.rs"
-      - ".cargo/**"
-      - "assets/windows/**"
-      - "compose.yaml"
-      - "dev/**"
-      - ".config/nextest.toml"
-      - ".github/workflows/ci.yml"
-      - "rust-toolchain.toml"
+    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft]
   push:
     branches: [main]
-    paths:
-      - "src/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "vendor/**"
-      - "plugins/**"
-      - "build.rs"
-      - ".cargo/**"
-      - "assets/windows/**"
-      - "compose.yaml"
-      - "dev/**"
-      - ".config/nextest.toml"
-      - ".github/workflows/ci.yml"
-      - "rust-toolchain.toml"
+  workflow_dispatch:
 
 # Only main saves: the repository gets 10 GB of cache, and every job on every
 # branch saving its own 0.5-2 GB copy evicted main's within the hour, so most
@@ -69,47 +41,57 @@ env:
 # Not on main: a run there cancelled by the next merge never reaches
 # rust-cache's save, and the slowest job is the one that loses it.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 # One job per platform, so each saves one cache. No `cargo build` step:
 # `cargo test` compiles and links the crate, clippy checks what only the app
 # builds, and the release workflow builds the binary that ships.
 jobs:
-  linux:
-    # Not 22.04: its sqlite3 (3.37) predates unhex(), which the dev seed uses.
+  plan:
     runs-on: ubuntu-24.04
-    env:
-      NEXTEST_PROFILE: ci
-      PGHOST: 127.0.0.1
-      PGPORT: "55432"
-      PGDATABASE: dbdelve_dev
-      PGUSER: dbdelve
-      PGPASSWORD: dbdelve
-      # Lowercase prefix on purpose: it is what the live_ tests read.
-      dbdelve_MYSQL_URL: mysql://dbdelve:dbdelve@127.0.0.1:53306/dbdelve_dev
-      dbdelve_MARIADB_URL: mariadb://dbdelve:dbdelve@127.0.0.1:53307/dbdelve_dev
-      dbdelve_MSSQL_URL: mssql://dbdelve:DBDelve_dev1@127.0.0.1:51433/dbdelve_dev
-      dbdelve_MONGO_URL: mongodb://dbdelve:dbdelve@127.0.0.1:57017/dbdelve_dev
-      dbdelve_REDIS_URL: redis://dbdelve:dbdelve@127.0.0.1:56379/0
-      dbdelve_CLICKHOUSE_URL: clickhouse://dbdelve:dbdelve@127.0.0.1:58123/dbdelve_dev?sslmode=disable
-      dbdelve_SQLITE_PATH: ${{ github.workspace }}/dev/dbdelve_dev.db
-      # For the live_ssh_ tests, and the live_proxy_ tests' `ssh -D`;
-      # dev/ssh/setup.sh writes it.
-      dbdelve_SSH_CONFIG: ${{ github.workspace }}/dev/ssh/.generated/ssh_config
-      # compose's http-proxy, for the live_proxy_ tests.
-      dbdelve_HTTP_PROXY_URL: http://dbdelve:dbdelve@127.0.0.1:58888
+    outputs:
+      linux: ${{ steps.select.outputs.linux }}
+      macos: ${{ steps.select.outputs.macos }}
+      windows: ${{ steps.select.outputs.windows }}
+      db2: ${{ steps.select.outputs.db2 }}
+      live: ${{ steps.select.outputs.live }}
+      vendor: ${{ steps.select.outputs.vendor }}
+      plugins: ${{ steps.select.outputs.plugins }}
     steps:
       - &checkout
         name: checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 2
           persist-credentials: false
+      - name: test suite selection
+        run: python3 -B -m unittest discover -s .github/ci
+      - name: select suites
+        id: select
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          DRAFT: ${{ github.event.pull_request.draft || false }}
+          FORCE_FULL: ${{ contains(github.event.pull_request.labels.*.name, 'ci:full') }}
+        run: python3 .github/ci/plan.py
+      # A formatting failure should not start a database or reserve a Mac.
+      - name: fmt
+        if: steps.select.outputs.linux == 'true' || steps.select.outputs.macos == 'true' || steps.select.outputs.windows == 'true'
+        run: cargo fmt --check
+
+  linux:
+    needs: plan
+    if: needs.plan.outputs.linux == 'true'
+    # Not 22.04: its sqlite3 (3.37) predates unhex(), which the dev seed uses.
+    runs-on: ubuntu-24.04
+    env:
+      NEXTEST_PROFILE: ci
+    steps:
+      - *checkout
       # First, so the databases boot while everything else runs.
       - name: start databases
+        if: needs.plan.outputs.live == 'true'
         run: docker compose up -d
-      - name: fmt
-        run: cargo fmt --check
       - name: system packages
         run: |
           # The runner image ships Microsoft's apt repository, which we install
@@ -132,7 +114,10 @@ jobs:
         name: rust cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          # Db2 builds a subset of Linux's dependencies. Only Linux writes
+          # that cache, so a faster Db2 job cannot leave main a partial one.
+          shared-key: ${{ github.job == 'db2' && 'linux' || github.job }}
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.job != 'db2' }}
       # rust-cache saves a directory of target/ that is not a profile with its
       # files deleted and its directories kept, so libduckdb-sys's unpacked
       # sources come back without their completion marker, and its build
@@ -154,21 +139,48 @@ jobs:
       # runner's C compiler on macOS, and links the system odbc32 on Windows.
       - &plugins
         name: plugins
+        if: needs.plan.outputs.plugins == 'true'
         # bash on Windows too: pwsh fails a step only on its last command.
         shell: bash
         run: |
           cargo clippy -p dbdelve-plugin-protocol -p dbdelve-plugin-echo -p dbdelve-plugin-odbc --all-targets -- -D warnings
           cargo test -p dbdelve-plugin-protocol -p dbdelve-plugin-echo -p dbdelve-plugin-odbc
       - name: seed databases
+        if: needs.plan.outputs.live == 'true'
         run: |
           sqlite3 dev/dbdelve_dev.db < dev/sqlite/001-dbdelve-demo.sql
           dev/ssh/setup.sh
           docker compose up -d --wait
+      # No PG* variables here. Non-ignored tests also detect them and
+      # would try to connect to databases this job did not start.
+      - name: offline tests
+        if: needs.plan.outputs.live == 'false'
+        run: cargo nextest run
       # nextest for the retries .config/nextest.toml gives the live tests. Its
       # test() matches any part of a name, as cargo test's filters do. CI has
       # no Snowflake account or AWS SSM target/credentials; those live tests
       # are explicitly opt-in. Their offline tests still run here.
       - name: test
+        if: needs.plan.outputs.live == 'true'
+        env: &database-env
+          PGHOST: 127.0.0.1
+          PGPORT: "55432"
+          PGDATABASE: dbdelve_dev
+          PGUSER: dbdelve
+          PGPASSWORD: dbdelve
+          # Lowercase prefix on purpose: it is what the live_ tests read.
+          dbdelve_MYSQL_URL: mysql://dbdelve:dbdelve@127.0.0.1:53306/dbdelve_dev
+          dbdelve_MARIADB_URL: mariadb://dbdelve:dbdelve@127.0.0.1:53307/dbdelve_dev
+          dbdelve_MSSQL_URL: mssql://dbdelve:DBDelve_dev1@127.0.0.1:51433/dbdelve_dev
+          dbdelve_MONGO_URL: mongodb://dbdelve:dbdelve@127.0.0.1:57017/dbdelve_dev
+          dbdelve_REDIS_URL: redis://dbdelve:dbdelve@127.0.0.1:56379/0
+          dbdelve_CLICKHOUSE_URL: clickhouse://dbdelve:dbdelve@127.0.0.1:58123/dbdelve_dev?sslmode=disable
+          dbdelve_SQLITE_PATH: ${{ github.workspace }}/dev/dbdelve_dev.db
+          # For the live_ssh_ tests, and the live_proxy_ tests' `ssh -D`;
+          # dev/ssh/setup.sh writes it.
+          dbdelve_SSH_CONFIG: ${{ github.workspace }}/dev/ssh/.generated/ssh_config
+          # compose's http-proxy, for the live_proxy_ tests.
+          dbdelve_HTTP_PROXY_URL: http://dbdelve:dbdelve@127.0.0.1:58888
         run: >-
           cargo nextest run --run-ignored all -E 'not (test(snowflake::tests::live_)
           | test(turso::tests::live_) | test(live_ssm_)
@@ -178,12 +190,16 @@ jobs:
       # the rest of the suite sharing the runner's cores, a CPU-bound engine
       # like SQLite misses the margin by chance, so they run alone.
       - name: timing tests
+        if: needs.plan.outputs.live == 'true'
+        env: *database-env
         run: >-
           cargo nextest run --run-ignored all --test-threads 1 -E 'test(reads_run_at_once)
           - test(snowflake::tests::live_) - test(turso::tests::live_)'
       # Own step: each DuckDB subject seeds a 1M-row table, which would add
       # contention to the timing assertions above.
       - name: conformance
+        if: needs.plan.outputs.live == 'true'
+        env: *database-env
         run: >-
           cargo nextest run --run-ignored all --test-threads 4
           -E 'test(live_conformance) - test(turso::tests::live_) - test(external::)'
@@ -192,7 +208,9 @@ jobs:
       # /etc/odbcinst.ini, but the path is what a bridge with its own unixODBC
       # reads on every platform.
       - name: psqlodbc conformance
+        if: needs.plan.outputs.live == 'true'
         env:
+          dbdelve_SSH_CONFIG: ${{ github.workspace }}/dev/ssh/.generated/ssh_config
           dbdelve_ODBC_POSTGRES: DRIVER=/usr/lib/x86_64-linux-gnu/odbc/psqlodbcw.so;Server=127.0.0.1;Port=55432;Database=dbdelve_dev
           dbdelve_ODBC_POSTGRES_USER: dbdelve
           dbdelve_ODBC_POSTGRES_PASSWORD: dbdelve
@@ -204,40 +222,25 @@ jobs:
       # The one live Snowflake test that needs no account: it is what proves
       # the TLS provider is linked at run time.
       - name: snowflake tls
+        if: needs.plan.outputs.live == 'true'
+        env: *database-env
         run: >-
           cargo nextest run --run-ignored only
           -E 'test(snowflake::tests::live_an_account_that_does_not_exist)'
-      # The pixel tests check the vendored renderers, so a PR runs them only
-      # when it changes vendor/; a push to main always does, which catches
-      # anything else that moves their output, a dependency bump among them. A
-      # PR's checkout is its merge commit, so the diff against the base is
-      # exactly what the PR changes.
-      - &vendor-changed
-        name: vendor changed
-        id: vendor
-        shell: bash
-        env:
-          BASE: ${{ github.event.pull_request.base.sha }}
-        run: |
-          changed=true
-          if [[ -n "$BASE" ]]; then
-            git fetch --no-tags --depth=1 origin "$BASE"
-            git diff --quiet "$BASE" HEAD -- vendor/ && changed=false
-          fi
-          echo "changed=$changed" >> "$GITHUB_OUTPUT"
       # The backdrop blur's pixel tests live in the vendored wgpu renderer,
       # which isn't a default workspace member, so `cargo test` alone never
       # runs them. Mesa's lavapipe (Vulkan) and llvmpipe (GL) give the runner a
       # software adapter. One thread: each test builds its own device.
       - name: pixel tests
-        if: steps.vendor.outputs.changed == 'true'
+        if: needs.plan.outputs.vendor == 'true'
         run: cargo test -p gpui-pre-wgpu --features test-support -- --test-threads=1
 
-  # macOS runners have no Docker, so the live tests run on Linux alone.
   # The bridge's live tests against Db2 through IBM's ODBC driver. Not blocking
   # (`continue-on-error`) until it has proven stable: the image is 7 GB and its
   # boot time on a runner is unmeasured. Drop the line once it has.
   db2:
+    needs: plan
+    if: needs.plan.outputs.db2 == 'true'
     runs-on: ubuntu-24.04
     continue-on-error: true
     timeout-minutes: 45
@@ -292,6 +295,8 @@ jobs:
             -E 'test(external::db2::) - test(live_db2_through_a_tunnel)'
 
   macos:
+    needs: plan
+    if: needs.plan.outputs.macos == 'true'
     runs-on: macos-latest
     steps:
       - *checkout
@@ -303,14 +308,15 @@ jobs:
       - name: test
         run: cargo test
       - *plugins
-      - *vendor-changed
       # The patched adapter has a main-thread AppKit test harness outside
       # the default workspace members.
       - name: AccessKit view lifecycle
-        if: steps.vendor.outputs.changed == 'true'
+        if: needs.plan.outputs.vendor == 'true'
         run: cargo test --locked -p accesskit_macos --test integration
 
   windows:
+    needs: plan
+    if: needs.plan.outputs.windows == 'true'
     runs-on: windows-latest
     steps:
       - *checkout
@@ -323,7 +329,6 @@ jobs:
       - name: test
         run: cargo test
       - *plugins
-      - *vendor-changed
       # The backdrop blur's Direct3D WARP pixel tests live in the vendored
       # DirectX renderer, which isn't a workspace member, so `cargo test` alone
       # never runs them. Release, because only release builds use the shaders
@@ -332,7 +337,7 @@ jobs:
       # build of every dependency and bloat the cache. The DirectWrite bidi
       # layout test rides on the same build.
       - name: pixel tests
-        if: steps.vendor.outputs.changed == 'true'
+        if: needs.plan.outputs.vendor == 'true'
         run: >-
           cargo test --release -p gpui-pre-windows --lib --
           directx_renderer::backdrop_tests direct_write::tests::right_to_left
