@@ -8,6 +8,8 @@ so on) can be reached through the ODBC bridge that ships inside DBDelve.
 DBDelve brings the bridge. **You bring the database's ODBC driver**, the same
 one any other ODBC tool would use.
 
+For [Databricks SQL](databricks.md), use the native connection instead.
+
 ## 1. Install the driver
 
 Get the ODBC driver from your database vendor.

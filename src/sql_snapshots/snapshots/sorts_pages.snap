@@ -15682,6 +15682,2246 @@ source: src/sql_snapshots.rs
   |SELECT * FROM "back\\slash"."trail\\" WHERE "Name" = 'it''s' ORDER BY "id" ASC, "Name" DESC LIMIT 1000 OFFSET 200|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
+[databricks] plain · none · [] · offset 0
+  |SELECT * FROM `public`.`accounts` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · none · [] · offset 0 · paged id
+  |SELECT * FROM `public`.`accounts` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · none · [] · offset 0 · unpaged id
+  |SELECT * FROM `public`.`accounts` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · none · [] · offset 0 · paged id+Region
+  |SELECT * FROM `public`.`accounts` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · none · [] · offset 0 · unpaged id+Region
+  |SELECT * FROM `public`.`accounts` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · none · [] · offset 200
+  |SELECT * FROM `public`.`accounts` LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · none · [] · offset 200 · paged id
+  |SELECT * FROM `public`.`accounts` LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · none · [] · offset 200 · unpaged id
+  |SELECT * FROM `public`.`accounts` LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · none · [] · offset 200 · paged id+Region
+  |SELECT * FROM `public`.`accounts` LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · none · [] · offset 200 · unpaged id+Region
+  |SELECT * FROM `public`.`accounts` LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · filtered · [] · offset 0
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · filtered · [] · offset 0 · paged id
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · filtered · [] · offset 0 · unpaged id
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · filtered · [] · offset 0 · paged id+Region
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · filtered · [] · offset 0 · unpaged id+Region
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · filtered · [] · offset 200
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = 'it\\u0027s' LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · filtered · [] · offset 200 · paged id
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = 'it\\u0027s' LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · filtered · [] · offset 200 · unpaged id
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = 'it\\u0027s' LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · filtered · [] · offset 200 · paged id+Region
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = 'it\\u0027s' LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · filtered · [] · offset 200 · unpaged id+Region
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = 'it\\u0027s' LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · none · [id asc] · offset 0
+  |SELECT * FROM `public`.`accounts` ORDER BY `id` ASC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · none · [id asc] · offset 0 · paged id
+  |SELECT * FROM `public`.`accounts` ORDER BY `id` ASC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · none · [id asc] · offset 0 · unpaged id
+  |SELECT * FROM `public`.`accounts` ORDER BY `id` ASC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · none · [id asc] · offset 0 · paged id+Region
+  |SELECT * FROM `public`.`accounts` ORDER BY `id` ASC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · none · [id asc] · offset 0 · unpaged id+Region
+  |SELECT * FROM `public`.`accounts` ORDER BY `id` ASC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · none · [id asc] · offset 200
+  |SELECT * FROM `public`.`accounts` ORDER BY `id` ASC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · none · [id asc] · offset 200 · paged id
+  |SELECT * FROM `public`.`accounts` ORDER BY `id` ASC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · none · [id asc] · offset 200 · unpaged id
+  |SELECT * FROM `public`.`accounts` ORDER BY `id` ASC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · none · [id asc] · offset 200 · paged id+Region
+  |SELECT * FROM `public`.`accounts` ORDER BY `id` ASC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · none · [id asc] · offset 200 · unpaged id+Region
+  |SELECT * FROM `public`.`accounts` ORDER BY `id` ASC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · filtered · [id asc] · offset 0
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · filtered · [id asc] · offset 0 · paged id
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · filtered · [id asc] · offset 0 · unpaged id
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · filtered · [id asc] · offset 0 · paged id+Region
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · filtered · [id asc] · offset 0 · unpaged id+Region
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · filtered · [id asc] · offset 200
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · filtered · [id asc] · offset 200 · paged id
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · filtered · [id asc] · offset 200 · unpaged id
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · filtered · [id asc] · offset 200 · paged id+Region
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · filtered · [id asc] · offset 200 · unpaged id+Region
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · none · [Name desc] · offset 0
+  |SELECT * FROM `public`.`accounts` ORDER BY `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · none · [Name desc] · offset 0 · paged id
+  |SELECT * FROM `public`.`accounts` ORDER BY `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · none · [Name desc] · offset 0 · unpaged id
+  |SELECT * FROM `public`.`accounts` ORDER BY `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · none · [Name desc] · offset 0 · paged id+Region
+  |SELECT * FROM `public`.`accounts` ORDER BY `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · none · [Name desc] · offset 0 · unpaged id+Region
+  |SELECT * FROM `public`.`accounts` ORDER BY `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · none · [Name desc] · offset 200
+  |SELECT * FROM `public`.`accounts` ORDER BY `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · none · [Name desc] · offset 200 · paged id
+  |SELECT * FROM `public`.`accounts` ORDER BY `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · none · [Name desc] · offset 200 · unpaged id
+  |SELECT * FROM `public`.`accounts` ORDER BY `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · none · [Name desc] · offset 200 · paged id+Region
+  |SELECT * FROM `public`.`accounts` ORDER BY `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · none · [Name desc] · offset 200 · unpaged id+Region
+  |SELECT * FROM `public`.`accounts` ORDER BY `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · filtered · [Name desc] · offset 0
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = 'it\\u0027s' ORDER BY `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · filtered · [Name desc] · offset 0 · paged id
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = 'it\\u0027s' ORDER BY `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · filtered · [Name desc] · offset 0 · unpaged id
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = 'it\\u0027s' ORDER BY `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · filtered · [Name desc] · offset 0 · paged id+Region
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = 'it\\u0027s' ORDER BY `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · filtered · [Name desc] · offset 0 · unpaged id+Region
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = 'it\\u0027s' ORDER BY `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · filtered · [Name desc] · offset 200
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = 'it\\u0027s' ORDER BY `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · filtered · [Name desc] · offset 200 · paged id
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = 'it\\u0027s' ORDER BY `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · filtered · [Name desc] · offset 200 · unpaged id
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = 'it\\u0027s' ORDER BY `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · filtered · [Name desc] · offset 200 · paged id+Region
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = 'it\\u0027s' ORDER BY `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · filtered · [Name desc] · offset 200 · unpaged id+Region
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = 'it\\u0027s' ORDER BY `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · none · [id asc, Name desc] · offset 0
+  |SELECT * FROM `public`.`accounts` ORDER BY `id` ASC, `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · none · [id asc, Name desc] · offset 0 · paged id
+  |SELECT * FROM `public`.`accounts` ORDER BY `id` ASC, `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · none · [id asc, Name desc] · offset 0 · unpaged id
+  |SELECT * FROM `public`.`accounts` ORDER BY `id` ASC, `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · none · [id asc, Name desc] · offset 0 · paged id+Region
+  |SELECT * FROM `public`.`accounts` ORDER BY `id` ASC, `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · none · [id asc, Name desc] · offset 0 · unpaged id+Region
+  |SELECT * FROM `public`.`accounts` ORDER BY `id` ASC, `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · none · [id asc, Name desc] · offset 200
+  |SELECT * FROM `public`.`accounts` ORDER BY `id` ASC, `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · none · [id asc, Name desc] · offset 200 · paged id
+  |SELECT * FROM `public`.`accounts` ORDER BY `id` ASC, `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · none · [id asc, Name desc] · offset 200 · unpaged id
+  |SELECT * FROM `public`.`accounts` ORDER BY `id` ASC, `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · none · [id asc, Name desc] · offset 200 · paged id+Region
+  |SELECT * FROM `public`.`accounts` ORDER BY `id` ASC, `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · none · [id asc, Name desc] · offset 200 · unpaged id+Region
+  |SELECT * FROM `public`.`accounts` ORDER BY `id` ASC, `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · filtered · [id asc, Name desc] · offset 0
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC, `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · filtered · [id asc, Name desc] · offset 0 · paged id
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC, `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · filtered · [id asc, Name desc] · offset 0 · unpaged id
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC, `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · filtered · [id asc, Name desc] · offset 0 · paged id+Region
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC, `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · filtered · [id asc, Name desc] · offset 0 · unpaged id+Region
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC, `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · filtered · [id asc, Name desc] · offset 200
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC, `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · filtered · [id asc, Name desc] · offset 200 · paged id
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC, `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · filtered · [id asc, Name desc] · offset 200 · unpaged id
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC, `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · filtered · [id asc, Name desc] · offset 200 · paged id+Region
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC, `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · filtered · [id asc, Name desc] · offset 200 · unpaged id+Region
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC, `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · none · [] · offset 0
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · none · [] · offset 0 · paged id
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · none · [] · offset 0 · unpaged id
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · none · [] · offset 0 · paged id+Region
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · none · [] · offset 0 · unpaged id+Region
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · none · [] · offset 200
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` LIMIT 1000 OFFSET 200|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · none · [] · offset 200 · paged id
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` LIMIT 1000 OFFSET 200|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · none · [] · offset 200 · unpaged id
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` LIMIT 1000 OFFSET 200|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · none · [] · offset 200 · paged id+Region
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` LIMIT 1000 OFFSET 200|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · none · [] · offset 200 · unpaged id+Region
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` LIMIT 1000 OFFSET 200|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · filtered · [] · offset 0
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · filtered · [] · offset 0 · paged id
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · filtered · [] · offset 0 · unpaged id
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · filtered · [] · offset 0 · paged id+Region
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · filtered · [] · offset 0 · unpaged id+Region
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · filtered · [] · offset 200
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` WHERE `Name` = 'it\\u0027s' LIMIT 1000 OFFSET 200|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · filtered · [] · offset 200 · paged id
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` WHERE `Name` = 'it\\u0027s' LIMIT 1000 OFFSET 200|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · filtered · [] · offset 200 · unpaged id
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` WHERE `Name` = 'it\\u0027s' LIMIT 1000 OFFSET 200|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · filtered · [] · offset 200 · paged id+Region
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` WHERE `Name` = 'it\\u0027s' LIMIT 1000 OFFSET 200|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · filtered · [] · offset 200 · unpaged id+Region
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` WHERE `Name` = 'it\\u0027s' LIMIT 1000 OFFSET 200|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · none · [id asc] · offset 0
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · none · [id asc] · offset 0 · paged id
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · none · [id asc] · offset 0 · unpaged id
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · none · [id asc] · offset 0 · paged id+Region
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · none · [id asc] · offset 0 · unpaged id+Region
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · none · [id asc] · offset 200
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` LIMIT 1000 OFFSET 200|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · none · [id asc] · offset 200 · paged id
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` LIMIT 1000 OFFSET 200|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · none · [id asc] · offset 200 · unpaged id
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` LIMIT 1000 OFFSET 200|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · none · [id asc] · offset 200 · paged id+Region
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` LIMIT 1000 OFFSET 200|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · none · [id asc] · offset 200 · unpaged id+Region
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` LIMIT 1000 OFFSET 200|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · filtered · [id asc] · offset 0
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · filtered · [id asc] · offset 0 · paged id
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · filtered · [id asc] · offset 0 · unpaged id
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · filtered · [id asc] · offset 0 · paged id+Region
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · filtered · [id asc] · offset 0 · unpaged id+Region
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · filtered · [id asc] · offset 200
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` WHERE `Name` = 'it\\u0027s' LIMIT 1000 OFFSET 200|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · filtered · [id asc] · offset 200 · paged id
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` WHERE `Name` = 'it\\u0027s' LIMIT 1000 OFFSET 200|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · filtered · [id asc] · offset 200 · unpaged id
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` WHERE `Name` = 'it\\u0027s' LIMIT 1000 OFFSET 200|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · filtered · [id asc] · offset 200 · paged id+Region
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` WHERE `Name` = 'it\\u0027s' LIMIT 1000 OFFSET 200|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · filtered · [id asc] · offset 200 · unpaged id+Region
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` WHERE `Name` = 'it\\u0027s' LIMIT 1000 OFFSET 200|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · none · [Name desc] · offset 0
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · none · [Name desc] · offset 0 · paged id
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · none · [Name desc] · offset 0 · unpaged id
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · none · [Name desc] · offset 0 · paged id+Region
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · none · [Name desc] · offset 0 · unpaged id+Region
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · none · [Name desc] · offset 200
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` LIMIT 1000 OFFSET 200|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · none · [Name desc] · offset 200 · paged id
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` LIMIT 1000 OFFSET 200|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · none · [Name desc] · offset 200 · unpaged id
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` LIMIT 1000 OFFSET 200|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · none · [Name desc] · offset 200 · paged id+Region
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` LIMIT 1000 OFFSET 200|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · none · [Name desc] · offset 200 · unpaged id+Region
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` LIMIT 1000 OFFSET 200|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · filtered · [Name desc] · offset 0
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · filtered · [Name desc] · offset 0 · paged id
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · filtered · [Name desc] · offset 0 · unpaged id
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · filtered · [Name desc] · offset 0 · paged id+Region
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · filtered · [Name desc] · offset 0 · unpaged id+Region
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · filtered · [Name desc] · offset 200
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` WHERE `Name` = 'it\\u0027s' LIMIT 1000 OFFSET 200|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · filtered · [Name desc] · offset 200 · paged id
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` WHERE `Name` = 'it\\u0027s' LIMIT 1000 OFFSET 200|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · filtered · [Name desc] · offset 200 · unpaged id
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` WHERE `Name` = 'it\\u0027s' LIMIT 1000 OFFSET 200|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · filtered · [Name desc] · offset 200 · paged id+Region
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` WHERE `Name` = 'it\\u0027s' LIMIT 1000 OFFSET 200|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · filtered · [Name desc] · offset 200 · unpaged id+Region
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` WHERE `Name` = 'it\\u0027s' LIMIT 1000 OFFSET 200|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · none · [id asc, Name desc] · offset 0
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · none · [id asc, Name desc] · offset 0 · paged id
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · none · [id asc, Name desc] · offset 0 · unpaged id
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · none · [id asc, Name desc] · offset 0 · paged id+Region
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · none · [id asc, Name desc] · offset 0 · unpaged id+Region
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · none · [id asc, Name desc] · offset 200
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` LIMIT 1000 OFFSET 200|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · none · [id asc, Name desc] · offset 200 · paged id
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` LIMIT 1000 OFFSET 200|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · none · [id asc, Name desc] · offset 200 · unpaged id
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` LIMIT 1000 OFFSET 200|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · none · [id asc, Name desc] · offset 200 · paged id+Region
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` LIMIT 1000 OFFSET 200|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · none · [id asc, Name desc] · offset 200 · unpaged id+Region
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` LIMIT 1000 OFFSET 200|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · filtered · [id asc, Name desc] · offset 0
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · filtered · [id asc, Name desc] · offset 0 · paged id
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · filtered · [id asc, Name desc] · offset 0 · unpaged id
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · filtered · [id asc, Name desc] · offset 0 · paged id+Region
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · filtered · [id asc, Name desc] · offset 0 · unpaged id+Region
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · filtered · [id asc, Name desc] · offset 200
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` WHERE `Name` = 'it\\u0027s' LIMIT 1000 OFFSET 200|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · filtered · [id asc, Name desc] · offset 200 · paged id
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` WHERE `Name` = 'it\\u0027s' LIMIT 1000 OFFSET 200|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · filtered · [id asc, Name desc] · offset 200 · unpaged id
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` WHERE `Name` = 'it\\u0027s' LIMIT 1000 OFFSET 200|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · filtered · [id asc, Name desc] · offset 200 · paged id+Region
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` WHERE `Name` = 'it\\u0027s' LIMIT 1000 OFFSET 200|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · filtered · [id asc, Name desc] · offset 200 · unpaged id+Region
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` WHERE `Name` = 'it\\u0027s' LIMIT 1000 OFFSET 200|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · none · [] · offset 0
+  |SELECT * FROM `données`.`Ünïcødé 表` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · none · [] · offset 0 · paged id
+  |SELECT * FROM `données`.`Ünïcødé 表` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · none · [] · offset 0 · unpaged id
+  |SELECT * FROM `données`.`Ünïcødé 表` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · none · [] · offset 0 · paged id+Region
+  |SELECT * FROM `données`.`Ünïcødé 表` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · none · [] · offset 0 · unpaged id+Region
+  |SELECT * FROM `données`.`Ünïcødé 表` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · none · [] · offset 200
+  |SELECT * FROM `données`.`Ünïcødé 表` LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · none · [] · offset 200 · paged id
+  |SELECT * FROM `données`.`Ünïcødé 表` LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · none · [] · offset 200 · unpaged id
+  |SELECT * FROM `données`.`Ünïcødé 表` LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · none · [] · offset 200 · paged id+Region
+  |SELECT * FROM `données`.`Ünïcødé 表` LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · none · [] · offset 200 · unpaged id+Region
+  |SELECT * FROM `données`.`Ünïcødé 表` LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · filtered · [] · offset 0
+  |SELECT * FROM `données`.`Ünïcødé 表` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · filtered · [] · offset 0 · paged id
+  |SELECT * FROM `données`.`Ünïcødé 表` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · filtered · [] · offset 0 · unpaged id
+  |SELECT * FROM `données`.`Ünïcødé 表` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · filtered · [] · offset 0 · paged id+Region
+  |SELECT * FROM `données`.`Ünïcødé 表` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · filtered · [] · offset 0 · unpaged id+Region
+  |SELECT * FROM `données`.`Ünïcødé 表` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · filtered · [] · offset 200
+  |SELECT * FROM `données`.`Ünïcødé 表` WHERE `Name` = 'it\\u0027s' LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · filtered · [] · offset 200 · paged id
+  |SELECT * FROM `données`.`Ünïcødé 表` WHERE `Name` = 'it\\u0027s' LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · filtered · [] · offset 200 · unpaged id
+  |SELECT * FROM `données`.`Ünïcødé 表` WHERE `Name` = 'it\\u0027s' LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · filtered · [] · offset 200 · paged id+Region
+  |SELECT * FROM `données`.`Ünïcødé 表` WHERE `Name` = 'it\\u0027s' LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · filtered · [] · offset 200 · unpaged id+Region
+  |SELECT * FROM `données`.`Ünïcødé 表` WHERE `Name` = 'it\\u0027s' LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · none · [id asc] · offset 0
+  |SELECT * FROM `données`.`Ünïcødé 表` ORDER BY `id` ASC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · none · [id asc] · offset 0 · paged id
+  |SELECT * FROM `données`.`Ünïcødé 表` ORDER BY `id` ASC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · none · [id asc] · offset 0 · unpaged id
+  |SELECT * FROM `données`.`Ünïcødé 表` ORDER BY `id` ASC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · none · [id asc] · offset 0 · paged id+Region
+  |SELECT * FROM `données`.`Ünïcødé 表` ORDER BY `id` ASC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · none · [id asc] · offset 0 · unpaged id+Region
+  |SELECT * FROM `données`.`Ünïcødé 表` ORDER BY `id` ASC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · none · [id asc] · offset 200
+  |SELECT * FROM `données`.`Ünïcødé 表` ORDER BY `id` ASC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · none · [id asc] · offset 200 · paged id
+  |SELECT * FROM `données`.`Ünïcødé 表` ORDER BY `id` ASC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · none · [id asc] · offset 200 · unpaged id
+  |SELECT * FROM `données`.`Ünïcødé 表` ORDER BY `id` ASC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · none · [id asc] · offset 200 · paged id+Region
+  |SELECT * FROM `données`.`Ünïcødé 表` ORDER BY `id` ASC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · none · [id asc] · offset 200 · unpaged id+Region
+  |SELECT * FROM `données`.`Ünïcødé 表` ORDER BY `id` ASC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · filtered · [id asc] · offset 0
+  |SELECT * FROM `données`.`Ünïcødé 表` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · filtered · [id asc] · offset 0 · paged id
+  |SELECT * FROM `données`.`Ünïcødé 表` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · filtered · [id asc] · offset 0 · unpaged id
+  |SELECT * FROM `données`.`Ünïcødé 表` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · filtered · [id asc] · offset 0 · paged id+Region
+  |SELECT * FROM `données`.`Ünïcødé 表` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · filtered · [id asc] · offset 0 · unpaged id+Region
+  |SELECT * FROM `données`.`Ünïcødé 表` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · filtered · [id asc] · offset 200
+  |SELECT * FROM `données`.`Ünïcødé 表` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · filtered · [id asc] · offset 200 · paged id
+  |SELECT * FROM `données`.`Ünïcødé 表` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · filtered · [id asc] · offset 200 · unpaged id
+  |SELECT * FROM `données`.`Ünïcødé 表` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · filtered · [id asc] · offset 200 · paged id+Region
+  |SELECT * FROM `données`.`Ünïcødé 表` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · filtered · [id asc] · offset 200 · unpaged id+Region
+  |SELECT * FROM `données`.`Ünïcødé 表` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · none · [Name desc] · offset 0
+  |SELECT * FROM `données`.`Ünïcødé 表` ORDER BY `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · none · [Name desc] · offset 0 · paged id
+  |SELECT * FROM `données`.`Ünïcødé 表` ORDER BY `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · none · [Name desc] · offset 0 · unpaged id
+  |SELECT * FROM `données`.`Ünïcødé 表` ORDER BY `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · none · [Name desc] · offset 0 · paged id+Region
+  |SELECT * FROM `données`.`Ünïcødé 表` ORDER BY `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · none · [Name desc] · offset 0 · unpaged id+Region
+  |SELECT * FROM `données`.`Ünïcødé 表` ORDER BY `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · none · [Name desc] · offset 200
+  |SELECT * FROM `données`.`Ünïcødé 表` ORDER BY `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · none · [Name desc] · offset 200 · paged id
+  |SELECT * FROM `données`.`Ünïcødé 表` ORDER BY `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · none · [Name desc] · offset 200 · unpaged id
+  |SELECT * FROM `données`.`Ünïcødé 表` ORDER BY `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · none · [Name desc] · offset 200 · paged id+Region
+  |SELECT * FROM `données`.`Ünïcødé 表` ORDER BY `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · none · [Name desc] · offset 200 · unpaged id+Region
+  |SELECT * FROM `données`.`Ünïcødé 表` ORDER BY `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · filtered · [Name desc] · offset 0
+  |SELECT * FROM `données`.`Ünïcødé 表` WHERE `Name` = 'it\\u0027s' ORDER BY `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · filtered · [Name desc] · offset 0 · paged id
+  |SELECT * FROM `données`.`Ünïcødé 表` WHERE `Name` = 'it\\u0027s' ORDER BY `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · filtered · [Name desc] · offset 0 · unpaged id
+  |SELECT * FROM `données`.`Ünïcødé 表` WHERE `Name` = 'it\\u0027s' ORDER BY `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · filtered · [Name desc] · offset 0 · paged id+Region
+  |SELECT * FROM `données`.`Ünïcødé 表` WHERE `Name` = 'it\\u0027s' ORDER BY `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · filtered · [Name desc] · offset 0 · unpaged id+Region
+  |SELECT * FROM `données`.`Ünïcødé 表` WHERE `Name` = 'it\\u0027s' ORDER BY `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · filtered · [Name desc] · offset 200
+  |SELECT * FROM `données`.`Ünïcødé 表` WHERE `Name` = 'it\\u0027s' ORDER BY `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · filtered · [Name desc] · offset 200 · paged id
+  |SELECT * FROM `données`.`Ünïcødé 表` WHERE `Name` = 'it\\u0027s' ORDER BY `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · filtered · [Name desc] · offset 200 · unpaged id
+  |SELECT * FROM `données`.`Ünïcødé 表` WHERE `Name` = 'it\\u0027s' ORDER BY `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · filtered · [Name desc] · offset 200 · paged id+Region
+  |SELECT * FROM `données`.`Ünïcødé 表` WHERE `Name` = 'it\\u0027s' ORDER BY `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · filtered · [Name desc] · offset 200 · unpaged id+Region
+  |SELECT * FROM `données`.`Ünïcødé 表` WHERE `Name` = 'it\\u0027s' ORDER BY `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · none · [id asc, Name desc] · offset 0
+  |SELECT * FROM `données`.`Ünïcødé 表` ORDER BY `id` ASC, `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · none · [id asc, Name desc] · offset 0 · paged id
+  |SELECT * FROM `données`.`Ünïcødé 表` ORDER BY `id` ASC, `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · none · [id asc, Name desc] · offset 0 · unpaged id
+  |SELECT * FROM `données`.`Ünïcødé 表` ORDER BY `id` ASC, `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · none · [id asc, Name desc] · offset 0 · paged id+Region
+  |SELECT * FROM `données`.`Ünïcødé 表` ORDER BY `id` ASC, `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · none · [id asc, Name desc] · offset 0 · unpaged id+Region
+  |SELECT * FROM `données`.`Ünïcødé 表` ORDER BY `id` ASC, `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · none · [id asc, Name desc] · offset 200
+  |SELECT * FROM `données`.`Ünïcødé 表` ORDER BY `id` ASC, `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · none · [id asc, Name desc] · offset 200 · paged id
+  |SELECT * FROM `données`.`Ünïcødé 表` ORDER BY `id` ASC, `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · none · [id asc, Name desc] · offset 200 · unpaged id
+  |SELECT * FROM `données`.`Ünïcødé 表` ORDER BY `id` ASC, `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · none · [id asc, Name desc] · offset 200 · paged id+Region
+  |SELECT * FROM `données`.`Ünïcødé 表` ORDER BY `id` ASC, `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · none · [id asc, Name desc] · offset 200 · unpaged id+Region
+  |SELECT * FROM `données`.`Ünïcødé 表` ORDER BY `id` ASC, `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · filtered · [id asc, Name desc] · offset 0
+  |SELECT * FROM `données`.`Ünïcødé 表` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC, `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · filtered · [id asc, Name desc] · offset 0 · paged id
+  |SELECT * FROM `données`.`Ünïcødé 表` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC, `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · filtered · [id asc, Name desc] · offset 0 · unpaged id
+  |SELECT * FROM `données`.`Ünïcødé 表` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC, `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · filtered · [id asc, Name desc] · offset 0 · paged id+Region
+  |SELECT * FROM `données`.`Ünïcødé 表` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC, `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · filtered · [id asc, Name desc] · offset 0 · unpaged id+Region
+  |SELECT * FROM `données`.`Ünïcødé 表` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC, `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · filtered · [id asc, Name desc] · offset 200
+  |SELECT * FROM `données`.`Ünïcødé 表` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC, `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · filtered · [id asc, Name desc] · offset 200 · paged id
+  |SELECT * FROM `données`.`Ünïcødé 表` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC, `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · filtered · [id asc, Name desc] · offset 200 · unpaged id
+  |SELECT * FROM `données`.`Ünïcødé 表` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC, `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · filtered · [id asc, Name desc] · offset 200 · paged id+Region
+  |SELECT * FROM `données`.`Ünïcødé 表` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC, `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · filtered · [id asc, Name desc] · offset 200 · unpaged id+Region
+  |SELECT * FROM `données`.`Ünïcødé 表` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC, `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · none · [] · offset 0
+  |SELECT * FROM `select`.`order` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · none · [] · offset 0 · paged id
+  |SELECT * FROM `select`.`order` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · none · [] · offset 0 · unpaged id
+  |SELECT * FROM `select`.`order` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · none · [] · offset 0 · paged id+Region
+  |SELECT * FROM `select`.`order` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · none · [] · offset 0 · unpaged id+Region
+  |SELECT * FROM `select`.`order` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · none · [] · offset 200
+  |SELECT * FROM `select`.`order` LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · none · [] · offset 200 · paged id
+  |SELECT * FROM `select`.`order` LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · none · [] · offset 200 · unpaged id
+  |SELECT * FROM `select`.`order` LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · none · [] · offset 200 · paged id+Region
+  |SELECT * FROM `select`.`order` LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · none · [] · offset 200 · unpaged id+Region
+  |SELECT * FROM `select`.`order` LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · filtered · [] · offset 0
+  |SELECT * FROM `select`.`order` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · filtered · [] · offset 0 · paged id
+  |SELECT * FROM `select`.`order` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · filtered · [] · offset 0 · unpaged id
+  |SELECT * FROM `select`.`order` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · filtered · [] · offset 0 · paged id+Region
+  |SELECT * FROM `select`.`order` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · filtered · [] · offset 0 · unpaged id+Region
+  |SELECT * FROM `select`.`order` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · filtered · [] · offset 200
+  |SELECT * FROM `select`.`order` WHERE `Name` = 'it\\u0027s' LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · filtered · [] · offset 200 · paged id
+  |SELECT * FROM `select`.`order` WHERE `Name` = 'it\\u0027s' LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · filtered · [] · offset 200 · unpaged id
+  |SELECT * FROM `select`.`order` WHERE `Name` = 'it\\u0027s' LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · filtered · [] · offset 200 · paged id+Region
+  |SELECT * FROM `select`.`order` WHERE `Name` = 'it\\u0027s' LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · filtered · [] · offset 200 · unpaged id+Region
+  |SELECT * FROM `select`.`order` WHERE `Name` = 'it\\u0027s' LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · none · [id asc] · offset 0
+  |SELECT * FROM `select`.`order` ORDER BY `id` ASC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · none · [id asc] · offset 0 · paged id
+  |SELECT * FROM `select`.`order` ORDER BY `id` ASC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · none · [id asc] · offset 0 · unpaged id
+  |SELECT * FROM `select`.`order` ORDER BY `id` ASC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · none · [id asc] · offset 0 · paged id+Region
+  |SELECT * FROM `select`.`order` ORDER BY `id` ASC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · none · [id asc] · offset 0 · unpaged id+Region
+  |SELECT * FROM `select`.`order` ORDER BY `id` ASC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · none · [id asc] · offset 200
+  |SELECT * FROM `select`.`order` ORDER BY `id` ASC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · none · [id asc] · offset 200 · paged id
+  |SELECT * FROM `select`.`order` ORDER BY `id` ASC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · none · [id asc] · offset 200 · unpaged id
+  |SELECT * FROM `select`.`order` ORDER BY `id` ASC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · none · [id asc] · offset 200 · paged id+Region
+  |SELECT * FROM `select`.`order` ORDER BY `id` ASC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · none · [id asc] · offset 200 · unpaged id+Region
+  |SELECT * FROM `select`.`order` ORDER BY `id` ASC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · filtered · [id asc] · offset 0
+  |SELECT * FROM `select`.`order` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · filtered · [id asc] · offset 0 · paged id
+  |SELECT * FROM `select`.`order` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · filtered · [id asc] · offset 0 · unpaged id
+  |SELECT * FROM `select`.`order` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · filtered · [id asc] · offset 0 · paged id+Region
+  |SELECT * FROM `select`.`order` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · filtered · [id asc] · offset 0 · unpaged id+Region
+  |SELECT * FROM `select`.`order` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · filtered · [id asc] · offset 200
+  |SELECT * FROM `select`.`order` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · filtered · [id asc] · offset 200 · paged id
+  |SELECT * FROM `select`.`order` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · filtered · [id asc] · offset 200 · unpaged id
+  |SELECT * FROM `select`.`order` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · filtered · [id asc] · offset 200 · paged id+Region
+  |SELECT * FROM `select`.`order` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · filtered · [id asc] · offset 200 · unpaged id+Region
+  |SELECT * FROM `select`.`order` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · none · [Name desc] · offset 0
+  |SELECT * FROM `select`.`order` ORDER BY `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · none · [Name desc] · offset 0 · paged id
+  |SELECT * FROM `select`.`order` ORDER BY `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · none · [Name desc] · offset 0 · unpaged id
+  |SELECT * FROM `select`.`order` ORDER BY `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · none · [Name desc] · offset 0 · paged id+Region
+  |SELECT * FROM `select`.`order` ORDER BY `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · none · [Name desc] · offset 0 · unpaged id+Region
+  |SELECT * FROM `select`.`order` ORDER BY `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · none · [Name desc] · offset 200
+  |SELECT * FROM `select`.`order` ORDER BY `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · none · [Name desc] · offset 200 · paged id
+  |SELECT * FROM `select`.`order` ORDER BY `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · none · [Name desc] · offset 200 · unpaged id
+  |SELECT * FROM `select`.`order` ORDER BY `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · none · [Name desc] · offset 200 · paged id+Region
+  |SELECT * FROM `select`.`order` ORDER BY `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · none · [Name desc] · offset 200 · unpaged id+Region
+  |SELECT * FROM `select`.`order` ORDER BY `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · filtered · [Name desc] · offset 0
+  |SELECT * FROM `select`.`order` WHERE `Name` = 'it\\u0027s' ORDER BY `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · filtered · [Name desc] · offset 0 · paged id
+  |SELECT * FROM `select`.`order` WHERE `Name` = 'it\\u0027s' ORDER BY `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · filtered · [Name desc] · offset 0 · unpaged id
+  |SELECT * FROM `select`.`order` WHERE `Name` = 'it\\u0027s' ORDER BY `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · filtered · [Name desc] · offset 0 · paged id+Region
+  |SELECT * FROM `select`.`order` WHERE `Name` = 'it\\u0027s' ORDER BY `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · filtered · [Name desc] · offset 0 · unpaged id+Region
+  |SELECT * FROM `select`.`order` WHERE `Name` = 'it\\u0027s' ORDER BY `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · filtered · [Name desc] · offset 200
+  |SELECT * FROM `select`.`order` WHERE `Name` = 'it\\u0027s' ORDER BY `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · filtered · [Name desc] · offset 200 · paged id
+  |SELECT * FROM `select`.`order` WHERE `Name` = 'it\\u0027s' ORDER BY `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · filtered · [Name desc] · offset 200 · unpaged id
+  |SELECT * FROM `select`.`order` WHERE `Name` = 'it\\u0027s' ORDER BY `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · filtered · [Name desc] · offset 200 · paged id+Region
+  |SELECT * FROM `select`.`order` WHERE `Name` = 'it\\u0027s' ORDER BY `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · filtered · [Name desc] · offset 200 · unpaged id+Region
+  |SELECT * FROM `select`.`order` WHERE `Name` = 'it\\u0027s' ORDER BY `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · none · [id asc, Name desc] · offset 0
+  |SELECT * FROM `select`.`order` ORDER BY `id` ASC, `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · none · [id asc, Name desc] · offset 0 · paged id
+  |SELECT * FROM `select`.`order` ORDER BY `id` ASC, `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · none · [id asc, Name desc] · offset 0 · unpaged id
+  |SELECT * FROM `select`.`order` ORDER BY `id` ASC, `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · none · [id asc, Name desc] · offset 0 · paged id+Region
+  |SELECT * FROM `select`.`order` ORDER BY `id` ASC, `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · none · [id asc, Name desc] · offset 0 · unpaged id+Region
+  |SELECT * FROM `select`.`order` ORDER BY `id` ASC, `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · none · [id asc, Name desc] · offset 200
+  |SELECT * FROM `select`.`order` ORDER BY `id` ASC, `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · none · [id asc, Name desc] · offset 200 · paged id
+  |SELECT * FROM `select`.`order` ORDER BY `id` ASC, `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · none · [id asc, Name desc] · offset 200 · unpaged id
+  |SELECT * FROM `select`.`order` ORDER BY `id` ASC, `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · none · [id asc, Name desc] · offset 200 · paged id+Region
+  |SELECT * FROM `select`.`order` ORDER BY `id` ASC, `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · none · [id asc, Name desc] · offset 200 · unpaged id+Region
+  |SELECT * FROM `select`.`order` ORDER BY `id` ASC, `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · filtered · [id asc, Name desc] · offset 0
+  |SELECT * FROM `select`.`order` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC, `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · filtered · [id asc, Name desc] · offset 0 · paged id
+  |SELECT * FROM `select`.`order` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC, `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · filtered · [id asc, Name desc] · offset 0 · unpaged id
+  |SELECT * FROM `select`.`order` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC, `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · filtered · [id asc, Name desc] · offset 0 · paged id+Region
+  |SELECT * FROM `select`.`order` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC, `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · filtered · [id asc, Name desc] · offset 0 · unpaged id+Region
+  |SELECT * FROM `select`.`order` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC, `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · filtered · [id asc, Name desc] · offset 200
+  |SELECT * FROM `select`.`order` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC, `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · filtered · [id asc, Name desc] · offset 200 · paged id
+  |SELECT * FROM `select`.`order` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC, `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · filtered · [id asc, Name desc] · offset 200 · unpaged id
+  |SELECT * FROM `select`.`order` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC, `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · filtered · [id asc, Name desc] · offset 200 · paged id+Region
+  |SELECT * FROM `select`.`order` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC, `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · filtered · [id asc, Name desc] · offset 200 · unpaged id+Region
+  |SELECT * FROM `select`.`order` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC, `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · none · [] · offset 0
+  |SELECT * FROM `Sales`.`OrderLines` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · none · [] · offset 0 · paged id
+  |SELECT * FROM `Sales`.`OrderLines` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · none · [] · offset 0 · unpaged id
+  |SELECT * FROM `Sales`.`OrderLines` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · none · [] · offset 0 · paged id+Region
+  |SELECT * FROM `Sales`.`OrderLines` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · none · [] · offset 0 · unpaged id+Region
+  |SELECT * FROM `Sales`.`OrderLines` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · none · [] · offset 200
+  |SELECT * FROM `Sales`.`OrderLines` LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · none · [] · offset 200 · paged id
+  |SELECT * FROM `Sales`.`OrderLines` LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · none · [] · offset 200 · unpaged id
+  |SELECT * FROM `Sales`.`OrderLines` LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · none · [] · offset 200 · paged id+Region
+  |SELECT * FROM `Sales`.`OrderLines` LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · none · [] · offset 200 · unpaged id+Region
+  |SELECT * FROM `Sales`.`OrderLines` LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · filtered · [] · offset 0
+  |SELECT * FROM `Sales`.`OrderLines` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · filtered · [] · offset 0 · paged id
+  |SELECT * FROM `Sales`.`OrderLines` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · filtered · [] · offset 0 · unpaged id
+  |SELECT * FROM `Sales`.`OrderLines` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · filtered · [] · offset 0 · paged id+Region
+  |SELECT * FROM `Sales`.`OrderLines` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · filtered · [] · offset 0 · unpaged id+Region
+  |SELECT * FROM `Sales`.`OrderLines` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · filtered · [] · offset 200
+  |SELECT * FROM `Sales`.`OrderLines` WHERE `Name` = 'it\\u0027s' LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · filtered · [] · offset 200 · paged id
+  |SELECT * FROM `Sales`.`OrderLines` WHERE `Name` = 'it\\u0027s' LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · filtered · [] · offset 200 · unpaged id
+  |SELECT * FROM `Sales`.`OrderLines` WHERE `Name` = 'it\\u0027s' LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · filtered · [] · offset 200 · paged id+Region
+  |SELECT * FROM `Sales`.`OrderLines` WHERE `Name` = 'it\\u0027s' LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · filtered · [] · offset 200 · unpaged id+Region
+  |SELECT * FROM `Sales`.`OrderLines` WHERE `Name` = 'it\\u0027s' LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · none · [id asc] · offset 0
+  |SELECT * FROM `Sales`.`OrderLines` ORDER BY `id` ASC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · none · [id asc] · offset 0 · paged id
+  |SELECT * FROM `Sales`.`OrderLines` ORDER BY `id` ASC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · none · [id asc] · offset 0 · unpaged id
+  |SELECT * FROM `Sales`.`OrderLines` ORDER BY `id` ASC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · none · [id asc] · offset 0 · paged id+Region
+  |SELECT * FROM `Sales`.`OrderLines` ORDER BY `id` ASC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · none · [id asc] · offset 0 · unpaged id+Region
+  |SELECT * FROM `Sales`.`OrderLines` ORDER BY `id` ASC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · none · [id asc] · offset 200
+  |SELECT * FROM `Sales`.`OrderLines` ORDER BY `id` ASC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · none · [id asc] · offset 200 · paged id
+  |SELECT * FROM `Sales`.`OrderLines` ORDER BY `id` ASC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · none · [id asc] · offset 200 · unpaged id
+  |SELECT * FROM `Sales`.`OrderLines` ORDER BY `id` ASC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · none · [id asc] · offset 200 · paged id+Region
+  |SELECT * FROM `Sales`.`OrderLines` ORDER BY `id` ASC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · none · [id asc] · offset 200 · unpaged id+Region
+  |SELECT * FROM `Sales`.`OrderLines` ORDER BY `id` ASC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · filtered · [id asc] · offset 0
+  |SELECT * FROM `Sales`.`OrderLines` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · filtered · [id asc] · offset 0 · paged id
+  |SELECT * FROM `Sales`.`OrderLines` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · filtered · [id asc] · offset 0 · unpaged id
+  |SELECT * FROM `Sales`.`OrderLines` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · filtered · [id asc] · offset 0 · paged id+Region
+  |SELECT * FROM `Sales`.`OrderLines` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · filtered · [id asc] · offset 0 · unpaged id+Region
+  |SELECT * FROM `Sales`.`OrderLines` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · filtered · [id asc] · offset 200
+  |SELECT * FROM `Sales`.`OrderLines` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · filtered · [id asc] · offset 200 · paged id
+  |SELECT * FROM `Sales`.`OrderLines` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · filtered · [id asc] · offset 200 · unpaged id
+  |SELECT * FROM `Sales`.`OrderLines` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · filtered · [id asc] · offset 200 · paged id+Region
+  |SELECT * FROM `Sales`.`OrderLines` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · filtered · [id asc] · offset 200 · unpaged id+Region
+  |SELECT * FROM `Sales`.`OrderLines` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · none · [Name desc] · offset 0
+  |SELECT * FROM `Sales`.`OrderLines` ORDER BY `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · none · [Name desc] · offset 0 · paged id
+  |SELECT * FROM `Sales`.`OrderLines` ORDER BY `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · none · [Name desc] · offset 0 · unpaged id
+  |SELECT * FROM `Sales`.`OrderLines` ORDER BY `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · none · [Name desc] · offset 0 · paged id+Region
+  |SELECT * FROM `Sales`.`OrderLines` ORDER BY `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · none · [Name desc] · offset 0 · unpaged id+Region
+  |SELECT * FROM `Sales`.`OrderLines` ORDER BY `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · none · [Name desc] · offset 200
+  |SELECT * FROM `Sales`.`OrderLines` ORDER BY `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · none · [Name desc] · offset 200 · paged id
+  |SELECT * FROM `Sales`.`OrderLines` ORDER BY `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · none · [Name desc] · offset 200 · unpaged id
+  |SELECT * FROM `Sales`.`OrderLines` ORDER BY `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · none · [Name desc] · offset 200 · paged id+Region
+  |SELECT * FROM `Sales`.`OrderLines` ORDER BY `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · none · [Name desc] · offset 200 · unpaged id+Region
+  |SELECT * FROM `Sales`.`OrderLines` ORDER BY `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · filtered · [Name desc] · offset 0
+  |SELECT * FROM `Sales`.`OrderLines` WHERE `Name` = 'it\\u0027s' ORDER BY `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · filtered · [Name desc] · offset 0 · paged id
+  |SELECT * FROM `Sales`.`OrderLines` WHERE `Name` = 'it\\u0027s' ORDER BY `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · filtered · [Name desc] · offset 0 · unpaged id
+  |SELECT * FROM `Sales`.`OrderLines` WHERE `Name` = 'it\\u0027s' ORDER BY `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · filtered · [Name desc] · offset 0 · paged id+Region
+  |SELECT * FROM `Sales`.`OrderLines` WHERE `Name` = 'it\\u0027s' ORDER BY `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · filtered · [Name desc] · offset 0 · unpaged id+Region
+  |SELECT * FROM `Sales`.`OrderLines` WHERE `Name` = 'it\\u0027s' ORDER BY `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · filtered · [Name desc] · offset 200
+  |SELECT * FROM `Sales`.`OrderLines` WHERE `Name` = 'it\\u0027s' ORDER BY `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · filtered · [Name desc] · offset 200 · paged id
+  |SELECT * FROM `Sales`.`OrderLines` WHERE `Name` = 'it\\u0027s' ORDER BY `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · filtered · [Name desc] · offset 200 · unpaged id
+  |SELECT * FROM `Sales`.`OrderLines` WHERE `Name` = 'it\\u0027s' ORDER BY `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · filtered · [Name desc] · offset 200 · paged id+Region
+  |SELECT * FROM `Sales`.`OrderLines` WHERE `Name` = 'it\\u0027s' ORDER BY `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · filtered · [Name desc] · offset 200 · unpaged id+Region
+  |SELECT * FROM `Sales`.`OrderLines` WHERE `Name` = 'it\\u0027s' ORDER BY `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · none · [id asc, Name desc] · offset 0
+  |SELECT * FROM `Sales`.`OrderLines` ORDER BY `id` ASC, `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · none · [id asc, Name desc] · offset 0 · paged id
+  |SELECT * FROM `Sales`.`OrderLines` ORDER BY `id` ASC, `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · none · [id asc, Name desc] · offset 0 · unpaged id
+  |SELECT * FROM `Sales`.`OrderLines` ORDER BY `id` ASC, `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · none · [id asc, Name desc] · offset 0 · paged id+Region
+  |SELECT * FROM `Sales`.`OrderLines` ORDER BY `id` ASC, `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · none · [id asc, Name desc] · offset 0 · unpaged id+Region
+  |SELECT * FROM `Sales`.`OrderLines` ORDER BY `id` ASC, `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · none · [id asc, Name desc] · offset 200
+  |SELECT * FROM `Sales`.`OrderLines` ORDER BY `id` ASC, `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · none · [id asc, Name desc] · offset 200 · paged id
+  |SELECT * FROM `Sales`.`OrderLines` ORDER BY `id` ASC, `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · none · [id asc, Name desc] · offset 200 · unpaged id
+  |SELECT * FROM `Sales`.`OrderLines` ORDER BY `id` ASC, `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · none · [id asc, Name desc] · offset 200 · paged id+Region
+  |SELECT * FROM `Sales`.`OrderLines` ORDER BY `id` ASC, `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · none · [id asc, Name desc] · offset 200 · unpaged id+Region
+  |SELECT * FROM `Sales`.`OrderLines` ORDER BY `id` ASC, `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · filtered · [id asc, Name desc] · offset 0
+  |SELECT * FROM `Sales`.`OrderLines` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC, `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · filtered · [id asc, Name desc] · offset 0 · paged id
+  |SELECT * FROM `Sales`.`OrderLines` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC, `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · filtered · [id asc, Name desc] · offset 0 · unpaged id
+  |SELECT * FROM `Sales`.`OrderLines` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC, `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · filtered · [id asc, Name desc] · offset 0 · paged id+Region
+  |SELECT * FROM `Sales`.`OrderLines` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC, `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · filtered · [id asc, Name desc] · offset 0 · unpaged id+Region
+  |SELECT * FROM `Sales`.`OrderLines` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC, `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · filtered · [id asc, Name desc] · offset 200
+  |SELECT * FROM `Sales`.`OrderLines` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC, `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · filtered · [id asc, Name desc] · offset 200 · paged id
+  |SELECT * FROM `Sales`.`OrderLines` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC, `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · filtered · [id asc, Name desc] · offset 200 · unpaged id
+  |SELECT * FROM `Sales`.`OrderLines` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC, `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · filtered · [id asc, Name desc] · offset 200 · paged id+Region
+  |SELECT * FROM `Sales`.`OrderLines` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC, `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · filtered · [id asc, Name desc] · offset 200 · unpaged id+Region
+  |SELECT * FROM `Sales`.`OrderLines` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC, `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · none · [] · offset 0
+  |SELECT * FROM `[dbo]`.`a.b` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · none · [] · offset 0 · paged id
+  |SELECT * FROM `[dbo]`.`a.b` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · none · [] · offset 0 · unpaged id
+  |SELECT * FROM `[dbo]`.`a.b` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · none · [] · offset 0 · paged id+Region
+  |SELECT * FROM `[dbo]`.`a.b` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · none · [] · offset 0 · unpaged id+Region
+  |SELECT * FROM `[dbo]`.`a.b` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · none · [] · offset 200
+  |SELECT * FROM `[dbo]`.`a.b` LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · none · [] · offset 200 · paged id
+  |SELECT * FROM `[dbo]`.`a.b` LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · none · [] · offset 200 · unpaged id
+  |SELECT * FROM `[dbo]`.`a.b` LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · none · [] · offset 200 · paged id+Region
+  |SELECT * FROM `[dbo]`.`a.b` LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · none · [] · offset 200 · unpaged id+Region
+  |SELECT * FROM `[dbo]`.`a.b` LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · filtered · [] · offset 0
+  |SELECT * FROM `[dbo]`.`a.b` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · filtered · [] · offset 0 · paged id
+  |SELECT * FROM `[dbo]`.`a.b` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · filtered · [] · offset 0 · unpaged id
+  |SELECT * FROM `[dbo]`.`a.b` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · filtered · [] · offset 0 · paged id+Region
+  |SELECT * FROM `[dbo]`.`a.b` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · filtered · [] · offset 0 · unpaged id+Region
+  |SELECT * FROM `[dbo]`.`a.b` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · filtered · [] · offset 200
+  |SELECT * FROM `[dbo]`.`a.b` WHERE `Name` = 'it\\u0027s' LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · filtered · [] · offset 200 · paged id
+  |SELECT * FROM `[dbo]`.`a.b` WHERE `Name` = 'it\\u0027s' LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · filtered · [] · offset 200 · unpaged id
+  |SELECT * FROM `[dbo]`.`a.b` WHERE `Name` = 'it\\u0027s' LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · filtered · [] · offset 200 · paged id+Region
+  |SELECT * FROM `[dbo]`.`a.b` WHERE `Name` = 'it\\u0027s' LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · filtered · [] · offset 200 · unpaged id+Region
+  |SELECT * FROM `[dbo]`.`a.b` WHERE `Name` = 'it\\u0027s' LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · none · [id asc] · offset 0
+  |SELECT * FROM `[dbo]`.`a.b` ORDER BY `id` ASC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · none · [id asc] · offset 0 · paged id
+  |SELECT * FROM `[dbo]`.`a.b` ORDER BY `id` ASC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · none · [id asc] · offset 0 · unpaged id
+  |SELECT * FROM `[dbo]`.`a.b` ORDER BY `id` ASC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · none · [id asc] · offset 0 · paged id+Region
+  |SELECT * FROM `[dbo]`.`a.b` ORDER BY `id` ASC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · none · [id asc] · offset 0 · unpaged id+Region
+  |SELECT * FROM `[dbo]`.`a.b` ORDER BY `id` ASC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · none · [id asc] · offset 200
+  |SELECT * FROM `[dbo]`.`a.b` ORDER BY `id` ASC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · none · [id asc] · offset 200 · paged id
+  |SELECT * FROM `[dbo]`.`a.b` ORDER BY `id` ASC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · none · [id asc] · offset 200 · unpaged id
+  |SELECT * FROM `[dbo]`.`a.b` ORDER BY `id` ASC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · none · [id asc] · offset 200 · paged id+Region
+  |SELECT * FROM `[dbo]`.`a.b` ORDER BY `id` ASC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · none · [id asc] · offset 200 · unpaged id+Region
+  |SELECT * FROM `[dbo]`.`a.b` ORDER BY `id` ASC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · filtered · [id asc] · offset 0
+  |SELECT * FROM `[dbo]`.`a.b` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · filtered · [id asc] · offset 0 · paged id
+  |SELECT * FROM `[dbo]`.`a.b` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · filtered · [id asc] · offset 0 · unpaged id
+  |SELECT * FROM `[dbo]`.`a.b` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · filtered · [id asc] · offset 0 · paged id+Region
+  |SELECT * FROM `[dbo]`.`a.b` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · filtered · [id asc] · offset 0 · unpaged id+Region
+  |SELECT * FROM `[dbo]`.`a.b` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · filtered · [id asc] · offset 200
+  |SELECT * FROM `[dbo]`.`a.b` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · filtered · [id asc] · offset 200 · paged id
+  |SELECT * FROM `[dbo]`.`a.b` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · filtered · [id asc] · offset 200 · unpaged id
+  |SELECT * FROM `[dbo]`.`a.b` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · filtered · [id asc] · offset 200 · paged id+Region
+  |SELECT * FROM `[dbo]`.`a.b` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · filtered · [id asc] · offset 200 · unpaged id+Region
+  |SELECT * FROM `[dbo]`.`a.b` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · none · [Name desc] · offset 0
+  |SELECT * FROM `[dbo]`.`a.b` ORDER BY `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · none · [Name desc] · offset 0 · paged id
+  |SELECT * FROM `[dbo]`.`a.b` ORDER BY `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · none · [Name desc] · offset 0 · unpaged id
+  |SELECT * FROM `[dbo]`.`a.b` ORDER BY `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · none · [Name desc] · offset 0 · paged id+Region
+  |SELECT * FROM `[dbo]`.`a.b` ORDER BY `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · none · [Name desc] · offset 0 · unpaged id+Region
+  |SELECT * FROM `[dbo]`.`a.b` ORDER BY `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · none · [Name desc] · offset 200
+  |SELECT * FROM `[dbo]`.`a.b` ORDER BY `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · none · [Name desc] · offset 200 · paged id
+  |SELECT * FROM `[dbo]`.`a.b` ORDER BY `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · none · [Name desc] · offset 200 · unpaged id
+  |SELECT * FROM `[dbo]`.`a.b` ORDER BY `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · none · [Name desc] · offset 200 · paged id+Region
+  |SELECT * FROM `[dbo]`.`a.b` ORDER BY `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · none · [Name desc] · offset 200 · unpaged id+Region
+  |SELECT * FROM `[dbo]`.`a.b` ORDER BY `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · filtered · [Name desc] · offset 0
+  |SELECT * FROM `[dbo]`.`a.b` WHERE `Name` = 'it\\u0027s' ORDER BY `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · filtered · [Name desc] · offset 0 · paged id
+  |SELECT * FROM `[dbo]`.`a.b` WHERE `Name` = 'it\\u0027s' ORDER BY `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · filtered · [Name desc] · offset 0 · unpaged id
+  |SELECT * FROM `[dbo]`.`a.b` WHERE `Name` = 'it\\u0027s' ORDER BY `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · filtered · [Name desc] · offset 0 · paged id+Region
+  |SELECT * FROM `[dbo]`.`a.b` WHERE `Name` = 'it\\u0027s' ORDER BY `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · filtered · [Name desc] · offset 0 · unpaged id+Region
+  |SELECT * FROM `[dbo]`.`a.b` WHERE `Name` = 'it\\u0027s' ORDER BY `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · filtered · [Name desc] · offset 200
+  |SELECT * FROM `[dbo]`.`a.b` WHERE `Name` = 'it\\u0027s' ORDER BY `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · filtered · [Name desc] · offset 200 · paged id
+  |SELECT * FROM `[dbo]`.`a.b` WHERE `Name` = 'it\\u0027s' ORDER BY `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · filtered · [Name desc] · offset 200 · unpaged id
+  |SELECT * FROM `[dbo]`.`a.b` WHERE `Name` = 'it\\u0027s' ORDER BY `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · filtered · [Name desc] · offset 200 · paged id+Region
+  |SELECT * FROM `[dbo]`.`a.b` WHERE `Name` = 'it\\u0027s' ORDER BY `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · filtered · [Name desc] · offset 200 · unpaged id+Region
+  |SELECT * FROM `[dbo]`.`a.b` WHERE `Name` = 'it\\u0027s' ORDER BY `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · none · [id asc, Name desc] · offset 0
+  |SELECT * FROM `[dbo]`.`a.b` ORDER BY `id` ASC, `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · none · [id asc, Name desc] · offset 0 · paged id
+  |SELECT * FROM `[dbo]`.`a.b` ORDER BY `id` ASC, `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · none · [id asc, Name desc] · offset 0 · unpaged id
+  |SELECT * FROM `[dbo]`.`a.b` ORDER BY `id` ASC, `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · none · [id asc, Name desc] · offset 0 · paged id+Region
+  |SELECT * FROM `[dbo]`.`a.b` ORDER BY `id` ASC, `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · none · [id asc, Name desc] · offset 0 · unpaged id+Region
+  |SELECT * FROM `[dbo]`.`a.b` ORDER BY `id` ASC, `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · none · [id asc, Name desc] · offset 200
+  |SELECT * FROM `[dbo]`.`a.b` ORDER BY `id` ASC, `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · none · [id asc, Name desc] · offset 200 · paged id
+  |SELECT * FROM `[dbo]`.`a.b` ORDER BY `id` ASC, `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · none · [id asc, Name desc] · offset 200 · unpaged id
+  |SELECT * FROM `[dbo]`.`a.b` ORDER BY `id` ASC, `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · none · [id asc, Name desc] · offset 200 · paged id+Region
+  |SELECT * FROM `[dbo]`.`a.b` ORDER BY `id` ASC, `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · none · [id asc, Name desc] · offset 200 · unpaged id+Region
+  |SELECT * FROM `[dbo]`.`a.b` ORDER BY `id` ASC, `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · filtered · [id asc, Name desc] · offset 0
+  |SELECT * FROM `[dbo]`.`a.b` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC, `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · filtered · [id asc, Name desc] · offset 0 · paged id
+  |SELECT * FROM `[dbo]`.`a.b` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC, `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · filtered · [id asc, Name desc] · offset 0 · unpaged id
+  |SELECT * FROM `[dbo]`.`a.b` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC, `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · filtered · [id asc, Name desc] · offset 0 · paged id+Region
+  |SELECT * FROM `[dbo]`.`a.b` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC, `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · filtered · [id asc, Name desc] · offset 0 · unpaged id+Region
+  |SELECT * FROM `[dbo]`.`a.b` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC, `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · filtered · [id asc, Name desc] · offset 200
+  |SELECT * FROM `[dbo]`.`a.b` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC, `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · filtered · [id asc, Name desc] · offset 200 · paged id
+  |SELECT * FROM `[dbo]`.`a.b` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC, `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · filtered · [id asc, Name desc] · offset 200 · unpaged id
+  |SELECT * FROM `[dbo]`.`a.b` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC, `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · filtered · [id asc, Name desc] · offset 200 · paged id+Region
+  |SELECT * FROM `[dbo]`.`a.b` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC, `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · filtered · [id asc, Name desc] · offset 200 · unpaged id+Region
+  |SELECT * FROM `[dbo]`.`a.b` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC, `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · none · [] · offset 0
+  |SELECT * FROM `back\\slash`.`trail\\` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · none · [] · offset 0 · paged id
+  |SELECT * FROM `back\\slash`.`trail\\` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · none · [] · offset 0 · unpaged id
+  |SELECT * FROM `back\\slash`.`trail\\` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · none · [] · offset 0 · paged id+Region
+  |SELECT * FROM `back\\slash`.`trail\\` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · none · [] · offset 0 · unpaged id+Region
+  |SELECT * FROM `back\\slash`.`trail\\` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · none · [] · offset 200
+  |SELECT * FROM `back\\slash`.`trail\\` LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · none · [] · offset 200 · paged id
+  |SELECT * FROM `back\\slash`.`trail\\` LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · none · [] · offset 200 · unpaged id
+  |SELECT * FROM `back\\slash`.`trail\\` LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · none · [] · offset 200 · paged id+Region
+  |SELECT * FROM `back\\slash`.`trail\\` LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · none · [] · offset 200 · unpaged id+Region
+  |SELECT * FROM `back\\slash`.`trail\\` LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · filtered · [] · offset 0
+  |SELECT * FROM `back\\slash`.`trail\\` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · filtered · [] · offset 0 · paged id
+  |SELECT * FROM `back\\slash`.`trail\\` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · filtered · [] · offset 0 · unpaged id
+  |SELECT * FROM `back\\slash`.`trail\\` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · filtered · [] · offset 0 · paged id+Region
+  |SELECT * FROM `back\\slash`.`trail\\` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · filtered · [] · offset 0 · unpaged id+Region
+  |SELECT * FROM `back\\slash`.`trail\\` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · filtered · [] · offset 200
+  |SELECT * FROM `back\\slash`.`trail\\` WHERE `Name` = 'it\\u0027s' LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · filtered · [] · offset 200 · paged id
+  |SELECT * FROM `back\\slash`.`trail\\` WHERE `Name` = 'it\\u0027s' LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · filtered · [] · offset 200 · unpaged id
+  |SELECT * FROM `back\\slash`.`trail\\` WHERE `Name` = 'it\\u0027s' LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · filtered · [] · offset 200 · paged id+Region
+  |SELECT * FROM `back\\slash`.`trail\\` WHERE `Name` = 'it\\u0027s' LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · filtered · [] · offset 200 · unpaged id+Region
+  |SELECT * FROM `back\\slash`.`trail\\` WHERE `Name` = 'it\\u0027s' LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · none · [id asc] · offset 0
+  |SELECT * FROM `back\\slash`.`trail\\` ORDER BY `id` ASC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · none · [id asc] · offset 0 · paged id
+  |SELECT * FROM `back\\slash`.`trail\\` ORDER BY `id` ASC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · none · [id asc] · offset 0 · unpaged id
+  |SELECT * FROM `back\\slash`.`trail\\` ORDER BY `id` ASC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · none · [id asc] · offset 0 · paged id+Region
+  |SELECT * FROM `back\\slash`.`trail\\` ORDER BY `id` ASC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · none · [id asc] · offset 0 · unpaged id+Region
+  |SELECT * FROM `back\\slash`.`trail\\` ORDER BY `id` ASC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · none · [id asc] · offset 200
+  |SELECT * FROM `back\\slash`.`trail\\` ORDER BY `id` ASC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · none · [id asc] · offset 200 · paged id
+  |SELECT * FROM `back\\slash`.`trail\\` ORDER BY `id` ASC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · none · [id asc] · offset 200 · unpaged id
+  |SELECT * FROM `back\\slash`.`trail\\` ORDER BY `id` ASC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · none · [id asc] · offset 200 · paged id+Region
+  |SELECT * FROM `back\\slash`.`trail\\` ORDER BY `id` ASC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · none · [id asc] · offset 200 · unpaged id+Region
+  |SELECT * FROM `back\\slash`.`trail\\` ORDER BY `id` ASC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · filtered · [id asc] · offset 0
+  |SELECT * FROM `back\\slash`.`trail\\` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · filtered · [id asc] · offset 0 · paged id
+  |SELECT * FROM `back\\slash`.`trail\\` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · filtered · [id asc] · offset 0 · unpaged id
+  |SELECT * FROM `back\\slash`.`trail\\` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · filtered · [id asc] · offset 0 · paged id+Region
+  |SELECT * FROM `back\\slash`.`trail\\` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · filtered · [id asc] · offset 0 · unpaged id+Region
+  |SELECT * FROM `back\\slash`.`trail\\` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · filtered · [id asc] · offset 200
+  |SELECT * FROM `back\\slash`.`trail\\` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · filtered · [id asc] · offset 200 · paged id
+  |SELECT * FROM `back\\slash`.`trail\\` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · filtered · [id asc] · offset 200 · unpaged id
+  |SELECT * FROM `back\\slash`.`trail\\` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · filtered · [id asc] · offset 200 · paged id+Region
+  |SELECT * FROM `back\\slash`.`trail\\` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · filtered · [id asc] · offset 200 · unpaged id+Region
+  |SELECT * FROM `back\\slash`.`trail\\` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · none · [Name desc] · offset 0
+  |SELECT * FROM `back\\slash`.`trail\\` ORDER BY `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · none · [Name desc] · offset 0 · paged id
+  |SELECT * FROM `back\\slash`.`trail\\` ORDER BY `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · none · [Name desc] · offset 0 · unpaged id
+  |SELECT * FROM `back\\slash`.`trail\\` ORDER BY `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · none · [Name desc] · offset 0 · paged id+Region
+  |SELECT * FROM `back\\slash`.`trail\\` ORDER BY `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · none · [Name desc] · offset 0 · unpaged id+Region
+  |SELECT * FROM `back\\slash`.`trail\\` ORDER BY `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · none · [Name desc] · offset 200
+  |SELECT * FROM `back\\slash`.`trail\\` ORDER BY `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · none · [Name desc] · offset 200 · paged id
+  |SELECT * FROM `back\\slash`.`trail\\` ORDER BY `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · none · [Name desc] · offset 200 · unpaged id
+  |SELECT * FROM `back\\slash`.`trail\\` ORDER BY `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · none · [Name desc] · offset 200 · paged id+Region
+  |SELECT * FROM `back\\slash`.`trail\\` ORDER BY `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · none · [Name desc] · offset 200 · unpaged id+Region
+  |SELECT * FROM `back\\slash`.`trail\\` ORDER BY `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · filtered · [Name desc] · offset 0
+  |SELECT * FROM `back\\slash`.`trail\\` WHERE `Name` = 'it\\u0027s' ORDER BY `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · filtered · [Name desc] · offset 0 · paged id
+  |SELECT * FROM `back\\slash`.`trail\\` WHERE `Name` = 'it\\u0027s' ORDER BY `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · filtered · [Name desc] · offset 0 · unpaged id
+  |SELECT * FROM `back\\slash`.`trail\\` WHERE `Name` = 'it\\u0027s' ORDER BY `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · filtered · [Name desc] · offset 0 · paged id+Region
+  |SELECT * FROM `back\\slash`.`trail\\` WHERE `Name` = 'it\\u0027s' ORDER BY `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · filtered · [Name desc] · offset 0 · unpaged id+Region
+  |SELECT * FROM `back\\slash`.`trail\\` WHERE `Name` = 'it\\u0027s' ORDER BY `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · filtered · [Name desc] · offset 200
+  |SELECT * FROM `back\\slash`.`trail\\` WHERE `Name` = 'it\\u0027s' ORDER BY `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · filtered · [Name desc] · offset 200 · paged id
+  |SELECT * FROM `back\\slash`.`trail\\` WHERE `Name` = 'it\\u0027s' ORDER BY `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · filtered · [Name desc] · offset 200 · unpaged id
+  |SELECT * FROM `back\\slash`.`trail\\` WHERE `Name` = 'it\\u0027s' ORDER BY `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · filtered · [Name desc] · offset 200 · paged id+Region
+  |SELECT * FROM `back\\slash`.`trail\\` WHERE `Name` = 'it\\u0027s' ORDER BY `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · filtered · [Name desc] · offset 200 · unpaged id+Region
+  |SELECT * FROM `back\\slash`.`trail\\` WHERE `Name` = 'it\\u0027s' ORDER BY `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · none · [id asc, Name desc] · offset 0
+  |SELECT * FROM `back\\slash`.`trail\\` ORDER BY `id` ASC, `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · none · [id asc, Name desc] · offset 0 · paged id
+  |SELECT * FROM `back\\slash`.`trail\\` ORDER BY `id` ASC, `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · none · [id asc, Name desc] · offset 0 · unpaged id
+  |SELECT * FROM `back\\slash`.`trail\\` ORDER BY `id` ASC, `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · none · [id asc, Name desc] · offset 0 · paged id+Region
+  |SELECT * FROM `back\\slash`.`trail\\` ORDER BY `id` ASC, `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · none · [id asc, Name desc] · offset 0 · unpaged id+Region
+  |SELECT * FROM `back\\slash`.`trail\\` ORDER BY `id` ASC, `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · none · [id asc, Name desc] · offset 200
+  |SELECT * FROM `back\\slash`.`trail\\` ORDER BY `id` ASC, `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · none · [id asc, Name desc] · offset 200 · paged id
+  |SELECT * FROM `back\\slash`.`trail\\` ORDER BY `id` ASC, `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · none · [id asc, Name desc] · offset 200 · unpaged id
+  |SELECT * FROM `back\\slash`.`trail\\` ORDER BY `id` ASC, `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · none · [id asc, Name desc] · offset 200 · paged id+Region
+  |SELECT * FROM `back\\slash`.`trail\\` ORDER BY `id` ASC, `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · none · [id asc, Name desc] · offset 200 · unpaged id+Region
+  |SELECT * FROM `back\\slash`.`trail\\` ORDER BY `id` ASC, `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · filtered · [id asc, Name desc] · offset 0
+  |SELECT * FROM `back\\slash`.`trail\\` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC, `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · filtered · [id asc, Name desc] · offset 0 · paged id
+  |SELECT * FROM `back\\slash`.`trail\\` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC, `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · filtered · [id asc, Name desc] · offset 0 · unpaged id
+  |SELECT * FROM `back\\slash`.`trail\\` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC, `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · filtered · [id asc, Name desc] · offset 0 · paged id+Region
+  |SELECT * FROM `back\\slash`.`trail\\` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC, `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · filtered · [id asc, Name desc] · offset 0 · unpaged id+Region
+  |SELECT * FROM `back\\slash`.`trail\\` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC, `Name` DESC LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · filtered · [id asc, Name desc] · offset 200
+  |SELECT * FROM `back\\slash`.`trail\\` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC, `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · filtered · [id asc, Name desc] · offset 200 · paged id
+  |SELECT * FROM `back\\slash`.`trail\\` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC, `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · filtered · [id asc, Name desc] · offset 200 · unpaged id
+  |SELECT * FROM `back\\slash`.`trail\\` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC, `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · filtered · [id asc, Name desc] · offset 200 · paged id+Region
+  |SELECT * FROM `back\\slash`.`trail\\` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC, `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · filtered · [id asc, Name desc] · offset 200 · unpaged id+Region
+  |SELECT * FROM `back\\slash`.`trail\\` WHERE `Name` = 'it\\u0027s' ORDER BY `id` ASC, `Name` DESC LIMIT 1000 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
 [clickhouse] plain · none · [] · offset 0
   |SELECT * FROM `public`.`accounts` LIMIT 1000|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None

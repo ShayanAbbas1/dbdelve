@@ -198,7 +198,7 @@ already set up on the machine.
     entering it or ssh-agent; with a password or passphrase that ssh was
     handed, that it may be wrong; with a password ssh never asked for, that
     the host may not take password logins.
-  - **The SSH password holds the macOS vault at version 3** while any profile
+  - **The SSH password holds the macOS vault at version 3 or newer** while any profile
     has one (`Vault::encode`), so a build that cannot read the field says the
     vault is newer rather than refusing it as unreadable. An edit that drops
     the tunnel deletes it once `profiles.toml` is written

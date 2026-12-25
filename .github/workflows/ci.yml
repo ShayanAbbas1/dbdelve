@@ -158,7 +158,7 @@ jobs:
         run: cargo nextest run
       # nextest for the retries .config/nextest.toml gives the live tests. Its
       # test() matches any part of a name, as cargo test's filters do. CI has
-      # no Snowflake account or AWS SSM target/credentials; those live tests
+      # no Snowflake or Databricks account or AWS SSM credentials; those live tests
       # are explicitly opt-in. Their offline tests still run here.
       - name: test
         if: needs.plan.outputs.live == 'true'
@@ -183,7 +183,7 @@ jobs:
           dbdelve_HTTP_PROXY_URL: http://dbdelve:dbdelve@127.0.0.1:58888
         run: >-
           cargo nextest run --run-ignored all -E 'not (test(snowflake::tests::live_)
-          | test(turso::tests::live_) | test(live_ssm_)
+          | test(databricks::tests::live_) | test(turso::tests::live_) | test(live_ssm_)
           | test(reads_run_at_once) | test(conformance)
           | test(external::db2::) | test(external::psqlodbc::))'
       # These time two reads run at once against the same two in turn. With

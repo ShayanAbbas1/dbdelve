@@ -403,10 +403,12 @@ impl Target {
         self.abilities().takes_inserts(kind)
     }
 
-    /// Whether Import Rows may insert a file's rows into a relation of
-    /// `kind`: where New row may, on a target that takes imports at all.
+    /// A reviewed import can own a session even on a read-only grid.
+    /// Other relation kinds still need New Row support.
     pub fn takes_imports(self, kind: RelationKind) -> bool {
-        self.abilities().imports && self.takes_inserts(kind)
+        self.abilities().imports
+            && (matches!(kind, RelationKind::Table | RelationKind::PartitionedTable)
+                || self.takes_inserts(kind))
     }
 
     /// Whether a relation has a definition [`super::Connection::ddl`] can
@@ -480,8 +482,30 @@ impl Target {
         self.abilities().exact_row_estimates
     }
 
+    /// The warehouse may commit after its client has stopped waiting. A
+    /// SELECT containing an unfamiliar function can require Read-write, so
+    /// the connection mode alone cannot identify a write.
+    pub fn editor_write_warning(self, error: &DbError, sql: &str) -> Option<&'static str> {
+        if self != Self::built_in(Engine::Databricks)
+            || !(error.stopped_waiting() || error.lost_reply())
+        {
+            return None;
+        }
+        let words = crate::sql::bare_words(self.engine, sql)?;
+        let writes = match words.first()?.to_ascii_uppercase().as_str() {
+            "WITH" => !crate::sql::answers_with_rows(self.engine, sql),
+            "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "COPY" | "CREATE" | "REPLACE" | "ALTER"
+            | "DROP" | "TRUNCATE" | "RESTORE" | "GRANT" | "REVOKE" | "COMMENT" | "OPTIMIZE"
+            | "VACUUM" | "UNDROP" | "CALL" | "EXECUTE" => true,
+            _ => false,
+        };
+        writes.then_some(
+            "This write may have committed or may still commit. Check query history before retrying.",
+        )
+    }
+
     /// Whether a schema can be drawn as an ER diagram, through
-    /// [`super::Connection::schema_graph`], on a built-in driver. Never for a
+    /// [`super::Connection::schema_graph_with`], on a built-in driver. Never for a
     /// plugin: whether one draws depends on what it offered when it opened,
     /// so that is asked of the connection ([`super::Connection::draws_diagrams`]).
     pub fn draws_diagrams(self) -> bool {
@@ -527,6 +551,7 @@ pub fn is_cancel(target: Target, error: &DbError) -> bool {
         // Followed by what became of the transaction a bracketed batch opened.
         Engine::DuckDb => message.starts_with(duckdb::INTERRUPTED),
         // The second is dbdelve's own, a cancel between partitions.
+        Engine::Databricks => message == "Cancelled.",
         Engine::Snowflake => matches!(message, "SQL execution canceled" | "Cancelled."),
         Engine::SqlServer => message.starts_with(mssql::CANCELLED),
         Engine::MongoDb => message == "Cancelled.",
@@ -604,6 +629,7 @@ pub fn cancel_cost(
         | Engine::Turso
         | Engine::MySql
         | Engine::MariaDb
+        | Engine::Databricks
         | Engine::Snowflake
         | Engine::MongoDb
         | Engine::Generic
@@ -622,6 +648,39 @@ mod tests {
             version: "1".into(),
             executable: "dbdelve-odbc".into(),
         }))
+    }
+
+    #[test]
+    fn databricks_editor_warns_only_for_uncertain_writes() {
+        let target = Target::built_in(Engine::Databricks);
+        let write = "/* comment */ UPDATE t SET n = 2 WHERE id = 1";
+        for error in [
+            crate::db::lost_reply("missing receipt"),
+            crate::db::plain_error(crate::db::stopped_waiting(10)),
+        ] {
+            for sql in [
+                write,
+                "INSERT INTO t VALUES (1)",
+                "WITH s AS (SELECT 1) INSERT INTO t SELECT * FROM s",
+                "CREATE TABLE t (id INT)",
+            ] {
+                assert!(target.editor_write_warning(&error, sql).is_some(), "{sql}");
+            }
+            for sql in [
+                "SELECT my_function('UPDATE')",
+                "WITH s AS (SELECT 1) SELECT * FROM s",
+                "EXPLAIN DELETE FROM t",
+                "SHOW TABLES",
+            ] {
+                assert_eq!(target.editor_write_warning(&error, sql), None, "{sql}");
+            }
+            assert_eq!(
+                Target::built_in(Engine::Snowflake).editor_write_warning(&error, write),
+                None
+            );
+        }
+        let refused = crate::db::plain_error("Permission denied.".into());
+        assert_eq!(target.editor_write_warning(&refused, write), None);
     }
 
     #[test]
@@ -972,6 +1031,7 @@ mod tests {
     fn each_target_has_the_levels_its_abilities_give() {
         for engine in Engine::ALL {
             let levels = match engine {
+                Engine::Databricks => Levels::Flat,
                 Engine::Postgres | Engine::SqlServer | Engine::Snowflake | Engine::DuckDb => {
                     Levels::DatabaseThenSchema
                 }

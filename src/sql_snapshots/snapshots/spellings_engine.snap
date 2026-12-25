@@ -64,6 +64,15 @@ source: src/sql_snapshots.rs
 [snowflake] explain_suffix Plan => ||
 [snowflake] explain_prefix Analyze => (none)
 [snowflake] explain_suffix Analyze => ||
+[databricks] boolean_literal true => |true|
+[databricks] boolean_literal false => |false|
+[databricks] count_all => |COUNT(*)|
+[databricks] transaction_start => (none)
+[databricks] all_or_nothing => error: |Databricks runs each request independently, so no transaction can span the chunks.|
+[databricks] explain_prefix Plan => (none)
+[databricks] explain_suffix Plan => ||
+[databricks] explain_prefix Analyze => (none)
+[databricks] explain_suffix Analyze => ||
 [clickhouse] boolean_literal true => |true|
 [clickhouse] boolean_literal false => |false|
 [clickhouse] count_all => |COUNT(*)|

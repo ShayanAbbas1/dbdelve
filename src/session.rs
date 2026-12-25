@@ -1054,6 +1054,10 @@ impl Profile {
         // decide the meaning of.
         let server = self.config.server();
         let password_command = server.and_then(|server| server.password_command.as_ref());
+        let warehouse = match &self.config {
+            ConnectionConfig::Databricks(config) => Some(config),
+            _ => None,
+        };
         let snowflake = match &self.config {
             ConnectionConfig::Snowflake(account) => Some(account),
             _ => None,
@@ -1072,6 +1076,7 @@ impl Profile {
             host: server
                 .map(|server| server.host.clone())
                 .or_else(|| snowflake.and_then(|account| account.host.clone()))
+                .or_else(|| warehouse.map(|config| config.host.clone()))
                 .unwrap_or_default(),
             port: server.and_then(|server| server.port),
             database: self.config.database().unwrap_or_default().to_string(),
@@ -1101,7 +1106,9 @@ impl Profile {
             },
             account: snowflake.map(|account| account.account.clone()),
             private_key: snowflake.map(|account| account.private_key.clone()),
-            warehouse: snowflake.and_then(|account| account.warehouse.clone()),
+            warehouse: snowflake
+                .and_then(|account| account.warehouse.clone())
+                .or_else(|| warehouse.map(|config| config.warehouse_id.clone())),
             role: snowflake.and_then(|account| account.role.clone()),
             srv: mongo.map(|mongo| mongo.srv),
             options: mongo.map(|mongo| mongo.options.clone()),

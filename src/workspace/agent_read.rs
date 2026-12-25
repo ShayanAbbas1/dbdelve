@@ -1305,6 +1305,7 @@ pub(super) fn open_agent(
 ) -> gpui::Task<Result<(Connection, Vec<String>), DbError>> {
     spawn_blocking(executor, move || {
         let mut config = agent_config(&config);
+        let workspace = config.databricks_workspace().map(str::to_owned);
         // A file engine has nothing to authenticate to, so it never reaches
         // the keychain. Nor does an AWS IAM login, which a password left from before
         // it would get refused.
@@ -1312,7 +1313,7 @@ pub(super) fn open_agent(
             && let Some(slot) = config.password_mut()
             && slot.is_empty()
         {
-            match store::password(&profile_id) {
+            match store::password(&profile_id, workspace.as_deref()) {
                 Ok(Some(password)) => *slot = password,
                 Ok(None) => {}
                 Err(error) => {

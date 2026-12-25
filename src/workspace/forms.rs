@@ -324,6 +324,35 @@ impl Workspace {
                     );
                 }
             }
+            Fields::Warehouse => {
+                connection.extend(
+                    [
+                        field_row("host", "Workspace host", &form.host, bare(&form.host), t),
+                        field_row(
+                            "warehouse",
+                            "Warehouse ID",
+                            &form.warehouse,
+                            bare(&form.warehouse),
+                            t,
+                        ),
+                        field_row(
+                            "database",
+                            "Catalog",
+                            &form.database,
+                            bare(&form.database),
+                            t,
+                        ),
+                        field_row(
+                            "password",
+                            "Access token",
+                            &form.password,
+                            secret_field(form, SecretField::Password, t, cx),
+                            t,
+                        ),
+                    ]
+                    .map(IntoElement::into_any_element),
+                );
+            }
             Fields::Server => {
                 // An SRV name takes no port: its records name each server's
                 // own.
@@ -7624,6 +7653,7 @@ fn bare(input: &Entity<InputState>) -> Input {
 fn shown_file_fields<'a>(form: &'a ConnectionForm, cx: &App) -> Vec<&'a Entity<InputState>> {
     let fields = form.target().fields();
     match fields {
+        Fields::Warehouse => Vec::new(),
         Fields::File => vec![&form.path],
         Fields::Account => vec![&form.private_key],
         Fields::Server | Fields::ConnectionString => {

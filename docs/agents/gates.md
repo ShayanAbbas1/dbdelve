@@ -588,6 +588,12 @@ are matched anywhere after the name, so a key or value spelled like one is named
 an expiry too, which is the safe direction. Only the agent path reads either:
 the human path rates all of these as writes.
 
+**Databricks SQL has no persistent session.** The agent gate refuses
+credential lookups (`SqlSpec::disclosure_functions`) and asks before
+external reads such as `read_files` and paths quoted with backticks.
+The human and agent gates both require more than Read-only for
+`http_request` and reflective Java calls.
+
 **Egress is its own list.** `SqlSpec::egress_functions` names the functions that
 read a file, a URL, a program or another server, or run text that may
 (`pg_read_file`, MySQL's `load_file`, DuckDB's `read_csv` and `read_xlsx`,

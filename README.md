@@ -65,16 +65,15 @@ from source and where your data lives are all in [docs/install.md](docs/install.
 
 ## Supported databases
 
-Postgres, MySQL, MariaDB, SQLite, Turso, DuckDB, Snowflake, SQL Server, MongoDB,
-Redis (and Valkey, KeyDB, Dragonfly) and ClickHouse.
+Postgres, MySQL, MariaDB, SQLite, Turso, DuckDB, Snowflake, Databricks,
+SQL Server, MongoDB, Redis (and Valkey, KeyDB, Dragonfly) and ClickHouse.
 
 Any other database with an ODBC driver is reachable through the bundled ODBC
 bridge, with that driver installed: IBM Db2, Oracle, SAP HANA, SAP ASE
 (Sybase), Informix, Teradata, Vertica, Exasol, Firebird, Amazon Redshift,
-Google BigQuery, Databricks, Apache Hive, Trino and Presto, Dremio,
+Google BigQuery, Apache Hive, Trino and Presto, Dremio,
 InterSystems IRIS, Microsoft Access and more. See
 [Connecting through ODBC](docs/odbc.md).
-
 
 ![The welcome screen: paste a connection URL or pick one of the engines, import from DBeaver or TablePlus, or pick a theme](assets/screenshots/welcome.png)
 
@@ -127,10 +126,10 @@ InterSystems IRIS, Microsoft Access and more. See
 
   ![An Explain Analyze plan for a join: each node with its actual and estimated rows and time, and a ×76 misestimate flagged](assets/screenshots/query-plan.png)
 
-- **See a schema as a diagram.** Tables are cards, and each foreign key is
+- **See a schema as a diagram.** Databricks draws the keys declared in Unity Catalog. Tables are cards, and each foreign key is
   drawn between the columns that hold it, marked one or many. Show the whole
   schema, or one table with its parents and children; Keys only hides the
-  rest, and several schemas share one diagram, each in its own frame. Click a
+  rest. Each diagram tab shows one schema. Click a
   table to light up what it joins, drag cards where you want them, and export
   the diagram as SVG, PNG or Mermaid. Postgres, MySQL, MariaDB, SQL Server,
   SQLite, Turso, DuckDB and Snowflake.

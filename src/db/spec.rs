@@ -114,6 +114,10 @@ impl EngineSpec {
             true => value.replace('\\', r"\\"),
             false => value.to_string(),
         };
+        // Protect literal backslashes above before introducing an escape.
+        if self.sql.unicode_apostrophe {
+            return format!("'{}'", value.replace('\'', r"\u0027"));
+        }
         let national = if self.sql.national_strings { "N" } else { "" };
         format!("{national}'{}'", value.replace('\'', "''"))
     }
@@ -444,6 +448,8 @@ pub struct SqlSpec {
     /// because `standard_conforming_strings` is on by default, and SQLite has
     /// no such notion at all.
     pub backslash_escapes: bool,
+    /// Spark concatenates adjacent literals, losing a doubled apostrophe.
+    pub unicode_apostrophe: bool,
     /// Whether a backslash inside a quoted identifier escapes the character
     /// after it, so a literal one has to survive as two.
     pub identifier_backslash_escapes: bool,
@@ -522,6 +528,9 @@ pub struct SqlSpec {
     /// (Phase 1 D-05), and DBDelve's own CSV, Excel, Parquet and JSON opens
     /// and a user's own read of a file are reads and stay so.
     pub egress_functions: &'static [&'static str],
+    /// Functions that expose a credential or enumerate stored secrets. An
+    /// agent cannot request these, even with an otherwise approved read.
+    pub disclosure_functions: &'static [&'static str],
     /// The engine's built-in functions that change nothing: one name per line
     /// under `#` comment lines, from a file in `src/db/functions/`, matched
     /// against a bare, unquoted call name. On the agent path a call to a name
@@ -579,6 +588,7 @@ impl SqlSpec {
     pub const ANSI: Self = Self {
         identifier_quote: IdentifierQuote::Double,
         backslash_escapes: false,
+        unicode_apostrophe: false,
         identifier_backslash_escapes: false,
         identifier_folds_upper: false,
         break_text: BreakText::Unspelled,
@@ -614,6 +624,7 @@ impl SqlSpec {
         stateless_requests: false,
         denied_functions: &[],
         egress_functions: &[],
+        disclosure_functions: &[],
         // Empty is the fail-safe default: an engine that sets nothing asks for
         // every call.
         builtin_functions: "",
@@ -886,6 +897,7 @@ pub enum ParserDialect {
     Sqlite,
     DuckDb,
     Snowflake,
+    Databricks,
     MsSql,
     ClickHouse,
 }
@@ -1041,7 +1053,7 @@ pub struct Abilities {
     pub exact_row_estimates: bool,
     pub schema_switch_waits_for_transaction: bool,
     /// The catalog declares foreign keys that
-    /// [`Connection::schema_graph`](super::Connection::schema_graph) reads.
+    /// [`Connection::schema_graph_with`](super::Connection::schema_graph_with) reads.
     pub draws_diagrams: bool,
     /// The server's logins, roles and grants can be read and changed through
     /// [`Connection::roles`](super::Connection::roles) and the statements
@@ -2050,6 +2062,64 @@ pub(crate) const SNOWFLAKE: EngineSpec = EngineSpec {
             "Snowflake runs each request on its own, so no transaction can span the chunks.",
         ),
         draws_diagrams: true,
+        ..Abilities::NONE
+    },
+    hooks: Hooks::NONE,
+};
+
+pub(crate) const DATABRICKS: EngineSpec = EngineSpec {
+    id: "databricks",
+    built_in_driver: true,
+    dbms_names: &["Databricks"],
+    label: "Databricks",
+    schemes: &["databricks"],
+    file_extensions: &[],
+    logo: "icons/engine-databricks.svg",
+    brand: 0xFF3621,
+    syntax: Syntax::Sql,
+    layout: Fields::Warehouse,
+    default_port: None,
+    takes_options: false,
+    takes_service: false,
+    takes_startup_script: false,
+    keeps_alive: false,
+    driver_properties: &[],
+    resolves_srv: false,
+    system_databases: &[],
+    binary_types: &[],
+    binary_text: None,
+    numeric_types: &[],
+    type_wrappers: &[],
+    hints: Hints {
+        host: "Workspace hostname",
+        database: "Required",
+        ..Hints::DEFAULT
+    },
+    sql: SqlSpec {
+        identifier_quote: IdentifierQuote::Backtick,
+        backslash_escapes: true,
+        unicode_apostrophe: true,
+        parser_dialect: ParserDialect::Databricks,
+        stateless_requests: true,
+        transactions: false,
+        substring: SubstringMatch::Contains,
+        // A warehouse can call external services. Never treat those calls
+        // as ordinary scalar functions on the agent path.
+        denied_functions: &["http_request", "reflect", "java_method"],
+        egress_functions: &["remote_query", "read_files", "ai_query"],
+        disclosure_functions: &["secret", "try_secret", "list_secrets"],
+        bare_path_reads: true,
+        builtin_functions: include_str!("functions/databricks.txt"),
+        builtins: builtins::ansi::BUILTINS,
+        ..SqlSpec::ANSI
+    },
+    abilities: Abilities {
+        imports: true,
+        draws_diagrams: true,
+        picks_schema: true,
+        chunk_refusal: Some(
+            "Databricks runs each request independently, so no transaction can span the chunks.",
+        ),
         ..Abilities::NONE
     },
     hooks: Hooks::NONE,

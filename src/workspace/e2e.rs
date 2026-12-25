@@ -14393,6 +14393,104 @@ fn aws_iam_is_read_from_the_options_and_hides_the_login_it_replaces(cx: &mut Tes
     });
 }
 
+#[gpui::test]
+fn databricks_warehouse_credentials_use_the_password_slot_only(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_with_profiles(
+            cx,
+            "[[profiles]]\nid = 'other'\nname = 'Other'\nengine = 'postgres'\n\
+             host = 'pg.example.com'\ndatabase = 'other'\nuser = 'reader'\n\
+             [[profiles]]\nid = 'lake'\nname = 'Lake'\nengine = 'databricks'\n\
+             host = 'db.example.com'\ndatabase = 'main'\nuser = ''\nwarehouse = 'abc123'\n\
+             schema = 'analytics'\nstatement_timeout = 17\n",
+        );
+        // CI may also put an environment profile before the saved ones.
+        let (index, config) = workspace.update(cx, |workspace, cx| {
+            let index = workspace
+                .profiles
+                .iter()
+                .position(|profile| profile.id == "lake")
+                .unwrap();
+            let config = &mut workspace.profiles[index].config;
+            *config.password_mut().unwrap() = "test-warehouse-token".into();
+            let config = config.clone();
+            workspace.remember_profiles(cx);
+            (index, config)
+        });
+        let saved =
+            std::fs::read_to_string(store::dbdelve_directory().unwrap().join("profiles.toml"))
+                .unwrap();
+        assert!(!saved.contains("test-warehouse-token"));
+        let mut restored = super::profiles::restored(&saved)
+            .into_iter()
+            .find(|(id, _)| id == "lake")
+            .unwrap()
+            .1;
+        assert_eq!(restored.password(), Some(""));
+        assert_eq!(restored.schema(), Some("analytics"));
+        assert_eq!(restored.statement_timeout(), 17);
+        *restored.password_mut().unwrap() = "test-warehouse-token".into();
+        assert_eq!(restored, config);
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.form = Some(ConnectionForm::new(Some(&config), window, cx));
+        });
+        settle(cx);
+        update_form(&workspace, cx, |form| {
+            form.set_target(crate::db::Target::built_in(Engine::Postgres))
+        });
+        assert_eq!(form_value(&workspace, cx, |f| &f.password), "");
+        update_form(&workspace, cx, |form| {
+            form.set_target(crate::db::Target::built_in(Engine::Databricks))
+        });
+        assert_eq!(form_value(&workspace, cx, |f| &f.warehouse), "abc123");
+        assert_eq!(form_value(&workspace, cx, |f| &f.database), "main");
+        set_form_value(&workspace, cx, |f| &f.host, "https://db.example.com/path");
+        assert!(form_error(&workspace, cx).is_some());
+        assert_eq!(form_value(&workspace, cx, |f| &f.password), "");
+        set_form_value(&workspace, cx, |f| &f.host, "https://db.example.com/");
+        set_form_value(&workspace, cx, |f| &f.password, "test-warehouse-token");
+        cx.update(|_, cx| {
+            let form = workspace.read(cx).form.as_ref().unwrap();
+            let (_, mut edited) = form.config(cx).unwrap();
+            crate::connection_form::keep_schema(&mut edited, &config);
+            assert_eq!(edited, config);
+            assert!(!format!("{edited:?}").contains("test-warehouse-token"));
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.form = Some(ConnectionForm::editing(
+                &workspace.profiles[index],
+                window,
+                cx,
+            ));
+        });
+        settle(cx);
+        assert_eq!(form_error(&workspace, cx), None);
+        set_form_value(&workspace, cx, |f| &f.host, "https://DB.EXAMPLE.COM/");
+        assert_eq!(form_error(&workspace, cx), None);
+        set_form_value(&workspace, cx, |f| &f.host, "another.example.com");
+        assert!(form_error(&workspace, cx).is_some());
+        set_form_value(&workspace, cx, |f| &f.password, "replacement");
+        assert_eq!(form_error(&workspace, cx), None);
+        set_form_value(
+            &workspace,
+            cx,
+            |f| &f.url,
+            "postgres://ada:from-url@pg.example.com/orders",
+        );
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.fill_from_url(window, cx)
+        });
+        assert_eq!(form_value(&workspace, cx, |f| &f.password), "from-url");
+        update_form(&workspace, cx, |form| {
+            form.set_target(crate::db::Target::built_in(Engine::Databricks))
+        });
+        assert_eq!(form_value(&workspace, cx, |f| &f.password), "");
+        assert!(form_error(&workspace, cx).is_some());
+        quit(workspace, cx);
+    });
+}
+
 /// The AWS profile and region survive the save a running app makes, which
 /// writes each profile from its live config rather than from what it read.
 #[gpui::test]
@@ -39092,6 +39190,104 @@ fn bring_forward(workspace: &Entity<Workspace>, cx: &mut VisualTestContext, tab:
         workspace.update(cx, |workspace, cx| workspace.activate_tab(tab, window, cx));
     });
     settle(cx);
+}
+
+#[gpui::test]
+fn databricks_mock_opens_a_read_only_table_and_fetches_the_next_chunk(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        crate::IGNORE_ENVIRONMENT.set(true);
+        let mock = crate::db::databricks_mock::Warehouse::start();
+        let (workspace, cx) = launch_with_profiles(
+            cx,
+            &format!(
+                "{}[[profiles]]\nid='lake'\nname='Lake'\nengine='databricks'\nhost={:?}\ndatabase='main'\nuser=''\nwarehouse='0123456789abcdef'\n",
+                sqlite_profile("orders", "Orders", ""),
+                mock.host()
+            ),
+        );
+        cx.executor().allow_parking();
+        workspace.update(cx, |workspace, _| {
+            let profile = workspace
+                .profiles
+                .iter_mut()
+                .find(|p| p.id == "lake")
+                .unwrap();
+            *profile.config.password_mut().unwrap() = "synthetic-token".into();
+        });
+        activate_by_id(&workspace, cx, "lake");
+        drive_until(cx, |cx| {
+            workspace.read_with(cx, |workspace, _| {
+                workspace.catalog().is_some_and(|catalog| {
+                    catalog
+                        .schemas
+                        .iter()
+                        .any(|s| s.name == "main" && s.relations.iter().any(|r| r.name == "people"))
+                })
+            })
+        });
+        let id = open_own_table(&workspace, cx, "people");
+        drive_until(cx, |cx| {
+            settle(cx);
+            relation_grid(&workspace, cx, id)
+                .read_with(cx, |grid, _| grid.delegate().result().rows.len() == 2)
+        });
+        let grid = relation_grid(&workspace, cx, id);
+        assert_eq!(first_column(&grid, cx), ["1", "2"]);
+        assert_eq!(front_edit_mode(&workspace, cx), None);
+        assert_eq!(drawn(cx, &["edit-mode"]), [false]);
+
+        assert!(grid.read_with(cx, |grid, _| grid.delegate().takes_imports()));
+
+        // Export the grid the user saw, including the NULL in the second chunk.
+        use crate::export::ExportFormat;
+        let directory = store::dbdelve_directory().unwrap();
+        for (format, name) in [
+            (ExportFormat::Csv, "people.csv"),
+            (ExportFormat::Json, "people.json"),
+        ] {
+            workspace.update(cx, |workspace, cx| {
+                workspace.export_results(format, cx);
+                workspace.answer_pending_export(false, cx);
+            });
+            settle(cx);
+            let path = directory.join(name);
+            cx.simulate_new_path_selection(|_| Some(path.clone()));
+            let bytes = exported_file(&path, cx);
+            if format == ExportFormat::Csv {
+                let csv = String::from_utf8(bytes).unwrap();
+                assert_eq!(csv.lines().collect::<Vec<_>>(), ["id,name", "1,Ada", "2,"]);
+            } else {
+                let rows: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(
+                    rows,
+                    serde_json::json!([
+                        {"id":"1","name":"Ada"}, {"id":"2","name":null}
+                    ])
+                );
+            }
+        }
+        // The same missing receipt warrants a retry warning only for a write.
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_mode(crate::sql::Mode::ReadWrite, cx);
+        });
+        for (sql, warnings) in [
+            ("SELECT * FROM missing_id", 0),
+            ("UPDATE missing_id SET n = 2 WHERE id = 1", 1),
+        ] {
+            new_query_tab(&workspace, cx);
+            cx.simulate_input(sql);
+            cx.dispatch_action(crate::actions::RunQuery);
+            drive_until(cx, |cx| {
+                matches!(front_state(&workspace, cx), QueryState::Failed(_))
+            });
+            let QueryState::Failed(error) = front_state(&workspace, cx) else {
+                unreachable!()
+            };
+            assert!(error.lost_reply());
+            assert_eq!(error.message.matches("may still commit").count(), warnings);
+        }
+        quit(workspace, cx);
+    });
 }
 
 /// A Snowflake relation tab, opened on the recorded mock, which no result of

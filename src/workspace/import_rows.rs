@@ -354,7 +354,7 @@ impl Workspace {
     }
 
     /// Read the columns of the table `profile`'s dialog imports into, with the
-    /// same catalog call a relation tab's structure makes, and check the file
+    /// defaults needed to check unmapped columns, and check the file
     /// against them once they land. Again after a reconnect, which may have
     /// moved the profile to another server or database.
     pub(crate) fn load_import_columns(&mut self, profile: &str, cx: &mut Context<Self>) {
@@ -395,7 +395,7 @@ impl Workspace {
             profile,
             generation,
             routed,
-            move |connection| connection.structure(&schema, &table),
+            move |connection| connection.import_structure(&schema, &table),
             cx,
         );
         let profile = profile.to_string();
@@ -896,7 +896,7 @@ impl Workspace {
                 tracing::info!(?format, committed, "import cancelled")
             }
             // Its message can quote the cell values of the row that failed.
-            Outcome::Failed { committed, .. } => {
+            Outcome::Failed { committed, .. } | Outcome::Unconfirmed { committed, .. } => {
                 tracing::warn!(?format, committed, "import failed");
             }
         }
@@ -904,6 +904,9 @@ impl Workspace {
         let (changed, closes) = match outcome {
             Outcome::Imported { .. } => (true, true),
             Outcome::Cancelled { committed } => (committed > 0, true),
+            // A lost acknowledgement may hide a committed chunk. Refresh
+            // and require a fresh review before the file can be sent again.
+            Outcome::Unconfirmed { .. } => (true, true),
             Outcome::Failed { committed, .. } => {
                 dialog.committed = committed;
                 (committed > 0, false)
