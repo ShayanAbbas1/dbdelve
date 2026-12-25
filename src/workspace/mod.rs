@@ -70,7 +70,7 @@ pub(crate) use result_map::{ResultMap, render_result_map};
 pub(crate) use users::RolesSide;
 pub(crate) use users::{GrantsOf, GrantsView, RoleForm};
 
-use crate::actions::{DisconnectAgents, ShowAgentActivity};
+use crate::actions::{CloseRelative, DisconnectAgents, ShowAgentActivity};
 use crate::channel::Channel;
 use crate::connection_form::{
     Origin, drops_saved_proxy_password, drops_saved_ssh_password, passphrase_to_persist,

@@ -5,7 +5,6 @@
 
 use super::sidebar::front_row_id;
 use super::*;
-use crate::actions::CloseRelative;
 use crate::actions::{FocusSidebar, OpenSidebarItem, ToggleResults, ToggleResultsFocus};
 use crate::explorer::Shortcut;
 use crate::map::{self, Crs, Layer};
