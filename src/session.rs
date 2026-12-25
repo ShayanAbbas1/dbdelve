@@ -1795,7 +1795,7 @@ pub(crate) struct PendingRun {
 }
 
 /// Export over a grid holding less than its result, waiting on the dialog
-/// that asks whether to write the rows shown or fetch every row again.
+/// that asks whether to write the rows shown.
 pub(crate) struct PendingExport {
     pub(crate) format: crate::export::ExportFormat,
     /// The tab it was asked over.
@@ -1803,8 +1803,28 @@ pub(crate) struct PendingExport {
     pub(crate) showing: usize,
     /// What the tab is showing, in the dialog's words.
     pub(crate) situation: String,
-    /// What Export All Rows runs, or why it is not offered.
-    pub(crate) every_row: Result<Refetch, &'static str>,
+    pub(crate) to: ExportTo,
+}
+
+impl PendingExport {
+    /// Whether the dialog offers every row beside the rows shown.
+    pub(crate) fn offers_every_row(&self) -> bool {
+        matches!(self.to, ExportTo::File { every_row: Ok(_) })
+    }
+}
+
+/// Where a [`PendingExport`] writes.
+pub(crate) enum ExportTo {
+    File {
+        /// What Export All Rows runs, or why it is not offered.
+        every_row: Result<Refetch, &'static str>,
+    },
+    /// Never every row: fetched again they would be held in memory whole,
+    /// past the row limit that bounds it.
+    Clipboard {
+        /// What the user can do to get the rest.
+        remedy: &'static str,
+    },
 }
 
 /// What an export does once it has a path to write to.
