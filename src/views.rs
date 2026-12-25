@@ -4629,7 +4629,7 @@ fn render_tab_strip(
                 }
             })
     };
-    // A chip's last wiring: the middle click, and the drag where it can be had.
+    // A chip's last wiring: middle click, context menu, and drag where available.
     //
     // ponytail: only the front connection's chips drag. The strip's bounds and
     // its glide are keyed by `TabKey`, which is per connection (two
@@ -4638,11 +4638,16 @@ fn render_tab_strip(
     // is reordered once a click has brought its connection forward. Keying the
     // bounds by connection and tab would lift this.
     let wire = |chip: Stateful<Div>, key: TabKey, index: usize, tab: Tab, is_front: bool| {
+        use gpui_component::menu::ContextMenuExt as _;
+
+        let owner = profiles[index].id.clone();
+        let workspace = workspace.clone();
         let chip = close_on_middle_click(chip, index, tab);
         match is_front {
             true => draggable(chip, key),
             false => chip,
         }
+        .context_menu(move |menu, _, cx| Workspace::tab_menu(&workspace, &owner, tab, menu, cx))
         .into_any_element()
     };
 

@@ -1958,6 +1958,68 @@ impl Workspace {
         self.ask_before_close(tab, window, cx);
     }
 
+    /// Opening the menu leaves the active tab alone. Even in complex mode a
+    /// close only affects the clicked connection, in its own dragged order.
+    pub(crate) fn tab_menu(
+        workspace: &gpui::WeakEntity<Self>,
+        owner: &str,
+        tab: Tab,
+        menu: PopupMenu,
+        cx: &gpui::App,
+    ) -> PopupMenu {
+        let Ok(Some(tabs)) = workspace.read_with(cx, |workspace, _| {
+            workspace
+                .profiles
+                .iter()
+                .find(|p| p.id == owner)
+                .map(|p| p.session.strip_tabs())
+        }) else {
+            return menu;
+        };
+        let Some(at) = tabs.iter().position(|t| *t == tab) else {
+            return menu;
+        };
+        let tabs = Rc::new(tabs);
+        let item = |label: &'static str, group: Option<Vec<Tab>>| {
+            let owner = owner.to_owned();
+            let tabs = tabs.clone();
+            let workspace = workspace.clone();
+            PopupMenuItem::new(label)
+                .disabled(group.as_ref().is_some_and(Vec::is_empty))
+                .on_click(move |_, window, cx| {
+                    _ = workspace.update(cx, |workspace, cx| {
+                        // Tab ids can coincide across connections. Ignore a
+                        // stale menu if its owner or strip has changed.
+                        let Some(index) = workspace
+                            .profiles
+                            .iter()
+                            .position(|p| p.id == owner && p.session.strip_tabs() == *tabs)
+                        else {
+                            return;
+                        };
+                        let Some(group) = &group else {
+                            workspace.close_chip(index, tab, window, cx);
+                            return;
+                        };
+                        if !group.is_empty() {
+                            workspace.bring_forward(index, cx);
+                            if workspace.active == Some(index) {
+                                workspace.close_tabs(group.clone(), window, cx);
+                            }
+                        }
+                    });
+                })
+        };
+        let others = tabs.iter().copied().filter(|t| *t != tab).collect();
+        menu.item(item("Close", None))
+            .item(item("Close Others", Some(others)))
+            .separator()
+            .item(item("Close Left", Some(tabs[..at].to_vec())))
+            .item(item("Close Right", Some(tabs[at + 1..].to_vec())))
+            .separator()
+            .item(item("Close All", Some(tabs.to_vec())))
+    }
+
     /// Close every tab in the strip. The ones holding unapplied cell edits are
     /// left for a single question once the rest have gone, and file tabs with
     /// unsaved changes for one Save question after it.
@@ -1967,6 +2029,12 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(profile) = self.profile() {
+            self.close_tabs(profile.session.strip_tabs(), window, cx);
+        }
+    }
+
+    fn close_tabs(&mut self, mut tabs: Vec<Tab>, window: &mut Window, cx: &mut Context<Self>) {
         if self.palette.is_some() {
             return;
         }
@@ -1982,7 +2050,6 @@ impl Workspace {
         // The tab in front goes last: closing it earlier would bring each
         // neighbour forward in turn, and a tab coming forward reads its
         // snapshot and refreshes its rows only to be closed straight after.
-        let mut tabs = profile.session.strip_tabs();
         tabs.sort_by_key(|tab| *tab == active);
         let (dirty, clean): (Vec<Tab>, Vec<Tab>) = tabs
             .into_iter()
