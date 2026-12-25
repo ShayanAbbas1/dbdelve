@@ -828,6 +828,7 @@ mod tests {
         for (engine, text) in [
             (Engine::MySql, "SELECT load_file('/etc/hosts')"),
             (Engine::MariaDb, "SELECT load_file('/etc/hosts')"),
+            (Engine::Spanner, "SELECT * FROM ML.PREDICT(m, t)"),
             (Engine::DuckDb, "SELECT * FROM read_csv('x.csv')"),
             (Engine::DuckDb, "SELECT * FROM read_xlsx('x.xlsx')"),
             (Engine::ClickHouse, "SELECT * FROM url('http://h/x', CSV)"),
@@ -2037,6 +2038,7 @@ mod tests {
         (Engine::Snowflake, "BEGIN DELETE FROM t WHERE id = 1; END"),
         (Engine::ClickHouse, "ALTER TABLE t DELETE WHERE id = 1"),
         (Engine::ClickHouse, "DELETE FROM t WHERE id = 1"),
+        (Engine::Spanner, "DELETE FROM t WHERE ((true))"),
     ];
 
     #[test]

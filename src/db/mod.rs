@@ -47,6 +47,7 @@ mod redis;
 mod rewrites;
 pub mod roles;
 mod snowflake;
+mod spanner;
 mod spec;
 pub(crate) use spec::POSTGRES_BUILTIN_SINCE;
 mod sqlite;
@@ -87,6 +88,7 @@ pub use aws::aws_profiles;
 pub use mongo::{AWS_NEEDS_TLS, MongoConfig, aws_secret_in, uses_aws_iam, with_aws_iam};
 pub use postgres::PostgresConfig;
 pub use snowflake::{SnowflakeConfig, account_identifier, normalize_host};
+pub use spanner::SpannerConfig;
 #[cfg(test)]
 pub use spec::DdlNames;
 #[cfg(test)]
@@ -119,6 +121,7 @@ pub struct CancelToken(Arc<Mutex<Cancelling>>);
 #[derive(Default)]
 struct Cancelling {
     asked: bool,
+    spanner: Option<tokio_util::sync::CancellationToken>,
     handles: Vec<String>,
     /// `Some` for a run made by [`CancelToken::alongside`]: the connections
     /// its statements are running on, each emptied once its statement ends.
@@ -400,6 +403,7 @@ pub enum Engine {
     DuckDb,
     Snowflake,
     ClickHouse,
+    Spanner,
     SqlServer,
     MongoDb,
     Redis,
@@ -435,6 +439,9 @@ pub enum Fields {
     File,
     /// An account reached over HTTPS with a private key.
     Account,
+    /// A database inside a cloud project's instance, signed in to with a key
+    /// file, the platform's own credentials, or nothing on an emulator.
+    Instance,
     /// A plugin driver's own connection string, a user and a password: the
     /// address is in the string, in keys only the driver knows.
     ConnectionString,
@@ -535,6 +542,7 @@ impl Engine {
             Self::DuckDb => &spec::DUCKDB,
             Self::Snowflake => &spec::SNOWFLAKE,
             Self::ClickHouse => &spec::CLICKHOUSE,
+            Self::Spanner => &spec::SPANNER,
             Self::SqlServer => &spec::SQL_SERVER,
             Self::MongoDb => &spec::MONGODB,
             Self::Redis => &spec::REDIS,
@@ -568,7 +576,7 @@ impl Engine {
     }
 
     /// Presentation order, which is the order the form's chips appear in.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::Postgres,
         Self::MySql,
         Self::MariaDb,
@@ -577,6 +585,7 @@ impl Engine {
         Self::DuckDb,
         Self::Snowflake,
         Self::ClickHouse,
+        Self::Spanner,
         Self::SqlServer,
         Self::MongoDb,
         Self::Redis,
@@ -745,9 +754,12 @@ impl Engine {
             Self::Sqlite => PlanBasis::NONE,
             // Never asked for a plan: `explain_prefix` is `None` for each of
             // these.
-            Self::Turso | Self::DuckDb | Self::Snowflake | Self::SqlServer | Self::Redis => {
-                PlanBasis::NONE
-            }
+            Self::Turso
+            | Self::DuckDb
+            | Self::Snowflake
+            | Self::Spanner
+            | Self::SqlServer
+            | Self::Redis => PlanBasis::NONE,
             // `executionStats` stages carry `executionTimeMillisEstimate`, whole
             // milliseconds that are estimates, and `queryPlanner` carries no
             // number a node could be weighed by.
@@ -790,7 +802,12 @@ impl Engine {
             | Self::MariaDb
             | Self::SqlServer
             | Self::MongoDb => true,
-            Self::Turso | Self::Snowflake | Self::ClickHouse | Self::Redis | Self::Generic => false,
+            Self::Turso
+            | Self::Snowflake
+            | Self::Spanner
+            | Self::ClickHouse
+            | Self::Redis
+            | Self::Generic => false,
         }
     }
 
@@ -828,6 +845,9 @@ impl Engine {
             // Its spec says `transactions: false`: no statement opens one that
             // a later submission could close, so there is nothing to drive.
             Self::ClickHouse => None,
+            // One submission is one transaction (`implicit_transaction`), and
+            // `BEGIN` is not a statement there.
+            Self::Spanner => None,
             // A plugin's server is not known to read `BEGIN` as opening a
             // transaction (Db2 has no such statement), so none is driven.
             Self::Generic => None,
@@ -1063,7 +1083,9 @@ impl Engine {
     /// apply it. MongoDB and Redis are such engines. Postgres, MySQL,
     /// MariaDB, ClickHouse and Snowflake cancel on the server; SQL Server
     /// closes the connection, which rolls the statement back; the file engines
-    /// interrupt the statement in the driver; a plugin's driver owns its own.
+    /// interrupt the statement in the driver. Spanner's row timer can stop a
+    /// write only before commit, when it rolls back. A plugin's driver owns
+    /// its own.
     pub fn times_out_on_the_client(self) -> bool {
         // Every engine named, so a new one is a decision rather than a default.
         match self {
@@ -1075,6 +1097,7 @@ impl Engine {
             | Self::Turso
             | Self::DuckDb
             | Self::Snowflake
+            | Self::Spanner
             | Self::ClickHouse
             | Self::SqlServer
             | Self::Generic => false,
@@ -1769,6 +1792,7 @@ pub enum ConnectionConfig {
     },
     Snowflake(SnowflakeConfig),
     ClickHouse(ServerConfig),
+    Spanner(SpannerConfig),
     MongoDb(MongoConfig),
     /// `database` is the database's number, blank for 0.
     Redis(ServerConfig),
@@ -1881,6 +1905,7 @@ impl ConnectionConfig {
             Self::DuckDb { .. } => Engine::DuckDb,
             Self::Snowflake(_) => Engine::Snowflake,
             Self::ClickHouse(_) => Engine::ClickHouse,
+            Self::Spanner(_) => Engine::Spanner,
             Self::MongoDb(_) => Engine::MongoDb,
             Self::Redis(_) => Engine::Redis,
             Self::External(external) => external.speaks,
@@ -1920,6 +1945,7 @@ impl ConnectionConfig {
             | Self::Turso { .. }
             | Self::DuckDb { .. }
             | Self::Snowflake(_)
+            | Self::Spanner(_)
             | Self::External(_) => None,
         }
     }
@@ -1939,6 +1965,7 @@ impl ConnectionConfig {
             | Self::Turso { .. }
             | Self::DuckDb { .. }
             | Self::Snowflake(_)
+            | Self::Spanner(_)
             | Self::External(_) => None,
         }
     }
@@ -2064,6 +2091,7 @@ impl ConnectionConfig {
             | Self::ClickHouse(server) => server.database = name,
             Self::MongoDb(mongo) => mongo.set_database(name),
             Self::Snowflake(account) => account.set_database(name),
+            Self::Spanner(spanner) => spanner.database = name,
             // Listed as `db3`, stored as the number a URL's path holds.
             Self::Redis(server) => {
                 server.database = name.strip_prefix("db").unwrap_or(&name).to_string();
@@ -2090,6 +2118,7 @@ impl ConnectionConfig {
     pub fn database(&self) -> Option<&str> {
         match self {
             Self::Snowflake(account) => Some(&account.database),
+            Self::Spanner(spanner) => Some(&spanner.database),
             Self::DuckDb { database, .. } => Some(database),
             _ => self.server().map(|server| server.database.as_str()),
         }
@@ -2166,10 +2195,11 @@ impl ConnectionConfig {
                 statement_timeout: 0,
             }),
             Engine::DuckDb => duckdb::path_from_url(url).map(|path| Self::duckdb(path, 0)),
-            // Nobody pastes a Snowflake URL, because there is no such form.
-            Engine::Snowflake => {
-                Err("Snowflake has no connection URL. Fill the fields in instead.".to_string())
-            }
+            // Nobody pastes one of these, because there is no such form.
+            engine @ (Engine::Snowflake | Engine::Spanner) => Err(format!(
+                "{} has no connection URL. Fill the fields in instead.",
+                engine.label()
+            )),
             Engine::Generic => Err(GENERIC_REFUSAL.to_string()),
         }
     }
@@ -2196,6 +2226,7 @@ impl ConnectionConfig {
                 statement_timeout, ..
             } => *statement_timeout,
             Self::Snowflake(account) => account.statement_timeout,
+            Self::Spanner(spanner) => spanner.statement_timeout,
             Self::External(external) => external.statement_timeout,
         }
     }
@@ -2223,6 +2254,7 @@ impl ConnectionConfig {
                 statement_timeout, ..
             } => *statement_timeout = seconds,
             Self::Snowflake(account) => account.statement_timeout = seconds,
+            Self::Spanner(spanner) => spanner.statement_timeout = seconds,
             Self::External(external) => external.statement_timeout = seconds,
         }
         self
@@ -2292,6 +2324,7 @@ impl ConnectionConfig {
                 found.name(&account.user);
                 found.path(&account.private_key);
             }
+            Self::Spanner(spanner) => spanner.identify(&mut found),
             Self::External(external) => {
                 found.name(&external.connection);
                 found.connection_string(&external.connection);
@@ -2441,6 +2474,13 @@ impl ConnectionConfig {
                 account.database.clone(),
                 account.user.clone(),
             ],
+            Self::Spanner(spanner) => vec![
+                spanner.project.clone(),
+                spanner.instance.clone(),
+                spanner.database.clone(),
+                spanner.emulator.clone(),
+                spanner.private_key.clone(),
+            ],
             Self::External(external) => {
                 vec![external.plugin.id.to_string(), external.connection.clone()]
             }
@@ -2483,6 +2523,7 @@ impl ConnectionConfig {
             Self::DuckDb { path, .. } if path == DUCKDB_IN_MEMORY => "in memory".to_string(),
             Self::DuckDb { path, .. } => path.clone(),
             Self::Snowflake(account) => account.host(),
+            Self::Spanner(spanner) => spanner.endpoint(),
             // The string can carry a password of its own, so only a DSN,
             // which is a name and nothing else, is shown.
             Self::External(external) if !external.connection.contains('=') => {
@@ -2624,6 +2665,7 @@ pub enum Connection {
     DuckDb(duckdb::Connection),
     Snowflake(snowflake::Connection),
     ClickHouse(clickhouse::Connection),
+    Spanner(spanner::Connection),
     MongoDb(mongo::Connection),
     Redis(redis::Connection),
     External(external::Connection),
@@ -2673,6 +2715,9 @@ impl Connection {
             ConnectionConfig::Snowflake(account) => {
                 snowflake::Connection::open(&account).map(Self::Snowflake)
             }
+            ConnectionConfig::Spanner(spanner) => {
+                spanner::Connection::open(&spanner).map(Self::Spanner)
+            }
             ConnectionConfig::ClickHouse(server) => {
                 clickhouse::Connection::open(&server).map(Self::ClickHouse)
             }
@@ -2702,8 +2747,8 @@ impl Connection {
     /// Server, Snowflake, MongoDB and Redis take no session setting, so
     /// `sql::agent_gate` holds every statement the agent sends to reads there;
     /// MongoDB's `sizes()` runs DBDelve's fixed `$collStats` aggregation on
-    /// the agent's own client and opens no other session. ClickHouse carries
-    /// the hold on each request.
+    /// the agent's own client and opens no other session. ClickHouse and
+    /// Spanner carry the hold on each request.
     pub fn open_for_agent(config: ConnectionConfig) -> Result<Self, DbError> {
         let connection = match config {
             ConnectionConfig::Sqlite {
@@ -2810,6 +2855,7 @@ impl Connection {
             Self::DuckDb(connection) => connection.query(sql, fetch),
             Self::Snowflake(connection) => connection.query_with(sql, cancel, fetch),
             Self::ClickHouse(connection) => connection.query(sql, cancel, fetch),
+            Self::Spanner(connection) => connection.query(sql, cancel, fetch),
             Self::MongoDb(connection) => connection.query(sql, cancel, fetch),
             Self::Redis(connection) => connection.query(sql, fetch),
             Self::External(connection) => connection.query(sql, cancel, fetch),
@@ -3034,6 +3080,7 @@ impl Connection {
                 Self::MongoDb(connection) => connection.apply_verified(steps, cancel),
                 Self::Turso(_)
                 | Self::Snowflake(_)
+                | Self::Spanner(_)
                 | Self::ClickHouse(_)
                 | Self::Redis(_)
                 | Self::External(_) => unverifiable(),
@@ -3061,6 +3108,11 @@ impl Connection {
         let opened = match self {
             Self::Snowflake(_) | Self::MongoDb(_) | Self::External(_) => {
                 return self.query(sql, cancel, fetch);
+            }
+            Self::Spanner(connection) => {
+                let own = connection.apart();
+                own.set_read_only(read_only)?;
+                return own.query(sql, cancel, fetch);
             }
             // Never joined to the arm above: that would put every statement
             // of a queue run at once on the session's mutex, one after another.
@@ -3110,6 +3162,7 @@ impl Connection {
     pub fn apart(&self) -> Result<Self, DbError> {
         match self {
             Self::Snowflake(_) | Self::MongoDb(_) => Ok(self.clone()),
+            Self::Spanner(connection) => Ok(Self::Spanner(connection.apart())),
             Self::ClickHouse(connection) => Ok(Self::ClickHouse(connection.apart())),
             Self::Postgres(connection) => connection.alongside().map(Self::Postgres),
             Self::MySql(connection) => connection.alongside().map(Self::MySql),
@@ -3181,6 +3234,7 @@ impl Connection {
             Self::MySql(connection) => connection.on_database(database).map(Self::MySql),
             Self::Redis(connection) => connection.on_database(database).map(Self::Redis),
             Self::Snowflake(connection) => Ok(Self::Snowflake(connection.on_database(database))),
+            Self::Spanner(connection) => connection.on_database(database).map(Self::Spanner),
             Self::MongoDb(connection) => Ok(Self::MongoDb(connection.on_database(database))),
             Self::Postgres(connection) => connection.on_database(database).map(Self::Postgres),
             Self::SqlServer(connection) => connection.on_database(database).map(Self::SqlServer),
@@ -3291,6 +3345,7 @@ impl Connection {
             | Self::Sqlite(_)
             | Self::Turso(_)
             | Self::DuckDb(_)
+            | Self::Spanner(_)
             | Self::MongoDb(_) => self.query(
                 sql,
                 cancel,
@@ -3324,6 +3379,7 @@ impl Connection {
             Self::DuckDb(connection) => connection.catalog(),
             Self::Snowflake(connection) => connection.catalog(),
             Self::ClickHouse(connection) => connection.catalog(shown),
+            Self::Spanner(connection) => connection.catalog(None),
             Self::MongoDb(connection) => connection.catalog(),
             Self::Redis(connection) => connection.catalog(),
             Self::External(connection) => connection.catalog(),
@@ -3349,6 +3405,7 @@ impl Connection {
             Self::Turso(connection) => connection.catalog(),
             Self::DuckDb(connection) => connection.catalog(),
             Self::Snowflake(connection) => connection.catalog_cancellable(cancel),
+            Self::Spanner(connection) => connection.catalog(Some(cancel)),
             Self::ClickHouse(connection) => connection.catalog_cancellable(shown, cancel),
             Self::MongoDb(connection) => connection.catalog_cancellable(cancel),
             Self::Redis(connection) => connection.catalog(),
@@ -3375,6 +3432,7 @@ impl Connection {
             | Self::Turso(_)
             | Self::DuckDb(_)
             | Self::Snowflake(_)
+            | Self::Spanner(_)
             | Self::ClickHouse(_)
             | Self::MongoDb(_)
             | Self::Redis(_)
@@ -3426,7 +3484,7 @@ impl Connection {
                 connection.routines_cancellable(cancel),
                 || connection.sequences_cancellable(cancel),
             ),
-            Self::ClickHouse(_) => Ok(Catalog::default()),
+            Self::ClickHouse(_) | Self::Spanner(_) => Ok(Catalog::default()),
             Self::MongoDb(connection) => connection.routines(),
             Self::Redis(_) | Self::External(_) => Ok(Catalog::default()),
         }?;
@@ -3454,6 +3512,7 @@ impl Connection {
             | Self::Turso(_)
             | Self::DuckDb(_)
             | Self::Snowflake(_)
+            | Self::Spanner(_)
             | Self::ClickHouse(_)
             | Self::Redis(_)
             | Self::External(_) => Ok(Sizes::new()),
@@ -3484,6 +3543,7 @@ impl Connection {
             Self::Snowflake(connection) => {
                 connection.structure_cancellable(schema, relation, cancel)
             }
+            Self::Spanner(connection) => connection.structure(schema, relation, Some(cancel)),
             Self::ClickHouse(connection) => {
                 connection.structure_cancellable(schema, relation, cancel)
             }
@@ -3527,7 +3587,8 @@ impl Connection {
                     connection.sequences()
                 })
             }
-            Self::ClickHouse(_) => Ok(Catalog::default()),
+            // Spanner's routines and sequences are not listed (v1).
+            Self::ClickHouse(_) | Self::Spanner(_) => Ok(Catalog::default()),
             Self::MongoDb(connection) => connection.routines(),
             Self::Redis(_) | Self::External(_) => Ok(Catalog::default()),
         }?;
@@ -3558,6 +3619,7 @@ impl Connection {
             | Self::DuckDb(_)
             | Self::Snowflake(_)
             | Self::ClickHouse(_)
+            | Self::Spanner(_)
             | Self::Redis(_)
             | Self::External(_) => Ok(Sizes::new()),
         }?;
@@ -3578,6 +3640,7 @@ impl Connection {
             | Self::DuckDb(_)
             | Self::Snowflake(_)
             | Self::ClickHouse(_)
+            | Self::Spanner(_)
             | Self::MongoDb(_)
             | Self::Redis(_)
             | Self::External(_) => Ok(Catalog::default()),
@@ -3599,6 +3662,7 @@ impl Connection {
             | Self::DuckDb(_)
             | Self::Snowflake(_)
             | Self::ClickHouse(_)
+            | Self::Spanner(_)
             | Self::MongoDb(_)
             | Self::Redis(_)
             | Self::External(_) => Ok(Sizes::new()),
@@ -3629,9 +3693,11 @@ impl Connection {
             Self::DuckDb(connection) => connection.references(schema, relation),
             Self::External(connection) => connection.references(schema, relation),
             // Nothing declares one document's field a reference to another's.
-            Self::Snowflake(_) | Self::ClickHouse(_) | Self::MongoDb(_) | Self::Redis(_) => {
-                Ok(Vec::new())
-            }
+            Self::Snowflake(_)
+            | Self::ClickHouse(_)
+            | Self::Spanner(_)
+            | Self::MongoDb(_)
+            | Self::Redis(_) => Ok(Vec::new()),
         }
     }
 
@@ -3647,6 +3713,7 @@ impl Connection {
             Self::Redis(connection) => connection.databases(),
             Self::Snowflake(connection) => connection.databases(),
             Self::ClickHouse(connection) => connection.databases(),
+            Self::Spanner(connection) => connection.databases(None),
             Self::DuckDb(connection) => connection.databases(),
             Self::Sqlite(_) | Self::Turso(_) | Self::External(_) => Ok(Databases::default()),
         }?;
@@ -3676,6 +3743,7 @@ impl Connection {
             | Self::Turso(_)
             | Self::DuckDb(_)
             | Self::Snowflake(_)
+            | Self::Spanner(_)
             | Self::MongoDb(_)
             | Self::Redis(_)
             | Self::External(_) => self.databases(engine, &Shown::everything()),
@@ -3779,6 +3847,7 @@ impl Connection {
             Self::DuckDb(connection) => connection.structure(schema, relation),
             Self::Snowflake(connection) => connection.structure(schema, relation),
             Self::ClickHouse(connection) => connection.structure(schema, relation),
+            Self::Spanner(connection) => connection.structure(schema, relation, None),
             Self::MongoDb(connection) => connection.structure(schema, relation),
             Self::Redis(connection) => connection.structure(schema, relation),
             Self::External(connection) => connection.structure(schema, relation),
@@ -3821,6 +3890,7 @@ impl Connection {
             Self::ClickHouse(_) | Self::MongoDb(_) | Self::Redis(_) => Err(plain_error(
                 "This engine declares no foreign keys to draw.".into(),
             )),
+            Self::Spanner(_) => Err(plain_error("Diagrams are not offered on Spanner.".into())),
             Self::External(connection) => connection.schema_graph(schemas),
         }
     }
@@ -3912,6 +3982,7 @@ impl Connection {
             Self::DuckDb(connection) => connection.ddl(schema, relation),
             Self::Snowflake(connection) => connection.ddl(schema, relation, kind),
             Self::ClickHouse(connection) => connection.ddl(schema, relation, kind),
+            Self::Spanner(connection) => connection.ddl(schema, relation, None),
             Self::MongoDb(connection) => connection.ddl(schema, relation),
             Self::Redis(connection) => connection.ddl(schema, relation),
             Self::External(_) => Err(plain_error(
@@ -3940,9 +4011,11 @@ impl Connection {
             Self::Turso(connection) => connection.references(schema, relation),
             Self::DuckDb(connection) => connection.references(schema, relation),
             Self::External(connection) => connection.references(schema, relation),
-            Self::Snowflake(_) | Self::ClickHouse(_) | Self::MongoDb(_) | Self::Redis(_) => {
-                Ok(Vec::new())
-            }
+            Self::Snowflake(_)
+            | Self::Spanner(_)
+            | Self::ClickHouse(_)
+            | Self::MongoDb(_)
+            | Self::Redis(_) => Ok(Vec::new()),
         }
     }
 
@@ -3963,6 +4036,7 @@ impl Connection {
             Self::MongoDb(connection) => connection.databases(),
             Self::Redis(connection) => connection.databases(),
             Self::Snowflake(connection) => connection.databases_cancellable(cancel),
+            Self::Spanner(connection) => connection.databases(Some(cancel)),
             Self::ClickHouse(connection) => connection.databases_cancellable(cancel),
             Self::DuckDb(connection) => connection.databases(),
             Self::Sqlite(_) | Self::Turso(_) | Self::External(_) => Ok(Databases::default()),
@@ -3994,6 +4068,7 @@ impl Connection {
             Self::Snowflake(connection) => {
                 connection.ddl_cancellable(schema, relation, kind, cancel)
             }
+            Self::Spanner(connection) => connection.ddl(schema, relation, Some(cancel)),
             Self::ClickHouse(connection) => {
                 connection.ddl_cancellable(schema, relation, kind, cancel)
             }
@@ -4019,6 +4094,7 @@ impl Connection {
             Self::Sqlite(_)
             | Self::Turso(_)
             | Self::ClickHouse(_)
+            | Self::Spanner(_)
             | Self::MongoDb(_)
             | Self::Redis(_)
             | Self::External(_) => Err(plain_error(
@@ -4101,7 +4177,11 @@ impl Connection {
     pub fn cancel(&self, cancel: &CancelToken) -> Result<(), DbError> {
         let stops_alongside = !matches!(
             self,
-            Self::Snowflake(_) | Self::ClickHouse(_) | Self::MongoDb(_) | Self::External(_)
+            Self::Snowflake(_)
+                | Self::ClickHouse(_)
+                | Self::Spanner(_)
+                | Self::MongoDb(_)
+                | Self::External(_)
         );
         if let Some(Some(sent)) = cancel.stop_alongside(|alongside| {
             stops_alongside.then(|| {
@@ -4122,6 +4202,7 @@ impl Connection {
             Self::DuckDb(connection) => connection.cancel(),
             Self::Snowflake(connection) => connection.cancel(cancel),
             Self::ClickHouse(connection) => connection.cancel(cancel),
+            Self::Spanner(connection) => connection.cancel(cancel),
             Self::MongoDb(connection) => connection.cancel(cancel),
             Self::Redis(connection) => connection.cancel(),
             Self::External(connection) => connection.cancel(cancel),
@@ -4146,6 +4227,7 @@ impl Connection {
             | Self::DuckDb(_)
             | Self::Snowflake(_)
             | Self::ClickHouse(_)
+            | Self::Spanner(_)
             | Self::MongoDb(_)
             | Self::Redis(_) => false,
         }
@@ -4171,6 +4253,7 @@ impl Connection {
             | Self::DuckDb(_)
             | Self::Snowflake(_)
             | Self::ClickHouse(_)
+            | Self::Spanner(_)
             | Self::MongoDb(_)
             | Self::External(_) => Ok(()),
         }
@@ -4187,6 +4270,7 @@ impl Connection {
     pub fn set_read_only(&self, read_only: bool) -> Result<(), DbError> {
         match self {
             Self::ClickHouse(connection) => return connection.set_read_only(read_only),
+            Self::Spanner(connection) => return connection.set_read_only(read_only),
             Self::External(connection) => return connection.set_read_only(read_only),
             _ => {}
         }
@@ -4199,6 +4283,7 @@ impl Connection {
             Self::DuckDb(_) => Engine::DuckDb,
             Self::Snowflake(_) => Engine::Snowflake,
             Self::ClickHouse(_) => Engine::ClickHouse,
+            Self::Spanner(_) => Engine::Spanner,
             Self::MongoDb(_) => Engine::MongoDb,
             Self::Redis(_) => Engine::Redis,
             Self::External(connection) => connection.speaks(),
@@ -7015,6 +7100,7 @@ pub(crate) fn every_shape() -> Vec<ConnectionConfig> {
             schema: None,
         },
         ConnectionConfig::Snowflake(SnowflakeConfig::default()),
+        ConnectionConfig::Spanner(SpannerConfig::default()),
         ConnectionConfig::ClickHouse(ServerConfig::default()),
         ConnectionConfig::MongoDb(MongoConfig::default()),
         ConnectionConfig::Redis(ServerConfig::default()),
@@ -7840,7 +7926,11 @@ mod tests {
     #[test]
     fn the_agent_timeout_is_set_on_every_kind_of_connection() {
         let shapes = every_shape();
-        assert_eq!(shapes.len(), 12, "a variant was added without a shape here");
+        assert_eq!(
+            shapes.len(),
+            Engine::ALL.len(),
+            "a variant was added without a shape here"
+        );
         for config in shapes {
             let engine = config.engine();
             let bounded = config.clone().with_statement_timeout(17);
@@ -7902,6 +7992,17 @@ mod tests {
                     "acme-prod.snowflakecomputing.com",
                     "ADA",
                     "/Users/ada/.ssh/snowflake.p8",
+                ],
+            ),
+            (
+                "span",
+                vec![
+                    "acme-prod",
+                    "main",
+                    "orders",
+                    "localhost",
+                    "9020",
+                    "/Users/ada/.config/gcloud/spanner-sa.json",
                 ],
             ),
             (
@@ -8243,7 +8344,7 @@ mod tests {
     }
 
     #[test]
-    fn new_row_is_withheld_only_from_a_mongo_view() {
+    fn new_row_is_withheld_only_from_a_mongo_or_spanner_view() {
         // Generic SQL is left out: it has no abilities of its own, since a
         // plugin target forces every write off.
         for engine in Target::tiles(&[]).map(|target| target.engine) {
@@ -8253,7 +8354,8 @@ mod tests {
             );
             assert_eq!(
                 Target::built_in(engine).takes_inserts(RelationKind::View),
-                engine != Engine::MongoDb,
+                // A Spanner view is read-only on the server.
+                !matches!(engine, Engine::MongoDb | Engine::Spanner),
                 "{engine:?}"
             );
             assert_eq!(
@@ -8719,14 +8821,37 @@ mod tests {
         );
         assert_eq!(Engine::MySql.quote_identifier("odd`name"), "`odd``name`");
 
-        for engine in Engine::ALL
-            .into_iter()
-            .filter(|e| !matches!(e, Engine::SqlServer | Engine::MongoDb | Engine::Redis))
-        {
+        for engine in Engine::ALL.into_iter().filter(|e| {
+            !matches!(
+                e,
+                Engine::SqlServer | Engine::MongoDb | Engine::Redis | Engine::Spanner
+            )
+        }) {
             assert_eq!(
                 engine.quote_literal("odd'value"),
                 "'odd''value'",
                 "{engine:?}"
+            );
+        }
+        // GoogleSQL has no doubled quote, and its own `\'` and `` \` `` are
+        // where the gates' grammar ends a string and a name.
+        assert_eq!(
+            Engine::Spanner.quote_literal("odd'value"),
+            r"'odd\x27value'"
+        );
+        assert_eq!(
+            Engine::Spanner.quote_identifier("odd`name"),
+            r"`odd\x60name`"
+        );
+        assert_eq!(
+            Engine::Spanner.unquote_identifier(r"`odd\x60name`"),
+            "odd`name"
+        );
+        for name in [r"\x60", r"\`", r"\\", r"`\x60"] {
+            assert_eq!(
+                Engine::Spanner.unquote_identifier(&Engine::Spanner.quote_identifier(name)),
+                name,
+                "{name}"
             );
         }
         // A redis-cli word: bare where it can be, else double-quoted.
@@ -10031,7 +10156,11 @@ mod tests {
             assert!(texts.contains(&hold), "{engine:?}: {hold}");
             let names_a_hold = matches!(
                 engine,
-                Engine::Postgres | Engine::MySql | Engine::MariaDb | Engine::ClickHouse
+                Engine::Postgres
+                    | Engine::MySql
+                    | Engine::MariaDb
+                    | Engine::ClickHouse
+                    | Engine::Spanner
             );
             assert_eq!(hold != none, names_a_hold, "{engine:?}");
         }

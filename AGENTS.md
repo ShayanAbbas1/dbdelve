@@ -1,9 +1,9 @@
 # AGENTS.md
 
 DBDelve is a native database client in Rust on GPUI for macOS, Linux and Windows,
-speaking Postgres, MySQL, MariaDB, SQLite, DuckDB, Snowflake, SQL Server, MongoDB,
-Redis and ClickHouse, and, through a bundled ODBC bridge, anything an ODBC
-driver reaches.
+speaking Postgres, MySQL, MariaDB, SQLite, DuckDB, Snowflake, Spanner, SQL
+Server, MongoDB, Redis and ClickHouse, and, through a bundled ODBC bridge,
+anything an ODBC driver reaches.
 
 The split everything below leans on is _whose SQL it is_. An editor buffer is
 the user's and is never touched uninvited; a browsing surface (an object tab's
@@ -238,7 +238,7 @@ in the graph.
   every other engine's work stalled behind. A Cancel gets a thread of its own
   (`workspace::spawn_cancel`), so it never queues behind the statements it
   stops. A driver that is async (Postgres, SQL Server,
-  MongoDB) owns a tokio runtime per connection, and DBDelve blocks on it from
+  MongoDB, Spanner) owns a tokio runtime per connection, and DBDelve blocks on it from
   that thread. Nothing that leaves `src/db/` is a future.
 
 ## Build, run and check

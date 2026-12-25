@@ -177,6 +177,15 @@ source: src/sql_snapshots.rs
 [clickhouse] a subquery: SELECT * FROM t WHERE id IN (SELECT id FROM 'b.csv') => |ro=run rw=run full=run|
 [clickhouse] a dotted literal that is no path: SELECT * FROM t WHERE v = '1.2' => |ro=run rw=run full=run|
 [clickhouse] a timestamp literal: SELECT * FROM t WHERE ts = '2024-01-02 03:04:05' => |ro=run rw=run full=run|
+[spanner] call predict: SELECT * FROM predict('x') => |ro=approve(ReadOnly) rw=approve(ReadOnly) full=approve(ReadOnly)|
+[spanner] a quoted path: SELECT * FROM 'data.csv' => |ro=run rw=run full=run|
+[spanner] a double-quoted path: SELECT * FROM "data.csv" => |ro=run rw=run full=run|
+[spanner] a url: SELECT * FROM 'https://example.com/x.parquet' => |ro=run rw=run full=run|
+[spanner] a comma join: SELECT * FROM 'a.csv' a, 'b.csv' b => |ro=run rw=run full=run|
+[spanner] a join: SELECT * FROM t JOIN 'b.csv' b ON t.id = b.id => |ro=run rw=run full=run|
+[spanner] a subquery: SELECT * FROM t WHERE id IN (SELECT id FROM 'b.csv') => |ro=run rw=run full=run|
+[spanner] a dotted literal that is no path: SELECT * FROM t WHERE v = '1.2' => |ro=run rw=run full=run|
+[spanner] a timestamp literal: SELECT * FROM t WHERE ts = '2024-01-02 03:04:05' => |ro=run rw=run full=run|
 [mssql] call fn_xe_file_target_read_file: SELECT * FROM fn_xe_file_target_read_file('x') => |ro=approve(ReadOnly) rw=approve(ReadOnly) full=approve(ReadOnly)|
 [mssql] call fn_get_audit_file: SELECT * FROM fn_get_audit_file('x') => |ro=approve(ReadOnly) rw=approve(ReadOnly) full=approve(ReadOnly)|
 [mssql] call fn_trace_gettable: SELECT * FROM fn_trace_gettable('x') => |ro=approve(ReadOnly) rw=approve(ReadOnly) full=approve(ReadOnly)|

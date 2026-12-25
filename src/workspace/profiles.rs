@@ -887,7 +887,9 @@ impl Workspace {
                 fields
             }
             // `from_url` refuses the scheme, so no URL arrives as one.
-            ConnectionConfig::Snowflake(_) | ConnectionConfig::External(_) => Vec::new(),
+            ConnectionConfig::Snowflake(_)
+            | ConnectionConfig::Spanner(_)
+            | ConnectionConfig::External(_) => Vec::new(),
         };
         let mongo = match &config {
             ConnectionConfig::MongoDb(mongo) => Some(mongo),
@@ -4752,6 +4754,14 @@ fn stored_config(
             statement_timeout: stored.statement_timeout.unwrap_or_default(),
             schema: stored.schema.clone(),
         }),
+        Engine::Spanner => ConnectionConfig::Spanner(crate::db::SpannerConfig {
+            project: stored.project.clone().unwrap_or_default(),
+            instance: stored.instance.clone().unwrap_or_default(),
+            database: stored.database.clone(),
+            private_key: stored.private_key.clone().unwrap_or_default(),
+            emulator: stored.host.clone(),
+            statement_timeout: stored.statement_timeout.unwrap_or_default(),
+        }),
     }
 }
 
@@ -4948,7 +4958,9 @@ pub(crate) fn pasted_url(before: &str, after: &str) -> bool {
         .count();
     let inserted = after_chars.len() - prefix - suffix;
     let fills = match super::welcome::recognise(after) {
-        super::welcome::Recognised::Url(engine) => engine.fields() != Fields::Account,
+        super::welcome::Recognised::Url(engine) => {
+            !matches!(engine.fields(), Fields::Account | Fields::Instance)
+        }
         super::welcome::Recognised::File(_) => true,
         _ => false,
     };
@@ -5622,6 +5634,7 @@ remote_port = 5432
         assert!(!pasted_url("", "hello world"));
         assert!(!pasted_url("", "nope://db/app"));
         assert!(!pasted_url("", "snowflake://acme-prod"));
+        assert!(!pasted_url("", "spanner://proj/inst/db"));
     }
 
     #[test]

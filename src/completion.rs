@@ -252,7 +252,7 @@ impl Candidate {
             };
         }
         let name = match (self.qualified, &self.detail) {
-            (true, Some(schema)) => format!(
+            (true, Some(schema)) if !schema.is_empty() => format!(
                 "{}.{}",
                 engine.quote_identifier_if_needed(schema),
                 engine.quote_identifier_if_needed(&self.label)
@@ -634,7 +634,7 @@ impl SchemaCompletions {
             .iter()
             .flat_map(|schema| {
                 schema.relations.iter().map(move |rel| Candidate {
-                    qualified: qualify,
+                    qualified: qualify && !schema.name.is_empty(),
                     ..Candidate::new(
                         &rel.name,
                         Some(schema.name.clone()),
@@ -2015,6 +2015,19 @@ mod tests {
         assert_eq!(
             candidate.written(completions.engine),
             "\"Audit Log\".events"
+        );
+    }
+
+    #[test]
+    fn an_empty_schema_is_not_qualified_even_with_qualify_enabled() {
+        let bare = Candidate::new("singers", Some(String::new()), CompletionItemKind::CLASS);
+        assert_eq!(
+            Candidate {
+                qualified: true,
+                ..bare
+            }
+            .written(Engine::Spanner),
+            "singers"
         );
     }
 
