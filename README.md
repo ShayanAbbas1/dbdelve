@@ -65,8 +65,12 @@ from source and where your data lives are all in [docs/install.md](docs/install.
 
 ## Supported databases
 
-Postgres, MySQL, MariaDB, SQLite, Turso, DuckDB, Snowflake, SQL Server, MongoDB,
-Redis (and Valkey, KeyDB, Dragonfly) and ClickHouse.
+Postgres, MySQL, MariaDB, SQLite, Turso, DuckDB, Snowflake,
+[Databricks SQL](docs/databricks.md), SQL Server, MongoDB, Redis (and Valkey,
+KeyDB, Dragonfly) and ClickHouse.
+
+DBDelve connects natively to Databricks SQL warehouses over HTTPS.
+No ODBC driver is required.
 
 Any other database with an ODBC driver is reachable through the bundled ODBC
 bridge, with that driver installed: IBM Db2, Oracle, SAP HANA, SAP ASE
@@ -74,9 +78,6 @@ bridge, with that driver installed: IBM Db2, Oracle, SAP HANA, SAP ASE
 Google BigQuery, Apache Hive, Trino and Presto, Dremio,
 InterSystems IRIS, Microsoft Access and more. See
 [Connecting through ODBC](docs/odbc.md).
-
-
-[Databricks SQL](docs/databricks.md) connects directly to a SQL warehouse over HTTPS.
 
 ![The welcome screen: paste a connection URL or pick one of the engines, import from DBeaver or TablePlus, or pick a theme](assets/screenshots/welcome.png)
 
