@@ -324,7 +324,7 @@ pub(crate) fn transaction_kept_open(error: &DbError) -> bool {
     error.message.ends_with(TRANSACTION_KEPT_OPEN)
 }
 
-const UNPLACED: &str = "The statement was not sent:";
+pub(crate) const UNPLACED: &str = "The statement was not sent:";
 
 /// An error from putting a bound tab's database and schema back, which is
 /// dbdelve's own call and not the user's statement: no byte of their text is
@@ -1127,6 +1127,12 @@ impl Engine {
     /// refuses it in Read-only instead of offering to run it once.
     pub fn holds_read_only(self) -> bool {
         self.spec().sql.read_only_session != ReadOnlySession::None
+    }
+
+    /// A change to the transaction default cannot change the current
+    /// transaction, and rolling it back would undo the change itself.
+    pub fn read_only_needs_idle_session(self) -> bool {
+        self.spec().sql.read_only_session == ReadOnlySession::DefaultTransaction
     }
 
     /// Whether the agent's read connection is held to reads by the database

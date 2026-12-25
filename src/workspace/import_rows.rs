@@ -768,7 +768,13 @@ impl Workspace {
             .profiles
             .iter()
             .find(|found| found.id == profile)
-            .map(|found| (found.mode, found.confirmed.clone(), found.config.target()))
+            .map(|found| {
+                (
+                    found.effective_mode(),
+                    found.confirmed.clone(),
+                    found.config.target(),
+                )
+            })
         else {
             return;
         };

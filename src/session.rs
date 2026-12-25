@@ -107,6 +107,10 @@ pub(crate) struct Profile {
     /// rather than open unheld, and by the latest hold `set_mode` sent, once
     /// it lands. Cleared while one is on its way or after one failed.
     pub(crate) held: bool,
+    /// The picker and queued runs carry the requested mode. A writer that
+    /// cannot wait on the sessions (including another window reading the
+    /// saved profile) must keep Read-only until every release succeeds.
+    pub(crate) awaiting_write: bool,
     pub(crate) holds: Arc<HoldLine>,
     /// Whether the user's statements on this connection have left a
     /// transaction open (`sql::Leaves`), which a fresh one opened for a
@@ -237,6 +241,8 @@ pub(crate) struct Profile {
 #[derive(Default)]
 pub(crate) struct HoldLine {
     latest: AtomicU64,
+    /// The last completed stamp and whether its SET succeeded.
+    finished: tokio::sync::watch::Sender<(u64, bool)>,
     turn: Mutex<()>,
 }
 
@@ -261,7 +267,35 @@ impl HoldLine {
         if !self.is_latest(stamp) {
             return Ok(false);
         }
-        hold().map(|()| true)
+        let result = hold();
+        self.finished.send_replace((stamp, result.is_ok()));
+        result.map(|()| true)
+    }
+
+    fn confirmed(&self) -> bool {
+        let (stamp, succeeded) = *self.finished.borrow();
+        self.is_latest(stamp) && (stamp == 0 || succeeded)
+    }
+
+    pub(crate) fn failed(&self) -> bool {
+        let (stamp, succeeded) = *self.finished.borrow();
+        stamp != 0 && !succeeded
+    }
+
+    /// A BEGIN issued immediately after choosing a mode must not overtake
+    /// its SET. Wait off the blocking pool that the SET itself needs.
+    /// False after a failure until a new hold succeeds. A fresh connection
+    /// was already held by the driver when it opened.
+    pub(crate) async fn wait_for_hold(&self) -> bool {
+        let stamp = self.latest.load(Ordering::SeqCst);
+        if stamp == 0 {
+            return true;
+        }
+        let mut finished = self.finished.subscribe();
+        finished
+            .wait_for(|(done, _)| *done >= stamp)
+            .await
+            .is_ok_and(|done| done.1)
     }
 }
 
@@ -768,6 +802,41 @@ impl Profile {
         }
     }
 
+    pub(crate) fn effective_mode(&self) -> Mode {
+        if self.awaiting_write {
+            Mode::ReadOnly
+        } else {
+            self.mode
+        }
+    }
+
+    /// A successful primary SET alone cannot release the profile. A lost
+    /// bound session stops counting only once it has been unregistered.
+    pub(crate) fn confirm_write_mode(&mut self) -> bool {
+        if self.awaiting_write
+            && self.connection().is_some()
+            && self.holds.confirmed()
+            && self.bound.values().all(|slot| match slot {
+                BoundSession::Open(session) => session.holds.confirmed(),
+                BoundSession::Opening => true,
+            })
+        {
+            self.awaiting_write = false;
+            return true;
+        }
+        false
+    }
+
+    /// The titlebar shows one mode for the profile, including every
+    /// registered session its tabs can still run on.
+    pub(crate) fn mode_hold_failed(&self) -> bool {
+        self.config.engine().read_only_needs_idle_session()
+            && (self.holds.failed()
+                || self.bound.values().any(
+                    |slot| matches!(slot, BoundSession::Open(session) if session.holds.failed()),
+                ))
+    }
+
     /// Every session open for another database, which a read-only hold has
     /// to reach as well as the profile's own connection. A session still
     /// opening is not here; its landing applies the hold itself.
@@ -805,11 +874,15 @@ impl Profile {
     /// Whether a statement of the user's has left a transaction open on the
     /// profile's own session or on any session open for another database.
     pub(crate) fn any_transaction_open(&self) -> bool {
-        self.in_transaction
-            || self
-                .sessions_to_hold()
-                .iter()
-                .any(|bound| bound.in_transaction())
+        self.in_transaction || self.bound_transaction().is_some()
+    }
+
+    /// A transaction belongs to the session even after its last tab closes.
+    pub(crate) fn bound_transaction(&self) -> Option<&str> {
+        self.bound.iter().find_map(|(database, slot)| match slot {
+            BoundSession::Open(session) if session.in_transaction() => Some(database.as_str()),
+            _ => None,
+        })
     }
 
     /// Whether `session` is still the one registered for `database`. One
@@ -1129,7 +1202,7 @@ impl Profile {
             password_expires: password_command.map(|command| command.expires),
             next_query_id: Some(self.session.next_query_id),
             color: self.color.map(|color| color.slug().to_string()),
-            mode: Some(self.mode.slug().to_string()),
+            mode: Some(self.effective_mode().slug().to_string()),
             include_databases: self.include.databases.clone(),
             include_schemas: self.include.schemas.clone(),
             include_tables: self

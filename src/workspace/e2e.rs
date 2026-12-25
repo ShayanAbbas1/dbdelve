@@ -46886,6 +46886,564 @@ fn the_servers_word_on_the_transaction_outranks_what_was_sent(cx: &mut TestAppCo
     });
 }
 
+#[gpui::test]
+fn postgres_mode_failure_stops_an_approved_write_until_retry(cx: &mut TestAppContext) {
+    use crate::sql::Mode;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_a_writable_t(cx);
+        as_postgres(&workspace, cx);
+        workspace.update(cx, |workspace, cx| workspace.set_mode(Mode::ReadOnly, cx));
+        settle(cx);
+        workspace.update(cx, |workspace, cx| {
+            let tab = workspace.profile().unwrap().session.active;
+            workspace.execute_own("INSERT INTO t VALUES (1)".into(), tab, None, cx);
+            assert!(workspace.profile().unwrap().session.pending_run.is_some());
+            workspace.approve_pending_run(cx);
+            // Before the queued run takes its turn, simulate a release
+            // applied by the server but whose reply was lost.
+            let profile = workspace.profile().unwrap();
+            assert_eq!(profile.mode, Mode::ReadWrite);
+            let stamp = profile.holds.stamp();
+            let result = profile.holds.send(stamp, || {
+                profile.connection().unwrap().set_read_only(false).unwrap();
+                Err(crate::db::DbError {
+                    message: "Lost SET reply".into(),
+                    position: None,
+                })
+            });
+            let (id, generation) = (profile.id.clone(), profile.generation);
+            assert!(profile.holds.failed());
+            workspace.finish_mode_hold(&id, generation, None, stamp, result, cx);
+        });
+        settle(cx);
+        query_tab(&workspace, cx, |tab, _, _| {
+            let QueryState::Failed(error) = &tab.query else {
+                panic!("the approved write should have been stopped");
+            };
+            assert!(crate::db::sent_nothing(error));
+            assert!(error.message.contains("mode could not be confirmed"));
+        });
+        // A refused BEGIN must not leave the profile too busy to retry.
+        workspace.update(cx, |workspace, cx| {
+            let tab = workspace.profile().unwrap().session.active;
+            workspace.execute_own("BEGIN".into(), tab, None, cx);
+        });
+        settle(cx);
+        assert!(!in_transaction(&workspace, cx));
+        workspace.update(cx, |workspace, cx| workspace.set_mode(Mode::ReadWrite, cx));
+        run_in_front(&workspace, cx, "SELECT count(*) FROM t");
+        assert_eq!(answer(&workspace, cx).as_deref(), Some("0"));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn postgres_mode_wait_drops_writes_on_cancel_tab_close_and_reconnect(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_a_writable_t(cx);
+        let sqlite = workspace.read_with(cx, |w, _| w.profile().unwrap().config.clone());
+        as_postgres(&workspace, cx);
+        let park_write = |cx: &mut VisualTestContext| {
+            let (holds, stamp) = workspace.update(cx, |workspace, cx| {
+                let profile = workspace.profile().unwrap();
+                let holds = profile.holds.clone();
+                let stamp = holds.stamp();
+                let tab = profile.session.active;
+                workspace.execute_own("INSERT INTO t VALUES (1)".into(), tab, None, cx);
+                (holds, stamp)
+            });
+            // Poll through to the pending SET without advancing the running
+            // tab's clock. Only this test can release the waiting statement.
+            while cx.executor().tick() {}
+            query_tab(&workspace, cx, |tab, _, _| {
+                assert!(matches!(tab.query, QueryState::Running { .. }));
+            });
+            assert_eq!(rows_in_orders(), 0);
+            move |cx: &mut VisualTestContext| {
+                assert!(holds.send(stamp, || Ok(())).unwrap());
+                settle(cx);
+            }
+        };
+
+        let release = park_write(cx);
+        workspace.update(cx, |workspace, cx| workspace.cancel_front(cx));
+        release(cx);
+        query_tab(&workspace, cx, |tab, _, _| {
+            let QueryState::Failed(error) = &tab.query else {
+                panic!("the cancelled write should have been dropped");
+            };
+            assert_eq!(error.message, crate::db::CANCELLED_UNSENT);
+        });
+        assert_eq!(rows_in_orders(), 0);
+
+        workspace.update_in(cx, |w, window, cx| w.open_query_tab(None, window, cx));
+        let release = park_write(cx);
+        workspace.update_in(cx, |workspace, window, cx| {
+            let Tab::Query(id) = workspace.profile().unwrap().session.active else {
+                panic!("expected a query tab");
+            };
+            workspace.close_buffer(id, window, cx);
+            assert!(workspace.profile().unwrap().session.query_tab(id).is_none());
+        });
+        release(cx);
+        assert_eq!(rows_in_orders(), 0);
+
+        let release = park_write(cx);
+        workspace.update(cx, |workspace, cx| {
+            // Reopen the same file. The retired session still has a live
+            // handle and a late INSERT would be visible to either connection.
+            workspace.profile_mut().unwrap().config = sqlite;
+            workspace.reconnect(0, cx);
+        });
+        release(cx);
+        assert_eq!(rows_in_orders(), 0);
+        run_in_front(&workspace, cx, "SELECT count(*) FROM t");
+        assert_eq!(answer(&workspace, cx).as_deref(), Some("0"));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn postgres_mode_upgrade_keeps_auto_writes_read_only_until_confirmed(cx: &mut TestAppContext) {
+    use crate::{
+        agent::{
+            Status,
+            policy::{PolicyLevel, PolicyRow},
+        },
+        session::{Bound, BoundSession},
+        sql::Mode,
+    };
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_a_writable_t(cx);
+        cx.executor().allow_parking();
+        as_postgres(&workspace, cx);
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_ai_features(true, cx);
+            workspace.open_agent_visibility(0, cx);
+            workspace.confirm_agent_visibility(cx);
+            workspace.set_agent_policy(PolicyRow::ExecuteSqlWrites, PolicyLevel::Auto, cx);
+            workspace.confirm_agent_writes_auto(cx);
+            // Agent writes open a separate session. Point that one at the
+            // same SQLite file as the session standing in for Postgres.
+            workspace.agent.write_runner = Some(|executor, _, id, sql, engine| {
+                let config = ConnectionConfig::Sqlite {
+                    path: store::dbdelve_directory()
+                        .unwrap()
+                        .join("e2e.db")
+                        .display()
+                        .to_string(),
+                    statement_timeout: 0,
+                };
+                super::agent_write::open_for_write(executor, config, id, sql, engine)
+            });
+            workspace.set_mode(Mode::ReadOnly, cx);
+        });
+        settle(cx);
+        let saved_mode = || store::peek_profiles(&[]).unwrap().profiles[0].mode.clone();
+        let insert = |cx: &mut VisualTestContext, expected| {
+            let answers = inject_sql(&workspace, cx, "E2E", "INSERT INTO t VALUES (1)");
+            let reply = answer_of(cx, &answers);
+            assert_eq!(reply.status, expected, "{}", reply.text);
+        };
+        for (rows, fail_bound) in [(0, false), (1, true)] {
+            workspace.update(cx, |workspace, cx| {
+                let other = fail_bound.then(|| {
+                    let profile = workspace.profile_mut().unwrap();
+                    let session = Bound::new(profile.connection().unwrap());
+                    profile
+                        .bound
+                        .insert("other".into(), BoundSession::Open(session.clone()));
+                    session
+                });
+                workspace.set_mode(Mode::ReadWrite, cx);
+                let profile = workspace.profile().unwrap();
+                assert_eq!(profile.mode, Mode::ReadWrite);
+                assert_eq!(workspace.agent_mode(profile), Mode::ReadOnly);
+                assert_eq!(saved_mode().as_deref(), Some("read-only"));
+                let holds = other
+                    .as_ref()
+                    .map_or(profile.holds.as_ref(), |session| &session.holds);
+                let stamp = holds.stamp();
+                let result = holds.send(stamp, || {
+                    Err(crate::db::DbError {
+                        message: "Lost SET reply".into(),
+                        position: None,
+                    })
+                });
+                let (id, generation) = (profile.id.clone(), profile.generation);
+                workspace.finish_mode_hold(&id, generation, other.as_ref(), stamp, result, cx);
+                // A primary query queued before the other replies land
+                // must wait for the whole upgrade, even on a healthy primary.
+                let tab = workspace.profile().unwrap().session.active;
+                workspace.execute_own("INSERT INTO t VALUES (2)".into(), tab, None, cx);
+            });
+            settle(cx);
+            query_tab(&workspace, cx, |tab, _, _| {
+                let QueryState::Failed(error) = &tab.query else {
+                    panic!("a failed release must stop the primary write");
+                };
+                assert!(crate::db::sent_nothing(error));
+                assert!(error.message.contains("mode could not be confirmed"));
+            });
+            workspace.read_with(cx, |workspace, _| {
+                let profile = workspace.profile().unwrap();
+                assert_eq!(profile.holds.failed(), !fail_bound);
+                assert!(profile.mode_hold_failed());
+            });
+            assert_eq!(saved_mode().as_deref(), Some("read-only"));
+            insert(cx, Status::RefusedByGate);
+            assert_eq!(rows_in_orders(), rows);
+            workspace.update(cx, |workspace, cx| workspace.set_mode(Mode::ReadWrite, cx));
+            settle(cx);
+            assert_eq!(saved_mode().as_deref(), Some("read-write"));
+            insert(cx, Status::Executed);
+            assert_eq!(rows_in_orders(), rows + 1);
+            workspace.update(cx, |workspace, cx| {
+                workspace.set_mode(Mode::ReadOnly, cx);
+                assert_eq!(
+                    workspace.agent_mode(workspace.profile().unwrap()),
+                    Mode::ReadOnly
+                );
+                assert_eq!(saved_mode().as_deref(), Some("read-only"));
+            });
+            insert(cx, Status::RefusedByGate);
+            assert_eq!(rows_in_orders(), rows + 1);
+            settle(cx);
+        }
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn postgres_mode_warning_names_the_database_even_after_its_tab_closed(cx: &mut TestAppContext) {
+    use crate::sql::Mode;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = duckdb_with_other_attached(cx);
+        new_query_here(&workspace, cx, Some("other"), None);
+        run_in_front(&workspace, cx, "BEGIN");
+        cx.simulate_keystrokes("secondary-w");
+        settle(cx);
+        as_postgres(&workspace, cx);
+        workspace.update(cx, |workspace, cx| {
+            let profile = workspace.profile().unwrap();
+            assert!(
+                profile
+                    .session
+                    .queries
+                    .iter()
+                    .all(|tab| tab.binding.is_none())
+            );
+            assert!(!profile.in_transaction && profile.any_transaction_open());
+            let before = profile.mode;
+            workspace.set_mode(Mode::ReadOnly, cx);
+            assert_eq!(workspace.profile().unwrap().mode, before);
+        });
+        let notice = shown_notice(&workspace, cx).unwrap_or_default();
+        assert!(
+            notice.contains("other") && notice.contains("query tab"),
+            "{notice}"
+        );
+        assert!(
+            notice.contains("COMMIT") && notice.contains("ROLLBACK"),
+            "{notice}"
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn postgres_mode_changes_wait_for_object_queries_and_counts(cx: &mut TestAppContext) {
+    use crate::{session::RowCount, sql::Mode};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_a_writable_t(cx);
+        open_own_table(&workspace, cx, "t");
+        as_postgres(&workspace, cx);
+        workspace.update(cx, |workspace, cx| {
+            let sent = workspace.held.len();
+            for counting in [false, true] {
+                let profile = workspace.profile_mut().unwrap();
+                let ObjectBody::Relation { query, count, .. } =
+                    &mut profile.session.objects[0].body
+                else {
+                    panic!("expected the table tab");
+                };
+                let started = std::time::Instant::now();
+                if counting {
+                    *query = QueryState::Idle;
+                    *count = RowCount::Counting {
+                        filter: String::new(),
+                        started,
+                        cancel: CancelToken::default(),
+                        cancelling: false,
+                    };
+                } else {
+                    *query = QueryState::Running {
+                        started,
+                        cancelling: None,
+                        cancel: CancelToken::default(),
+                    };
+                }
+                profile.session.notice = None;
+                workspace.set_mode(Mode::ReadOnly, cx);
+                let profile = workspace.profile().unwrap();
+                assert_eq!(profile.mode, Mode::Full);
+                assert!(
+                    profile
+                        .session
+                        .notice
+                        .as_deref()
+                        .unwrap()
+                        .contains("running query")
+                );
+                assert_eq!(workspace.held.len(), sent);
+            }
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn postgres_mode_failures_follow_only_the_originating_session(cx: &mut TestAppContext) {
+    use crate::session::{Bound, BoundSession};
+
+    store::tests::with_home(|| {
+        crate::IGNORE_ENVIRONMENT.set(true);
+        let profiles =
+            sqlite_profile("first", "First", "") + &sqlite_profile("second", "Second", "");
+        let (workspace, cx) = launch_connections(cx, "", "", &profiles);
+        settle(cx);
+        as_postgres(&workspace, cx);
+        workspace.update(cx, |workspace, cx| {
+            let profile = workspace.profile_mut().unwrap();
+            let (id, generation) = (profile.id.clone(), profile.generation);
+            let other = Bound::new(profile.connection().unwrap());
+            profile
+                .bound
+                .insert("other".into(), BoundSession::Open(other.clone()));
+            let stamp = profile.holds.stamp();
+            let bound_stamp = other.holds.stamp();
+            workspace.active = Some(1);
+            workspace.profiles[1].session.notice = Some("unrelated".into());
+            let failed = |message: &str| {
+                Err(crate::db::DbError {
+                    message: message.into(),
+                    position: None,
+                })
+            };
+            workspace.finish_mode_hold(&id, generation, None, stamp, failed("own"), cx);
+            assert_eq!(workspace.profiles[0].session.notice.as_deref(), Some("own"));
+            let failure = other
+                .holds
+                .send(bound_stamp, || failed("bound").map(|_| ()));
+            workspace.finish_mode_hold(&id, generation, Some(&other), bound_stamp, failure, cx);
+            assert!(!workspace.profiles[0].holds.failed());
+            assert!(workspace.profiles[0].mode_hold_failed());
+            assert_eq!(
+                workspace.profiles[0].session.notice.as_deref(),
+                Some("bound")
+            );
+            workspace.profiles[0].bound.clear();
+            assert!(!workspace.profiles[0].mode_hold_failed());
+            workspace.finish_mode_hold(
+                &id,
+                generation,
+                Some(&other),
+                bound_stamp,
+                failed("lost"),
+                cx,
+            );
+            let latest = workspace.profiles[0].holds.stamp();
+            workspace.finish_mode_hold(&id, generation, None, stamp, failed("overtaken"), cx);
+            workspace.finish_mode_hold(&id, generation + 1, None, latest, failed("replaced"), cx);
+            assert_eq!(
+                workspace.profiles[0].session.notice.as_deref(),
+                Some("bound")
+            );
+            assert_eq!(
+                workspace.profiles[1].session.notice.as_deref(),
+                Some("unrelated")
+            );
+            workspace.active = Some(0);
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_postgres_mode_upgrade_waits_for_the_user_to_end_the_transaction(cx: &mut TestAppContext) {
+    use crate::sql::Mode;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_a_writable_t(cx);
+        as_postgres(&workspace, cx);
+        workspace.update(cx, |workspace, cx| workspace.set_mode(Mode::ReadOnly, cx));
+        settle(cx);
+        toggle_auto_commit(cx);
+        assert!(in_transaction(&workspace, cx));
+        workspace.update(cx, |workspace, cx| {
+            let tab = workspace.profile().unwrap().session.active;
+            workspace.execute_own("INSERT INTO t VALUES (1)".into(), tab, None, cx);
+            assert!(workspace.profile().unwrap().session.pending_run.is_some());
+            workspace.approve_pending_run(cx);
+        });
+        settle(cx);
+        workspace.read_with(cx, |workspace, _| {
+            let profile = workspace.profile().unwrap();
+            assert_eq!(profile.mode, Mode::ReadOnly);
+            assert!(profile.session.pending_run.is_none());
+            assert!(profile.in_transaction && !profile.auto_commit);
+            assert!(
+                profile
+                    .session
+                    .notice
+                    .as_deref()
+                    .unwrap()
+                    .contains("Choose Auto")
+            );
+        });
+        run_in_front(&workspace, cx, "SELECT count(*) FROM t");
+        assert_eq!(answer(&workspace, cx).as_deref(), Some("0"));
+        run_in_front(&workspace, cx, "ROLLBACK");
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+#[ignore = "terminates its own test sessions on the compose Postgres"]
+fn live_postgres_mode_failure_recovers_lost_sessions(cx: &mut TestAppContext) {
+    use crate::{session::Binding, sql::Mode};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        cx.executor().allow_parking();
+        settle(cx);
+        // Bind to a second session of the test database. No additional
+        // database or permission to terminate anyone else's backend needed.
+        let database = std::env::var("PGDATABASE").unwrap();
+        workspace.update(cx, |workspace, _| {
+            let profile = workspace.profile_mut().unwrap();
+            let Tab::Query(tab) = profile.session.active else {
+                panic!("expected a query tab");
+            };
+            profile.session.query_tab_mut(tab).unwrap().binding = Some(Binding {
+                database: database.clone(),
+                schema: None,
+            });
+        });
+        run_in_front(&workspace, cx, "SELECT 1");
+
+        // Exercise both loss paths from the same bound tab.
+        for primary in [false, true] {
+            let connection = workspace.read_with(cx, |workspace, _| {
+                let profile = workspace.profile().unwrap();
+                if primary {
+                    profile.connection().unwrap()
+                } else {
+                    profile.connection_to_stop(profile.session.active).unwrap()
+                }
+            });
+            assert!(
+                connection
+                    .query(
+                        "SELECT pg_terminate_backend(pg_backend_pid())",
+                        &CancelToken::default(),
+                        Fetch::default(),
+                    )
+                    .is_err()
+            );
+            workspace.update(cx, |workspace, cx| {
+                workspace.set_mode(
+                    if primary {
+                        Mode::ReadWrite
+                    } else {
+                        Mode::ReadOnly
+                    },
+                    cx,
+                );
+            });
+            settle(cx);
+            workspace.update(cx, |workspace, cx| {
+                let profile = workspace.profile().unwrap();
+                assert!(profile.mode_hold_failed());
+                assert_eq!(profile.holds.failed(), primary);
+                assert_eq!(workspace.agent_mode(profile), Mode::ReadOnly);
+                workspace.execute_own("SELECT 2".into(), profile.session.active, None, cx);
+            });
+            settle(cx);
+            workspace.read_with(cx, |workspace, _| {
+                let profile = workspace.profile().unwrap();
+                assert!(!profile.bound.contains_key(&database));
+                assert_eq!(matches!(profile.state, ProfileState::Failed(_)), primary);
+            });
+            if !primary {
+                run_in_front(&workspace, cx, "SHOW transaction_read_only");
+                assert_eq!(answer(&workspace, cx).as_deref(), Some("on"));
+                assert!(workspace.read_with(cx, |w, _| !w.profile().unwrap().mode_hold_failed()));
+            }
+        }
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn live_postgres_changes_read_only_only_between_transactions(cx: &mut TestAppContext) {
+    use crate::sql::Mode;
+
+    if std::env::var_os("PGHOST").is_none() {
+        return;
+    }
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        cx.executor().allow_parking();
+        settle(cx);
+        let mode = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, _| workspace.profile().unwrap().mode)
+        };
+        let change = |mode, cx: &mut VisualTestContext| {
+            workspace.update(cx, |workspace, cx| workspace.set_mode(mode, cx));
+            settle(cx);
+        };
+
+        // Issue BEGIN in the same turn as the change. A SET that runs
+        // second would leave this transaction writable.
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_mode(Mode::ReadOnly, cx);
+            let tab = workspace.profile().unwrap().session.active;
+            workspace.execute_own("BEGIN".into(), tab, None, cx);
+        });
+        settle(cx);
+        assert!(in_transaction(&workspace, cx));
+        run_in_front(&workspace, cx, "SHOW transaction_read_only");
+        assert_eq!(answer(&workspace, cx).as_deref(), Some("on"));
+        workspace.update(cx, |workspace, cx| {
+            let tab = workspace.profile().unwrap().session.active;
+            workspace.execute_own("SELECT 1/0".into(), tab, None, cx);
+        });
+        settle(cx);
+        assert!(workspace.read_with(cx, |w, _| w.profile().unwrap().transaction_failed()));
+        change(Mode::ReadWrite, cx);
+        assert_eq!(mode(cx), Mode::ReadOnly);
+        run_in_front(&workspace, cx, "ROLLBACK");
+        change(Mode::ReadWrite, cx);
+        run_in_front(&workspace, cx, "SHOW default_transaction_read_only");
+        assert_eq!(answer(&workspace, cx).as_deref(), Some("off"));
+
+        run_in_front(&workspace, cx, "BEGIN");
+        change(Mode::ReadOnly, cx);
+        assert_eq!(mode(cx), Mode::ReadWrite);
+        assert!(in_transaction(&workspace, cx));
+        run_in_front(&workspace, cx, "ROLLBACK");
+        change(Mode::ReadOnly, cx);
+        run_in_front(&workspace, cx, "SHOW default_transaction_read_only");
+        assert_eq!(answer(&workspace, cx).as_deref(), Some("on"));
+        quit(workspace, cx);
+    });
+}
+
 /// Against the Postgres the environment names, as CI's live job sets: a
 /// statement failing inside the transaction leaves it able only to roll
 /// back, and a `COMMIT` sent anyway is said to have rolled it back.

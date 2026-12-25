@@ -2137,6 +2137,29 @@ impl Workspace {
         let id = profile.id.clone();
         let generation = profile.generation;
         let issued_under = profile.mode;
+        let primary = if engine.read_only_needs_idle_session() {
+            profile
+                .connection()
+                .map(|connection| (profile.holds.clone(), connection))
+        } else {
+            None
+        };
+        // A write upgrade belongs to the whole profile. Even a run on
+        // the primary must wait for the other databases' releases.
+        let releases = if profile.awaiting_write {
+            profile
+                .bound
+                .iter()
+                .filter_map(|(database, slot)| match slot {
+                    session::BoundSession::Open(session) => {
+                        Some((database.clone(), session.clone()))
+                    }
+                    session::BoundSession::Opening => None,
+                })
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         let read_only = issued_under == Mode::ReadOnly;
         let alongside = lane.is_some();
         // A tab bound to a database -- a query tab opened with New Query Here,
@@ -2645,6 +2668,7 @@ impl Workspace {
         // When this submission set the transaction state as it went: what
         // Manual's `BEGIN` takes back if a Cancel drops it unsent.
         let mut published = None;
+        let mut opened_here = false;
         // Not a bound tab's: what it leaves is left on the session of its
         // database, which is not the profile's own.
         if !generated
@@ -2694,7 +2718,8 @@ impl Workspace {
             } else {
                 profile.record_sent(&sql, leaves.transaction);
                 if let Some(open) = leaves.transaction {
-                    if open && !profile.in_transaction {
+                    opened_here = open && !profile.in_transaction;
+                    if opened_here {
                         profile.transaction_aborted = false;
                     }
                     profile.in_transaction = open;
@@ -2849,6 +2874,7 @@ impl Workspace {
         let reopened = matches!(routed, Routed::Open { .. }).then(|| sql::classify(engine, &sql));
         // What the status line says of it, once `work` has taken the statement.
         let row_statement = row_sent.as_ref().map(|_| sql.clone());
+        let run_token = cancel.clone();
         let work = move |connection: Connection, bound: Option<Arc<Bound>>| {
             let fetch = Fetch {
                 limit,
@@ -2973,6 +2999,27 @@ impl Workspace {
         };
 
         cx.spawn(async move |workspace, cx| {
+            // The primary hold gates every tab. On failure probe that
+            // connection, even when the statement was for another database.
+            let failed_primary = match primary {
+                Some((holds, connection)) if !holds.wait_for_hold().await => Some(connection),
+                _ => None,
+            };
+            let mut loss_database = bound_db.as_ref();
+            let mut failed_hold = failed_primary.map(|connection| {
+                loss_database = None;
+                (connection, None)
+            });
+            if failed_hold.is_none() {
+                for (database, session) in &releases {
+                    if !session.holds.wait_for_hold().await {
+                        loss_database = Some(database);
+                        failed_hold = Some((session.connection.clone(), Some(session.clone())));
+                        break;
+                    }
+                }
+            }
+            let release_failed = failed_hold.is_some();
             // A bound tab with no session open for its database opens one
             // first, and keeps it where the tree and a Cancel find it before
             // anything is sent on it (`Workspace::keep_session`).
@@ -2981,6 +3028,8 @@ impl Workspace {
                     message,
                     position: None,
                 })
+            } else if let Some(failed) = failed_hold {
+                Ok(failed)
             } else {
                 match opens {
                     None => {
@@ -3038,10 +3087,46 @@ impl Workspace {
                     }
                 }
             };
+            // A lost reply does not say whether SET took effect. Do not
+            // dispatch under an unconfirmed mode, even on a bound session.
+            let mode_failed = release_failed || match &ready {
+                Ok((_, Some(session))) if engine.read_only_needs_idle_session() => {
+                    !session.holds.wait_for_hold().await
+                }
+                _ => false,
+            };
+            // A native Cancel sent while SET was pending cannot stop SQL
+            // the server has not seen. Before dispatch, the same run must
+            // still own its slot on the same generation, with no Cancel.
+            let revoked = engine.read_only_needs_idle_session()
+                && !mode_failed && ready.is_ok()
+                && !matches!(workspace.update(cx, |workspace, _| {
+                    workspace.issued_to(&id, generation)
+                        .filter(|profile| matches!(profile.state, ProfileState::Connected(_)))
+                        .and_then(|profile| profile.session.slot_at(tab, lane.as_ref()))
+                        .is_some_and(|(state, _)| matches!(state,
+                            QueryState::Running { cancel, cancelling: None, .. } if cancel.is(&run_token)
+                        ))
+                }), Ok(true));
+            let ready = if revoked {
+                Err(DbError { message: db::CANCELLED_UNSENT.into(), position: None })
+            } else {
+                ready
+            };
             // Blocks for as long as the server takes, and statements queued
             // behind it on the same session block on its lock, so none of them
             // may hold one of the executor's threads (`spawn_blocking`).
             let (result, lost, read_back, unknown, (applied, written), written_rows, bound) = match ready {
+                Ok((connection, bound)) if mode_failed => {
+                    // is_lost takes the session lock. Keep the identity for
+                    // the same cleanup as a failed statement, but send no SQL.
+                    let lost = spawn_blocking(cx.background_executor(), move || connection.is_lost()).await;
+                    let error = DbError {
+                        message: format!("{} the connection mode could not be confirmed. Choose the mode again or reconnect.", db::UNPLACED),
+                        position: None,
+                    };
+                    (Err(error), lost, None, false, (Vec::new(), 0), Vec::new(), bound)
+                }
                 Ok((connection, bound)) => {
                     let (result, lost, read_back, unknown, applied, written_rows) =
                         spawn_blocking(cx.background_executor(), {
@@ -3076,7 +3161,7 @@ impl Workspace {
                     ?elapsed,
                     "statement ran"
                 ),
-                Err(error) if db::is_cancel(target, error) => {
+                Err(error) if revoked || db::is_cancel(target, error) => {
                     tracing::info!(
                         connection = number,
                         engine = engine_label,
@@ -3108,7 +3193,10 @@ impl Workspace {
             // tab is there to count them.
             let mut unrecorded = recorded
                 .as_ref()
-                .map(|entry| answered(entry, &result, feed.is_some(), started.elapsed(), target));
+                .map(|entry| match &result {
+                    Err(error) if revoked => entry.failed(error, started.elapsed(), true),
+                    _ => answered(entry, &result, feed.is_some(), started.elapsed(), target),
+                });
             // Only the extra grids need a window. The submission still lands
             // when that window has closed and the workspace is still alive.
             let mut result = result;
@@ -3237,7 +3325,7 @@ impl Workspace {
                             // losing it takes that session out, so the next
                             // run opens another, and says nothing of the
                             // connection the profile is on.
-                            match (&bound_db, &bound) {
+                            match (loss_database, &bound) {
                                 (Some(database), Some(bound)) => {
                                     profile.lose_session(database, bound)
                                 }
@@ -3293,7 +3381,11 @@ impl Workspace {
                         let outlived_end = result
                             .as_ref()
                             .is_ok_and(crate::db::transaction_still_open);
-                        if let Some((sent, lone, reopens, sent_at, since)) = &ending
+                        if (mode_failed || revoked) && opened_here && let Some(at) = published {
+                            // Undo only a BEGIN this unsent run marked on
+                            // submission. An existing transaction stays open.
+                            profile.ended_by_server(at);
+                        } else if let Some((sent, lone, reopens, sent_at, since)) = &ending
                             && (lost || !profile.superseded(*sent_at))
                         {
                             commit_rolled_back = error.is_none()
@@ -3384,8 +3476,10 @@ impl Workspace {
                             }
                             // A tab closed mid-run has no slot, but the
                             // connection's row still has to say it failed.
-                            if lost && bound_db.is_none() {
+                            if lost && loss_database.is_none() {
                                 workspace.rebuild_connections(cx);
+                            } else if lost {
+                                workspace.publish_confirmed_mode(&id, generation, cx);
                             }
                             if role_change {
                                 workspace.load_roles(&id, cx);
@@ -3408,8 +3502,8 @@ impl Workspace {
                         let ran = statement.as_deref().unwrap_or_default();
                         // Read before the cost is appended to the message,
                         // which is what the engine's cancel is told by.
-                        let cancel_landed = cancelled
-                            && matches!(&result, Err(error) if db::is_cancel(target, error));
+                        let cancel_landed = revoked || (cancelled
+                            && matches!(&result, Err(error) if db::is_cancel(target, error)));
                         let result = match result {
                             Err(error)
                                 if cancelled
@@ -3999,7 +4093,10 @@ impl Workspace {
                     if let Tab::Object(object) = tab {
                         workspace.sync_key_tree_on(&id, generation, object, cx);
                     }
-                    if lost && bound_db.is_none() {
+                    if lost && loss_database.is_some() {
+                        workspace.publish_confirmed_mode(&id, generation, cx);
+                    }
+                    if lost && loss_database.is_none() {
                         // The connection's row says it failed.
                         workspace.rebuild_connections(cx);
                     }

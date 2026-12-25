@@ -386,6 +386,15 @@ impl Workspace {
         self.agent.access_choice = None;
         self.agent.ai_features_choice = None;
         self.agent.policy_choices.clear();
+        // The read under the lock preceded this write. A confirmed upgrade
+        // must also reach callers that need no further file read.
+        for profile in &self.profiles {
+            if self.agent.mode_choices.contains(&profile.id) {
+                self.agent
+                    .saved_modes
+                    .insert(profile.id.clone(), profile.effective_mode());
+            }
+        }
         self.agent.mode_choices.clear();
         self.csv_export_choice = None;
         Ok(())
@@ -582,6 +591,7 @@ impl Workspace {
             generation: 0,
             state: ProfileState::Idle,
             held: false,
+            awaiting_write: false,
             holds: Arc::default(),
             in_transaction: false,
             autocommit_off: false,
@@ -687,6 +697,7 @@ impl Workspace {
             generation: 0,
             state: ProfileState::Idle,
             held: false,
+            awaiting_write: false,
             holds: Arc::default(),
             in_transaction: false,
             autocommit_off: false,
@@ -1227,7 +1238,7 @@ impl Workspace {
             .as_deref()
             .and_then(|id| self.profiles.iter().find(|profile| profile.id == id))
             .map_or((mode, Vec::new()), |profile| {
-                (profile.mode, profile.confirmed.clone())
+                (profile.effective_mode(), profile.confirmed.clone())
             });
         if let Err(error) = sql::startup_statements(
             config.engine(),
@@ -1440,7 +1451,7 @@ impl Workspace {
             .as_ref()
             .and_then(|id| self.profiles.iter().find(|profile| &profile.id == id))
             .map_or((form.mode, Vec::new()), |profile| {
-                (profile.mode, profile.confirmed.clone())
+                (profile.effective_mode(), profile.confirmed.clone())
             });
         let script = behaviour.startup_script;
         let speaks = config.engine();
@@ -3048,6 +3059,8 @@ impl Workspace {
                         profile.session.notice = Some(unpicked.message.clone());
                     }
                     let reported = result.as_ref().ok().and_then(Reported::of);
+                    // A failed SET on the previous connection cannot gate the new one.
+                    profile.holds = Arc::default();
                     profile.held = result.is_ok();
                     profile.connected_script = ran_script;
                     profile.state = match result {
@@ -3080,6 +3093,7 @@ impl Workspace {
                     if unpicked.is_some() {
                         workspace.remember_profiles(cx);
                     }
+                    workspace.publish_confirmed_mode(&id, generation, cx);
                     workspace.mark_activity(&id, cx);
                     workspace.arm_keep_alive(&id, cx);
                     workspace.arm_idle(&id, cx);
@@ -3304,6 +3318,7 @@ impl Workspace {
             return;
         };
         let (generation, mode) = (profile.generation, profile.mode);
+        let releasing = profile.awaiting_write;
         profile
             .bound
             .insert(database.clone(), BoundSession::Opening);
@@ -3318,11 +3333,11 @@ impl Workspace {
             let database = database.clone();
             move || {
                 let session = connection.on_database(&database)?;
-                // Only Read-only asks the server for anything, as at connect:
-                // a session that fails to take the hold it was promised is
-                // dropped, not handed back looking held.
-                if mode == Mode::ReadOnly {
-                    session.set_read_only(true)?;
+                // A session opened during a release can inherit the old
+                // Read-only setting from the primary. Confirm its own mode
+                // before registering it alongside the sessions being held.
+                if mode == Mode::ReadOnly || releasing {
+                    session.set_read_only(mode == Mode::ReadOnly)?;
                 }
                 Ok::<_, DbError>(session)
             }
@@ -3510,6 +3525,7 @@ impl Workspace {
                         profile
                             .database_catalogs
                             .insert(database, CatalogState::Failed(error.message));
+                        workspace.publish_confirmed_mode(&id, generation, cx);
                         workspace.rebuild_connections(cx);
                     }
                 }

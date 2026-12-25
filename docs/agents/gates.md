@@ -791,6 +791,32 @@ The core of the mode check is in `AGENTS.md`, "Connection modes". The detail:
   served. `Profile::held` is cleared as it goes and set only when the latest
   lands, or when a connect lands, which fails rather than open unheld; until
   then an unreadable statement in Read-only asks even with the opt-in on.
+- **Postgres changes Read-only between transactions.** An aborted transaction
+  rejects `SET default_transaction_read_only`, and rolling back a healthy one
+  would undo it. Refuse a switch into or out of Read-only while any session
+  has a transaction open or a query is in flight. In Manual, choose Auto to
+  finish the transaction without opening the next one. For a transaction
+  on another database, name it from the session registry. A query tab on
+  that database can run `COMMIT` or `ROLLBACK` even after the original tab
+  closes. The toolbar controls the primary session. A refused upgrade
+  stops its queue and leaves any pending edit alone. The next statement
+  waits for the session's hold before taking the connection, so an immediate
+  `BEGIN` cannot race ahead of it. If the primary or target session's
+  hold failed, the statement stays unsent. A lost reply does not establish
+  what the server applied. The titlebar reports an unconfirmed mode for a
+  failure on any open session. A live session needs a mode retry or reconnect.
+  A confirmed loss follows normal query cleanup, so a lost bound session
+  reopens on the next run without disconnecting the profile.
+- **A requested write mode is not yet permission to write.** During a
+  Postgres release, queued SQL waits for the primary and every registered
+  session. Before dispatch, recheck the generation and the running tab's
+  token and cancellation state. A server-side Cancel sent during that wait
+  cannot stop a statement the server has yet to see.
+  The agent opens its own session and another window can read the
+  saved profile, so both use `Profile::effective_mode`, which stays Read-only
+  until all the latest holds succeed. Imports and grant edits use the same
+  ceiling. A downgrade restricts access immediately. A successful retry,
+  reconnect or removal of a lost session can complete an upgrade.
 
 ## Startup script
 
