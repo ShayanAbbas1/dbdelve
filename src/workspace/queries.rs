@@ -24,6 +24,28 @@ pub(crate) const COMMIT_ROLLED_BACK: &str =
     "The transaction had failed, so the server rolled it back: nothing in it was committed.";
 
 impl Workspace {
+    pub(crate) fn query_menu(
+        &mut self,
+        action: &crate::actions::QueryMenu,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::actions::QueryChoice;
+        if !self.owns_query_editor(action.editor) {
+            return;
+        }
+        match action.choice {
+            QueryChoice::Explain(mode) => self.explain_query(&ExplainQuery { mode }, window, cx),
+            QueryChoice::Limit(rows) => self.set_query_limit(&SetQueryLimit { rows }, window, cx),
+        }
+    }
+
+    pub(crate) fn owns_query_editor(&self, editor: gpui::EntityId) -> bool {
+        self.profile()
+            .and_then(|profile| profile.session.active_query_tab())
+            .is_some_and(|tab| tab.editor.entity_id() == editor)
+    }
+
     /// Edits sitting in the visible grid, waiting to be written back. Read off
     /// the grid rather than held anywhere, so nothing can disagree with the
     /// cells about whether there is something to apply.
@@ -56,6 +78,25 @@ impl Workspace {
                     grid.delegate()
                         .active()
                         .is_some_and(|(row, col)| grid.delegate().editable(row, col))
+                })
+        })
+    }
+
+    /// Whether the ring is on a cell holding a staged edit Revert cell can drop,
+    /// read off the grid for the reason [`Workspace::has_editable_cell`] is.
+    pub(crate) fn has_revertible_cell(&self, cx: &App) -> bool {
+        self.profile().is_some_and(|profile| {
+            let tab = profile.session.active;
+            // The gates `revert_cell` holds, so the palette never offers a
+            // command that would do nothing.
+            profile.session.shows_table(cx)
+                && !profile.session.shows_key_tree(tab)
+                && profile.session.may_stage_into(tab)
+                && profile.session.active_results().is_some_and(|results| {
+                    let grid = results.read(cx);
+                    grid.delegate()
+                        .active()
+                        .is_some_and(|(row, col)| grid.delegate().can_revert(row, col))
                 })
         })
     }
@@ -326,6 +367,11 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let target = action.target;
+        if let LimitTarget::Query(editor) = target
+            && !self.owns_query_editor(editor)
+        {
+            return;
+        }
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("Rows"));
         cx.subscribe_in(
             &input,
@@ -382,14 +428,10 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         match target {
-            LimitTarget::Query(id) => {
-                if let Some(tab) = self
-                    .profile_mut()
-                    .and_then(|profile| profile.session.query_tab_mut(id))
-                {
-                    tab.row_limit = Some(rows);
+            LimitTarget::Query(editor) => {
+                if self.owns_query_editor(editor) {
+                    self.set_query_limit(&SetQueryLimit { rows: Some(rows) }, window, cx);
                 }
-                cx.notify();
             }
             LimitTarget::Relation(_) => {
                 self.set_row_limit(&SetRowLimit { rows: Some(rows) }, window, cx)
@@ -510,34 +552,19 @@ impl Workspace {
             }
         };
 
-        // One statement is its own result, so it replaces whatever queue the
-        // tab was showing rather than appending to it. On SQL Server the
-        // submission is a whole batch, which can answer with a set per
-        // statement in it, so it gets a queue carrying nothing but the empty
-        // grids those sets will need -- `advance_queue` drops it again when
-        // only one set arrives.
-        if let Tab::Query(id) = tab {
-            let spare: Vec<_> = (1..sql::expected_sets(self.engine(), &sql))
-                .map(|_| crate::result_grid::new_grid(window, cx))
-                .collect();
-            if let Some(query) = self
+        // A new run replaces the results it was showing. If this submission
+        // returns more than one set, `advance_queue` opens its result picker.
+        if let Tab::Query(id) = tab
+            && let Some(query) = self
                 .profile_mut()
                 .and_then(|profile| profile.session.query_tab_mut(id))
-            {
-                query.queue = (!spare.is_empty()).then(|| Queue {
-                    sql: text.clone(),
-                    remaining: Vec::new(),
-                    done: Vec::new(),
-                    showing: 0,
-                    awaiting: true,
-                    spare,
-                });
-                // With the old queue goes the claim on the snapshots it was
-                // restored from, or the prune would keep files this tab will
-                // never show again and the next relaunch would raise a strip
-                // over one result.
-                query.queued_results = 0;
-            }
+        {
+            query.queue = None;
+            // With the old queue goes the claim on the snapshots it was
+            // restored from, or the prune would keep files this tab will
+            // never show again and the next relaunch would raise a strip
+            // over one result.
+            query.queued_results = 0;
         }
         self.sent_from(tab, start, &sql);
         self.execute_own(sql, tab, None, cx);
@@ -600,21 +627,15 @@ impl Workspace {
         let Some((first, rest)) = statements.split_first() else {
             return;
         };
-        // One grid per result the run can land, less the first, which the tab's
-        // own slot holds. That is one per statement on four engines; on SQL
-        // Server a batch can answer with a set per statement inside it.
-        let spares = statements
-            .iter()
-            .map(|range| sql::expected_sets(engine, &text[range.clone()]))
-            .sum::<usize>()
-            .saturating_sub(1);
+        // Each later statement needs a fresh grid so it cannot overwrite the
+        // previous statement's result. Extra sets use grids of their own.
         let queue = Queue {
             sql: text.clone(),
             remaining: rest.to_vec(),
             done: Vec::new(),
             showing: 0,
             awaiting: true,
-            spare: (0..spares)
+            spare: (0..rest.len())
                 .map(|_| crate::result_grid::new_grid(window, cx))
                 .collect(),
         };
@@ -650,11 +671,6 @@ impl Workspace {
         let Tab::Query(id) = tab else {
             return;
         };
-        let engine = self.engine();
-        let spares = statements
-            .iter()
-            .map(|range| sql::expected_sets(engine, &text[range.clone()]) - 1)
-            .sum::<usize>();
         let done = statements
             .iter()
             .map(|range| Finished {
@@ -663,9 +679,6 @@ impl Workspace {
                 state: QueryState::Idle,
                 grid: crate::result_grid::new_grid(window, cx),
             })
-            .collect();
-        let spare = (0..spares)
-            .map(|_| crate::result_grid::new_grid(window, cx))
             .collect();
         let Some(profile) = self.profile_mut() else {
             return;
@@ -680,7 +693,7 @@ impl Workspace {
             done,
             showing: 0,
             awaiting: false,
-            spare,
+            spare: Vec::new(),
         });
         query.query = QueryState::Running {
             started: std::time::Instant::now(),
@@ -783,18 +796,11 @@ impl Workspace {
     /// A statement run at once with others has landed in its own entry: put
     /// any further sets of its batch beside it, send the next waiting
     /// statement, and once none is out, hand the tab back.
-    fn land_lane(&mut self, tab: Tab, lane: Lane, rest: Vec<QueryResult>, cx: &mut Context<Self>) {
+    fn land_lane(&mut self, tab: Tab, lane: Lane, rest: Vec<Finished>, cx: &mut Context<Self>) {
         let Tab::Query(id) = tab else {
             return;
         };
-        let issued = self
-            .issued_to(&lane.profile, lane.generation)
-            .map(|profile| &*profile);
-        let engine = issued
-            .map(|profile| profile.config.engine())
-            .unwrap_or_default();
-        let (mode, client_keys) = Self::landing_view(issued, tab);
-        let (extra, dropped, out) = {
+        let out = {
             let Some(queue) = self
                 .issued_to(&lane.profile, lane.generation)
                 .and_then(|profile| profile.session.query_tab_mut(id))
@@ -805,25 +811,24 @@ impl Workspace {
             let Some(at) = queue.lane(lane.start) else {
                 return;
             };
-            let (extra, dropped) = queue.land_sets(at + 1, lane.start, rest);
-            let out = queue.done.iter().any(|finished| {
+            queue.land_sets(at + 1, rest);
+            queue.done.iter().any(|finished| {
                 matches!(
                     finished.state,
                     QueryState::Running { .. } | QueryState::Idle
                 )
-            });
-            (extra, dropped, out)
+            })
         };
-        self.show_sets(extra, dropped, engine, mode, client_keys.as_deref(), cx);
         if out {
             self.start_lane(tab, &lane.profile, lane.generation, cx);
             return;
         }
 
-        let Some(query) = self
-            .issued_to(&lane.profile, lane.generation)
-            .and_then(|profile| profile.session.query_tab_mut(id))
-        else {
+        let Some(profile) = self.issued_to(&lane.profile, lane.generation) else {
+            return;
+        };
+        let engine = profile.config.engine();
+        let Some(query) = profile.session.query_tab_mut(id) else {
             return;
         };
         let Some(queue) = &mut query.queue else {
@@ -855,10 +860,8 @@ impl Workspace {
     /// Land the statement that just finished in the queue's history, and send
     /// the next one — or park the decision when it failed with more to run.
     ///
-    /// `rest` is the submission's result sets after the first, which only a
-    /// SQL Server batch ever has. They land as results of their own, so the
-    /// strip reads one chip per result set however many submissions produced
-    /// them.
+    /// `rest` holds the submission's result sets after the first, each with
+    /// its own chip in the strip.
     ///
     /// On the profile the statement was issued to, `profile` on `generation`,
     /// which need not be the one in front by now.
@@ -867,7 +870,7 @@ impl Workspace {
         profile: &str,
         generation: u64,
         tab: Tab,
-        rest: Vec<db::QueryResult>,
+        rest: Vec<Finished>,
         cx: &mut Context<Self>,
     ) {
         let Tab::Query(id) = tab else {
@@ -877,8 +880,7 @@ impl Workspace {
         let engine = issued
             .map(|profile| profile.config.engine())
             .unwrap_or_default();
-        let (mode, client_keys) = Self::landing_view(issued, tab);
-        let (step, extra, dropped) = {
+        let step = {
             let Some(profile) = self.issued_to(profile, generation) else {
                 return;
             };
@@ -895,7 +897,7 @@ impl Workspace {
             let Some(query) = profile.session.query_tab_mut(id) else {
                 return;
             };
-            if query.queue.is_none() {
+            if query.queue.is_none() && rest.is_empty() {
                 return;
             }
             let failed = matches!(query.query, QueryState::Failed(_));
@@ -904,9 +906,14 @@ impl Workspace {
             // Always set for a statement sent from the buffer, which every
             // statement of a queue is.
             let (start, sent) = query.ran_from.clone().unwrap_or_default();
-            let Some(queue) = &mut query.queue else {
-                return;
-            };
+            let queue = query.queue.get_or_insert_with(|| Queue {
+                sql: String::new(),
+                remaining: Vec::new(),
+                done: Vec::new(),
+                showing: 0,
+                awaiting: true,
+                spare: Vec::new(),
+            });
             // Only a statement the queue itself sent is one of its results.
             if !std::mem::take(&mut queue.awaiting) {
                 return;
@@ -916,25 +923,18 @@ impl Workspace {
             {
                 error.message = format!("{}\n\n{note}", error.message.trim_end());
             }
-            // Only follow the result that just landed if the statement in
-            // flight was what the user was watching. Someone reading an
-            // earlier result stays on it.
-            let following = queue.showing >= queue.done.len();
-            queue.done.push(Finished {
-                sql: sent,
-                start,
-                state,
-                grid,
-            });
-
-            let (extra, dropped) = queue.land_sets(queue.done.len(), start, rest);
-            if following {
-                queue.showing = queue.done.len() - 1;
-            }
-            (next_step(failed, &queue.remaining), extra, dropped)
+            queue.land_statement(
+                Finished {
+                    sql: sent,
+                    start,
+                    state,
+                    grid,
+                },
+                rest,
+            );
+            next_step(failed, &queue.remaining)
         };
 
-        self.show_sets(extra, dropped, engine, mode, client_keys.as_deref(), cx);
         // The next statement is sent and gated through the profile in front,
         // whose tab ids count from zero like every other's.
         let in_front = self
@@ -973,57 +973,6 @@ impl Workspace {
                 }
                 cx.notify();
             }
-        }
-    }
-
-    /// The mode and in-memory sort a queue's result lands under, read before
-    /// the session is borrowed, for the reason the completion handler reads
-    /// them before `slot`.
-    fn landing_view(profile: Option<&Profile>, tab: Tab) -> (Mode, Option<Vec<SortKey>>) {
-        let mode = profile.map(|profile| profile.mode).unwrap_or_default();
-        let client_keys = profile
-            .and_then(|profile| profile.session.sorting(tab))
-            .and_then(Sorting::client_keys)
-            .map(<[SortKey]>::to_vec);
-        (mode, client_keys)
-    }
-
-    /// Fill the grids `Queue::land_sets` took for a batch's further sets, and say
-    /// how many found none.
-    fn show_sets(
-        &mut self,
-        extra: Vec<(Entity<TableState<ResultGrid>>, QueryResult)>,
-        dropped: usize,
-        engine: Engine,
-        mode: Mode,
-        client_keys: Option<&[SortKey]>,
-        cx: &mut Context<Self>,
-    ) {
-        for (grid, set) in extra {
-            // The server's sort is not carried over -- a header click reads
-            // the statement in the buffer, and this set is not the one the
-            // buffer names -- but the view's in-memory keys are, and there is
-            // no layout to carry. A multi-set batch is uneditable, so there is
-            // no target.
-            grid.update(cx, |table, cx| {
-                *table.delegate_mut() = ResultGrid::new(set, mode)
-                    .with_engine(engine)
-                    .with_client_sort(client_keys);
-                table.refresh(cx);
-            });
-        }
-        if dropped > 0 {
-            let (sets, them) = match dropped {
-                1 => ("set", "it is"),
-                _ => ("sets", "they are"),
-            };
-            self.note(
-                format!(
-                    "The batch returned {dropped} more result {sets} than there were grids \
-                     reserved for it, and {them} not shown."
-                ),
-                cx,
-            );
         }
     }
 
@@ -1483,13 +1432,24 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(tab) = self.create_query_tab(binding, String::new(), window, cx) {
+            self.activate_tab(tab, window, cx);
+        }
+    }
+
+    /// A split must know both tabs before activation, which can wait for a Row save.
+    pub(super) fn create_query_tab(
+        &mut self,
+        binding: Option<Binding>,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Tab> {
         if let Err(message) = self.persist_buffer(cx) {
             self.note(message, cx);
-            return;
+            return None;
         }
-        let Some(profile) = self.profile_mut() else {
-            return;
-        };
+        let profile = self.profile_mut()?;
         let id = profile.session.next_query_id;
         profile.session.next_query_id += 1;
         profile.session.notice = None;
@@ -1498,7 +1458,7 @@ impl Workspace {
         let mut tab = QueryTab::new(
             &profile_id,
             id,
-            String::new(),
+            text,
             None,
             self.engine(),
             Sorting::new(self.settings.client_sort),
@@ -1507,9 +1467,7 @@ impl Workspace {
             cx,
         );
         tab.binding = binding;
-        let Some(profile) = self.profile_mut() else {
-            return;
-        };
+        let profile = self.profile_mut()?;
         profile.session.queries.push(tab);
         // Placed at the end of the strip rather than left for `strip_order`'s
         // default, which groups every untitled buffer ahead of the file tabs
@@ -1519,7 +1477,7 @@ impl Workspace {
         // its database's; the upgrade is a provider per (profile, database)
         // catalog.
         self.install_completions(&profile_id, cx);
-        self.activate_tab(Tab::Query(id), window, cx);
+        Some(Tab::Query(id))
     }
 
     /// Close a query tab, and its scratch file with it: an untitled buffer is
@@ -2179,6 +2137,29 @@ impl Workspace {
         let id = profile.id.clone();
         let generation = profile.generation;
         let issued_under = profile.mode;
+        let primary = if engine.read_only_needs_idle_session() {
+            profile
+                .connection()
+                .map(|connection| (profile.holds.clone(), connection))
+        } else {
+            None
+        };
+        // A write upgrade belongs to the whole profile. Even a run on
+        // the primary must wait for the other databases' releases.
+        let releases = if profile.awaiting_write {
+            profile
+                .bound
+                .iter()
+                .filter_map(|(database, slot)| match slot {
+                    session::BoundSession::Open(session) => {
+                        Some((database.clone(), session.clone()))
+                    }
+                    session::BoundSession::Opening => None,
+                })
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         let read_only = issued_under == Mode::ReadOnly;
         let alongside = lane.is_some();
         // A tab bound to a database -- a query tab opened with New Query Here,
@@ -2606,10 +2587,12 @@ impl Workspace {
         // generated in. A buffer's statement is read as typed.
         let keys = match tab {
             Tab::Object(object) => {
-                let before_paging = (engine.spec().sql.paging
-                    == crate::db::Paging::LimitOffsetByKey)
-                    .then(|| self.statement_before_paging(object, &sql))
-                    .flatten();
+                let before_paging = matches!(
+                    engine.spec().sql.paging,
+                    crate::db::Paging::LimitOffsetByKey | crate::db::Paging::OffsetFetchByKey
+                )
+                .then(|| self.statement_before_paging(object, &sql))
+                .flatten();
                 sql::order_by(engine, &before_paging.unwrap_or_else(|| sql::unpaged(&sql)))
             }
             Tab::Query(_) => sql::order_by(engine, &sql),
@@ -2685,6 +2668,7 @@ impl Workspace {
         // When this submission set the transaction state as it went: what
         // Manual's `BEGIN` takes back if a Cancel drops it unsent.
         let mut published = None;
+        let mut opened_here = false;
         // Not a bound tab's: what it leaves is left on the session of its
         // database, which is not the profile's own.
         if !generated
@@ -2734,7 +2718,8 @@ impl Workspace {
             } else {
                 profile.record_sent(&sql, leaves.transaction);
                 if let Some(open) = leaves.transaction {
-                    if open && !profile.in_transaction {
+                    opened_here = open && !profile.in_transaction;
+                    if opened_here {
                         profile.transaction_aborted = false;
                     }
                     profile.in_transaction = open;
@@ -2889,6 +2874,7 @@ impl Workspace {
         let reopened = matches!(routed, Routed::Open { .. }).then(|| sql::classify(engine, &sql));
         // What the status line says of it, once `work` has taken the statement.
         let row_statement = row_sent.as_ref().map(|_| sql.clone());
+        let run_token = cancel.clone();
         let work = move |connection: Connection, bound: Option<Arc<Bound>>| {
             let fetch = Fetch {
                 limit,
@@ -2993,7 +2979,9 @@ impl Workspace {
             // behind another tab's long statement.
             let failed = result.is_err() || matches!(read_back, Some(Err(_)));
             let apart = role_change && generated && verification.is_none() && binding.is_none();
-            let lost = !alongside && !apart && failed && connection.is_lost();
+            // A lane that could not open its own connection can retire
+            // this one. Check its local flag, without probing over the wire.
+            let lost = !apart && connection.lost_after_query(failed, alongside);
             (
                 result,
                 lost,
@@ -3011,6 +2999,27 @@ impl Workspace {
         };
 
         cx.spawn(async move |workspace, cx| {
+            // The primary hold gates every tab. On failure probe that
+            // connection, even when the statement was for another database.
+            let failed_primary = match primary {
+                Some((holds, connection)) if !holds.wait_for_hold().await => Some(connection),
+                _ => None,
+            };
+            let mut loss_database = bound_db.as_ref();
+            let mut failed_hold = failed_primary.map(|connection| {
+                loss_database = None;
+                (connection, None)
+            });
+            if failed_hold.is_none() {
+                for (database, session) in &releases {
+                    if !session.holds.wait_for_hold().await {
+                        loss_database = Some(database);
+                        failed_hold = Some((session.connection.clone(), Some(session.clone())));
+                        break;
+                    }
+                }
+            }
+            let release_failed = failed_hold.is_some();
             // A bound tab with no session open for its database opens one
             // first, and keeps it where the tree and a Cancel find it before
             // anything is sent on it (`Workspace::keep_session`).
@@ -3019,6 +3028,8 @@ impl Workspace {
                     message,
                     position: None,
                 })
+            } else if let Some(failed) = failed_hold {
+                Ok(failed)
             } else {
                 match opens {
                     None => {
@@ -3076,10 +3087,46 @@ impl Workspace {
                     }
                 }
             };
+            // A lost reply does not say whether SET took effect. Do not
+            // dispatch under an unconfirmed mode, even on a bound session.
+            let mode_failed = release_failed || match &ready {
+                Ok((_, Some(session))) if engine.read_only_needs_idle_session() => {
+                    !session.holds.wait_for_hold().await
+                }
+                _ => false,
+            };
+            // A native Cancel sent while SET was pending cannot stop SQL
+            // the server has not seen. Before dispatch, the same run must
+            // still own its slot on the same generation, with no Cancel.
+            let revoked = engine.read_only_needs_idle_session()
+                && !mode_failed && ready.is_ok()
+                && !matches!(workspace.update(cx, |workspace, _| {
+                    workspace.issued_to(&id, generation)
+                        .filter(|profile| matches!(profile.state, ProfileState::Connected(_)))
+                        .and_then(|profile| profile.session.slot_at(tab, lane.as_ref()))
+                        .is_some_and(|(state, _)| matches!(state,
+                            QueryState::Running { cancel, cancelling: None, .. } if cancel.is(&run_token)
+                        ))
+                }), Ok(true));
+            let ready = if revoked {
+                Err(DbError { message: db::CANCELLED_UNSENT.into(), position: None })
+            } else {
+                ready
+            };
             // Blocks for as long as the server takes, and statements queued
             // behind it on the same session block on its lock, so none of them
             // may hold one of the executor's threads (`spawn_blocking`).
             let (result, lost, read_back, unknown, (applied, written), written_rows, bound) = match ready {
+                Ok((connection, bound)) if mode_failed => {
+                    // is_lost takes the session lock. Keep the identity for
+                    // the same cleanup as a failed statement, but send no SQL.
+                    let lost = spawn_blocking(cx.background_executor(), move || connection.is_lost()).await;
+                    let error = DbError {
+                        message: format!("{} the connection mode could not be confirmed. Choose the mode again or reconnect.", db::UNPLACED),
+                        position: None,
+                    };
+                    (Err(error), lost, None, false, (Vec::new(), 0), Vec::new(), bound)
+                }
                 Ok((connection, bound)) => {
                     let (result, lost, read_back, unknown, applied, written_rows) =
                         spawn_blocking(cx.background_executor(), {
@@ -3114,7 +3161,7 @@ impl Workspace {
                     ?elapsed,
                     "statement ran"
                 ),
-                Err(error) if db::is_cancel(target, error) => {
+                Err(error) if revoked || db::is_cancel(target, error) => {
                     tracing::info!(
                         connection = number,
                         engine = engine_label,
@@ -3146,7 +3193,25 @@ impl Workspace {
             // tab is there to count them.
             let mut unrecorded = recorded
                 .as_ref()
-                .map(|entry| answered(entry, &result, feed.is_some(), started.elapsed(), target));
+                .map(|entry| match &result {
+                    Err(error) if revoked => entry.failed(error, started.elapsed(), true),
+                    _ => answered(entry, &result, feed.is_some(), started.elapsed(), target),
+                });
+            // Only the extra grids need a window. The submission still lands
+            // when that window has closed and the workspace is still alive.
+            let mut result = result;
+            let extra_count = result.as_mut().map_or(0, QueryResult::limit_result_grids);
+            let extra_grids: Vec<_> = if extra_count == 0 {
+                Vec::new()
+            } else {
+                workspace
+                    .update_in(cx, |_, window, cx| {
+                        (0..extra_count)
+                            .map(|_| crate::result_grid::new_grid(window, cx))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
             workspace
                 .update(cx, |workspace, cx| {
                     // A landing for a profile since reconnected is not use of
@@ -3244,6 +3309,15 @@ impl Workspace {
                             .and_then(Sorting::client_keys)
                             .filter(|_| typed.is_none())
                             .map(<[SortKey]>::to_vec);
+                        let start = match (lane.as_ref(), tab) {
+                            (Some(lane), _) => lane.start,
+                            (None, Tab::Query(id)) => profile
+                                .session
+                                .query_tab(id)
+                                .and_then(|query| query.ran_from.as_ref())
+                                .map_or(0, |(start, _)| *start),
+                            _ => 0,
+                        };
                         // Before `slot`: a tab closed mid-run still ran on the
                         // session that died.
                         if lost {
@@ -3251,7 +3325,7 @@ impl Workspace {
                             // losing it takes that session out, so the next
                             // run opens another, and says nothing of the
                             // connection the profile is on.
-                            match (&bound_db, &bound) {
+                            match (loss_database, &bound) {
                                 (Some(database), Some(bound)) => {
                                     profile.lose_session(database, bound)
                                 }
@@ -3262,6 +3336,11 @@ impl Workspace {
                                 // hold a transaction's locks.
                                 (None, _) => {
                                     profile.drop_sessions();
+                                    if alongside {
+                                        // The lane fell back to this session. Any
+                                        // pending transaction went with it.
+                                        profile.ended_by_server(profile.transaction_sends());
+                                    }
                                     profile.state = ProfileState::Failed(format!(
                                         "Connection to {} was lost.",
                                         profile.config.endpoint()
@@ -3302,7 +3381,11 @@ impl Workspace {
                         let outlived_end = result
                             .as_ref()
                             .is_ok_and(crate::db::transaction_still_open);
-                        if let Some((sent, lone, reopens, sent_at, since)) = &ending
+                        if (mode_failed || revoked) && opened_here && let Some(at) = published {
+                            // Undo only a BEGIN this unsent run marked on
+                            // submission. An existing transaction stays open.
+                            profile.ended_by_server(at);
+                        } else if let Some((sent, lone, reopens, sent_at, since)) = &ending
                             && (lost || !profile.superseded(*sent_at))
                         {
                             commit_rolled_back = error.is_none()
@@ -3393,8 +3476,10 @@ impl Workspace {
                             }
                             // A tab closed mid-run has no slot, but the
                             // connection's row still has to say it failed.
-                            if lost && bound_db.is_none() {
+                            if lost && loss_database.is_none() {
                                 workspace.rebuild_connections(cx);
+                            } else if lost {
+                                workspace.publish_confirmed_mode(&id, generation, cx);
                             }
                             if role_change {
                                 workspace.load_roles(&id, cx);
@@ -3417,8 +3502,8 @@ impl Workspace {
                         let ran = statement.as_deref().unwrap_or_default();
                         // Read before the cost is appended to the message,
                         // which is what the engine's cancel is told by.
-                        let cancel_landed = cancelled
-                            && matches!(&result, Err(error) if db::is_cancel(target, error));
+                        let cancel_landed = revoked || (cancelled
+                            && matches!(&result, Err(error) if db::is_cancel(target, error)));
                         let result = match result {
                             Err(error)
                                 if cancelled
@@ -3626,7 +3711,33 @@ impl Workspace {
                                 // the sets behind the first become results of
                                 // their own and have no business inside this
                                 // one's snapshot.
-                                let rest = std::mem::take(&mut result.rest);
+                                result.keep_sets_with_grids(extra_grids.len());
+                                let rest = std::mem::take(&mut result.rest)
+                                    .into_iter()
+                                    .zip(extra_grids)
+                                    .enumerate()
+                                    .map(|(index, (set, grid))| {
+                                        let state = QueryState::Complete {
+                                            rows: set.total_rows(),
+                                            bytes: set.bytes,
+                                            elapsed: set.elapsed,
+                                            rows_affected: set.rows_affected,
+                                            messages: Vec::new(),
+                                        };
+                                        grid.update(cx, |table, cx| {
+                                            *table.delegate_mut() = ResultGrid::new(set, mode)
+                                                .with_engine(engine)
+                                                .with_client_sort(client_keys.as_deref());
+                                            table.refresh(cx);
+                                        });
+                                        Finished {
+                                            sql: format!("Result {}", index + 2),
+                                            start,
+                                            state,
+                                            grid,
+                                        }
+                                    })
+                                    .collect();
                                 let notice = result.notice.take();
                                 // An `INSERT … RETURNING` grid traces to its
                                 // table like any select, but applying an edit
@@ -3785,6 +3896,14 @@ impl Workspace {
                                 let landed = recorded.as_ref().map(|entry| {
                                     entry.failed(&error, started.elapsed(), cancel_landed)
                                 });
+                                // History keeps the original failure. Only the editor
+                                // needs this note; agents and imports report their own.
+                                if !generated && explain.is_none()
+                                    && let Some(warning) = target.editor_write_warning(&error, ran)
+                                {
+                                    error.message.push_str("\n\n");
+                                    error.message.push_str(warning);
+                                }
                                 // Into the user's statement, not the prefix
                                 // dbdelve put in front of it, which is on no
                                 // screen to count from.
@@ -3974,7 +4093,10 @@ impl Workspace {
                     if let Tab::Object(object) = tab {
                         workspace.sync_key_tree_on(&id, generation, object, cx);
                     }
-                    if lost && bound_db.is_none() {
+                    if lost && loss_database.is_some() {
+                        workspace.publish_confirmed_mode(&id, generation, cx);
+                    }
+                    if lost && loss_database.is_none() {
                         // The connection's row says it failed.
                         workspace.rebuild_connections(cx);
                     }

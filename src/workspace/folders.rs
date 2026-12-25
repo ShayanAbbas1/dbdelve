@@ -20,13 +20,14 @@ pub(crate) struct DragShortcut {
 /// The row's name, following the pointer. Static: anything that moves on its
 /// own is the redraw hazard in `AGENTS.md`.
 pub(crate) struct DragLabel {
+    pub(crate) strip: Option<std::ops::Range<gpui::Pixels>>,
     pub(crate) label: gpui::SharedString,
     /// Where the pointer took hold of the row, from its corner.
     pub(crate) grab: gpui::Point<gpui::Pixels>,
 }
 
 impl Render for DragLabel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = *theme(cx);
         // gpui draws a preview where the row's corner would be, so one taken
         // from the far side of a wide row starts off the window's left edge.
@@ -46,7 +47,13 @@ impl Render for DragLabel {
         div()
             .pl(self.grab.x + px(layout::SPACE_MD))
             .pt(self.grab.y + px(layout::SPACE_MD))
-            .child(label)
+            .children(
+                (!self
+                    .strip
+                    .as_ref()
+                    .is_some_and(|band| band.contains(&window.mouse_position().y)))
+                .then_some(label),
+            )
     }
 }
 

@@ -242,7 +242,7 @@ passes first. It admits exactly five shapes:
   `X'00' 'aa'` as one literal, with no comment anywhere in the batch (the
   grammar reads MySQL's `#` as an operator, so a `#` counts). No number, column, function call,
   concatenation or subquery is a value DBDelve sets. The predicate is not
-  read on this arm (ClickHouse's, which names rows by every value, is);
+  read on this arm except on ClickHouse and Databricks, which match every value;
   the bytes literal is admitted only as a set value, never in a key, a
   `DELETE` or an `INSERT`. Postgres's is an escape string so that
   `standard_conforming_strings` cannot change what it means, MySQL's is
@@ -265,7 +265,11 @@ passes first. It admits exactly five shapes:
   (never `IS NOT NULL`) on Postgres, MySQL, MariaDB, SQLite, DuckDB and SQL
   Server (`SqlSpec::null_terms`); ClickHouse, whose drafts are not verified,
   also admits `toString(col) = '…'` (the only function call admitted, over a
-  bare column) under `SqlSpec::row_terms`. The `IS NULL` term is read through
+  bare column) under `SqlSpec::row_terms`. Databricks requires every
+  `UPDATE` and `DELETE` to end in `AND (SELECT COUNT(*) FROM <t> WHERE <p>) = 1`
+  (`SqlSpec::counted_match`). The outer predicate permits only equalities and
+  `IS NULL`. The right branch of the outermost AND must count the exact table
+  and predicate from the tree (`sql::write_columns`). The `IS NULL` term is read through
   the spoken engine's spec, so a plugin that speaks one of those dialects is
   admitted it too (`generated_writes`); its driver holds each statement to
   exactly one row or saves nothing;
@@ -373,13 +377,15 @@ A cell is editable only when DBDelve can name its row by primary key; when
 it cannot, the grid stays read-only and says why, and never guesses at a
 predicate.
 
-The one exception is a table with no primary key: a row is named by all of its
+The one exception is a table with no enforced primary key: a row is named by all of its
 values as read, a NULL as `IS NULL`, and a write runs only when exactly one row
 matches. Only a plain read of that one table (`sql::table_read`) is edited so:
 a self-join's columns each name the table, but not which row of it. On the six verified engines the re-read must return one row and the
 write must count one, inside the apply's transaction
 (`sql::draft_deletes_match` holds a `DELETE` to every column of the grid's
-key, as a set). On ClickHouse, before each `UPDATE`, `DELETE` or `ALTER` write,
+key, as a set). Databricks counts matches within the write to keep the
+count and change in one Delta snapshot. It stops the batch unless the
+warehouse confirms one affected row. On ClickHouse, before each `UPDATE`, `DELETE` or `ALTER` write,
 an exactly-one-row `COUNT(*)` with the identical predicate (`sql::row_guard`)
 must return one. An update on a table lacking the block columns is spelled
 `ALTER TABLE <t> UPDATE <assignments> WHERE <predicate> SETTINGS
@@ -588,6 +594,12 @@ are matched anywhere after the name, so a key or value spelled like one is named
 an expiry too, which is the safe direction. Only the agent path reads either:
 the human path rates all of these as writes.
 
+**Databricks SQL has no persistent session.** The agent gate refuses
+credential lookups (`SqlSpec::disclosure_functions`) and asks before
+external reads such as `read_files` and paths quoted with backticks.
+The human and agent gates both require more than Read-only for
+`http_request` and reflective Java calls.
+
 **Egress is its own list.** `SqlSpec::egress_functions` names the functions that
 read a file, a URL, a program or another server, or run text that may
 (`pg_read_file`, MySQL's `load_file`, DuckDB's `read_csv` and `read_xlsx`,
@@ -779,6 +791,32 @@ The core of the mode check is in `AGENTS.md`, "Connection modes". The detail:
   served. `Profile::held` is cleared as it goes and set only when the latest
   lands, or when a connect lands, which fails rather than open unheld; until
   then an unreadable statement in Read-only asks even with the opt-in on.
+- **Postgres changes Read-only between transactions.** An aborted transaction
+  rejects `SET default_transaction_read_only`, and rolling back a healthy one
+  would undo it. Refuse a switch into or out of Read-only while any session
+  has a transaction open or a query is in flight. In Manual, choose Auto to
+  finish the transaction without opening the next one. For a transaction
+  on another database, name it from the session registry. A query tab on
+  that database can run `COMMIT` or `ROLLBACK` even after the original tab
+  closes. The toolbar controls the primary session. A refused upgrade
+  stops its queue and leaves any pending edit alone. The next statement
+  waits for the session's hold before taking the connection, so an immediate
+  `BEGIN` cannot race ahead of it. If the primary or target session's
+  hold failed, the statement stays unsent. A lost reply does not establish
+  what the server applied. The titlebar reports an unconfirmed mode for a
+  failure on any open session. A live session needs a mode retry or reconnect.
+  A confirmed loss follows normal query cleanup, so a lost bound session
+  reopens on the next run without disconnecting the profile.
+- **A requested write mode is not yet permission to write.** During a
+  Postgres release, queued SQL waits for the primary and every registered
+  session. Before dispatch, recheck the generation and the running tab's
+  token and cancellation state. A server-side Cancel sent during that wait
+  cannot stop a statement the server has yet to see.
+  The agent opens its own session and another window can read the
+  saved profile, so both use `Profile::effective_mode`, which stays Read-only
+  until all the latest holds succeed. Imports and grant edits use the same
+  ceiling. A downgrade restricts access immediately. A successful retry,
+  reconnect or removal of a lost session can complete an upgrade.
 
 ## Startup script
 

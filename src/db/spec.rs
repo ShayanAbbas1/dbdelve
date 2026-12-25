@@ -8,7 +8,7 @@
 
 use super::{
     Builtin, ColumnDefinition, Fields, Property, RelationKind, Syntax, builtins, clickhouse,
-    duckdb, mongo, mssql, mysql, postgres, redis,
+    duckdb, mongo, mssql, mysql, oracle, postgres, redis,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -114,6 +114,10 @@ impl EngineSpec {
             true => value.replace('\\', r"\\"),
             false => value.to_string(),
         };
+        // Protect literal backslashes above before introducing an escape.
+        if self.sql.unicode_apostrophe {
+            return format!("'{}'", value.replace('\'', r"\u0027"));
+        }
         let national = if self.sql.national_strings { "N" } else { "" };
         format!("{national}'{}'", value.replace('\'', "''"))
     }
@@ -444,6 +448,8 @@ pub struct SqlSpec {
     /// because `standard_conforming_strings` is on by default, and SQLite has
     /// no such notion at all.
     pub backslash_escapes: bool,
+    /// Spark concatenates adjacent literals, losing a doubled apostrophe.
+    pub unicode_apostrophe: bool,
     /// Whether a backslash inside a quoted identifier escapes the character
     /// after it, so a literal one has to survive as two.
     pub identifier_backslash_escapes: bool,
@@ -475,6 +481,9 @@ pub struct SqlSpec {
     /// One submission is already one transaction, so a generated batch
     /// needs no brackets.
     pub implicit_transaction: bool,
+    /// DML and locking reads start a transaction that outlives the statement.
+    /// A DDL statement commits it and the driver does not autocommit writes.
+    pub manual_dml: bool,
     pub skip_duplicates: SkipDuplicates,
     /// The markers the structure queries write into a column's default for
     /// one the server fills itself.
@@ -522,6 +531,9 @@ pub struct SqlSpec {
     /// (Phase 1 D-05), and DBDelve's own CSV, Excel, Parquet and JSON opens
     /// and a user's own read of a file are reads and stay so.
     pub egress_functions: &'static [&'static str],
+    /// Functions that expose a credential or enumerate stored secrets. An
+    /// agent cannot request these, even with an otherwise approved read.
+    pub disclosure_functions: &'static [&'static str],
     /// The engine's built-in functions that change nothing: one name per line
     /// under `#` comment lines, from a file in `src/db/functions/`, matched
     /// against a bare, unquoted call name. On the agent path a call to a name
@@ -553,6 +565,8 @@ pub struct SqlSpec {
     /// Whether the write gate reads the terms a row named by every value
     /// carries: `toString(c) = '…'` and `c IS NULL`.
     pub row_terms: bool,
+    /// Require a scalar count of the identical predicate inside each write.
+    pub counted_match: bool,
     /// How a grid edit writes bytes, `None` where it writes none.
     pub binary_literal: Option<BinaryLiteral>,
     /// Whether the write gate reads `c IS NULL` beside equalities in a one-row
@@ -579,6 +593,7 @@ impl SqlSpec {
     pub const ANSI: Self = Self {
         identifier_quote: IdentifierQuote::Double,
         backslash_escapes: false,
+        unicode_apostrophe: false,
         identifier_backslash_escapes: false,
         identifier_folds_upper: false,
         break_text: BreakText::Unspelled,
@@ -594,6 +609,7 @@ impl SqlSpec {
         count_all: CountAll::Count,
         transaction: Transaction::Begin,
         implicit_transaction: false,
+        manual_dml: false,
         skip_duplicates: SkipDuplicates::None,
         generated_defaults: &[],
         identity_defaults: &[],
@@ -614,6 +630,7 @@ impl SqlSpec {
         stateless_requests: false,
         denied_functions: &[],
         egress_functions: &[],
+        disclosure_functions: &[],
         // Empty is the fail-safe default: an engine that sets nothing asks for
         // every call.
         builtin_functions: "",
@@ -622,6 +639,7 @@ impl SqlSpec {
         plain_settings: &[],
         transactions: true,
         row_terms: false,
+        counted_match: false,
         binary_literal: None,
         null_terms: false,
         drafts: false,
@@ -747,12 +765,19 @@ pub enum Paging {
     /// not stable without an `ORDER BY` (parallel reads, background merges), so
     /// the relation's key orders it and the first page waits for the structure.
     LimitOffsetByKey,
+    /// The standard's `OFFSET … ROWS FETCH …`, ordered by the relation's key
+    /// alone. Oracle has no `LIMIT`, and the `(SELECT NULL)` that pads
+    /// `OffsetFetch` needs a `FROM` there before 23, so a keyless page is left
+    /// unordered rather than padded.
+    OffsetFetchByKey,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SelectTop {
     Limit,
     Top,
+    /// `FETCH FIRST n ROWS ONLY`, which Oracle has in place of `LIMIT`.
+    FetchFirst,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -880,6 +905,7 @@ pub enum ParserDialect {
     Sqlite,
     DuckDb,
     Snowflake,
+    Databricks,
     MsSql,
     ClickHouse,
 }
@@ -1014,6 +1040,9 @@ pub struct Abilities {
     pub imports: bool,
     pub assigns_default: bool,
     pub copies_ddl: bool,
+    /// The catalog holds a routine's body alone, and its whole statement is a
+    /// read of its own ([`Connection::routine_ddl`](super::Connection::routine_ddl)).
+    pub reads_routine_ddl: bool,
     /// Whether a schema exports as one file of its DDL and rows, and how. `None`
     /// where the DDL does not run back as written.
     pub exports_schema: Option<SchemaExport>,
@@ -1032,7 +1061,7 @@ pub struct Abilities {
     pub exact_row_estimates: bool,
     pub schema_switch_waits_for_transaction: bool,
     /// The catalog declares foreign keys that
-    /// [`Connection::schema_graph`](super::Connection::schema_graph) reads.
+    /// [`Connection::schema_graph_with`](super::Connection::schema_graph_with) reads.
     pub draws_diagrams: bool,
     /// The server's logins, roles and grants can be read and changed through
     /// [`Connection::roles`](super::Connection::roles) and the statements
@@ -1055,6 +1084,7 @@ impl Abilities {
         imports: false,
         assigns_default: false,
         copies_ddl: false,
+        reads_routine_ddl: false,
         exports_schema: None,
         switches_database: false,
         switches_database_in_session: false,
@@ -1494,6 +1524,7 @@ pub(crate) const MYSQL: EngineSpec = EngineSpec {
         imports: true,
         assigns_default: true,
         copies_ddl: true,
+        reads_routine_ddl: true,
         exports_schema: Some(SchemaExport {
             names: DdlNames::Unqualified,
             foreign_keys: ForeignKeyReplay::ChecksOff,
@@ -1612,6 +1643,7 @@ pub(crate) const MARIADB: EngineSpec = EngineSpec {
         imports: true,
         assigns_default: true,
         copies_ddl: true,
+        reads_routine_ddl: true,
         exports_schema: Some(SchemaExport {
             names: DdlNames::Unqualified,
             foreign_keys: ForeignKeyReplay::ChecksOff,
@@ -2038,6 +2070,68 @@ pub(crate) const SNOWFLAKE: EngineSpec = EngineSpec {
             "Snowflake runs each request on its own, so no transaction can span the chunks.",
         ),
         draws_diagrams: true,
+        ..Abilities::NONE
+    },
+    hooks: Hooks::NONE,
+};
+
+pub(crate) const DATABRICKS: EngineSpec = EngineSpec {
+    id: "databricks",
+    built_in_driver: true,
+    dbms_names: &["Databricks"],
+    label: "Databricks",
+    schemes: &["databricks"],
+    file_extensions: &[],
+    logo: "icons/engine-databricks.svg",
+    brand: 0xFF3621,
+    syntax: Syntax::Sql,
+    layout: Fields::Warehouse,
+    default_port: None,
+    takes_options: false,
+    takes_service: false,
+    takes_startup_script: false,
+    keeps_alive: false,
+    driver_properties: &[],
+    resolves_srv: false,
+    system_databases: &[],
+    binary_types: &[],
+    binary_text: None,
+    numeric_types: &[],
+    type_wrappers: &[],
+    hints: Hints {
+        host: "Workspace hostname",
+        database: "Required",
+        ..Hints::DEFAULT
+    },
+    sql: SqlSpec {
+        identifier_quote: IdentifierQuote::Backtick,
+        backslash_escapes: true,
+        unicode_apostrophe: true,
+        parser_dialect: ParserDialect::Databricks,
+        counted_match: true,
+        double_quoted_strings: true,
+        null_terms: true,
+        stateless_requests: true,
+        transactions: false,
+        substring: SubstringMatch::Contains,
+        // A warehouse can call external services. Never treat those calls
+        // as ordinary scalar functions on the agent path.
+        denied_functions: &["http_request", "reflect", "java_method"],
+        egress_functions: &["remote_query", "read_files", "ai_query"],
+        disclosure_functions: &["secret", "try_secret", "list_secrets"],
+        bare_path_reads: true,
+        builtin_functions: include_str!("functions/databricks.txt"),
+        builtins: builtins::ansi::BUILTINS,
+        ..SqlSpec::ANSI
+    },
+    abilities: Abilities {
+        edits: true,
+        imports: true,
+        draws_diagrams: true,
+        picks_schema: true,
+        chunk_refusal: Some(
+            "Databricks runs each request independently, so no transaction can span the chunks.",
+        ),
         ..Abilities::NONE
     },
     hooks: Hooks::NONE,
@@ -2506,6 +2600,83 @@ pub(crate) const CLICKHOUSE: EngineSpec = EngineSpec {
     },
     hooks: Hooks {
         match_value: Some(clickhouse::match_value),
+        ..Hooks::NONE
+    },
+};
+
+pub(crate) const ORACLE: EngineSpec = EngineSpec {
+    id: "oracle",
+    built_in_driver: true,
+    dbms_names: &["Oracle"],
+    label: "Oracle",
+    schemes: &["oracle"],
+    file_extensions: &[],
+    // A generic database glyph: Simple Icons carries no Oracle logo.
+    logo: "icons/engine-oracle.svg",
+    brand: 0xC74634,
+    syntax: Syntax::Sql,
+    layout: Fields::Server,
+    default_port: Some(oracle::DEFAULT_PORT),
+    takes_options: false,
+    takes_service: false,
+    takes_startup_script: false,
+    keeps_alive: false,
+    driver_properties: &[],
+    resolves_srv: false,
+    // The "database" a profile names is a service, and a service holds users:
+    // there is no list of databases to put the system ones last in.
+    system_databases: &[],
+    binary_types: &["raw", "long raw", "blob", "bfile"],
+    binary_text: Some(BinaryText::ZeroX),
+    numeric_types: &["binary_float", "binary_double"],
+    type_wrappers: &[],
+    hints: Hints {
+        database: "Service name",
+        user: "Required",
+        ..Hints::DEFAULT
+    },
+    sql: SqlSpec {
+        // Oracle reads a bare name as upper case, so `emp` is `EMP` and a
+        // quoted `"emp"` is another table.
+        identifier_folds_upper: true,
+        paging: Paging::OffsetFetchByKey,
+        manual_dml: true,
+        generated_defaults: &[
+            DefaultMarker::Exact("GENERATED AS IDENTITY"),
+            DefaultMarker::Exact("GENERATED ALWAYS AS VIRTUAL"),
+        ],
+        identity_defaults: &[DefaultMarker::Exact("GENERATED AS IDENTITY")],
+        select_top: SelectTop::FetchFirst,
+        // The grammar the filter gate reads has no `ESCAPE`, and Oracle has no
+        // default escape character: see `SubstringMatch::LikePlain`.
+        substring: SubstringMatch::LikePlain,
+        regex: RegexMatch::RegexpLike,
+        // `BEGIN` opens a PL/SQL block, and a transaction opens itself with the
+        // first statement. Nothing here sends a bracketed batch yet: the grid
+        // does not write on this engine, so `transactions` stays off.
+        transactions: false,
+        // The parser stays Generic on purpose. It is the strictest: a call it
+        // does not know needs Read-write, and `s.NEXTVAL` is read as the
+        // sequence advance it is. sqlparser's Oracle dialect would loosen both.
+        parser_dialect: ParserDialect::Generic,
+        // No session-level read-only: `SET TRANSACTION READ ONLY` ends with the
+        // transaction. A Read-only profile is held by `sql::gate` alone.
+        read_only_session: ReadOnlySession::None,
+        builtin_functions: include_str!("functions/generic.txt"),
+        break_text: BreakText::PipedChr,
+        builtins: builtins::ansi::BUILTINS,
+        ..SqlSpec::ANSI
+    },
+    // Imports own a session and can commit its implicit transaction.
+    // Grid writes would share the user's pending work.
+    abilities: Abilities {
+        imports: true,
+        copies_ddl: true,
+        draws_diagrams: true,
+        ..Abilities::NONE
+    },
+    hooks: Hooks {
+        fetched_literal: Some(oracle::fetched_literal),
         ..Hooks::NONE
     },
 };

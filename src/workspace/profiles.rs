@@ -386,6 +386,15 @@ impl Workspace {
         self.agent.access_choice = None;
         self.agent.ai_features_choice = None;
         self.agent.policy_choices.clear();
+        // The read under the lock preceded this write. A confirmed upgrade
+        // must also reach callers that need no further file read.
+        for profile in &self.profiles {
+            if self.agent.mode_choices.contains(&profile.id) {
+                self.agent
+                    .saved_modes
+                    .insert(profile.id.clone(), profile.effective_mode());
+            }
+        }
         self.agent.mode_choices.clear();
         self.csv_export_choice = None;
         Ok(())
@@ -582,6 +591,7 @@ impl Workspace {
             generation: 0,
             state: ProfileState::Idle,
             held: false,
+            awaiting_write: false,
             holds: Arc::default(),
             in_transaction: false,
             autocommit_off: false,
@@ -659,6 +669,7 @@ impl Workspace {
             window,
             cx,
         );
+        let workspace = config.databricks_workspace().map(str::to_owned);
         let password = password_to_persist(&config, origin).map(str::to_string);
         let passphrase = passphrase_to_persist(&config).map(str::to_string);
         let ssh_password = ssh_password_to_persist(&config).cloned();
@@ -686,6 +697,7 @@ impl Workspace {
             generation: 0,
             state: ProfileState::Idle,
             held: false,
+            awaiting_write: false,
             holds: Arc::default(),
             in_transaction: false,
             autocommit_off: false,
@@ -721,7 +733,7 @@ impl Workspace {
             session,
         });
         let saves = [
-            password.map(|password| store::set_password(&id, &password)),
+            password.map(|password| store::set_password(&id, workspace.as_deref(), &password)),
             passphrase.map(|passphrase| store::set_ssh_passphrase(&id, &passphrase)),
             ssh_password.map(|ssh| store::set_ssh_password(&id, &ssh)),
             proxy_password.map(|password| store::set_proxy_password(&id, &password)),
@@ -757,14 +769,16 @@ impl Workspace {
         let tunnelled = profile.config.ssh().is_some();
         let proxied = profile.config.proxy().is_some();
         // A login the AWS SDK signs reads no password, so none is copied.
-        let passworded = !profile.config.signs_with_aws();
+        // A duplicate can be pointed elsewhere. Never prefill a warehouse token.
+        let passworded = !profile.config.signs_with_aws()
+            && profile.config.target().fields() != Fields::Warehouse;
         let formless = self.form.is_none();
         let secrets_task = {
             let id = id.clone();
             spawn_blocking(cx.background_executor(), move || {
                 [
                     passworded
-                        .then(|| store::password(&id).ok().flatten())
+                        .then(|| store::password(&id, None).ok().flatten())
                         .flatten(),
                     tunnelled
                         .then(|| store::ssh_passphrase(&id).ok().flatten())
@@ -841,6 +855,9 @@ impl Workspace {
             form.auto_name = name.clone();
         }
 
+        // Switch credential slots before taking references to the fields.
+        // A pasted server password must never replace a warehouse token.
+        form.set_target(crate::db::Target::built_in(config.engine()));
         // Only the fields the URL's own engine has. Blanking the others would
         // throw away a half-typed connection to a different database, which the
         // user never asked to lose by pasting a URL.
@@ -854,6 +871,7 @@ impl Workspace {
             | ConnectionConfig::MySql(server)
             | ConnectionConfig::MariaDb(server)
             | ConnectionConfig::SqlServer(server)
+            | ConnectionConfig::Oracle(server)
             | ConnectionConfig::ClickHouse(server)
             | ConnectionConfig::Redis(server)
             | ConnectionConfig::MongoDb(crate::db::MongoConfig { server, .. }) => {
@@ -887,7 +905,9 @@ impl Workspace {
                 fields
             }
             // `from_url` refuses the scheme, so no URL arrives as one.
-            ConnectionConfig::Snowflake(_) | ConnectionConfig::External(_) => Vec::new(),
+            ConnectionConfig::Databricks(_)
+            | ConnectionConfig::Snowflake(_)
+            | ConnectionConfig::External(_) => Vec::new(),
         };
         let mongo = match &config {
             ConnectionConfig::MongoDb(mongo) => Some(mongo),
@@ -913,7 +933,6 @@ impl Workspace {
             input.update(cx, |input, cx| input.set_value(value, window, cx));
         }
 
-        let engine = config.engine();
         let sslmode = config.server().map(|server| server.sslmode);
         let has_server = config.server().is_some();
         let srv = mongo.is_some_and(|mongo| mongo.srv);
@@ -922,9 +941,6 @@ impl Workspace {
             if mongo.is_some() {
                 form.options_before_aws = None;
             }
-            // A URL for another kind of engine unmounts the field it was
-            // pasted into, and `set_target` hands focus on.
-            form.set_target(crate::db::Target::built_in(engine));
             form.srv = srv;
             if has_server {
                 form.auto_host = None;
@@ -1222,7 +1238,7 @@ impl Workspace {
             .as_deref()
             .and_then(|id| self.profiles.iter().find(|profile| profile.id == id))
             .map_or((mode, Vec::new()), |profile| {
-                (profile.mode, profile.confirmed.clone())
+                (profile.effective_mode(), profile.confirmed.clone())
             });
         if let Err(error) = sql::startup_statements(
             config.engine(),
@@ -1435,7 +1451,7 @@ impl Workspace {
             .as_ref()
             .and_then(|id| self.profiles.iter().find(|profile| &profile.id == id))
             .map_or((form.mode, Vec::new()), |profile| {
-                (profile.mode, profile.confirmed.clone())
+                (profile.effective_mode(), profile.confirmed.clone())
             });
         let script = behaviour.startup_script;
         let speaks = config.engine();
@@ -1455,9 +1471,9 @@ impl Workspace {
                     && keeps(SecretField::Password)
                     && config.password_command().is_none()
                     && !config.signs_with_aws()
+                    && config.password().is_some_and(str::is_empty)
+                    && let Some(password) = store::password(id, config.databricks_workspace())?
                     && let Some(slot) = config.password_mut()
-                    && slot.is_empty()
-                    && let Some(password) = store::password(id)?
                 {
                     *slot = password;
                 }
@@ -1548,12 +1564,14 @@ impl Workspace {
             return;
         };
 
+        let workspace = config.databricks_workspace().map(str::to_owned);
         let password = password_to_persist(&config, Origin::Form).map(str::to_string);
         let passphrase = passphrase_to_persist(&config).map(str::to_string);
         let ssh_password = ssh_password_to_persist(&config).cloned();
         let proxy_password = proxy_password_to_persist(&config).map(str::to_string);
         let profile = &mut self.profiles[index];
         let target_changed = profile.config.needs_reconnect(&config);
+        let former_workspace = profile.config.databricks_workspace().map(str::to_owned);
         let orphaned_proxy_password = drops_saved_proxy_password(&profile.config, &config);
         // One typed with the edit is saved over it instead.
         let orphaned_ssh_password =
@@ -1620,7 +1638,7 @@ impl Workspace {
         // Only what was typed. A blank field is not an instruction to forget the
         // stored password.
         let mut saves: Vec<_> = [
-            password.map(|password| store::set_password(id, &password)),
+            password.map(|password| store::set_password(id, workspace.as_deref(), &password)),
             passphrase.map(|passphrase| store::set_ssh_passphrase(id, &passphrase)),
             ssh_password.map(|ssh| store::set_ssh_password(id, &ssh)),
             proxy_password.map(|password| store::set_proxy_password(id, &password)),
@@ -1635,6 +1653,17 @@ impl Workspace {
             && !self.store_unreadable
             && !held_by_unavailable(id, &self.unavailable)
         {
+            // Switching between a warehouse and another engine changes the
+            // Keychain service. Keep the old entry if another profile uses it.
+            if former_workspace.is_some() != workspace.is_some()
+                && !self.profiles.iter().any(|other| {
+                    other.id == id
+                        && other.config.databricks_workspace().is_some()
+                            == former_workspace.is_some()
+                })
+            {
+                saves.push(store::delete_password(id, former_workspace.as_deref()));
+            }
             if orphaned_proxy_password {
                 saves.push(store::delete_proxy_password(id));
             }
@@ -2534,10 +2563,15 @@ impl Workspace {
         if removed.is_empty() || held_by_unavailable(id, &self.unavailable) {
             return;
         }
+        let workspace = self
+            .profiles
+            .iter()
+            .find(|p| p.id == id)
+            .and_then(|p| p.config.databricks_workspace());
         let deletes = removed
             .iter()
             .map(|field| match field {
-                SecretField::Password => store::delete_password(id),
+                SecretField::Password => store::delete_password(id, workspace),
                 SecretField::SshPassphrase => store::delete_ssh_passphrase(id),
                 SecretField::SshPassword => store::delete_ssh_password(id),
                 SecretField::ProxyPassword => store::delete_proxy_password(id),
@@ -2710,7 +2744,11 @@ impl Workspace {
                 let profile = &mut self.profiles[index];
                 saves.push((
                     profile.name.clone(),
-                    store::set_password(&profile.id, &password),
+                    store::set_password(
+                        &profile.id,
+                        profile.config.databricks_workspace(),
+                        &password,
+                    ),
                 ));
                 if let Some(slot) = profile.config.password_mut() {
                     *slot = password;
@@ -2899,6 +2937,7 @@ impl Workspace {
                     );
                     message
                 };
+                let workspace = config.databricks_workspace().map(str::to_owned);
                 // A file engine has nothing to authenticate to, so it never
                 // reaches the Keychain — and never triggers its prompt. Nor does
                 // a password command: a password saved before it is ignored,
@@ -2908,7 +2947,7 @@ impl Workspace {
                     && let Some(slot) = config.password_mut()
                     && slot.is_empty()
                 {
-                    match store::password(&id) {
+                    match store::password(&id, workspace.as_deref()) {
                         Ok(Some(password)) => *slot = password,
                         // No keychain item is not a missing password: a blank
                         // one is valid, so this connects with what it has.
@@ -3020,6 +3059,8 @@ impl Workspace {
                         profile.session.notice = Some(unpicked.message.clone());
                     }
                     let reported = result.as_ref().ok().and_then(Reported::of);
+                    // A failed SET on the previous connection cannot gate the new one.
+                    profile.holds = Arc::default();
                     profile.held = result.is_ok();
                     profile.connected_script = ran_script;
                     profile.state = match result {
@@ -3052,6 +3093,7 @@ impl Workspace {
                     if unpicked.is_some() {
                         workspace.remember_profiles(cx);
                     }
+                    workspace.publish_confirmed_mode(&id, generation, cx);
                     workspace.mark_activity(&id, cx);
                     workspace.arm_keep_alive(&id, cx);
                     workspace.arm_idle(&id, cx);
@@ -3276,6 +3318,7 @@ impl Workspace {
             return;
         };
         let (generation, mode) = (profile.generation, profile.mode);
+        let releasing = profile.awaiting_write;
         profile
             .bound
             .insert(database.clone(), BoundSession::Opening);
@@ -3290,11 +3333,11 @@ impl Workspace {
             let database = database.clone();
             move || {
                 let session = connection.on_database(&database)?;
-                // Only Read-only asks the server for anything, as at connect:
-                // a session that fails to take the hold it was promised is
-                // dropped, not handed back looking held.
-                if mode == Mode::ReadOnly {
-                    session.set_read_only(true)?;
+                // A session opened during a release can inherit the old
+                // Read-only setting from the primary. Confirm its own mode
+                // before registering it alongside the sessions being held.
+                if mode == Mode::ReadOnly || releasing {
+                    session.set_read_only(mode == Mode::ReadOnly)?;
                 }
                 Ok::<_, DbError>(session)
             }
@@ -3482,6 +3525,7 @@ impl Workspace {
                         profile
                             .database_catalogs
                             .insert(database, CatalogState::Failed(error.message));
+                        workspace.publish_confirmed_mode(&id, generation, cx);
                         workspace.rebuild_connections(cx);
                     }
                 }
@@ -4085,11 +4129,24 @@ impl Workspace {
             .clone()
             .map(|provider| provider as Rc<dyn CompletionProvider>);
 
+        // Ctrl-click on a relation's name answers from the same catalog, so
+        // it comes and goes with completion.
+        let links = provider.as_ref().map(|_| {
+            let links = completion::RelationLinks::new(id.to_string(), cx.weak_entity());
+            Rc::new(links) as Rc<dyn gpui_component::input::DefinitionProvider>
+        });
+
         // Every buffer, not just the one in front: a tab switch must not be a
         // moment where completion quietly stops working.
         for tab in &session.queries {
+            let show = provider
+                .as_ref()
+                .map(|_| completion::show_relation(id.to_string(), tab.id, cx.weak_entity()));
             tab.editor.update(cx, |editor, _| {
-                editor.lsp_mut().completion_provider = provider.clone();
+                let lsp = editor.lsp_mut();
+                lsp.completion_provider = provider.clone();
+                lsp.definition_provider = links.clone();
+                lsp.show_document = show;
             });
         }
         // And every raw filter bar, which completes from the same catalog.
@@ -4594,9 +4651,9 @@ fn restored_config(
         Ok(engine) if engine.has_built_in_driver() => {
             (stored_config(stored, engine, sslmode), None)
         }
-        Ok(_) => (
+        Ok(engine) => (
             stored_config(stored, Engine::Postgres, sslmode),
-            Some(crate::db::GENERIC_REFUSAL.to_string()),
+            Some(crate::db::no_driver_refusal(engine)),
         ),
         Err(message) => (
             stored_config(stored, Engine::Postgres, sslmode),
@@ -4686,6 +4743,7 @@ fn stored_config(
         | Engine::MySql
         | Engine::MariaDb
         | Engine::SqlServer
+        | Engine::Oracle
         | Engine::ClickHouse
         | Engine::MongoDb
         | Engine::Redis => {
@@ -4721,6 +4779,7 @@ fn stored_config(
                 Engine::MySql => ConnectionConfig::MySql(server),
                 Engine::MariaDb => ConnectionConfig::MariaDb(server),
                 Engine::SqlServer => ConnectionConfig::SqlServer(server),
+                Engine::Oracle => ConnectionConfig::Oracle(server),
                 Engine::ClickHouse => ConnectionConfig::ClickHouse(server),
                 Engine::Redis => ConnectionConfig::Redis(server),
                 Engine::MongoDb => ConnectionConfig::MongoDb(crate::db::MongoConfig {
@@ -4739,7 +4798,17 @@ fn stored_config(
         }
         // `restored_config` and `decode_profiles` hold such a profile back
         // before it reaches here.
-        Engine::Generic => unreachable!("{}", crate::db::GENERIC_REFUSAL),
+        engine @ Engine::Generic => {
+            unreachable!("{}", crate::db::no_driver_refusal(engine))
+        }
+        Engine::Databricks => ConnectionConfig::Databricks(crate::db::DatabricksConfig {
+            host: stored.host.clone(),
+            warehouse_id: stored.warehouse.clone().unwrap_or_default(),
+            catalog: stored.database.clone(),
+            token: String::new(),
+            schema: stored.schema.clone(),
+            statement_timeout: stored.statement_timeout.unwrap_or_default(),
+        }),
         Engine::Snowflake => ConnectionConfig::Snowflake(SnowflakeConfig {
             account: stored.account.clone().unwrap_or_default(),
             // Blank on disk is the derived host, the same as absent.
@@ -4834,7 +4903,7 @@ pub(crate) fn unavailable_reason(
         .unwrap_or_else(newer),
         Some(_) => newer(),
         None => match Engine::parse(&gone.engine) {
-            Ok(_) => crate::db::GENERIC_REFUSAL.to_string(),
+            Ok(engine) => crate::db::no_driver_refusal(engine),
             Err(_) => newer(),
         },
     }
@@ -4854,6 +4923,7 @@ pub(crate) fn unavailable_reason(
 fn saved_secrets(profile: &Profile, cx: &App) -> gpui::Task<[Option<bool>; 4]> {
     let id = profile.id.clone();
     let config = &profile.config;
+    let workspace = config.databricks_workspace().map(str::to_owned);
     let password = config.password().is_some()
         && config.password_command().is_none()
         && !config.signs_with_aws();
@@ -4866,7 +4936,7 @@ fn saved_secrets(profile: &Profile, cx: &App) -> gpui::Task<[Option<bool>; 4]> {
                 .flatten()
         };
         [
-            held(password, &|| store::password(&id)),
+            held(password, &|| store::password(&id, workspace.as_deref())),
             held(ssh.is_some(), &|| store::ssh_passphrase(&id)),
             ssh.as_ref()
                 .and_then(|ssh| held(true, &|| store::ssh_password(&id, ssh))),
@@ -4948,7 +5018,9 @@ pub(crate) fn pasted_url(before: &str, after: &str) -> bool {
         .count();
     let inserted = after_chars.len() - prefix - suffix;
     let fills = match super::welcome::recognise(after) {
-        super::welcome::Recognised::Url(engine) => engine.fields() != Fields::Account,
+        super::welcome::Recognised::Url(engine) => {
+            !matches!(engine.fields(), Fields::Account | Fields::Warehouse)
+        }
         super::welcome::Recognised::File(_) => true,
         _ => false,
     };
@@ -5472,7 +5544,10 @@ remote_port = 5432
             reason("plugin:", generic, &[odbc]),
             "Made by a newer DBDelve (engine `plugin:`)"
         );
-        assert_eq!(reason("generic", "", &[odbc]), crate::db::GENERIC_REFUSAL);
+        assert_eq!(
+            reason("generic", "", &[odbc]),
+            crate::db::no_driver_refusal(Engine::Generic)
+        );
     }
 
     /// A file the mixed reader falls back on decodes every profile, so the

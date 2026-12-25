@@ -8850,6 +8850,1270 @@ source: src/sql_snapshots.rs
   |SELECT * FROM "public"."accounts" LIMIT x|
   = write_on=false select=false classify=ReadWrite [Unreadable] gate ro=Some(Upgrade(ReadWrite)) rw=Some(RunOnce) full=Some(RunOnce)
 
+[databricks] plain · all
+  |SELECT * FROM `public`.`accounts`|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · all · no key · paged
+  |SELECT * FROM `public`.`accounts`|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · all · no key · unpaged
+  |SELECT * FROM `public`.`accounts`|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · all · one key · paged
+  |SELECT * FROM `public`.`accounts`|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · all · one key · unpaged
+  |SELECT * FROM `public`.`accounts`|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · all · composite key · paged
+  |SELECT * FROM `public`.`accounts`|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · all · composite key · unpaged
+  |SELECT * FROM `public`.`accounts`|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · all · awkward keys · paged
+  |SELECT * FROM `public`.`accounts`|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · all · awkward keys · unpaged
+  |SELECT * FROM `public`.`accounts`|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · all · empty name · paged
+  |SELECT * FROM `public`.`accounts`|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · all · empty name · unpaged
+  |SELECT * FROM `public`.`accounts`|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · page
+  |SELECT * FROM `public`.`accounts` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · page · no key · paged
+  |SELECT * FROM `public`.`accounts` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · page · no key · unpaged
+  |SELECT * FROM `public`.`accounts` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · page · one key · paged
+  |SELECT * FROM `public`.`accounts` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · page · one key · unpaged
+  |SELECT * FROM `public`.`accounts` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · page · composite key · paged
+  |SELECT * FROM `public`.`accounts` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · page · composite key · unpaged
+  |SELECT * FROM `public`.`accounts` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · page · awkward keys · paged
+  |SELECT * FROM `public`.`accounts` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · page · awkward keys · unpaged
+  |SELECT * FROM `public`.`accounts` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · page · empty name · paged
+  |SELECT * FROM `public`.`accounts` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · page · empty name · unpaged
+  |SELECT * FROM `public`.`accounts` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · page 3
+  |SELECT * FROM `public`.`accounts` LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · page 3 · no key · paged
+  |SELECT * FROM `public`.`accounts` LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · page 3 · no key · unpaged
+  |SELECT * FROM `public`.`accounts` LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · page 3 · one key · paged
+  |SELECT * FROM `public`.`accounts` LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · page 3 · one key · unpaged
+  |SELECT * FROM `public`.`accounts` LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · page 3 · composite key · paged
+  |SELECT * FROM `public`.`accounts` LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · page 3 · composite key · unpaged
+  |SELECT * FROM `public`.`accounts` LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · page 3 · awkward keys · paged
+  |SELECT * FROM `public`.`accounts` LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · page 3 · awkward keys · unpaged
+  |SELECT * FROM `public`.`accounts` LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · page 3 · empty name · paged
+  |SELECT * FROM `public`.`accounts` LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · page 3 · empty name · unpaged
+  |SELECT * FROM `public`.`accounts` LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · filtered
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · filtered · no key · paged
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · filtered · no key · unpaged
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · filtered · one key · paged
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · filtered · one key · unpaged
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · filtered · composite key · paged
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · filtered · composite key · unpaged
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · filtered · awkward keys · paged
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · filtered · awkward keys · unpaged
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · filtered · empty name · paged
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] plain · filtered · empty name · unpaged
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · all
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"`|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · all · no key · paged
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"`|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · all · no key · unpaged
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"`|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · all · one key · paged
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"`|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · all · one key · unpaged
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"`|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · all · composite key · paged
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"`|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · all · composite key · unpaged
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"`|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · all · awkward keys · paged
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"`|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · all · awkward keys · unpaged
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"`|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · all · empty name · paged
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"`|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · all · empty name · unpaged
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"`|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · page
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · page · no key · paged
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · page · no key · unpaged
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · page · one key · paged
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · page · one key · unpaged
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · page · composite key · paged
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · page · composite key · unpaged
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · page · awkward keys · paged
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · page · awkward keys · unpaged
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · page · empty name · paged
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · page · empty name · unpaged
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · page 3
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` LIMIT 100 OFFSET 200|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · page 3 · no key · paged
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` LIMIT 100 OFFSET 200|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · page 3 · no key · unpaged
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` LIMIT 100 OFFSET 200|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · page 3 · one key · paged
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` LIMIT 100 OFFSET 200|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · page 3 · one key · unpaged
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` LIMIT 100 OFFSET 200|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · page 3 · composite key · paged
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` LIMIT 100 OFFSET 200|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · page 3 · composite key · unpaged
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` LIMIT 100 OFFSET 200|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · page 3 · awkward keys · paged
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` LIMIT 100 OFFSET 200|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · page 3 · awkward keys · unpaged
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` LIMIT 100 OFFSET 200|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · page 3 · empty name · paged
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` LIMIT 100 OFFSET 200|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · page 3 · empty name · unpaged
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` LIMIT 100 OFFSET 200|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · filtered
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · filtered · no key · paged
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · filtered · no key · unpaged
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · filtered · one key · paged
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · filtered · one key · unpaged
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · filtered · composite key · paged
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · filtered · composite key · unpaged
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · filtered · awkward keys · paged
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · filtered · awkward keys · unpaged
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · filtered · empty name · paged
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] quotes · filtered · empty name · unpaged
+  |SELECT * FROM `my "odd" schema`.`it's ``tick`` "dq"` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · all
+  |SELECT * FROM `données`.`Ünïcødé 表`|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · all · no key · paged
+  |SELECT * FROM `données`.`Ünïcødé 表`|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · all · no key · unpaged
+  |SELECT * FROM `données`.`Ünïcødé 表`|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · all · one key · paged
+  |SELECT * FROM `données`.`Ünïcødé 表`|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · all · one key · unpaged
+  |SELECT * FROM `données`.`Ünïcødé 表`|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · all · composite key · paged
+  |SELECT * FROM `données`.`Ünïcødé 表`|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · all · composite key · unpaged
+  |SELECT * FROM `données`.`Ünïcødé 表`|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · all · awkward keys · paged
+  |SELECT * FROM `données`.`Ünïcødé 表`|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · all · awkward keys · unpaged
+  |SELECT * FROM `données`.`Ünïcødé 表`|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · all · empty name · paged
+  |SELECT * FROM `données`.`Ünïcødé 表`|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · all · empty name · unpaged
+  |SELECT * FROM `données`.`Ünïcødé 表`|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · page
+  |SELECT * FROM `données`.`Ünïcødé 表` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · page · no key · paged
+  |SELECT * FROM `données`.`Ünïcødé 表` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · page · no key · unpaged
+  |SELECT * FROM `données`.`Ünïcødé 表` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · page · one key · paged
+  |SELECT * FROM `données`.`Ünïcødé 表` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · page · one key · unpaged
+  |SELECT * FROM `données`.`Ünïcødé 表` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · page · composite key · paged
+  |SELECT * FROM `données`.`Ünïcødé 表` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · page · composite key · unpaged
+  |SELECT * FROM `données`.`Ünïcødé 表` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · page · awkward keys · paged
+  |SELECT * FROM `données`.`Ünïcødé 表` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · page · awkward keys · unpaged
+  |SELECT * FROM `données`.`Ünïcødé 表` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · page · empty name · paged
+  |SELECT * FROM `données`.`Ünïcødé 表` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · page · empty name · unpaged
+  |SELECT * FROM `données`.`Ünïcødé 表` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · page 3
+  |SELECT * FROM `données`.`Ünïcødé 表` LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · page 3 · no key · paged
+  |SELECT * FROM `données`.`Ünïcødé 表` LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · page 3 · no key · unpaged
+  |SELECT * FROM `données`.`Ünïcødé 表` LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · page 3 · one key · paged
+  |SELECT * FROM `données`.`Ünïcødé 表` LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · page 3 · one key · unpaged
+  |SELECT * FROM `données`.`Ünïcødé 表` LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · page 3 · composite key · paged
+  |SELECT * FROM `données`.`Ünïcødé 表` LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · page 3 · composite key · unpaged
+  |SELECT * FROM `données`.`Ünïcødé 表` LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · page 3 · awkward keys · paged
+  |SELECT * FROM `données`.`Ünïcødé 表` LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · page 3 · awkward keys · unpaged
+  |SELECT * FROM `données`.`Ünïcødé 表` LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · page 3 · empty name · paged
+  |SELECT * FROM `données`.`Ünïcødé 表` LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · page 3 · empty name · unpaged
+  |SELECT * FROM `données`.`Ünïcødé 表` LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · filtered
+  |SELECT * FROM `données`.`Ünïcødé 表` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · filtered · no key · paged
+  |SELECT * FROM `données`.`Ünïcødé 表` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · filtered · no key · unpaged
+  |SELECT * FROM `données`.`Ünïcødé 表` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · filtered · one key · paged
+  |SELECT * FROM `données`.`Ünïcødé 表` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · filtered · one key · unpaged
+  |SELECT * FROM `données`.`Ünïcødé 表` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · filtered · composite key · paged
+  |SELECT * FROM `données`.`Ünïcødé 表` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · filtered · composite key · unpaged
+  |SELECT * FROM `données`.`Ünïcødé 表` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · filtered · awkward keys · paged
+  |SELECT * FROM `données`.`Ünïcødé 表` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · filtered · awkward keys · unpaged
+  |SELECT * FROM `données`.`Ünïcødé 表` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · filtered · empty name · paged
+  |SELECT * FROM `données`.`Ünïcødé 表` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] unicode · filtered · empty name · unpaged
+  |SELECT * FROM `données`.`Ünïcødé 表` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · all
+  |SELECT * FROM `select`.`order`|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · all · no key · paged
+  |SELECT * FROM `select`.`order`|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · all · no key · unpaged
+  |SELECT * FROM `select`.`order`|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · all · one key · paged
+  |SELECT * FROM `select`.`order`|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · all · one key · unpaged
+  |SELECT * FROM `select`.`order`|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · all · composite key · paged
+  |SELECT * FROM `select`.`order`|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · all · composite key · unpaged
+  |SELECT * FROM `select`.`order`|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · all · awkward keys · paged
+  |SELECT * FROM `select`.`order`|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · all · awkward keys · unpaged
+  |SELECT * FROM `select`.`order`|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · all · empty name · paged
+  |SELECT * FROM `select`.`order`|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · all · empty name · unpaged
+  |SELECT * FROM `select`.`order`|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · page
+  |SELECT * FROM `select`.`order` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · page · no key · paged
+  |SELECT * FROM `select`.`order` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · page · no key · unpaged
+  |SELECT * FROM `select`.`order` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · page · one key · paged
+  |SELECT * FROM `select`.`order` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · page · one key · unpaged
+  |SELECT * FROM `select`.`order` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · page · composite key · paged
+  |SELECT * FROM `select`.`order` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · page · composite key · unpaged
+  |SELECT * FROM `select`.`order` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · page · awkward keys · paged
+  |SELECT * FROM `select`.`order` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · page · awkward keys · unpaged
+  |SELECT * FROM `select`.`order` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · page · empty name · paged
+  |SELECT * FROM `select`.`order` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · page · empty name · unpaged
+  |SELECT * FROM `select`.`order` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · page 3
+  |SELECT * FROM `select`.`order` LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · page 3 · no key · paged
+  |SELECT * FROM `select`.`order` LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · page 3 · no key · unpaged
+  |SELECT * FROM `select`.`order` LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · page 3 · one key · paged
+  |SELECT * FROM `select`.`order` LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · page 3 · one key · unpaged
+  |SELECT * FROM `select`.`order` LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · page 3 · composite key · paged
+  |SELECT * FROM `select`.`order` LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · page 3 · composite key · unpaged
+  |SELECT * FROM `select`.`order` LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · page 3 · awkward keys · paged
+  |SELECT * FROM `select`.`order` LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · page 3 · awkward keys · unpaged
+  |SELECT * FROM `select`.`order` LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · page 3 · empty name · paged
+  |SELECT * FROM `select`.`order` LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · page 3 · empty name · unpaged
+  |SELECT * FROM `select`.`order` LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · filtered
+  |SELECT * FROM `select`.`order` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · filtered · no key · paged
+  |SELECT * FROM `select`.`order` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · filtered · no key · unpaged
+  |SELECT * FROM `select`.`order` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · filtered · one key · paged
+  |SELECT * FROM `select`.`order` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · filtered · one key · unpaged
+  |SELECT * FROM `select`.`order` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · filtered · composite key · paged
+  |SELECT * FROM `select`.`order` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · filtered · composite key · unpaged
+  |SELECT * FROM `select`.`order` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · filtered · awkward keys · paged
+  |SELECT * FROM `select`.`order` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · filtered · awkward keys · unpaged
+  |SELECT * FROM `select`.`order` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · filtered · empty name · paged
+  |SELECT * FROM `select`.`order` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] reserved · filtered · empty name · unpaged
+  |SELECT * FROM `select`.`order` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · all
+  |SELECT * FROM `Sales`.`OrderLines`|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · all · no key · paged
+  |SELECT * FROM `Sales`.`OrderLines`|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · all · no key · unpaged
+  |SELECT * FROM `Sales`.`OrderLines`|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · all · one key · paged
+  |SELECT * FROM `Sales`.`OrderLines`|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · all · one key · unpaged
+  |SELECT * FROM `Sales`.`OrderLines`|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · all · composite key · paged
+  |SELECT * FROM `Sales`.`OrderLines`|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · all · composite key · unpaged
+  |SELECT * FROM `Sales`.`OrderLines`|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · all · awkward keys · paged
+  |SELECT * FROM `Sales`.`OrderLines`|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · all · awkward keys · unpaged
+  |SELECT * FROM `Sales`.`OrderLines`|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · all · empty name · paged
+  |SELECT * FROM `Sales`.`OrderLines`|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · all · empty name · unpaged
+  |SELECT * FROM `Sales`.`OrderLines`|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · page
+  |SELECT * FROM `Sales`.`OrderLines` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · page · no key · paged
+  |SELECT * FROM `Sales`.`OrderLines` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · page · no key · unpaged
+  |SELECT * FROM `Sales`.`OrderLines` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · page · one key · paged
+  |SELECT * FROM `Sales`.`OrderLines` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · page · one key · unpaged
+  |SELECT * FROM `Sales`.`OrderLines` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · page · composite key · paged
+  |SELECT * FROM `Sales`.`OrderLines` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · page · composite key · unpaged
+  |SELECT * FROM `Sales`.`OrderLines` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · page · awkward keys · paged
+  |SELECT * FROM `Sales`.`OrderLines` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · page · awkward keys · unpaged
+  |SELECT * FROM `Sales`.`OrderLines` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · page · empty name · paged
+  |SELECT * FROM `Sales`.`OrderLines` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · page · empty name · unpaged
+  |SELECT * FROM `Sales`.`OrderLines` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · page 3
+  |SELECT * FROM `Sales`.`OrderLines` LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · page 3 · no key · paged
+  |SELECT * FROM `Sales`.`OrderLines` LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · page 3 · no key · unpaged
+  |SELECT * FROM `Sales`.`OrderLines` LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · page 3 · one key · paged
+  |SELECT * FROM `Sales`.`OrderLines` LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · page 3 · one key · unpaged
+  |SELECT * FROM `Sales`.`OrderLines` LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · page 3 · composite key · paged
+  |SELECT * FROM `Sales`.`OrderLines` LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · page 3 · composite key · unpaged
+  |SELECT * FROM `Sales`.`OrderLines` LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · page 3 · awkward keys · paged
+  |SELECT * FROM `Sales`.`OrderLines` LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · page 3 · awkward keys · unpaged
+  |SELECT * FROM `Sales`.`OrderLines` LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · page 3 · empty name · paged
+  |SELECT * FROM `Sales`.`OrderLines` LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · page 3 · empty name · unpaged
+  |SELECT * FROM `Sales`.`OrderLines` LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · filtered
+  |SELECT * FROM `Sales`.`OrderLines` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · filtered · no key · paged
+  |SELECT * FROM `Sales`.`OrderLines` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · filtered · no key · unpaged
+  |SELECT * FROM `Sales`.`OrderLines` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · filtered · one key · paged
+  |SELECT * FROM `Sales`.`OrderLines` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · filtered · one key · unpaged
+  |SELECT * FROM `Sales`.`OrderLines` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · filtered · composite key · paged
+  |SELECT * FROM `Sales`.`OrderLines` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · filtered · composite key · unpaged
+  |SELECT * FROM `Sales`.`OrderLines` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · filtered · awkward keys · paged
+  |SELECT * FROM `Sales`.`OrderLines` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · filtered · awkward keys · unpaged
+  |SELECT * FROM `Sales`.`OrderLines` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · filtered · empty name · paged
+  |SELECT * FROM `Sales`.`OrderLines` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] mixed case · filtered · empty name · unpaged
+  |SELECT * FROM `Sales`.`OrderLines` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · all
+  |SELECT * FROM `[dbo]`.`a.b`|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · all · no key · paged
+  |SELECT * FROM `[dbo]`.`a.b`|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · all · no key · unpaged
+  |SELECT * FROM `[dbo]`.`a.b`|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · all · one key · paged
+  |SELECT * FROM `[dbo]`.`a.b`|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · all · one key · unpaged
+  |SELECT * FROM `[dbo]`.`a.b`|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · all · composite key · paged
+  |SELECT * FROM `[dbo]`.`a.b`|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · all · composite key · unpaged
+  |SELECT * FROM `[dbo]`.`a.b`|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · all · awkward keys · paged
+  |SELECT * FROM `[dbo]`.`a.b`|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · all · awkward keys · unpaged
+  |SELECT * FROM `[dbo]`.`a.b`|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · all · empty name · paged
+  |SELECT * FROM `[dbo]`.`a.b`|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · all · empty name · unpaged
+  |SELECT * FROM `[dbo]`.`a.b`|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · page
+  |SELECT * FROM `[dbo]`.`a.b` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · page · no key · paged
+  |SELECT * FROM `[dbo]`.`a.b` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · page · no key · unpaged
+  |SELECT * FROM `[dbo]`.`a.b` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · page · one key · paged
+  |SELECT * FROM `[dbo]`.`a.b` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · page · one key · unpaged
+  |SELECT * FROM `[dbo]`.`a.b` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · page · composite key · paged
+  |SELECT * FROM `[dbo]`.`a.b` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · page · composite key · unpaged
+  |SELECT * FROM `[dbo]`.`a.b` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · page · awkward keys · paged
+  |SELECT * FROM `[dbo]`.`a.b` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · page · awkward keys · unpaged
+  |SELECT * FROM `[dbo]`.`a.b` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · page · empty name · paged
+  |SELECT * FROM `[dbo]`.`a.b` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · page · empty name · unpaged
+  |SELECT * FROM `[dbo]`.`a.b` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · page 3
+  |SELECT * FROM `[dbo]`.`a.b` LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · page 3 · no key · paged
+  |SELECT * FROM `[dbo]`.`a.b` LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · page 3 · no key · unpaged
+  |SELECT * FROM `[dbo]`.`a.b` LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · page 3 · one key · paged
+  |SELECT * FROM `[dbo]`.`a.b` LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · page 3 · one key · unpaged
+  |SELECT * FROM `[dbo]`.`a.b` LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · page 3 · composite key · paged
+  |SELECT * FROM `[dbo]`.`a.b` LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · page 3 · composite key · unpaged
+  |SELECT * FROM `[dbo]`.`a.b` LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · page 3 · awkward keys · paged
+  |SELECT * FROM `[dbo]`.`a.b` LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · page 3 · awkward keys · unpaged
+  |SELECT * FROM `[dbo]`.`a.b` LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · page 3 · empty name · paged
+  |SELECT * FROM `[dbo]`.`a.b` LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · page 3 · empty name · unpaged
+  |SELECT * FROM `[dbo]`.`a.b` LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · filtered
+  |SELECT * FROM `[dbo]`.`a.b` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · filtered · no key · paged
+  |SELECT * FROM `[dbo]`.`a.b` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · filtered · no key · unpaged
+  |SELECT * FROM `[dbo]`.`a.b` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · filtered · one key · paged
+  |SELECT * FROM `[dbo]`.`a.b` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · filtered · one key · unpaged
+  |SELECT * FROM `[dbo]`.`a.b` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · filtered · composite key · paged
+  |SELECT * FROM `[dbo]`.`a.b` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · filtered · composite key · unpaged
+  |SELECT * FROM `[dbo]`.`a.b` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · filtered · awkward keys · paged
+  |SELECT * FROM `[dbo]`.`a.b` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · filtered · awkward keys · unpaged
+  |SELECT * FROM `[dbo]`.`a.b` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · filtered · empty name · paged
+  |SELECT * FROM `[dbo]`.`a.b` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] brackets and dots · filtered · empty name · unpaged
+  |SELECT * FROM `[dbo]`.`a.b` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · all
+  |SELECT * FROM `back\\slash`.`trail\\`|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · all · no key · paged
+  |SELECT * FROM `back\\slash`.`trail\\`|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · all · no key · unpaged
+  |SELECT * FROM `back\\slash`.`trail\\`|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · all · one key · paged
+  |SELECT * FROM `back\\slash`.`trail\\`|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · all · one key · unpaged
+  |SELECT * FROM `back\\slash`.`trail\\`|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · all · composite key · paged
+  |SELECT * FROM `back\\slash`.`trail\\`|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · all · composite key · unpaged
+  |SELECT * FROM `back\\slash`.`trail\\`|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · all · awkward keys · paged
+  |SELECT * FROM `back\\slash`.`trail\\`|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · all · awkward keys · unpaged
+  |SELECT * FROM `back\\slash`.`trail\\`|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · all · empty name · paged
+  |SELECT * FROM `back\\slash`.`trail\\`|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · all · empty name · unpaged
+  |SELECT * FROM `back\\slash`.`trail\\`|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · page
+  |SELECT * FROM `back\\slash`.`trail\\` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · page · no key · paged
+  |SELECT * FROM `back\\slash`.`trail\\` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · page · no key · unpaged
+  |SELECT * FROM `back\\slash`.`trail\\` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · page · one key · paged
+  |SELECT * FROM `back\\slash`.`trail\\` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · page · one key · unpaged
+  |SELECT * FROM `back\\slash`.`trail\\` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · page · composite key · paged
+  |SELECT * FROM `back\\slash`.`trail\\` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · page · composite key · unpaged
+  |SELECT * FROM `back\\slash`.`trail\\` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · page · awkward keys · paged
+  |SELECT * FROM `back\\slash`.`trail\\` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · page · awkward keys · unpaged
+  |SELECT * FROM `back\\slash`.`trail\\` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · page · empty name · paged
+  |SELECT * FROM `back\\slash`.`trail\\` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · page · empty name · unpaged
+  |SELECT * FROM `back\\slash`.`trail\\` LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · page 3
+  |SELECT * FROM `back\\slash`.`trail\\` LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · page 3 · no key · paged
+  |SELECT * FROM `back\\slash`.`trail\\` LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · page 3 · no key · unpaged
+  |SELECT * FROM `back\\slash`.`trail\\` LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · page 3 · one key · paged
+  |SELECT * FROM `back\\slash`.`trail\\` LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · page 3 · one key · unpaged
+  |SELECT * FROM `back\\slash`.`trail\\` LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · page 3 · composite key · paged
+  |SELECT * FROM `back\\slash`.`trail\\` LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · page 3 · composite key · unpaged
+  |SELECT * FROM `back\\slash`.`trail\\` LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · page 3 · awkward keys · paged
+  |SELECT * FROM `back\\slash`.`trail\\` LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · page 3 · awkward keys · unpaged
+  |SELECT * FROM `back\\slash`.`trail\\` LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · page 3 · empty name · paged
+  |SELECT * FROM `back\\slash`.`trail\\` LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · page 3 · empty name · unpaged
+  |SELECT * FROM `back\\slash`.`trail\\` LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · filtered
+  |SELECT * FROM `back\\slash`.`trail\\` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · filtered · no key · paged
+  |SELECT * FROM `back\\slash`.`trail\\` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · filtered · no key · unpaged
+  |SELECT * FROM `back\\slash`.`trail\\` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · filtered · one key · paged
+  |SELECT * FROM `back\\slash`.`trail\\` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · filtered · one key · unpaged
+  |SELECT * FROM `back\\slash`.`trail\\` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · filtered · composite key · paged
+  |SELECT * FROM `back\\slash`.`trail\\` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · filtered · composite key · unpaged
+  |SELECT * FROM `back\\slash`.`trail\\` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · filtered · awkward keys · paged
+  |SELECT * FROM `back\\slash`.`trail\\` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · filtered · awkward keys · unpaged
+  |SELECT * FROM `back\\slash`.`trail\\` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · filtered · empty name · paged
+  |SELECT * FROM `back\\slash`.`trail\\` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] backslash · filtered · empty name · unpaged
+  |SELECT * FROM `back\\slash`.`trail\\` WHERE `Name` = 'it\\u0027s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] no limit · paged
+  |SELECT * FROM `public`.`accounts`|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] no limit · unpaged
+  |SELECT * FROM `public`.`accounts`|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] limit with order by · paged
+  |SELECT * FROM `public`.`accounts` ORDER BY "id" LIMIT 5|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] limit with order by · unpaged
+  |SELECT * FROM `public`.`accounts` ORDER BY "id" LIMIT 5|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] limit and offset, no table · paged
+  |SELECT 1 LIMIT 5 OFFSET 2|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] limit and offset, no table · unpaged
+  |SELECT 1 LIMIT 5 OFFSET 2|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] non-numeric limit · paged
+  |SELECT * FROM `public`.`accounts` LIMIT x|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] non-numeric limit · unpaged
+  |SELECT * FROM `public`.`accounts` LIMIT x|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
 [clickhouse] plain · all
   |SELECT * FROM `public`.`accounts`|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
@@ -11288,6 +12552,1226 @@ source: src/sql_snapshots.rs
   (none)
 
 [mssql] non-numeric limit · unpaged
+  (none)
+
+[oracle] plain · all
+  |SELECT * FROM "public"."accounts"|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] plain · all · no key · paged
+  |SELECT * FROM "public"."accounts"|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] plain · all · no key · unpaged
+  |SELECT * FROM "public"."accounts"|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] plain · all · one key · paged
+  |SELECT * FROM "public"."accounts"|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] plain · all · one key · unpaged
+  |SELECT * FROM "public"."accounts"|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] plain · all · composite key · paged
+  |SELECT * FROM "public"."accounts"|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] plain · all · composite key · unpaged
+  |SELECT * FROM "public"."accounts"|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] plain · all · awkward keys · paged
+  |SELECT * FROM "public"."accounts"|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] plain · all · awkward keys · unpaged
+  |SELECT * FROM "public"."accounts"|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] plain · all · empty name · paged
+  |SELECT * FROM "public"."accounts"|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] plain · all · empty name · unpaged
+  |SELECT * FROM "public"."accounts"|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] plain · page
+  |SELECT * FROM "public"."accounts" LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] plain · page · no key · paged
+  |SELECT * FROM "public"."accounts" FETCH FIRST 1000 ROWS ONLY|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] plain · page · no key · unpaged
+  |SELECT * FROM "public"."accounts" LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] plain · page · one key · paged
+  |SELECT * FROM "public"."accounts" ORDER BY "id" FETCH FIRST 1000 ROWS ONLY|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] plain · page · one key · unpaged
+  |SELECT * FROM "public"."accounts" ORDER BY "id" LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] plain · page · composite key · paged
+  |SELECT * FROM "public"."accounts" ORDER BY "id", "Region" FETCH FIRST 1000 ROWS ONLY|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] plain · page · composite key · unpaged
+  |SELECT * FROM "public"."accounts" ORDER BY "id", "Region" LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] plain · page · awkward keys · paged
+  |SELECT * FROM "public"."accounts" ORDER BY "we""ird", "it's", "back`tick", "ümlaut", "[x]", "a.b" FETCH FIRST 1000 ROWS ONLY|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] plain · page · awkward keys · unpaged
+  |SELECT * FROM "public"."accounts" ORDER BY "we""ird", "it's", "back`tick", "ümlaut", "[x]", "a.b" LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] plain · page · empty name · paged
+  |SELECT * FROM "public"."accounts" ORDER BY "" FETCH FIRST 1000 ROWS ONLY|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] plain · page · empty name · unpaged
+  |SELECT * FROM "public"."accounts" ORDER BY "" LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] plain · page 3
+  |SELECT * FROM "public"."accounts" LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] plain · page 3 · no key · paged
+  |SELECT * FROM "public"."accounts" OFFSET 200 ROWS FETCH NEXT 100 ROWS ONLY|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] plain · page 3 · no key · unpaged
+  |SELECT * FROM "public"."accounts" LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] plain · page 3 · one key · paged
+  |SELECT * FROM "public"."accounts" ORDER BY "id" OFFSET 200 ROWS FETCH NEXT 100 ROWS ONLY|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] plain · page 3 · one key · unpaged
+  |SELECT * FROM "public"."accounts" ORDER BY "id" LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] plain · page 3 · composite key · paged
+  |SELECT * FROM "public"."accounts" ORDER BY "id", "Region" OFFSET 200 ROWS FETCH NEXT 100 ROWS ONLY|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] plain · page 3 · composite key · unpaged
+  |SELECT * FROM "public"."accounts" ORDER BY "id", "Region" LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] plain · page 3 · awkward keys · paged
+  |SELECT * FROM "public"."accounts" ORDER BY "we""ird", "it's", "back`tick", "ümlaut", "[x]", "a.b" OFFSET 200 ROWS FETCH NEXT 100 ROWS ONLY|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] plain · page 3 · awkward keys · unpaged
+  |SELECT * FROM "public"."accounts" ORDER BY "we""ird", "it's", "back`tick", "ümlaut", "[x]", "a.b" LIMIT 100 OFFSET 200|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] plain · page 3 · empty name · paged
+  |SELECT * FROM "public"."accounts" ORDER BY "" OFFSET 200 ROWS FETCH NEXT 100 ROWS ONLY|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] plain · page 3 · empty name · unpaged
+  |SELECT * FROM "public"."accounts" ORDER BY "" LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] plain · filtered
+  |SELECT * FROM "public"."accounts" WHERE "Name" = 'it''s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] plain · filtered · no key · paged
+  |SELECT * FROM "public"."accounts" WHERE "Name" = 'it''s' FETCH FIRST 1000 ROWS ONLY|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] plain · filtered · no key · unpaged
+  |SELECT * FROM "public"."accounts" WHERE "Name" = 'it''s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] plain · filtered · one key · paged
+  |SELECT * FROM "public"."accounts" WHERE "Name" = 'it''s' ORDER BY "id" FETCH FIRST 1000 ROWS ONLY|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] plain · filtered · one key · unpaged
+  |SELECT * FROM "public"."accounts" WHERE "Name" = 'it''s' ORDER BY "id" LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] plain · filtered · composite key · paged
+  |SELECT * FROM "public"."accounts" WHERE "Name" = 'it''s' ORDER BY "id", "Region" FETCH FIRST 1000 ROWS ONLY|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] plain · filtered · composite key · unpaged
+  |SELECT * FROM "public"."accounts" WHERE "Name" = 'it''s' ORDER BY "id", "Region" LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] plain · filtered · awkward keys · paged
+  |SELECT * FROM "public"."accounts" WHERE "Name" = 'it''s' ORDER BY "we""ird", "it's", "back`tick", "ümlaut", "[x]", "a.b" FETCH FIRST 1000 ROWS ONLY|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] plain · filtered · awkward keys · unpaged
+  |SELECT * FROM "public"."accounts" WHERE "Name" = 'it''s' ORDER BY "we""ird", "it's", "back`tick", "ümlaut", "[x]", "a.b" LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] plain · filtered · empty name · paged
+  |SELECT * FROM "public"."accounts" WHERE "Name" = 'it''s' ORDER BY "" FETCH FIRST 1000 ROWS ONLY|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] plain · filtered · empty name · unpaged
+  |SELECT * FROM "public"."accounts" WHERE "Name" = 'it''s' ORDER BY "" LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] quotes · all
+  |SELECT * FROM "my ""odd"" schema"."it's `tick` ""dq"""|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] quotes · all · no key · paged
+  (none)
+
+[oracle] quotes · all · no key · unpaged
+  (none)
+
+[oracle] quotes · all · one key · paged
+  (none)
+
+[oracle] quotes · all · one key · unpaged
+  (none)
+
+[oracle] quotes · all · composite key · paged
+  (none)
+
+[oracle] quotes · all · composite key · unpaged
+  (none)
+
+[oracle] quotes · all · awkward keys · paged
+  (none)
+
+[oracle] quotes · all · awkward keys · unpaged
+  (none)
+
+[oracle] quotes · all · empty name · paged
+  (none)
+
+[oracle] quotes · all · empty name · unpaged
+  (none)
+
+[oracle] quotes · page
+  |SELECT * FROM "my ""odd"" schema"."it's `tick` ""dq""" LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] quotes · page · no key · paged
+  (none)
+
+[oracle] quotes · page · no key · unpaged
+  (none)
+
+[oracle] quotes · page · one key · paged
+  (none)
+
+[oracle] quotes · page · one key · unpaged
+  (none)
+
+[oracle] quotes · page · composite key · paged
+  (none)
+
+[oracle] quotes · page · composite key · unpaged
+  (none)
+
+[oracle] quotes · page · awkward keys · paged
+  (none)
+
+[oracle] quotes · page · awkward keys · unpaged
+  (none)
+
+[oracle] quotes · page · empty name · paged
+  (none)
+
+[oracle] quotes · page · empty name · unpaged
+  (none)
+
+[oracle] quotes · page 3
+  |SELECT * FROM "my ""odd"" schema"."it's `tick` ""dq""" LIMIT 100 OFFSET 200|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] quotes · page 3 · no key · paged
+  (none)
+
+[oracle] quotes · page 3 · no key · unpaged
+  (none)
+
+[oracle] quotes · page 3 · one key · paged
+  (none)
+
+[oracle] quotes · page 3 · one key · unpaged
+  (none)
+
+[oracle] quotes · page 3 · composite key · paged
+  (none)
+
+[oracle] quotes · page 3 · composite key · unpaged
+  (none)
+
+[oracle] quotes · page 3 · awkward keys · paged
+  (none)
+
+[oracle] quotes · page 3 · awkward keys · unpaged
+  (none)
+
+[oracle] quotes · page 3 · empty name · paged
+  (none)
+
+[oracle] quotes · page 3 · empty name · unpaged
+  (none)
+
+[oracle] quotes · filtered
+  |SELECT * FROM "my ""odd"" schema"."it's `tick` ""dq""" WHERE "Name" = 'it''s' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] quotes · filtered · no key · paged
+  (none)
+
+[oracle] quotes · filtered · no key · unpaged
+  (none)
+
+[oracle] quotes · filtered · one key · paged
+  (none)
+
+[oracle] quotes · filtered · one key · unpaged
+  (none)
+
+[oracle] quotes · filtered · composite key · paged
+  (none)
+
+[oracle] quotes · filtered · composite key · unpaged
+  (none)
+
+[oracle] quotes · filtered · awkward keys · paged
+  (none)
+
+[oracle] quotes · filtered · awkward keys · unpaged
+  (none)
+
+[oracle] quotes · filtered · empty name · paged
+  (none)
+
+[oracle] quotes · filtered · empty name · unpaged
+  (none)
+
+[oracle] unicode · all
+  |SELECT * FROM "données"."Ünïcødé 表"|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] unicode · all · no key · paged
+  |SELECT * FROM "données"."Ünïcødé 表"|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] unicode · all · no key · unpaged
+  |SELECT * FROM "données"."Ünïcødé 表"|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] unicode · all · one key · paged
+  |SELECT * FROM "données"."Ünïcødé 表"|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] unicode · all · one key · unpaged
+  |SELECT * FROM "données"."Ünïcødé 表"|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] unicode · all · composite key · paged
+  |SELECT * FROM "données"."Ünïcødé 表"|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] unicode · all · composite key · unpaged
+  |SELECT * FROM "données"."Ünïcødé 表"|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] unicode · all · awkward keys · paged
+  |SELECT * FROM "données"."Ünïcødé 表"|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] unicode · all · awkward keys · unpaged
+  |SELECT * FROM "données"."Ünïcødé 表"|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] unicode · all · empty name · paged
+  |SELECT * FROM "données"."Ünïcødé 表"|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] unicode · all · empty name · unpaged
+  |SELECT * FROM "données"."Ünïcødé 表"|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] unicode · page
+  |SELECT * FROM "données"."Ünïcødé 表" LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] unicode · page · no key · paged
+  |SELECT * FROM "données"."Ünïcødé 表" FETCH FIRST 1000 ROWS ONLY|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] unicode · page · no key · unpaged
+  |SELECT * FROM "données"."Ünïcødé 表" LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] unicode · page · one key · paged
+  |SELECT * FROM "données"."Ünïcødé 表" ORDER BY "id" FETCH FIRST 1000 ROWS ONLY|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] unicode · page · one key · unpaged
+  |SELECT * FROM "données"."Ünïcødé 表" ORDER BY "id" LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] unicode · page · composite key · paged
+  |SELECT * FROM "données"."Ünïcødé 表" ORDER BY "id", "Region" FETCH FIRST 1000 ROWS ONLY|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] unicode · page · composite key · unpaged
+  |SELECT * FROM "données"."Ünïcødé 表" ORDER BY "id", "Region" LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] unicode · page · awkward keys · paged
+  |SELECT * FROM "données"."Ünïcødé 表" ORDER BY "we""ird", "it's", "back`tick", "ümlaut", "[x]", "a.b" FETCH FIRST 1000 ROWS ONLY|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] unicode · page · awkward keys · unpaged
+  |SELECT * FROM "données"."Ünïcødé 表" ORDER BY "we""ird", "it's", "back`tick", "ümlaut", "[x]", "a.b" LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] unicode · page · empty name · paged
+  |SELECT * FROM "données"."Ünïcødé 表" ORDER BY "" FETCH FIRST 1000 ROWS ONLY|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] unicode · page · empty name · unpaged
+  |SELECT * FROM "données"."Ünïcødé 表" ORDER BY "" LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] unicode · page 3
+  |SELECT * FROM "données"."Ünïcødé 表" LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] unicode · page 3 · no key · paged
+  |SELECT * FROM "données"."Ünïcødé 表" OFFSET 200 ROWS FETCH NEXT 100 ROWS ONLY|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] unicode · page 3 · no key · unpaged
+  |SELECT * FROM "données"."Ünïcødé 表" LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] unicode · page 3 · one key · paged
+  |SELECT * FROM "données"."Ünïcødé 表" ORDER BY "id" OFFSET 200 ROWS FETCH NEXT 100 ROWS ONLY|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] unicode · page 3 · one key · unpaged
+  |SELECT * FROM "données"."Ünïcødé 表" ORDER BY "id" LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] unicode · page 3 · composite key · paged
+  |SELECT * FROM "données"."Ünïcødé 表" ORDER BY "id", "Region" OFFSET 200 ROWS FETCH NEXT 100 ROWS ONLY|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] unicode · page 3 · composite key · unpaged
+  |SELECT * FROM "données"."Ünïcødé 表" ORDER BY "id", "Region" LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] unicode · page 3 · awkward keys · paged
+  |SELECT * FROM "données"."Ünïcødé 表" ORDER BY "we""ird", "it's", "back`tick", "ümlaut", "[x]", "a.b" OFFSET 200 ROWS FETCH NEXT 100 ROWS ONLY|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] unicode · page 3 · awkward keys · unpaged
+  |SELECT * FROM "données"."Ünïcødé 表" ORDER BY "we""ird", "it's", "back`tick", "ümlaut", "[x]", "a.b" LIMIT 100 OFFSET 200|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] unicode · page 3 · empty name · paged
+  |SELECT * FROM "données"."Ünïcødé 表" ORDER BY "" OFFSET 200 ROWS FETCH NEXT 100 ROWS ONLY|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] unicode · page 3 · empty name · unpaged
+  |SELECT * FROM "données"."Ünïcødé 表" ORDER BY "" LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] unicode · filtered
+  |SELECT * FROM "données"."Ünïcødé 表" WHERE "Name" = 'it''s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] unicode · filtered · no key · paged
+  |SELECT * FROM "données"."Ünïcødé 表" WHERE "Name" = 'it''s' FETCH FIRST 1000 ROWS ONLY|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] unicode · filtered · no key · unpaged
+  |SELECT * FROM "données"."Ünïcødé 表" WHERE "Name" = 'it''s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] unicode · filtered · one key · paged
+  |SELECT * FROM "données"."Ünïcødé 表" WHERE "Name" = 'it''s' ORDER BY "id" FETCH FIRST 1000 ROWS ONLY|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] unicode · filtered · one key · unpaged
+  |SELECT * FROM "données"."Ünïcødé 表" WHERE "Name" = 'it''s' ORDER BY "id" LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] unicode · filtered · composite key · paged
+  |SELECT * FROM "données"."Ünïcødé 表" WHERE "Name" = 'it''s' ORDER BY "id", "Region" FETCH FIRST 1000 ROWS ONLY|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] unicode · filtered · composite key · unpaged
+  |SELECT * FROM "données"."Ünïcødé 表" WHERE "Name" = 'it''s' ORDER BY "id", "Region" LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] unicode · filtered · awkward keys · paged
+  |SELECT * FROM "données"."Ünïcødé 表" WHERE "Name" = 'it''s' ORDER BY "we""ird", "it's", "back`tick", "ümlaut", "[x]", "a.b" FETCH FIRST 1000 ROWS ONLY|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] unicode · filtered · awkward keys · unpaged
+  |SELECT * FROM "données"."Ünïcødé 表" WHERE "Name" = 'it''s' ORDER BY "we""ird", "it's", "back`tick", "ümlaut", "[x]", "a.b" LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] unicode · filtered · empty name · paged
+  |SELECT * FROM "données"."Ünïcødé 表" WHERE "Name" = 'it''s' ORDER BY "" FETCH FIRST 1000 ROWS ONLY|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] unicode · filtered · empty name · unpaged
+  |SELECT * FROM "données"."Ünïcødé 表" WHERE "Name" = 'it''s' ORDER BY "" LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] reserved · all
+  |SELECT * FROM "select"."order"|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] reserved · all · no key · paged
+  |SELECT * FROM "select"."order"|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] reserved · all · no key · unpaged
+  |SELECT * FROM "select"."order"|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] reserved · all · one key · paged
+  |SELECT * FROM "select"."order"|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] reserved · all · one key · unpaged
+  |SELECT * FROM "select"."order"|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] reserved · all · composite key · paged
+  |SELECT * FROM "select"."order"|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] reserved · all · composite key · unpaged
+  |SELECT * FROM "select"."order"|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] reserved · all · awkward keys · paged
+  |SELECT * FROM "select"."order"|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] reserved · all · awkward keys · unpaged
+  |SELECT * FROM "select"."order"|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] reserved · all · empty name · paged
+  |SELECT * FROM "select"."order"|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] reserved · all · empty name · unpaged
+  |SELECT * FROM "select"."order"|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] reserved · page
+  |SELECT * FROM "select"."order" LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] reserved · page · no key · paged
+  |SELECT * FROM "select"."order" FETCH FIRST 1000 ROWS ONLY|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] reserved · page · no key · unpaged
+  |SELECT * FROM "select"."order" LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] reserved · page · one key · paged
+  |SELECT * FROM "select"."order" ORDER BY "id" FETCH FIRST 1000 ROWS ONLY|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] reserved · page · one key · unpaged
+  |SELECT * FROM "select"."order" ORDER BY "id" LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] reserved · page · composite key · paged
+  |SELECT * FROM "select"."order" ORDER BY "id", "Region" FETCH FIRST 1000 ROWS ONLY|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] reserved · page · composite key · unpaged
+  |SELECT * FROM "select"."order" ORDER BY "id", "Region" LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] reserved · page · awkward keys · paged
+  |SELECT * FROM "select"."order" ORDER BY "we""ird", "it's", "back`tick", "ümlaut", "[x]", "a.b" FETCH FIRST 1000 ROWS ONLY|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] reserved · page · awkward keys · unpaged
+  |SELECT * FROM "select"."order" ORDER BY "we""ird", "it's", "back`tick", "ümlaut", "[x]", "a.b" LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] reserved · page · empty name · paged
+  |SELECT * FROM "select"."order" ORDER BY "" FETCH FIRST 1000 ROWS ONLY|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] reserved · page · empty name · unpaged
+  |SELECT * FROM "select"."order" ORDER BY "" LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] reserved · page 3
+  |SELECT * FROM "select"."order" LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] reserved · page 3 · no key · paged
+  |SELECT * FROM "select"."order" OFFSET 200 ROWS FETCH NEXT 100 ROWS ONLY|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] reserved · page 3 · no key · unpaged
+  |SELECT * FROM "select"."order" LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] reserved · page 3 · one key · paged
+  |SELECT * FROM "select"."order" ORDER BY "id" OFFSET 200 ROWS FETCH NEXT 100 ROWS ONLY|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] reserved · page 3 · one key · unpaged
+  |SELECT * FROM "select"."order" ORDER BY "id" LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] reserved · page 3 · composite key · paged
+  |SELECT * FROM "select"."order" ORDER BY "id", "Region" OFFSET 200 ROWS FETCH NEXT 100 ROWS ONLY|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] reserved · page 3 · composite key · unpaged
+  |SELECT * FROM "select"."order" ORDER BY "id", "Region" LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] reserved · page 3 · awkward keys · paged
+  |SELECT * FROM "select"."order" ORDER BY "we""ird", "it's", "back`tick", "ümlaut", "[x]", "a.b" OFFSET 200 ROWS FETCH NEXT 100 ROWS ONLY|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] reserved · page 3 · awkward keys · unpaged
+  |SELECT * FROM "select"."order" ORDER BY "we""ird", "it's", "back`tick", "ümlaut", "[x]", "a.b" LIMIT 100 OFFSET 200|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] reserved · page 3 · empty name · paged
+  |SELECT * FROM "select"."order" ORDER BY "" OFFSET 200 ROWS FETCH NEXT 100 ROWS ONLY|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] reserved · page 3 · empty name · unpaged
+  |SELECT * FROM "select"."order" ORDER BY "" LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] reserved · filtered
+  |SELECT * FROM "select"."order" WHERE "Name" = 'it''s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] reserved · filtered · no key · paged
+  |SELECT * FROM "select"."order" WHERE "Name" = 'it''s' FETCH FIRST 1000 ROWS ONLY|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] reserved · filtered · no key · unpaged
+  |SELECT * FROM "select"."order" WHERE "Name" = 'it''s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] reserved · filtered · one key · paged
+  |SELECT * FROM "select"."order" WHERE "Name" = 'it''s' ORDER BY "id" FETCH FIRST 1000 ROWS ONLY|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] reserved · filtered · one key · unpaged
+  |SELECT * FROM "select"."order" WHERE "Name" = 'it''s' ORDER BY "id" LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] reserved · filtered · composite key · paged
+  |SELECT * FROM "select"."order" WHERE "Name" = 'it''s' ORDER BY "id", "Region" FETCH FIRST 1000 ROWS ONLY|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] reserved · filtered · composite key · unpaged
+  |SELECT * FROM "select"."order" WHERE "Name" = 'it''s' ORDER BY "id", "Region" LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] reserved · filtered · awkward keys · paged
+  |SELECT * FROM "select"."order" WHERE "Name" = 'it''s' ORDER BY "we""ird", "it's", "back`tick", "ümlaut", "[x]", "a.b" FETCH FIRST 1000 ROWS ONLY|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] reserved · filtered · awkward keys · unpaged
+  |SELECT * FROM "select"."order" WHERE "Name" = 'it''s' ORDER BY "we""ird", "it's", "back`tick", "ümlaut", "[x]", "a.b" LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] reserved · filtered · empty name · paged
+  |SELECT * FROM "select"."order" WHERE "Name" = 'it''s' ORDER BY "" FETCH FIRST 1000 ROWS ONLY|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] reserved · filtered · empty name · unpaged
+  |SELECT * FROM "select"."order" WHERE "Name" = 'it''s' ORDER BY "" LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] mixed case · all
+  |SELECT * FROM "Sales"."OrderLines"|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] mixed case · all · no key · paged
+  |SELECT * FROM "Sales"."OrderLines"|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] mixed case · all · no key · unpaged
+  |SELECT * FROM "Sales"."OrderLines"|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] mixed case · all · one key · paged
+  |SELECT * FROM "Sales"."OrderLines"|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] mixed case · all · one key · unpaged
+  |SELECT * FROM "Sales"."OrderLines"|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] mixed case · all · composite key · paged
+  |SELECT * FROM "Sales"."OrderLines"|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] mixed case · all · composite key · unpaged
+  |SELECT * FROM "Sales"."OrderLines"|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] mixed case · all · awkward keys · paged
+  |SELECT * FROM "Sales"."OrderLines"|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] mixed case · all · awkward keys · unpaged
+  |SELECT * FROM "Sales"."OrderLines"|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] mixed case · all · empty name · paged
+  |SELECT * FROM "Sales"."OrderLines"|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] mixed case · all · empty name · unpaged
+  |SELECT * FROM "Sales"."OrderLines"|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] mixed case · page
+  |SELECT * FROM "Sales"."OrderLines" LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] mixed case · page · no key · paged
+  |SELECT * FROM "Sales"."OrderLines" FETCH FIRST 1000 ROWS ONLY|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] mixed case · page · no key · unpaged
+  |SELECT * FROM "Sales"."OrderLines" LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] mixed case · page · one key · paged
+  |SELECT * FROM "Sales"."OrderLines" ORDER BY "id" FETCH FIRST 1000 ROWS ONLY|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] mixed case · page · one key · unpaged
+  |SELECT * FROM "Sales"."OrderLines" ORDER BY "id" LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] mixed case · page · composite key · paged
+  |SELECT * FROM "Sales"."OrderLines" ORDER BY "id", "Region" FETCH FIRST 1000 ROWS ONLY|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] mixed case · page · composite key · unpaged
+  |SELECT * FROM "Sales"."OrderLines" ORDER BY "id", "Region" LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] mixed case · page · awkward keys · paged
+  |SELECT * FROM "Sales"."OrderLines" ORDER BY "we""ird", "it's", "back`tick", "ümlaut", "[x]", "a.b" FETCH FIRST 1000 ROWS ONLY|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] mixed case · page · awkward keys · unpaged
+  |SELECT * FROM "Sales"."OrderLines" ORDER BY "we""ird", "it's", "back`tick", "ümlaut", "[x]", "a.b" LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] mixed case · page · empty name · paged
+  |SELECT * FROM "Sales"."OrderLines" ORDER BY "" FETCH FIRST 1000 ROWS ONLY|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] mixed case · page · empty name · unpaged
+  |SELECT * FROM "Sales"."OrderLines" ORDER BY "" LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] mixed case · page 3
+  |SELECT * FROM "Sales"."OrderLines" LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] mixed case · page 3 · no key · paged
+  |SELECT * FROM "Sales"."OrderLines" OFFSET 200 ROWS FETCH NEXT 100 ROWS ONLY|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] mixed case · page 3 · no key · unpaged
+  |SELECT * FROM "Sales"."OrderLines" LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] mixed case · page 3 · one key · paged
+  |SELECT * FROM "Sales"."OrderLines" ORDER BY "id" OFFSET 200 ROWS FETCH NEXT 100 ROWS ONLY|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] mixed case · page 3 · one key · unpaged
+  |SELECT * FROM "Sales"."OrderLines" ORDER BY "id" LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] mixed case · page 3 · composite key · paged
+  |SELECT * FROM "Sales"."OrderLines" ORDER BY "id", "Region" OFFSET 200 ROWS FETCH NEXT 100 ROWS ONLY|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] mixed case · page 3 · composite key · unpaged
+  |SELECT * FROM "Sales"."OrderLines" ORDER BY "id", "Region" LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] mixed case · page 3 · awkward keys · paged
+  |SELECT * FROM "Sales"."OrderLines" ORDER BY "we""ird", "it's", "back`tick", "ümlaut", "[x]", "a.b" OFFSET 200 ROWS FETCH NEXT 100 ROWS ONLY|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] mixed case · page 3 · awkward keys · unpaged
+  |SELECT * FROM "Sales"."OrderLines" ORDER BY "we""ird", "it's", "back`tick", "ümlaut", "[x]", "a.b" LIMIT 100 OFFSET 200|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] mixed case · page 3 · empty name · paged
+  |SELECT * FROM "Sales"."OrderLines" ORDER BY "" OFFSET 200 ROWS FETCH NEXT 100 ROWS ONLY|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] mixed case · page 3 · empty name · unpaged
+  |SELECT * FROM "Sales"."OrderLines" ORDER BY "" LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] mixed case · filtered
+  |SELECT * FROM "Sales"."OrderLines" WHERE "Name" = 'it''s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] mixed case · filtered · no key · paged
+  |SELECT * FROM "Sales"."OrderLines" WHERE "Name" = 'it''s' FETCH FIRST 1000 ROWS ONLY|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] mixed case · filtered · no key · unpaged
+  |SELECT * FROM "Sales"."OrderLines" WHERE "Name" = 'it''s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] mixed case · filtered · one key · paged
+  |SELECT * FROM "Sales"."OrderLines" WHERE "Name" = 'it''s' ORDER BY "id" FETCH FIRST 1000 ROWS ONLY|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] mixed case · filtered · one key · unpaged
+  |SELECT * FROM "Sales"."OrderLines" WHERE "Name" = 'it''s' ORDER BY "id" LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] mixed case · filtered · composite key · paged
+  |SELECT * FROM "Sales"."OrderLines" WHERE "Name" = 'it''s' ORDER BY "id", "Region" FETCH FIRST 1000 ROWS ONLY|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] mixed case · filtered · composite key · unpaged
+  |SELECT * FROM "Sales"."OrderLines" WHERE "Name" = 'it''s' ORDER BY "id", "Region" LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] mixed case · filtered · awkward keys · paged
+  |SELECT * FROM "Sales"."OrderLines" WHERE "Name" = 'it''s' ORDER BY "we""ird", "it's", "back`tick", "ümlaut", "[x]", "a.b" FETCH FIRST 1000 ROWS ONLY|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] mixed case · filtered · awkward keys · unpaged
+  |SELECT * FROM "Sales"."OrderLines" WHERE "Name" = 'it''s' ORDER BY "we""ird", "it's", "back`tick", "ümlaut", "[x]", "a.b" LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] mixed case · filtered · empty name · paged
+  |SELECT * FROM "Sales"."OrderLines" WHERE "Name" = 'it''s' ORDER BY "" FETCH FIRST 1000 ROWS ONLY|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] mixed case · filtered · empty name · unpaged
+  |SELECT * FROM "Sales"."OrderLines" WHERE "Name" = 'it''s' ORDER BY "" LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] brackets and dots · all
+  |SELECT * FROM "[dbo]"."a.b"|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] brackets and dots · all · no key · paged
+  |SELECT * FROM "[dbo]"."a.b"|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] brackets and dots · all · no key · unpaged
+  |SELECT * FROM "[dbo]"."a.b"|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] brackets and dots · all · one key · paged
+  |SELECT * FROM "[dbo]"."a.b"|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] brackets and dots · all · one key · unpaged
+  |SELECT * FROM "[dbo]"."a.b"|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] brackets and dots · all · composite key · paged
+  |SELECT * FROM "[dbo]"."a.b"|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] brackets and dots · all · composite key · unpaged
+  |SELECT * FROM "[dbo]"."a.b"|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] brackets and dots · all · awkward keys · paged
+  |SELECT * FROM "[dbo]"."a.b"|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] brackets and dots · all · awkward keys · unpaged
+  |SELECT * FROM "[dbo]"."a.b"|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] brackets and dots · all · empty name · paged
+  |SELECT * FROM "[dbo]"."a.b"|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] brackets and dots · all · empty name · unpaged
+  |SELECT * FROM "[dbo]"."a.b"|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] brackets and dots · page
+  |SELECT * FROM "[dbo]"."a.b" LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] brackets and dots · page · no key · paged
+  |SELECT * FROM "[dbo]"."a.b" FETCH FIRST 1000 ROWS ONLY|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] brackets and dots · page · no key · unpaged
+  |SELECT * FROM "[dbo]"."a.b" LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] brackets and dots · page · one key · paged
+  |SELECT * FROM "[dbo]"."a.b" ORDER BY "id" FETCH FIRST 1000 ROWS ONLY|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] brackets and dots · page · one key · unpaged
+  |SELECT * FROM "[dbo]"."a.b" ORDER BY "id" LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] brackets and dots · page · composite key · paged
+  |SELECT * FROM "[dbo]"."a.b" ORDER BY "id", "Region" FETCH FIRST 1000 ROWS ONLY|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] brackets and dots · page · composite key · unpaged
+  |SELECT * FROM "[dbo]"."a.b" ORDER BY "id", "Region" LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] brackets and dots · page · awkward keys · paged
+  |SELECT * FROM "[dbo]"."a.b" ORDER BY "we""ird", "it's", "back`tick", "ümlaut", "[x]", "a.b" FETCH FIRST 1000 ROWS ONLY|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] brackets and dots · page · awkward keys · unpaged
+  |SELECT * FROM "[dbo]"."a.b" ORDER BY "we""ird", "it's", "back`tick", "ümlaut", "[x]", "a.b" LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] brackets and dots · page · empty name · paged
+  |SELECT * FROM "[dbo]"."a.b" ORDER BY "" FETCH FIRST 1000 ROWS ONLY|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] brackets and dots · page · empty name · unpaged
+  |SELECT * FROM "[dbo]"."a.b" ORDER BY "" LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] brackets and dots · page 3
+  |SELECT * FROM "[dbo]"."a.b" LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] brackets and dots · page 3 · no key · paged
+  |SELECT * FROM "[dbo]"."a.b" OFFSET 200 ROWS FETCH NEXT 100 ROWS ONLY|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] brackets and dots · page 3 · no key · unpaged
+  |SELECT * FROM "[dbo]"."a.b" LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] brackets and dots · page 3 · one key · paged
+  |SELECT * FROM "[dbo]"."a.b" ORDER BY "id" OFFSET 200 ROWS FETCH NEXT 100 ROWS ONLY|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] brackets and dots · page 3 · one key · unpaged
+  |SELECT * FROM "[dbo]"."a.b" ORDER BY "id" LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] brackets and dots · page 3 · composite key · paged
+  |SELECT * FROM "[dbo]"."a.b" ORDER BY "id", "Region" OFFSET 200 ROWS FETCH NEXT 100 ROWS ONLY|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] brackets and dots · page 3 · composite key · unpaged
+  |SELECT * FROM "[dbo]"."a.b" ORDER BY "id", "Region" LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] brackets and dots · page 3 · awkward keys · paged
+  |SELECT * FROM "[dbo]"."a.b" ORDER BY "we""ird", "it's", "back`tick", "ümlaut", "[x]", "a.b" OFFSET 200 ROWS FETCH NEXT 100 ROWS ONLY|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] brackets and dots · page 3 · awkward keys · unpaged
+  |SELECT * FROM "[dbo]"."a.b" ORDER BY "we""ird", "it's", "back`tick", "ümlaut", "[x]", "a.b" LIMIT 100 OFFSET 200|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] brackets and dots · page 3 · empty name · paged
+  |SELECT * FROM "[dbo]"."a.b" ORDER BY "" OFFSET 200 ROWS FETCH NEXT 100 ROWS ONLY|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] brackets and dots · page 3 · empty name · unpaged
+  |SELECT * FROM "[dbo]"."a.b" ORDER BY "" LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] brackets and dots · filtered
+  |SELECT * FROM "[dbo]"."a.b" WHERE "Name" = 'it''s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] brackets and dots · filtered · no key · paged
+  |SELECT * FROM "[dbo]"."a.b" WHERE "Name" = 'it''s' FETCH FIRST 1000 ROWS ONLY|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] brackets and dots · filtered · no key · unpaged
+  |SELECT * FROM "[dbo]"."a.b" WHERE "Name" = 'it''s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] brackets and dots · filtered · one key · paged
+  |SELECT * FROM "[dbo]"."a.b" WHERE "Name" = 'it''s' ORDER BY "id" FETCH FIRST 1000 ROWS ONLY|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] brackets and dots · filtered · one key · unpaged
+  |SELECT * FROM "[dbo]"."a.b" WHERE "Name" = 'it''s' ORDER BY "id" LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] brackets and dots · filtered · composite key · paged
+  |SELECT * FROM "[dbo]"."a.b" WHERE "Name" = 'it''s' ORDER BY "id", "Region" FETCH FIRST 1000 ROWS ONLY|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] brackets and dots · filtered · composite key · unpaged
+  |SELECT * FROM "[dbo]"."a.b" WHERE "Name" = 'it''s' ORDER BY "id", "Region" LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] brackets and dots · filtered · awkward keys · paged
+  |SELECT * FROM "[dbo]"."a.b" WHERE "Name" = 'it''s' ORDER BY "we""ird", "it's", "back`tick", "ümlaut", "[x]", "a.b" FETCH FIRST 1000 ROWS ONLY|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] brackets and dots · filtered · awkward keys · unpaged
+  |SELECT * FROM "[dbo]"."a.b" WHERE "Name" = 'it''s' ORDER BY "we""ird", "it's", "back`tick", "ümlaut", "[x]", "a.b" LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] brackets and dots · filtered · empty name · paged
+  |SELECT * FROM "[dbo]"."a.b" WHERE "Name" = 'it''s' ORDER BY "" FETCH FIRST 1000 ROWS ONLY|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] brackets and dots · filtered · empty name · unpaged
+  |SELECT * FROM "[dbo]"."a.b" WHERE "Name" = 'it''s' ORDER BY "" LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] backslash · all
+  |SELECT * FROM "back\\slash"."trail\\"|
+  = write_on=false select=true classify=ReadWrite [Unreadable] gate ro=Some(Upgrade(ReadWrite)) rw=Some(RunOnce) full=Some(RunOnce)
+
+[oracle] backslash · all · no key · paged
+  |SELECT * FROM "back\\slash"."trail\\"|
+  = write_on=false select=true classify=ReadWrite [Unreadable] gate ro=Some(Upgrade(ReadWrite)) rw=Some(RunOnce) full=Some(RunOnce)
+
+[oracle] backslash · all · no key · unpaged
+  |SELECT * FROM "back\\slash"."trail\\"|
+  = write_on=false select=true classify=ReadWrite [Unreadable] gate ro=Some(Upgrade(ReadWrite)) rw=Some(RunOnce) full=Some(RunOnce)
+
+[oracle] backslash · all · one key · paged
+  |SELECT * FROM "back\\slash"."trail\\"|
+  = write_on=false select=true classify=ReadWrite [Unreadable] gate ro=Some(Upgrade(ReadWrite)) rw=Some(RunOnce) full=Some(RunOnce)
+
+[oracle] backslash · all · one key · unpaged
+  |SELECT * FROM "back\\slash"."trail\\"|
+  = write_on=false select=true classify=ReadWrite [Unreadable] gate ro=Some(Upgrade(ReadWrite)) rw=Some(RunOnce) full=Some(RunOnce)
+
+[oracle] backslash · all · composite key · paged
+  |SELECT * FROM "back\\slash"."trail\\"|
+  = write_on=false select=true classify=ReadWrite [Unreadable] gate ro=Some(Upgrade(ReadWrite)) rw=Some(RunOnce) full=Some(RunOnce)
+
+[oracle] backslash · all · composite key · unpaged
+  |SELECT * FROM "back\\slash"."trail\\"|
+  = write_on=false select=true classify=ReadWrite [Unreadable] gate ro=Some(Upgrade(ReadWrite)) rw=Some(RunOnce) full=Some(RunOnce)
+
+[oracle] backslash · all · awkward keys · paged
+  |SELECT * FROM "back\\slash"."trail\\"|
+  = write_on=false select=true classify=ReadWrite [Unreadable] gate ro=Some(Upgrade(ReadWrite)) rw=Some(RunOnce) full=Some(RunOnce)
+
+[oracle] backslash · all · awkward keys · unpaged
+  |SELECT * FROM "back\\slash"."trail\\"|
+  = write_on=false select=true classify=ReadWrite [Unreadable] gate ro=Some(Upgrade(ReadWrite)) rw=Some(RunOnce) full=Some(RunOnce)
+
+[oracle] backslash · all · empty name · paged
+  |SELECT * FROM "back\\slash"."trail\\"|
+  = write_on=false select=true classify=ReadWrite [Unreadable] gate ro=Some(Upgrade(ReadWrite)) rw=Some(RunOnce) full=Some(RunOnce)
+
+[oracle] backslash · all · empty name · unpaged
+  |SELECT * FROM "back\\slash"."trail\\"|
+  = write_on=false select=true classify=ReadWrite [Unreadable] gate ro=Some(Upgrade(ReadWrite)) rw=Some(RunOnce) full=Some(RunOnce)
+
+[oracle] backslash · page
+  |SELECT * FROM "back\\slash"."trail\\" LIMIT 1000|
+  = write_on=false select=true classify=ReadWrite [Unreadable] gate ro=Some(Upgrade(ReadWrite)) rw=Some(RunOnce) full=Some(RunOnce)
+
+[oracle] backslash · page · no key · paged
+  |SELECT * FROM "back\\slash"."trail\\" FETCH FIRST 1000 ROWS ONLY|
+  = write_on=false select=false classify=ReadWrite [Unreadable] gate ro=Some(Upgrade(ReadWrite)) rw=Some(RunOnce) full=Some(RunOnce)
+
+[oracle] backslash · page · no key · unpaged
+  |SELECT * FROM "back\\slash"."trail\\" LIMIT 1000|
+  = write_on=false select=true classify=ReadWrite [Unreadable] gate ro=Some(Upgrade(ReadWrite)) rw=Some(RunOnce) full=Some(RunOnce)
+
+[oracle] backslash · page · one key · paged
+  |SELECT * FROM "back\\slash"."trail\\" ORDER BY "id" FETCH FIRST 1000 ROWS ONLY|
+  = write_on=false select=false classify=ReadWrite [Unreadable] gate ro=Some(Upgrade(ReadWrite)) rw=Some(RunOnce) full=Some(RunOnce)
+
+[oracle] backslash · page · one key · unpaged
+  |SELECT * FROM "back\\slash"."trail\\" ORDER BY "id" LIMIT 1000|
+  = write_on=false select=true classify=ReadWrite [Unreadable] gate ro=Some(Upgrade(ReadWrite)) rw=Some(RunOnce) full=Some(RunOnce)
+
+[oracle] backslash · page · composite key · paged
+  |SELECT * FROM "back\\slash"."trail\\" ORDER BY "id", "Region" FETCH FIRST 1000 ROWS ONLY|
+  = write_on=false select=false classify=ReadWrite [Unreadable] gate ro=Some(Upgrade(ReadWrite)) rw=Some(RunOnce) full=Some(RunOnce)
+
+[oracle] backslash · page · composite key · unpaged
+  |SELECT * FROM "back\\slash"."trail\\" ORDER BY "id", "Region" LIMIT 1000|
+  = write_on=false select=true classify=ReadWrite [Unreadable] gate ro=Some(Upgrade(ReadWrite)) rw=Some(RunOnce) full=Some(RunOnce)
+
+[oracle] backslash · page · awkward keys · paged
+  |SELECT * FROM "back\\slash"."trail\\" ORDER BY "we""ird", "it's", "back`tick", "ümlaut", "[x]", "a.b" FETCH FIRST 1000 ROWS ONLY|
+  = write_on=false select=false classify=ReadWrite [Unreadable] gate ro=Some(Upgrade(ReadWrite)) rw=Some(RunOnce) full=Some(RunOnce)
+
+[oracle] backslash · page · awkward keys · unpaged
+  |SELECT * FROM "back\\slash"."trail\\" ORDER BY "we""ird", "it's", "back`tick", "ümlaut", "[x]", "a.b" LIMIT 1000|
+  = write_on=false select=false classify=ReadWrite [Unreadable] gate ro=Some(Upgrade(ReadWrite)) rw=Some(RunOnce) full=Some(RunOnce)
+
+[oracle] backslash · page · empty name · paged
+  |SELECT * FROM "back\\slash"."trail\\" ORDER BY "" FETCH FIRST 1000 ROWS ONLY|
+  = write_on=false select=false classify=ReadWrite [Unreadable] gate ro=Some(Upgrade(ReadWrite)) rw=Some(RunOnce) full=Some(RunOnce)
+
+[oracle] backslash · page · empty name · unpaged
+  |SELECT * FROM "back\\slash"."trail\\" ORDER BY "" LIMIT 1000|
+  = write_on=false select=true classify=ReadWrite [Unreadable] gate ro=Some(Upgrade(ReadWrite)) rw=Some(RunOnce) full=Some(RunOnce)
+
+[oracle] backslash · page 3
+  |SELECT * FROM "back\\slash"."trail\\" LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadWrite [Unreadable] gate ro=Some(Upgrade(ReadWrite)) rw=Some(RunOnce) full=Some(RunOnce)
+
+[oracle] backslash · page 3 · no key · paged
+  |SELECT * FROM "back\\slash"."trail\\" OFFSET 200 ROWS FETCH NEXT 100 ROWS ONLY|
+  = write_on=false select=false classify=ReadWrite [Unreadable] gate ro=Some(Upgrade(ReadWrite)) rw=Some(RunOnce) full=Some(RunOnce)
+
+[oracle] backslash · page 3 · no key · unpaged
+  |SELECT * FROM "back\\slash"."trail\\" LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadWrite [Unreadable] gate ro=Some(Upgrade(ReadWrite)) rw=Some(RunOnce) full=Some(RunOnce)
+
+[oracle] backslash · page 3 · one key · paged
+  |SELECT * FROM "back\\slash"."trail\\" ORDER BY "id" OFFSET 200 ROWS FETCH NEXT 100 ROWS ONLY|
+  = write_on=false select=false classify=ReadWrite [Unreadable] gate ro=Some(Upgrade(ReadWrite)) rw=Some(RunOnce) full=Some(RunOnce)
+
+[oracle] backslash · page 3 · one key · unpaged
+  |SELECT * FROM "back\\slash"."trail\\" ORDER BY "id" LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadWrite [Unreadable] gate ro=Some(Upgrade(ReadWrite)) rw=Some(RunOnce) full=Some(RunOnce)
+
+[oracle] backslash · page 3 · composite key · paged
+  |SELECT * FROM "back\\slash"."trail\\" ORDER BY "id", "Region" OFFSET 200 ROWS FETCH NEXT 100 ROWS ONLY|
+  = write_on=false select=false classify=ReadWrite [Unreadable] gate ro=Some(Upgrade(ReadWrite)) rw=Some(RunOnce) full=Some(RunOnce)
+
+[oracle] backslash · page 3 · composite key · unpaged
+  |SELECT * FROM "back\\slash"."trail\\" ORDER BY "id", "Region" LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadWrite [Unreadable] gate ro=Some(Upgrade(ReadWrite)) rw=Some(RunOnce) full=Some(RunOnce)
+
+[oracle] backslash · page 3 · awkward keys · paged
+  |SELECT * FROM "back\\slash"."trail\\" ORDER BY "we""ird", "it's", "back`tick", "ümlaut", "[x]", "a.b" OFFSET 200 ROWS FETCH NEXT 100 ROWS ONLY|
+  = write_on=false select=false classify=ReadWrite [Unreadable] gate ro=Some(Upgrade(ReadWrite)) rw=Some(RunOnce) full=Some(RunOnce)
+
+[oracle] backslash · page 3 · awkward keys · unpaged
+  |SELECT * FROM "back\\slash"."trail\\" ORDER BY "we""ird", "it's", "back`tick", "ümlaut", "[x]", "a.b" LIMIT 100 OFFSET 200|
+  = write_on=false select=false classify=ReadWrite [Unreadable] gate ro=Some(Upgrade(ReadWrite)) rw=Some(RunOnce) full=Some(RunOnce)
+
+[oracle] backslash · page 3 · empty name · paged
+  |SELECT * FROM "back\\slash"."trail\\" ORDER BY "" OFFSET 200 ROWS FETCH NEXT 100 ROWS ONLY|
+  = write_on=false select=false classify=ReadWrite [Unreadable] gate ro=Some(Upgrade(ReadWrite)) rw=Some(RunOnce) full=Some(RunOnce)
+
+[oracle] backslash · page 3 · empty name · unpaged
+  |SELECT * FROM "back\\slash"."trail\\" ORDER BY "" LIMIT 100 OFFSET 200|
+  = write_on=false select=true classify=ReadWrite [Unreadable] gate ro=Some(Upgrade(ReadWrite)) rw=Some(RunOnce) full=Some(RunOnce)
+
+[oracle] backslash · filtered
+  |SELECT * FROM "back\\slash"."trail\\" WHERE "Name" = 'it''s' LIMIT 1000|
+  = write_on=false select=true classify=ReadWrite [Unreadable] gate ro=Some(Upgrade(ReadWrite)) rw=Some(RunOnce) full=Some(RunOnce)
+
+[oracle] backslash · filtered · no key · paged
+  |SELECT * FROM "back\\slash"."trail\\" WHERE "Name" = 'it''s' FETCH FIRST 1000 ROWS ONLY|
+  = write_on=false select=false classify=ReadWrite [Unreadable] gate ro=Some(Upgrade(ReadWrite)) rw=Some(RunOnce) full=Some(RunOnce)
+
+[oracle] backslash · filtered · no key · unpaged
+  |SELECT * FROM "back\\slash"."trail\\" WHERE "Name" = 'it''s' LIMIT 1000|
+  = write_on=false select=true classify=ReadWrite [Unreadable] gate ro=Some(Upgrade(ReadWrite)) rw=Some(RunOnce) full=Some(RunOnce)
+
+[oracle] backslash · filtered · one key · paged
+  |SELECT * FROM "back\\slash"."trail\\" WHERE "Name" = 'it''s' ORDER BY "id" FETCH FIRST 1000 ROWS ONLY|
+  = write_on=false select=false classify=ReadWrite [Unreadable] gate ro=Some(Upgrade(ReadWrite)) rw=Some(RunOnce) full=Some(RunOnce)
+
+[oracle] backslash · filtered · one key · unpaged
+  |SELECT * FROM "back\\slash"."trail\\" WHERE "Name" = 'it''s' ORDER BY "id" LIMIT 1000|
+  = write_on=false select=true classify=ReadWrite [Unreadable] gate ro=Some(Upgrade(ReadWrite)) rw=Some(RunOnce) full=Some(RunOnce)
+
+[oracle] backslash · filtered · composite key · paged
+  |SELECT * FROM "back\\slash"."trail\\" WHERE "Name" = 'it''s' ORDER BY "id", "Region" FETCH FIRST 1000 ROWS ONLY|
+  = write_on=false select=false classify=ReadWrite [Unreadable] gate ro=Some(Upgrade(ReadWrite)) rw=Some(RunOnce) full=Some(RunOnce)
+
+[oracle] backslash · filtered · composite key · unpaged
+  |SELECT * FROM "back\\slash"."trail\\" WHERE "Name" = 'it''s' ORDER BY "id", "Region" LIMIT 1000|
+  = write_on=false select=true classify=ReadWrite [Unreadable] gate ro=Some(Upgrade(ReadWrite)) rw=Some(RunOnce) full=Some(RunOnce)
+
+[oracle] backslash · filtered · awkward keys · paged
+  |SELECT * FROM "back\\slash"."trail\\" WHERE "Name" = 'it''s' ORDER BY "we""ird", "it's", "back`tick", "ümlaut", "[x]", "a.b" FETCH FIRST 1000 ROWS ONLY|
+  = write_on=false select=false classify=ReadWrite [Unreadable] gate ro=Some(Upgrade(ReadWrite)) rw=Some(RunOnce) full=Some(RunOnce)
+
+[oracle] backslash · filtered · awkward keys · unpaged
+  |SELECT * FROM "back\\slash"."trail\\" WHERE "Name" = 'it''s' ORDER BY "we""ird", "it's", "back`tick", "ümlaut", "[x]", "a.b" LIMIT 1000|
+  = write_on=false select=false classify=ReadWrite [Unreadable] gate ro=Some(Upgrade(ReadWrite)) rw=Some(RunOnce) full=Some(RunOnce)
+
+[oracle] backslash · filtered · empty name · paged
+  |SELECT * FROM "back\\slash"."trail\\" WHERE "Name" = 'it''s' ORDER BY "" FETCH FIRST 1000 ROWS ONLY|
+  = write_on=false select=false classify=ReadWrite [Unreadable] gate ro=Some(Upgrade(ReadWrite)) rw=Some(RunOnce) full=Some(RunOnce)
+
+[oracle] backslash · filtered · empty name · unpaged
+  |SELECT * FROM "back\\slash"."trail\\" WHERE "Name" = 'it''s' ORDER BY "" LIMIT 1000|
+  = write_on=false select=true classify=ReadWrite [Unreadable] gate ro=Some(Upgrade(ReadWrite)) rw=Some(RunOnce) full=Some(RunOnce)
+
+[oracle] no limit · paged
+  |SELECT * FROM "public"."accounts"|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] no limit · unpaged
+  |SELECT * FROM "public"."accounts"|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] limit with order by · paged
+  |SELECT * FROM "public"."accounts" ORDER BY "id" FETCH FIRST 5 ROWS ONLY|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] limit with order by · unpaged
+  |SELECT * FROM "public"."accounts" ORDER BY "id" LIMIT 5|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[oracle] limit and offset, no table · paged
+  (none)
+
+[oracle] limit and offset, no table · unpaged
+  (none)
+
+[oracle] non-numeric limit · paged
+  (none)
+
+[oracle] non-numeric limit · unpaged
   (none)
 
 [mongodb] plain · all

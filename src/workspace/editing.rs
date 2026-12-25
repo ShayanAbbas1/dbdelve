@@ -5,11 +5,12 @@
 
 use super::*;
 use crate::actions::StepPastEdge;
+use crate::choices::{Choice, Choices};
 use crate::db::{StepKind, VerifiedStep};
 use crate::result_grid::{DraftRow, RowDeletes};
 use crate::session::{
-    APPLY_IN_TRANSACTION, AfterEdits, ParkedRefresh, Refresh, ReviewSlot, StaleEdit, StaleResume,
-    Verification, insert_placeholder, refreshing,
+    APPLY_IN_TRANSACTION, AfterEdits, ExportTo, ParkedRefresh, PendingExport, Refresh, ReviewSlot,
+    StaleEdit, StaleResume, Verification, insert_placeholder, refreshing,
 };
 
 impl Workspace {
@@ -82,7 +83,7 @@ impl Workspace {
             }
             return;
         }
-        let (schema, table, columns) = match active {
+        let (schema, table, columns, offered) = match active {
             Tab::Object(id) => {
                 let Some(tab) = profile.session.objects.iter().find(|tab| tab.id == id) else {
                     return;
@@ -127,16 +128,32 @@ impl Workspace {
                     .filter(|column| !engine.new_row_omits(&column.name))
                     .map(|column| (column.name.clone(), column.data_type.clone()))
                     .collect();
-                (tab.schema.clone(), tab.name.clone(), columns)
+                let offered = structure
+                    .columns
+                    .iter()
+                    .filter_map(|column| {
+                        let values: Vec<gpui::SharedString> =
+                            column.choices.iter().cloned().map(Into::into).collect();
+                        // `DEFAULT` here leaves the column out of the `INSERT`,
+                        // which every engine takes: `Engine::assigns_default`
+                        // is about an `UPDATE`, and is not asked.
+                        let default = column.default.is_some();
+                        let choices = Choices::new(&values, column.nullable, default, "".into())?;
+                        Some((column.name.clone(), choices))
+                    })
+                    .collect();
+                (tab.schema.clone(), tab.name.clone(), columns, offered)
             }
             // The grid's own columns, where its rows are written back to: one
             // table, which is never so for a join or a computed result.
             Tab::Query(_) => {
-                let Some(target) = profile.session.query_insert_target(self.target(), cx) else {
+                let Some((schema, table, columns)) =
+                    profile.session.query_insert_target(self.target(), cx)
+                else {
                     self.note("These rows take no new row.".into(), cx);
                     return;
                 };
-                target
+                (schema, table, columns, Vec::new())
             }
         };
         if self.refuses_in_transaction(cx) {
@@ -164,6 +181,10 @@ impl Workspace {
                 },
             )
             .detach();
+            let choices = offered
+                .iter()
+                .find(|(name, _)| *name == column)
+                .map(|(_, choices): &(String, Choices)| choices.clone());
             fields.push(InsertField {
                 column,
                 data_type,
@@ -171,6 +192,7 @@ impl Workspace {
                 nulled: false,
                 touched: false,
                 sends_empty,
+                choices,
             });
         }
 
@@ -180,6 +202,7 @@ impl Workspace {
                 schema,
                 table,
                 fields,
+                typing: None,
             });
             profile.session.reveal_results(active);
         }
@@ -221,6 +244,132 @@ impl Workspace {
         });
     }
 
+    /// `escape` in a field of the New row form or the row panel: put its list
+    /// away. `false` where none shows.
+    pub(crate) fn close_field_choices(&mut self, cx: &mut Context<Self>) -> bool {
+        let inserting = self
+            .profile()
+            .and_then(|profile| profile.session.insert_form.as_ref()?.typing);
+        let closed = if let Some(index) = inserting
+            && let Some((choices, input)) = self.shown_insert_choices(index, cx)
+        {
+            choices.close(input.read(cx).value());
+            true
+        } else if let Some(col) = self.row_panel.typing
+            && let Some((choices, input)) = self.shown_row_choices(col, cx)
+        {
+            choices.close(input.read(cx).value());
+            true
+        } else {
+            false
+        };
+        if closed {
+            cx.notify();
+        }
+        closed
+    }
+
+    /// Note which field of the New row form has the keyboard and narrow its
+    /// list to what it holds, from render for the window focus is read from. A
+    /// field's list shows while it does, so it opens as the field is entered
+    /// and goes as it is left. Read here rather than from the input's focus
+    /// events, which gpui raises only in an active window, and a test's is
+    /// not one until the test activates it.
+    pub(crate) fn sync_insert_choices(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(form) = self
+            .profile_mut()
+            .and_then(|profile| profile.session.insert_form.as_mut())
+        else {
+            return;
+        };
+        let typing = form
+            .fields
+            .iter()
+            .position(|field| field.input.focus_handle(cx).is_focused(window));
+        let entered = typing != form.typing;
+        form.typing = typing;
+        if let Some(field) = typing.and_then(|index| form.fields.get_mut(index))
+            && let Some(choices) = &mut field.choices
+        {
+            let text = field.input.read(cx).value();
+            if entered {
+                choices.open(text);
+            } else {
+                choices.narrow(&text);
+            }
+        }
+    }
+
+    /// `up` and `down` in field `index`: along its list while one shows.
+    /// `false` where none does, and the keystroke is the input's.
+    pub(crate) fn step_insert_choice(
+        &mut self,
+        index: usize,
+        by: isize,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((choices, _)) = self.shown_insert_choices(index, cx) else {
+            return false;
+        };
+        choices.step(by);
+        cx.notify();
+        true
+    }
+
+    /// The list under field `index`, while it shows, and the field's input.
+    /// Narrowed here too: a key can arrive before the frame that follows what
+    /// was typed ahead of it.
+    fn shown_insert_choices(
+        &mut self,
+        index: usize,
+        cx: &App,
+    ) -> Option<(&mut Choices, Entity<InputState>)> {
+        let form = self.profile_mut()?.session.insert_form.as_mut()?;
+        if form.typing != Some(index) {
+            return None;
+        }
+        let field = form.fields.get_mut(index)?;
+        let choices = field.choices.as_mut()?;
+        choices.narrow(&field.input.read(cx).value());
+        choices.is_shown().then(|| (choices, field.input.clone()))
+    }
+
+    /// Enter in field `index`, or a click on the `nth` entry of its list: the
+    /// highlighted value goes into the field, and `NULL` and `DEFAULT` do
+    /// what their chips do. `false` where no list shows, and Enter is the
+    /// input's.
+    pub(crate) fn pick_insert_choice(
+        &mut self,
+        index: usize,
+        nth: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((choices, input)) = self.shown_insert_choices(index, cx) else {
+            return false;
+        };
+        if let Some(nth) = nth {
+            choices.highlight(nth);
+        }
+        match choices.picked().cloned() {
+            Some(Choice::Value(value)) => {
+                self.set_insert_input(index, value, window, cx);
+                // Set from code, the input raises no change event to do this.
+                self.touch_insert_field(index, window, cx);
+            }
+            Some(Choice::Null) => {
+                self.set_insert_state(index, true, false, window, cx);
+                self.set_insert_input(index, "".into(), window, cx);
+            }
+            Some(Choice::Default) => self.default_insert_field(index, window, cx),
+            None => {
+                choices.close(input.read(cx).value());
+                cx.notify();
+            }
+        }
+        true
+    }
+
     /// Typing is the latest word, so it turns a NULL off.
     pub(crate) fn touch_insert_field(
         &mut self,
@@ -248,7 +397,7 @@ impl Workspace {
             self.default_insert_field(index, window, cx);
         } else {
             self.set_insert_state(index, true, false, window, cx);
-            self.clear_insert_input(index, window, cx);
+            self.set_insert_input(index, "".into(), window, cx);
         }
     }
 
@@ -261,7 +410,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.set_insert_state(index, false, false, window, cx);
-        self.clear_insert_input(index, window, cx);
+        self.set_insert_input(index, "".into(), window, cx);
     }
 
     fn set_insert_state(
@@ -287,15 +436,25 @@ impl Workspace {
         }
     }
 
-    fn clear_insert_input(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+    /// Put `text` in the field for the user, which also puts its list away.
+    fn set_insert_input(
+        &mut self,
+        index: usize,
+        text: gpui::SharedString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(form) = self
-            .profile()
-            .and_then(|profile| profile.session.insert_form.as_ref())
-            && let Some(field) = form.fields.get(index)
+            .profile_mut()
+            .and_then(|profile| profile.session.insert_form.as_mut())
+            && let Some(field) = form.fields.get_mut(index)
         {
+            if let Some(choices) = &mut field.choices {
+                choices.close(text.clone());
+            }
             field
                 .input
-                .update(cx, |input, cx| input.set_value("", window, cx));
+                .update(cx, |input, cx| input.set_value(text, window, cx));
         }
     }
 
@@ -1060,6 +1219,61 @@ impl Workspace {
         self.stage_value(NewValue::Null, window, cx);
     }
 
+    /// Drop the active cell's staged edit, leaving the row's others. Refused
+    /// where staging is (`may_stage_into`): a batch on screen was generated
+    /// from the pending set as it stood.
+    pub(crate) fn revert_cell(
+        &mut self,
+        _: &RevertCell,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(profile) = self.profile() else {
+            return;
+        };
+        let tab = profile.session.active;
+        if profile.session.shows_key_tree(tab) || !profile.session.may_stage_into(tab) {
+            return;
+        }
+        let Some(results) = profile.session.active_results().cloned() else {
+            return;
+        };
+        let Some((row, col)) = results.read(cx).delegate().active() else {
+            return;
+        };
+        let (reverted, grid_clean) = results.update(cx, |table, cx| {
+            let reverted = table.delegate_mut().discard_cell(row, col);
+            if reverted {
+                table.refresh(cx);
+            }
+            (reverted, !table.delegate().has_pending())
+        });
+        if reverted {
+            // As `discard_edits` does, once nothing is staged: the tab's
+            // notice (a refusal, a failed batch, edits kept over a refresh)
+            // and the draft's refusal describe the staged set, and while any
+            // other row or cell still holds an edit they still do.
+            if grid_clean {
+                if let Some(profile) = self.profile_mut() {
+                    profile
+                        .session
+                        .tab_notice
+                        .take_if(|(noticed, _)| *noticed == tab);
+                }
+                self.clear_draft_refusal();
+            }
+            // A window with nothing focused has no dispatch path at all.
+            results.focus_handle(cx).focus(window, cx);
+            // Closing the palette asked for the tab's own focus, the editor on
+            // a query tab, which the next render would hand it, off the grid
+            // this just focused.
+            if let Some(profile) = self.profile_mut() {
+                profile.session.editor_needs_focus = false;
+            }
+            cx.notify();
+        }
+    }
+
     /// The empty string, which is a different write from a `NULL` and the one
     /// an input cannot produce: an input closed as it opened records nothing
     /// (`ResultGrid::commit_text`), and a NULL or a staged keyword opens empty,
@@ -1254,6 +1468,109 @@ impl Workspace {
         staged
     }
 
+    /// The list under row panel field `col`, while it shows, and the field's
+    /// input. Narrowed as `shown_insert_choices` does, for its reason.
+    fn shown_row_choices(
+        &mut self,
+        col: usize,
+        cx: &App,
+    ) -> Option<(&mut Choices, Entity<gpui_component::input::TextareaState>)> {
+        if self.row_panel.typing != Some(col) {
+            return None;
+        }
+        let inputs = self.row_panel.inputs.as_mut()?;
+        let field = inputs.fields.get_mut(col)?.as_mut()?;
+        let choices = field.choices.as_mut()?;
+        choices.narrow(&field.input.read(cx).value());
+        choices.is_shown().then(|| (choices, field.input.clone()))
+    }
+
+    /// `up` and `down` in row panel field `col`: along its list while one
+    /// shows. `false` where none does, and the keystroke is the field's.
+    pub(crate) fn step_row_choice(
+        &mut self,
+        col: usize,
+        by: isize,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((choices, _)) = self.shown_row_choices(col, cx) else {
+            return false;
+        };
+        choices.step(by);
+        cx.notify();
+        true
+    }
+
+    /// Enter in row panel field `col`, or a click on the `nth` entry of its
+    /// list: a highlighted value goes into the field and is staged as typed
+    /// text is, and `NULL` and `DEFAULT` as their chips stage them. With
+    /// nothing highlighted the field's text is staged. `false` where no list
+    /// shows, and Enter is the field's.
+    pub(crate) fn pick_row_choice(
+        &mut self,
+        row: usize,
+        col: usize,
+        nth: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((choices, input)) = self.shown_row_choices(col, cx) else {
+            return false;
+        };
+        if let Some(nth) = nth {
+            choices.highlight(nth);
+        }
+        let text = match choices.picked().cloned() {
+            Some(Choice::Null) => {
+                self.stage_row_keyword(row, col, NewValue::Null, window, cx);
+                return true;
+            }
+            Some(Choice::Default) => {
+                self.stage_row_keyword(row, col, NewValue::Default, window, cx);
+                return true;
+            }
+            Some(Choice::Value(value)) => value,
+            None => input.read(cx).value(),
+        };
+        choices.close(text.clone());
+        input.update(cx, |input, cx| {
+            if input.value() != text {
+                input.set_value(text, window, cx);
+            }
+        });
+        self.commit_row_input(&input, cx);
+        cx.notify();
+        true
+    }
+
+    /// Stage `NULL` or `DEFAULT` picked from a field's list. The text typed to
+    /// find it goes first: a prompt raised by the staging takes the keyboard,
+    /// and the blur would stage that text as a value in the keyword's place.
+    fn stage_row_keyword(
+        &mut self,
+        row: usize,
+        col: usize,
+        keyword: NewValue,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(field) = self
+            .row_panel
+            .inputs
+            .as_mut()
+            .and_then(|inputs| inputs.fields.get_mut(col)?.as_mut())
+        {
+            let seed = field.seed.clone();
+            if let Some(choices) = &mut field.choices {
+                choices.close(seed.clone());
+            }
+            field
+                .input
+                .update(cx, |input, cx| input.set_value(seed, window, cx));
+        }
+        self.stage_row_field(row, col, keyword, window, cx);
+    }
+
     /// A row panel chip. The input beside it is refilled even while it has
     /// the keyboard -- a button does not take focus -- since otherwise its
     /// old text would be staged back over the chip's value on the next blur.
@@ -1287,6 +1604,9 @@ impl Workspace {
             field
                 .input
                 .update(cx, |input, cx| input.set_value(seed.clone(), window, cx));
+            if let Some(choices) = &mut field.choices {
+                choices.close(seed.clone());
+            }
             field.seed = seed;
         }
         true
@@ -1895,6 +2215,66 @@ impl Workspace {
         else {
             return;
         };
+        self.copy_picked(format, picked, None, cx);
+    }
+
+    /// What the user picked out of the grid in front, where the grid is what
+    /// shows: the JSON, map and tree views paint no selection. One cell is no
+    /// pick, being only where the ring is.
+    fn picked_rows(&self, format: ExportFormat, cx: &App) -> Option<Box<db::QueryResult>> {
+        let Some(Focus::Grid(grid)) = self.front_grid(cx) else {
+            return None;
+        };
+        match grid.read(cx).delegate().pick_copy(format)? {
+            result_grid::Picked::Rows(rows) => Some(rows),
+            result_grid::Picked::Value(_) => None,
+        }
+    }
+
+    /// Hand the keyboard to the grid if rows are picked in it, so `cmd+c`
+    /// copies them. With none picked it stays where it was.
+    pub(super) fn focus_picked_rows(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .picked_rows(self.effective_export_format(cx), cx)
+            .is_some()
+        {
+            self.focus_shown_result(window, cx);
+        }
+    }
+
+    /// Export's Copy to clipboard: the rows picked in the grid, or the whole
+    /// result with none picked. A pick is whole however short the result fell,
+    /// so only the latter asks. A column picked while rows are arriving is not
+    /// whole yet, and is refused.
+    pub(super) fn copy_picked_or_results(&mut self, format: ExportFormat, cx: &mut Context<Self>) {
+        let Some(rows) = self.picked_rows(format, cx) else {
+            self.copy_results_as(format, cx);
+            return;
+        };
+        if let Some(short @ Short::Streaming) = self.short(cx)
+            && self.shown_grid(cx).is_some_and(|grid| grid.picks_columns())
+        {
+            self.note(short.refusal("copying"), cx);
+            return;
+        }
+        let copied = format!(
+            "Copied {} selected {} as {}.",
+            group_thousands(rows.rows.len() as u64),
+            if rows.rows.len() == 1 { "row" } else { "rows" },
+            format.label()
+        );
+        self.copy_picked(format, result_grid::Picked::Rows(rows), Some(copied), cx);
+    }
+
+    /// `picked` on the clipboard in `format`, and `copied` said once it is
+    /// there.
+    fn copy_picked(
+        &mut self,
+        format: ExportFormat,
+        picked: result_grid::Picked,
+        copied: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         // A single cell is copied as it is, and needs nothing from the table.
         let inserts =
             format == ExportFormat::Inserts && matches!(picked, result_grid::Picked::Rows(_));
@@ -1910,9 +2290,13 @@ impl Workspace {
                 .read(cx)
                 .delegate()
                 .render_copy(format, &picked, relation)
-                .and_then(|copied| views::put_on_clipboard(copied, cx))
+                .and_then(|item| views::put_on_clipboard(item, cx))
             {
-                Ok(()) => {}
+                Ok(()) => {
+                    if let Some(copied) = copied {
+                        workspace.confirm(copied, cx);
+                    }
+                }
                 Err(message) => workspace.note(message, cx),
             }
         });
@@ -2091,11 +2475,40 @@ impl Workspace {
 
     /// The export's text on the clipboard rather than in a file, under the same
     /// rules: the rows the server returned, no pending edits, and a capped
-    /// snapshot refused rather than copied short.
+    /// result asked about rather than copied short.
     pub(crate) fn copy_results_as(&mut self, format: ExportFormat, cx: &mut Context<Self>) {
-        if !self.has_results(cx) || self.refuse_capped("copying", cx) {
+        if !self.has_results(cx) {
             return;
         }
+        let Some(short) = self.short(cx) else {
+            self.copy_shown(format, cx);
+            return;
+        };
+        let Some(showing) = short.showing() else {
+            self.note(short.refusal("copying"), cx);
+            return;
+        };
+        let Some(rows_id) = self.shown_grid(cx).map(ResultGrid::rows_id) else {
+            return;
+        };
+        let Some(profile) = self.profile_mut() else {
+            return;
+        };
+        profile.session.pending_export = Some(PendingExport {
+            format,
+            tab: profile.session.active,
+            showing,
+            rows_id,
+            situation: short.situation(),
+            to: ExportTo::Clipboard {
+                remedy: short.remedy(),
+            },
+        });
+        cx.notify();
+    }
+
+    /// Every row the grid in front holds, on the clipboard.
+    pub(super) fn copy_shown(&mut self, format: ExportFormat, cx: &mut Context<Self>) {
         let inserts =
             format.effective(self.engine(), &self.insert_target(cx)) == ExportFormat::Inserts;
         self.knowing_the_table_then(inserts, cx, move |workspace, cx| {
@@ -2178,27 +2591,18 @@ impl Workspace {
         .detach();
     }
 
-    /// A restored snapshot holds at most `GRID_ROW_CAP` rows of a larger
-    /// result, and a run at most the row limit. Writing those out is quietly
-    /// short of what the status bar says the tab is showing, so this says how
-    /// to get the rest instead.
-    fn refuse_capped(&mut self, doing: &str, cx: &mut Context<Self>) -> bool {
-        let Some(short) = self.short(cx) else {
-            return false;
-        };
-        self.note(short.refusal(doing), cx);
-        true
+    /// The grid of the result in front.
+    pub(super) fn shown_grid<'a>(&self, cx: &'a App) -> Option<&'a ResultGrid> {
+        let results = self.profile()?.session.active_results()?;
+        Some(results.read(cx).delegate())
     }
 
     /// How the rows in front fall short of the result they came from, if
-    /// they do.
+    /// they do: a restored snapshot holds at most `GRID_ROW_CAP` rows of a
+    /// larger result, and a run at most the row limit. Writing those out
+    /// unasked is quietly short of the result.
     pub(crate) fn short(&self, cx: &App) -> Option<Short> {
-        let grid = self
-            .profile()?
-            .session
-            .active_results()?
-            .read(cx)
-            .delegate();
+        let grid = self.shown_grid(cx)?;
         let showing = grid.result().rows.len();
         if grid.streamed_set().is_some() {
             return Some(Short::Streaming);
@@ -3403,12 +3807,13 @@ impl Short {
 
     /// [`Short::situation`], and what to do about it before `doing`.
     pub(crate) fn refusal(&self, doing: &str) -> String {
-        let remedy = match self {
-            Short::Streaming => {
-                return format!(
-                    "Rows are still arriving. Wait for the statement to finish before {doing}."
-                );
-            }
+        format!("{} {} before {doing}.", self.situation(), self.remedy())
+    }
+
+    /// What brings the rest of the rows.
+    pub(crate) fn remedy(&self) -> &'static str {
+        match self {
+            Short::Streaming => "Wait for the statement to finish",
             Short::Stopped(db::Stopped::Cancelled, _) => "Run it again",
             Short::Capped { snapshot: true, .. } => "Refresh it",
             Short::Stopped(db::Stopped::AtLimit, _)
@@ -3416,8 +3821,7 @@ impl Short {
                 snapshot: false, ..
             }
             | Short::Page { .. } => "Raise it and run the statement again",
-        };
-        format!("{} {remedy} before {doing}.", self.situation())
+        }
     }
 }
 

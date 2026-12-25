@@ -1899,10 +1899,11 @@ impl Workspace {
     /// The mode an agent's call to `profile` is judged under: the lower of the
     /// window's own and the one the file held at the last read.
     pub(crate) fn agent_mode(&self, profile: &Profile) -> Mode {
+        let mode = profile.effective_mode();
         self.agent
             .saved_modes
             .get(&profile.id)
-            .map_or(profile.mode, |saved| profile.mode.min(*saved))
+            .map_or(mode, |saved| mode.min(*saved))
     }
 
     /// Open the socket and, only once that has worked, save that access is on.

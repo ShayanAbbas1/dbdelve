@@ -30,7 +30,7 @@ const PIN_FILLED_DATA: IconData = IconData {
     ..*icondata_lu::LuPin
 };
 
-const ICONS: [(&str, &IconData); 99] = [
+const ICONS: &[(&str, &IconData)] = &[
     ("icons/git-fork.svg", icondata_lu::LuGitFork),
     ("icons/chevron-down.svg", icondata_lu::LuChevronDown),
     ("icons/chevron-right.svg", icondata_lu::LuChevronRight),
@@ -83,6 +83,8 @@ const ICONS: [(&str, &IconData); 99] = [
     ("icons/history.svg", icondata_lu::LuHistory),
     ("icons/refresh-cw.svg", icondata_lu::LuRefreshCw),
     ("icons/panel-left.svg", icondata_lu::LuPanelLeft),
+    ("icons/rows-2.svg", icondata_lu::LuRows2),
+    ("icons/columns-2.svg", icondata_lu::LuColumns2),
     ("icons/panel-right.svg", icondata_lu::LuPanelRight),
     ("icons/panel-bottom.svg", icondata_lu::LuPanelBottom),
     ("icons/copy.svg", icondata_lu::LuCopy),
@@ -126,9 +128,11 @@ const ICONS: [(&str, &IconData); 99] = [
     ("icons/engine-sqlite.svg", icondata_si::SiSqlite),
     ("icons/engine-turso.svg", icondata_si::SiTurso),
     ("icons/engine-duckdb.svg", icondata_si::SiDuckdb),
+    ("icons/engine-databricks.svg", icondata_si::SiDatabricks),
     ("icons/engine-snowflake.svg", icondata_si::SiSnowflake),
     ("icons/engine-clickhouse.svg", icondata_si::SiClickhouse),
     ("icons/engine-sqlserver.svg", icondata_lu::LuServer),
+    ("icons/engine-oracle.svg", icondata_lu::LuHardDrive),
     ("icons/engine-mongodb.svg", icondata_si::SiMongodb),
     ("icons/engine-redis.svg", icondata_si::SiRedis),
     ("icons/bot.svg", icondata_lu::LuBot),
@@ -198,6 +202,8 @@ pub mod icon {
     pub const SIDEBAR: &str = "icons/panel-left.svg";
     pub const COLLAPSE_ALL: &str = "icons/chevrons-down-up.svg";
     pub const EXPAND_ALL: &str = "icons/chevrons-up-down.svg";
+    pub const SPLIT_DOWN: &str = "icons/rows-2.svg";
+    pub const SPLIT: &str = "icons/columns-2.svg";
     /// Folds the row panel beside a grid away, and brings it back.
     pub const ROW_PANEL: &str = "icons/panel-right.svg";
     /// Hides the results pane under a query's editor, and brings it back.
@@ -426,6 +432,8 @@ mod tests {
             icon::READ_WRITE,
             icon::FULL_ACCESS,
             icon::SIDEBAR,
+            icon::SPLIT_DOWN,
+            icon::SPLIT,
             icon::ROW_PANEL,
             icon::RESULTS,
             icon::SORT_UP,

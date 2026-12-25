@@ -410,7 +410,9 @@ impl<F: Fn(&str) -> Result<QueryResult, DbError>> Schema<F> {
             | Engine::MariaDb
             | Engine::DuckDb
             | Engine::SqlServer
+            | Engine::Oracle
             | Engine::Snowflake
+            | Engine::Databricks
             | Engine::ClickHouse
             | Engine::MongoDb
             | Engine::Redis
@@ -427,7 +429,9 @@ impl<F: Fn(&str) -> Result<QueryResult, DbError>> Schema<F> {
             | Engine::MariaDb
             | Engine::DuckDb
             | Engine::SqlServer
+            | Engine::Oracle
             | Engine::Snowflake
+            | Engine::Databricks
             | Engine::ClickHouse
             | Engine::MongoDb
             | Engine::Redis

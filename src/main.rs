@@ -4,6 +4,7 @@
 mod actions;
 mod agent;
 mod channel;
+mod choices;
 mod completion;
 mod connection_form;
 mod db;
@@ -73,20 +74,20 @@ use actions::{
     CloseTab, CollapseAllSchemas, CommandPalette, CommitTransaction, CopyCell, CopyDiagnostics,
     CopyPlan, CopyResults, CopyRow, CopyRows, CopySelection, CustomRowLimit, CycleMode, DeleteRow,
     DiscardEdits, Disconnect, EditCell, ExpandAllSchemas, ExplainQuery, FollowForeignKey,
-    FormatQuery, FuzzyOpen, GoToColumn, Hide, HideColumn, HideOthers, ImportConnections,
+    FormatQuery, FuzzyOpen, GoToColumn, Hide, HideColumn, HideOthers, HidePane, ImportConnections,
     ImportRows, ImportRowsFromClipboard, LimitTarget, MenuImportRowsFromClipboard, Minimize,
     MoveTabLeft, MoveTabRight, NewConnection, NewProject, NewQuery, NewRow, NextEdit, NextPage,
     NextProfile, NextResult, NextTab, OpenLogsFolder, OpenReference, OpenSettings, OpenSqlFiles,
     PreviousEdit, PreviousPage, PreviousProfile, PreviousResult, PreviousTab, Quit,
     RefreshConnection, RefreshRelation, RefuseEdit, RemoveFilter, RequestWriteMode,
-    ResetConfirmations, ResetEditorZoom, RollbackTransaction, RunQuery, SaveQuery, SaveQueryAs,
-    SearchEverything, SelectDatabase, SelectTheme, SetDefault, SetDefaultRowLimit, SetEmpty,
-    SetFilterColumn, SetFilterOperator, SetFilterRaw, SetMode, SetNull, SetQueryLimit, SetRowLimit,
-    ShowAll, ShowAllColumns, ShowEditor, ShowMessages, ShowReferences, SortActiveColumn,
-    SortColumn, SubmitConnection, SwitchConnection, ToggleAutoCommit, ToggleComment,
-    ToggleFilterJoin, ToggleJsonResults, ToggleMapResults, ToggleNextJoin, TogglePinColumn,
-    ToggleResults, ToggleRowEdit, ToggleRowPanel, ToggleSidebar, ToggleStructure, ZoomEditorIn,
-    ZoomEditorOut,
+    ResetConfirmations, ResetEditorZoom, RevertCell, RollbackTransaction, RunQuery, SaveQuery,
+    SaveQueryAs, SearchEverything, SelectDatabase, SelectTheme, SetDefault, SetDefaultRowLimit,
+    SetEmpty, SetFilterColumn, SetFilterOperator, SetFilterRaw, SetMode, SetNull, SetQueryLimit,
+    SetRowLimit, ShowAll, ShowAllColumns, ShowEditor, ShowMessages, ShowReferences,
+    SortActiveColumn, SortColumn, SplitDown, SplitLeft, SplitRight, SplitUp, SubmitConnection,
+    SwitchConnection, ToggleAutoCommit, ToggleComment, ToggleFilterJoin, ToggleJsonResults,
+    ToggleMapResults, ToggleNextJoin, TogglePinColumn, ToggleResults, ToggleRowEdit,
+    ToggleRowPanel, ToggleSidebar, ToggleSplit, ToggleStructure, ZoomEditorIn, ZoomEditorOut,
 };
 use completion::SchemaCompletions;
 use connection_form::{ConnectionForm, default_profile_name};
@@ -525,6 +526,12 @@ pub(crate) fn app_menus(imports_rows: bool) -> Vec<Menu> {
             disabled: false,
             items: vec![
                 MenuItem::action("Toggle Sidebar", ToggleSidebar),
+                MenuItem::action("Split Right", SplitRight),
+                MenuItem::action("Split Left", SplitLeft),
+                MenuItem::action("Split Up", SplitUp),
+                MenuItem::action("Split Down", SplitDown),
+                MenuItem::action("Hide Pane", HidePane),
+                MenuItem::action("Toggle Split Screen", ToggleSplit),
                 MenuItem::action("Toggle Results", ToggleResults),
                 MenuItem::action("Toggle Row Panel", ToggleRowPanel),
                 MenuItem::action("Toggle Row Panel Edit Mode", ToggleRowEdit),

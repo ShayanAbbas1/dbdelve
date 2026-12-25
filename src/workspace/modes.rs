@@ -5,8 +5,9 @@ use super::{
     profiles::{script_refused, startup_refused},
     *,
 };
-use crate::session::{PendingRun, Resume};
+use crate::session::{Bound, BoundSession, PendingRun, Resume};
 use crate::sql::Stop;
+use std::sync::Arc;
 
 impl Workspace {
     /// The only place a connection's mode changes. Single, because a later
@@ -28,6 +29,49 @@ impl Workspace {
             && profile.connection().is_some()
             && (script_refused(profile, mode)
                 || startup_refused(profile, &profile.connected_script, mode));
+        // A failed transaction rejects SET. Even a healthy one's ROLLBACK
+        // would undo it, leaving the titlebar and the session at odds. A
+        // bound tab can still be waiting to mark its BEGIN on the worker.
+        let needs_idle = profile.config.engine().read_only_needs_idle_session();
+        let busy = needs_idle
+            && (profile.any_transaction_open()
+                || profile
+                    .session
+                    .queries
+                    .iter()
+                    .any(|tab| matches!(tab.query, QueryState::Running { .. }))
+                || profile.session.objects.iter().any(|tab| match &tab.body {
+                    ObjectBody::Relation { query, count, .. } => {
+                        matches!(query, QueryState::Running { .. })
+                            || matches!(count, RowCount::Counting { .. })
+                    }
+                    ObjectBody::Users { query, .. } => matches!(query, QueryState::Running { .. }),
+                    ObjectBody::Routine(_)
+                    | ObjectBody::Structure { .. }
+                    | ObjectBody::Diagram { .. } => false,
+                }));
+        if busy && (regate || (mode == Mode::ReadOnly) != (profile.mode == Mode::ReadOnly)) {
+            if !profile.in_transaction
+                && let Some(database) = profile.bound_transaction()
+            {
+                let message = format!(
+                    "The mode was not changed. A transaction is open on database “{database}”. Run COMMIT or ROLLBACK in a query tab for that database. Use New Query Here to open one."
+                );
+                self.note(message, cx);
+                return;
+            }
+            let next = if !profile.in_transaction {
+                "Wait for the running query to finish, then try again."
+            } else if !profile.auto_commit {
+                "Choose Auto to finish the transaction, then try again."
+            } else if profile.transaction_failed() {
+                "Roll back the failed transaction first."
+            } else {
+                "Commit or roll back the open transaction first."
+            };
+            self.note(format!("The mode was not changed. {next}"), cx);
+            return;
+        }
         let id = profile.id.clone();
         if regate && profile.any_transaction_open() {
             // The reconnect would drop the sessions, and the server would
@@ -63,7 +107,11 @@ impl Workspace {
             return;
         };
         profile.mode = mode;
-        profile.held = false;
+        if !busy {
+            profile.awaiting_write =
+                needs_idle && mode != Mode::ReadOnly && profile.connection().is_some();
+            profile.held = false;
+        }
         // Every open grid caches the mode `editable` reads (`result_grid.rs`),
         // because that predicate is asked from the mouse and the palette with
         // no route back to the profile. Without this push a grid opened before
@@ -77,6 +125,11 @@ impl Workspace {
         self.remember_profiles(cx);
         cx.notify();
 
+        // Read-write and Full share a hold. Send no redundant SET
+        // inside the transaction, even if the picker is reselected.
+        if busy {
+            return;
+        }
         // The server-side backstop behind the gate this door already guards --
         // see `Connection::set_read_only`. `query` blocks on the connection
         // mutex, so it goes to the background executor rather than running
@@ -106,52 +159,96 @@ impl Workspace {
         let others = profile.sessions_to_hold();
         #[cfg(test)]
         self.held.push(others.len() + 1);
+        let own_id = id.clone();
         let stamp = holds.stamp();
-        let read_only_task = spawn_blocking(cx.background_executor(), {
-            let holds = holds.clone();
-            move || holds.send(stamp, || connection.set_read_only(entering_read_only))
+        let read_only_task = spawn_blocking(cx.background_executor(), move || {
+            holds.send(stamp, || connection.set_read_only(entering_read_only))
         });
         cx.spawn(async move |workspace, cx| {
             let result = read_only_task.await;
             _ = workspace.update(cx, |workspace, cx| {
-                if let Some(profile) = workspace.issued_to(&id, generation)
-                    && holds.is_latest(stamp)
-                {
-                    profile.held = matches!(result, Ok(true));
-                    cx.notify();
-                }
-                // Only entering Read-only is worth a notice: a failure here
-                // leaves the user believing they have protection they don't.
-                // Leaving Read-only on a failed statement leaves the server
-                // still held to reads -- more than asked for, not less -- so
-                // that direction fails silently on purpose.
-                if let Err(error) = result
-                    && entering_read_only
-                {
-                    workspace.note(error.message, cx);
-                }
+                workspace.finish_mode_hold(&own_id, generation, None, stamp, result, cx);
             });
         })
         .detach();
 
         for session in others {
+            let id = id.clone();
             let stamp = session.holds.stamp();
-            let read_only_task = spawn_blocking(cx.background_executor(), move || {
-                session.holds.send(stamp, || {
-                    session.connection.set_read_only(entering_read_only)
-                })
+            let read_only_task = spawn_blocking(cx.background_executor(), {
+                let session = session.clone();
+                move || {
+                    session.holds.send(stamp, || {
+                        session.connection.set_read_only(entering_read_only)
+                    })
+                }
             });
             cx.spawn(async move |workspace, cx| {
-                if let Err(error) = read_only_task.await
-                    && entering_read_only
-                {
-                    _ = workspace.update(cx, |workspace, cx| workspace.note(error.message, cx));
-                }
+                // A successful retry can clear the titlebar warning too.
+                let result = read_only_task.await;
+                _ = workspace.update(cx, |workspace, cx| {
+                    workspace.finish_mode_hold(&id, generation, Some(&session), stamp, result, cx);
+                });
             })
             .detach();
         }
         if regate && let Some(index) = self.active {
             self.reconnect(index, cx);
+        }
+    }
+
+    /// Only the latest hold on a still-registered session can speak for it.
+    /// Its notice belongs to that profile even when another is now in front.
+    pub(super) fn finish_mode_hold(
+        &mut self,
+        id: &str,
+        generation: u64,
+        bound: Option<&Arc<Bound>>,
+        stamp: u64,
+        result: Result<bool, DbError>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(profile) = self.issued_to(id, generation) else {
+            return;
+        };
+        if let Some(session) = bound {
+            if !session.holds.is_latest(stamp)
+                || !profile.bound.values().any(
+                    |slot| matches!(slot, BoundSession::Open(open) if Arc::ptr_eq(open, session)),
+                )
+            {
+                return;
+            }
+        } else {
+            if !profile.holds.is_latest(stamp) {
+                return;
+            }
+            profile.held = matches!(result, Ok(true));
+        }
+        if let Err(error) = result
+            && (profile.mode == Mode::ReadOnly
+                || profile.config.engine().read_only_needs_idle_session())
+        {
+            profile.session.notice = Some(error.message);
+        }
+        self.publish_confirmed_mode(id, generation, cx);
+        cx.notify();
+    }
+
+    /// A reconnect or loss of a bound session can also leave every live
+    /// session confirmed. Publish the choice just once, on that transition.
+    pub(super) fn publish_confirmed_mode(
+        &mut self,
+        id: &str,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .issued_to(id, generation)
+            .is_some_and(Profile::confirm_write_mode)
+        {
+            self.agent.mode_choices.insert(id.to_owned());
+            self.remember_profiles(cx);
         }
     }
 
@@ -166,8 +263,12 @@ impl Workspace {
         let Some(profile) = self.profile_mut() else {
             return false;
         };
-        if profile.mode >= mode {
+        if profile.effective_mode() >= mode {
             return true;
+        }
+        if profile.awaiting_write {
+            self.note("The connection mode is unconfirmed. Wait for it to finish or choose the mode again.".into(), cx);
+            return false;
         }
         profile.session.pending_run = Some(PendingRun {
             resume: None,
@@ -304,6 +405,14 @@ impl Workspace {
         match stop {
             Stop::Upgrade(mode) => {
                 self.set_mode(mode, cx);
+                // A refused upgrade must neither commit the pending cell nor
+                // re-enter the same upgrade prompt with a frozen queue.
+                if self.profile().is_none_or(|profile| profile.mode != mode) {
+                    if let Some(run) = resume {
+                        self.stop_queue_on(run.tab, cx);
+                    }
+                    return;
+                }
                 if commit_cell
                     && let Some(results) = self
                         .profile()

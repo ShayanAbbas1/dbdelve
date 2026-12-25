@@ -32,11 +32,11 @@ use super::tunnel::{Tunnel, tunnelled};
 use super::{
     ApplyOutcome, ApplyStage, CancelToken, Catalog, Column, ColumnDefinition, DbError, EditTarget,
     Engine, Fetch, GraphCancel, IncomingKey, Index, IndexKind, NamedDefinition, QueryResult,
-    Relation, RelationKind, RowBuilder, RowMatch, Schema, SchemaGraph, Sending, ServerConfig,
-    Shown, Sizes, SslMode, Statistics, StepKind, Stopped, Structure, VerifiedStep,
-    assemble_catalog, assemble_databases, assemble_foreign_keys, assemble_references,
-    assemble_schema_graph, assemble_sequences, assemble_sizes, assemble_structure, non_utf8_error,
-    optional_cell, plain_error, required_cell,
+    RESULT_GRID_LIMIT, Relation, RelationKind, RoutineKind, RowBuilder, RowMatch, Schema,
+    SchemaGraph, Sending, ServerConfig, Shown, Sizes, SslMode, Statistics, StepKind, Stopped,
+    Structure, VerifiedStep, assemble_catalog, assemble_databases, assemble_foreign_keys,
+    assemble_references, assemble_schema_graph, assemble_sequences, assemble_sizes,
+    assemble_structure, non_utf8_error, optional_cell, plain_error, required_cell,
 };
 
 /// Without this the driver waits out the OS SYN retry budget, so a host that
@@ -2086,7 +2086,13 @@ impl Connection {
         update: bool,
     ) -> Result<(QueryResult, Vec<ProbedColumn>), DbError> {
         let mut result = QueryResult::default();
+        let mut rest = Vec::new();
+        let mut omitted_sets = 0;
         let mut probed = Vec::new();
+        let procedure = editable
+            && crate::sql::bare_words(self.engine, sql)
+                .and_then(|words| words.into_iter().next())
+                .is_some_and(|word| word.eq_ignore_ascii_case("CALL"));
         // How long the kept rows took, once there were as many as the limit.
         let mut filled = None;
         let mut past_limit = false;
@@ -2109,8 +2115,40 @@ impl Connection {
             while let Some(mut set) = sets.iter() {
                 earlier += u32::from(warned);
                 warned = 0;
-                // The description borrows the set and iterating it needs the set
-                // mutably, so everything it says is taken first.
+                // No columns is a command rather than a query, and only a
+                // command has rows to have affected.
+                if set.columns().as_ref().is_empty() {
+                    // Read first: draining the set moves the driver past its
+                    // OK packet, after which the count reads as zero and the
+                    // info as empty.
+                    // CALL's final OK packet completes the submission. Its
+                    // count does not belong to any of the result sets.
+                    if !procedure || result.columns.is_empty() {
+                        let affected = set.affected_rows();
+                        result.rows_affected = match update {
+                            true => matched_count(affected, &set.info_str()),
+                            false => Some(affected),
+                        };
+                    }
+                    warned = set.warnings();
+                    for row in &mut set {
+                        row.map_err(|error| query_error(&error))?;
+                    }
+                    continue;
+                }
+
+                // Drain the remaining sets without keeping their rows. A
+                // procedure can still write or fail after returning a set.
+                if procedure && rest.len() == RESULT_GRID_LIMIT - 1 {
+                    omitted_sets += 1;
+                    for row in &mut set {
+                        row.map_err(|error| query_error(&error))?;
+                    }
+                    continue;
+                }
+
+                // The description borrows the set and iterating it needs the
+                // set mutably, so everything it says is taken first.
                 let described: Vec<ProbedColumn> = set
                     .columns()
                     .as_ref()
@@ -2125,29 +2163,12 @@ impl Connection {
                     })
                     .collect();
 
-                // No columns is a command rather than a query, and only a
-                // command has rows to have affected.
-                if columns.is_empty() {
-                    // Read first: draining the set moves the driver past its
-                    // OK packet, after which the count reads as zero and the
-                    // info as empty.
-                    let affected = set.affected_rows();
-                    result.rows_affected = match update {
-                        true => matched_count(affected, &set.info_str()),
-                        false => Some(affected),
-                    };
-                    warned = set.warnings();
-                    for row in &mut set {
-                        row.map_err(|error| query_error(&error))?;
-                    }
-                    continue;
-                }
-
-                // One selection can carry several statements, and the grid shows
-                // one result set, so each new description starts the kept set
-                // over and the last statement wins. The types came with the
-                // description, so the rows are shown by type from the first.
-                if let Some(feed) = fetch.feed {
+                // A CALL feeds its first set to the grid and holds the others
+                // for the result picker. Beginning the feed again would clear
+                // any first-set rows the grid had not taken yet.
+                let first = result.columns.is_empty();
+                let feed = fetch.feed.filter(|_| !procedure || first);
+                if let Some(feed) = feed {
                     feed.begin(columns.clone());
                 }
                 let mut rows = Vec::new();
@@ -2156,19 +2177,20 @@ impl Connection {
                 // `rows` to be counted.
                 let (mut returned, mut kept) = (0, 0);
                 let mut stopping = false;
+                let mut stopped = None;
                 filled = None;
                 for row in &mut set {
                     let row = match row {
                         Ok(row) => row,
                         Err(error) if stopping && interrupted(&error) => {
-                            result.stopped = Some(Stopped::AtLimit);
+                            stopped = Some(Stopped::AtLimit);
                             break;
                         }
                         Err(error) => return Err(query_error(&error)),
                     };
                     returned += 1;
                     if fetch.limit.is_some_and(|limit| kept >= limit) {
-                        if fetch.reads_only && !stopping && returned == kept + 1 {
+                        if fetch.reads_only && !procedure && !stopping && returned == kept + 1 {
                             stopping = self.stop_at_limit();
                         }
                         continue;
@@ -2176,7 +2198,7 @@ impl Connection {
                     kept += 1;
                     if fetch.limit == Some(kept) {
                         filled = Some(started.elapsed());
-                        if let Some(feed) = fetch.feed {
+                        if let Some(feed) = feed {
                             feed.fill();
                         }
                     }
@@ -2187,7 +2209,7 @@ impl Connection {
                     }
                     let cells = builder.finish()?;
                     bytes += cells.text_len();
-                    match fetch.feed {
+                    match feed {
                         Some(feed) => feed.push(cells),
                         None => rows.push(cells),
                     }
@@ -2196,16 +2218,25 @@ impl Connection {
                 // A query's count is the rows it returned, which is what
                 // Postgres reports for a select too. `affected_rows` is zero for
                 // one, and zero would read as a result set that came back empty.
-                result.rows_affected = Some(returned as u64);
-                // A stopped statement's count is only what had arrived.
-                result.capped_from =
-                    (result.stopped.is_none() && returned > kept).then_some(returned);
-                past_limit = returned > kept || result.stopped.is_some();
-                result.columns = columns;
-                result.rows = rows;
-                result.bytes = bytes;
-                probed = described;
-                if result.stopped.is_some() {
+                let set = QueryResult {
+                    columns,
+                    rows,
+                    bytes,
+                    rows_affected: Some(returned as u64),
+                    capped_from: (stopped.is_none() && returned > kept).then_some(returned),
+                    stopped,
+                    ..QueryResult::default()
+                };
+                past_limit = returned > kept || stopped.is_some();
+                if procedure && !first {
+                    rest.push(set);
+                } else {
+                    result = set;
+                    if !procedure {
+                        probed = described;
+                    }
+                }
+                if stopped.is_some() {
                     break;
                 }
             }
@@ -2231,6 +2262,13 @@ impl Connection {
         };
 
         submit()?;
+        for set in &mut rest {
+            set.elapsed = result.elapsed;
+        }
+        result.rest = rest;
+        if omitted_sets > 0 {
+            result.note_result_set_limit(omitted_sets);
+        }
         Ok((result, probed))
     }
 
@@ -2573,7 +2611,8 @@ impl Connection {
         if self.engine != Engine::MariaDb {
             return Err(plain_error("MySQL has no sequences.".into()));
         }
-        self.show_create("SEQUENCE", schema, name, None)
+        self.show_create("SEQUENCE", schema, name, 1, None)?
+            .ok_or_else(|| no_definition(schema, name))
     }
 
     /// The whole read, the database listing a filter needs included, runs on a
@@ -2828,7 +2867,8 @@ impl Connection {
     /// `SHOW CREATE TABLE` answers for a view too, with its `CREATE VIEW` in
     /// the same second column.
     pub fn ddl(&self, schema: &str, relation: &str) -> Result<String, DbError> {
-        self.show_create("TABLE", schema, relation, None)
+        self.show_create("TABLE", schema, relation, 1, None)?
+            .ok_or_else(|| no_definition(schema, relation))
     }
 
     pub fn ddl_cancellable(
@@ -2837,29 +2877,55 @@ impl Connection {
         relation: &str,
         cancel: &CancelToken,
     ) -> Result<String, DbError> {
-        self.show_create("TABLE", schema, relation, Some(cancel))
+        self.show_create("TABLE", schema, relation, 1, Some(cancel))?
+            .ok_or_else(|| no_definition(schema, relation))
     }
 
-    /// `SHOW CREATE {what}` for `schema.name`, the statement being the second
-    /// column.
+    /// A routine's whole `CREATE` statement, where the catalog holds only its
+    /// body. The server answers for a routine whose definition it withholds,
+    /// with a NULL statement.
+    pub fn routine_ddl(
+        &self,
+        schema: &str,
+        name: &str,
+        kind: RoutineKind,
+    ) -> Result<String, DbError> {
+        let what = match kind {
+            RoutineKind::Function => "FUNCTION",
+            RoutineKind::Procedure => "PROCEDURE",
+        };
+        self.show_create(what, schema, name, 2, None)?
+            .ok_or_else(|| {
+                plain_error(format!(
+                    "The server does not show this user the definition of {schema}.{name}."
+                ))
+            })
+    }
+
+    /// `SHOW CREATE {what}` for `schema.name`. Which `column` holds the
+    /// statement depends on `what`: a routine's comes after its `sql_mode`.
     fn show_create(
         &self,
         what: &str,
         schema: &str,
         name: &str,
+        column: usize,
         cancel: Option<&CancelToken>,
-    ) -> Result<String, DbError> {
+    ) -> Result<Option<String>, DbError> {
         let shown = self.internal_query_cancellable(
             &format!("SHOW CREATE {what} {}", self.engine.qualified(schema, name)),
             cancel,
         )?;
-        shown
+        Ok(shown
             .rows
             .first()
-            .and_then(|row| row.get(1))
-            .map(|definition| format!("{definition};"))
-            .ok_or_else(|| plain_error(format!("{schema}.{name} has no definition to show.")))
+            .and_then(|row| row.get(column))
+            .map(|definition| format!("{definition};")))
     }
+}
+
+fn no_definition(schema: &str, name: &str) -> DbError {
+    plain_error(format!("{schema}.{name} has no definition to show."))
 }
 
 /// One column as the server describes it: what it is called, what it is, and
@@ -3722,8 +3788,7 @@ fn describe(error: &::mysql::Error) -> String {
 mod tests {
     use super::*;
     use crate::db::{
-        ColumnDefinition, FetchedCell, ForeignKey, IndexKind, RelationKind, RoutineKind,
-        VerifiedStep,
+        ColumnDefinition, FetchedCell, ForeignKey, IndexKind, RelationKind, VerifiedStep,
     };
 
     /// A socket with a peer that accepts and never writes, as a blackholed
@@ -7290,6 +7355,94 @@ ORDER BY 1, 2
         assert!(fed.columns[0].data_type.is_some());
     }
 
+    fn live_a_call_keeps_each_result_set_and_caps_its_rows_separately(engine: Engine) {
+        let connection = live(engine);
+        let drop = "DROP PROCEDURE IF EXISTS dbdelve_test_multiple_results";
+        connection.internal_query(drop).unwrap();
+        connection
+            .internal_query(
+                "CREATE PROCEDURE dbdelve_test_multiple_results() BEGIN
+                    SELECT 1 AS first_item UNION ALL SELECT 2 ORDER BY first_item;
+                    SELECT 'next' AS second_value, 3 AS n UNION ALL SELECT 'later', 4 ORDER BY n;
+                    SELECT 5 AS empty_value FROM DUAL WHERE FALSE;
+                END",
+            )
+            .unwrap();
+
+        let feed = crate::db::Feed::default();
+        let result = connection.query(
+            "/* keep the comment */ call dbdelve_test_multiple_results()",
+            Fetch {
+                limit: Some(1),
+                feed: Some(&feed),
+                ..Fetch::default()
+            },
+        );
+        connection.internal_query(drop).unwrap();
+        let result = result.unwrap();
+        let fed = feed.take();
+
+        assert_eq!(names(&result), ["first_item"]);
+        assert_eq!(result.rows_affected, Some(2));
+        assert_eq!(result.capped_from, Some(2));
+        assert!(result.rows.is_empty());
+        assert_eq!(fed.set, 1);
+        assert_eq!(fed.columns, result.columns);
+        assert_eq!(fed.rows, vec![vec![Some("1".into())]]);
+
+        let [second, empty] = result.rest.as_slice() else {
+            panic!("expected two more result sets");
+        };
+        assert_eq!(names(second), ["second_value", "n"]);
+        assert_eq!(
+            second.rows,
+            vec![vec![Some("next".into()), Some("3".into())]]
+        );
+        assert_eq!(second.capped_from, Some(2));
+        assert_eq!(names(empty), ["empty_value"]);
+        assert!(empty.rows.is_empty());
+        assert_eq!(empty.rows_affected, Some(0));
+        assert_eq!(empty.capped_from, None);
+    }
+
+    fn live_a_call_caps_its_result_sets_and_finishes_the_procedure(engine: Engine) {
+        let connection = live(engine);
+        let drop = "DROP PROCEDURE IF EXISTS dbdelve_test_many_results";
+        connection.internal_query(drop).unwrap();
+        connection
+            .internal_query(&format!(
+                "CREATE PROCEDURE dbdelve_test_many_results() BEGIN
+                    DECLARE n INT DEFAULT 1;
+                    WHILE n <= {} DO
+                        SELECT n AS item;
+                        SET n = n + 1;
+                    END WHILE;
+                    SET @dbdelve_test_call_finished = 1;
+                END",
+                RESULT_GRID_LIMIT + 2
+            ))
+            .unwrap();
+
+        let result = connection.query("CALL dbdelve_test_many_results()", Fetch::default());
+        connection.internal_query(drop).unwrap();
+        let result = result.unwrap();
+        assert_eq!(result.rest.len(), RESULT_GRID_LIMIT - 1);
+        assert_eq!(result.rows[0].get(0), Some("1"));
+        let last = RESULT_GRID_LIMIT.to_string();
+        assert_eq!(
+            result.rest.last().unwrap().rows[0].get(0),
+            Some(last.as_str())
+        );
+        assert_eq!(
+            result.notice.as_deref(),
+            Some("The display limit is 16 result sets. Omitted 2 additional sets.")
+        );
+        let finished = connection
+            .internal_query("SELECT @dbdelve_test_call_finished")
+            .unwrap();
+        assert_eq!(finished.rows[0].get(0), Some("1"));
+    }
+
     fn live_a_read_past_the_limit_is_stopped_rather_than_drained(engine: Engine) {
         let connection = live(engine);
         let started = Instant::now();
@@ -7666,6 +7819,74 @@ ORDER BY 1, 2
             view.starts_with("CREATE ") && view.contains("VIEW `"),
             "{view}"
         );
+    }
+
+    /// A procedure, because MySQL with its binary log on lets only a
+    /// privileged user create a function.
+    fn live_the_ddl_of_a_routine_is_the_whole_statement(engine: Engine) {
+        let connection = live(engine);
+        let drop = |connection: &Connection| {
+            connection
+                .query(
+                    "DROP PROCEDURE IF EXISTS dbdelve_routine_ddl_probe",
+                    Fetch::default(),
+                )
+                .expect("the probe procedure should drop");
+        };
+        drop(&connection);
+        connection
+            .query(
+                "CREATE PROCEDURE dbdelve_routine_ddl_probe(IN account_id BIGINT) \
+                 COMMENT 'probe' SELECT account_id",
+                Fetch::default(),
+            )
+            .expect("the probe procedure should be created");
+        let ddl = connection.routine_ddl(
+            "dbdelve_dev",
+            "dbdelve_routine_ddl_probe",
+            RoutineKind::Procedure,
+        );
+        drop(&connection);
+
+        let ddl = ddl.expect("the definition is read");
+        assert!(ddl.starts_with("CREATE DEFINER="), "{ddl}");
+        assert!(
+            ddl.contains("PROCEDURE `dbdelve_routine_ddl_probe`(IN account_id BIGINT)"),
+            "{ddl}"
+        );
+        assert!(ddl.contains("COMMENT 'probe'"), "{ddl}");
+        assert!(ddl.ends_with("SELECT account_id;"), "{ddl}");
+    }
+
+    #[test]
+    #[ignore = "requires the compose databases"]
+    fn live_mariadb_shows_a_functions_create_statement() {
+        let ddl = live(Engine::MariaDb)
+            .routine_ddl("dbdelve_dev", "account_label", RoutineKind::Function)
+            .expect("the definition is read");
+        assert!(ddl.starts_with("CREATE DEFINER="), "{ddl}");
+        assert!(ddl.contains("FUNCTION `account_label`("), "{ddl}");
+        assert!(ddl.ends_with("END;"), "{ddl}");
+    }
+
+    /// The seed's routines are root's, and MySQL shows the development user
+    /// that they exist but not what they say.
+    #[test]
+    #[ignore = "requires the compose databases"]
+    fn live_mysql_says_when_a_routines_definition_is_withheld() {
+        let connection = live(Engine::MySql);
+        for (name, kind) in [
+            ("account_label", RoutineKind::Function),
+            ("deactivate_account", RoutineKind::Procedure),
+        ] {
+            let error = connection
+                .routine_ddl("dbdelve_dev", name, kind)
+                .expect_err("the server withholds the definition");
+            assert_eq!(
+                error.message,
+                format!("The server does not show this user the definition of dbdelve_dev.{name}.")
+            );
+        }
     }
 
     /// A one-step verified `UPDATE` through the server's own session, on a row
@@ -8259,6 +8480,8 @@ ORDER BY 1, 2
         live_a_cancel_stops_every_read_run_at_once,
         live_a_row_limit_keeps_the_first_rows_and_counts_the_rest,
         live_a_fed_query_hands_its_typed_rows_to_the_feed,
+        live_a_call_keeps_each_result_set_and_caps_its_rows_separately,
+        live_a_call_caps_its_result_sets_and_finishes_the_procedure,
         live_a_read_past_the_limit_is_stopped_rather_than_drained,
         live_a_read_inside_the_users_transaction_is_stopped_and_the_transaction_kept,
         live_a_killed_session_is_lost_and_a_failed_statement_is_not,
@@ -8295,6 +8518,7 @@ ORDER BY 1, 2
         live_a_table_referencing_nothing_reports_no_foreign_keys,
         live_the_rendered_foreign_key_ddl_survives_beside_the_structured_form,
         live_the_ddl_of_a_table_and_a_view_is_the_servers_own,
+        live_the_ddl_of_a_routine_is_the_whole_statement,
         live_a_schema_graph_reads_the_seeds_keys_back,
         live_a_unique_index_on_a_prefix_makes_its_column_unique,
         live_a_cancel_on_its_own_connection_stops_a_catalog_statement,

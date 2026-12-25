@@ -273,7 +273,9 @@ pub(crate) fn agent_gate_on(
     if read.scripts {
         return AgentVerdict::Refuse(Refusal::Script);
     }
-    if read.discloses {
+    if read.discloses
+        || super::calls_listed(engine, sql, engine.spec().sql.disclosure_functions, &[])
+    {
         return AgentVerdict::Refuse(Refusal::Disclosure);
     }
 
@@ -490,7 +492,7 @@ fn reads_a_bare_path(engine: Engine, sql: &str) -> bool {
             | Token::UnicodeStringLiteral(text)
             | Token::NationalStringLiteral(text) => text,
             Token::DollarQuotedString(quoted) => &quoted.value,
-            Token::Word(word) if word.quote_style == Some('"') => &word.value,
+            Token::Word(word) if matches!(word.quote_style, Some('"' | '`')) => &word.value,
             _ => return false,
         };
         text.contains(['.', '/', '\\'])
@@ -807,6 +809,31 @@ mod tests {
             (Engine::Redis, "SET k v"),
         ] {
             assert!(!counts_rows(engine, sql), "{engine:?}: {sql}");
+        }
+    }
+
+    #[test]
+    fn databricks_secrets_are_refused_and_external_reads_ask() {
+        for sql in [
+            "SELECT secret('scope', 'key')",
+            "SELECT try_secret('scope', 'key')",
+            "SELECT * FROM list_secrets()",
+        ] {
+            always(
+                Engine::Databricks,
+                sql,
+                AgentVerdict::Refuse(Refusal::Disclosure),
+            );
+        }
+        for sql in [
+            "SELECT * FROM read_files('path')",
+            "SELECT * FROM parquet.`s3://example/data`",
+        ] {
+            always(
+                Engine::Databricks,
+                sql,
+                AgentVerdict::Approve(Verdict::READ, None),
+            );
         }
     }
 
@@ -1145,7 +1172,12 @@ mod tests {
     fn every_function_list_is_lower_case() {
         for engine in Engine::ALL {
             let spec = &engine.spec().sql;
-            for name in spec.denied_functions.iter().chain(spec.egress_functions) {
+            for name in spec
+                .denied_functions
+                .iter()
+                .chain(spec.egress_functions)
+                .chain(spec.disclosure_functions)
+            {
                 assert_eq!(*name, name.to_lowercase(), "{engine:?}");
             }
             if !spec.case_sensitive_functions {
@@ -1243,9 +1275,8 @@ mod tests {
                 "SELECT a FROM t WHERE my_udf(a) = 1",
                 "SELECT a FROM t ORDER BY my_udf(a)",
             ] {
-                // Generic's Read-only already reads the call as a write, so it
-                // is refused there rather than run.
-                if engine == Engine::Generic {
+                // A dialect restricted to listed calls already treats this as a write.
+                if engine.reads_only_listed_calls() {
                     for mode in Mode::ALL {
                         assert_ne!(agent_gate(engine, text, mode), AgentVerdict::Run);
                     }
@@ -1795,6 +1826,10 @@ mod tests {
     fn an_update_on_a_read_write_profile_is_approved_not_run() {
         let sql = "UPDATE t SET a = 1 WHERE id = 1";
         for engine in sql_engines() {
+            if engine.spec().sql.manual_dml {
+                always(engine, sql, refused(Refusal::Session));
+                continue;
+            }
             assert_eq!(
                 agent_gate(engine, sql, Mode::ReadOnly),
                 needs_read_write(),
@@ -1849,6 +1884,14 @@ mod tests {
     #[test]
     fn a_statement_needing_more_than_the_profile_is_refused_never_offered_an_upgrade() {
         for engine in sql_engines() {
+            if engine.spec().sql.manual_dml {
+                always(
+                    engine,
+                    "INSERT INTO t (a) VALUES (1)",
+                    refused(Refusal::Session),
+                );
+                continue;
+            }
             assert_eq!(
                 agent_gate(engine, "INSERT INTO t (a) VALUES (1)", Mode::ReadOnly),
                 needs_read_write(),
@@ -1922,6 +1965,10 @@ mod tests {
     fn full_class_statements_are_refused_on_every_profile() {
         for engine in sql_engines() {
             for sql in ["GRANT SELECT ON t TO u", "CALL p()"] {
+                if engine.spec().sql.manual_dml && sql == "CALL p()" {
+                    always(engine, sql, refused(Refusal::Session));
+                    continue;
+                }
                 let answer = agent_gate(engine, sql, Mode::Full);
                 assert!(
                     answer == refused(Refusal::NeedsFull) || answer == refused(Refusal::Unreadable),

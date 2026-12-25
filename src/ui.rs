@@ -409,7 +409,9 @@ pub(crate) fn row_icon(t: Theme, path: &'static str) -> impl IntoElement {
 /// tables and views blue, queries red, functions and structure yellow,
 /// procedures orange.
 /// Keyed by the icon rather than passed by each caller, so the sidebar, the
-/// tabs, the palette and the toggles cannot disagree.
+/// tabs, the palette and the toggles cannot disagree. The tab strip is the one
+/// place it gives way: a tab behind the front one, and every tab of a coloured
+/// connection, draws its icon in another ink (`render_tab_strip`).
 pub(crate) fn kind_color(path: &str) -> Option<ConnectionColor> {
     match path {
         icon::TABLE | icon::PARTITIONED_TABLE | icon::VIEW | icon::MATERIALIZED_VIEW => {
@@ -519,11 +521,12 @@ pub(crate) fn reconnect_button(id: &'static str, t: Theme) -> Button {
 /// A `Button` rather than the plain `Div` this drew as before Task 7: the
 /// titlebar hangs a `dropdown_menu` off it, and that trait is bounded on
 /// `Selectable`, which `Div` does not implement.
-pub(crate) fn mode_pill(t: Theme, mode: Mode) -> Button {
+pub(crate) fn mode_pill(t: Theme, mode: Option<Mode>) -> Button {
     let (color, path) = match mode {
-        Mode::ReadOnly => (ConnectionColor::Green, icon::READ_ONLY),
-        Mode::ReadWrite => (ConnectionColor::Yellow, icon::READ_WRITE),
-        Mode::Full => (ConnectionColor::Red, icon::FULL_ACCESS),
+        Some(Mode::ReadOnly) => (ConnectionColor::Green, icon::READ_ONLY),
+        Some(Mode::ReadWrite) => (ConnectionColor::Yellow, icon::READ_WRITE),
+        Some(Mode::Full) => (ConnectionColor::Red, icon::FULL_ACCESS),
+        None => (ConnectionColor::Yellow, icon::REFRESH),
     };
     // The look is set on a plain `Div` inside rather than on the `Button`, so
     // the button's own label sizing cannot drift it from the switcher's.
@@ -540,7 +543,7 @@ pub(crate) fn mode_pill(t: Theme, mode: Mode) -> Button {
                 .text_color(t.text)
                 .font_weight(FontWeight::MEDIUM)
                 .child(row_icon_tinted(t, path, Some(color)))
-                .child(mode.label())
+                .child(mode.map_or("Retry mode", Mode::label))
                 .child(row_icon(t, icon::CHEVRON_DOWN)),
         )
 }

@@ -871,7 +871,7 @@ impl Workspace {
         let Some(form) = &self.form else {
             return;
         };
-        if engine.fields() != Fields::Account {
+        if !matches!(engine.fields(), Fields::Account | Fields::Warehouse) {
             let url = form.url.clone();
             url.update(cx, |input, cx| input.set_value(text, window, cx));
             self.fill_from_url(window, cx);
