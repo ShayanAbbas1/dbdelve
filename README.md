@@ -149,8 +149,10 @@ InterSystems IRIS, Microsoft Access and more. See
 
   ![Completing accounts. to its columns in a join](assets/screenshots/completion.png)
 
-- **Split screen.** Drag a tab to a pane edge or use the split menu to compare
-  results, with **Run** always visible in each query pane.
+- **Split screen.** Each pane has its own tabs and **Run** button. Split a scratch
+  query to compare two versions, or open the same SQL file in two panes
+  with shared edits. Drag a tab to a pane edge to split or to the centre
+  to move it there.
 
   ![Four SQLite queries with their results in a grid](assets/screenshots/split-screen.png)
 

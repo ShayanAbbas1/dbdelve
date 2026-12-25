@@ -703,6 +703,7 @@ fn text_order(a: &str, b: &str) -> Ordering {
 }
 
 /// One changed cell, held beside the fetched value rather than over it.
+#[derive(Clone)]
 struct PendingEdit {
     row: usize,
     col: usize,
@@ -718,6 +719,7 @@ struct PendingEdit {
 /// One row added in a Draft view. Only the cells the user touched are held: a
 /// column left out is one the server's default fills, which is a different
 /// write from `''` or `NULL`.
+#[derive(Clone)]
 struct AddedRow {
     /// The touched cells by column index. Never `NewValue::Default`: staging
     /// that takes the cell back out, since leaving it out is what it means.
@@ -789,6 +791,33 @@ impl ResultGrid {
     /// one before a profile is known (`new_grid`) have no mode to give it.
     pub fn empty() -> Self {
         Self::new(QueryResult::default(), Mode::default())
+    }
+
+    /// A second visible view needs its own TableState for column bounds and
+    /// scrolling. Share the fetched rows, but never mount the live input twice.
+    pub(crate) fn preview(&self) -> Self {
+        Self {
+            result: self.shared_result(),
+            columns: self.columns.clone(),
+            sizing: self.sizing.clone(),
+            widest: self.widest.clone(),
+            fitted_rows: self.fitted_rows,
+            face: self.face.clone(),
+            show_types: self.show_types,
+            advances: self.advances,
+            view: self.view.clone(),
+            pinned: self.pinned,
+            numeric: self.numeric.clone(),
+            sort: self.sort.clone(),
+            pending: self.pending.clone(),
+            send_failure: self.send_failure.clone(),
+            added: self.added.clone(),
+            marked: self.marked.clone(),
+            primary_key: self.primary_key.clone(),
+            engine: self.engine,
+            binary_forms: self.binary_forms.clone(),
+            ..Self::empty()
+        }
     }
 
     pub fn new(result: QueryResult, mode: Mode) -> Self {

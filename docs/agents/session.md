@@ -253,11 +253,17 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   per connection (`ponytail:` in `render_tab_strip`: key them by connection and
   tab to lift it); another connection's chip is reordered after a click.
 - **Split the active pane** with the split button beside New Query or
-  Cmd/Ctrl+K followed by an arrow. Each leaf of `TabSplit` shows one open
-  tab. Drag a chip or pane title to an edge to move it beside the target.
-  A centre drop swaps visible panes or shows a hidden tab in that pane.
-  `tab_drag::landing` drives both the preview and drop. Only a release
-  inside the tab strip reorders chips.
+  Cmd/Ctrl+K followed by an arrow. Each leaf of `TabSplit` owns a tab
+  order, selection and focus handle. `Session.active_pane` identifies the
+  group and `Session.active` identifies its selected tab. Splitting a
+  scratch query copies its SQL, binding and row limit into a fresh query.
+  File and object views share a tab, so only the final close retires it.
+  Cycling, reordering and Close Others operate on `pane_tabs()`. The
+  connection still persists one flat list of documents.
+  Drag a tab to an edge to move it into a new group, or to the centre or
+  strip to join a group. `tab_drag::landing` drives both preview and drop.
+  Hide Pane moves its tabs into a neighbour. Exit split screen restores
+  the connection strip.
 - **The titlebar's All connections button opens the palette on Connections**
   (`Workspace::open_connections`, also `SwitchConnection`, no default chord).
   Breadcrumbs use the palette's fuzzy matcher on local rows. A project

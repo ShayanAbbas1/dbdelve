@@ -15,6 +15,7 @@ use crate::{
 
 #[derive(Clone)]
 pub(crate) struct DragTab {
+    pub(crate) pane: usize,
     pub(crate) workspace: gpui::EntityId,
     pub(crate) profile: String,
     pub(crate) tab: Tab,

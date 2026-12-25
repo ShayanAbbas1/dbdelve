@@ -2227,8 +2227,8 @@ impl Render for Workspace {
             // it, one-shot the same way: a tab just opened or activated off
             // screen is a tab the strip should show, not one it leaves the
             // user to go scroll for.
-            if let Some(index) = front_chip {
-                crate::scroller::scroll_to("tab-strip", "", index, cx);
+            if let Some((scope, index)) = front_chip {
+                crate::scroller::scroll_to("tab-strip", scope, index, cx);
             }
             // Whatever the surface in front is: a keystroke reaches the
             // workspace along the focused element's dispatch path, so a

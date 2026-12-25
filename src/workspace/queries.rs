@@ -1432,7 +1432,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(tab) = self.create_query_tab(binding, window, cx) {
+        if let Some(tab) = self.create_query_tab(binding, String::new(), window, cx) {
             self.activate_tab(tab, window, cx);
         }
     }
@@ -1441,6 +1441,7 @@ impl Workspace {
     pub(super) fn create_query_tab(
         &mut self,
         binding: Option<Binding>,
+        text: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Tab> {
@@ -1457,7 +1458,7 @@ impl Workspace {
         let mut tab = QueryTab::new(
             &profile_id,
             id,
-            String::new(),
+            text,
             None,
             self.engine(),
             Sorting::new(self.settings.client_sort),
