@@ -212,7 +212,7 @@ impl Workspace {
         let (batches, request) = (run.batches.clone(), run.request);
         let text: Vec<&str> = batches.iter().map(|batch| batch.sql.as_str()).collect();
         let verdict = sql::classify(self.engine(), &text.join("\n"));
-        match sql::gate(&verdict, profile.mode, &profile.confirmed) {
+        match sql::gate(&verdict, profile.effective_mode(), &profile.confirmed) {
             None => {}
             // The prompt offers the mode alone; Run is pressed again after.
             Some(sql::Stop::Upgrade(mode)) => {

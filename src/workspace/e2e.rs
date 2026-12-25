@@ -46713,6 +46713,156 @@ fn postgres_mode_failure_stops_an_approved_write_until_retry(cx: &mut TestAppCon
 }
 
 #[gpui::test]
+fn postgres_mode_upgrade_keeps_auto_writes_read_only_until_confirmed(cx: &mut TestAppContext) {
+    use crate::{
+        agent::{
+            Status,
+            policy::{PolicyLevel, PolicyRow},
+        },
+        session::{Bound, BoundSession},
+        sql::Mode,
+    };
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_a_writable_t(cx);
+        cx.executor().allow_parking();
+        as_postgres(&workspace, cx);
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_ai_features(true, cx);
+            workspace.open_agent_visibility(0, cx);
+            workspace.confirm_agent_visibility(cx);
+            workspace.set_agent_policy(PolicyRow::ExecuteSqlWrites, PolicyLevel::Auto, cx);
+            workspace.confirm_agent_writes_auto(cx);
+            // Agent writes open a separate session. Point that one at the
+            // same SQLite file as the session standing in for Postgres.
+            workspace.agent.write_runner = Some(|executor, _, id, sql, engine| {
+                let config = ConnectionConfig::Sqlite {
+                    path: store::dbdelve_directory()
+                        .unwrap()
+                        .join("e2e.db")
+                        .display()
+                        .to_string(),
+                    statement_timeout: 0,
+                };
+                super::agent_write::open_for_write(executor, config, id, sql, engine)
+            });
+            workspace.set_mode(Mode::ReadOnly, cx);
+        });
+        settle(cx);
+        let saved_mode = || store::peek_profiles(&[]).unwrap().profiles[0].mode.clone();
+        let insert = |cx: &mut VisualTestContext, expected| {
+            let answers = inject_sql(&workspace, cx, "E2E", "INSERT INTO t VALUES (1)");
+            let reply = answer_of(cx, &answers);
+            assert_eq!(reply.status, expected, "{}", reply.text);
+        };
+        for (rows, fail_bound) in [(0, false), (1, true)] {
+            workspace.update(cx, |workspace, cx| {
+                let other = fail_bound.then(|| {
+                    let profile = workspace.profile_mut().unwrap();
+                    let session = Bound::new(profile.connection().unwrap());
+                    profile
+                        .bound
+                        .insert("other".into(), BoundSession::Open(session.clone()));
+                    session
+                });
+                workspace.set_mode(Mode::ReadWrite, cx);
+                let profile = workspace.profile().unwrap();
+                assert_eq!(profile.mode, Mode::ReadWrite);
+                assert_eq!(workspace.agent_mode(profile), Mode::ReadOnly);
+                assert_eq!(saved_mode().as_deref(), Some("read-only"));
+                let holds = other
+                    .as_ref()
+                    .map_or(profile.holds.as_ref(), |session| &session.holds);
+                let stamp = holds.stamp();
+                let result = holds.send(stamp, || {
+                    Err(crate::db::DbError {
+                        message: "Lost SET reply".into(),
+                        position: None,
+                    })
+                });
+                let (id, generation) = (profile.id.clone(), profile.generation);
+                workspace.finish_mode_hold(&id, generation, other.as_ref(), stamp, result, cx);
+                // A primary query queued before the other replies land
+                // must wait for the whole upgrade, even on a healthy primary.
+                let tab = workspace.profile().unwrap().session.active;
+                workspace.execute_own("INSERT INTO t VALUES (2)".into(), tab, None, cx);
+            });
+            settle(cx);
+            query_tab(&workspace, cx, |tab, _, _| {
+                let QueryState::Failed(error) = &tab.query else {
+                    panic!("a failed release must stop the primary write");
+                };
+                assert!(crate::db::sent_nothing(error));
+                assert!(error.message.contains("mode could not be confirmed"));
+            });
+            workspace.read_with(cx, |workspace, _| {
+                let profile = workspace.profile().unwrap();
+                assert_eq!(profile.holds.failed(), !fail_bound);
+                assert!(profile.mode_hold_failed());
+            });
+            assert_eq!(saved_mode().as_deref(), Some("read-only"));
+            insert(cx, Status::RefusedByGate);
+            assert_eq!(rows_in_orders(), rows);
+            workspace.update(cx, |workspace, cx| workspace.set_mode(Mode::ReadWrite, cx));
+            settle(cx);
+            assert_eq!(saved_mode().as_deref(), Some("read-write"));
+            insert(cx, Status::Executed);
+            assert_eq!(rows_in_orders(), rows + 1);
+            workspace.update(cx, |workspace, cx| {
+                workspace.set_mode(Mode::ReadOnly, cx);
+                assert_eq!(
+                    workspace.agent_mode(workspace.profile().unwrap()),
+                    Mode::ReadOnly
+                );
+                assert_eq!(saved_mode().as_deref(), Some("read-only"));
+            });
+            insert(cx, Status::RefusedByGate);
+            assert_eq!(rows_in_orders(), rows + 1);
+            settle(cx);
+        }
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn postgres_mode_warning_names_the_database_even_after_its_tab_closed(cx: &mut TestAppContext) {
+    use crate::sql::Mode;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = duckdb_with_other_attached(cx);
+        new_query_here(&workspace, cx, Some("other"), None);
+        run_in_front(&workspace, cx, "BEGIN");
+        cx.simulate_keystrokes("secondary-w");
+        settle(cx);
+        as_postgres(&workspace, cx);
+        workspace.update(cx, |workspace, cx| {
+            let profile = workspace.profile().unwrap();
+            assert!(
+                profile
+                    .session
+                    .queries
+                    .iter()
+                    .all(|tab| tab.binding.is_none())
+            );
+            assert!(!profile.in_transaction && profile.any_transaction_open());
+            let before = profile.mode;
+            workspace.set_mode(Mode::ReadOnly, cx);
+            assert_eq!(workspace.profile().unwrap().mode, before);
+        });
+        let notice = shown_notice(&workspace, cx).unwrap_or_default();
+        assert!(
+            notice.contains("other") && notice.contains("query tab"),
+            "{notice}"
+        );
+        assert!(
+            notice.contains("COMMIT") && notice.contains("ROLLBACK"),
+            "{notice}"
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn postgres_mode_changes_wait_for_object_queries_and_counts(cx: &mut TestAppContext) {
     use crate::{session::RowCount, sql::Mode};
 
@@ -46928,6 +47078,7 @@ fn live_postgres_mode_failure_recovers_lost_sessions(cx: &mut TestAppContext) {
                 let profile = workspace.profile().unwrap();
                 assert!(profile.mode_hold_failed());
                 assert_eq!(profile.holds.failed(), primary);
+                assert_eq!(workspace.agent_mode(profile), Mode::ReadOnly);
                 workspace.execute_own("SELECT 2".into(), profile.session.active, None, cx);
             });
             settle(cx);

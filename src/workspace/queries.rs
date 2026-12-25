@@ -2143,6 +2143,22 @@ impl Workspace {
         } else {
             None
         };
+        // A write upgrade belongs to the whole profile. Even a run on
+        // the primary must wait for the other databases' releases.
+        let releases = if profile.awaiting_write {
+            profile
+                .bound
+                .iter()
+                .filter_map(|(database, slot)| match slot {
+                    session::BoundSession::Open(session) => {
+                        Some((database.clone(), session.clone()))
+                    }
+                    session::BoundSession::Opening => None,
+                })
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         let read_only = issued_under == Mode::ReadOnly;
         let alongside = lane.is_some();
         // A tab bound to a database -- a query tab opened with New Query Here,
@@ -2985,7 +3001,21 @@ impl Workspace {
                 Some((holds, connection)) if !holds.wait_for_hold().await => Some(connection),
                 _ => None,
             };
-            let primary_failed = failed_primary.is_some();
+            let mut loss_database = bound_db.as_ref();
+            let mut failed_hold = failed_primary.map(|connection| {
+                loss_database = None;
+                (connection, None)
+            });
+            if failed_hold.is_none() {
+                for (database, session) in &releases {
+                    if !session.holds.wait_for_hold().await {
+                        loss_database = Some(database);
+                        failed_hold = Some((session.connection.clone(), Some(session.clone())));
+                        break;
+                    }
+                }
+            }
+            let release_failed = failed_hold.is_some();
             // A bound tab with no session open for its database opens one
             // first, and keeps it where the tree and a Cancel find it before
             // anything is sent on it (`Workspace::keep_session`).
@@ -2994,8 +3024,8 @@ impl Workspace {
                     message,
                     position: None,
                 })
-            } else if let Some(connection) = failed_primary {
-                Ok((connection, None))
+            } else if let Some(failed) = failed_hold {
+                Ok(failed)
             } else {
                 match opens {
                     None => {
@@ -3055,13 +3085,12 @@ impl Workspace {
             };
             // A lost reply does not say whether SET took effect. Do not
             // dispatch under an unconfirmed mode, even on a bound session.
-            let mode_failed = primary_failed || match &ready {
+            let mode_failed = release_failed || match &ready {
                 Ok((_, Some(session))) if engine.read_only_needs_idle_session() => {
                     !session.holds.wait_for_hold().await
                 }
                 _ => false,
             };
-            let loss_database = bound_db.as_ref().filter(|_| !primary_failed);
             // Blocks for as long as the server takes, and statements queued
             // behind it on the same session block on its lock, so none of them
             // may hold one of the executor's threads (`spawn_blocking`).
@@ -3424,6 +3453,8 @@ impl Workspace {
                             // connection's row still has to say it failed.
                             if lost && loss_database.is_none() {
                                 workspace.rebuild_connections(cx);
+                            } else if lost {
+                                workspace.publish_confirmed_mode(&id, generation, cx);
                             }
                             if role_change {
                                 workspace.load_roles(&id, cx);
@@ -4036,6 +4067,9 @@ impl Workspace {
                     // emptied the grid is rebuilt down to no keys too.
                     if let Tab::Object(object) = tab {
                         workspace.sync_key_tree_on(&id, generation, object, cx);
+                    }
+                    if lost && loss_database.is_some() {
+                        workspace.publish_confirmed_mode(&id, generation, cx);
                     }
                     if lost && loss_database.is_none() {
                         // The connection's row says it failed.

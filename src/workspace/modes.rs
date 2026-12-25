@@ -51,7 +51,16 @@ impl Workspace {
                     | ObjectBody::Diagram { .. } => false,
                 }));
         if busy && (regate || (mode == Mode::ReadOnly) != (profile.mode == Mode::ReadOnly)) {
-            let next = if !profile.any_transaction_open() {
+            if !profile.in_transaction
+                && let Some(database) = profile.bound_transaction()
+            {
+                let message = format!(
+                    "The mode was not changed. A transaction is open on database “{database}”. Run COMMIT or ROLLBACK in a query tab for that database. Use New Query Here to open one."
+                );
+                self.note(message, cx);
+                return;
+            }
+            let next = if !profile.in_transaction {
                 "Wait for the running query to finish, then try again."
             } else if !profile.auto_commit {
                 "Choose Auto to finish the transaction, then try again."
@@ -99,6 +108,8 @@ impl Workspace {
         };
         profile.mode = mode;
         if !busy {
+            profile.awaiting_write =
+                needs_idle && mode != Mode::ReadOnly && profile.connection().is_some();
             profile.held = false;
         }
         // Every open grid caches the mode `editable` reads (`result_grid.rs`),
@@ -220,7 +231,25 @@ impl Workspace {
         {
             profile.session.notice = Some(error.message);
         }
+        self.publish_confirmed_mode(id, generation, cx);
         cx.notify();
+    }
+
+    /// A reconnect or loss of a bound session can also leave every live
+    /// session confirmed. Publish the choice just once, on that transition.
+    pub(super) fn publish_confirmed_mode(
+        &mut self,
+        id: &str,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .issued_to(id, generation)
+            .is_some_and(Profile::confirm_write_mode)
+        {
+            self.agent.mode_choices.insert(id.to_owned());
+            self.remember_profiles(cx);
+        }
     }
 
     /// Whether this connection may do `mode`-level work, raising the prompt
@@ -234,8 +263,12 @@ impl Workspace {
         let Some(profile) = self.profile_mut() else {
             return false;
         };
-        if profile.mode >= mode {
+        if profile.effective_mode() >= mode {
             return true;
+        }
+        if profile.awaiting_write {
+            self.note("The connection mode is unconfirmed. Wait for it to finish or choose the mode again.".into(), cx);
+            return false;
         }
         profile.session.pending_run = Some(PendingRun {
             resume: None,
