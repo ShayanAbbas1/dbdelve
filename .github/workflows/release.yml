@@ -50,6 +50,7 @@ jobs:
       publish: ${{ steps.version.outputs.publish }}
       build: ${{ steps.version.outputs.build }}
       previous: ${{ steps.version.outputs.previous }}
+      bundled: ${{ steps.catalog.outputs.bundled }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -122,9 +123,24 @@ jobs:
           PUBLISH: ${{ inputs.publish }}
           RUN_NUMBER: ${{ github.run_number }}
           GH_TOKEN: ${{ github.token }}
+      # A nightly can roll out one verified driver at a time. Stable
+      # publication requires the complete signed catalog. Dry builds always
+      # exercise the fully extracted configuration.
+      - name: Verify the published native driver catalog
+        id: catalog
+        if: steps.version.outputs.publish == 'true' && steps.version.outputs.build == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHANNEL: ${{ steps.version.outputs.channel }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y minisign
+          python3 -B .github/ci/driver_catalog.py "$CHANNEL"
 
   linux:
     needs: version
+    env:
+      DBDELVE_FEATURES: ${{ needs.version.outputs.bundled }}
     if: needs.version.outputs.build == 'true'
     strategy:
       matrix:
@@ -178,6 +194,8 @@ jobs:
 
   macos:
     needs: version
+    env:
+      DBDELVE_FEATURES: ${{ needs.version.outputs.bundled }}
     if: needs.version.outputs.build == 'true'
     # arm64, which is all the cask installs on.
     runs-on: macos-latest
@@ -235,6 +253,8 @@ jobs:
 
   windows:
     needs: version
+    env:
+      DBDELVE_FEATURES: ${{ needs.version.outputs.bundled }}
     if: needs.version.outputs.build == 'true'
     runs-on: windows-latest
     steps:

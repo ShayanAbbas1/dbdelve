@@ -73,6 +73,9 @@ FEATURES=()
 if [[ -n "${DBDELVE_FEATURES:-}" ]]; then
   FEATURES=(--features "$DBDELVE_FEATURES")
 fi
+if [[ "$CHANNEL" == release || "$CHANNEL" == nightly ]]; then
+  FEATURES+=(--no-default-features --features desktop)
+fi
 cargo build --release ${FEATURES[@]+"${FEATURES[@]}"}
 # Builds the ODBC bridge, which links unixODBC statically on macOS, and stages
 # it under target/release/plugins/odbc.

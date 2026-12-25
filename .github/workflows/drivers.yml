@@ -1,0 +1,263 @@
+name: native drivers
+
+# Publish individual drivers for nightly adoption, or all before stable.
+# Subsequent releases can replace just one. A prerelease, never "latest",
+# keeps the driver's release out of the stable and nightly app updaters.
+on:
+  workflow_dispatch:
+    inputs:
+      driver:
+        description: Native driver to build
+        type: choice
+        options: [all, clickhouse, databricks, mongodb, oracle, redis, snowflake, turso]
+        default: all
+      publish:
+        description: Publish the signed drivers (main only)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: drivers-v1
+  cancel-in-progress: false
+
+jobs:
+  build:
+    env:
+      CARGO_PROFILE_RELEASE_STRIP: symbols
+    strategy:
+      matrix:
+        include:
+          - { runner: ubuntu-22.04, os: linux, arch: x86_64 }
+          - { runner: ubuntu-22.04-arm, os: linux, arch: aarch64 }
+          - { runner: macos-latest, os: macos, arch: aarch64 }
+          - { runner: windows-latest, os: windows, arch: x86_64 }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - if: inputs.publish && github.ref != 'refs/heads/main'
+        shell: bash
+        run: |
+          echo "Publish database drivers only from main." >&2
+          exit 1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config cmake \
+            libfontconfig-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libdbus-1-dev redis-server python3-msgpack
+      # Share cargo's dependency builds within this runner.
+      - shell: bash
+        env:
+          DRIVER: ${{ inputs.driver }}
+          OS_NAME: ${{ matrix.os }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          mkdir drivers
+          suffix=
+          if [[ "$OS_NAME" == windows ]]; then suffix=.exe; fi
+          for id in clickhouse databricks mongodb oracle redis snowflake turso; do
+            [[ "$DRIVER" == all || "$DRIVER" == "$id" ]] || continue
+            cargo build --release --locked --no-default-features \
+              --features "driver-worker,native-$id" --bin dbdelve
+            worker="drivers/$id-$OS_NAME-$ARCH$suffix"
+            cp "target/release/dbdelve$suffix" "$worker"
+            if [[ "$OS_NAME" == macos ]]; then
+              codesign --force --sign - --identifier "com.shayanabbas.dbdelve.$id" "$worker"
+              codesign --verify --strict "$worker"
+            fi
+            test "$("$worker" --driver-check | tr -d '\r')" = "$id"
+          done
+      - name: Exercise signed-candidate workers over stdin and stdout
+        if: runner.os == 'Linux'
+        run: /usr/bin/python3 dev/test-native-drivers.py drivers/*
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: workers-${{ matrix.runner }}
+          path: drivers/
+          if-no-files-found: error
+
+  # Sign only candidates which passed the same scenarios as linked drivers.
+  # No user credentials or release keys in the benchmark artifacts.
+  host:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    env:
+      DRIVER: ${{ inputs.driver }}
+      dbdelve_ORACLE_URL: oracle://dbdelve:dbdelve@127.0.0.1:51521/FREEPDB1?sslmode=disable
+      dbdelve_MONGO_URL: mongodb://dbdelve:dbdelve@127.0.0.1:57017/dbdelve_dev
+      dbdelve_REDIS_URL: redis://dbdelve:dbdelve@127.0.0.1:56379/0
+      dbdelve_CLICKHOUSE_URL: clickhouse://dbdelve:dbdelve@127.0.0.1:58123/dbdelve_dev?sslmode=disable
+      dbdelve_TURSO_PATH: ${{ github.workspace }}/dev/dbdelve_turso.db
+      dbdelve_SSH_CONFIG: ${{ github.workspace }}/dev/ssh/.generated/ssh_config
+      dbdelve_HTTP_PROXY_URL: http://dbdelve:dbdelve@127.0.0.1:58888
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: workers-ubuntu-22.04
+          path: workers
+      - name: Prepare disposable fixtures
+        run: |
+          chmod +x workers/*-linux-x86_64
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install -y build-essential pkg-config cmake sqlite3 \
+            libfontconfig-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libdbus-1-dev redis-server
+          sqlite3 "$dbdelve_TURSO_PATH" < dev/sqlite/001-dbdelve-demo.sql
+          dev/ssh/setup.sh
+          services=(bastion bastion2 http-proxy)
+          for service in mongo redis clickhouse oracle; do
+            if [[ "$DRIVER" == all || "$DRIVER" == "$service"* ]]; then services+=("$service"); fi
+          done
+          docker compose up -d --wait "${services[@]}"
+          # The desktop test passes -F explicitly. Production workers use
+          # OpenSSH's normal config discovery. Isolate both to this CI job.
+          mkdir "$RUNNER_TEMP/clients"
+          cat > "$RUNNER_TEMP/clients/ssh" <<'SH'
+          #!/bin/sh
+          exec /usr/bin/ssh -F "$dbdelve_SSH_CONFIG" "$@"
+          SH
+          chmod +x "$RUNNER_TEMP/clients/ssh"
+          echo "$RUNNER_TEMP/clients" >> "$GITHUB_PATH"
+      - name: Configure the disposable Snowflake account
+        if: inputs.driver == 'all' || inputs.driver == 'snowflake'
+        env:
+          PRIVATE_KEY: ${{ secrets.DBDELVE_SNOWFLAKE_PRIVATE_KEY }}
+        run: |
+          test "$GITHUB_REF" = refs/heads/main
+          test -n "$PRIVATE_KEY" || { echo 'Missing Snowflake fixture credentials'; exit 1; }
+          umask 077
+          printf '%s\n' "$PRIVATE_KEY" > "$RUNNER_TEMP/snowflake.p8"
+          echo "DBDELVE_SNOWFLAKE_PRIVATE_KEY=$RUNNER_TEMP/snowflake.p8" >> "$GITHUB_ENV"
+      - name: Compare bundled and downloaded release builds
+        env:
+          DATABRICKS_HOST: ${{ secrets.DATABRICKS_HOST }}
+          DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
+          DATABRICKS_WAREHOUSE_ID: ${{ secrets.DATABRICKS_WAREHOUSE_ID }}
+          DATABRICKS_CATALOG: ${{ secrets.DATABRICKS_CATALOG }}
+          DATABRICKS_TEST_SCHEMA: ${{ secrets.DATABRICKS_TEST_SCHEMA }}
+          DBDELVE_SNOWFLAKE_ACCOUNT: ${{ secrets.DBDELVE_SNOWFLAKE_ACCOUNT }}
+          DBDELVE_SNOWFLAKE_USER: ${{ secrets.DBDELVE_SNOWFLAKE_USER }}
+          DBDELVE_SNOWFLAKE_DATABASE: ${{ secrets.DBDELVE_SNOWFLAKE_DATABASE }}
+          DBDELVE_SNOWFLAKE_WAREHOUSE: ${{ secrets.DBDELVE_SNOWFLAKE_WAREHOUSE }}
+          DBDELVE_SNOWFLAKE_ROLE: ${{ secrets.DBDELVE_SNOWFLAKE_ROLE }}
+        run: |
+          if [[ "$DRIVER" == all || "$DRIVER" == databricks ]]; then
+            test "$GITHUB_REF" = refs/heads/main
+            test -n "$DATABRICKS_TOKEN" && test -n "$DATABRICKS_HOST" && test -n "$DATABRICKS_WAREHOUSE_ID" || exit 1
+            test -n "$DATABRICKS_CATALOG" && [[ "$DATABRICKS_TEST_SCHEMA" == dbdelve_qa_* ]] || exit 1
+          else
+            unset DATABRICKS_TOKEN DATABRICKS_HOST DATABRICKS_WAREHOUSE_ID DATABRICKS_CATALOG DATABRICKS_TEST_SCHEMA
+          fi
+          if [[ -z "$DBDELVE_SNOWFLAKE_WAREHOUSE" ]]; then unset DBDELVE_SNOWFLAKE_WAREHOUSE; fi
+          if [[ -z "$DBDELVE_SNOWFLAKE_ROLE" ]]; then unset DBDELVE_SNOWFLAKE_ROLE; fi
+          python3 dev/check-driver-parity.py --workers workers --driver "$DRIVER" --results parity
+      - if: always()
+        run: rm -f "$RUNNER_TEMP/snowflake.p8"
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: driver-parity
+          path: parity/*.json
+          if-no-files-found: warn
+
+  sign:
+    needs: host
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: workers-*
+          path: workers
+          merge-multiple: true
+      - run: sudo apt-get update && sudo apt-get install -y minisign
+      - env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+          DRIVER: ${{ inputs.driver }}
+        run: |
+          set -euo pipefail
+          test -n "$UPDATE_SIGNING_KEY"
+          public_key="$(sed -n 's/^const RELEASE_PUBLIC_KEY: &str = "\(.*\)";$/\1/p' src/update/download.rs)"
+          test -n "$public_key"
+          key="$RUNNER_TEMP/update.key"
+          trap 'rm -f "$key"' EXIT
+          umask 077
+          printf '%s\n' "$UPDATE_SIGNING_KEY" > "$key"
+          mkdir dist
+          for id in clickhouse databricks mongodb oracle redis snowflake turso; do
+            [[ "$DRIVER" == all || "$DRIVER" == "$id" ]] || continue
+            for target in linux-x86_64 linux-aarch64 macos-aarch64 windows-x86_64; do
+              suffix=
+              if [[ "$target" == windows-* ]]; then suffix=.exe; fi
+              name="$id-$target"
+              worker="workers/$name$suffix"
+              size="$(stat -c%s "$worker")"
+              (( size > 0 && size <= 256 * 1024 * 1024 ))
+              digest="$(sha256sum "$worker" | cut -d' ' -f1)"
+              gzip -n -c "$worker" > "dist/$name-$GITHUB_RUN_NUMBER$suffix.gz"
+              jq -n --arg driver "$id" --arg os "${target%-*}" --arg arch "${target#*-}" \
+                --argjson version "$GITHUB_RUN_NUMBER" --argjson size "$size" --arg sha256 "$digest" \
+                '{protocol:1,$driver,$os,$arch,$version,$size,$sha256}' > "$name.json"
+              minisign -S -s "$key" -m "$name.json" < /dev/null
+              minisign -V -q -P "$public_key" -m "$name.json"
+              sig="$name.json.minisig"
+              test "$(sed -n 2p "$sig" | base64 -d | head -c 2)" = ED
+              [[ "$(sed -n 3p "$sig")"$'\t' == *$'\t'"file:$name.json"$'\t'* ]]
+              # One record avoids mixing two revisions during publication.
+              jq -n --rawfile manifest "$name.json" --rawfile signature "$sig" \
+                '{$manifest,$signature}' > "dist/$name.signed.json"
+            done
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signed-drivers
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    needs: sign
+    if: inputs.publish && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signed-drivers
+          path: dist
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          DRIVER: ${{ inputs.driver }}
+        run: |
+          set -euo pipefail
+          if ! gh release view drivers-v1 > /dev/null; then
+            gh release create drivers-v1 --target "$GITHUB_SHA" --prerelease --latest=false \
+              --title "DBDelve native drivers (protocol 1)" \
+              --notes "DBDelve fetches and verifies individual drivers on demand."
+          fi
+          # Never overwrite a versioned binary. Re-dispatch after a partial
+          # upload. An older job cannot roll back an already published driver.
+          mkdir previous
+          gh release download drivers-v1 --pattern '*.signed.json' --dir previous || \
+            test "$(gh release view drivers-v1 --json assets --jq '[.assets[].name | select(endswith(".signed.json"))] | length')" = 0
+          for record in dist/*.signed.json; do
+            prior="previous/${record##*/}"
+            if [[ -f "$prior" ]]; then
+              test "$(jq -r '.manifest | fromjson | .version' "$prior")" -lt "$GITHUB_RUN_NUMBER"
+            fi
+          done
+          gh release upload drivers-v1 dist/*.gz
+          gh release upload drivers-v1 dist/*.signed.json --clobber
