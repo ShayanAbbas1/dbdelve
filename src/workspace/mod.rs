@@ -3338,6 +3338,7 @@ impl Render for Workspace {
                     .on_action(cx.listener(Self::toggle_messages))
                     .on_action(cx.listener(Self::copy_plan_action))
                     .on_action(cx.listener(Self::set_row_limit))
+                    .on_action(cx.listener(Self::query_menu))
                     .on_action(cx.listener(Self::set_query_limit))
                     .on_action(cx.listener(Self::pick_edit_mode))
                     .on_action(cx.listener(Self::custom_row_limit))

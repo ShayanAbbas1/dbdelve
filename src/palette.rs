@@ -4074,7 +4074,7 @@ fn schema_items_from<'a>(
 /// bar while its rows are not loading.
 pub(crate) fn row_limit_target(session: &Session) -> Option<(LimitTarget, Option<usize>)> {
     if let Some(tab) = session.active_query_tab() {
-        return Some((LimitTarget::Query(tab.id), tab.row_limit));
+        return Some((LimitTarget::Query(tab.editor.entity_id()), tab.row_limit));
     }
     let tab = session.active_object()?;
     match &tab.body {

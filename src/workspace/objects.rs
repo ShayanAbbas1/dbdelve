@@ -3072,8 +3072,14 @@ impl Workspace {
         };
         let front = profile.session.active;
         if front != tab && profile.session.edit_mode(front) == EditMode::Row {
-            let then = if profile.session.shows(tab) {
+            let then = if let Some(handles) = profile
+                .session
+                .split
+                .as_ref()
+                .and_then(|tree| tree.handles(front, tab))
+            {
                 AfterEdits::FocusPane {
+                    handles,
                     next: tab,
                     hide_current,
                 }

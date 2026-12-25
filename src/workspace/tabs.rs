@@ -900,8 +900,17 @@ impl Workspace {
                     profile.session.active != tab && profile.session.shows(tab)
                 })
             {
-                workspace.refocus_front();
                 workspace.activate_tab(tab, window, cx);
+                // If a Row save held the switch, hand focus back. Otherwise
+                // keep a keyboard move into the grid on that same grid.
+                if let Some(profile) = workspace.profile_mut() {
+                    let session = &mut profile.session;
+                    session.editor_needs_focus = !(session.active == tab
+                        && session.shows_table(cx)
+                        && session
+                            .active_results()
+                            .is_some_and(|grid| grid.focus_handle(cx).is_focused(window)));
+                }
                 cx.notify();
             }
         });
@@ -2571,9 +2580,20 @@ impl Workspace {
                 self.rerun_queued(tab, index, sql, cx);
             }
             AfterEdits::Activate(next) => self.activate_tab(next, window, cx),
-            AfterEdits::FocusPane { next, hide_current } => {
+            AfterEdits::FocusPane {
+                next,
+                hide_current,
+                handles,
+            } => {
                 if self.profile().is_some_and(|profile| {
-                    profile.session.active == tab && profile.session.shows(next)
+                    profile.session.active == tab
+                        && profile
+                            .session
+                            .split
+                            .as_ref()
+                            .and_then(|tree| tree.handles(tab, next))
+                            .as_ref()
+                            == Some(&handles)
                 }) {
                     self.switch_tab(next, hide_current, window, cx);
                 }

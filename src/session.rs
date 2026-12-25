@@ -2264,7 +2264,12 @@ impl Session {
     }
 
     pub(crate) fn shows(&self, tab: Tab) -> bool {
-        self.active == tab || self.split.as_ref().is_some_and(|tree| tree.contains(tab))
+        self.active == tab
+            || self
+                .split
+                .as_ref()
+                .and_then(|tree| tree.focus(tab))
+                .is_some()
     }
 
     pub(crate) fn unused_neighbour(&self) -> Option<Tab> {
@@ -2872,7 +2877,11 @@ pub(crate) enum AfterEdits {
     /// with its tab, so a tab switch asks nothing.
     Activate(Tab),
     /// Only while the requested pane still exists when the save lands.
-    FocusPane { next: Tab, hide_current: bool },
+    FocusPane {
+        next: Tab,
+        hide_current: bool,
+        handles: (gpui::FocusHandle, gpui::FocusHandle),
+    },
     /// Switch the view's edit mode. Only a Row view's row waits on this, being
     /// sent before the view becomes Draft or Classic (or asked about, when the
     /// server refused it).
@@ -3453,11 +3462,20 @@ pub(crate) enum TabSplit {
 }
 
 impl TabSplit {
-    pub(crate) fn contains(&self, target: Tab) -> bool {
+    pub(crate) fn focus(&self, target: Tab) -> Option<&gpui::FocusHandle> {
         match self {
-            Self::Pane { tab, .. } => *tab == target,
-            Self::Pair { children, .. } => children.iter().any(|child| child.contains(target)),
+            Self::Pane { tab, focus, .. } => (*tab == target).then_some(focus),
+            Self::Pair { children, .. } => children.iter().find_map(|node| node.focus(target)),
         }
+    }
+
+    /// A tab can be shown again in a new layout before a Row save returns.
+    pub(crate) fn handles(
+        &self,
+        from: Tab,
+        to: Tab,
+    ) -> Option<(gpui::FocusHandle, gpui::FocusHandle)> {
+        Some((self.focus(from)?.clone(), self.focus(to)?.clone()))
     }
 
     pub(crate) fn pane_mut(&mut self, target: Tab) -> Option<&mut Self> {

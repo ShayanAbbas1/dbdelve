@@ -50,11 +50,11 @@ use crate::{
     actions::{
         AcceptCompletion, AddFilter, CancelQuery, CommitTransaction, CopyCell, CopySelection,
         CustomRowLimit, ExplainQuery, FormatQuery, ImportRows, ImportRowsFromClipboard,
-        LimitTarget, NewQuery, NewRow, NextPage, PreviousPage, RemoveFilter, RollbackTransaction,
-        RunQuery, SaveQuery, SetDefaultRowLimit, SetEditMode, SetFilterColumn, SetFilterOperator,
-        SetFilterRaw, SetQueryLimit, SetRowLimit, SplitDown, SplitRight, ToggleAutoCommit,
-        ToggleComment, ToggleFilterJoin, ToggleNextJoin, ToggleResults, ToggleRowPanel,
-        ToggleSplit,
+        LimitTarget, NewQuery, NewRow, NextPage, PreviousPage, QueryChoice, QueryMenu,
+        RemoveFilter, RollbackTransaction, RunQuery, SaveQuery, SetDefaultRowLimit, SetEditMode,
+        SetFilterColumn, SetFilterOperator, SetFilterRaw, SetRowLimit, SplitDown, SplitRight,
+        ToggleAutoCommit, ToggleComment, ToggleFilterJoin, ToggleNextJoin, ToggleResults,
+        ToggleRowPanel, ToggleSplit,
     },
     db,
     db::{Engine, ExplainMode, RoutineKind, Target},
@@ -3949,13 +3949,16 @@ pub(crate) fn row_limit_menu(
     let label = limit.map_or_else(|| "No limit".to_string(), rows_label);
     let pick = move |rows: Option<usize>| -> Box<dyn gpui::Action> {
         match target {
-            LimitTarget::Query(_) => Box::new(SetQueryLimit { rows }),
+            LimitTarget::Query(editor) => Box::new(QueryMenu {
+                editor,
+                choice: QueryChoice::Limit(rows),
+            }),
             LimitTarget::Relation(_) => Box::new(SetRowLimit { rows }),
             LimitTarget::Default => Box::new(SetDefaultRowLimit { rows }),
         }
     };
     let id = match target {
-        LimitTarget::Query(id) => gpui::ElementId::from(("query-limit", id)),
+        LimitTarget::Query(id) => gpui::ElementId::from(("query-limit", id.as_u64())),
         LimitTarget::Relation(id) => ("relation-limit", id).into(),
         LimitTarget::Default => "default-limit".into(),
     };
@@ -5288,19 +5291,14 @@ fn query_actions(
     cx: &mut Context<Workspace>,
 ) -> impl IntoElement {
     let t = *theme(cx);
-    let target = LimitTarget::Query(tab.id);
+    let target = LimitTarget::Query(tab.editor.entity_id());
     let editing = custom_limit
         .filter(|(editing, _)| *editing == target)
         .map(|(_, input)| input);
     let editor = tab.editor.entity_id();
     // Tab ids repeat across connections. Never run a different buffer
     // if the target changed between pointer down and release.
-    let owns_buffer = move |workspace: &Workspace| {
-        workspace
-            .profile()
-            .and_then(|profile| profile.session.active_query_tab())
-            .is_some_and(|tab| tab.editor.entity_id() == editor)
-    };
+    let owns_buffer = move |workspace: &Workspace| workspace.owns_query_editor(editor);
     let run = if split {
         icon_label_button(
             "run-query",
@@ -5365,7 +5363,10 @@ fn query_actions(
                             .fold(menu, |menu, mode| {
                                 menu.menu(
                                     format!("{} — {}", mode.label(), mode.caption()),
-                                    Box::new(ExplainQuery { mode }),
+                                    Box::new(QueryMenu {
+                                        editor,
+                                        choice: QueryChoice::Explain(mode),
+                                    }),
                                 )
                             })
                     })

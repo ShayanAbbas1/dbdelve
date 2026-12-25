@@ -24,6 +24,28 @@ pub(crate) const COMMIT_ROLLED_BACK: &str =
     "The transaction had failed, so the server rolled it back: nothing in it was committed.";
 
 impl Workspace {
+    pub(crate) fn query_menu(
+        &mut self,
+        action: &crate::actions::QueryMenu,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::actions::QueryChoice;
+        if !self.owns_query_editor(action.editor) {
+            return;
+        }
+        match action.choice {
+            QueryChoice::Explain(mode) => self.explain_query(&ExplainQuery { mode }, window, cx),
+            QueryChoice::Limit(rows) => self.set_query_limit(&SetQueryLimit { rows }, window, cx),
+        }
+    }
+
+    pub(crate) fn owns_query_editor(&self, editor: gpui::EntityId) -> bool {
+        self.profile()
+            .and_then(|profile| profile.session.active_query_tab())
+            .is_some_and(|tab| tab.editor.entity_id() == editor)
+    }
+
     /// Edits sitting in the visible grid, waiting to be written back. Read off
     /// the grid rather than held anywhere, so nothing can disagree with the
     /// cells about whether there is something to apply.
@@ -345,6 +367,11 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let target = action.target;
+        if let LimitTarget::Query(editor) = target
+            && !self.owns_query_editor(editor)
+        {
+            return;
+        }
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("Rows"));
         cx.subscribe_in(
             &input,
@@ -401,14 +428,10 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         match target {
-            LimitTarget::Query(id) => {
-                if let Some(tab) = self
-                    .profile_mut()
-                    .and_then(|profile| profile.session.query_tab_mut(id))
-                {
-                    tab.row_limit = Some(rows);
+            LimitTarget::Query(editor) => {
+                if self.owns_query_editor(editor) {
+                    self.set_query_limit(&SetQueryLimit { rows: Some(rows) }, window, cx);
                 }
-                cx.notify();
             }
             LimitTarget::Relation(_) => {
                 self.set_row_limit(&SetRowLimit { rows: Some(rows) }, window, cx)
