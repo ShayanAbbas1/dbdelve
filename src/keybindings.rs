@@ -24,6 +24,7 @@ use gpui::{KeyBinding, Keystroke};
 
 use gpui_component::input::ShowCompletions;
 
+use crate::actions::CloseRelative;
 use crate::{
     actions::{
         About, AcceptCompletion, AddFilter, ApplyEdits, CancelQuery, CheckForUpdates, ClearFilter,
@@ -195,6 +196,9 @@ registry! {
     ("new_connection", "New Connection", None, ["secondary-shift-n"], NewConnection),
     ("new_project", "New Project", None, [], NewProject),
     ("close_tab", "Close Tab", None, ["secondary-w"], CloseTab),
+    ("close_other_tabs", "Close Other Tabs", None, [], CloseRelative::Others),
+    ("close_tabs_left", "Close Tabs to the Left", None, [], CloseRelative::Left),
+    ("close_tabs_right", "Close Tabs to the Right", None, [], CloseRelative::Right),
     // Zed's chord for closing every item in a pane.
     ("close_all_tabs", "Close All Tabs", None, ["secondary-k w"], CloseAllTabs),
     ("refresh_relation", "Refresh Rows", None, ["secondary-r"], RefreshRelation),

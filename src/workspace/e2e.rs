@@ -31450,6 +31450,235 @@ fn new_query_tab(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) {
     settle(cx);
 }
 
+fn open_tab_menu(cx: &mut VisualTestContext, (owner, tab): &(String, Tab)) {
+    let at = chip_part(cx, "", owner, *tab).unwrap().center();
+    let none = gpui::Modifiers::default();
+    cx.simulate_mouse_down(at, gpui::MouseButton::Right, none);
+    cx.simulate_mouse_up(at, gpui::MouseButton::Right, none);
+    settle(cx);
+    assert!(menu_is_up(cx));
+}
+
+/// Arrow navigation skips separators and disabled items.
+fn choose_tab_menu_item(cx: &mut VisualTestContext, downs: usize) {
+    for _ in 0..downs {
+        cx.simulate_keystrokes("down");
+    }
+    press(cx, "enter");
+    assert!(!menu_is_up(cx));
+}
+
+#[gpui::test]
+fn tab_menu_shows_only_bound_actions_and_custom_chords_close_relative_to_focus(
+    cx: &mut TestAppContext,
+) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        new_query_tab(&workspace, cx);
+        new_query_tab(&workspace, cx);
+        let chips = strip_chips(&workspace, cx);
+        open_tab_menu(cx, &chips[0]);
+        assert!(cx.debug_bounds("tab-hint-close_tab").is_some());
+        assert!(cx.debug_bounds("tab-hint-close_all_tabs").is_some());
+        assert!(cx.debug_bounds("tab-hint-close_other_tabs").is_none());
+        assert!(cx.debug_bounds("tab-hint-close_tabs_left").is_none());
+        assert!(cx.debug_bounds("tab-hint-close_tabs_right").is_none());
+        press(cx, "escape");
+
+        let overrides = HashMap::from([
+            ("close_tabs_left".into(), "secondary-k 1".into()),
+            ("close_tabs_right".into(), "secondary-k 2".into()),
+            ("close_other_tabs".into(), "secondary-k 3".into()),
+        ]);
+        cx.update(|_, cx| cx.bind_keys(keybindings::build_bindings(&overrides)));
+        workspace.update(cx, |w, _| w.settings.custom_keybindings = overrides);
+        open_tab_menu(cx, &chips[1]);
+        assert!(cx.debug_bounds("tab-hint-close_other_tabs").is_some());
+        assert!(cx.debug_bounds("tab-hint-close_tabs_left").is_some());
+        assert!(cx.debug_bounds("tab-hint-close_tabs_right").is_some());
+        press(cx, "escape");
+
+        let at = chip_part(cx, "", &chips[1].0, chips[1].1).unwrap().center();
+        cx.simulate_click(at, gpui::Modifiers::default());
+        settle(cx);
+        cx.simulate_keystrokes("secondary-k 1");
+        settle(cx);
+        assert_eq!(strip_chips(&workspace, cx), chips[1..]);
+        cx.simulate_keystrokes("secondary-k 2");
+        settle(cx);
+        assert_eq!(strip_chips(&workspace, cx), chips[1..2]);
+        new_query_tab(&workspace, cx);
+        let last = strip_chips(&workspace, cx)[1].clone();
+        cx.simulate_keystrokes("secondary-k 3");
+        settle(cx);
+        assert_eq!(strip_chips(&workspace, cx), [last]);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn tab_menu_follows_strip_order_and_targets_the_clicked_chip(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        new_query_tab(&workspace, cx);
+        let object = open_own_table(&workspace, cx, "birds");
+        workspace.update(cx, |workspace, cx| workspace.move_tab(-1, cx));
+        settle(cx);
+        let chips = strip_chips(&workspace, cx);
+        assert_eq!(chips[1].1, Tab::Object(object));
+
+        open_tab_menu(cx, &chips[1]);
+        choose_tab_menu_item(cx, 3); // Close Left
+        assert_eq!(strip_chips(&workspace, cx), chips[1..]);
+
+        open_tab_menu(cx, &chips[1]);
+        choose_tab_menu_item(cx, 3); // Close Right, with Close Left disabled
+        assert_eq!(strip_chips(&workspace, cx), chips[1..2]);
+
+        new_query_tab(&workspace, cx);
+        let query = strip_chips(&workspace, cx)[1].clone();
+        open_tab_menu(cx, &chips[1]);
+        let active = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, _| {
+                workspace.profile().unwrap().session.active
+            })
+        };
+        assert_eq!(active(cx), query.1);
+        choose_tab_menu_item(cx, 1); // Close the background object
+        assert_eq!(active(cx), query.1);
+        assert_eq!(strip_chips(&workspace, cx), [query]);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn tab_menu_in_complex_mode_only_closes_the_clicked_connections_tabs(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = a_in_front_of_b(cx, "view_mode = \"complex\"");
+        new_query_tab(&workspace, cx);
+        let chips = strip_chips(&workspace, cx);
+        assert_eq!(
+            chips[0].1, chips[2].1,
+            "both connections have the same tab id"
+        );
+        open_tab_menu(cx, &chips[2]);
+        press(cx, "escape");
+        assert_eq!(front_profile(&workspace, cx), "a");
+        assert_eq!(strip_chips(&workspace, cx), chips);
+
+        open_tab_menu(cx, &chips[2]);
+        choose_tab_menu_item(cx, 2); // Close All, with Others, Left and Right disabled
+        assert_eq!(front_profile(&workspace, cx), "b");
+        assert_eq!(strip_chips(&workspace, cx), chips[..2]);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn tab_menu_ignores_a_choice_after_the_strip_changed(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        new_query_tab(&workspace, cx);
+        new_query_tab(&workspace, cx);
+        let chips = strip_chips(&workspace, cx);
+        open_tab_menu(cx, &chips[0]);
+        workspace.update(cx, |workspace, cx| workspace.move_tab(-1, cx));
+        settle(cx);
+        let moved = strip_chips(&workspace, cx);
+        assert_ne!(moved, chips);
+        assert!(menu_is_up(cx));
+        choose_tab_menu_item(cx, 2); // Close Others from the old strip
+        assert_eq!(strip_chips(&workspace, cx), moved);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn tab_menu_close_all_does_not_resume_a_background_batch(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = a_in_front_of_b(cx, "view_mode = \"complex\"");
+        let chips = strip_chips(&workspace, cx);
+        open_tab_menu(cx, &chips[1]);
+        // Park after opening to exercise the check at activation time.
+        workspace.update(cx, |w, _| {
+            let b = w.profiles.iter_mut().find(|p| p.id == "b").unwrap();
+            b.session.parked.push((chips[1].1, b.generation));
+        });
+        choose_tab_menu_item(cx, 2);
+        assert_eq!(front_profile(&workspace, cx), "a");
+        assert_eq!(strip_chips(&workspace, cx), chips);
+        workspace.read_with(cx, |w, _| {
+            let b = w.profiles.iter().find(|p| p.id == "b").unwrap();
+            assert_eq!(b.session.parked, [(chips[1].1, b.generation)]);
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn tab_menu_close_others_leaves_an_edit_being_sent_alone(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        draft_by_default(&workspace, cx);
+        run_in_front(&workspace, cx, "select * from birds");
+        let grid = query_tab(&workspace, cx, |tab, _, _| tab.results.clone());
+        stage(
+            &grid,
+            cx,
+            0,
+            1,
+            crate::result_grid::NewValue::Value("finch".into()),
+        );
+        new_query_tab(&workspace, cx);
+        new_query_tab(&workspace, cx);
+        new_query_tab(&workspace, cx);
+        // Hold a staged write and a query without edits in flight.
+        workspace.update(cx, |workspace, _| {
+            let running = || QueryState::Running {
+                started: std::time::Instant::now(),
+                cancelling: None,
+                cancel: crate::db::CancelToken::default(),
+            };
+            let queries = &mut workspace.profile_mut().unwrap().session.queries;
+            queries[0].query = running();
+            queries[1].query = running();
+        });
+        let mut chips = strip_chips(&workspace, cx);
+        open_tab_menu(cx, &chips[3]);
+        choose_tab_menu_item(cx, 2); // Close Others
+        chips.remove(2); // only the idle background tab
+        assert_eq!(strip_chips(&workspace, cx), chips);
+        assert_eq!(pending_of(&grid, cx), 1);
+        assert_eq!(
+            profile_notice(&workspace, cx).as_deref(),
+            Some("Tabs with running queries or pending writes were left open.")
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn tab_menu_close_others_asks_once_for_dirty_files(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        let scratch = strip_chips(&workspace, cx)[0].clone();
+        let first = open_dirty_file(&workspace, cx, "first.sql");
+        let second = open_dirty_file(&workspace, cx, "second.sql");
+        open_tab_menu(cx, &scratch);
+        choose_tab_menu_item(cx, 2); // Close Others
+        assert_eq!(
+            platform_prompt(cx).as_deref(),
+            Some("Save changes to 2 files?")
+        );
+        answer_platform_prompt(cx, "Save");
+        assert_eq!(std::fs::read_to_string(first).unwrap(), "-- SELECT 1;");
+        assert_eq!(std::fs::read_to_string(second).unwrap(), "-- SELECT 1;");
+        assert_eq!(strip_chips(&workspace, cx), [scratch]);
+        assert!(editor_has_keyboard(&workspace, cx));
+        quit(workspace, cx);
+    });
+}
+
 #[gpui::test]
 fn the_strip_in_complex_mode_lists_every_connections_tabs_and_a_foreign_chip_brings_its_connection_forward(
     cx: &mut TestAppContext,

@@ -233,7 +233,16 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   tab, so the gate, the mode and the engine of what runs next are that
   connection's; a middle click or the close button does the same
   (`close_chip`), because a close acts on the front connection and two
-  connections' tab ids collide. Next Tab and Previous Tab walk the whole strip
+  connections' tab ids collide. A right click opens `Workspace::tab_menu`
+  without switching tabs. Its actions target that chip's connection alone.
+  Close Left and Close Right follow the dragged order, empty groups are
+  disabled, and all group closes share Close All's edit and save prompts.
+  Menu hints use `ui::chord_hint` for the full configured chord. Close
+  Others, Close Left and Close Right start unbound. Assigned shortcuts
+  target the focused tab using the same strip order as a right click.
+  Group closes keep running queries open. If activation would resume a
+  parked batch, the menu asks for an explicit connection switch first.
+  Next Tab and Previous Tab walk the whole strip
   and bring a connection forward when they step onto its chip. A coloured
   connection's chips carry its colour only while `color_titlebar` is on: every
   chip's icon in its ink, and the rail under the front chip in that ink

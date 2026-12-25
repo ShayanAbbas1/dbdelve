@@ -1954,6 +1954,8 @@ mod tests {
             found("sort"),
             [
                 SettingId::DefaultSorting,
+                SettingId::Keybinding("close_other_tabs"),
+                SettingId::Keybinding("close_tabs_right"),
                 SettingId::Keybinding("reset_confirmations"),
                 SettingId::Keybinding("palette_history_filter"),
                 SettingId::Keybinding("palette_history_sort"),
