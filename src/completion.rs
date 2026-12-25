@@ -185,6 +185,30 @@ const KEYWORDS: &[&str] = &[
     "WITH",
 ];
 
+/// Offer these in the query editor, but keep them out of `is_keyword`.
+/// A type such as `text` can also be a table name or alias.
+const DEFINITION_WORDS: &[&str] = &[
+    "ALTER",
+    "BIGINT",
+    "BOOLEAN",
+    "CHECK",
+    "COLUMN",
+    "CONSTRAINT",
+    "CREATE",
+    "DECIMAL",
+    "DEFAULT",
+    "FOREIGN KEY",
+    "INTEGER",
+    "NOT NULL",
+    "PRIMARY KEY",
+    "REFERENCES",
+    "SMALLINT",
+    "TABLE",
+    "TEXT",
+    "UNIQUE",
+    "VARCHAR",
+];
+
 /// Keywords after which an identifier names a relation.
 const SOURCE_KEYWORDS: &[&str] = &["from", "join", "update", "into", "table"];
 
@@ -740,9 +764,15 @@ impl SchemaCompletions {
         // A keyword the dialect also has as a built-in (`NULL`, `COALESCE`) is
         // offered once, as the built-in, which knows how it is written.
         let builtins = self.engine.builtins();
+        let definitions = if scope.is_none() {
+            DEFINITION_WORDS
+        } else {
+            &[]
+        };
         candidates.extend(
             KEYWORDS
                 .iter()
+                .chain(definitions)
                 .filter(|keyword| {
                     !builtins
                         .iter()
@@ -1784,6 +1814,24 @@ mod tests {
         assert!(
             !offered.iter().any(|label| label == "AND"),
             "a relation position offered a keyword: {offered:?}"
+        );
+    }
+
+    #[test]
+    fn definition_words_leave_relation_names_aliases_and_raw_filters_alone() {
+        assert!(
+            !labels("SELECT * FROM tab|")
+                .iter()
+                .any(|name| name == "TABLE")
+        );
+        assert_eq!(
+            labels("SELECT text.| FROM accounts text"),
+            labels("SELECT accounts.| FROM accounts")
+        );
+        assert!(
+            !filter_items(Engine::Postgres, "accounts", "tab|")
+                .iter()
+                .any(|(_, name)| name == "TABLE")
         );
     }
 
