@@ -498,7 +498,14 @@ Decided, and not to be re-litigated:
   version 4 while it holds a token. A changed workspace needs a fresh token before Test
   or Save, and a duplicate starts without one. The profile file stores
   the catalog in `database` and the warehouse ID in `warehouse`.
-  The grid is read-only. Import Rows targets tables only, with one reviewed
+  Unity Catalog primary keys are informational. A grid can update or delete
+  only whole, directly projected rows of a managed or external Delta table.
+  The catalog lookup checks every column and rejects visible masks and row
+  filters. Unsupported types or missing metadata leave the read intact with a
+  reason. Each reviewed statement counts matches within its own snapshot.
+  The driver stops unless it receives one affected row and reports earlier
+  commits, so it never silently retries an uncertain change.
+  Import Rows targets tables only, with one reviewed
   INSERT per chunk. A lost acknowledgement stops the import because retrying
   could duplicate committed rows. A warehouse has no Read-only session hold, so
   use an identity with the intended grants. See [Databricks SQL](../databricks.md).

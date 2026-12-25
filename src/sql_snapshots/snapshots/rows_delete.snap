@@ -416,62 +416,62 @@ source: src/sql_snapshots.rs
   = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None matches_key=exact:true superset:false subset:false other:false
 
 [databricks] id
-  |DELETE FROM `public`.`accounts` WHERE `id` = '7'|
+  |DELETE FROM `public`.`accounts` WHERE `id` = '7' AND (SELECT COUNT(*) FROM `public`.`accounts` WHERE `id` = '7') = 1|
   = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None matches_key=exact:true superset:false subset:false other:false
 
 [databricks] composite
-  |DELETE FROM `public`.`accounts` WHERE `id` = '7' AND `Region` = 'eu-west \\u0027x\\u0027'|
+  |DELETE FROM `public`.`accounts` WHERE `id` = '7' AND `Region` = 'eu-west \\u0027x\\u0027' AND (SELECT COUNT(*) FROM `public`.`accounts` WHERE `id` = '7' AND `Region` = 'eu-west \\u0027x\\u0027') = 1|
   = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None matches_key=exact:true superset:false subset:false other:false
 
 [databricks] awkward column
-  |DELETE FROM `public`.`accounts` WHERE `we"ird` = '1'|
+  |DELETE FROM `public`.`accounts` WHERE `we"ird` = '1' AND (SELECT COUNT(*) FROM `public`.`accounts` WHERE `we"ird` = '1') = 1|
   = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None matches_key=exact:true superset:false subset:false other:false
 
 [databricks] empty keys
   (none)
 
 [databricks] value single quote
-  |DELETE FROM `public`.`accounts` WHERE `Name` = 'it\\u0027s'|
+  |DELETE FROM `public`.`accounts` WHERE `Name` = 'it\\u0027s' AND (SELECT COUNT(*) FROM `public`.`accounts` WHERE `Name` = 'it\\u0027s') = 1|
   = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None matches_key=exact:true superset:false subset:false other:false
 
 [databricks] value backslash before quote
-  |DELETE FROM `public`.`accounts` WHERE `Name` = '\\\\\\u0027'|
+  |DELETE FROM `public`.`accounts` WHERE `Name` = '\\\\\\u0027' AND (SELECT COUNT(*) FROM `public`.`accounts` WHERE `Name` = '\\\\\\u0027') = 1|
   = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None matches_key=exact:true superset:false subset:false other:false
 
 [databricks] value unicode
-  |DELETE FROM `public`.`accounts` WHERE `Name` = '李小龍 ünï 😀'|
+  |DELETE FROM `public`.`accounts` WHERE `Name` = '李小龍 ünï 😀' AND (SELECT COUNT(*) FROM `public`.`accounts` WHERE `Name` = '李小龍 ünï 😀') = 1|
   = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None matches_key=exact:true superset:false subset:false other:false
 
 [databricks] binary
-  |DELETE FROM `public`.`accounts` WHERE `payload` = '0xDEADbeef'|
+  |DELETE FROM `public`.`accounts` WHERE `payload` = '0xDEADbeef' AND (SELECT COUNT(*) FROM `public`.`accounts` WHERE `payload` = '0xDEADbeef') = 1|
   = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None matches_key=exact:true superset:false subset:false other:false
 
 [databricks] relation plain
-  |DELETE FROM `public`.`accounts` WHERE `id` = '7'|
+  |DELETE FROM `public`.`accounts` WHERE `id` = '7' AND (SELECT COUNT(*) FROM `public`.`accounts` WHERE `id` = '7') = 1|
   = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None matches_key=exact:true superset:false subset:false other:false
 
 [databricks] relation quotes
-  |DELETE FROM `my "odd" schema`.`it's ``tick`` "dq"` WHERE `id` = '7'|
+  |DELETE FROM `my "odd" schema`.`it's ``tick`` "dq"` WHERE `id` = '7' AND (SELECT COUNT(*) FROM `my "odd" schema`.`it's ``tick`` "dq"` WHERE `id` = '7') = 1|
   = write_on=false select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None matches_key=exact:false superset:false subset:false other:false
 
 [databricks] relation unicode
-  |DELETE FROM `données`.`Ünïcødé 表` WHERE `id` = '7'|
+  |DELETE FROM `données`.`Ünïcødé 表` WHERE `id` = '7' AND (SELECT COUNT(*) FROM `données`.`Ünïcødé 表` WHERE `id` = '7') = 1|
   = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None matches_key=exact:true superset:false subset:false other:false
 
 [databricks] relation reserved
-  |DELETE FROM `select`.`order` WHERE `id` = '7'|
+  |DELETE FROM `select`.`order` WHERE `id` = '7' AND (SELECT COUNT(*) FROM `select`.`order` WHERE `id` = '7') = 1|
   = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None matches_key=exact:true superset:false subset:false other:false
 
 [databricks] relation mixed case
-  |DELETE FROM `Sales`.`OrderLines` WHERE `id` = '7'|
+  |DELETE FROM `Sales`.`OrderLines` WHERE `id` = '7' AND (SELECT COUNT(*) FROM `Sales`.`OrderLines` WHERE `id` = '7') = 1|
   = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None matches_key=exact:true superset:false subset:false other:false
 
 [databricks] relation brackets and dots
-  |DELETE FROM `[dbo]`.`a.b` WHERE `id` = '7'|
+  |DELETE FROM `[dbo]`.`a.b` WHERE `id` = '7' AND (SELECT COUNT(*) FROM `[dbo]`.`a.b` WHERE `id` = '7') = 1|
   = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None matches_key=exact:true superset:false subset:false other:false
 
 [databricks] relation backslash
-  |DELETE FROM `back\\slash`.`trail\\` WHERE `id` = '7'|
+  |DELETE FROM `back\\slash`.`trail\\` WHERE `id` = '7' AND (SELECT COUNT(*) FROM `back\\slash`.`trail\\` WHERE `id` = '7') = 1|
   = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None matches_key=exact:true superset:false subset:false other:false
 
 [clickhouse] id

@@ -798,11 +798,9 @@ pub(crate) fn sql_delete_row(
     row: Match,
     types: &[(String, String)],
 ) -> Option<String> {
-    Some(format!(
-        "DELETE FROM {} WHERE {}",
-        spec.qualified(schema, table),
-        sql_match(spec, row, types)?
-    ))
+    let table = spec.qualified(schema, table);
+    let predicate = write_predicate(spec, &table, row, types)?;
+    Some(format!("DELETE FROM {table} WHERE {predicate}"))
 }
 
 /// The columns a statement names a row by: the values the server sent, and the
@@ -813,6 +811,20 @@ pub(crate) fn sql_delete_row(
 pub(crate) struct Match<'a> {
     pub keys: &'a [(&'a str, &'a str)],
     pub nulls: &'a [&'a str],
+}
+
+fn write_predicate(
+    spec: &EngineSpec,
+    table: &str,
+    row: Match,
+    types: &[(String, String)],
+) -> Option<String> {
+    let predicate = sql_match(spec, row, types)?;
+    Some(if spec.sql.counted_match {
+        format!("{predicate} AND (SELECT COUNT(*) FROM {table} WHERE {predicate}) = 1")
+    } else {
+        predicate
+    })
 }
 
 /// The `WHERE` of a one-row statement, or `None` when it would name no row, or
@@ -952,10 +964,12 @@ pub(crate) fn generated_write(spec: &SqlSpec, sql: &str) -> bool {
     // exactly-one guard can count, so each update must be that shape too.
     let updates = !kinds.is_empty()
         && kinds.iter().all(|kind| *kind == "update")
-        && statements.iter().all(|statement| match spec.row_terms {
-            true => one_row_update(spec, *statement, sql).is_some(),
-            false => literal_sets(spec, *statement, sql),
-        });
+        && statements
+            .iter()
+            .all(|statement| match spec.row_terms || spec.counted_match {
+                true => one_row_update(spec, *statement, sql).is_some(),
+                false => literal_sets(spec, *statement, sql),
+            });
 
     // One insert alone, or a batch of updates. Several inserts are a draft's
     // and were read by the arm above. A comment anywhere refuses either: MySQL
@@ -2099,8 +2113,33 @@ fn delete_key_columns(spec: &SqlSpec, sql: &str) -> Option<Vec<String>> {
         return None;
     }
     let [statement] = only_statement(&root)?;
-    let (_, predicate) = one_row_delete(statement)?;
-    row_columns(spec, predicate, sql)
+    let (table, predicate) = one_row_delete(statement)?;
+    write_columns(spec, table, predicate, sql)
+}
+
+/// Read the outer conjunction from the tree. The only subquery allowed here
+/// counts that very same table and predicate, byte for byte.
+fn write_columns(spec: &SqlSpec, table: Node, predicate: Node, sql: &str) -> Option<Vec<String>> {
+    if !spec.counted_match {
+        return row_columns(spec, predicate, sql);
+    }
+    // A warehouse may substitute variables even inside a quoted string.
+    if sql.contains("${") || sql.contains('\0') {
+        return None;
+    }
+    let mut cursor = predicate.walk();
+    let parts: Vec<_> = predicate.children(&mut cursor).collect();
+    let [terms, and, count] = parts.as_slice() else {
+        return None;
+    };
+    if predicate.kind() != "binary_expression" || and.kind() != "keyword_and" {
+        return None;
+    }
+    let columns = row_columns(spec, *terms, sql)?;
+    let table = sql.get(table.byte_range())?;
+    let terms = sql.get(terms.byte_range())?;
+    (sql.get(count.byte_range())? == format!("(SELECT COUNT(*) FROM {table} WHERE {terms}) = 1"))
+        .then_some(columns)
 }
 
 /// The root's one child, when it is a statement.
@@ -2198,7 +2237,7 @@ fn one_row_update<'tree>(
     }
     distinct(&columns)?;
     let predicate = predicate_of(filter)?;
-    row_columns(spec, predicate, sql)?;
+    write_columns(spec, table, predicate, sql)?;
     Some((table, predicate))
 }
 
@@ -3331,7 +3370,7 @@ fn sql_update_statement(
 
     let table = spec.qualified(schema, table);
     let assignments = sql_assignments(spec, sets, types, ", ")?;
-    let predicate = sql_match(spec, row, types)?;
+    let predicate = write_predicate(spec, &table, row, types)?;
     Some(match update {
         UpdateSpelling::Update => format!("UPDATE {table} SET {assignments} WHERE {predicate}"),
         UpdateSpelling::AlterUpdate => format!(
@@ -11245,6 +11284,37 @@ mod tests {
             "DELETE FROM \"dbo\".\"accounts\" WHERE \"id\" = N\"other\"",
         ] {
             assert!(!is_generated_write(refused), "{refused}");
+        }
+    }
+
+    #[test]
+    fn databricks_grid_writes_require_the_same_one_row_predicate_in_the_count() {
+        let engine = Engine::Databricks;
+        let predicate = "`id` = '1' AND `name` IS NULL";
+        for write in ["DELETE FROM `s`.`t`", "UPDATE `s`.`t` SET `name` = 'Ada'"] {
+            let bare = format!("{write} WHERE {predicate}");
+            let guarded =
+                format!("{bare} AND (SELECT COUNT(*) FROM `s`.`t` WHERE {predicate}) = 1");
+            assert!(is_generated_write_on(engine, &guarded), "{guarded}");
+            for bad in [
+                bare,
+                guarded.replace("COUNT(*)", "COUNT(`name`)"),
+                guarded.replace(
+                    "FROM `s`.`t` WHERE `id` = '1' AND `name` IS NULL)",
+                    "FROM `s`.`other` WHERE `id` = '1' AND `name` IS NULL)",
+                ),
+                guarded.replacen("'1'", "'2'", 1),
+                guarded.replace("= 1", "> 0"),
+                guarded.replace("AND (SELECT", "OR (SELECT"),
+                guarded.replace("`id`", r#""id""#),
+                guarded.replace("`id`", "toString(`id`)"),
+                guarded.replace("'1'", "'${value}'"),
+                guarded.replace("IS NULL", "IS NOT NULL"),
+                guarded.replace("AND `name`", "OR `name`"),
+                guarded.replace("'Ada'", "upper('Ada')") + " /* comment */",
+            ] {
+                assert!(!is_generated_write_on(engine, &bad), "{bad}");
+            }
         }
     }
 

@@ -565,6 +565,8 @@ pub struct SqlSpec {
     /// Whether the write gate reads the terms a row named by every value
     /// carries: `toString(c) = '…'` and `c IS NULL`.
     pub row_terms: bool,
+    /// Require a scalar count of the identical predicate inside each write.
+    pub counted_match: bool,
     /// How a grid edit writes bytes, `None` where it writes none.
     pub binary_literal: Option<BinaryLiteral>,
     /// Whether the write gate reads `c IS NULL` beside equalities in a one-row
@@ -637,6 +639,7 @@ impl SqlSpec {
         plain_settings: &[],
         transactions: true,
         row_terms: false,
+        counted_match: false,
         binary_literal: None,
         null_terms: false,
         drafts: false,
@@ -2105,6 +2108,9 @@ pub(crate) const DATABRICKS: EngineSpec = EngineSpec {
         backslash_escapes: true,
         unicode_apostrophe: true,
         parser_dialect: ParserDialect::Databricks,
+        counted_match: true,
+        double_quoted_strings: true,
+        null_terms: true,
         stateless_requests: true,
         transactions: false,
         substring: SubstringMatch::Contains,
@@ -2119,6 +2125,7 @@ pub(crate) const DATABRICKS: EngineSpec = EngineSpec {
         ..SqlSpec::ANSI
     },
     abilities: Abilities {
+        edits: true,
         imports: true,
         draws_diagrams: true,
         picks_schema: true,

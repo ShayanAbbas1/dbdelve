@@ -25,8 +25,8 @@ use super::*;
 use crate::db::{Column, Feed, Fetch, QueryResult, Row, Syntax};
 use crate::export::{Delimited, ExportFormat, InsertTarget, Writer};
 use crate::session::{
-    AfterPath, BoundSession, ExportProgress, Exporting, ExtensionWarning, PendingExport, Refetch,
-    Routed,
+    AfterPath, BoundSession, ExportProgress, ExportTo, Exporting, ExtensionWarning, PendingExport,
+    Refetch, Routed,
 };
 use crate::sql::Destructive;
 use crate::ui::code_lines;
@@ -71,6 +71,9 @@ impl Workspace {
             return;
         };
         let every_row = self.refetch();
+        let Some(rows_id) = self.shown_grid(cx).map(ResultGrid::rows_id) else {
+            return;
+        };
         let Some(profile) = self.profile_mut() else {
             return;
         };
@@ -78,8 +81,9 @@ impl Workspace {
             format,
             tab: profile.session.active,
             showing,
+            rows_id,
             situation: short.situation(),
-            every_row,
+            to: ExportTo::File { every_row },
         });
         cx.notify();
     }
@@ -559,8 +563,9 @@ impl Workspace {
         }
     }
 
-    /// The dialog's answer: every row, or the rows shown. Either way the
-    /// save panel asks where next.
+    /// The dialog's answer: every row, or the rows shown. A file's save panel
+    /// asks where next. An answer about rows no longer in front does nothing
+    /// but say so.
     pub(crate) fn answer_pending_export(&mut self, every_row: bool, cx: &mut Context<Self>) {
         // Unconditional, as `cancel_pending_run`'s is: a dialog answered from
         // the keyboard stays up holding it until something redraws.
@@ -574,8 +579,25 @@ impl Workspace {
         if profile.session.active != pending.tab {
             return;
         }
-        match (every_row, pending.every_row) {
-            (true, Ok(refetch)) => {
+        if self.shown_grid(cx).map(ResultGrid::rows_id) != Some(pending.rows_id) {
+            let done = match pending.to {
+                ExportTo::File { .. } => "exported",
+                ExportTo::Clipboard { .. } => "copied",
+            };
+            self.note(
+                format!("The result changed while the dialog was open, so nothing was {done}."),
+                cx,
+            );
+            return;
+        }
+        match (every_row, pending.to) {
+            (_, ExportTo::Clipboard { .. }) => self.copy_shown(pending.format, cx),
+            (
+                true,
+                ExportTo::File {
+                    every_row: Ok(refetch),
+                },
+            ) => {
                 let (stem, target) = (self.export_stem(), self.insert_target(cx));
                 self.export_every_row(pending.format, refetch, stem, target, cx);
             }
@@ -815,13 +837,19 @@ impl Workspace {
         let pending = profile.session.pending_export.as_ref()?;
         let syntax = profile.config.engine().syntax();
         let code = fonts(cx).editor.clone();
+        let verb = match pending.to {
+            ExportTo::File { .. } => "Export",
+            ExportTo::Clipboard { .. } => "Copy",
+        };
         let shown = format!(
-            "Export {} {} Shown",
+            "{verb} {} {} Shown",
             group_thousands(pending.showing as u64),
             if pending.showing == 1 { "Row" } else { "Rows" }
         );
-        let (note, sql) = match &pending.every_row {
-            Ok(refetch) => (
+        let (note, sql) = match &pending.to {
+            ExportTo::File {
+                every_row: Ok(refetch),
+            } => (
                 "Export All Rows runs this statement again, without the row limit, on a \
                  connection of its own, and writes each row as it arrives."
                     .to_string(),
@@ -831,9 +859,12 @@ impl Workspace {
                     &cx.theme().highlight_theme,
                 )),
             ),
-            Err(reason) => (format!("All rows cannot be exported: {reason}"), None),
+            ExportTo::File {
+                every_row: Err(reason),
+            } => (format!("All rows cannot be exported: {reason}"), None),
+            ExportTo::Clipboard { remedy } => (format!("{remedy} to copy every row."), None),
         };
-        let all = pending.every_row.is_ok();
+        let all = pending.offers_every_row();
         let workspace = cx.entity().downgrade();
         let (cancel, choose_shown, choose_all) = (workspace.clone(), workspace.clone(), workspace);
         let muted = |text: String| {
@@ -857,7 +888,7 @@ impl Workspace {
                         // Three buttons do not fit the standard card, and one
                         // that does not would hang out of it.
                         .w(px(layout::EXPORT_CHOICE_DIALOG_WIDTH))
-                        .child(section_label(t, "Export"))
+                        .child(section_label(t, verb))
                         .child(muted(pending.situation.clone()))
                         .child(muted(note))
                         // The statement itself, as the run prompt shows it:
@@ -2176,7 +2207,7 @@ impl ExportMenu {
             .item(PopupMenuItem::new(Self::COPY).on_click(move |_, _, cx| {
                 _ = copy.update(cx, |workspace, cx| {
                     let format = workspace.effective_export_format(cx);
-                    workspace.copy_results_as(format, cx);
+                    workspace.copy_picked_or_results(format, cx);
                 });
             }))
             .item(PopupMenuItem::new(Self::FILE).on_click(move |_, _, cx| {
@@ -2246,15 +2277,14 @@ impl ExportFormatMenu {
                 true => format!("{} \u{2713}", format.label()),
                 false => format.label().to_string(),
             };
-            menu.item(
-                PopupMenuItem::new(label)
-                    .disabled(!offered)
-                    .on_click(move |_, _, cx| {
-                        _ = workspace.update(cx, |workspace, cx| {
-                            workspace.set_export_format(format, cx);
-                        });
-                    }),
-            )
+            menu.item(PopupMenuItem::new(label).disabled(!offered).on_click(
+                move |_, window, cx| {
+                    _ = workspace.update(cx, |workspace, cx| {
+                        workspace.set_export_format(format, cx);
+                        workspace.focus_picked_rows(window, cx);
+                    });
+                },
+            ))
         });
         csv_options_item(menu, self.workspace.clone())
     }

@@ -9,8 +9,8 @@ use crate::choices::{Choice, Choices};
 use crate::db::{StepKind, VerifiedStep};
 use crate::result_grid::{DraftRow, RowDeletes};
 use crate::session::{
-    APPLY_IN_TRANSACTION, AfterEdits, ParkedRefresh, Refresh, ReviewSlot, StaleEdit, StaleResume,
-    Verification, insert_placeholder, refreshing,
+    APPLY_IN_TRANSACTION, AfterEdits, ExportTo, ParkedRefresh, PendingExport, Refresh, ReviewSlot,
+    StaleEdit, StaleResume, Verification, insert_placeholder, refreshing,
 };
 
 impl Workspace {
@@ -2215,6 +2215,66 @@ impl Workspace {
         else {
             return;
         };
+        self.copy_picked(format, picked, None, cx);
+    }
+
+    /// What the user picked out of the grid in front, where the grid is what
+    /// shows: the JSON, map and tree views paint no selection. One cell is no
+    /// pick, being only where the ring is.
+    fn picked_rows(&self, format: ExportFormat, cx: &App) -> Option<Box<db::QueryResult>> {
+        let Some(Focus::Grid(grid)) = self.front_grid(cx) else {
+            return None;
+        };
+        match grid.read(cx).delegate().pick_copy(format)? {
+            result_grid::Picked::Rows(rows) => Some(rows),
+            result_grid::Picked::Value(_) => None,
+        }
+    }
+
+    /// Hand the keyboard to the grid if rows are picked in it, so `cmd+c`
+    /// copies them. With none picked it stays where it was.
+    pub(super) fn focus_picked_rows(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .picked_rows(self.effective_export_format(cx), cx)
+            .is_some()
+        {
+            self.focus_shown_result(window, cx);
+        }
+    }
+
+    /// Export's Copy to clipboard: the rows picked in the grid, or the whole
+    /// result with none picked. A pick is whole however short the result fell,
+    /// so only the latter asks. A column picked while rows are arriving is not
+    /// whole yet, and is refused.
+    pub(super) fn copy_picked_or_results(&mut self, format: ExportFormat, cx: &mut Context<Self>) {
+        let Some(rows) = self.picked_rows(format, cx) else {
+            self.copy_results_as(format, cx);
+            return;
+        };
+        if let Some(short @ Short::Streaming) = self.short(cx)
+            && self.shown_grid(cx).is_some_and(|grid| grid.picks_columns())
+        {
+            self.note(short.refusal("copying"), cx);
+            return;
+        }
+        let copied = format!(
+            "Copied {} selected {} as {}.",
+            group_thousands(rows.rows.len() as u64),
+            if rows.rows.len() == 1 { "row" } else { "rows" },
+            format.label()
+        );
+        self.copy_picked(format, result_grid::Picked::Rows(rows), Some(copied), cx);
+    }
+
+    /// `picked` on the clipboard in `format`, and `copied` said once it is
+    /// there.
+    fn copy_picked(
+        &mut self,
+        format: ExportFormat,
+        picked: result_grid::Picked,
+        copied: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         // A single cell is copied as it is, and needs nothing from the table.
         let inserts =
             format == ExportFormat::Inserts && matches!(picked, result_grid::Picked::Rows(_));
@@ -2230,9 +2290,13 @@ impl Workspace {
                 .read(cx)
                 .delegate()
                 .render_copy(format, &picked, relation)
-                .and_then(|copied| views::put_on_clipboard(copied, cx))
+                .and_then(|item| views::put_on_clipboard(item, cx))
             {
-                Ok(()) => {}
+                Ok(()) => {
+                    if let Some(copied) = copied {
+                        workspace.confirm(copied, cx);
+                    }
+                }
                 Err(message) => workspace.note(message, cx),
             }
         });
@@ -2411,11 +2475,40 @@ impl Workspace {
 
     /// The export's text on the clipboard rather than in a file, under the same
     /// rules: the rows the server returned, no pending edits, and a capped
-    /// snapshot refused rather than copied short.
+    /// result asked about rather than copied short.
     pub(crate) fn copy_results_as(&mut self, format: ExportFormat, cx: &mut Context<Self>) {
-        if !self.has_results(cx) || self.refuse_capped("copying", cx) {
+        if !self.has_results(cx) {
             return;
         }
+        let Some(short) = self.short(cx) else {
+            self.copy_shown(format, cx);
+            return;
+        };
+        let Some(showing) = short.showing() else {
+            self.note(short.refusal("copying"), cx);
+            return;
+        };
+        let Some(rows_id) = self.shown_grid(cx).map(ResultGrid::rows_id) else {
+            return;
+        };
+        let Some(profile) = self.profile_mut() else {
+            return;
+        };
+        profile.session.pending_export = Some(PendingExport {
+            format,
+            tab: profile.session.active,
+            showing,
+            rows_id,
+            situation: short.situation(),
+            to: ExportTo::Clipboard {
+                remedy: short.remedy(),
+            },
+        });
+        cx.notify();
+    }
+
+    /// Every row the grid in front holds, on the clipboard.
+    pub(super) fn copy_shown(&mut self, format: ExportFormat, cx: &mut Context<Self>) {
         let inserts =
             format.effective(self.engine(), &self.insert_target(cx)) == ExportFormat::Inserts;
         self.knowing_the_table_then(inserts, cx, move |workspace, cx| {
@@ -2498,27 +2591,18 @@ impl Workspace {
         .detach();
     }
 
-    /// A restored snapshot holds at most `GRID_ROW_CAP` rows of a larger
-    /// result, and a run at most the row limit. Writing those out is quietly
-    /// short of what the status bar says the tab is showing, so this says how
-    /// to get the rest instead.
-    fn refuse_capped(&mut self, doing: &str, cx: &mut Context<Self>) -> bool {
-        let Some(short) = self.short(cx) else {
-            return false;
-        };
-        self.note(short.refusal(doing), cx);
-        true
+    /// The grid of the result in front.
+    pub(super) fn shown_grid<'a>(&self, cx: &'a App) -> Option<&'a ResultGrid> {
+        let results = self.profile()?.session.active_results()?;
+        Some(results.read(cx).delegate())
     }
 
     /// How the rows in front fall short of the result they came from, if
-    /// they do.
+    /// they do: a restored snapshot holds at most `GRID_ROW_CAP` rows of a
+    /// larger result, and a run at most the row limit. Writing those out
+    /// unasked is quietly short of the result.
     pub(crate) fn short(&self, cx: &App) -> Option<Short> {
-        let grid = self
-            .profile()?
-            .session
-            .active_results()?
-            .read(cx)
-            .delegate();
+        let grid = self.shown_grid(cx)?;
         let showing = grid.result().rows.len();
         if grid.streamed_set().is_some() {
             return Some(Short::Streaming);
@@ -3723,12 +3807,13 @@ impl Short {
 
     /// [`Short::situation`], and what to do about it before `doing`.
     pub(crate) fn refusal(&self, doing: &str) -> String {
-        let remedy = match self {
-            Short::Streaming => {
-                return format!(
-                    "Rows are still arriving. Wait for the statement to finish before {doing}."
-                );
-            }
+        format!("{} {} before {doing}.", self.situation(), self.remedy())
+    }
+
+    /// What brings the rest of the rows.
+    pub(crate) fn remedy(&self) -> &'static str {
+        match self {
+            Short::Streaming => "Wait for the statement to finish",
             Short::Stopped(db::Stopped::Cancelled, _) => "Run it again",
             Short::Capped { snapshot: true, .. } => "Refresh it",
             Short::Stopped(db::Stopped::AtLimit, _)
@@ -3736,8 +3821,7 @@ impl Short {
                 snapshot: false, ..
             }
             | Short::Page { .. } => "Raise it and run the statement again",
-        };
-        format!("{} {remedy} before {doing}.", self.situation())
+        }
     }
 }
 

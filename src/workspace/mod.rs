@@ -71,7 +71,7 @@ pub(crate) use result_map::{ResultMap, render_result_map};
 pub(crate) use users::RolesSide;
 pub(crate) use users::{GrantsOf, GrantsView, RoleForm};
 
-use crate::actions::{DisconnectAgents, ShowAgentActivity};
+use crate::actions::{CloseRelative, DisconnectAgents, ShowAgentActivity};
 use crate::channel::Channel;
 use crate::connection_form::{
     Origin, drops_saved_proxy_password, drops_saved_ssh_password, passphrase_to_persist,
@@ -3390,6 +3390,7 @@ impl Render for Workspace {
                     .on_action(cx.listener(Self::save_query))
                     .on_action(cx.listener(Self::save_query_as))
                     .on_action(cx.listener(Self::close_tab))
+                    .on_action(cx.listener(Self::close_relative))
                     .on_action(cx.listener(Self::close_all_tabs))
                     .on_action(cx.listener(Self::go_to_column))
                     .on_action(cx.listener(Self::toggle_split))

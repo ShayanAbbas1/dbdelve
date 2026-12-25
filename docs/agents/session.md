@@ -233,7 +233,16 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   tab, so the gate, the mode and the engine of what runs next are that
   connection's; a middle click or the close button does the same
   (`close_chip`), because a close acts on the front connection and two
-  connections' tab ids collide. Next Tab and Previous Tab walk the whole strip
+  connections' tab ids collide. A right click opens `Workspace::tab_menu`
+  without switching tabs. Its actions target that chip's connection alone.
+  Close Left and Close Right follow the dragged order, empty groups are
+  disabled, and all group closes share Close All's edit and save prompts.
+  Menu hints use `ui::chord_hint` for the full configured chord. Close
+  Others, Close Left and Close Right start unbound. Assigned shortcuts
+  target the focused tab using the same strip order as a right click.
+  Group closes keep running queries open. If activation would resume a
+  parked batch, the menu asks for an explicit connection switch first.
+  Next Tab and Previous Tab walk the whole strip
   and bring a connection forward when they step onto its chip. A coloured
   connection's chips carry its colour only while `color_titlebar` is on: every
   chip's icon in its ink, and the rail under the front chip in that ink
@@ -1029,7 +1038,7 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   applies, sent through the same verified apply (the manifest is built from the
   query's projection by real column name); nothing is appended to the buffer and
   the history leaves out that generated run, where a recalled copy would run
-  unverified. On every other target (ClickHouse, Redis, Generic SQL, a plugin,
+  unverified. On every other target (ClickHouse, Databricks, Redis, Generic SQL, a plugin,
   Snowflake, Turso) an edit send clears the grid as it starts and a failure
   is `QueryState::Failed`: a batch with no transaction that failed part way has
   already applied some of a draft, and keeping it would send those rows again.
@@ -1558,6 +1567,19 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   TSV escapes, and INSERT SQL ends on no line break, where an export ends each
   statement on one. `copy` follows the selector, and a single cell still
   copies its raw value without waiting on anything.
+
+  The Export menu's Copy to Clipboard takes the rows or cells picked in the
+  grid, and the whole result when none are picked or another view hides the
+  grid. The palette's Copy Results and the `copy_results` binding always take
+  the whole result. A whole result that fell short (the row limit, a cancel, a
+  snapshot) is never copied short unasked: the dialog Export to File uses asks
+  first (`ExportTo::Clipboard`). It offers only the rows shown, because every
+  row on the clipboard would be held in memory past the row limit. The dialog
+  answers only for the rows it was asked over (`PendingExport::rows_id`), since
+  a batch can bring another result to the front under it. A whole column picked
+  while rows are arriving is refused, and picked rows or cells copy. Picking an
+  "Export as" format moves the keyboard to the grid only while rows are picked
+  there, so `cmd+c` copies them and nobody typing in the editor is interrupted.
 
   A copy as INSERTs of a table needs what the server fills of it, which one
   read on a session of its own tells (`knowing_the_table_then`). Three things
