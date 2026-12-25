@@ -956,6 +956,9 @@ impl Engine {
     pub fn review_notes(self, sql: &str) -> Vec<String> {
         match self {
             Self::ClickHouse => clickhouse::review_notes(sql),
+            Self::Databricks if !sql.starts_with("INSERT") => vec![
+                "Each statement runs independently and changes a row only if exactly one row matches all its original values. Earlier changes stay committed if a later statement fails.".into()
+            ],
             // The apply is ordered and not atomic (`Target::ordered_edits`).
             Self::MongoDb => match crate::sql::generated_writes(self, sql) {
                 Some(writes) if writes.len() > 1 => vec![
@@ -1428,11 +1431,10 @@ impl Engine {
 
     /// Whether a query tab's edits are shown in the review dialog an object
     /// tab's are, rather than appended to its buffer. A row named by every
-    /// value is written only behind the exactly-one-row count DBDelve runs
-    /// before each write; a copy left in the buffer would run without it when
-    /// the user ran it again.
+    /// value relies on the driver's count before each write or its check of
+    /// the affected rows after each independent statement.
     pub fn reviews_query_edits(self) -> bool {
-        self.syntax() == Syntax::Sql && self.spec().sql.row_terms
+        self.syntax() == Syntax::Sql && (self.spec().sql.row_terms || self.spec().sql.counted_match)
     }
 
     /// Whether `column`, part of what names a grid's row, can be edited all
@@ -8416,11 +8418,11 @@ mod tests {
     #[test]
     fn only_an_engine_naming_rows_by_every_value_reviews_a_query_tabs_edits() {
         for engine in Engine::ALL {
-            let clickhouse = engine == Engine::ClickHouse;
-            assert_eq!(engine.reviews_query_edits(), clickhouse, "{engine:?}");
+            let by_value = matches!(engine, Engine::ClickHouse | Engine::Databricks);
+            assert_eq!(engine.reviews_query_edits(), by_value, "{engine:?}");
             assert_eq!(
                 Target::built_in(engine).edits_query_rows(),
-                clickhouse || engine == Engine::Redis,
+                by_value || engine == Engine::Redis,
                 "{engine:?}"
             );
         }
@@ -8432,12 +8434,12 @@ mod tests {
             let engine = target.engine;
             assert_eq!(
                 target.takes_inserts(RelationKind::Table),
-                target.edits_rows(),
+                target.edits_rows() && engine != Engine::Databricks,
                 "{engine:?}"
             );
             assert_eq!(
                 target.takes_inserts(RelationKind::View),
-                target.edits_rows() && engine != Engine::MongoDb,
+                target.edits_rows() && !matches!(engine, Engine::MongoDb | Engine::Databricks),
                 "{engine:?}"
             );
             assert_eq!(

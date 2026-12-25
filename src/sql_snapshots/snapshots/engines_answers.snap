@@ -1133,7 +1133,7 @@ source: src/sql_snapshots.rs
 [databricks] switches_database_in_session => |false|
 [databricks] picks_schema => |true|
 [databricks] draws_diagrams => |true|
-[databricks] edits_query_rows => |false|
+[databricks] edits_query_rows => |true|
 [databricks] sort_clause => |an ORDER BY|
 [databricks] raw_filter_placeholder => |SQL…|
 [databricks] raw_filter_label => |Raw SQL|

@@ -1,5 +1,6 @@
 //! Databricks SQL Statement Execution over HTTPS. Each submission carries its
 //! catalog and schema: the API does not provide a persistent SQL session.
+mod edit;
 mod graph;
 use super::{
     CancelToken, Catalog, Column, ColumnDefinition, DbError, Fetch, QueryResult, Row, Structure,
@@ -267,7 +268,7 @@ impl Connection {
         cancel: &CancelToken,
         fetch: Fetch,
     ) -> Result<QueryResult, DbError> {
-        self.submit(self.config.statement(schema, sql), cancel, fetch, false)
+        self.read(schema, sql, cancel, fetch)
     }
     pub fn generated(
         &self,
@@ -275,12 +276,13 @@ impl Connection {
         cancel: &CancelToken,
         fetch: Fetch,
     ) -> Result<QueryResult, DbError> {
-        self.submit(
-            self.config.statement(None, sql),
-            cancel,
-            fetch,
-            sql.starts_with("INSERT INTO "),
-        )
+        if sql.starts_with("INSERT INTO ") {
+            return self.submit(self.config.statement(None, sql), cancel, fetch, true);
+        }
+        if sql.trim_start().starts_with("SELECT") {
+            return self.read(None, sql, cancel, fetch);
+        }
+        self.writes(sql, cancel)
     }
 
     fn submit(
@@ -288,7 +290,7 @@ impl Connection {
         body: Value,
         cancel: &CancelToken,
         fetch: Fetch,
-        import: bool,
+        acknowledgement: bool,
     ) -> Result<QueryResult, DbError> {
         let _held = fetch.hold()?;
         if cancel.is_asked() {
@@ -368,17 +370,11 @@ impl Connection {
                         }
                     })?;
             }
-            // An import needs only the acknowledgement. Once SUCCEEDED,
-            // a missing result or count must never invite a second INSERT.
-            if import {
-                let columns = &reply["manifest"]["schema"]["columns"];
-                let rows_affected = columns
-                    .as_array()
-                    .and_then(|fields| fields.iter().position(|c| c["name"] == "num_affected_rows"))
-                    .and_then(|index| reply["result"]["data_array"][0][index].as_str())
-                    .and_then(|count| count.parse().ok());
+            // An import needs only SUCCEEDED. A grid batch also requires
+            // a count of one before it may advance to the next row.
+            if acknowledgement {
                 return Ok(QueryResult {
-                    rows_affected,
+                    rows_affected: affected(&reply),
                     elapsed: start.elapsed(),
                     ..QueryResult::default()
                 });
@@ -503,6 +499,29 @@ impl Connection {
             ..Structure::default()
         })
     }
+}
+
+fn affected(reply: &Value) -> Option<u64> {
+    let manifest = &reply["manifest"];
+    if manifest["truncated"] == true || manifest["total_row_count"] != 1 {
+        return None;
+    }
+    let columns = manifest["schema"]["columns"].as_array()?;
+    let [row] = reply["result"]["data_array"].as_array()?.as_slice() else {
+        return None;
+    };
+    let cells = row
+        .as_array()
+        .filter(|cells| cells.len() == columns.len())?;
+    let mut counts = columns
+        .iter()
+        .zip(cells)
+        .filter(|(c, _)| c["name"] == "num_affected_rows");
+    let (_, count) = counts.next()?;
+    if counts.next().is_some() {
+        return None;
+    }
+    count.as_str()?.parse().ok()
 }
 
 // INLINE results are bounded by the warehouse. A server-truncated result
@@ -633,6 +652,9 @@ mod tests {
         let target = crate::db::Target::built_in(crate::db::Engine::Databricks);
         assert!(target.takes_imports(crate::db::RelationKind::Table));
         assert!(!target.takes_inserts(crate::db::RelationKind::Table));
+        assert!(!target.takes_inserts(crate::db::RelationKind::View));
+        assert!(target.reviews_query_apply() && target.edits_query_rows());
+        assert!(!target.keeps_edits() && !target.row_edits());
         assert!(!target.takes_imports(crate::db::RelationKind::MaterializedView));
         assert!(!target.takes_imports(crate::db::RelationKind::View));
         assert!(target.exports_schema().is_none());
@@ -975,11 +997,87 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs a disposable Unity Catalog schema and a writable SQL warehouse"]
-    fn live_databricks_import_and_diagram() {
-        use crate::db::{Engine, Target};
-        use crate::import_rows::{Format, Options, Plan, Step, TargetColumn, prepare, send};
-        use crate::sql::Mode;
+    fn databricks_edits_only_whole_rows_in_the_bound_catalog() {
+        let mock = mock::Warehouse::start();
+        let connection = connected(&mock);
+        let cancel = CancelToken::default();
+        let select = |sql| {
+            connection
+                .query_bound(Some("main"), sql, &cancel, Fetch::default())
+                .unwrap()
+        };
+        for sql in [
+            "SELECT * FROM people",
+            "SELECT id,name FROM main.people",
+            "SELECT * FROM main.main.people",
+        ] {
+            let result = select(sql);
+            let edit = result.edit.expect(sql);
+            assert_eq!(edit.schema, "main");
+            assert_eq!(edit.keys, [0, 1]);
+            assert_eq!(
+                edit.row_match,
+                crate::db::RowMatch::EveryColumn { fixed: vec![] }
+            );
+        }
+        for sql in [
+            "SELECT id FROM people",
+            "SELECT * FROM other.main.people",
+            "SELECT * FROM main.people p JOIN main.people q ON p.id=q.id",
+            "SELECT name AS id, id AS name FROM people",
+            "SELECT DISTINCT * FROM people",
+        ] {
+            let result = select(sql);
+            assert!(
+                result.edit.is_none() && result.read_only_reason.is_some(),
+                "{sql}"
+            );
+        }
+        let result = connection
+            .query_bound(
+                Some("main"),
+                "SELECT * FROM people",
+                &cancel,
+                Fetch {
+                    skip_edit_target: true,
+                    ..Fetch::default()
+                },
+            )
+            .unwrap();
+        assert!(result.edit.is_none() && result.read_only_reason.is_none());
+    }
+
+    #[test]
+    fn databricks_writes_stop_after_a_stale_or_unconfirmed_change() {
+        use crate::{db::Engine, result_grid::NewValue, sql};
+        let mock = mock::Warehouse::start();
+        let connection = connected(&mock);
+        let engine = Engine::Databricks;
+        let run = |sql: &str| connection.generated(sql, &CancelToken::default(), Fetch::default());
+        let update = sql::update_row(
+            engine,
+            "main",
+            "people",
+            &[("name", NewValue::Value("Grace".into()))],
+            &[("id", "1"), ("name", "Ada")],
+            &[],
+        )
+        .unwrap();
+        let batch = format!("{update};\n{update};");
+        let failure = run(&batch).unwrap_err();
+        assert!(failure.message.contains("Statement 2 of 2"), "{failure:?}");
+        assert!(failure.message.contains("No row changed"));
+        let delete =
+            sql::delete_row_matching(engine, "main", "people", &[("id", "lost")], &["name"], &[])
+                .unwrap();
+        assert!(sql::delete_matches_key_on(engine, &delete, &["name", "id"]));
+        let missing = run(&delete.replace("'lost'", "'missing'")).unwrap_err();
+        assert!(missing.message.contains("before retrying"));
+        let failure = run(&delete).unwrap_err();
+        assert!(failure.lost_reply() && failure.message.contains("before retrying"));
+    }
+
+    fn test_schema() -> String {
         let schema = std::env::var("DATABRICKS_TEST_SCHEMA").expect("Set DATABRICKS_TEST_SCHEMA");
         assert!(
             schema.starts_with("dbdelve_qa_")
@@ -987,11 +1085,102 @@ mod tests {
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'_')
         );
+        schema
+    }
+
+    struct DropTable<'a>(&'a Connection, String);
+    impl Drop for DropTable<'_> {
+        fn drop(&mut self) {
+            let _ = self.0.query_with(
+                &format!("DROP TABLE {}", self.1),
+                &CancelToken::default(),
+                Fetch::default(),
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a disposable Unity Catalog schema and a writable SQL warehouse"]
+    fn live_databricks_grid() {
+        use crate::{db::Engine, result_grid::NewValue, sql};
+        let schema = test_schema();
         let connection = live_connection();
         let cancel = CancelToken::default();
         let query = |sql: &str| {
             connection
-                .generated(sql, &cancel, Fetch::default())
+                .query_with(sql, &cancel, Fetch::default())
+                .unwrap()
+        };
+        let send = |sql: &str| connection.generated(sql, &cancel, Fetch::default());
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let table = format!("grid_{nonce}");
+        let name = format!("{schema}.{table}");
+        query(&format!(
+            "CREATE TABLE {name} (id BIGINT, name STRING) USING DELTA"
+        ));
+        let _drop = DropTable(&connection, name.clone());
+        let engine = Engine::Databricks;
+        query(&format!(
+            "INSERT INTO {name} VALUES (1, 'Ada'), (2, NULL), (2, NULL)"
+        ));
+        let read = format!("SELECT * FROM {name} ORDER BY id");
+        let rows = query(&read);
+        assert!(rows.edit.is_some(), "{:?}", rows.read_only_reason);
+        let update = sql::update_row(
+            engine,
+            &schema,
+            &table,
+            &[("name", NewValue::Value(r"O'Neil\a".into()))],
+            &[("id", "1"), ("name", "Ada")],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(send(&update).unwrap().rows_affected, Some(1));
+        assert!(
+            send(&update)
+                .unwrap_err()
+                .message
+                .contains("No row changed")
+        );
+        let duplicate =
+            sql::delete_row_matching(engine, &schema, &table, &[("id", "2")], &["name"], &[])
+                .unwrap();
+        assert!(
+            send(&duplicate)
+                .unwrap_err()
+                .message
+                .contains("No row changed")
+        );
+        let rows = query(&read);
+        assert_eq!(rows.rows.len(), 3);
+        assert_eq!(rows.rows[0].get(1), Some(r"O'Neil\a"));
+        let delete = sql::delete_row(
+            engine,
+            &schema,
+            &table,
+            &[("id", "1"), ("name", r"O'Neil\a")],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(send(&delete).unwrap().rows_affected, Some(1));
+        assert_eq!(query(&read).rows.len(), 2);
+    }
+
+    #[test]
+    #[ignore = "needs a disposable Unity Catalog schema and a writable SQL warehouse"]
+    fn live_databricks_import_and_diagram() {
+        use crate::db::{Engine, Target};
+        use crate::import_rows::{Format, Options, Plan, Step, TargetColumn, prepare, send};
+        use crate::sql::Mode;
+        let schema = test_schema();
+        let connection = live_connection();
+        let cancel = CancelToken::default();
+        let query = |sql: &str| {
+            connection
+                .query_with(sql, &cancel, Fetch::default())
                 .unwrap()
         };
         let nonce = std::time::SystemTime::now()
@@ -1000,16 +1189,6 @@ mod tests {
             .as_nanos();
         let people = format!("people_{nonce}");
         let orders = format!("orders_{nonce}");
-        struct DropTable<'a>(&'a Connection, String);
-        impl Drop for DropTable<'_> {
-            fn drop(&mut self) {
-                let _ = self.0.generated(
-                    &format!("DROP TABLE {}", self.1),
-                    &CancelToken::default(),
-                    Fetch::default(),
-                );
-            }
-        }
         let parent = format!("{schema}.{people}");
         let child = format!("{schema}.{orders}");
         query(&format!(
