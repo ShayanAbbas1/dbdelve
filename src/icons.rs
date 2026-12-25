@@ -30,9 +30,7 @@ const PIN_FILLED_DATA: IconData = IconData {
     ..*icondata_lu::LuPin
 };
 
-const ICONS: [(&str, &IconData); 101] = [
-    ("icons/rows-2.svg", icondata_lu::LuRows2),
-    ("icons/columns-2.svg", icondata_lu::LuColumns2),
+const ICONS: &[(&str, &IconData)] = &[
     ("icons/git-fork.svg", icondata_lu::LuGitFork),
     ("icons/chevron-down.svg", icondata_lu::LuChevronDown),
     ("icons/chevron-right.svg", icondata_lu::LuChevronRight),
@@ -85,6 +83,8 @@ const ICONS: [(&str, &IconData); 101] = [
     ("icons/history.svg", icondata_lu::LuHistory),
     ("icons/refresh-cw.svg", icondata_lu::LuRefreshCw),
     ("icons/panel-left.svg", icondata_lu::LuPanelLeft),
+    ("icons/rows-2.svg", icondata_lu::LuRows2),
+    ("icons/columns-2.svg", icondata_lu::LuColumns2),
     ("icons/panel-right.svg", icondata_lu::LuPanelRight),
     ("icons/panel-bottom.svg", icondata_lu::LuPanelBottom),
     ("icons/copy.svg", icondata_lu::LuCopy),
@@ -200,9 +200,9 @@ pub mod icon {
     pub const SIDEBAR: &str = "icons/panel-left.svg";
     pub const COLLAPSE_ALL: &str = "icons/chevrons-down-up.svg";
     pub const EXPAND_ALL: &str = "icons/chevrons-up-down.svg";
-    /// Folds the row panel beside a grid away, and brings it back.
     pub const SPLIT_DOWN: &str = "icons/rows-2.svg";
     pub const SPLIT: &str = "icons/columns-2.svg";
+    /// Folds the row panel beside a grid away, and brings it back.
     pub const ROW_PANEL: &str = "icons/panel-right.svg";
     /// Hides the results pane under a query's editor, and brings it back.
     pub const RESULTS: &str = "icons/panel-bottom.svg";
