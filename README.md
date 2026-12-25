@@ -29,7 +29,9 @@ I wanted something which is performant, modern and consumes little ram. The exis
 
 ## Install
 
-**macOS** (Apple Silicon, macOS 12 or later):
+**macOS** (Apple Silicon, macOS 12 or later)
+
+The cask requires Homebrew 6.0.13 or later. If yours is older, run `brew update` first.
 
 ```sh
 brew install --cask ShayanAbbas1/dbdelve/dbdelve
@@ -100,6 +102,9 @@ InterSystems IRIS, Microsoft Access and more. See
 
 - **Edits you can read first.** Change a cell and DBDelve writes the `UPDATE`
   for you to check before it runs.
+- **Compare two query results.** Choose Compare → Pin result, pick a unique key,
+  then run a query with the same columns in that tab and choose Compare again.
+  Only fetched rows count, and the view flags either result that hit its limit.
 - **Keep the columns you need.** Hide or pin columns, and the layout survives
   a restart.
 - **Read a row in full** in the row panel, with JSON highlighted, and edit long

@@ -5,7 +5,9 @@
 Apple Silicon, macOS 12 or later — that's what it's built and tested on. Intel
 and older macOS aren't blocked by anything in the code, they're just untested.
 
-Homebrew is the recommended way to install it:
+Both casks require Homebrew 6.0.13 or later. Check with `brew --version`.
+Older versions can report `undefined method 'run'` while reading the cask,
+even with `brew info`. Run `brew update` before retrying the install.
 
 ```sh
 brew install --cask ShayanAbbas1/dbdelve/dbdelve
@@ -241,7 +243,7 @@ separate app: its own name and icon, its own connections, settings and saved
 passwords, and its own logs. It installs beside DBDelve and never replaces it.
 It updates itself to newer nightlies only, never to a release.
 
-macOS, with Homebrew:
+macOS, with [Homebrew 6.0.13 or later](#macos):
 
 ```sh
 brew install --cask shayanabbas1/dbdelve/dbdelve@nightly

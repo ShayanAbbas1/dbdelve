@@ -149,6 +149,12 @@ fn engine_answers_per_engine() {
         answer(
             &mut out,
             engine,
+            "reads_routine_ddl",
+            Target::built_in(engine).reads_routine_ddl(),
+        );
+        answer(
+            &mut out,
+            engine,
             "switches_database",
             Target::built_in(engine).switches_database(),
         );

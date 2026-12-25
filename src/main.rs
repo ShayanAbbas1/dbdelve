@@ -4,6 +4,7 @@
 mod actions;
 mod agent;
 mod channel;
+mod choices;
 mod completion;
 mod connection_form;
 mod db;

@@ -4085,11 +4085,24 @@ impl Workspace {
             .clone()
             .map(|provider| provider as Rc<dyn CompletionProvider>);
 
+        // Ctrl-click on a relation's name answers from the same catalog, so
+        // it comes and goes with completion.
+        let links = provider.as_ref().map(|_| {
+            let links = completion::RelationLinks::new(id.to_string(), cx.weak_entity());
+            Rc::new(links) as Rc<dyn gpui_component::input::DefinitionProvider>
+        });
+
         // Every buffer, not just the one in front: a tab switch must not be a
         // moment where completion quietly stops working.
         for tab in &session.queries {
+            let show = provider
+                .as_ref()
+                .map(|_| completion::show_relation(id.to_string(), tab.id, cx.weak_entity()));
             tab.editor.update(cx, |editor, _| {
-                editor.lsp_mut().completion_provider = provider.clone();
+                let lsp = editor.lsp_mut();
+                lsp.completion_provider = provider.clone();
+                lsp.definition_provider = links.clone();
+                lsp.show_document = show;
             });
         }
         // And every raw filter bar, which completes from the same catalog.
@@ -4594,9 +4607,9 @@ fn restored_config(
         Ok(engine) if engine.has_built_in_driver() => {
             (stored_config(stored, engine, sslmode), None)
         }
-        Ok(_) => (
+        Ok(engine) => (
             stored_config(stored, Engine::Postgres, sslmode),
-            Some(crate::db::GENERIC_REFUSAL.to_string()),
+            Some(crate::db::no_driver_refusal(engine)),
         ),
         Err(message) => (
             stored_config(stored, Engine::Postgres, sslmode),
@@ -4739,7 +4752,9 @@ fn stored_config(
         }
         // `restored_config` and `decode_profiles` hold such a profile back
         // before it reaches here.
-        Engine::Generic => unreachable!("{}", crate::db::GENERIC_REFUSAL),
+        engine @ (Engine::Generic | Engine::Oracle) => {
+            unreachable!("{}", crate::db::no_driver_refusal(engine))
+        }
         Engine::Snowflake => ConnectionConfig::Snowflake(SnowflakeConfig {
             account: stored.account.clone().unwrap_or_default(),
             // Blank on disk is the derived host, the same as absent.
@@ -4834,7 +4849,7 @@ pub(crate) fn unavailable_reason(
         .unwrap_or_else(newer),
         Some(_) => newer(),
         None => match Engine::parse(&gone.engine) {
-            Ok(_) => crate::db::GENERIC_REFUSAL.to_string(),
+            Ok(engine) => crate::db::no_driver_refusal(engine),
             Err(_) => newer(),
         },
     }
@@ -5472,7 +5487,10 @@ remote_port = 5432
             reason("plugin:", generic, &[odbc]),
             "Made by a newer DBDelve (engine `plugin:`)"
         );
-        assert_eq!(reason("generic", "", &[odbc]), crate::db::GENERIC_REFUSAL);
+        assert_eq!(
+            reason("generic", "", &[odbc]),
+            crate::db::no_driver_refusal(Engine::Generic)
+        );
     }
 
     /// A file the mixed reader falls back on decodes every profile, so the

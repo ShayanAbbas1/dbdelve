@@ -7,6 +7,12 @@ Decided, and not to be re-litigated:
   MariaDB unless a bullet names it. A profile stored before it existed says
   `mysql` and stays MySQL. The `live_` tests in `mysql.rs` run once per server
   (`on_mysql::`, `on_mariadb::`).
+- **A MySQL or MariaDB `CALL` keeps its first 16 result sets in order.** The
+  first streams and stays selected for a standalone call. Later sets land in
+  `QueryResult::rest`. The row limit applies to each kept set, and a capped
+  call still runs to completion because the procedure can write. The status
+  bar says how many sets were omitted. Its final OK packet does not replace
+  a result set's row count. The procedure's grids are read-only.
 - **Ten functions generate the SQL DBDelve runs, and every one quotes through the engine's
   `EngineSpec` (`Engine::quote_*` forwards to it on SQL engines):**
   `explorer::preview_sql`, `explorer::probe_sql` (the reference arrow's
@@ -531,6 +537,11 @@ Decided, and not to be re-litigated:
   `Catalog::by_name` is the display order. Until `Routines::Loaded`, a stored
   routine tab stays pending rather than being resolved against a catalog that
   cannot have it yet.
+- **A MySQL or MariaDB routine's tab reads its own definition.** Their catalog
+  holds the body alone, and `SHOW CREATE` takes one routine at a time, so the
+  tab asks when it is shown (`Target::reads_routine_ddl`) and not with the
+  catalog. It is drawn as the server returns it, `DEFINER` included. One
+  withheld from the user is an error in the tab, never the body in its place.
 - **MySQL before 8.0 reads one database's relations at a time.** It has no
   data dictionary: `information_schema.TABLES` opens every table's `.frm` for
   `TABLE_TYPE`, so the whole server's relations took seconds (2.5 s cold for
@@ -749,9 +760,13 @@ Decided, and not to be re-litigated:
   the first page waits for the structure (`Engine::pages_by_key`), and the
   `(SELECT NULL)` is how `sql::unpaged` tells it from a user's sort. It
   replaces only the `limit` node the parse tree locates, with the two integers
-  read out of it; what runs, and what the tab shows, is the T-SQL. A user's own
-  `TOP` or `[bracketed]` statement cannot be sorted from a header, for the
-  grammar's reason.
+  read out of it. The tab shows that T-SQL. On SQL Server before 2012,
+  the driver rechecks the generated select without its paging trailer and
+  sends `TOP (m + n)` in place of `OFFSET … FETCH`. It drops the first
+  `m` rows as they arrive, before counting or streaming the page. This
+  costs extra traffic on deep pages but keeps the same ordering and columns.
+  A user's own `TOP` or `[bracketed]` statement cannot be sorted from a
+  header because the grammar cannot read it.
 - **A SQL Server buffer is split a batch at a time** (`Buffer::for_engine`):
   `GO` lines are separators never sent, `[names]` are quoted, a routine's body
   runs to the end of its batch and a `BEGIN … END` block is never cut. A
@@ -767,29 +782,24 @@ Decided, and not to be re-litigated:
   it once is not what the buffer says.
   Format Query reflows each batch alone with sqlformat's SQL Server dialect,
   which reads `[names]`, and leaves every `GO` line as written.
-- **A SQL Server batch keeps every result set it returns, not the last one.**
+- **A SQL Server batch collects its result sets in order.**
   Because the unit sent there is the batch, `SELECT 1; SELECT 2;` is one
   submission where on every other engine it is two, and a submission that kept
   only its last set would show one result where the others show two.
   `mssql::collect` opens a set per description (`open_set`) rather than
   starting the kept one over, and `collected_sets` hands them back as the first
-  carrying the others in `QueryResult::rest` — one level deep, a submission's
-  sets and never a tree, and empty on the other five engines, which have no
-  second set to carry. `columns`, `rows`, `bytes`, `rows_affected` and `edit`
+  carrying the others in `QueryResult::rest`, one level deep.
+  `columns`, `rows`, `bytes`, `rows_affected` and `edit`
   are each set's own; `elapsed` is the submission's, and every set carries it.
   `Collected::sets` is still the count, and still decides both the
   `SELECT @@ROWCOUNT` follow-up and the editability describe, so **a multi-set
   batch stays uneditable**. `Workspace::advance_queue` lands each extra set in
   the tab's queue as a `Finished` of its own, labelled `Result 2`, `Result 3`
   and so on, since a set after the first has no statement of its own to be
-  named after. The grids those sets need are the ones the run reserved in
-  `Queue::spare`, because the completion handler has no `Window` to build one
-  with: `sql::expected_sets` reserves one per statement in the batch, which is
-  an upper bound for an ordinary batch and not for a procedure, a loop or a
-  trigger, and a set past the last spare is dropped with a notice saying so
-  rather than silently. A batch that returns one set after all leaves a queue
-  of one result, which `advance_queue` drops, so an ordinary run is exactly
-  what it always was.
+  named after. The completion handler keeps the first 16 sets before building
+  grids, since the SQL text cannot predict how many sets a procedure or loop
+  will return. It reports omitted sets and still lands the first result and
+  records the query's outcome when no window is available for the extra grids.
 - **SQL Server's messages (`PRINT`, `RAISERROR` at severity 10 or less, a
   `USE`'s "Changed database context") are heard, not read.** tiberius 0.12.3
   drops INFO tokens from its stream and only logs a `tracing` event, so
@@ -1379,6 +1389,20 @@ Decided, and not to be re-litigated:
   unreadable to sqlparser, so in Read-only it asks for Read-write. Db2 for z/OS
   before V12 has no `OFFSET`, so previews and pages fail loudly there. Generic
   writes no `SUBSTR`; a user's past the value's length is Db2's error.
+- **Oracle is Generic SQL with Oracle's paging** (`spec::ORACLE`, no
+  built-in driver, reached only through ODBC, suggested when the driver
+  reports `Oracle`). Oracle has no `LIMIT` (ORA-00933), so a preview's page is
+  re-spelled after the gate as `FETCH FIRST n ROWS ONLY`, or `OFFSET n ROWS
+  FETCH NEXT m ROWS ONLY` past the first (`Paging::OffsetFetchByKey`, 12.1 and
+  later). An unsorted page is ordered by the relation's key alone: SQL
+  Server's `ORDER BY (SELECT NULL)` needs a `FROM` on Oracle before 23, so a
+  keyless page is left unordered, and the sort is read back from the
+  statement it was paged from, as on ClickHouse. Select Top puts the first
+  page directly in the editor. For a header sort, `sql::sort_tree` checks
+  that the equivalent `LIMIT` parses at the same byte in the outer query,
+  then the splice keeps the original `FETCH FIRST`. Everything else, the gates
+  included, is Generic's; rows are read-only, since no conformance subject
+  proves Oracle's writes (`external::writes_rows`).
 - **An engine through ODBC is its built-in spec with the plugin's driver.** The
   form's SQL dialect picks the spec, so quoting, paging and the Read-only hold
   are the dialect's own, while abilities are `Target`'s, for a plugin only

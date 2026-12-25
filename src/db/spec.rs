@@ -747,12 +747,18 @@ pub enum Paging {
     /// not stable without an `ORDER BY` (parallel reads, background merges), so
     /// the relation's key orders it and the first page waits for the structure.
     LimitOffsetByKey,
+    /// The standard's `OFFSET … ROWS FETCH …`, ordered by the relation's key
+    /// alone. Oracle has no `LIMIT`, and the `(SELECT NULL)` that pads
+    /// `OffsetFetch` needs a `FROM` there before 23, so a keyless page is left
+    /// unordered rather than padded.
+    OffsetFetchByKey,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SelectTop {
     Limit,
     Top,
+    FetchFirst,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1014,6 +1020,9 @@ pub struct Abilities {
     pub imports: bool,
     pub assigns_default: bool,
     pub copies_ddl: bool,
+    /// The catalog holds a routine's body alone, and its whole statement is a
+    /// read of its own ([`Connection::routine_ddl`](super::Connection::routine_ddl)).
+    pub reads_routine_ddl: bool,
     /// Whether a schema exports as one file of its DDL and rows, and how. `None`
     /// where the DDL does not run back as written.
     pub exports_schema: Option<SchemaExport>,
@@ -1055,6 +1064,7 @@ impl Abilities {
         imports: false,
         assigns_default: false,
         copies_ddl: false,
+        reads_routine_ddl: false,
         exports_schema: None,
         switches_database: false,
         switches_database_in_session: false,
@@ -1494,6 +1504,7 @@ pub(crate) const MYSQL: EngineSpec = EngineSpec {
         imports: true,
         assigns_default: true,
         copies_ddl: true,
+        reads_routine_ddl: true,
         exports_schema: Some(SchemaExport {
             names: DdlNames::Unqualified,
             foreign_keys: ForeignKeyReplay::ChecksOff,
@@ -1612,6 +1623,7 @@ pub(crate) const MARIADB: EngineSpec = EngineSpec {
         imports: true,
         assigns_default: true,
         copies_ddl: true,
+        reads_routine_ddl: true,
         exports_schema: Some(SchemaExport {
             names: DdlNames::Unqualified,
             foreign_keys: ForeignKeyReplay::ChecksOff,
@@ -2556,4 +2568,20 @@ pub(crate) const GENERIC: EngineSpec = EngineSpec {
     },
     abilities: Abilities::NONE,
     hooks: Hooks::NONE,
+};
+
+/// Oracle through the ODBC bridge: Generic SQL with Oracle's paging, since
+/// Oracle has no `LIMIT` (ORA-00933). `OFFSET … FETCH` needs 12.1 or later.
+pub(crate) const ORACLE: EngineSpec = EngineSpec {
+    id: "oracle",
+    dbms_names: &["Oracle"],
+    label: "Oracle",
+    schemes: &["oracle"],
+    brand: 0xC74634,
+    sql: SqlSpec {
+        paging: Paging::OffsetFetchByKey,
+        select_top: SelectTop::FetchFirst,
+        ..GENERIC.sql
+    },
+    ..GENERIC
 };

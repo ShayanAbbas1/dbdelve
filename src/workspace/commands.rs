@@ -826,7 +826,11 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.rebinding = Some(id);
+        self.rebinding = Some(Rebinding {
+            id,
+            prefix: String::new(),
+            held_key: None,
+        });
         self.settings_focus.focus(window, cx);
         cx.notify();
     }
@@ -857,10 +861,23 @@ impl Workspace {
             .insert(id.to_string(), chord.clone());
         self.refilter_settings(cx);
         self.remember_profiles(cx);
-        self.note(
-            format!("Bound to {chord}. Restart dbdelve for it to take effect."),
-            cx,
-        );
+        let bindings = &self.settings.custom_keybindings;
+        let shorter = chord.match_indices(' ').find_map(|(end, _)| {
+            let prefix = &chord[..end];
+            keybindings::conflict(prefix, context, id, bindings).map(|owner| (prefix, owner))
+        });
+        let message = if let Some((prefix, owner)) = shorter {
+            format!(
+                "Bound to {chord}. {owner} uses {prefix} and may block this shortcut after restart."
+            )
+        } else if keybindings::is_prefix(&chord, bindings) {
+            format!(
+                "Bound to {chord}. After restart, longer shortcuts starting with {chord} may stop working."
+            )
+        } else {
+            format!("Bound to {chord}. Restart dbdelve for it to take effect.")
+        };
+        self.note(message, cx);
         cx.notify();
     }
 

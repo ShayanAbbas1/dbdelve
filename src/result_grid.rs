@@ -10,7 +10,7 @@ use gpui::{
 };
 use gpui_component::{
     InteractiveElementExt,
-    input::{Input, InputState},
+    input::{Input, InputEvent, InputState},
     menu::{ContextMenuExt, PopupMenu, PopupMenuItem},
     table::TableEvent,
     table::{Column, TableDelegate, TableState},
@@ -19,6 +19,7 @@ use gpui_component::{
 
 use crate::{
     ShowReferences, Workspace,
+    choices::{Choice, Choices},
     db::{self, EditTarget, QueryResult},
     export::{self, ExportFormat, FixedCopy},
     icons::icon,
@@ -453,7 +454,7 @@ pub struct ResultGrid {
     sortable: bool,
     /// Where each row held sat in the result the server sent, for a sort in
     /// memory to break ties by and to return to when its last key is clicked
-    /// away. Empty until the first such sort, which is every row where it was.
+    /// away. Empty means every row is where it was.
     fetched: Vec<usize>,
     /// The cell a keystroke acts on. dbdelve's, not the library's: gpui-component
     /// tracks a selected row *or* a selected column as mutually exclusive
@@ -530,6 +531,10 @@ pub struct ResultGrid {
     /// of a query result.
     not_nullable: Vec<usize>,
     has_default: Vec<usize>,
+    /// The values each enum column takes, by index into `columns`, for the
+    /// list an input on one of its cells offers. Filled from a relation's
+    /// structure like the lists above, so a query result offers none.
+    choices: Vec<(usize, Vec<SharedString>)>,
     /// The rows the user added in a Draft view, in the order they were added,
     /// after every fetched row: the display index of `added[i]` is
     /// `fetched_rows() + i`. Kept apart from `pending` because a `(row, col)`
@@ -672,14 +677,29 @@ impl SortValue<'_> {
             (Self::Number(a), Self::Number(b)) => a.total_cmp(b),
             // Case folded, so a column of names does not put every capital
             // ahead of every lowercase letter.
-            (Self::Text(a), Self::Text(b)) => a
-                .chars()
-                .flat_map(char::to_lowercase)
-                .cmp(b.chars().flat_map(char::to_lowercase)),
+            (Self::Text(a), Self::Text(b)) => text_order(a, b),
             (Self::Number(_), Self::Text(_)) => Ordering::Less,
             (Self::Text(_), Self::Number(_)) => Ordering::Greater,
         }
     }
+}
+
+/// Most comparisons stop in an ASCII prefix. At the first non-ASCII byte,
+/// compare both remaining strings as before: a lowercase mapping can expand
+/// to several characters or even match an ASCII letter (K and k).
+fn text_order(a: &str, b: &str) -> Ordering {
+    for (i, (x, y)) in a.bytes().zip(b.bytes()).enumerate() {
+        if !x.is_ascii() || !y.is_ascii() {
+            return a[i..]
+                .chars()
+                .flat_map(char::to_lowercase)
+                .cmp(b[i..].chars().flat_map(char::to_lowercase));
+        }
+        if !x.eq_ignore_ascii_case(&y) {
+            return x.to_ascii_lowercase().cmp(&y.to_ascii_lowercase());
+        }
+    }
+    a.len().cmp(&b.len())
 }
 
 /// One changed cell, held beside the fetched value rather than over it.
@@ -719,6 +739,8 @@ struct Editing {
 struct OpenInput {
     input: Entity<InputState>,
     seed: SharedString,
+    /// The values offered under the input, where the column has any.
+    choices: Option<Choices>,
 }
 
 /// One row's worth of pending edits, resolved to real column names and ready
@@ -830,6 +852,7 @@ impl ResultGrid {
             foreign_keys: Vec::new(),
             not_nullable: Vec::new(),
             has_default: Vec::new(),
+            choices: Vec::new(),
             added: Vec::new(),
             marked: std::collections::BTreeSet::new(),
             generated: Vec::new(),
@@ -1058,6 +1081,7 @@ impl ResultGrid {
 
     /// The rows streamed in, for the finished result to be built around.
     pub fn take_rows(&mut self) -> Vec<db::Row> {
+        self.fetched.clear();
         std::mem::take(&mut Arc::make_mut(&mut self.result).rows)
     }
 
@@ -1189,7 +1213,7 @@ impl ResultGrid {
         for row in self.fitted_rows..rows {
             for col in 0..self.columns.len() {
                 let shows = match self.shown(row, col) {
-                    Some(shown) => shown.chars().count(),
+                    Some(shown) => crate::selectable::value_chars(&shown),
                     None if self.missing(row, col) => 0,
                     None => NULL_LABEL.len(),
                 };
@@ -2134,6 +2158,37 @@ impl ResultGrid {
         self.generated = self.columns_named(generated);
     }
 
+    /// Tell the grid the values each enum column takes, by name for the
+    /// reason `mark_columns` is.
+    pub fn mark_choices(&mut self, choices: &[(String, Vec<String>)]) {
+        self.choices = self
+            .result
+            .columns
+            .iter()
+            .enumerate()
+            .filter_map(|(index, column)| {
+                let (_, values) = choices.iter().find(|(name, _)| *name == column.name)?;
+                Some((
+                    index,
+                    values.iter().cloned().map(SharedString::from).collect(),
+                ))
+            })
+            .collect();
+    }
+
+    /// The list an input on a cell of `col` offers, opened on `seed`: the
+    /// column's values, and `NULL` and `DEFAULT` where the cell's own menu
+    /// offers them. `None` for a column that is no enum.
+    pub fn choices_for(&self, col: usize, seed: SharedString) -> Option<Choices> {
+        let (_, values) = self.choices.iter().find(|(index, _)| *index == col)?;
+        Choices::new(
+            values,
+            self.offers_null(col),
+            self.offers_default(col),
+            seed,
+        )
+    }
+
     fn columns_named(&self, names: &[String]) -> Vec<usize> {
         self.result
             .columns
@@ -2443,30 +2498,48 @@ impl ResultGrid {
     /// small one, and a descending sort that opens on a screen of NULLs has
     /// buried what it was asked for.
     fn client_order(&self, keys: &[(usize, bool)]) -> Vec<usize> {
-        // Read once per row rather than once per comparison: parsing a number
-        // n log n times over is most of the cost of a sort.
-        let values: Vec<Vec<Option<SortValue<'_>>>> = (0..self.result.rows.len())
-            .map(|row| {
-                keys.iter()
-                    .map(|&(col, _)| self.sort_value(row, col))
-                    .collect()
+        let rows = self.result.rows.len();
+        if keys.is_empty() {
+            // Each row has a unique server position. Invert that permutation
+            // directly, including any rows appended since the last sort.
+            let mut order = vec![0; rows];
+            for row in 0..rows {
+                order[self.fetched_at(row)] = row;
+            }
+            return order;
+        }
+        // Parse numbers once per row. A buffer per key keeps the primary
+        // values together and avoids a heap allocation for every row.
+        let values: Vec<_> = keys
+            .iter()
+            .map(|&(col, ascending)| {
+                let column: Vec<_> = (0..rows).map(|row| self.sort_value(row, col)).collect();
+                (column, ascending)
             })
             .collect();
-        let mut order: Vec<usize> = (0..values.len()).collect();
+        let mut order: Vec<usize> = (0..rows).collect();
         order.sort_by(|&a, &b| {
-            keys.iter()
-                .zip(values[a].iter().zip(&values[b]))
-                .map(|(&(_, ascending), pair)| match pair {
+            values
+                .iter()
+                .map(|(column, ascending)| match (&column[a], &column[b]) {
                     (None, None) => Ordering::Equal,
                     (None, Some(_)) => Ordering::Greater,
                     (Some(_), None) => Ordering::Less,
-                    (Some(x), Some(y)) if ascending => x.order(y),
+                    (Some(x), Some(y)) if *ascending => x.order(y),
                     (Some(x), Some(y)) => y.order(x),
                 })
                 .find(|ordering| ordering.is_ne())
                 .unwrap_or_else(|| self.fetched_at(a).cmp(&self.fetched_at(b)))
         });
         order
+    }
+
+    pub fn rows_id(&self) -> u64 {
+        self.rows_id
+    }
+
+    pub(crate) fn fetched_revision(&self) -> (u64, u64) {
+        (self.rows_id, self.replaced)
     }
 
     /// Put the rows held here in `keys`' order. Nothing is fetched or run:
@@ -2478,21 +2551,38 @@ impl ResultGrid {
     /// ring, the row selection and an open input are
     /// dropped, as a sort the server runs drops them by replacing the grid:
     /// each names a position, and a different row is there now.
-    pub fn rows_id(&self) -> u64 {
-        self.rows_id
-    }
-
-    pub(crate) fn fetched_revision(&self) -> (u64, u64) {
-        (self.rows_id, self.replaced)
-    }
-
     pub fn sort_in_memory(&mut self, keys: Vec<(usize, bool)>) {
-        let order = self.client_order(&keys);
+        // A view in client mode also comes here on every fresh result with
+        // no keys selected. Leave those rows shared with the JSON view.
+        if self.result.rows.len() > 1 && (!keys.is_empty() || !self.fetched.is_empty()) {
+            self.reorder_rows(&keys);
+        }
+        self.active = None;
+        self.editing = None;
+        self.pointer_row = None;
+        self.clear_row_selection();
+        self.rows_id = next_rows_id();
+        self.sort = keys;
+        // A sort in memory asks nothing of the statement, so every header
+        // takes a click.
+        self.sortable = true;
+    }
+
+    fn reorder_rows(&mut self, keys: &[(usize, bool)]) {
+        let order = self.client_order(keys);
+        if keys.is_empty() {
+            self.fetched = Vec::new();
+        }
+        if order.iter().copied().eq(0..order.len()) {
+            return;
+        }
         let mut moved_to = vec![0; order.len()];
         for (to, &from) in order.iter().enumerate() {
             moved_to[from] = to;
         }
-        self.fetched = order.iter().map(|&row| self.fetched_at(row)).collect();
+        if !keys.is_empty() {
+            self.fetched = order.iter().map(|&row| self.fetched_at(row)).collect();
+        }
         let result = Arc::make_mut(&mut self.result);
         reorder(&mut result.rows, &order);
         // All or none, as a snapshot restores them.
@@ -2518,15 +2608,6 @@ impl ResultGrid {
         if let Some((row, _, _)) = &mut self.closed_input {
             *row = moved(*row);
         }
-        self.active = None;
-        self.editing = None;
-        self.pointer_row = None;
-        self.clear_row_selection();
-        self.rows_id = next_rows_id();
-        self.sort = keys;
-        // A sort in memory asks nothing of the statement, so every header
-        // takes a click.
-        self.sortable = true;
     }
 }
 
@@ -4651,14 +4732,24 @@ impl ResultGrid {
         row: usize,
         col: usize,
         window: &mut Window,
-        cx: &mut App,
+        cx: &mut Context<TableState<Self>>,
     ) -> Option<Entity<InputState>> {
         let editing = self.editing.as_ref()?;
         if (editing.row, editing.col) != (row, col) {
             return None;
         }
         if let Some(open) = &editing.input {
-            return Some(open.input.clone());
+            let input = open.input.clone();
+            // Asked again while there is none, since the structure that names
+            // the values can land late. Opened on the seed, so `open_choices`
+            // narrows it to anything typed since.
+            if open.choices.is_none()
+                && let Some(choices) = self.choices_for(col, open.seed.clone())
+            {
+                follow_choices(&input, cx);
+                self.editing.as_mut()?.input.as_mut()?.choices = Some(choices);
+            }
+            return Some(input);
         }
 
         let seed = SharedString::from(self.edit_seed(row, col).into_owned());
@@ -4672,9 +4763,14 @@ impl ResultGrid {
         // which starts the caret blinking, is only activated once this frame's
         // effects flush, after the focus event it would have caught has fired.
         input.update(cx, |input, cx| input.focus(window, cx));
+        let choices = self.choices_for(col, seed.clone());
+        if choices.is_some() {
+            follow_choices(&input, cx);
+        }
         self.editing.as_mut()?.input = Some(OpenInput {
             input: input.clone(),
             seed,
+            choices,
         });
         Some(input)
     }
@@ -4715,6 +4811,35 @@ impl ResultGrid {
             return true;
         }
         self.set_pending(row, col, NewValue::Value(text))
+    }
+
+    /// The open input's list, narrowed to what it holds now. `None` where the
+    /// column offers no list, or nothing in it matches.
+    fn open_choices(&mut self, cx: &App) -> Option<&mut Choices> {
+        let open = self.editing.as_mut()?.input.as_mut()?;
+        let choices = open.choices.as_mut()?;
+        choices.narrow(&open.input.read(cx).value());
+        choices.is_shown().then_some(choices)
+    }
+
+    /// Put the open input's list away until its text changes. `false` where
+    /// none shows.
+    fn close_choices(&mut self, cx: &App) -> bool {
+        let Some(open) = self.editing.as_mut().and_then(|edit| edit.input.as_mut()) else {
+            return false;
+        };
+        let text = open.input.read(cx).value();
+        match &mut open.choices {
+            Some(choices) => {
+                choices.narrow(&text);
+                let shown = choices.is_shown();
+                if shown {
+                    choices.close(text);
+                }
+                shown
+            }
+            None => false,
+        }
     }
 }
 
@@ -4771,6 +4896,99 @@ pub(crate) fn commit_from_input(
     }
     table.focus_handle(cx).focus(window, cx);
     true
+}
+
+/// Redraw the grid as `input`'s text changes: its list narrows to the text, and
+/// the input's own redraw does not reach the cell the list hangs from.
+fn follow_choices(input: &Entity<InputState>, cx: &mut Context<TableState<ResultGrid>>) {
+    cx.subscribe(input, |_, _, _: &InputEvent, cx| cx.notify())
+        .detach();
+}
+
+/// Put the highlighted value of the open input's list into the input, where
+/// a value is highlighted, and hand back what was: a keyword is the caller's
+/// to stage. The input goes back to its seed for one, so a refused staging
+/// leaves no `nul` typed to find it, for a later close to write as a value.
+fn take_highlight(
+    table: &mut TableState<ResultGrid>,
+    window: &mut Window,
+    cx: &mut Context<TableState<ResultGrid>>,
+) -> Option<Choice> {
+    let picked = table.delegate_mut().open_choices(cx)?.picked().cloned()?;
+    if let Some(open) = table
+        .delegate()
+        .editing
+        .as_ref()
+        .and_then(|editing| editing.input.clone())
+    {
+        let text = match &picked {
+            Choice::Value(value) => value.clone(),
+            Choice::Null | Choice::Default => open.seed,
+        };
+        open.input
+            .update(cx, |input, cx| input.set_value(text, window, cx));
+    }
+    Some(picked)
+}
+
+/// Stage `NULL` or `DEFAULT` picked from a list the way their own actions
+/// do, through the workspace's gates; the input closes as they land.
+fn stage_keyword(keyword: Choice, window: &mut Window, cx: &mut Context<TableState<ResultGrid>>) {
+    cx.stop_propagation();
+    match keyword {
+        Choice::Null => window.dispatch_action(Box::new(crate::actions::SetNull), cx),
+        Choice::Default => window.dispatch_action(Box::new(crate::actions::SetDefault), cx),
+        Choice::Value(_) => {}
+    }
+}
+
+/// Close the open input on what its list has highlighted, or on its text when
+/// nothing is: a value goes into the input and is committed from there, by
+/// the rule typing follows.
+fn pick_choice(
+    table: &mut TableState<ResultGrid>,
+    window: &mut Window,
+    cx: &mut Context<TableState<ResultGrid>>,
+) {
+    match take_highlight(table, window, cx) {
+        Some(keyword @ (Choice::Null | Choice::Default)) => stage_keyword(keyword, window, cx),
+        _ => {
+            commit_from_input(table, window, cx);
+        }
+    }
+}
+
+/// `tab` and `shift-tab` on an open input: the highlighted value goes into
+/// it first, so the step commits that. A highlighted `NULL` or `DEFAULT` is
+/// staged where it is and the edit does not move on, since its action closes
+/// the input only after this keystroke is done.
+fn tab_from_input(
+    table: &mut TableState<ResultGrid>,
+    step: Step,
+    window: &mut Window,
+    cx: &mut Context<TableState<ResultGrid>>,
+) {
+    match take_highlight(table, window, cx) {
+        Some(keyword @ (Choice::Null | Choice::Default)) => stage_keyword(keyword, window, cx),
+        _ => commit_and_step(table, step, window, cx),
+    }
+}
+
+/// `up` and `down` on an open input: along its list while one shows, and
+/// otherwise a commit and a step to the next row.
+fn step_or_highlight(
+    table: &mut TableState<ResultGrid>,
+    by: isize,
+    window: &mut Window,
+    cx: &mut Context<TableState<ResultGrid>>,
+) {
+    if let Some(choices) = table.delegate_mut().open_choices(cx) {
+        choices.step(by);
+        cx.stop_propagation();
+        cx.notify();
+        return;
+    }
+    commit_and_step(table, Step::Rows(by), window, cx);
 }
 
 /// Commit, then carry the edit one cell along, the way a spreadsheet does:
@@ -5923,7 +6141,22 @@ impl ResultGrid {
             );
 
         if let Some(input) = self.editing_input(row_ix, col_ix, window, cx) {
+            // Only while the input has the keyboard: it stays open when the
+            // palette, a dialog or the editor takes that, and the list is
+            // painted over everything.
+            let focused = input.focus_handle(cx).is_focused(window);
+            let choices = focused.then(|| self.open_choices(cx)).flatten();
+            let list = choices.map(|choices| {
+                let pick = cx.listener(|table, nth: &usize, window, cx| {
+                    if let Some(choices) = table.delegate_mut().open_choices(cx) {
+                        choices.highlight(*nth);
+                    }
+                    pick_choice(table, window, cx);
+                });
+                crate::choices::list(choices, layout::grid(layout::TEXT_MD), theme(cx), pick)
+            });
             return base
+                .children(list)
                 .bg(edited_bg)
                 .gap(px(layout::SPACE_SM))
                 .child(
@@ -5952,15 +6185,20 @@ impl ResultGrid {
                 // clears the selection the edit was opened from.
                 .on_action(cx.listener(
                     move |table, _: &gpui_component::input::Enter, window, cx| {
-                        commit_from_input(table, window, cx);
+                        pick_choice(table, window, cx);
                     },
                 ))
                 .on_action(cx.listener(
                     move |table, _: &gpui_component::input::Escape, window, cx| {
-                        table.delegate_mut().cancel_edit();
-                        table.focus_handle(cx).focus(window, cx);
                         cx.stop_propagation();
                         cx.notify();
+                        // The list goes first and alone, as in the row panel
+                        // and the form; the edit goes with the next.
+                        if table.delegate_mut().close_choices(cx) {
+                            return;
+                        }
+                        table.delegate_mut().cancel_edit();
+                        table.focus_handle(cx).focus(window, cx);
                     },
                 ))
                 // The input hands `left` at its start and `right` at its end up
@@ -5974,12 +6212,12 @@ impl ResultGrid {
                 // reach a listener below it.
                 .capture_action(cx.listener(
                     |table, _: &gpui_component::input::MoveUp, window, cx| {
-                        commit_and_step(table, Step::Rows(-1), window, cx)
+                        step_or_highlight(table, -1, window, cx)
                     },
                 ))
                 .capture_action(cx.listener(
                     |table, _: &gpui_component::input::MoveDown, window, cx| {
-                        commit_and_step(table, Step::Rows(1), window, cx)
+                        step_or_highlight(table, 1, window, cx)
                     },
                 ))
                 // `tab` reaches here the same way (the input is single-line, so
@@ -5987,12 +6225,12 @@ impl ResultGrid {
                 // the table's: keep the value, then move along the row.
                 .on_action(cx.listener(
                     |table, _: &gpui_component::input::IndentInline, window, cx| {
-                        commit_and_step(table, Step::Cols(1), window, cx)
+                        tab_from_input(table, Step::Cols(1), window, cx)
                     },
                 ))
                 .on_action(cx.listener(
                     |table, _: &gpui_component::input::OutdentInline, window, cx| {
-                        commit_and_step(table, Step::Cols(-1), window, cx)
+                        tab_from_input(table, Step::Cols(-1), window, cx)
                     },
                 ));
         }
@@ -6062,7 +6300,10 @@ impl ResultGrid {
                     .whitespace_nowrap()
                     .text_ellipsis()
                     .when(numeric, |value| value.text_right())
-                    .child(cell.unwrap_or(keyword)),
+                    .child(crate::selectable::grid_value(
+                        cell.unwrap_or(keyword),
+                        muted.into(),
+                    )),
             )
             // A NULL is referenced by nothing, so it has no arrow either.
             .children(
@@ -6794,6 +7035,64 @@ mod tests {
         let grid = typed_column(Some("int4"), &[None, Some("2"), Some("1")]);
         assert_eq!(sorted(&grid, &[(0, true)]), [Some("1"), Some("2"), None]);
         assert_eq!(sorted(&grid, &[(0, false)]), [Some("2"), Some("1"), None]);
+    }
+
+    #[test]
+    fn text_order_matches_unicode_lowercase_across_an_ascii_prefix() {
+        let values = [
+            "",
+            "A",
+            "a",
+            "Ab",
+            "a_",
+            "aK",
+            "AK",
+            "aİ",
+            "Ai\u{307}",
+            "ΣΣ",
+            "Σς",
+            "東京",
+            "🦀",
+        ];
+        for a in values {
+            for b in values {
+                let expected = a
+                    .chars()
+                    .flat_map(char::to_lowercase)
+                    .cmp(b.chars().flat_map(char::to_lowercase));
+                assert_eq!(text_order(a, b), expected, "{a:?} vs {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_in_memory_sort_that_moves_nothing_keeps_the_shared_result() {
+        let mut grid = four_row_grid();
+        let result = grid.shared_result();
+        grid.sort_in_memory(Vec::new());
+        assert!(Arc::ptr_eq(&result, &grid.shared_result()));
+        grid.set_active(2, 0);
+        grid.sort_in_memory(vec![(0, true)]);
+        assert!(Arc::ptr_eq(&result, &grid.shared_result()));
+        assert_eq!(grid.active(), None);
+        assert_eq!(grid.sort(), &[(0, true)]);
+    }
+
+    #[test]
+    fn clearing_a_client_sort_restores_streamed_rows_after_a_sorted_prefix() {
+        let mut grid = four_row_grid();
+        grid.sort_in_memory(vec![(0, false)]);
+        grid.append_rows(rows(vec![vec![Some("4".into())]]));
+        grid.sort_in_memory(Vec::new());
+        assert_eq!(
+            column_values(&grid, 0),
+            [Some("0"), Some("1"), Some("2"), Some("3"), Some("4")]
+        );
+        grid.sort_in_memory(vec![(0, false)]);
+        let _ = grid.take_rows();
+        grid.append_rows(rows(vec![vec![Some("5".into())]]));
+        grid.sort_in_memory(Vec::new());
+        assert_eq!(column_values(&grid, 0), [Some("5")]);
     }
 
     #[test]
@@ -10762,6 +11061,19 @@ mod tests {
 
         assert!(shown.chars().count() > CELL_DISPLAY_LIMIT);
         assert_eq!(shown.chars().count(), FIELD_DISPLAY_LIMIT + 1);
+    }
+
+    #[test]
+    fn group_separators_take_room_in_the_grid_but_copy_and_edit_as_one_byte() {
+        let raw = "é<GS>\x1d\x1d2110";
+        let mut grid = grid_of(&[Some(raw)]);
+        grid.click_cell(0, 0, false, false);
+        assert_eq!(grid.copy().unwrap().text().as_deref(), Some(raw));
+        let csv = grid.rows_as(FixedCopy::Csv).unwrap().text().unwrap();
+        assert!(csv.contains(raw));
+        assert_eq!(grid.edit_seed(0, 0), raw);
+        assert_eq!(grid.fields(0)[0].value.as_deref(), Some(raw));
+        assert_eq!(grid.widest[0], "é<GS><GS><GS>2110".chars().count());
     }
 
     #[test]

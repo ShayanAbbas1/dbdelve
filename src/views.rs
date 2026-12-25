@@ -72,9 +72,9 @@ use crate::{
     scroller::{SmoothScrollable, scroll_to, smooth, smooth_for, smooth_scoped},
     selectable::SelectableStyledText,
     session::{
-        Conflict, EditMode, Explained, FileBinding, ObjectBody, ObjectTab, Profile, ProfileState,
-        QueryState, QueryTab, ResultView, Said, Session, StructureState, Tab, insert_left_out,
-        query_label, result_pane_is_expanded,
+        Conflict, EditMode, Explained, FileBinding, ObjectBody, ObjectTab, OpenRoutine, Profile,
+        ProfileState, QueryState, QueryTab, ResultView, Said, Session, StructureState, Tab,
+        insert_left_out, query_label, result_pane_is_expanded,
     },
     sidebar::ViewMode,
     sql::Mode,
@@ -86,7 +86,7 @@ use crate::{
         group_thousands, icon_button, icon_label_button, key_hint, keycap_text, kind_color,
         object_icon, reconnect_button, row_icon, section_label,
     },
-    workspace::error_in_buffer,
+    workspace::{DdlText, error_in_buffer},
 };
 
 /// What the row panel needs that is not part of any one tab: whether it is
@@ -199,6 +199,9 @@ pub struct RowInput {
     /// seed is decoded again only when it changes, and a draft typed in one
     /// form is never read in another.
     pub binary: Option<(Option<result_grid::BinaryForm>, Option<NewValue>, u64)>,
+    /// The values offered under the input, where the column has any, from
+    /// when the field is first entered.
+    pub choices: Option<crate::choices::Choices>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -581,9 +584,9 @@ fn render_editor_surface(
                 .line_height(px(font_size * 1.55))
                 // The builder replaces the built-in menu rather than extending
                 // it, so the edit items are restated to keep them. Gone with the
-                // default are Go to Definition and Show Code Actions, which this
-                // editor drew permanently greyed -- dbdelve registers neither
-                // provider, and no language server is coming.
+                // default are Go to Definition, which answers only a relation's
+                // name and is reached by Ctrl-click on one, and Show Code
+                // Actions, which nothing provides.
                 .context_menu(|menu, _, cx| {
                     menu.menu("Cut", Box::new(input::Cut))
                         .menu("Copy", Box::new(input::Copy))
@@ -1743,7 +1746,7 @@ impl RenderOnce for FilterValue {
 }
 
 /// One line of controls, at the height every other control strip is.
-fn control_row() -> gpui::Div {
+pub(crate) fn control_row() -> gpui::Div {
     div()
         .w_full()
         .h(px(layout::chrome(layout::TAB_HEIGHT)))
@@ -1783,15 +1786,24 @@ fn render_new_row_panel(
                         .gap(px(layout::SPACE_SM))
                         .child(
                             div()
-                                .flex_1()
                                 .min_w_0()
+                                .max_w(gpui::relative(0.5))
                                 .overflow_hidden()
                                 .text_ellipsis()
                                 .whitespace_nowrap()
                                 .child(field.column.clone()),
                         )
+                        // Takes what the name and the chips leave, and is cut
+                        // short in it: an enum's type spells out every value,
+                        // which the field's list already offers.
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_right()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
                                 .text_size(px(layout::chrome(layout::TEXT_XS)))
                                 .text_color(t.text_faint)
                                 .child(field.data_type.clone()),
@@ -1818,6 +1830,7 @@ fn render_new_row_panel(
                         )
                         .child(
                             choice_button(("insert-null", index), "NULL", field.nulled, t, cx)
+                                .debug_selector(|| format!("insert-null-{}", field.column))
                                 .accessibility_label(format!("{} NULL", field.column))
                                 .on_click(cx.listener(
                                     move |workspace, _: &ClickEvent, window, cx| {
@@ -1826,7 +1839,55 @@ fn render_new_row_panel(
                                 )),
                         ),
                 )
-                .child(Input::new(&field.input).small())
+                .child(
+                    div()
+                        .relative()
+                        .child(Input::new(&field.input).small())
+                        .children(
+                            field
+                                .choices
+                                .as_ref()
+                                .filter(|choices| form.typing == Some(index) && choices.is_shown())
+                                .map(|choices| {
+                                    let pick =
+                                        cx.listener(move |workspace, nth: &usize, window, cx| {
+                                            workspace.pick_insert_choice(
+                                                index,
+                                                Some(*nth),
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    crate::choices::list(
+                                        choices,
+                                        layout::chrome(layout::TEXT_SM),
+                                        &t,
+                                        pick,
+                                    )
+                                }),
+                        )
+                        // Captured: a single-line input swallows `up` and
+                        // `down`, and Enter would otherwise be its own.
+                        .capture_action(cx.listener(move |workspace, _: &input::MoveUp, _, cx| {
+                            if workspace.step_insert_choice(index, -1, cx) {
+                                cx.stop_propagation();
+                            }
+                        }))
+                        .capture_action(cx.listener(
+                            move |workspace, _: &input::MoveDown, _, cx| {
+                                if workspace.step_insert_choice(index, 1, cx) {
+                                    cx.stop_propagation();
+                                }
+                            },
+                        ))
+                        .capture_action(cx.listener(
+                            move |workspace, _: &input::Enter, window, cx| {
+                                if workspace.pick_insert_choice(index, None, window, cx) {
+                                    cx.stop_propagation();
+                                }
+                            },
+                        )),
+                )
                 .into_any_element()
         })
         .collect();
@@ -1913,7 +1974,11 @@ fn render_routine(
 ) -> AnyElement {
     let t = *theme(cx);
     let code = fonts(cx).editor.clone();
-    let ObjectBody::Routine(routine) = &tab.body else {
+    let ObjectBody::Routine(OpenRoutine {
+        routine,
+        definition,
+    }) = &tab.body
+    else {
         return div().into_any_element();
     };
     let kind = match routine.kind {
@@ -1922,7 +1987,21 @@ fn render_routine(
     };
 
     let workspace = cx.entity().downgrade();
-    let (name, definition) = (routine.name.clone(), routine.definition.clone());
+    let name = routine.name.clone();
+    let copied = match definition {
+        DdlText::Ready(text) => text.clone(),
+        DdlText::Loading | DdlText::Failed(_) => String::new(),
+    };
+    let shown = match definition {
+        DdlText::Loading => div()
+            .text_color(t.text_muted)
+            .child("Reading the definition…"),
+        DdlText::Failed(message) => div()
+            .debug_selector(|| "routine-failed".into())
+            .text_color(t.danger)
+            .child(message.clone()),
+        DdlText::Ready(text) => div().font_family(code).child(text.clone()),
+    };
 
     div()
         .size_full()
@@ -1963,12 +2042,12 @@ fn render_routine(
                         .child(
                             button("copy-routine", "Copy", Tone::Quiet, Control::Compact, t)
                                 .debug_selector(|| "copy-routine".into())
-                                .disabled(definition.is_empty())
+                                .disabled(copied.is_empty())
                                 .on_click(move |_, _, cx| {
                                     _ = workspace.update(cx, |workspace, cx| {
                                         workspace.copy_routine_definition(
                                             &name,
-                                            definition.clone(),
+                                            copied.clone(),
                                             cx,
                                         );
                                     });
@@ -1984,8 +2063,7 @@ fn render_routine(
                 .overflow_y_scroll()
                 .smooth_scroll(&smooth_scoped("routine-definition", scope, cx))
                 .p(px(layout::SPACE_LG))
-                .font_family(code)
-                .child(routine.definition.clone()),
+                .child(shown),
         )
         .into_any_element()
 }
@@ -2093,6 +2171,10 @@ fn render_results(
     };
     let pane = div().flex_1().min_h_0();
     let pane = match json {
+        None if shown == ResultView::Compare => {
+            let current = results.read(cx).delegate().shared_result();
+            pane.child(crate::workspace::render_comparison(session, current, t, cx))
+        }
         Some((focus, json)) => pane.track_focus(&focus).child(json),
         None => pane.child(render_result_body(
             engine,
@@ -2125,7 +2207,7 @@ fn render_results(
         .into_any_element()
 }
 
-/// The Table / JSON / Map switch for the result in front, on the bar above
+/// The view switch for the result in front, on the bar above
 /// the pane rather than over the rows, which it pushed down as it appeared.
 /// The map takes no keys, so the switch holds the keyboard for it, with the
 /// map's own controls beside it.
@@ -3696,12 +3778,58 @@ fn render_row_inspector(
                                     let (up_input, down_input) = (input.clone(), input.clone());
                                     let (up_scope, down_scope) =
                                         (scope.to_string(), scope.to_string());
+                                    let list = inputs
+                                        .and_then(|inputs| inputs.fields.get(col_ix)?.as_ref())
+                                        .filter(|_| row_panel.typing == Some(col_ix))
+                                        .and_then(|field| field.choices.as_ref())
+                                        .filter(|choices| choices.is_shown())
+                                        .map(|choices| {
+                                            let pick = cx.listener(
+                                                move |workspace, nth: &usize, window, cx| {
+                                                    workspace.pick_row_choice(
+                                                        row_ix,
+                                                        col_ix,
+                                                        Some(*nth),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                },
+                                            );
+                                            crate::choices::list(
+                                                choices,
+                                                layout::grid(layout::TEXT_SM),
+                                                &t,
+                                                pick,
+                                            )
+                                        });
                                     // Lines as typed, not as wrapped: a long
                                     // value on one line steps off at once.
                                     row.child(
                                         div()
+                                            .relative()
+                                            .children(list)
+                                            // Ahead of the field's own keys
+                                            // while its list shows: Enter
+                                            // takes the highlighted value, and
+                                            // `shift-enter` stays a newline.
+                                            .capture_action(cx.listener(
+                                                move |workspace, enter: &input::Enter, window, cx| {
+                                                    if enter.shift {
+                                                        return;
+                                                    }
+                                                    if workspace.pick_row_choice(
+                                                        row_ix, col_ix, None, window, cx,
+                                                    ) {
+                                                        cx.stop_propagation();
+                                                    }
+                                                },
+                                            ))
                                             .capture_action(cx.listener(
                                                 move |workspace, _: &input::MoveUp, window, cx| {
+                                                    if workspace.step_row_choice(col_ix, -1, cx) {
+                                                        cx.stop_propagation();
+                                                        return;
+                                                    }
                                                     if up_input.read(cx).cursor_position().line == 0
                                                     {
                                                         workspace.step_row_input(
@@ -3716,6 +3844,10 @@ fn render_row_inspector(
                                             ))
                                             .capture_action(cx.listener(
                                                 move |workspace, _: &input::MoveDown, window, cx| {
+                                                    if workspace.step_row_choice(col_ix, 1, cx) {
+                                                        cx.stop_propagation();
+                                                        return;
+                                                    }
                                                     let state = down_input.read(cx);
                                                     if state.cursor_position().line as usize + 1
                                                         >= state.text().lines_len()
@@ -3776,20 +3908,20 @@ fn render_row_inspector(
                                                         .document_order(order),
                                                     )
                                                 }
-                                                Some(text) if field.unparsed => {
-                                                    value.text_color(t.text_muted).child(
-                                                        SelectableStyledText::new(
+                                                Some(text) => value
+                                                    .text_color(if field.unparsed {
+                                                        t.text_muted
+                                                    } else {
+                                                        t.text
+                                                    })
+                                                    .child(
+                                                        SelectableStyledText::value(
                                                             id,
                                                             text,
-                                                            Vec::new(),
+                                                            t.text_muted.into(),
                                                         )
                                                         .document_order(order),
-                                                    )
-                                                }
-                                                Some(text) => value.text_color(t.text).child(
-                                                    SelectableStyledText::new(id, text, Vec::new())
-                                                        .document_order(order),
-                                                ),
+                                                    ),
                                                 None if field.missing => value,
                                                 // Italic so a NULL cannot be read
                                                 // as the four-letter string.

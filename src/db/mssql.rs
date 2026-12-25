@@ -216,17 +216,13 @@ SELECT
     -- only the default would report that the user must supply a value the
     -- server generates.
     CASE
-        WHEN p.is_identity = 1 THEN CONCAT(
-            N'IDENTITY(',
-            CAST(identity_column.seed_value AS nvarchar(40)), N',',
-            CAST(identity_column.increment_value AS nvarchar(40)), N')'
-        )
-        -- `computed.definition` is null without `VIEW DEFINITION`, and `CONCAT`
-        -- turns that into a silent `N'AS '`; say the definition is hidden instead.
-        WHEN p.is_computed = 1 THEN CONCAT(
-            N'AS ', COALESCE(computed.definition COLLATE DATABASE_DEFAULT, N'<hidden>'),
-            CASE WHEN computed.is_persisted = 1 THEN N' PERSISTED' ELSE N'' END
-        )
+        WHEN p.is_identity = 1 THEN N'IDENTITY('
+            + COALESCE(CAST(identity_column.seed_value AS nvarchar(40)), N'') + N','
+            + COALESCE(CAST(identity_column.increment_value AS nvarchar(40)), N'') + N')'
+        -- The definition is null without VIEW DEFINITION.
+        WHEN p.is_computed = 1 THEN N'AS '
+            + COALESCE(computed.definition COLLATE DATABASE_DEFAULT, N'<hidden>')
+            + CASE WHEN computed.is_persisted = 1 THEN N' PERSISTED' ELSE N'' END
         ELSE COALESCE(default_constraint.definition COLLATE DATABASE_DEFAULT, N'')
     END AS column_default,
     -- The comment SSMS and most tools write; any other extended property is
@@ -263,21 +259,17 @@ SELECT
     CASE i.type
         -- A clustered columnstore index has no key: every column is stored,
         -- and none is worth naming.
-        WHEN 5 THEN CONCAT(i.type_desc COLLATE DATABASE_DEFAULT, N' INDEX')
-        -- A nonclustered columnstore index has no key either; what it has is
-        -- the columns it stores, read the same way an INCLUDE list is.
-        WHEN 6 THEN CONCAT(
-            i.type_desc COLLATE DATABASE_DEFAULT, N' INDEX (', included.list, N')'
-        )
-        ELSE CONCAT(
-            CASE WHEN i.is_unique = 1 THEN N'UNIQUE ' ELSE N'' END,
-            i.type_desc COLLATE DATABASE_DEFAULT, N' INDEX (', keyed.list, N')',
-            CASE WHEN included.list IS NULL THEN N''
-                ELSE CONCAT(N' INCLUDE (', included.list, N')') END,
-            CASE WHEN i.has_filter = 1
-                THEN CONCAT(N' WHERE ', i.filter_definition COLLATE DATABASE_DEFAULT)
+        WHEN 5 THEN i.type_desc COLLATE DATABASE_DEFAULT + N' INDEX'
+        WHEN 6 THEN i.type_desc COLLATE DATABASE_DEFAULT + N' INDEX ('
+            + COALESCE(included.list, N'') + N')'
+        ELSE CASE WHEN i.is_unique = 1 THEN N'UNIQUE ' ELSE N'' END
+            + i.type_desc COLLATE DATABASE_DEFAULT + N' INDEX ('
+            + COALESCE(keyed.list, N'') + N')'
+            + CASE WHEN included.list IS NULL THEN N''
+                ELSE N' INCLUDE (' + included.list + N')' END
+            + CASE WHEN i.has_filter = 1
+                THEN N' WHERE ' + COALESCE(i.filter_definition COLLATE DATABASE_DEFAULT, N'')
                 ELSE N'' END
-        )
     END AS definition,
     CASE
         WHEN i.is_primary_key = 1 THEN N'primary'
@@ -331,11 +323,10 @@ ORDER BY i.name, CASE i.type WHEN 6 THEN ic.index_column_id ELSE ic.key_ordinal 
 const STRUCTURE_CONSTRAINTS_SQL: &str = "
 SELECT
     k.name AS object_name,
-    CONCAT(
-        CASE k.type WHEN 'PK' THEN N'PRIMARY KEY' ELSE N'UNIQUE' END,
-        CASE WHEN {ddl} = 1 THEN N' ' + key_index.type_desc COLLATE DATABASE_DEFAULT ELSE N'' END,
-        N' (',
-        STUFF((
+    CASE k.type WHEN 'PK' THEN N'PRIMARY KEY' ELSE N'UNIQUE' END
+        + CASE WHEN {ddl} = 1 THEN N' ' + key_index.type_desc COLLATE DATABASE_DEFAULT ELSE N'' END
+        + N' ('
+        + COALESCE(STUFF((
             SELECT N', ' + CAST({column} COLLATE DATABASE_DEFAULT
                 + CASE WHEN {ddl} = 1 AND ic.is_descending_key = 1 THEN N' DESC' ELSE N'' END
                 AS nvarchar(max))
@@ -347,9 +338,8 @@ SELECT
                 AND ic.is_included_column = 0
             ORDER BY ic.key_ordinal
             FOR XML PATH(''), TYPE
-        ).value('.', 'nvarchar(max)'), 1, 2, N''),
-        N')'
-    ) AS definition
+        ).value('.', 'nvarchar(max)'), 1, 2, N''), N'')
+        + N')' AS definition
 FROM sys.key_constraints AS k
 JOIN sys.indexes AS key_index
     ON key_index.object_id = k.parent_object_id AND key_index.index_id = k.unique_index_id
@@ -357,9 +347,8 @@ WHERE k.parent_object_id = {object}
 UNION ALL
 SELECT
     f.name,
-    CONCAT(
-        N'FOREIGN KEY (',
-        STUFF((
+    N'FOREIGN KEY ('
+        + COALESCE(STUFF((
             SELECT N', ' + CAST({column} COLLATE DATABASE_DEFAULT AS nvarchar(max))
             FROM sys.foreign_key_columns AS fc
             JOIN sys.columns AS c
@@ -367,13 +356,15 @@ SELECT
             WHERE fc.constraint_object_id = f.object_id
             ORDER BY fc.constraint_column_id
             FOR XML PATH(''), TYPE
-        ).value('.', 'nvarchar(max)'), 1, 2, N''),
+        ).value('.', 'nvarchar(max)'), 1, 2, N''), N'')
         -- Referenced identifiers are quoted: unlike the source column list
         -- above, they cross a schema boundary the reader has no other way to
         -- see the bounds of.
-        N') REFERENCES ', QUOTENAME(OBJECT_SCHEMA_NAME(f.referenced_object_id), '\"') COLLATE DATABASE_DEFAULT,
-        N'.', QUOTENAME(OBJECT_NAME(f.referenced_object_id), '\"') COLLATE DATABASE_DEFAULT, N' (',
-        STUFF((
+        + N') REFERENCES '
+        + COALESCE(QUOTENAME(OBJECT_SCHEMA_NAME(f.referenced_object_id), '\"') COLLATE DATABASE_DEFAULT, N'')
+        + N'.' + COALESCE(QUOTENAME(OBJECT_NAME(f.referenced_object_id), '\"') COLLATE DATABASE_DEFAULT, N'')
+        + N' ('
+        + COALESCE(STUFF((
             SELECT N', ' + CAST(QUOTENAME(c.name, '\"') COLLATE DATABASE_DEFAULT AS nvarchar(max))
             FROM sys.foreign_key_columns AS fc
             JOIN sys.columns AS c
@@ -381,22 +372,21 @@ SELECT
             WHERE fc.constraint_object_id = f.object_id
             ORDER BY fc.constraint_column_id
             FOR XML PATH(''), TYPE
-        ).value('.', 'nvarchar(max)'), 1, 2, N''),
-        N')',
-        CASE WHEN f.delete_referential_action_desc <> 'NO_ACTION'
-            THEN CONCAT(N' ON DELETE ', REPLACE(f.delete_referential_action_desc, '_', ' ') COLLATE DATABASE_DEFAULT)
-            ELSE N'' END,
-        CASE WHEN f.update_referential_action_desc <> 'NO_ACTION'
-            THEN CONCAT(N' ON UPDATE ', REPLACE(f.update_referential_action_desc, '_', ' ') COLLATE DATABASE_DEFAULT)
-            ELSE N'' END,
-        CASE WHEN f.is_not_for_replication = 1 THEN N' NOT FOR REPLICATION' ELSE N'' END,
-        CASE WHEN {ddl} = 0 AND f.is_disabled = 1 THEN N' DISABLED' ELSE N'' END,
-        CASE WHEN {ddl} = 0 AND f.is_not_trusted = 1 THEN N' NOT TRUSTED' ELSE N'' END
-    )
+        ).value('.', 'nvarchar(max)'), 1, 2, N''), N'')
+        + N')'
+        + CASE WHEN f.delete_referential_action_desc <> 'NO_ACTION'
+            THEN N' ON DELETE ' + REPLACE(f.delete_referential_action_desc, '_', ' ') COLLATE DATABASE_DEFAULT
+            ELSE N'' END
+        + CASE WHEN f.update_referential_action_desc <> 'NO_ACTION'
+            THEN N' ON UPDATE ' + REPLACE(f.update_referential_action_desc, '_', ' ') COLLATE DATABASE_DEFAULT
+            ELSE N'' END
+        + CASE WHEN f.is_not_for_replication = 1 THEN N' NOT FOR REPLICATION' ELSE N'' END
+        + CASE WHEN {ddl} = 0 AND f.is_disabled = 1 THEN N' DISABLED' ELSE N'' END
+        + CASE WHEN {ddl} = 0 AND f.is_not_trusted = 1 THEN N' NOT TRUSTED' ELSE N'' END
 FROM sys.foreign_keys AS f
 WHERE f.parent_object_id = {object}
 UNION ALL
-SELECT c.name, CONCAT(N'CHECK ', c.definition COLLATE DATABASE_DEFAULT)
+SELECT c.name, N'CHECK ' + COALESCE(c.definition COLLATE DATABASE_DEFAULT, N'')
 FROM sys.check_constraints AS c
 WHERE c.parent_object_id = {object}
 ORDER BY object_name
@@ -692,6 +682,8 @@ struct Session {
     /// The user's own `SET ROWCOUNT` is in force, which a capped read's reset
     /// would take with it, so reads are drained instead.
     rowcount: bool,
+    /// Asked once per login, only for a generated page.
+    legacy_paging: Option<bool>,
     /// The last statement failed in transit, not by the server's word: the
     /// socket broke, or the server went away. A verified apply's `COMMIT`
     /// that fails so may have landed.
@@ -714,10 +706,24 @@ enum Lost {
 }
 
 impl Session {
+    fn needs_top(&mut self) -> bool {
+        if let Some(legacy) = self.legacy_paging {
+            return legacy;
+        }
+        // ProductVersion is a sql_variant, which tiberius cannot read.
+        let version = first_value(
+            self,
+            &scoped("SELECT CONVERT(varchar(128), SERVERPROPERTY('ProductVersion'))"),
+        );
+        // FMTONLY can suppress the row. Retry on the next generated page.
+        self.legacy_paging = version.ok().flatten().as_deref().and_then(before_2012);
+        self.legacy_paging.unwrap_or(false)
+    }
+
     /// One round trip, under the statement timeout. `None` once a trip has
     /// lost the session, which `Connection::run` answers by reconnecting.
     fn trip(&mut self, sql: &str) -> Option<Result<Collected, tiberius::error::Error>> {
-        self.fetching(sql, Fetch::default(), false)
+        self.fetching(sql, Fetch::default(), false, 0)
     }
 
     /// [`Self::trip`], keeping what `fetch` asks for of the rows, and with
@@ -739,6 +745,7 @@ impl Session {
         sql: &str,
         fetch: Fetch,
         listening: bool,
+        skip: usize,
     ) -> Option<Result<Collected, tiberius::error::Error>> {
         if self.lost.is_some() {
             return None;
@@ -749,7 +756,7 @@ impl Session {
             runtime.block_on(async {
                 let past_limit = std::cell::Cell::new(false);
                 let collect = async {
-                    let drain = collect(client, sql, fetch, &past_limit);
+                    let drain = collect(client, sql, fetch, &past_limit, skip);
                     match &heard {
                         Some(heard) => drain.with_subscriber(Arc::clone(heard)).await,
                         None => drain.await,
@@ -1045,6 +1052,7 @@ impl Connection {
             timeout: self.server.statement_timeout,
             lost: None,
             rowcount: false,
+            legacy_paging: None,
             in_transit: false,
             repeatable_read: false,
         };
@@ -1545,6 +1553,11 @@ impl Connection {
             }
         }
 
+        let mut skip = 0;
+        if let Some((page, offset)) = legacy_page(&statement, origin, || session.needs_top()) {
+            statement = page;
+            skip = offset;
+        }
         let submitted = match origin {
             Origin::User => statement.clone(),
             // A transaction opened or closed inside `sp_executesql` changes
@@ -1583,7 +1596,7 @@ impl Connection {
         // not time the server spent on this statement.
         let started = Instant::now();
         session.in_transit = false;
-        let outcome = session.fetching(&submitted, fetch, origin != Origin::Internal)?;
+        let outcome = session.fetching(&submitted, fetch, origin != Origin::Internal, skip)?;
         let elapsed = started.elapsed();
         if origin == Origin::User
             && let Some(set) = sets_rowcount(sql)
@@ -2308,6 +2321,36 @@ fn readable_preview(sql: &str, described: &QueryResult) -> Option<String> {
     })
 }
 
+fn before_2012(version: &str) -> Option<bool> {
+    version
+        .split_once('.')
+        .and_then(|(major, _)| major.parse::<u32>().ok())
+        .map(|major| major < 11)
+}
+
+/// SQL Server 2008 R2 and earlier cannot parse OFFSET. Ask for at most the
+/// ordered prefix through this page and discard earlier rows as they arrive.
+/// This trades wire traffic on deep pages for keeping every column as is,
+/// without introducing a synthetic row number that can clash with a real one.
+/// Like `sql::paged`, only re-spell the limit after the SELECT gate: the
+/// grammar has neither TOP nor FETCH.
+fn legacy_page(
+    sql: &str,
+    origin: Origin,
+    needs_top: impl FnOnce() -> bool,
+) -> Option<(String, usize)> {
+    if origin != Origin::Generated {
+        return None;
+    }
+    let (head, offset, rows) = crate::sql::offset_fetch(sql)?;
+    let rest = head.strip_prefix("SELECT ")?;
+    let end = offset.checked_add(rows)?;
+    if !needs_top() || !crate::sql::is_generated_select(Engine::SqlServer, head) {
+        return None;
+    }
+    Some((format!("SELECT TOP ({end}) {rest}"), offset))
+}
+
 /// Every set of a submission, each kept to the limit and counted past it. The
 /// first set alone is fed, since it is the one the grid shows; the sets behind
 /// it are results of their own, kept here until the batch is done.
@@ -2318,6 +2361,7 @@ async fn collect(
     sql: &str,
     fetch: Fetch<'_>,
     past_limit: &std::cell::Cell<bool>,
+    mut skip: usize,
 ) -> Result<Collected, tiberius::error::Error> {
     let mut stream = client.simple_query(sql).await?;
     let mut collected: Vec<QueryResult> = Vec::new();
@@ -2350,6 +2394,12 @@ async fn collect(
                 open_set(&mut collected, columns);
             }
             QueryItem::Row(row) => {
+                // Earlier rows of a pre-2012 page never reach the grid or
+                // count against its cap, whether fed or collected here.
+                if skip != 0 {
+                    skip -= 1;
+                    continue;
+                }
                 let fed = collected.len() == 1;
                 let Some(result) = collected.last_mut() else {
                     continue;
@@ -3559,6 +3609,90 @@ mod tests {
     use tiberius::numeric::Numeric;
     use tiberius::time::{Date, DateTime, DateTimeOffset, SmallDateTime};
 
+    #[test]
+    fn only_generated_pages_on_pre_2012_servers_need_top() {
+        assert_eq!(before_2012("10.50.6000.34"), Some(true));
+        assert_eq!(before_2012("11.0.2100.60"), Some(false));
+        assert_eq!(before_2012("16.0.1000.6"), Some(false));
+        assert_eq!(before_2012("unknown"), None);
+        let engine = Engine::SqlServer;
+        let raw = relation_sql(engine, "dbo", "sales", "", &[], Some(10), 0);
+        let paged = sql::paged(engine, &raw, &["id".into()]).unwrap();
+        for origin in [Origin::User, Origin::Internal] {
+            assert!(legacy_page(&paged, origin, || unreachable!()).is_none());
+        }
+        assert!(legacy_page(&paged, Origin::Generated, || false).is_none());
+        assert_eq!(
+            legacy_page(&paged, Origin::Generated, || true),
+            Some((
+                r#"SELECT TOP (10) * FROM "dbo"."sales" ORDER BY (SELECT NULL), "id""#.into(),
+                0
+            ))
+        );
+        let probe = crate::explorer::probe_sql(engine, "dbo", "sales", "");
+        let probe = sql::paged(engine, &probe, &[]).unwrap();
+        assert_eq!(
+            legacy_page(&probe, Origin::Generated, || true),
+            Some((
+                r#"SELECT TOP (1) 1 FROM "dbo"."sales" ORDER BY (SELECT NULL)"#.into(),
+                0
+            ))
+        );
+    }
+
+    #[test]
+    fn legacy_page_preserves_filter_and_order_and_bounds_the_prefix() {
+        let engine = Engine::SqlServer;
+        let raw = relation_sql(
+            engine,
+            "dbo",
+            "sales",
+            r#""name" = N' OFFSET 2 ROWS FETCH NEXT 1 ROWS ONLY'"#,
+            &[SortKey::new("\"id\"", false)],
+            Some(10),
+            20,
+        );
+        let paged = sql::paged(engine, &raw, &[]).unwrap();
+        assert_eq!(
+            legacy_page(&paged, Origin::Generated, || true),
+            Some((r#"SELECT TOP (30) * FROM "dbo"."sales" WHERE "name" = N' OFFSET 2 ROWS FETCH NEXT 1 ROWS ONLY' ORDER BY "id" DESC"#.into(), 20))
+        );
+        for invalid in [
+            "SELECT * FROM t",
+            "SELECT * FROM t; DELETE FROM t OFFSET 0 ROWS FETCH NEXT 1 ROWS ONLY",
+            "SELECT * FROM t OFFSET 0 ROWS FETCH NEXT 1 ROWS ONLY; DELETE FROM t",
+            &format!(
+                "SELECT * FROM t OFFSET {} ROWS FETCH NEXT 1 ROWS ONLY",
+                usize::MAX
+            ),
+        ] {
+            assert!(legacy_page(invalid, Origin::Generated, || true).is_none());
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the repository development database configured through dbdelve_MSSQL_URL"]
+    fn live_legacy_page_skips_before_counting_the_cap() {
+        let connection = live();
+        // Exercise the older syntax on the current development server too.
+        connection
+            .session
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .legacy_paging = Some(true);
+        let engine = Engine::SqlServer;
+        let raw = relation_sql(engine, "dbo", "measurements", "", &[], Some(10), 10);
+        assert!(sql::is_generated_select(engine, &raw));
+        let page = sql::paged(engine, &raw, &["id".into()]).unwrap();
+        let rows = connection.generated(&page, stoppable(2)).unwrap();
+        assert_eq!(rows.capped_from, Some(10));
+        assert_eq!(rows.rows.len(), 2);
+        assert_eq!(rows.rows[0].get(0), Some("11"));
+        assert_eq!(rows.rows[1].get(0), Some("12"));
+    }
+
     /// The server the `live_` tests talk to, from `dbdelve_MSSQL_URL`.
     fn live_config() -> ServerConfig {
         let url = std::env::var("dbdelve_MSSQL_URL").expect("dbdelve_MSSQL_URL is required");
@@ -4286,14 +4420,18 @@ mod tests {
     /// The compose server's database is at level 160, where `STRING_AGG`
     /// works, so no live test would see it come back.
     #[test]
-    fn catalog_queries_never_use_string_agg() {
+    fn catalog_queries_work_before_concat_and_string_agg() {
         for sql in [
             ROUTINES_SQL,
+            TYPE_SQL,
+            STRUCTURE_COLUMNS_SQL,
+            STRUCTURE_FOREIGN_KEYS_SQL,
             STRUCTURE_INDEXES_SQL,
             STRUCTURE_INDEX_COLUMNS_SQL,
             STRUCTURE_CONSTRAINTS_SQL,
         ] {
             assert!(!sql.contains("STRING_AGG"), "{sql}");
+            assert!(!sql.to_ascii_uppercase().contains("CONCAT("), "{sql}");
         }
     }
 
@@ -4358,6 +4496,33 @@ mod tests {
             name: name.into(),
             data_type: None,
         }
+    }
+
+    #[test]
+    fn a_sql_server_batch_reports_sets_that_have_no_grid() {
+        use super::super::RESULT_GRID_LIMIT;
+
+        let mut sets = Vec::new();
+        for n in 1..=RESULT_GRID_LIMIT + 2 {
+            open_set(&mut sets, vec![named_column(&format!("set_{n}"))]);
+        }
+        let mut result = collected_sets(sets).result;
+        result.notice = Some("Existing notice.".into());
+        assert_eq!(result.limit_result_grids(), RESULT_GRID_LIMIT - 1);
+        assert_eq!(result.columns[0].name, "set_1");
+        assert_eq!(result.rest.last().unwrap().columns[0].name, "set_16");
+        result.keep_sets_with_grids(0);
+        assert!(result.rest.is_empty());
+        assert_eq!(result.columns[0].name, "set_1");
+        let messages = [
+            "The display limit is 16 result sets. Omitted 2 additional sets.",
+            "Could not display 15 additional result sets because no window was available.",
+        ];
+        assert_eq!(result.messages, messages);
+        assert_eq!(
+            result.notice.unwrap(),
+            ["Existing notice.", messages[0], messages[1]].join("\n\n")
+        );
     }
 
     #[test]
@@ -5034,6 +5199,34 @@ mod tests {
         assert!(write.columns.is_empty());
         assert_eq!(write.rows_affected, Some(1));
         assert!(write.rest.is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires the repository development database configured through dbdelve_MSSQL_URL"]
+    fn live_a_sql_server_batch_can_return_more_sets_than_the_grid_limit() {
+        use super::super::RESULT_GRID_LIMIT;
+
+        let batch = format!(
+            "DECLARE @n int = 1;
+             WHILE @n <= {} BEGIN
+                 SELECT @n AS item;
+                 SET @n += 1;
+             END",
+            RESULT_GRID_LIMIT + 2
+        );
+        let mut result = live().query(&batch, Fetch::default()).unwrap();
+        assert_eq!(result.rest.len(), RESULT_GRID_LIMIT + 1);
+        assert_eq!(result.limit_result_grids(), RESULT_GRID_LIMIT - 1);
+        assert_eq!(result.rows[0].get(0), Some("1"));
+        let last = RESULT_GRID_LIMIT.to_string();
+        assert_eq!(
+            result.rest.last().unwrap().rows[0].get(0),
+            Some(last.as_str())
+        );
+        assert_eq!(
+            result.notice.as_deref(),
+            Some("The display limit is 16 result sets. Omitted 2 additional sets.")
+        );
     }
 
     #[test]

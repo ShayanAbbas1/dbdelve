@@ -679,11 +679,10 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   once.** `sql::queued_statements` splits it and `Queue` on
   the tab is the queue: `remaining` is what has not gone out, `done` holds a
   `Finished` per result kept, and `showing` says which of them the tab's one
-  `query`/`results` pair is displaying. That is one per statement on four
-  engines, where a submission holds one statement; on SQL Server the unit is
-  the batch, so one submission can land several (see the SQL Server batch-results bullet in
-  `docs/agents/engines.md`). Every statement has a chip from the moment Run is
-  pressed: those not yet sent read "queued" and cannot be selected. Each
+  `query`/`results` pair is displaying. A SQL Server batch or a MySQL or
+  MariaDB `CALL` can land several sets from one submission. Every statement
+  in a multi-statement run has a chip from the moment Run is pressed. Those
+  not yet sent read "queued" and cannot be selected. Each
   statement goes out through
   `execute_sql` separately, so `sql::classify` and `sql::gate` answer for each
   one on its own and a statement the gate stops parks a `PendingRun` the rest
@@ -1639,6 +1638,10 @@ keywords that carry a statement's shape, and the dialect's built-in functions
 and values. It is a `CompletionProvider` implementation and nothing else: the
 popup, its scroll and its keys all belong to gpui-component.
 
+The query editor also offers common table definition words and column types.
+These suggestions stay out of raw filters and the lexer's list of keywords,
+since a name like `text` can still refer to a relation or alias.
+
 The built-ins are data, one table per dialect under `src/db/builtins/` read
 through `Engine::builtins`, offered wherever keywords are and never where a
 relation belongs; a keyword spelled like one is offered once, as the built-in,
@@ -1714,6 +1717,22 @@ every raw bar as well, from `Session::completions`, the provider it last built,
 which is also where a bar turned raw later takes it from. A new bar starts raw:
 one waiting on a column ignores whatever is typed into it.
 
+- **Ctrl-click (Cmd-click on macOS) on a relation's name opens it.** It is the
+  editor's own Go to Definition (`RelationLinks`, installed beside the
+  completion provider on every query buffer): holding the modifier underlines
+  a name the catalog lists, and the click opens it through
+  `open_explorer_target`, as the explorer and Go to Object do, so it runs
+  nothing but that tab's preview and never touches the buffer. The name is
+  read from the dialect's parsed statement (`sql::name_at`) so a column or
+  CTE with the same spelling does not open a table. A bound tab links only
+  inside its database's loaded catalog. A bare name matches in any
+  case and a quoted one exactly, and one listed in several schemas resolves to
+  the session's schema (`Profile::schema_in`) or to nothing, never a guess.
+  Anything else is an ordinary click. The link carries the byte range and
+  hex-encoded names in a `dbdelve:relation/` URI. The editor is mid-update
+  when its handler runs, so the deferred open resolves the range again to
+  reject a stale hover after an edit.
+
 ## Storage and platforms
 
 - **Storage** is decided in `store.rs`: Application Support on macOS,
@@ -1770,7 +1789,14 @@ one waiting on a column ignores whatever is typed into it.
 - **Keybindings** are spelled `secondary-`, which GPUI reads as Cmd on macOS and
   Ctrl elsewhere. Never `cmd-`: on Linux that is Super, which the window manager
   takes first. Every binding is rebindable from Settings (`keybindings.rs`), and
-  a rebind takes effect on the next launch.
+  a rebind takes effect on the next launch. The recorder intercepts keys
+  before GPUI can assemble a chord, so it waits for another stroke when
+  the keys so far start a longer binding. It ignores repeats until the
+  prefix key is released or the window loses focus. Enter saves just
+  the prefix. Saving warns if either shortcut may block the other.
+  Escape cancels. Linux XKB reports shifted punctuation as the resulting
+  symbol, so Previous Connection uses Ctrl+~ there and yields to an existing
+  override starting with that stroke.
   Minimize, Hide and Hide Others are macOS-only (`@macos`); each such default
   (Cmd-M, Cmd-H, Opt-Cmd-H) yields to any valid override starting with that
   chord, including a multi-stroke one.

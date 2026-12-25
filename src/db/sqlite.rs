@@ -414,7 +414,8 @@ impl<F: Fn(&str) -> Result<QueryResult, DbError>> Schema<F> {
             | Engine::ClickHouse
             | Engine::MongoDb
             | Engine::Redis
-            | Engine::Generic => unreachable!("only SQLite and Turso read pragmas"),
+            | Engine::Generic
+            | Engine::Oracle => unreachable!("only SQLite and Turso read pragmas"),
         }
     }
 
@@ -431,7 +432,8 @@ impl<F: Fn(&str) -> Result<QueryResult, DbError>> Schema<F> {
             | Engine::ClickHouse
             | Engine::MongoDb
             | Engine::Redis
-            | Engine::Generic => unreachable!("only SQLite and Turso read pragmas"),
+            | Engine::Generic
+            | Engine::Oracle => unreachable!("only SQLite and Turso read pragmas"),
         }
     }
 
