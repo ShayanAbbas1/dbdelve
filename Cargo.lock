@@ -1129,7 +1129,7 @@ dependencies = [
  "hyper-rustls",
  "hyper-util",
  "pin-project-lite",
- "rustls 0.23.46",
+ "rustls 0.23.47",
  "rustls-native-certs 0.8.4",
  "rustls-pki-types",
  "tokio",

@@ -128,7 +128,6 @@ source: src/sql_snapshots.rs
 [oracle] queued 0..8 => |SELECT 1|
 [oracle] queued 10..18 => |SELECT 2|
 [oracle] queued in 0..9 0..8 => |SELECT 1|
-[oracle] expected_sets => |1|
 [oracle] split_reads => (none)
 [oracle] one_batch => |SELECT 1; SELECT 2|
 [oracle] batch_counts => |ok|
@@ -274,7 +273,6 @@ source: src/sql_snapshots.rs
 [oracle] queued 0..8 => |SELECT 1|
 [oracle] queued 10..26 => |GO\u{a}SELECT 2\u{a}GO 2|
 [oracle] queued in 0..9 0..8 => |SELECT 1|
-[oracle] expected_sets => |1|
 [oracle] split_reads => (none)
 [oracle] one_batch => |SELECT 1;\u{a}GO\u{a}SELECT 2\u{a}GO 2\u{a}|
 [oracle] batch_counts => |ok|
@@ -387,7 +385,6 @@ source: src/sql_snapshots.rs
 [oracle] statement 0..26 => |SELECT 'GO'\u{a}-- GO\u{a}SELECT 2|
 [oracle] queued 0..26 => |SELECT 'GO'\u{a}-- GO\u{a}SELECT 2|
 [oracle] queued in 0..9 0..26 => |SELECT 'GO'\u{a}-- GO\u{a}SELECT 2|
-[oracle] expected_sets => |1|
 [oracle] split_reads => (none)
 [oracle] one_batch => |SELECT 'GO'\u{a}-- GO\u{a}SELECT 2|
 [oracle] batch_counts => |ok|
@@ -501,7 +498,6 @@ source: src/sql_snapshots.rs
 [oracle] statement 0..11 => |SELECT 1\u{a}GO|
 [oracle] queued 0..11 => |SELECT 1\u{a}GO|
 [oracle] queued in 0..9 0..11 => |SELECT 1\u{a}GO|
-[oracle] expected_sets => |1|
 [oracle] split_reads => (none)
 [oracle] one_batch => |SELECT 1\u{a}GO|
 [oracle] batch_counts => |ok|
@@ -652,7 +648,6 @@ source: src/sql_snapshots.rs
 [oracle] queued 28..41 => |DELETE FROM u|
 [oracle] queued 43..46 => |END|
 [oracle] queued in 0..9 0..26 => |IF 1=1 BEGIN DELETE FROM t|
-[oracle] expected_sets => |1|
 [oracle] split_reads => (none)
 [oracle] one_batch => |IF 1=1 BEGIN DELETE FROM t; DELETE FROM u; END|
 [oracle] batch_counts => |ok|
@@ -798,7 +793,6 @@ source: src/sql_snapshots.rs
 [oracle] queued 0..18 => |DECLARE @x int = 1|
 [oracle] queued 20..51 => |SELECT @x\u{a}GO\u{a}SELECT * FROM #tmp|
 [oracle] queued in 0..9 0..18 => |DECLARE @x int = 1|
-[oracle] expected_sets => |1|
 [oracle] split_reads => (none)
 [oracle] one_batch => |DECLARE @x int = 1;\u{a}SELECT @x\u{a}GO\u{a}SELECT * FROM #tmp|
 [oracle] batch_counts => |ok|
@@ -905,7 +899,6 @@ source: src/sql_snapshots.rs
 [oracle] statement => (none)
 [oracle] queued => (none)
 [oracle] queued in 0..9 => (none)
-[oracle] expected_sets => |1|
 [oracle] split_reads => (none)
 [oracle] one_batch => |/* only a comment */|
 [oracle] batch_counts => |ok|
@@ -1056,7 +1049,6 @@ source: src/sql_snapshots.rs
 [oracle] queued 0..18 => |SELECT 'a\u{a}GO\u{a}b'\u{a}GO|
 [oracle] queued 19..27 => |SELECT 2|
 [oracle] queued in 0..9 0..18 => |SELECT 'a\u{a}GO\u{a}b'\u{a}GO|
-[oracle] expected_sets => |1|
 [oracle] split_reads => (none)
 [oracle] one_batch => |SELECT 'a\u{a}GO\u{a}b'\u{a}GO\u{a}SELECT 2|
 [oracle] batch_counts => |ok|
@@ -1200,7 +1192,6 @@ source: src/sql_snapshots.rs
 [oracle] queued 9..20 => |SELECT 1\u{a}GO|
 [oracle] queued 21..29 => |SELECT 2|
 [oracle] queued in 0..9 => (none)
-[oracle] expected_sets => |1|
 [oracle] split_reads => (none)
 [oracle] one_batch => |/*\u{a}GO\u{a}*/\u{a}SELECT 1\u{a}GO\u{a}SELECT 2|
 [oracle] batch_counts => |ok|
@@ -1337,7 +1328,6 @@ source: src/sql_snapshots.rs
 [oracle] queued 0..8 => |SELECT 1|
 [oracle] queued 24..36 => |SELECT 'a;b'|
 [oracle] queued in 0..9 0..8 => |SELECT 1|
-[oracle] expected_sets => |1|
 [oracle] split_reads => (none)
 [oracle] one_batch => |SELECT 1 -- trailing\u{a};\u{a}\u{a}SELECT 'a;b'|
 [oracle] batch_counts => |ok|
@@ -1448,7 +1438,6 @@ source: src/sql_snapshots.rs
 [oracle] statement 0..27 => |db.a.find({})\u{a}db.b.find({})|
 [oracle] queued 0..27 => |db.a.find({})\u{a}db.b.find({})|
 [oracle] queued in 0..9 0..27 => |db.a.find({})\u{a}db.b.find({})|
-[oracle] expected_sets => |1|
 [oracle] split_reads => (none)
 [oracle] one_batch => |db.a.find({})\u{a}db.b.find({})|
 [oracle] batch_counts => |ok|
@@ -1566,7 +1555,6 @@ source: src/sql_snapshots.rs
 [oracle] statement 0..5 => |GET a|
 [oracle] queued 0..5 => |GET a|
 [oracle] queued in 0..9 0..5 => |GET a|
-[oracle] expected_sets => |1|
 [oracle] split_reads => (none)
 [oracle] one_batch => |GET a\u{a}SET b 1|
 [oracle] batch_counts => |ok|
