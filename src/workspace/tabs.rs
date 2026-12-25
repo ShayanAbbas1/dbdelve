@@ -5,6 +5,7 @@
 
 use super::sidebar::front_row_id;
 use super::*;
+use crate::actions::CloseRelative;
 use crate::actions::{FocusSidebar, OpenSidebarItem, ToggleResults, ToggleResultsFocus};
 use crate::explorer::Shortcut;
 use crate::map::{self, Crs, Layer};
@@ -12,6 +13,16 @@ use crate::map_view::{MapView, Mount};
 use crate::session::{AfterEdits, PendingDiscard, ResultView};
 use crate::sidebar::{ViewMode, connection_row};
 use crate::tab_drag::{self, Drag, Slot};
+
+impl CloseRelative {
+    fn targets(self, tabs: &[Tab], at: usize) -> Vec<Tab> {
+        match self {
+            Self::Others => tabs.iter().copied().filter(|t| *t != tabs[at]).collect(),
+            Self::Left => tabs[..at].to_vec(),
+            Self::Right => tabs[at + 1..].to_vec(),
+        }
+    }
+}
 
 /// How tall an Edit mode input grows before it scrolls instead.
 const ROW_INPUT_MAX_LINES: usize = 8;
@@ -1958,6 +1969,24 @@ impl Workspace {
         self.ask_before_close(tab, window, cx);
     }
 
+    pub(crate) fn close_relative(
+        &mut self,
+        action: &CloseRelative,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(profile) = self.profile() else {
+            return;
+        };
+        let tabs = profile.session.strip_tabs();
+        if let Some(at) = tabs.iter().position(|t| *t == profile.session.active) {
+            let group = action.targets(&tabs, at);
+            if !group.is_empty() {
+                self.close_tabs(group, window, cx);
+            }
+        }
+    }
+
     /// Opening the menu leaves the active tab alone. Even in complex mode a
     /// close only affects the clicked connection, in its own dragged order.
     pub(crate) fn tab_menu(
@@ -1967,57 +1996,89 @@ impl Workspace {
         menu: PopupMenu,
         cx: &gpui::App,
     ) -> PopupMenu {
-        let Ok(Some(tabs)) = workspace.read_with(cx, |workspace, _| {
-            workspace
-                .profiles
-                .iter()
-                .find(|p| p.id == owner)
-                .map(|p| p.session.strip_tabs())
-        }) else {
+        let Some(entity) = workspace.upgrade() else {
             return menu;
         };
+        let current = entity.read(cx);
+        let Some(profile) = current.profiles.iter().find(|p| p.id == owner) else {
+            return menu;
+        };
+        let tabs = profile.session.strip_tabs();
         let Some(at) = tabs.iter().position(|t| *t == tab) else {
             return menu;
         };
         let tabs = Rc::new(tabs);
-        let item = |label: &'static str, group: Option<Vec<Tab>>| {
+        let item = |label: &'static str, id: &'static str, group: Option<Vec<Tab>>| {
             let owner = owner.to_owned();
             let tabs = tabs.clone();
             let workspace = workspace.clone();
-            PopupMenuItem::new(label)
-                .disabled(group.as_ref().is_some_and(Vec::is_empty))
-                .on_click(move |_, window, cx| {
-                    _ = workspace.update(cx, |workspace, cx| {
-                        // Tab ids can coincide across connections. Ignore a
-                        // stale menu if its owner or strip has changed.
-                        let Some(index) = workspace
-                            .profiles
-                            .iter()
-                            .position(|p| p.id == owner && p.session.strip_tabs() == *tabs)
-                        else {
-                            return;
-                        };
-                        let Some(group) = &group else {
-                            workspace.close_chip(index, tab, window, cx);
-                            return;
-                        };
-                        if !group.is_empty() {
-                            workspace.bring_forward(index, cx);
-                            if workspace.active == Some(index) {
-                                workspace.close_tabs(group.clone(), window, cx);
-                            }
+            // Render every stroke, including the second key of Close All.
+            // A click still targets the clicked chip, even in the background.
+            let hint = ui::chord_hint(id, &current.settings.custom_keybindings);
+            PopupMenuItem::element(move |_, cx| {
+                div()
+                    .flex()
+                    .flex_1()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(layout::SPACE_MD))
+                    .child(label)
+                    .when(!hint.is_empty(), |row| {
+                        row.child(
+                            div()
+                                .text_color(theme(cx).text_muted)
+                                .debug_selector(move || format!("tab-hint-{id}"))
+                                .child(hint.clone()),
+                        )
+                    })
+            })
+            .disabled(group.as_ref().is_some_and(Vec::is_empty))
+            .on_click(move |_, window, cx| {
+                _ = workspace.update(cx, |workspace, cx| {
+                    // Tab ids can coincide across connections. Ignore a
+                    // stale menu if its owner or strip has changed.
+                    let Some(index) = workspace
+                        .profiles
+                        .iter()
+                        .position(|p| p.id == owner && p.session.strip_tabs() == *tabs)
+                    else {
+                        return;
+                    };
+                    let Some(group) = &group else {
+                        workspace.close_chip(index, tab, window, cx);
+                        return;
+                    };
+                    if !group.is_empty() {
+                        workspace.bring_forward(index, cx);
+                        if workspace.active == Some(index) {
+                            workspace.close_tabs(group.clone(), window, cx);
                         }
-                    });
-                })
+                    }
+                });
+            })
         };
-        let others = tabs.iter().copied().filter(|t| *t != tab).collect();
-        menu.item(item("Close", None))
-            .item(item("Close Others", Some(others)))
+        let relative =
+            |label, id, action: CloseRelative| item(label, id, Some(action.targets(&tabs, at)));
+        menu.min_w(px(layout::chrome(210.)))
+            .item(item("Close", "close_tab", None))
+            .item(relative(
+                "Close Others",
+                "close_other_tabs",
+                CloseRelative::Others,
+            ))
             .separator()
-            .item(item("Close Left", Some(tabs[..at].to_vec())))
-            .item(item("Close Right", Some(tabs[at + 1..].to_vec())))
+            .item(relative(
+                "Close Left",
+                "close_tabs_left",
+                CloseRelative::Left,
+            ))
+            .item(relative(
+                "Close Right",
+                "close_tabs_right",
+                CloseRelative::Right,
+            ))
             .separator()
-            .item(item("Close All", Some(tabs.to_vec())))
+            .item(item("Close All", "close_all_tabs", Some(tabs.to_vec())))
     }
 
     /// Close every tab in the strip. The ones holding unapplied cell edits are

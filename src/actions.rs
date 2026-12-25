@@ -12,6 +12,15 @@ use crate::{
     sql::Mode,
 };
 
+/// Close a group relative to the active tab, in strip order.
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Action)]
+#[action(namespace = dbdelve, no_json)]
+pub(crate) enum CloseRelative {
+    Others,
+    Left,
+    Right,
+}
+
 /// A header click. The column is the one in the grid; which statement it
 /// belongs to is whatever surface is in front, because that is the grid the
 /// click came from.

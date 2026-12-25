@@ -30940,6 +30940,54 @@ fn choose_tab_menu_item(cx: &mut VisualTestContext, downs: usize) {
 }
 
 #[gpui::test]
+fn tab_menu_shows_only_bound_actions_and_custom_chords_close_relative_to_focus(
+    cx: &mut TestAppContext,
+) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        new_query_tab(&workspace, cx);
+        new_query_tab(&workspace, cx);
+        let chips = strip_chips(&workspace, cx);
+        open_tab_menu(cx, &chips[0]);
+        assert!(cx.debug_bounds("tab-hint-close_tab").is_some());
+        assert!(cx.debug_bounds("tab-hint-close_all_tabs").is_some());
+        assert!(cx.debug_bounds("tab-hint-close_other_tabs").is_none());
+        assert!(cx.debug_bounds("tab-hint-close_tabs_left").is_none());
+        assert!(cx.debug_bounds("tab-hint-close_tabs_right").is_none());
+        press(cx, "escape");
+
+        let overrides = HashMap::from([
+            ("close_tabs_left".into(), "secondary-k 1".into()),
+            ("close_tabs_right".into(), "secondary-k 2".into()),
+            ("close_other_tabs".into(), "secondary-k 3".into()),
+        ]);
+        cx.update(|_, cx| cx.bind_keys(keybindings::build_bindings(&overrides)));
+        workspace.update(cx, |w, _| w.settings.custom_keybindings = overrides);
+        open_tab_menu(cx, &chips[1]);
+        assert!(cx.debug_bounds("tab-hint-close_other_tabs").is_some());
+        assert!(cx.debug_bounds("tab-hint-close_tabs_left").is_some());
+        assert!(cx.debug_bounds("tab-hint-close_tabs_right").is_some());
+        press(cx, "escape");
+
+        let at = chip_part(cx, "", &chips[1].0, chips[1].1).unwrap().center();
+        cx.simulate_click(at, gpui::Modifiers::default());
+        settle(cx);
+        cx.simulate_keystrokes("secondary-k 1");
+        settle(cx);
+        assert_eq!(strip_chips(&workspace, cx), chips[1..]);
+        cx.simulate_keystrokes("secondary-k 2");
+        settle(cx);
+        assert_eq!(strip_chips(&workspace, cx), chips[1..2]);
+        new_query_tab(&workspace, cx);
+        let last = strip_chips(&workspace, cx)[1].clone();
+        cx.simulate_keystrokes("secondary-k 3");
+        settle(cx);
+        assert_eq!(strip_chips(&workspace, cx), [last]);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn tab_menu_follows_strip_order_and_targets_the_clicked_chip(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);

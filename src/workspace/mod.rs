@@ -3388,6 +3388,7 @@ impl Render for Workspace {
                     .on_action(cx.listener(Self::save_query))
                     .on_action(cx.listener(Self::save_query_as))
                     .on_action(cx.listener(Self::close_tab))
+                    .on_action(cx.listener(Self::close_relative))
                     .on_action(cx.listener(Self::close_all_tabs))
                     .on_action(cx.listener(Self::go_to_column))
                     .on_action(cx.listener(Self::toggle_results))
