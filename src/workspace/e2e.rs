@@ -2255,6 +2255,34 @@ fn split_screen_refused_row_keeps_shared_view_selected_and_new_tabs_visible(
 }
 
 #[gpui::test]
+fn split_screen_close_all_skips_an_in_flight_shared_row(cx: &mut TestAppContext) {
+    use crate::result_grid::NewValue;
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, THREE_BIRDS);
+        let (id, grid) = open_in_row_mode(&workspace, cx);
+        click_selector(cx, "split-menu");
+        click_selector(cx, "split-right");
+        click_selector(cx, "split-preview");
+        focus_grid(&grid, cx);
+        ring_on(&grid, cx, 0, 1);
+        stage(&grid, cx, 0, 1, NewValue::Value("robin".into()));
+        workspace.update_in(cx, |w, window, cx| {
+            assert!(w.save_row(id, 0, None, None, cx));
+            w.close_all_tabs(&crate::actions::CloseAllTabs, window, cx);
+            let session = &w.profile().unwrap().session;
+            assert_eq!(session.strip_tabs(), vec![Tab::Object(id)]);
+            assert!(session.shared(Tab::Object(id)));
+        });
+        settle(cx);
+        assert_eq!(
+            on_disk("select name from birds where id = 1").as_deref(),
+            Some("robin")
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn split_screen_close_all_waits_for_the_refused_row_before_other_tabs(cx: &mut TestAppContext) {
     use crate::result_grid::NewValue;
     store::tests::with_home(|| {

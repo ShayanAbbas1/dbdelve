@@ -2474,13 +2474,6 @@ impl Workspace {
         if self.stage_row_inputs(cx).1 {
             return;
         }
-        if self.held_for_shared_close(&tabs, cx) {
-            return;
-        }
-        tabs.retain(|tab| !self.close_shared_view(*tab, window, cx));
-        if tabs.is_empty() {
-            return;
-        }
         let Some(profile) = self.profile() else {
             return;
         };
@@ -2501,6 +2494,13 @@ impl Workspace {
                 "Tabs with running queries or pending writes were left open.".into(),
                 cx,
             );
+        }
+        if self.held_for_shared_close(&tabs, cx) {
+            return;
+        }
+        tabs.retain(|tab| !self.close_shared_view(*tab, window, cx));
+        if tabs.is_empty() {
+            return;
         }
         let (mut dirty, clean): (Vec<Tab>, Vec<Tab>) = tabs
             .into_iter()
@@ -3012,20 +3012,24 @@ impl Workspace {
                 self.rerun_queued(tab, index, sql, cx);
             }
             AfterEdits::Activate(next) => self.activate_tab(next, window, cx),
-            AfterEdits::CloseViews { focus, targets } => {
-                if self.profile().is_some_and(|p| {
-                    let session = &p.session;
-                    session.shared(tab)
-                        && session
-                            .split
-                            .as_ref()
-                            .and_then(|tree| tree.get(session.active_pane))
-                            .is_some_and(|group| {
-                                group.focus == focus
-                                    && group.tab == tab
-                                    && targets.iter().all(|t| group.tabs.contains(t))
-                            })
-                }) {
+            AfterEdits::CloseViews { focus, mut targets } => {
+                let Some(profile) = self.profile() else {
+                    return;
+                };
+                let session = &profile.session;
+                let Some(group) = session
+                    .split
+                    .as_ref()
+                    .and_then(|tree| tree.get(session.active_pane))
+                    .filter(|group| group.focus == focus && group.tab == tab)
+                else {
+                    return;
+                };
+                // A move while the save was pending must neither follow the
+                // moved tab nor cancel the other closes. Never turn the
+                // original view close into a final document close.
+                targets.retain(|t| group.tabs.contains(t) && (*t != tab || session.shared(tab)));
+                if !targets.is_empty() {
                     self.close_tabs(targets, window, cx);
                 }
             }
