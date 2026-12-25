@@ -370,8 +370,14 @@ fn fetch(id: &str, progress: impl Fn(u64, u64), operation: Operation) -> Result<
         return Ok(());
     }
     let agent = download::agent();
-    let base =
-        format!("https://github.com/{REPOSITORY}/releases/download/drivers-v1/{id}-{OS}-{ARCH}");
+    let feed = format!("https://github.com/{REPOSITORY}/releases/download/drivers-v1");
+    // Only the isolated updater harness can use a local signed catalog.
+    #[cfg(feature = "update-test-hooks")]
+    let feed = std::env::var("DBDELVE_DRIVER_FEED")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .unwrap_or(feed);
+    let base = format!("{feed}/{id}-{OS}-{ARCH}");
     let record = agent
         .get(format!("{base}.signed.json"))
         // The updater's long transfer timeout is for binaries. A stalled

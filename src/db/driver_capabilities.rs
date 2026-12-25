@@ -197,10 +197,14 @@ pub(super) fn agent_and_recovery(subject: &Subject) {
         sql::agent_gate(engine, write, Mode::ReadOnly),
         AgentVerdict::Refuse(_)
     ));
-    assert!(matches!(
-        sql::agent_gate(engine, write, Mode::ReadWrite),
-        AgentVerdict::Approve(..)
-    ));
+    let verdict = sql::agent_gate(engine, write, Mode::ReadWrite);
+    if engine == Engine::Oracle {
+        // Oracle DML starts a transaction. Match the session refusal in
+        // agent_gate_sql.snap even on a profile that permits human writes.
+        assert_eq!(verdict, AgentVerdict::Refuse(sql::Refusal::Session));
+    } else {
+        assert!(matches!(verdict, AgentVerdict::Approve(..)), "{verdict:?}");
+    }
     let agent = Connection::open_for_agent(config(engine)).unwrap();
     assert_eq!(read(&agent, probe).rows.len(), 1);
     if engine == Engine::ClickHouse {

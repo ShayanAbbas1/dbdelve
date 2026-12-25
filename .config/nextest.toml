@@ -11,3 +11,12 @@ fail-fast = false
 [[profile.ci.overrides]]
 filter = "test(/live_/)"
 retries = 2
+
+# The SQLite cases write to one shared file. Two readers that both upgrade
+# to writers can deadlock, so serialize this fixture alone.
+[test-groups.sqlite-fixture]
+max-threads = 1
+
+[[profile.ci.overrides]]
+filter = "test(db::sqlite::tests::live_conformance::)"
+test-group = "sqlite-fixture"

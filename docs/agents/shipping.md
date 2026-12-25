@@ -271,7 +271,8 @@ succeed.
 - **The cask says `auto_updates true`**, so `brew upgrade` does not fight the
   app over which copy is current.
 - **`update-test-hooks` is the only way to point an app elsewhere.** Off by
-  default; with it the app reads `DBDELVE_UPDATE_FEED`,
+  default. With it the app reads `DBDELVE_UPDATE_FEED`,
+  `DBDELVE_DRIVER_FEED` (the base URL for a test driver catalog),
   `DBDELVE_UPDATE_PUBLIC_KEY`, `DBDELVE_UPDATE_AUTO` (install a found
   update without the click) and, on Windows, `DBDELVE_UPDATE_SETUP_LOG`
   (copy the installer's log there), and a variant build may update itself.
