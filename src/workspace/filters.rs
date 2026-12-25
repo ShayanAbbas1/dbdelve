@@ -187,13 +187,34 @@ impl Workspace {
             .and_then(|rows| refusal(engine, &filter_bars(rows)));
         match (refused, before) {
             (Some(sentence), Some(before)) => {
-                if let Some(rows) = self.filter_rows_mut(id) {
-                    *rows = before;
-                }
+                let then = AfterEdits::Filter {
+                    before: Some(before),
+                };
+                self.put_back(Tab::Object(id), then);
                 self.note(sentence.to_string(), cx);
                 false
             }
             (_, before) => self.apply_filter(id, before, cx),
+        }
+    }
+
+    /// Finish what [`Session::put_back`] has no window for: each box says again
+    /// what its bar's operator takes, and the tab gets the focus of a box that
+    /// went with the change.
+    pub(crate) fn settle_put_back_bars(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let engine = self.engine();
+        let Some(profile) = self.profile_mut() else {
+            return;
+        };
+        for (id, gone) in std::mem::take(&mut profile.session.bars_put_back) {
+            for bar in self.filter_rows_mut(id).into_iter().flatten() {
+                let hint = value_placeholder(engine, bar.raw, bar.operator);
+                bar.value
+                    .update(cx, |input, cx| input.set_placeholder(hint, window, cx));
+            }
+            if (gone.iter()).any(|input| input.focus_handle(cx).is_focused(window)) {
+                self.refocus_unless_asking();
+            }
         }
     }
 
@@ -351,6 +372,10 @@ impl Workspace {
         let Some(filter) = self.filter_row_mut(id, action.row) else {
             return;
         };
+        // Picked again: a new box would drop the filter the bar applies.
+        if filter.raw {
+            return;
+        }
         let input = filter.value.clone();
         let text = input.read(cx).value().to_string();
         let caret = input.read(cx).selected_range();
@@ -447,12 +472,7 @@ impl Workspace {
             return;
         };
         filter.operator = action.operator;
-        let (input, shown) = (filter.value.clone(), filter.shows_value());
-        // An operator that takes no value takes the box away, and the focus
-        // path with it.
-        if !shown && input.focus_handle(cx).is_focused(window) {
-            self.refocus_front();
-        }
+        let input = filter.value.clone();
         input.update(cx, |input, cx| {
             input.set_placeholder(
                 value_placeholder(self.engine(), false, action.operator),
@@ -463,6 +483,18 @@ impl Workspace {
         if self.apply_changed_filter(id, before, cx) {
             self.show_filter_choices(id, action.row, window, cx);
         }
+        // An operator that takes no value takes the box away, and the focus path
+        // with it. Deferred for the reason `leave_filter_box` gives.
+        let row = action.row;
+        cx.defer_in(window, move |workspace, window, cx| {
+            let undrawn = workspace
+                .filter_row_mut(id, row)
+                .is_some_and(|bar| bar.value == input && !bar.shows_value());
+            if undrawn && input.focus_handle(cx).is_focused(window) {
+                workspace.refocus_unless_asking();
+                cx.notify();
+            }
+        });
         cx.notify();
     }
 

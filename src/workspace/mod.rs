@@ -2138,14 +2138,16 @@ impl Render for Workspace {
         if self.form.is_some() {
             self.csv_options = None;
         }
-        // All three deferred to render for the `&mut Window` a background task
+        // All four deferred to render for the `&mut Window` a background task
         // does not have: a connect finds the picked database gone, the
         // catalog that names these tabs resolves, off-thread, and neither a
-        // tab can be closed nor a grid built without a window, and a row send
-        // that landed releases the action it was sent for.
+        // tab can be closed nor a grid built without a window, a row send that
+        // landed releases the action it was sent for, and one that did not puts
+        // the filter bars back.
         self.leave_database_left_behind(window, cx);
         self.restore_objects(window, cx);
         self.resume_released(window, cx);
+        self.settle_put_back_bars(window, cx);
         self.drain_agent_ui_actions(window, cx);
         self.sync_page_input(window, cx);
         self.sync_row_panel_filter(window, cx);

@@ -1708,6 +1708,7 @@ fn render_filter_bar(
                         Control::Compact,
                         t,
                     )
+                    .debug_selector(move || format!("filter-operator-{row}"))
                     .child(
                         icon(icon::CHEVRON_DOWN)
                             .size(px(layout::chrome(layout::ICON_SIZE)))
