@@ -18366,6 +18366,7 @@ fn copy_to_clipboard_refuses_a_column_whose_rows_are_still_arriving(cx: &mut Tes
 fn a_copy_or_export_dialog_does_not_answer_for_another_result(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite(cx);
+        cx.executor().allow_parking();
         let numbers = |from: usize| {
             format!(
                 "WITH RECURSIVE n(x) AS (SELECT {from} UNION ALL SELECT x + 1 FROM n \
