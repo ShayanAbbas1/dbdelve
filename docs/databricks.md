@@ -59,6 +59,8 @@ more than once, the batch stops and earlier changes remain committed.
 Refresh the table before editing again. If the warehouse did not confirm
 a change, check its query history and the table before retrying.
 
+[Review an edit](screenshots/databricks-grid-review.png) · [See the refreshed grid](screenshots/databricks-grid-applied.png) · [See a rejected duplicate](screenshots/databricks-grid-duplicate.png)
+
 ## Importing rows
 
 Choose **Import Rows** on a table to load CSV, TSV or JSON. Review the
