@@ -810,6 +810,7 @@ impl ResultGrid {
             numeric: self.numeric.clone(),
             sort: self.sort.clone(),
             pending: self.pending.clone(),
+            send_failure: self.send_failure.clone(),
             added: self.added.clone(),
             marked: self.marked.clone(),
             primary_key: self.primary_key.clone(),

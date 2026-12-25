@@ -2418,23 +2418,40 @@ impl Workspace {
         }
     }
 
-    /// Only the final view goes through the document close and save prompts.
-    fn close_shared_view(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(profile) = self.profile().filter(|p| p.session.shared(tab)) else {
+    /// The whole close waits together. Otherwise another tab's discard
+    /// question can overwrite the refused row's prompt.
+    fn held_for_shared_close(&mut self, targets: &[Tab], cx: &mut Context<Self>) -> bool {
+        let Some(profile) = self.profile() else {
             return false;
         };
         let session = &profile.session;
-        if session.active == tab
-            && session.edit_mode(tab) == EditMode::Row
-            && let Some(group) = session
-                .split
-                .as_ref()
-                .and_then(|tree| tree.get(session.active_pane))
-            && self.held_for_edits(tab, AfterEdits::CloseView(group.focus.clone()), cx)
+        let tab = session.active;
+        if !targets.contains(&tab)
+            || session.edit_mode(tab) != EditMode::Row
+            || !session.shared(tab)
         {
-            return true;
+            return false;
         }
-        let Some(profile) = self.profile_mut() else {
+        let Some(group) = session
+            .split
+            .as_ref()
+            .and_then(|tree| tree.get(session.active_pane))
+        else {
+            return false;
+        };
+        self.held_for_edits(
+            tab,
+            AfterEdits::CloseViews {
+                focus: group.focus.clone(),
+                targets: targets.to_vec(),
+            },
+            cx,
+        )
+    }
+
+    /// Only the final view goes through the document close and save prompts.
+    fn close_shared_view(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(profile) = self.profile_mut().filter(|p| p.session.shared(tab)) else {
             return false;
         };
         let session = &mut profile.session;
@@ -2455,6 +2472,9 @@ impl Workspace {
         // Text the row panel could not stage stays with its row: closing now
         // would either lose it or send the row without it.
         if self.stage_row_inputs(cx).1 {
+            return;
+        }
+        if self.held_for_shared_close(&tabs, cx) {
             return;
         }
         tabs.retain(|tab| !self.close_shared_view(*tab, window, cx));
@@ -2597,7 +2617,7 @@ impl Workspace {
         if self.stage_row_inputs(cx).1 {
             return;
         }
-        if self.close_shared_view(tab, window, cx) {
+        if self.held_for_shared_close(&[tab], cx) || self.close_shared_view(tab, window, cx) {
             return;
         }
         if !self.held_for_edits(tab, AfterEdits::Close { deleting: None }, cx) {
@@ -2992,15 +3012,21 @@ impl Workspace {
                 self.rerun_queued(tab, index, sql, cx);
             }
             AfterEdits::Activate(next) => self.activate_tab(next, window, cx),
-            AfterEdits::CloseView(focus) => {
+            AfterEdits::CloseViews { focus, targets } => {
                 if self.profile().is_some_and(|p| {
-                    p.session
-                        .split
-                        .as_ref()
-                        .and_then(|tree| tree.get(p.session.active_pane))
-                        .is_some_and(|group| group.focus == focus && group.tab == tab)
+                    let session = &p.session;
+                    session.shared(tab)
+                        && session
+                            .split
+                            .as_ref()
+                            .and_then(|tree| tree.get(session.active_pane))
+                            .is_some_and(|group| {
+                                group.focus == focus
+                                    && group.tab == tab
+                                    && targets.iter().all(|t| group.tabs.contains(t))
+                            })
                 }) {
-                    self.close_shared_view(tab, window, cx);
+                    self.close_tabs(targets, window, cx);
                 }
             }
             AfterEdits::FocusPane {

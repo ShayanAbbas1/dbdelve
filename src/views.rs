@@ -2259,6 +2259,18 @@ fn render_results(
             *table.delegate_mut() = grid;
             table.refresh(cx);
         });
+        if results.read(cx).delegate().streamed_set().is_some() {
+            // The table needs its rows only through paint. Holding the Arc
+            // until the next render would force append_rows to copy every
+            // preceding batch when the worker next delivers rows.
+            let frame = preview.clone();
+            window.defer(cx, move |_, cx| {
+                frame.update(cx, |table, cx| {
+                    *table.delegate_mut() = ResultGrid::empty();
+                    table.refresh(cx);
+                });
+            });
+        }
         (&preview, preview_scope.as_str())
     } else {
         (results, scope)

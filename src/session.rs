@@ -2991,7 +2991,10 @@ pub(crate) enum AfterEdits {
     /// with its tab, so a tab switch asks nothing.
     Activate(Tab),
     /// Closing a view can leave the document in another group.
-    CloseView(gpui::FocusHandle),
+    CloseViews {
+        focus: gpui::FocusHandle,
+        targets: Vec<Tab>,
+    },
     /// Only while the requested pane still exists when the save lands.
     FocusPane {
         pane: usize,
@@ -3019,7 +3022,7 @@ impl AfterEdits {
             Self::Run | Self::Rerun { .. } => ("Discard edits", "Running the statement"),
             // Reached only over a row the server refused: any other Row view's
             // row is sent first, and a Draft view is not asked.
-            Self::Activate(_) | Self::FocusPane { .. } | Self::CloseView(_) => {
+            Self::Activate(_) | Self::FocusPane { .. } | Self::CloseViews { .. } => {
                 ("Discard edits", "Switching to another tab")
             }
             Self::EditMode(_) => ("Discard edits", "Switching the edit mode"),
