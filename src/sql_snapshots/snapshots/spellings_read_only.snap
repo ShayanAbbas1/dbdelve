@@ -29,5 +29,3 @@ source: src/sql_snapshots.rs
 [redis] read_only=false => (none)
 [generic] read_only=true => (none)
 [generic] read_only=false => (none)
-[oracle] read_only=true => (none)
-[oracle] read_only=false => (none)
