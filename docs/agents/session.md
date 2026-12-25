@@ -1899,6 +1899,22 @@ AppKit keeps one app per bundle and sends a running one the files.
 `launch::Opener` takes both and holds anything that comes before the window
 exists.
 
+## Optional native drivers
+
+An optional native driver keeps its original engine and profile format.
+`Target::driver_id` only names a download when this build needs it. A plugin
+speaking that dialect still uses its own executable. A missing native driver
+never puts a profile into the unavailable-profile fallback. It stays editable
+and idle, and `begin_connect` stops before reading secrets or opening tunnels.
+The connection form also gates Test and submitting a new connection while an
+installation is missing. Saving an existing profile remains possible.
+
+The setup prompt groups saved profiles by missing driver. Dismissing the
+group offer is stored as `driver_setup_dismissed`. The active profile can
+still install its own driver. Only the explicit Install and connect actions
+resume a saved connection, after checking its identity, generation and target.
+Installing in Settings or the connection form alone never starts a session.
+
 ## The connection form
 
 Pick the engine first, from the searchable picker the engine pill in the form's header opens; it decides which fields exist.

@@ -278,6 +278,105 @@ succeed.
   `DBDELVE_FEATURES=update-test-hooks DBDELVE_NO_LAUNCH=1 dev/bundle.sh`
   builds such a dev bundle without opening it.
 
+## First-party driver releases
+
+The scheduled nightly keeps each native driver linked until the catalog
+contains signed manifests and corresponding binaries for all four targets.
+A missing catalog leaves all seven linked. An incomplete entry keeps just
+that driver linked. The resulting Cargo feature list is identical on every
+platform. A published stable build requires the complete catalog. Dry app
+builds exercise the desktop with all seven extracted.
+
+To release one driver or the whole set, run **native drivers**
+(`.github/workflows/drivers.yml`) from main. Leave **publish** off for a
+rehearsal. Inspect the worker tests and timings before repeating with
+**publish** on. A merge alone never publishes a driver. When a catalog
+changes without a new commit on main, the schedule still skips a nightly
+built from the same commit. The next app build picks up the new selection.
+
+The workflow builds the selected
+workers for Linux x86_64 and aarch64, macOS aarch64 and Windows x86_64.
+Each must identify itself with `--driver-check`. On Linux the workflow also
+drives the packaged executables over stdio and exercises the x86_64 candidates
+through the Rust host before signing. To repeat locally
+with `redis-server` and Python's `msgpack` installed, run from the repository
+root (the build replaces the release binary in `target`):
+
+```sh
+cargo build --release --locked --no-default-features --features driver-worker,native-redis --bin dbdelve
+python3 dev/test-native-drivers.py target/release/dbdelve
+mkdir -p target/workers
+cp target/release/dbdelve "target/workers/redis-linux-$(uname -m)"
+DBDELVE_WORKER_DIR="$PWD/target/workers" cargo test --locked --no-default-features --features desktop host_with_release_workers -- --ignored
+```
+
+The Python smoke tests use disposable data. Ubuntu then runs the release
+comparison in `dev/check-driver-parity.py` before signing. A smoke-test pass
+alone cannot publish a driver. Both Rust test executables come from this
+checkout, one with the default features and one with only `desktop`. They
+run the same live cases serially against the same disposable fixtures. The
+script checks the case names and execution counts, then compares the actual
+results, capabilities and costs of matched reads. Inspect the
+`driver-parity` artifact, including the worker digests and raw measurements,
+before shipping. A rehearsal and a publish run each perform the comparison.
+
+Oracle, Redis, MongoDB and ClickHouse use the development Compose services, SSH
+bastions and proxy. Turso uses a fresh copy of the SQLite development seed.
+**Use disposable databases only**. The suite edits and deletes fixture rows.
+For Snowflake, provision the dedicated fixture in
+[dev/snowflake](../../dev/snowflake/README.md) in an isolated test database.
+Configure GitHub Actions secrets `DBDELVE_SNOWFLAKE_ACCOUNT`,
+`DBDELVE_SNOWFLAKE_USER`, `DBDELVE_SNOWFLAKE_DATABASE` and
+`DBDELVE_SNOWFLAKE_PRIVATE_KEY` (the PEM contents). Warehouse and role are
+optional via `DBDELVE_SNOWFLAKE_WAREHOUSE` and `DBDELVE_SNOWFLAKE_ROLE`.
+Missing credentials block an all-driver or Snowflake run. Locally the
+private key variable takes an absolute file path.
+
+For Databricks configure `DATABRICKS_HOST`, `DATABRICKS_TOKEN`,
+`DATABRICKS_WAREHOUSE_ID`, `DATABRICKS_CATALOG` and `DATABRICKS_TEST_SCHEMA`.
+Use a disposable schema beginning with `dbdelve_qa_`. The Databricks run
+requires all five values. Seed the schema once with
+[conformance.sql](../../dev/databricks/conformance.sql) before running it.
+Use a fresh Oracle fixture that includes the quoted `"conformance"` table. Existing
+Compose volumes keep their previous initialization scripts’ results.
+
+`dev/driver-benchmark.py` measures two pairs of fresh processes in reversed
+order, with twenty warm reads and three timed 100,000-row reads per process.
+The initial guardrails allow the greater of a percentage and a fixed margin.
+Opening allows 20% or 50 ms. Warm median, p95 and time to first row allow
+15% or 1 ms. Total read time allows 15% or 5 ms. Peak aggregate resident
+memory allows 25% or 32 MiB. These are provisional budgets, not measured
+performance claims. Review changes to them separately. Candidate launches
+bypass installation and signature checks. RSS sampling includes the child,
+may count shared pages twice and can miss a brief spike. The timing gate
+runs on Linux x86_64. Other platforms still need native packaging checks.
+
+The GitHub prerelease `drivers-v1` must allow asset updates and must never
+be marked latest. The workflow run number gives each driver a monotonically
+increasing build number. Each target gets a versioned gzip executable and
+a small `<driver>-<os>-<arch>.signed.json` containing the original JSON and
+its minisign signature. The app checks the same key as its self-updater.
+The signed data binds the driver, target, protocol, build number, unpacked
+length and SHA-256. The worker must be compatible with every released client
+on that protocol. For a breaking change publish a new protocol and tag,
+keeping the old one available to installed apps.
+
+Payloads upload first. An incomplete upload leaves clients on their previous
+verified install. After a partial publication, dispatch a fresh run so its
+number is new. To undo a bad driver release, revert its change on main and
+publish that driver again with a higher number. Never overwrite a numbered
+binary or reset the workflow counter. The client refuses lower build numbers
+while a newer driver is installed.
+
+Installed workers live in the variant's `drivers/v1-<os>-<arch>/<driver>`
+under the app data directory (LocalAppData on Windows). An install checks
+the signature and unpacked bytes and probes the new worker before replacing
+`active.json` in one rename. Launch repeats the signature and digest checks
+offline. Running sessions retain their executable for SSH helpers. A later
+update check or install can clear retired executables once sessions close.
+Removing the activation record leaves profiles, credentials and database
+files alone.
+
 ## The ODBC bridge in each artifact
 
 Every artifact carries `plugins/odbc` (never echo, which is test code), laid

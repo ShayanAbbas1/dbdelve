@@ -1,18 +1,26 @@
 # Dependencies
 
+ClickHouse, Databricks, MongoDB, Oracle, Redis, Snowflake and Turso keep connection settings,
+URL handling and the SQL or command gates in the app. Each engine module
+exports its local `native::Connection` with the corresponding `native-*`
+feature enabled and its `remote` connection otherwise. The default features
+enable all seven for development. A worker enables `driver-worker` and its
+own `native-*` feature only. Keep dependencies used only by a driver optional
+under its feature so a core build skips them.
+
 Where the Redis code lives: `src/redis_cmd.rs` splits a buffer into commands
 by redis-cli's rules, refuses the session-breaking ones and classifies the
 rest; `src/redis_cmd/browse.rs` writes the keys grid's preview, count, filter
 and the read a key opens with, and holds the read gate;
 `src/redis_cmd/edit.rs` writes the commands an edit becomes and holds the
-write gate; `src/db/redis.rs` is the driver, its catalog and its rendering of
+write gate; `src/db/redis/native.rs` is the driver, its catalog and its rendering of
 replies. The editor's command names (`redis_cmd::names`) come from the same
 classify tables.
 
 Where the MongoDB code lives: `src/mql.rs` parses and classifies mongosh
 statements, formats them and splices a sort into one; `src/mql/browse.rs`
 writes the object tab's preview, count and filter and holds the read gate;
-`src/db/mongo.rs` is the driver, its catalog, its sampled structure and its
+`src/db/mongo/native.rs` is the driver, its catalog, its sampled structure and its
 rendering of BSON.
 
 **MongoDB's `aws-auth` is the one thing that brings aws-lc-rs in.** The
@@ -24,7 +32,11 @@ such callers, which is why each `open` calls `tls::install_provider` (ring)
 first; everything else here names ring itself. aws-lc-sys is a C build.
 aws-config's `credentials-process` and `sso` are on because profiles of those
 two kinds are otherwise refused by name; `aws-credential-types`, `aws-runtime`
-and `aws-types` are the same copies, named for the types `src/db/aws.rs` uses.
+and `aws-types` are the same copies. The app lists profiles with the parser in `aws-runtime`
+and keeps BSON for saved results and query plans. Credential resolution in
+`src/db/aws/credentials.rs` is compiled only with `native-mongodb`. The
+driver validates its options on connect, so a URL pasted before installation
+can still be refused by the driver when opened.
 
 **The three tree-sitter pins are correctness, not formatting.** The grammar
 decides where every statement boundary falls, which statements `sql.rs` will
@@ -127,7 +139,7 @@ the driver is a `runtime.block_on(...)` on the background thread the query was
 already spawned onto, bar Postgres's cancel, which builds a throwaway runtime
 on a thread of its own. The runtime lives behind the connection mutex and
 nothing that leaves `src/db/mssql.rs` or `src/db/postgres.rs` is a future.
-MongoDB's driver brings its own: `mongo.rs` builds a one-worker multi-thread
+MongoDB's driver brings its own: `mongo/native.rs` builds a one-worker multi-thread
 runtime per connection, the driver's tasks run on that worker, and DBDelve
 blocks on it the same way.
 

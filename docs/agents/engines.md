@@ -1225,7 +1225,7 @@ Decided, and not to be re-litigated:
 - **ClickHouse is spoken to over its HTTP interface with `ureq`, and every
   result is asked for as `TabSeparatedWithNamesAndTypes`.** One `POST` per
   statement, the statement as the body byte for byte, `default_format` in the
-  URL (`clickhouse.rs`, `FORMAT`). Native TCP is out of scope, and the
+  URL (`clickhouse/native.rs`, `FORMAT`). Native TCP is out of scope, and the
   `clickhouse` crate is HTTP too but hands back raw bytes for a result whose
   columns are not known at compile time, with TLS that would bypass `tls.rs`.
   Auth is the `X-ClickHouse-User` and `-Key` headers, never the URL, so an `@`
