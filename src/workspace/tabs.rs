@@ -2031,6 +2031,7 @@ impl Workspace {
                         )
                     })
             })
+            .element_label(label)
             .disabled(group.as_ref().is_some_and(Vec::is_empty))
             .on_click(move |_, window, cx| {
                 _ = workspace.update(cx, |workspace, cx| {
@@ -2043,6 +2044,23 @@ impl Workspace {
                     else {
                         return;
                     };
+                    // Activation resumes a parked batch. A close must never
+                    // send the next statement, even on an unrelated tab.
+                    let profile = &workspace.profiles[index];
+                    if workspace.active != Some(index)
+                        && profile
+                            .session
+                            .parked
+                            .iter()
+                            .any(|(_, generation)| *generation == profile.generation)
+                    {
+                        workspace.note(
+                            "Switch to that connection before closing tabs. It has a paused batch."
+                                .into(),
+                            cx,
+                        );
+                        return;
+                    }
                     let Some(group) = &group else {
                         workspace.close_chip(index, tab, window, cx);
                         return;
@@ -2111,21 +2129,22 @@ impl Workspace {
         // neighbour forward in turn, and a tab coming forward reads its
         // snapshot and refreshes its rows only to be closed straight after.
         tabs.sort_by_key(|tab| *tab == active);
-        let (dirty, clean): (Vec<Tab>, Vec<Tab>) = tabs
-            .into_iter()
-            .partition(|tab| self.would_lose_on_close(*tab, cx));
-        // A tab whose edits are being sent stays: closing it would cancel the
-        // send, leaving whether it was written unknown, and discard the rest.
-        let (busy, mut dirty): (Vec<Tab>, Vec<Tab>) = dirty.into_iter().partition(|tab| {
-            self.profile()
-                .is_some_and(|profile| profile.session.running(*tab))
+        // Keep the outcome of running SQL visible even when the tab has
+        // no grid edits. A running object preview can still be dismissed.
+        let before = tabs.len();
+        tabs.retain(|tab| {
+            !profile.session.running(*tab)
+                || (!matches!(tab, Tab::Query(_)) && !self.would_lose_on_close(*tab, cx))
         });
-        if !busy.is_empty() {
+        if tabs.len() != before {
             self.note(
-                "A tab whose edits are still being sent was left open.".into(),
+                "Tabs with running queries or pending writes were left open.".into(),
                 cx,
             );
         }
+        let (mut dirty, clean): (Vec<Tab>, Vec<Tab>) = tabs
+            .into_iter()
+            .partition(|tab| self.would_lose_on_close(*tab, cx));
         if dirty.is_empty() {
             self.close_or_ask_to_save(clean, window, cx);
             return;

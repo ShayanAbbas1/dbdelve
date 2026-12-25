@@ -240,6 +240,8 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   Menu hints use `ui::chord_hint` for the full configured chord. Close
   Others, Close Left and Close Right start unbound. Assigned shortcuts
   target the focused tab using the same strip order as a right click.
+  Group closes keep running queries open. If activation would resume a
+  parked batch, the menu asks for an explicit connection switch first.
   Next Tab and Previous Tab walk the whole strip
   and bring a connection forward when they step onto its chip. A coloured
   connection's chips carry its colour only while `color_titlebar` is on: every

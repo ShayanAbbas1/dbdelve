@@ -602,7 +602,8 @@ gpui-pre-windows = { path = "vendor/gpui-pre-windows" }
 # `Hover`, so a user who asked the system to always show scrollbars gets a bar
 # at rest rather than only under the pointer. Its Linux window frame takes the
 # app's border colour instead of a hard-coded pair of greys. The JSON highlight
-# query gives object keys and literals distinct roles. Every change is marked
+# query gives object keys and literals distinct roles. Custom popup rows can
+# supply accessible names until upstream exposes this. Every change is marked
 # `dbdelve patch`; re-apply them on a gpui-component bump.
 gpui-component = { path = "vendor/gpui-component" }
 
