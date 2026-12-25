@@ -1605,6 +1605,8 @@ pub(crate) struct InsertForm {
     pub(crate) schema: String,
     pub(crate) table: String,
     pub(crate) fields: Vec<InsertField>,
+    /// The field with the keyboard, as the last frame found it.
+    pub(crate) typing: Option<usize>,
 }
 
 pub(crate) struct InsertField {
@@ -1621,6 +1623,8 @@ pub(crate) struct InsertField {
     /// `Engine::new_row_sends_empty`: whether an emptied field is `''` or left
     /// out.
     pub(crate) sends_empty: bool,
+    /// The values offered under the field, where the column has any.
+    pub(crate) choices: Option<crate::choices::Choices>,
 }
 
 /// A catalog a database switch kept, with the configuration the switch
@@ -6292,6 +6296,7 @@ mod tests {
             schema: "public".into(),
             table: "t".into(),
             fields: Vec::new(),
+            typing: None,
         }
     }
 

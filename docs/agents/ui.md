@@ -125,6 +125,55 @@ sizes step return before sending `sizes()`, and turning it on again reads every
 connected profile and loaded database (`sidebar::shown_size` decides the slot;
 the agent's own catalog read is not part of it). A relation category header (Tables, Partitioned Tables, Materialized Views) shows the total of its direct rows' known sizes; it follows the filter, is computed in the model (`total_size` in `explorer.rs`) and is hidden by the same `shown_size` gate.
 
+### A column's values under an input
+
+On an object tab, an enum column's values are offered under every input that
+edits one: the grid's cell, the row panel's field and the New row form's
+(`choices.rs`, one list behind all three, so they cannot disagree about what is
+offered or what Enter takes). A query tab offers none, since the values come
+from the relation's structure, which only an object tab loads. The input
+stays the value and the list only helps fill it in:
+typing narrows it through the one fuzzy matcher, `up` and `down` move along it
+while it shows, and Enter (or Tab in the grid) takes the highlighted entry. With
+nothing highlighted the typed text is written, so a value the list does not
+know still goes to the server, which decides. So the highlight has to be what
+the text asks for: text that spells a value highlights that value, and
+otherwise the best match that has a word starting with it (`prog` finds
+`in_progress`). A looser match is listed for the arrows or a click and not
+highlighted, or `ay` and Enter would write `happy`. A cleared input highlights
+nothing, and the text is matched as `Query::literal`, since read as fzf's
+syntax `!x` would highlight whatever has no `x` in it. A space is part of the
+value too: ` nul` never finds `NULL`, nor `ha ` the value `happy`, and a row
+draws each space at either end of its value as a muted dot, or `ready` and
+`ready ` would look the same. `NULL` and
+`DEFAULT` come last, below every value typing matches unless typed in full, and
+are found by their start alone: matched as the values are, `ul` would highlight
+`NULL` and Enter write it in the text's place. They are offered only where the
+cell's own menu offers them (in the form, where the column is nullable or has a
+default: `DEFAULT` there leaves the column out of the `INSERT`, which needs no
+`Engine::assigns_default`), and stage the way their actions and chips do,
+through the same gates. An enum's empty value is not listed; Set Empty
+writes it. Nor is one with a line break, which a single-line input drops.
+The values come with the structure, which can land after the rows, so an input
+already open asks for its list until it has one, and gets it narrowed to what
+was typed.
+
+It is our own card rather than the library's `Combobox` or `Select`, whose open
+state is private: a cell's input opens by key, and nothing outside those widgets
+can open their list. An entry is taken on mouse down with the default prevented,
+so the input keeps the keyboard and no blur commits the half-typed text first.
+`escape` puts the list away alone on all three, and the next one is the
+edit's or the form's. In the form and the panel it is Dismiss's, which is
+unscoped and would otherwise close the form under the list
+(`Workspace::close_field_choices`); in the cell it is the input's own. The
+rows are a `uniform_list`, so only those in view are built: an enum can hold
+thousands of values, and a frame is drawn for every key.
+The form and the panel read which field has the keyboard once a frame, as
+`typing`, rather than from the input's focus events: gpui raises those only in
+an active window (`Window::draw` empties the paths of a `WindowFocusEvent`
+otherwise), and the test platform's window is not one until a test activates
+it.
+
 ## The Users and roles tab
 
 `users_view.rs` draws it and only asks: what a row or a button wants goes back as a `UsersEvent`, and `workspace/users.rs` does it through the review and `sql::is_generated_role_change`. The list has its own key context, `UsersList` (the list's focus handle, taken when the tab comes to the front and by a click on a row), so a form's field or a dialog keeps its arrows. `users_list_previous`, `_next`, `_first` and `_last` (Up, Down, Home, End, rebindable in Settings) move the pick as a click does, with a fresh `Select` so the reach is read, and scroll the row into view. Up and Down wrap, as the palette's do. No list in the app binds PageUp or PageDown, so these do not.

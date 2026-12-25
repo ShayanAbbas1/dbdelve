@@ -530,7 +530,7 @@ impl Workspace {
         }) {
             self.drop_row_inputs(window, cx);
         }
-        self.row_panel.typing = None;
+        let was_typing = self.row_panel.typing.take();
         let Some((results, row, profile, tab)) = target else {
             return;
         };
@@ -620,6 +620,11 @@ impl Workspace {
                         field
                             .input
                             .update(cx, |input, cx| input.set_value(seed.clone(), window, cx));
+                        // Refilled and not typed: narrowed to it, the list
+                        // would be that one value.
+                        if let Some(choices) = &mut field.choices {
+                            choices.open(seed.clone());
+                        }
                     }
                     field.seed = seed;
                     field.binary = binary;
@@ -645,6 +650,7 @@ impl Workspace {
                         input,
                         seed,
                         binary,
+                        choices: None,
                     });
                 }
             }
@@ -654,6 +660,30 @@ impl Workspace {
                 .as_ref()
                 .is_some_and(|field| field.input.focus_handle(cx).is_focused(window))
         });
+        // The list under the field being typed in opens as the field is
+        // entered and follows its text from there. Asked again while there is
+        // none, since the structure that names the values can land late.
+        if let Some(col) = self.row_panel.typing
+            && let Some(field) = inputs.fields.get_mut(col).and_then(Option::as_mut)
+        {
+            let text = field.input.read(cx).value();
+            match &mut field.choices {
+                Some(choices) if was_typing == Some(col) => choices.narrow(&text),
+                choices => {
+                    // Landed late, under text already typed: opened on what
+                    // the field held before that, and narrowed to the text.
+                    let seed = if was_typing == Some(col) {
+                        field.seed.clone()
+                    } else {
+                        text.clone()
+                    };
+                    *choices = results.read(cx).delegate().choices_for(col, seed);
+                    if let Some(choices) = choices {
+                        choices.narrow(&text);
+                    }
+                }
+            }
+        }
         if std::mem::take(&mut self.row_panel.focus_input) {
             let active = results
                 .read(cx)
@@ -1689,8 +1719,16 @@ impl Workspace {
         if self.close_import(cx) {
             return;
         }
+        if self.close_apply_review(cx) {
+            return;
+        }
+        // Ahead of the row and the form the list's field is part of, either of
+        // which would go with everything typed into it.
+        if self.close_field_choices(cx) {
+            return;
+        }
         // A Row view's dirty row is put back before the key is handed on.
-        if self.close_apply_review(cx) || self.revert_active_row(window, cx) {
+        if self.revert_active_row(window, cx) {
             return;
         }
         if self.close_role_form(cx) {

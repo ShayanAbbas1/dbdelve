@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::actions::StepPastEdge;
+use crate::choices::{Choice, Choices};
 use crate::db::{StepKind, VerifiedStep};
 use crate::result_grid::{DraftRow, RowDeletes};
 use crate::session::{
@@ -82,7 +83,7 @@ impl Workspace {
             }
             return;
         }
-        let (schema, table, columns) = match active {
+        let (schema, table, columns, offered) = match active {
             Tab::Object(id) => {
                 let Some(tab) = profile.session.objects.iter().find(|tab| tab.id == id) else {
                     return;
@@ -127,16 +128,32 @@ impl Workspace {
                     .filter(|column| !engine.new_row_omits(&column.name))
                     .map(|column| (column.name.clone(), column.data_type.clone()))
                     .collect();
-                (tab.schema.clone(), tab.name.clone(), columns)
+                let offered = structure
+                    .columns
+                    .iter()
+                    .filter_map(|column| {
+                        let values: Vec<gpui::SharedString> =
+                            column.choices.iter().cloned().map(Into::into).collect();
+                        // `DEFAULT` here leaves the column out of the `INSERT`,
+                        // which every engine takes: `Engine::assigns_default`
+                        // is about an `UPDATE`, and is not asked.
+                        let default = column.default.is_some();
+                        let choices = Choices::new(&values, column.nullable, default, "".into())?;
+                        Some((column.name.clone(), choices))
+                    })
+                    .collect();
+                (tab.schema.clone(), tab.name.clone(), columns, offered)
             }
             // The grid's own columns, where its rows are written back to: one
             // table, which is never so for a join or a computed result.
             Tab::Query(_) => {
-                let Some(target) = profile.session.query_insert_target(self.target(), cx) else {
+                let Some((schema, table, columns)) =
+                    profile.session.query_insert_target(self.target(), cx)
+                else {
                     self.note("These rows take no new row.".into(), cx);
                     return;
                 };
-                target
+                (schema, table, columns, Vec::new())
             }
         };
         if self.refuses_in_transaction(cx) {
@@ -164,6 +181,10 @@ impl Workspace {
                 },
             )
             .detach();
+            let choices = offered
+                .iter()
+                .find(|(name, _)| *name == column)
+                .map(|(_, choices): &(String, Choices)| choices.clone());
             fields.push(InsertField {
                 column,
                 data_type,
@@ -171,6 +192,7 @@ impl Workspace {
                 nulled: false,
                 touched: false,
                 sends_empty,
+                choices,
             });
         }
 
@@ -180,6 +202,7 @@ impl Workspace {
                 schema,
                 table,
                 fields,
+                typing: None,
             });
             profile.session.reveal_results(active);
         }
@@ -221,6 +244,132 @@ impl Workspace {
         });
     }
 
+    /// `escape` in a field of the New row form or the row panel: put its list
+    /// away. `false` where none shows.
+    pub(crate) fn close_field_choices(&mut self, cx: &mut Context<Self>) -> bool {
+        let inserting = self
+            .profile()
+            .and_then(|profile| profile.session.insert_form.as_ref()?.typing);
+        let closed = if let Some(index) = inserting
+            && let Some((choices, input)) = self.shown_insert_choices(index, cx)
+        {
+            choices.close(input.read(cx).value());
+            true
+        } else if let Some(col) = self.row_panel.typing
+            && let Some((choices, input)) = self.shown_row_choices(col, cx)
+        {
+            choices.close(input.read(cx).value());
+            true
+        } else {
+            false
+        };
+        if closed {
+            cx.notify();
+        }
+        closed
+    }
+
+    /// Note which field of the New row form has the keyboard and narrow its
+    /// list to what it holds, from render for the window focus is read from. A
+    /// field's list shows while it does, so it opens as the field is entered
+    /// and goes as it is left. Read here rather than from the input's focus
+    /// events, which gpui raises only in an active window, and a test's is
+    /// not one until the test activates it.
+    pub(crate) fn sync_insert_choices(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(form) = self
+            .profile_mut()
+            .and_then(|profile| profile.session.insert_form.as_mut())
+        else {
+            return;
+        };
+        let typing = form
+            .fields
+            .iter()
+            .position(|field| field.input.focus_handle(cx).is_focused(window));
+        let entered = typing != form.typing;
+        form.typing = typing;
+        if let Some(field) = typing.and_then(|index| form.fields.get_mut(index))
+            && let Some(choices) = &mut field.choices
+        {
+            let text = field.input.read(cx).value();
+            if entered {
+                choices.open(text);
+            } else {
+                choices.narrow(&text);
+            }
+        }
+    }
+
+    /// `up` and `down` in field `index`: along its list while one shows.
+    /// `false` where none does, and the keystroke is the input's.
+    pub(crate) fn step_insert_choice(
+        &mut self,
+        index: usize,
+        by: isize,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((choices, _)) = self.shown_insert_choices(index, cx) else {
+            return false;
+        };
+        choices.step(by);
+        cx.notify();
+        true
+    }
+
+    /// The list under field `index`, while it shows, and the field's input.
+    /// Narrowed here too: a key can arrive before the frame that follows what
+    /// was typed ahead of it.
+    fn shown_insert_choices(
+        &mut self,
+        index: usize,
+        cx: &App,
+    ) -> Option<(&mut Choices, Entity<InputState>)> {
+        let form = self.profile_mut()?.session.insert_form.as_mut()?;
+        if form.typing != Some(index) {
+            return None;
+        }
+        let field = form.fields.get_mut(index)?;
+        let choices = field.choices.as_mut()?;
+        choices.narrow(&field.input.read(cx).value());
+        choices.is_shown().then(|| (choices, field.input.clone()))
+    }
+
+    /// Enter in field `index`, or a click on the `nth` entry of its list: the
+    /// highlighted value goes into the field, and `NULL` and `DEFAULT` do
+    /// what their chips do. `false` where no list shows, and Enter is the
+    /// input's.
+    pub(crate) fn pick_insert_choice(
+        &mut self,
+        index: usize,
+        nth: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((choices, input)) = self.shown_insert_choices(index, cx) else {
+            return false;
+        };
+        if let Some(nth) = nth {
+            choices.highlight(nth);
+        }
+        match choices.picked().cloned() {
+            Some(Choice::Value(value)) => {
+                self.set_insert_input(index, value, window, cx);
+                // Set from code, the input raises no change event to do this.
+                self.touch_insert_field(index, window, cx);
+            }
+            Some(Choice::Null) => {
+                self.set_insert_state(index, true, false, window, cx);
+                self.set_insert_input(index, "".into(), window, cx);
+            }
+            Some(Choice::Default) => self.default_insert_field(index, window, cx),
+            None => {
+                choices.close(input.read(cx).value());
+                cx.notify();
+            }
+        }
+        true
+    }
+
     /// Typing is the latest word, so it turns a NULL off.
     pub(crate) fn touch_insert_field(
         &mut self,
@@ -248,7 +397,7 @@ impl Workspace {
             self.default_insert_field(index, window, cx);
         } else {
             self.set_insert_state(index, true, false, window, cx);
-            self.clear_insert_input(index, window, cx);
+            self.set_insert_input(index, "".into(), window, cx);
         }
     }
 
@@ -261,7 +410,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.set_insert_state(index, false, false, window, cx);
-        self.clear_insert_input(index, window, cx);
+        self.set_insert_input(index, "".into(), window, cx);
     }
 
     fn set_insert_state(
@@ -287,15 +436,25 @@ impl Workspace {
         }
     }
 
-    fn clear_insert_input(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+    /// Put `text` in the field for the user, which also puts its list away.
+    fn set_insert_input(
+        &mut self,
+        index: usize,
+        text: gpui::SharedString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(form) = self
-            .profile()
-            .and_then(|profile| profile.session.insert_form.as_ref())
-            && let Some(field) = form.fields.get(index)
+            .profile_mut()
+            .and_then(|profile| profile.session.insert_form.as_mut())
+            && let Some(field) = form.fields.get_mut(index)
         {
+            if let Some(choices) = &mut field.choices {
+                choices.close(text.clone());
+            }
             field
                 .input
-                .update(cx, |input, cx| input.set_value("", window, cx));
+                .update(cx, |input, cx| input.set_value(text, window, cx));
         }
     }
 
@@ -1309,6 +1468,109 @@ impl Workspace {
         staged
     }
 
+    /// The list under row panel field `col`, while it shows, and the field's
+    /// input. Narrowed as `shown_insert_choices` does, for its reason.
+    fn shown_row_choices(
+        &mut self,
+        col: usize,
+        cx: &App,
+    ) -> Option<(&mut Choices, Entity<gpui_component::input::TextareaState>)> {
+        if self.row_panel.typing != Some(col) {
+            return None;
+        }
+        let inputs = self.row_panel.inputs.as_mut()?;
+        let field = inputs.fields.get_mut(col)?.as_mut()?;
+        let choices = field.choices.as_mut()?;
+        choices.narrow(&field.input.read(cx).value());
+        choices.is_shown().then(|| (choices, field.input.clone()))
+    }
+
+    /// `up` and `down` in row panel field `col`: along its list while one
+    /// shows. `false` where none does, and the keystroke is the field's.
+    pub(crate) fn step_row_choice(
+        &mut self,
+        col: usize,
+        by: isize,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((choices, _)) = self.shown_row_choices(col, cx) else {
+            return false;
+        };
+        choices.step(by);
+        cx.notify();
+        true
+    }
+
+    /// Enter in row panel field `col`, or a click on the `nth` entry of its
+    /// list: a highlighted value goes into the field and is staged as typed
+    /// text is, and `NULL` and `DEFAULT` as their chips stage them. With
+    /// nothing highlighted the field's text is staged. `false` where no list
+    /// shows, and Enter is the field's.
+    pub(crate) fn pick_row_choice(
+        &mut self,
+        row: usize,
+        col: usize,
+        nth: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((choices, input)) = self.shown_row_choices(col, cx) else {
+            return false;
+        };
+        if let Some(nth) = nth {
+            choices.highlight(nth);
+        }
+        let text = match choices.picked().cloned() {
+            Some(Choice::Null) => {
+                self.stage_row_keyword(row, col, NewValue::Null, window, cx);
+                return true;
+            }
+            Some(Choice::Default) => {
+                self.stage_row_keyword(row, col, NewValue::Default, window, cx);
+                return true;
+            }
+            Some(Choice::Value(value)) => value,
+            None => input.read(cx).value(),
+        };
+        choices.close(text.clone());
+        input.update(cx, |input, cx| {
+            if input.value() != text {
+                input.set_value(text, window, cx);
+            }
+        });
+        self.commit_row_input(&input, cx);
+        cx.notify();
+        true
+    }
+
+    /// Stage `NULL` or `DEFAULT` picked from a field's list. The text typed to
+    /// find it goes first: a prompt raised by the staging takes the keyboard,
+    /// and the blur would stage that text as a value in the keyword's place.
+    fn stage_row_keyword(
+        &mut self,
+        row: usize,
+        col: usize,
+        keyword: NewValue,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(field) = self
+            .row_panel
+            .inputs
+            .as_mut()
+            .and_then(|inputs| inputs.fields.get_mut(col)?.as_mut())
+        {
+            let seed = field.seed.clone();
+            if let Some(choices) = &mut field.choices {
+                choices.close(seed.clone());
+            }
+            field
+                .input
+                .update(cx, |input, cx| input.set_value(seed, window, cx));
+        }
+        self.stage_row_field(row, col, keyword, window, cx);
+    }
+
     /// A row panel chip. The input beside it is refilled even while it has
     /// the keyboard -- a button does not take focus -- since otherwise its
     /// old text would be staged back over the chip's value on the next blur.
@@ -1342,6 +1604,9 @@ impl Workspace {
             field
                 .input
                 .update(cx, |input, cx| input.set_value(seed.clone(), window, cx));
+            if let Some(choices) = &mut field.choices {
+                choices.close(seed.clone());
+            }
             field.seed = seed;
         }
         true

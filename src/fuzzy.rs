@@ -7,13 +7,14 @@
 //! nucleo's fzf scoring: a subsequence match, with bonuses for word starts,
 //! runs of consecutive characters and the start of the text, and penalties for
 //! gaps. Space-separated words must each match, in any order, and fzf's
-//! `^prefix`, `suffix$`, `'exact` and `!not` atoms work as they do there.
+//! `^prefix`, `suffix$`, `'exact` and `!not` atoms work as they do there. Only
+//! [`Query::literal`], for a value being typed, reads neither.
 
 use std::{cmp::Reverse, ops::Range};
 
 use nucleo_matcher::{
     Config, Matcher, Utf32Str,
-    pattern::{CaseMatching, Normalization, Pattern},
+    pattern::{Atom, AtomKind, CaseMatching, Normalization, Pattern},
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -27,6 +28,25 @@ impl Query {
     pub fn new(text: &str) -> Self {
         Self {
             pattern: Pattern::parse(text, CaseMatching::Ignore, Normalization::Smart),
+            empty: text.trim().is_empty(),
+        }
+    }
+
+    /// `text` matched as it stands: fzf's atoms are only the characters they
+    /// are written with, for a box whose text is a value rather than a search.
+    /// One atom, since `Pattern::new` splits at spaces and drops them, and a
+    /// space is a character of the value like any other.
+    pub fn literal(text: &str) -> Self {
+        let mut pattern = Pattern::default();
+        pattern.atoms.push(Atom::new(
+            text,
+            CaseMatching::Ignore,
+            Normalization::Smart,
+            AtomKind::Fuzzy,
+            false,
+        ));
+        Self {
+            pattern,
             empty: text.trim().is_empty(),
         }
     }
