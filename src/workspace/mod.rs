@@ -19,6 +19,7 @@ mod exports;
 use exports::{ExportFormatMenu, ExportMenu, export_label};
 use transactions::Leaving;
 pub(crate) use transactions::answer_quit_from_app;
+mod comparison;
 mod files;
 mod filter_picker;
 mod filters;
@@ -55,6 +56,7 @@ pub(crate) const THEME_RECHECK: std::time::Duration = std::time::Duration::from_
 use crate::export::{Delimited, ExportFormat, InsertTarget, LineEnd, Quoting};
 use gpui_component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
 
+pub(crate) use comparison::{Comparison, render_comparison};
 pub(crate) use diagrams::{SideRead, drawn_in_diagrams};
 pub(crate) use exports::{CsvOptionsDialog, SchemaExportDialog};
 pub(crate) use import_dialog::PreviewGrid;
@@ -2150,6 +2152,7 @@ impl Render for Workspace {
         self.sync_row_panel_maps(cx);
         self.sync_insert_choices(window, cx);
         self.sync_result_map(cx);
+        self.sync_comparison(window, cx);
         self.sync_import_sql(window, cx);
         // Where a query tab that reached the front without `activate_tab` gets
         // its snapshot read. `session.active` is written in three places --
@@ -2204,6 +2207,8 @@ impl Render for Workspace {
             let session = &profile.session;
             let view_unmounted = (session.view_focus.contains_focused(window, cx)
                 && !session.offers_result_views(cx))
+                || (session.comparison_focus.contains_focused(window, cx)
+                    && session.shown_view(cx) != ResultView::Compare)
                 || (session
                     .json_results()
                     .is_some_and(|json| json.pane.contains_focused(window, cx))
@@ -2321,7 +2326,7 @@ impl Render for Workspace {
                 Focus::KeyTree(handle)
                 | Focus::Diagram(handle)
                 | Focus::Users(handle)
-                | Focus::Map(handle),
+                | Focus::ViewSwitch(handle),
             ) => handle.focus(window, cx),
             Some(Focus::Window) => self.focus.focus(window, cx),
             None => {}

@@ -5585,22 +5585,23 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
     if session.offers_result_views(cx) {
         let shown = session.shown_view(cx);
         for view in ResultView::ALL {
-            let Some(binding) = view.binding().filter(|_| session.offers(view, cx)) else {
+            if view == ResultView::Table || !session.offers(view, cx) {
                 continue;
-            };
+            }
             let to = match shown == view {
                 true => ResultView::Table,
                 false => view,
             };
-            items.push(bound(
-                command(
-                    &format!("Show results {}", to.phrase()),
-                    to.icon(),
-                    Command::ShowResults(to),
-                    WINDOW,
-                ),
-                binding,
-            ));
+            let item = command(
+                &format!("Show results {}", to.phrase()),
+                to.icon(),
+                Command::ShowResults(to),
+                WINDOW,
+            );
+            items.push(match view.binding() {
+                Some(binding) => bound(item, binding),
+                None => item,
+            });
         }
     }
     if matches!(session.active, Tab::Query(_)) {

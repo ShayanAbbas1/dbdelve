@@ -289,7 +289,12 @@ impl Workspace {
         }
         if !session.offers(view, cx) {
             self.note(
-                "The result has no geometry or geography column to map.".into(),
+                if view == ResultView::Compare {
+                    "Comparison is available on query tabs."
+                } else {
+                    "The result has no geometry or geography column to map."
+                }
+                .into(),
                 cx,
             );
             return;
@@ -326,7 +331,7 @@ impl Workspace {
                 .editor
                 .focus_handle(cx)
                 .focus(window, cx),
-            ResultView::Map => view_focus.focus(window, cx),
+            ResultView::Map | ResultView::Compare => view_focus.focus(window, cx),
         }
         session.editor_needs_focus = false;
         if view != ResultView::Table
@@ -1835,6 +1840,7 @@ impl Workspace {
             .active_results()
             .is_some_and(|grid| grid.focus_handle(cx).contains_focused(window, cx))
             || session.view_focus.contains_focused(window, cx)
+            || session.comparison_focus.contains_focused(window, cx)
             || session.active_object().is_some_and(|tab| match &tab.body {
                 ObjectBody::Relation {
                     key_tree,
@@ -1859,7 +1865,7 @@ impl Workspace {
             Focus::KeyTree(handle)
             | Focus::Diagram(handle)
             | Focus::Users(handle)
-            | Focus::Map(handle) => handle.focus(window, cx),
+            | Focus::ViewSwitch(handle) => handle.focus(window, cx),
             Focus::Buffer(editor) | Focus::Json(editor) => {
                 editor.focus_handle(cx).focus(window, cx)
             }
@@ -1878,7 +1884,7 @@ impl Workspace {
             Some(Focus::Grid(grid)) => grid.update(cx, |table, cx| {
                 result_grid::take_keyboard(table, window, cx)
             }),
-            Some(Focus::KeyTree(handle) | Focus::Map(handle)) => handle.focus(window, cx),
+            Some(Focus::KeyTree(handle) | Focus::ViewSwitch(handle)) => handle.focus(window, cx),
             _ => {
                 self.refocus_front();
                 return;

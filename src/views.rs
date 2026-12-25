@@ -1458,7 +1458,7 @@ impl RenderOnce for FilterValue {
 }
 
 /// One line of controls, at the height every other control strip is.
-fn control_row() -> gpui::Div {
+pub(crate) fn control_row() -> gpui::Div {
     div()
         .w_full()
         .h(px(layout::chrome(layout::TAB_HEIGHT)))
@@ -1879,6 +1879,10 @@ fn render_results(
     };
     let pane = div().flex_1().min_h_0();
     let pane = match json {
+        None if shown == ResultView::Compare => {
+            let current = results.read(cx).delegate().shared_result();
+            pane.child(crate::workspace::render_comparison(session, current, t, cx))
+        }
         Some((focus, json)) => pane.track_focus(&focus).child(json),
         None => pane.child(render_result_body(
             engine,
@@ -1911,7 +1915,7 @@ fn render_results(
         .into_any_element()
 }
 
-/// The Table / JSON / Map switch for the result in front, on the bar above
+/// The view switch for the result in front, on the bar above
 /// the pane rather than over the rows, which it pushed down as it appeared.
 /// The map takes no keys, so the switch holds the keyboard for it, with the
 /// map's own controls beside it.

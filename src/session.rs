@@ -1326,6 +1326,9 @@ pub(crate) struct Session {
     /// The view switch can hold focus before the JSON editor has ever opened,
     /// and the Map view holds it while the map, which takes no keys, is shown.
     pub(crate) view_focus: gpui::FocusHandle,
+    /// Includes the key picker and read-only grid even if a rerun replaces
+    /// the grid before the next frame can restore the editor's focus.
+    pub(crate) comparison_focus: gpui::FocusHandle,
     /// Every query file this profile has, open in a tab or not: what the
     /// sidebar's Files group and the palette list.
     pub(crate) saved_queries: Vec<String>,
@@ -1993,6 +1996,7 @@ impl Session {
             explorer_category_sizes: Arc::new(HashMap::new()),
             editor_needs_focus: true,
             view_focus: cx.focus_handle(),
+            comparison_focus: cx.focus_handle(),
             saved_queries,
             query_directory,
             history: store::history(&id),
@@ -2396,7 +2400,7 @@ impl Session {
         self.result_views()?.json.as_ref()
     }
 
-    /// Whether the result pane offers its Table / JSON / Map switch at all.
+    /// Whether the result pane offers its view switch at all.
     pub(crate) fn offers_result_views(&self, cx: &App) -> bool {
         // The tree is its own view of the same keys, drawn with its own
         // Flat/Tree switch; a Table/JSON bar over it would offer to change a
@@ -2419,10 +2423,10 @@ impl Session {
             .is_some_and(|results| results.read(cx).delegate().has_json_rows())
     }
 
-    /// Whether `view` is one the switch offers for the result in front: Map
-    /// only where a column holds geometry or geography.
+    /// Compare belongs to query tabs. Map needs geometry or geography.
     pub(crate) fn offers(&self, view: ResultView, cx: &App) -> bool {
         self.offers_result_views(cx)
+            && (view != ResultView::Compare || self.active_query_tab().is_some())
             && (view != ResultView::Map
                 || self.active_results().is_some_and(|results| {
                     results
@@ -2434,9 +2438,8 @@ impl Session {
                 }))
     }
 
-    /// Why `view` cannot be opened now, or `None` when it can. Both JSON and
-    /// the map show the rows as fetched, so neither opens over an edit. The
-    /// row panel's Edit alone is no edit: opening either view leaves it
+    /// Why `view` cannot be opened now, or `None` when it can. Only Table can show edits. The
+    /// row panel's Edit alone is no edit: opening another view leaves it
     /// (`Workspace::set_result_view`).
     pub(crate) fn view_blocked(&self, view: ResultView, cx: &App) -> Option<String> {
         let grid = self.active_results()?.read(cx).delegate();
@@ -2467,13 +2470,14 @@ impl Session {
     }
 
     /// What holds the keyboard for the result in front while it is shown
-    /// other than as a table: the JSON editor, or for the map, which takes
-    /// no keys, the switch over it.
+    /// other than as a table: the JSON editor or the switch above the pane.
     pub(crate) fn view_focus_target(&self, cx: &App) -> Option<Focus> {
         match self.shown_view(cx) {
             ResultView::Table => None,
             ResultView::Json => Some(Focus::Json(self.json_results()?.editor.clone())),
-            ResultView::Map => Some(Focus::Map(self.view_focus.clone())),
+            ResultView::Compare | ResultView::Map => {
+                Some(Focus::ViewSwitch(self.view_focus.clone()))
+            }
         }
     }
 
@@ -2942,9 +2946,8 @@ pub(crate) struct AutoCommitPrompt {
 pub(crate) enum Focus {
     Buffer(Entity<EditorState>),
     Json(Entity<EditorState>),
-    /// The Map view's pane: the map takes no keys, so the pane holds the
-    /// keyboard for the bindings that leave it.
-    Map(gpui::FocusHandle),
+    /// The switch holds the keyboard for views without an editor.
+    ViewSwitch(gpui::FocusHandle),
     Grid(Entity<TableState<ResultGrid>>),
     /// The key tree of a relation whose view is grouped: the grid is not
     /// mounted there, so the tree holds the keyboard itself.
@@ -2968,11 +2971,12 @@ pub(crate) enum ResultView {
     Json,
     /// Every row's value of one spatial column, on one map.
     Map,
+    Compare,
 }
 
 impl ResultView {
     /// In the switch's order.
-    pub(crate) const ALL: [Self; 3] = [Self::Table, Self::Json, Self::Map];
+    pub(crate) const ALL: [Self; 4] = [Self::Table, Self::Json, Self::Map, Self::Compare];
 
     /// The switch's word for it, which also names its debug selector.
     pub(crate) fn label(self) -> &'static str {
@@ -2980,6 +2984,7 @@ impl ResultView {
             Self::Table => "Table",
             Self::Json => "JSON",
             Self::Map => "Map",
+            Self::Compare => "Compare",
         }
     }
 
@@ -2988,6 +2993,7 @@ impl ResultView {
             Self::Table => crate::icons::icon::TABLE,
             Self::Json => crate::icons::icon::QUERIES_MONGO,
             Self::Map => crate::icons::icon::MAP,
+            Self::Compare => crate::icons::icon::PIN,
         }
     }
 
@@ -2995,7 +3001,7 @@ impl ResultView {
     /// table, the view every chord flips back to, has none of its own.
     pub(crate) fn binding(self) -> Option<&'static str> {
         match self {
-            Self::Table => None,
+            Self::Table | Self::Compare => None,
             Self::Json => Some("toggle_json_results"),
             Self::Map => Some("toggle_map_results"),
         }
@@ -3008,6 +3014,7 @@ impl ResultView {
             Self::Table => "as a table",
             Self::Json => "as JSON",
             Self::Map => "on a map",
+            Self::Compare => "in comparison view",
         }
     }
 
@@ -3018,13 +3025,14 @@ impl ResultView {
 }
 
 /// The result pane's views of one open tab: which one is shown, and what
-/// the JSON and Map views keep once opened. Not persisted, like the rest of
+/// the other views keep once opened. Not persisted, like the rest of
 /// an open tab's panes.
 #[derive(Default)]
 pub(crate) struct ResultViews {
     pub(crate) shown: ResultView,
     pub(crate) json: Option<crate::views::JsonResults>,
     pub(crate) map: Option<crate::workspace::ResultMap>,
+    pub(crate) comparison: Option<Box<crate::workspace::Comparison>>,
 }
 
 /// How much of a server's roles is known, read on a side connection.
