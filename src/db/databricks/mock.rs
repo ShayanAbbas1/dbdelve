@@ -17,12 +17,13 @@ impl Warehouse {
         let pending = cancel.clone();
         let thread = std::thread::spawn(move || {
             let mut cancelled = false;
+            let mut name = "Ada";
             for stream in listener.incoming() {
                 let mut stream = stream.unwrap();
                 stream
                     .set_read_timeout(Some(Duration::from_secs(5)))
                     .unwrap();
-                let Some(body) = answer(&mut stream, &pending, &mut cancelled) else {
+                let Some(body) = answer(&mut stream, &pending, &mut cancelled, &mut name) else {
                     break;
                 };
                 let text = body.to_string();
@@ -76,7 +77,12 @@ fn result(names: &[&str], rows: Value) -> Value {
         "result":{"chunk_index":0,"row_offset":0,"data_array":rows}})
 }
 
-fn answer(stream: &mut TcpStream, pending: &CancelToken, cancelled: &mut bool) -> Option<Value> {
+fn answer(
+    stream: &mut TcpStream,
+    pending: &CancelToken,
+    cancelled: &mut bool,
+    name: &mut &'static str,
+) -> Option<Value> {
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     if reader.read_line(&mut line).unwrap() == 0 {
@@ -128,7 +134,7 @@ fn answer(stream: &mut TcpStream, pending: &CancelToken, cancelled: &mut bool) -
             Some(reply)
         }
         ("GET", "/page") => {
-            let mut reply = result(&["id", "name"], json!([["1", "Ada"]]));
+            let mut reply = result(&["id", "name"], json!([["1", *name]]));
             reply["statement_id"] = json!("page");
             reply["manifest"]["schema"]["columns"][0]["type_text"] = json!("BIGINT");
             reply["manifest"]["total_row_count"] = json!(2);
@@ -153,6 +159,39 @@ fn answer(stream: &mut TcpStream, pending: &CancelToken, cancelled: &mut bool) -
                 }
                 "INSERT INTO `main`.`people` (`id`, `name`) VALUES ('5', 'lost')" => {
                     json!({"statement_id":"unknown","status":{}})
+                }
+                _ if sql.contains("information_schema.column_masks") => {
+                    assert!(sql.contains("information_schema.row_filters"));
+                    assert_eq!(body["parameters"][0]["value"], "main");
+                    assert_eq!(body["parameters"][1]["value"], "people");
+                    result(
+                        &[
+                            "column_name",
+                            "full_data_type",
+                            "is_generated",
+                            "is_identity",
+                        ],
+                        json!([["id", "BIGINT", "NO", "NO"], ["name", "STRING", "NO", "NO"]]),
+                    )
+                }
+                "UPDATE `main`.`people` SET `name` = 'Grace' WHERE `id` = '1' AND `name` = 'Ada' AND (SELECT COUNT(*) FROM `main`.`people` WHERE `id` = '1' AND `name` = 'Ada') = 1" =>
+                {
+                    assert!(body.get("schema").is_none());
+                    let count = if *name == "Ada" { "1" } else { "0" };
+                    *name = "Grace";
+                    result(&["num_affected_rows"], json!([[count]]))
+                }
+                _ if sql.starts_with("DELETE FROM") => {
+                    if sql.contains("'lost'") {
+                        json!({"statement_id":"unknown","status":{}})
+                    } else if sql.contains("'missing'") {
+                        result(&["another_count"], json!([["1"]]))
+                    } else {
+                        result(&["num_affected_rows"], json!([["0"]]))
+                    }
+                }
+                _ if sql.starts_with("UPDATE") && sql.contains("people") => {
+                    panic!("unexpected update {sql}")
                 }
                 _ if sql.starts_with("INSERT") => panic!("unexpected import {sql}"),
                 _ if sql.contains(":schema_0") => {

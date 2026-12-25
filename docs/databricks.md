@@ -23,7 +23,7 @@ and permission to read the tables you want to browse. DBDelve lists the
 tables and views visible through the catalog's information schema.
 
 You can page, sort, filter and export results, including CSV and JSON files.
-The grid is read-only. SQL schema export is unavailable. ER diagrams use
+SQL schema export is unavailable. ER diagrams use
 visible Unity Catalog tables and declared keys in the current catalog. These
 constraints are informational. A missing declaration or limited visibility
 can leave a relationship off the diagram.
@@ -36,6 +36,28 @@ transactions do not carry across requests. The API's inline results have
 a 25 MiB limit. Select fewer columns or narrow the query if it exceeds
 that limit. Editing the workspace host or duplicating the connection
 requires a fresh token.
+
+## Editing rows
+
+Open a managed or external Delta table, or select all its columns once
+from one table in the connected catalog. Qualify the schema or choose it
+in the title bar. Read-write or Full mode and permission to modify the
+table are required. You can update cells and delete one row at a time.
+Review the generated SQL before applying it. Use Import Rows to add rows.
+
+DBDelve checks Unity Catalog metadata before enabling edits. It supports
+integer, Boolean, STRING and DATE columns. Joins, computed columns, partial
+projections, views, tables with visible column masks or row filters, and
+unverifiable results stay read-only. The catalog exposes only metadata your
+identity can see.
+
+A declared key does not guarantee uniqueness. Each statement matches every
+original value, including NULLs, and changes a row only if exactly one row
+matches in the same Delta snapshot. This count can scan the table.
+Statements commit independently. If a row changed, disappeared or matches
+more than once, the batch stops and earlier changes remain committed.
+Refresh the table before editing again. If the warehouse did not confirm
+a change, check its query history and the table before retrying.
 
 ## Importing rows
 
@@ -102,4 +124,15 @@ both tables on exit. Check the schema after an interrupted run.
 
 ```sh
 cargo test --locked -- live_databricks_import_and_diagram --ignored
+```
+
+### Optional live grid check
+
+Use the same disposable schema and permissions as the import test.
+This check creates one Delta table, updates and deletes rows, verifies
+duplicate and stale matches leave the data unchanged, and attempts to
+drop the table on exit.
+
+```sh
+cargo test --locked -- live_databricks_grid --ignored
 ```

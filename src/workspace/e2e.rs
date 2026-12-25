@@ -39624,7 +39624,7 @@ fn bring_forward(workspace: &Entity<Workspace>, cx: &mut VisualTestContext, tab:
 }
 
 #[gpui::test]
-fn databricks_mock_opens_a_read_only_table_and_fetches_the_next_chunk(cx: &mut TestAppContext) {
+fn databricks_mock_exports_both_chunks_and_reviews_a_grid_edit(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         crate::IGNORE_ENVIRONMENT.set(true);
         let mock = crate::db::databricks_mock::Warehouse::start();
@@ -39664,8 +39664,11 @@ fn databricks_mock_opens_a_read_only_table_and_fetches_the_next_chunk(cx: &mut T
         });
         let grid = relation_grid(&workspace, cx, id);
         assert_eq!(first_column(&grid, cx), ["1", "2"]);
-        assert_eq!(front_edit_mode(&workspace, cx), None);
-        assert_eq!(drawn(cx, &["edit-mode"]), [false]);
+        assert_eq!(
+            front_edit_mode(&workspace, cx),
+            Some(crate::session::EditMode::Classic)
+        );
+        assert_eq!(drawn(cx, &["edit-mode"]), [true]);
 
         assert!(grid.read_with(cx, |grid, _| grid.delegate().takes_imports()));
 
@@ -39697,10 +39700,35 @@ fn databricks_mock_opens_a_read_only_table_and_fetches_the_next_chunk(cx: &mut T
                 );
             }
         }
-        // The same missing receipt warrants a retry warning only for a write.
         workspace.update(cx, |workspace, cx| {
             workspace.set_mode(crate::sql::Mode::ReadWrite, cx);
         });
+        stage(
+            &grid,
+            cx,
+            0,
+            1,
+            crate::result_grid::NewValue::Value("Grace".into()),
+        );
+        save(&workspace, cx);
+        let sql = front_review_sql(&workspace, cx).expect("the user reviews the guarded edit");
+        assert!(
+            sql.contains("Grace") && sql.contains("Ada") && sql.contains("COUNT(*)"),
+            "{sql}"
+        );
+        workspace.update(cx, |workspace, cx| workspace.run_apply_review(cx));
+        drive_until(cx, |cx| {
+            settle(cx);
+            front_review(&workspace, cx).is_none()
+                && relation_grid(&workspace, cx, id)
+                    .read_with(cx, |grid, _| grid.delegate().cell(0, 1) == Some("Grace"))
+        });
+        assert_eq!(
+            first_column(&relation_grid(&workspace, cx, id), cx),
+            ["1", "2"]
+        );
+
+        // The same missing receipt warrants a retry warning only for a write.
         for (sql, warnings) in [
             ("SELECT * FROM missing_id", 0),
             ("UPDATE missing_id SET n = 2 WHERE id = 1", 1),
