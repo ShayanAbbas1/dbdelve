@@ -566,7 +566,6 @@ pub(crate) struct Workspace {
     /// Handle to the workspace's single window, so queued agent UI actions can
     /// obtain `&mut Window` even when the window is occluded.
     pub(crate) window_handle: gpui::AnyWindowHandle,
-    other_pane_focus: FocusHandle,
     /// Around the sidebar's tree, whose own handle the library keeps to
     /// itself: what tells an `escape` in the tree from one anywhere else.
     pub(crate) explorer_focus: FocusHandle,
@@ -839,7 +838,6 @@ impl Workspace {
             pings: 0,
             focus: cx.focus_handle(),
             window_handle: window.window_handle(),
-            other_pane_focus: cx.focus_handle(),
             explorer_focus: cx.focus_handle(),
             connections: sidebar::ConnectionsSidebar::new(window, cx),
             dialog_focus: cx.focus_handle(),
@@ -1112,23 +1110,6 @@ impl Workspace {
         if workspace.settings.check_for_updates {
             workspace.update_checks = Some(Self::check_for_updates(cx));
         }
-        // Keyboard traversal can reach a mounted grid without a pointer
-        // click. Run must never target the editor across the divider.
-        cx.on_focus_in(
-            &workspace.other_pane_focus,
-            window,
-            |workspace, window, cx| {
-                if let Some(split) = workspace
-                    .profile()
-                    .and_then(|profile| profile.session.split)
-                {
-                    workspace.refocus_front();
-                    workspace.activate_tab(split.other, window, cx);
-                    cx.notify();
-                }
-            },
-        )
-        .detach();
         workspace.theme_reloads = Some(Self::reload_themes(window, cx));
         workspace.refresh_system_color_watch(window, cx);
 
@@ -3211,7 +3192,6 @@ impl Render for Workspace {
                 &self.row_panel,
                 self.plan_copied,
                 &self.tab_strip,
-                &self.other_pane_focus,
                 self.custom_limit.as_ref(),
                 &self.settings.custom_keybindings,
                 content_corners,
@@ -3379,6 +3359,9 @@ impl Render for Workspace {
                     .on_action(cx.listener(Self::close_all_tabs))
                     .on_action(cx.listener(Self::go_to_column))
                     .on_action(cx.listener(Self::toggle_split))
+                    .on_action(cx.listener(Self::split_right))
+                    .on_action(cx.listener(Self::split_down))
+                    .on_action(cx.listener(Self::hide_pane))
                     .on_action(cx.listener(Self::toggle_results))
                     .on_action(cx.listener(Self::toggle_row_panel))
                     .on_action(cx.listener(Self::toggle_json_results))

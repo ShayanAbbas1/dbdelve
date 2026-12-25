@@ -3049,6 +3049,16 @@ impl Workspace {
     }
 
     pub(crate) fn activate_tab(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
+        self.switch_tab(tab, false, window, cx);
+    }
+
+    pub(super) fn switch_tab(
+        &mut self,
+        tab: Tab,
+        hide_current: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // Before anything is written: a Row view's edited row is saved and the
         // tab comes forward once it has landed (`AfterEdits::Activate`). A
         // Draft view is not asked, its draft stays with its tab. A tab just
@@ -3062,12 +3072,11 @@ impl Workspace {
         };
         let front = profile.session.active;
         if front != tab && profile.session.edit_mode(front) == EditMode::Row {
-            let then = if profile
-                .session
-                .split
-                .is_some_and(|split| split.other == tab)
-            {
-                AfterEdits::FocusPane(tab)
+            let then = if profile.session.shows(tab) {
+                AfterEdits::FocusPane {
+                    next: tab,
+                    hide_current,
+                }
             } else {
                 AfterEdits::Activate(tab)
             };
@@ -3076,11 +3085,13 @@ impl Workspace {
             }
         }
         if let Some(profile) = self.profile_mut() {
-            if let Some(split) = &mut profile.session.split
-                && split.other == tab
+            let session = &mut profile.session;
+            if hide_current {
+                session.remove_pane(front);
+            } else if !session.shows(tab)
+                && let Some(pane) = session.split.as_mut().and_then(|tree| tree.pane_mut(front))
             {
-                split.other = profile.session.active;
-                split.active_right = !split.active_right;
+                *pane = Self::tab_pane(tab, window, cx);
             }
             profile.session.active = tab;
             profile.session.clear_prompts();

@@ -1292,7 +1292,6 @@ pub(crate) struct Session {
     pub(crate) objects: Vec<ObjectTab>,
     pub(crate) active: Tab,
     pub(crate) split: Option<TabSplit>,
-    pub(crate) split_size: Entity<ResizableState>,
     /// The order the strip was last left in, by a drag or by a tab opening at
     /// its end. Chips it does not mention -- every tab restored at launch,
     /// until either happens -- follow it, in their default order.
@@ -1978,7 +1977,6 @@ impl Session {
             objects: Vec::new(),
             active: Tab::Query(active),
             split: None,
-            split_size: cx.new(|_| ResizableState::default()),
             tab_order: Vec::new(),
             next_query_id,
             next_object_id: 0,
@@ -2084,12 +2082,7 @@ impl Session {
     /// find both, and a review holds the session's one slot with no tab left
     /// to bring it forward from.
     pub(crate) fn forget(&mut self, tab: Tab) {
-        if self
-            .split
-            .is_some_and(|split| tab == split.other || tab == self.active)
-        {
-            self.split = None;
-        }
+        self.remove_pane(tab);
         forget_tab(&mut self.insert_form, &mut self.apply_review, tab);
     }
 
@@ -2256,9 +2249,28 @@ impl Session {
     /// there and nowhere else.
     pub(crate) fn fallback(&self, closing: Tab) -> Option<Tab> {
         self.split
-            .filter(|_| closing == self.active)
-            .map(|split| split.other)
+            .as_ref()
+            .and_then(|tree| tree.sibling(closing))
             .or_else(|| neighbour(&self.strip_tabs(), closing))
+    }
+
+    pub(crate) fn remove_pane(&mut self, tab: Tab) {
+        if let Some(tree) = self.split.take() {
+            // A single remaining surface uses the ordinary tab strip again.
+            self.split = tree
+                .remove(tab)
+                .filter(|node| matches!(node, TabSplit::Pair { .. }));
+        }
+    }
+
+    pub(crate) fn shows(&self, tab: Tab) -> bool {
+        self.active == tab || self.split.as_ref().is_some_and(|tree| tree.contains(tab))
+    }
+
+    pub(crate) fn unused_neighbour(&self) -> Option<Tab> {
+        let mut tabs = self.strip_tabs();
+        tabs.retain(|&tab| tab == self.active || !self.shows(tab));
+        neighbour(&tabs, self.active)
     }
 
     /// The tab a chip opens or shows, where it has one.
@@ -2860,7 +2872,7 @@ pub(crate) enum AfterEdits {
     /// with its tab, so a tab switch asks nothing.
     Activate(Tab),
     /// Only while the requested pane still exists when the save lands.
-    FocusPane(Tab),
+    FocusPane { next: Tab, hide_current: bool },
     /// Switch the view's edit mode. Only a Row view's row waits on this, being
     /// sent before the view becomes Draft or Classic (or asked about, when the
     /// server refused it).
@@ -2881,7 +2893,9 @@ impl AfterEdits {
             Self::Run | Self::Rerun { .. } => ("Discard edits", "Running the statement"),
             // Reached only over a row the server refused: any other Row view's
             // row is sent first, and a Draft view is not asked.
-            Self::Activate(_) | Self::FocusPane(_) => ("Discard edits", "Switching to another tab"),
+            Self::Activate(_) | Self::FocusPane { .. } => {
+                ("Discard edits", "Switching to another tab")
+            }
             Self::EditMode(_) => ("Discard edits", "Switching the edit mode"),
         }
     }
@@ -3423,12 +3437,79 @@ pub(crate) enum Tab {
     Object(u64),
 }
 
-/// Only the other pane needs a tab of its own. Opening a third tab
-/// replaces the focused pane without moving its neighbour.
-#[derive(Clone, Copy)]
-pub(crate) struct TabSplit {
-    pub(crate) other: Tab,
-    pub(crate) active_right: bool,
+/// The layout belongs to a connection. Leaves refer to open tabs, never copies
+/// of their buffers. Moving focus leaves every divider and tab in place.
+pub(crate) enum TabSplit {
+    Pane {
+        tab: Tab,
+        focus: gpui::FocusHandle,
+        _subscription: gpui::Subscription,
+    },
+    Pair {
+        axis: gpui::Axis,
+        size: Entity<ResizableState>,
+        children: Box<[TabSplit; 2]>,
+    },
+}
+
+impl TabSplit {
+    pub(crate) fn contains(&self, target: Tab) -> bool {
+        match self {
+            Self::Pane { tab, .. } => *tab == target,
+            Self::Pair { children, .. } => children.iter().any(|child| child.contains(target)),
+        }
+    }
+
+    pub(crate) fn pane_mut(&mut self, target: Tab) -> Option<&mut Self> {
+        match self {
+            Self::Pane { tab, .. } => (*tab == target).then_some(self),
+            Self::Pair { children, .. } => {
+                children.iter_mut().find_map(|node| node.pane_mut(target))
+            }
+        }
+    }
+
+    fn first(&self) -> Tab {
+        match self {
+            Self::Pane { tab, .. } => *tab,
+            Self::Pair { children, .. } => children[0].first(),
+        }
+    }
+
+    /// Prefer the adjacent subtree when a focused pane disappears.
+    pub(crate) fn sibling(&self, target: Tab) -> Option<Tab> {
+        let Self::Pair { children, .. } = self else {
+            return None;
+        };
+        children
+            .iter()
+            .enumerate()
+            .find_map(|(i, child)| match child {
+                Self::Pane { tab, .. } if *tab == target => Some(children[1 - i].first()),
+                _ => child.sibling(target),
+            })
+    }
+
+    fn remove(self, target: Tab) -> Option<Self> {
+        match self {
+            Self::Pane { tab, .. } => (tab != target).then_some(self),
+            Self::Pair {
+                axis,
+                size,
+                children,
+            } => {
+                let [a, b] = *children;
+                match (a.remove(target), b.remove(target)) {
+                    (Some(a), Some(b)) => Some(Self::Pair {
+                        axis,
+                        size,
+                        children: Box::new([a, b]),
+                    }),
+                    (a, b) => a.or(b),
+                }
+            }
+        }
+    }
 }
 
 impl Tab {

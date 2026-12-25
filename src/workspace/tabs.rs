@@ -6,7 +6,8 @@
 use super::sidebar::front_row_id;
 use super::*;
 use crate::actions::{
-    FocusSidebar, OpenSidebarItem, ToggleResults, ToggleResultsFocus, ToggleSplit,
+    FocusSidebar, HidePane, OpenSidebarItem, SplitDown, SplitRight, ToggleResults,
+    ToggleResultsFocus, ToggleSplit,
 };
 use crate::explorer::Shortcut;
 use crate::map::{self, Crs, Layer};
@@ -852,26 +853,98 @@ impl Workspace {
             return;
         };
         let session = &mut profile.session;
-        let active = session.active;
         if session.split.take().is_some() {
             self.refocus_front();
             cx.notify();
             return;
         }
+        self.split_right(&SplitRight, window, cx);
+    }
+
+    pub(crate) fn split_right(
+        &mut self,
+        _: &SplitRight,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.split_pane(gpui::Axis::Horizontal, window, cx);
+    }
+
+    pub(crate) fn split_down(
+        &mut self,
+        _: &SplitDown,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.split_pane(gpui::Axis::Vertical, window, cx);
+    }
+
+    pub(crate) fn hide_pane(&mut self, _: &HidePane, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.profile().map(|profile| &profile.session) else {
+            return;
+        };
+        let active = session.active;
+        let Some(next) = session.split.as_ref().and_then(|tree| tree.sibling(active)) else {
+            return;
+        };
+        self.switch_tab(next, true, window, cx);
+    }
+
+    pub(super) fn tab_pane(tab: Tab, window: &mut Window, cx: &mut Context<Self>) -> TabSplit {
+        // Keyboard traversal can enter any visible grid without a pointer press.
+        let focus = cx.focus_handle();
+        let handle = focus.clone();
+        let subscription = cx.on_focus_in(&focus, window, move |workspace, window, cx| {
+            if handle.contains_focused(window, cx)
+                && workspace.profile().is_some_and(|profile| {
+                    profile.session.active != tab && profile.session.shows(tab)
+                })
+            {
+                workspace.refocus_front();
+                workspace.activate_tab(tab, window, cx);
+                cx.notify();
+            }
+        });
+        TabSplit::Pane {
+            tab,
+            focus,
+            _subscription: subscription,
+        }
+    }
+
+    fn split_pane(&mut self, axis: gpui::Axis, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(profile) = self.profile() else {
+            return;
+        };
+        let session = &profile.session;
+        let active = session.active;
         if !session.is_open(active) {
             return;
         }
         let Some(other) = session
-            .fallback(active)
+            .unused_neighbour()
             .or_else(|| self.create_query_tab(None, window, cx))
         else {
             return;
         };
+        let pair = TabSplit::Pair {
+            axis,
+            size: cx.new(|_| gpui_component::resizable::ResizableState::default()),
+            children: Box::new([
+                Self::tab_pane(active, window, cx),
+                Self::tab_pane(other, window, cx),
+            ]),
+        };
         if let Some(profile) = self.profile_mut() {
-            profile.session.split = Some(TabSplit {
-                other,
-                active_right: false,
-            });
+            match &mut profile.session.split {
+                Some(tree) => {
+                    let Some(pane) = tree.pane_mut(active) else {
+                        return;
+                    };
+                    *pane = pair;
+                }
+                None => profile.session.split = Some(pair),
+            }
         }
         // A Row save can delay activation, but the peer is visible now.
         self.hydrate_tab(other, window, cx);
@@ -2498,15 +2571,11 @@ impl Workspace {
                 self.rerun_queued(tab, index, sql, cx);
             }
             AfterEdits::Activate(next) => self.activate_tab(next, window, cx),
-            AfterEdits::FocusPane(next) => {
+            AfterEdits::FocusPane { next, hide_current } => {
                 if self.profile().is_some_and(|profile| {
-                    profile.session.active == tab
-                        && profile
-                            .session
-                            .split
-                            .is_some_and(|split| split.other == next)
+                    profile.session.active == tab && profile.session.shows(next)
                 }) {
-                    self.activate_tab(next, window, cx);
+                    self.switch_tab(next, hide_current, window, cx);
                 }
             }
             AfterEdits::EditMode(mode) => self.set_edit_mode(mode, cx),

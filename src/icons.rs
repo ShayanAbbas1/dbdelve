@@ -30,7 +30,8 @@ const PIN_FILLED_DATA: IconData = IconData {
     ..*icondata_lu::LuPin
 };
 
-const ICONS: [(&str, &IconData); 100] = [
+const ICONS: [(&str, &IconData); 101] = [
+    ("icons/rows-2.svg", icondata_lu::LuRows2),
     ("icons/columns-2.svg", icondata_lu::LuColumns2),
     ("icons/git-fork.svg", icondata_lu::LuGitFork),
     ("icons/chevron-down.svg", icondata_lu::LuChevronDown),
@@ -200,6 +201,7 @@ pub mod icon {
     pub const COLLAPSE_ALL: &str = "icons/chevrons-down-up.svg";
     pub const EXPAND_ALL: &str = "icons/chevrons-up-down.svg";
     /// Folds the row panel beside a grid away, and brings it back.
+    pub const SPLIT_DOWN: &str = "icons/rows-2.svg";
     pub const SPLIT: &str = "icons/columns-2.svg";
     pub const ROW_PANEL: &str = "icons/panel-right.svg";
     /// Hides the results pane under a query's editor, and brings it back.
@@ -428,6 +430,7 @@ mod tests {
             icon::READ_WRITE,
             icon::FULL_ACCESS,
             icon::SIDEBAR,
+            icon::SPLIT_DOWN,
             icon::SPLIT,
             icon::ROW_PANEL,
             icon::RESULTS,

@@ -510,6 +510,9 @@ pub enum Command {
     ToggleResultsFocus,
     ToggleResults,
     ToggleSplit,
+    SplitRight,
+    SplitDown,
+    HidePane,
     ToggleRowPanel,
     ToggleRowEdit,
     /// Show the result in front as the view the row names, even if a chord
@@ -5544,6 +5547,20 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
         ));
     }
     if session.is_open(session.active) {
+        items.push(bound(
+            command("Split right", icon::SPLIT, Command::SplitRight, WINDOW),
+            "split_right",
+        ));
+        items.push(bound(
+            command("Split down", icon::SPLIT_DOWN, Command::SplitDown, WINDOW),
+            "split_down",
+        ));
+        if session.split.is_some() {
+            items.push(bound(
+                command("Hide pane", icon::CLOSE, Command::HidePane, WINDOW),
+                "hide_pane",
+            ));
+        }
         items.push(bound(
             command(
                 "Toggle split screen",

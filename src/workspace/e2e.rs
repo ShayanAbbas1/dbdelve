@@ -1862,7 +1862,14 @@ fn split_screen_keeps_both_buffers_and_runs_only_the_focused_one(cx: &mut TestAp
             assert!(window.is_window_active());
             let session = &workspace.read(cx).profile().unwrap().session;
             session
-                .results(session.split.unwrap().other)
+                .results(
+                    session
+                        .split
+                        .as_ref()
+                        .unwrap()
+                        .sibling(session.active)
+                        .unwrap(),
+                )
                 .unwrap()
                 .focus_handle(cx)
                 .focus(window, cx);
@@ -1889,7 +1896,7 @@ fn split_screen_run_buttons_target_their_own_buffer_on_the_first_click(cx: &mut 
         };
         cx.simulate_input("select 1");
         let first = run(cx);
-        click_selector(cx, "toggle-split");
+        click_selector(cx, "split-right");
         cx.simulate_input("select 2 union all select 3");
         let second = run(cx);
         let left = cx.debug_bounds(first).unwrap().center();
@@ -1909,11 +1916,102 @@ fn split_screen_run_buttons_target_their_own_buffer_on_the_first_click(cx: &mut 
 }
 
 #[gpui::test]
+fn split_screen_four_panes_run_resize_and_hide_independently(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_resize(gpui::size(gpui::px(1440.), gpui::px(980.)));
+        let fill = |cx: &mut VisualTestContext, count: usize| -> &'static str {
+            cx.simulate_input(&vec!["select 1"; count].join(" union all "));
+            query_tab(&workspace, cx, |tab, _, _| {
+                format!("run-query-{}", tab.id).leak()
+            })
+        };
+        let a = fill(cx, 1);
+        cx.simulate_keystrokes("secondary-k right");
+        settle(cx);
+        let b = fill(cx, 2);
+        click_selector(cx, "split-down");
+        let c = fill(cx, 3);
+        click_selector(cx, a);
+        cx.simulate_keystrokes("secondary-k down");
+        settle(cx);
+        let d = fill(cx, 4);
+        let [tl, tr, br, bl] = [a, b, c, d].map(|id| cx.debug_bounds(id).unwrap().center());
+        assert!(tl.x < tr.x && tl.y < bl.y);
+        assert_eq!((tl.x, tr.x, tl.y, bl.y), (bl.x, br.x, tr.y, br.y));
+        for (at, count) in [(tr, 2), (bl, 4), (br, 3), (tl, 1)] {
+            cx.simulate_click(at, gpui::Modifiers::default());
+            settle(cx);
+            query_tab(&workspace, cx, |tab, _, _| {
+                assert!(matches!(tab.query, QueryState::Complete {rows,..} if rows == count));
+            });
+            assert_eq!(
+                [a, b, c, d].map(|id| cx.debug_bounds(id).unwrap().center()),
+                [tl, tr, br, bl]
+            );
+        }
+        let edge = gpui::point(
+            bl.x - gpui::px(100.),
+            bl.y - gpui::px(crate::theme::layout::chrome(crate::theme::layout::TAB_HEIGHT) / 2.),
+        );
+        drag(cx, edge, edge + gpui::point(gpui::px(0.), gpui::px(45.)));
+        assert!(cx.debug_bounds(d).unwrap().center().y > bl.y);
+        assert_eq!(cx.debug_bounds(c).unwrap().center(), br);
+        cx.dispatch_action(crate::actions::HidePane);
+        settle(cx);
+        assert!(cx.debug_bounds(a).is_none());
+        assert_eq!(cx.debug_bounds(d).unwrap().center(), tl);
+        assert_eq!(cx.debug_bounds(c).unwrap().center(), br);
+        workspace.read_with(cx, |w, _| assert_eq!(w.strip_chips().len(), 4));
+        click_selector(cx, "split-down");
+        assert!(cx.debug_bounds(a).is_some());
+        workspace.read_with(cx, |w, _| assert_eq!(w.strip_chips().len(), 4));
+        cx.simulate_keystrokes("secondary-w");
+        settle(cx);
+        assert!(cx.debug_bounds(a).is_none());
+        assert_eq!(cx.debug_bounds(d).unwrap().center(), tl);
+        assert_eq!(cx.debug_bounds(c).unwrap().center(), br);
+        click_selector(cx, "toggle-split");
+        workspace.read_with(cx, |w, _| assert_eq!(w.strip_chips().len(), 3));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn split_screen_three_columns_keep_run_visible_and_close_locally(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_resize(gpui::size(gpui::px(1080.), gpui::px(760.)));
+        let run = |cx: &mut VisualTestContext| -> &'static str {
+            query_tab(&workspace, cx, |tab, _, _| {
+                format!("run-query-{}", tab.id).leak()
+            })
+        };
+        let first = run(cx);
+        click_selector(cx, "split-right");
+        let middle = run(cx);
+        click_selector(cx, "split-right");
+        let last = run(cx);
+        let [left, center, right] = [first, middle, last].map(|id| cx.debug_bounds(id).unwrap());
+        assert!(left.right() < center.left() && center.right() < right.left());
+        assert!(right.right() <= gpui::px(1080.));
+        click_selector(cx, middle);
+        cx.simulate_keystrokes("secondary-w");
+        settle(cx);
+        assert!(cx.debug_bounds(middle).is_none());
+        assert_eq!(cx.debug_bounds(first).unwrap(), left);
+        assert_eq!(cx.debug_bounds(last).unwrap(), right);
+        assert_eq!(run(cx), last);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn split_screen_replaces_only_the_focused_pane_and_closes_to_its_peer(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite_holding(cx, "create table items(id integer)");
         let id = open_own_table(&workspace, cx, "items");
-        click_selector(cx, "toggle-split");
+        click_selector(cx, "split-right");
         assert!(editor_has_keyboard(&workspace, cx));
         click_selector(cx, "split-preview");
         workspace.read_with(cx, |w, _| {
@@ -1925,7 +2023,15 @@ fn split_screen_replaces_only_the_focused_pane_and_closes_to_its_peer(cx: &mut T
         settle(cx);
         workspace.read_with(cx, |w, _| {
             let session = &w.profile().unwrap().session;
-            assert_eq!(session.split.unwrap().other, Tab::Object(id));
+            assert_eq!(
+                session
+                    .split
+                    .as_ref()
+                    .unwrap()
+                    .sibling(session.active)
+                    .unwrap(),
+                Tab::Object(id)
+            );
             assert_eq!(session.queries.len(), 2);
         });
         cx.simulate_keystrokes("secondary-w");
@@ -1972,7 +2078,7 @@ fn exiting_split_screen_during_a_row_save_keeps_the_current_tab(cx: &mut TestApp
 fn split_screen_resizes_and_stays_with_its_connection(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = a_in_front_of_b(cx, "view_mode = \"complex\"");
-        click_selector(cx, "toggle-split");
+        click_selector(cx, "split-right");
         let left = cx.debug_bounds("focus-other-pane").unwrap();
         let edge = gpui::point(left.right(), left.center().y);
         drag(cx, edge, edge + gpui::point(gpui::px(60.), gpui::px(0.)));
@@ -1981,12 +2087,18 @@ fn split_screen_resizes_and_stays_with_its_connection(cx: &mut TestAppContext) {
         let resized = cx.debug_bounds("focus-other-pane").unwrap();
         activate_by_id(&workspace, cx, "b");
         assert!(cx.debug_bounds("focus-other-pane").is_none());
-        click_selector(cx, "toggle-split");
+        click_selector(cx, "split-right");
         assert!(cx.debug_bounds("focus-other-pane").unwrap().right() < resized.right());
         activate_by_id(&workspace, cx, "a");
         assert_eq!(cx.debug_bounds("focus-other-pane").unwrap(), resized);
         workspace.update_in(cx, |w, window, cx| {
-            let other = w.profile().unwrap().session.split.unwrap().other;
+            let session = &w.profile().unwrap().session;
+            let other = session
+                .split
+                .as_ref()
+                .unwrap()
+                .sibling(session.active)
+                .unwrap();
             w.close_chip(w.active.unwrap(), other, window, cx);
             // Even a deferred activation cannot bring a closed peer back.
             w.activate_tab(other, window, cx);

@@ -145,14 +145,19 @@ InterSystems IRIS, Microsoft Access and more. See
 
   ![Completing accounts. to its columns in a join](assets/screenshots/completion.png)
 
-- **Split screen.** Click the two columns beside **+** or press `Ctrl+K S`
-  (`Cmd+K S` on macOS) to open the neighbouring tab alongside the current
-  one. With only one tab, you get a new query. Each editor keeps **Run** in
-  its header so you can run both queries back to back without switching tabs.
-  Drag the divider to resize, or choose a tab on the same connection to
-  replace the focused pane. Toggle the split off to keep both tabs open.
+- **Split screen.** Use the columns or rows button beside **+** to split the
+  focused pane right or down. Repeat in any pane for more columns, rows or a
+  grid. The shortcuts are `Ctrl+K →` and `Ctrl+K ↓` (`Cmd` on macOS).
+  A split shows a neighbouring tab that isn't already visible, or starts a
+  new query. Each editor keeps **Run** in its header. Click it to run that
+  query without first placing the cursor in the editor.
 
-  ![Two SQLite queries with their result grids side by side](assets/screenshots/split-screen.png)
+  Drag a divider to resize. Click the icon beside a pane's title for **Split
+  Right**, **Split Down** or **Hide Pane**. Hiding a pane keeps its tab open.
+  Choose another tab to replace the focused pane, or click a visible tab to
+  focus it. Press `Ctrl+K S` to return to one pane with all tabs still open.
+
+  ![Four SQLite queries with their results in a grid](assets/screenshots/split-screen.png)
 
 - **Keyboard-first.** One palette for commands, tables, saved queries, history
   and connections, and every shortcut rebindable.

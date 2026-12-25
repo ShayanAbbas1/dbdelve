@@ -37,7 +37,7 @@ use gpui_component::{
         self, Editor, EditorMode, EditorState, Input, InputModeKind, InputState, Rope, Textarea,
         TextareaState,
     },
-    menu::DropdownMenu,
+    menu::{DropdownMenu, PopupMenuItem},
     resizable::{ResizableState, h_resizable, resizable_panel, v_resizable},
     scroll::Scrollbar,
     spinner::Spinner,
@@ -52,8 +52,9 @@ use crate::{
         CustomRowLimit, ExplainQuery, FormatQuery, ImportRows, ImportRowsFromClipboard,
         LimitTarget, NewQuery, NewRow, NextPage, PreviousPage, RemoveFilter, RollbackTransaction,
         RunQuery, SaveQuery, SetDefaultRowLimit, SetEditMode, SetFilterColumn, SetFilterOperator,
-        SetFilterRaw, SetQueryLimit, SetRowLimit, ToggleAutoCommit, ToggleComment,
-        ToggleFilterJoin, ToggleNextJoin, ToggleResults, ToggleRowPanel, ToggleSplit,
+        SetFilterRaw, SetQueryLimit, SetRowLimit, SplitDown, SplitRight, ToggleAutoCommit,
+        ToggleComment, ToggleFilterJoin, ToggleNextJoin, ToggleResults, ToggleRowPanel,
+        ToggleSplit,
     },
     db,
     db::{Engine, ExplainMode, RoutineKind, Target},
@@ -211,7 +212,6 @@ pub fn render_main_content(
     row_panel: &RowPanel,
     plan_copied: bool,
     strip: &TabStrip,
-    other_focus: &gpui::FocusHandle,
     custom_limit: Option<&(LimitTarget, Entity<InputState>)>,
     keybindings: &HashMap<String, String>,
     bottom_corners: gpui::Corners<gpui::Pixels>,
@@ -263,15 +263,17 @@ pub fn render_main_content(
             ),
         }
     };
-    let body = if let Some(split) = session.split {
+    let body = if let Some(split) = &session.split {
         let t = *theme(cx);
-        let mut pane = |tab: Tab, cx: &mut Context<Workspace>| {
+        let mut pane = |tab: Tab, other_focus: &gpui::FocusHandle| {
             let active = tab == session.active;
             let query = match tab {
                 Tab::Query(id) => session.query_tab(id),
                 Tab::Object(_) => None,
             };
             let (glyph, label) = pane_label(profile, tab);
+            let workspace = cx.entity().downgrade();
+            let profile_id = profile.id.clone();
             let header = control_row()
                 .gap(px(layout::SPACE_SM))
                 .border_b_1()
@@ -280,9 +282,31 @@ pub fn render_main_content(
                 .text_color(if active { t.text } else { t.text_muted })
                 .text_size(px(layout::chrome(layout::TEXT_SM)))
                 .child(
-                    icon(glyph)
-                        .size(px(layout::chrome(layout::ICON_SIZE)))
-                        .text_color(if active { t.accent } else { t.text_muted }),
+                    icon_button("pane-menu", glyph, Tone::Quiet, Control::Compact, t)
+                        .tooltip("Pane actions")
+                        .dropdown_menu(move |menu, _, _| {
+                            // A native shortcut hint shows only the first stroke
+                            // of a chord. Distinguish the two axes with icons.
+                            let item = |label: &'static str, glyph, command: Command| {
+                                let workspace = workspace.clone();
+                                let id = profile_id.clone();
+                                PopupMenuItem::new(label).icon(icon(glyph)).on_click(
+                                    move |_, window, cx| {
+                                        _ = workspace.update(cx, |w, cx| {
+                                            if w.profile().is_some_and(|p| {
+                                                p.id == id && p.session.active == tab
+                                            }) {
+                                                w.run_command(command.clone(), window, cx);
+                                            }
+                                        });
+                                    },
+                                )
+                            };
+                            menu.item(item("Split Right", icon::SPLIT, Command::SplitRight))
+                                .item(item("Split Down", icon::SPLIT_DOWN, Command::SplitDown))
+                                .separator()
+                                .item(item("Hide Pane", icon::CLOSE, Command::HidePane))
+                        }),
                 )
                 .child(
                     div()
@@ -325,19 +349,21 @@ pub fn render_main_content(
                             }
                         }))
                 });
-            resizable_panel()
-                .size_range(px(180.)..gpui::Pixels::MAX)
-                .child(content)
+            content.into_any_element()
         };
-        let (left, right) = if split.active_right {
-            (split.other, session.active)
-        } else {
-            (session.active, split.other)
-        };
-        h_resizable("split-screen")
-            .with_state(&session.split_size)
-            .child(pane(left, cx))
-            .child(pane(right, cx))
+        let (layout, width, height) = render_split(split, &mut pane);
+        // Keep Run reachable even when the layout outgrows the window.
+        div()
+            .id(SharedString::from(format!("panes-{}", profile.id)))
+            .size_full()
+            .overflow_scroll()
+            .child(
+                div()
+                    .size_full()
+                    .min_w(px(width))
+                    .min_h(px(height))
+                    .child(layout),
+            )
             .into_any_element()
     } else {
         surface(session.active, cx)
@@ -356,10 +382,55 @@ pub fn render_main_content(
             color_titlebar,
             zoom,
             strip,
+            keybindings,
             cx,
         ))
         .child(div().flex_1().min_h_0().child(body))
         .into_any_element()
+}
+
+/// A divider must leave room for every pane below it on its own axis.
+fn render_split(
+    node: &crate::session::TabSplit,
+    pane: &mut impl FnMut(Tab, &gpui::FocusHandle) -> AnyElement,
+) -> (AnyElement, f32, f32) {
+    use crate::session::TabSplit;
+    match node {
+        TabSplit::Pane { tab, focus, .. } => (
+            pane(*tab, focus),
+            180.,
+            layout::EDITOR_MIN_HEIGHT
+                + layout::RESULTS_MIN_HEIGHT
+                + 2. * layout::chrome(layout::TAB_HEIGHT),
+        ),
+        TabSplit::Pair {
+            axis,
+            size,
+            children,
+        } => {
+            let (a, aw, ah) = render_split(&children[0], pane);
+            let (b, bw, bh) = render_split(&children[1], pane);
+            let id = SharedString::from(format!("divider-{:?}", size.entity_id()));
+            let (group, first, second, width, height) = match axis {
+                gpui::Axis::Horizontal => (h_resizable(id), aw, bw, aw + bw, ah.max(bh)),
+                gpui::Axis::Vertical => (v_resizable(id), ah, bh, aw.max(bw), ah + bh),
+            };
+            let element = group
+                .with_state(size)
+                .child(
+                    resizable_panel()
+                        .size_range(px(first)..gpui::Pixels::MAX)
+                        .child(a),
+                )
+                .child(
+                    resizable_panel()
+                        .size_range(px(second)..gpui::Pixels::MAX)
+                        .child(b),
+                )
+                .into_any_element();
+            (element, width, height)
+        }
+    }
 }
 
 fn scratch_label(position: usize) -> String {
@@ -4510,6 +4581,7 @@ pub(crate) fn render_transaction(
 /// tab drawn as one more pill would read as one more toggle. The tab in front
 /// is its name at full ink over a rail on the strip's hairline; the rest are
 /// muted names that show a faint rail under the pointer.
+#[allow(clippy::too_many_arguments)]
 fn render_tab_strip(
     front: &Profile,
     profiles: &[Profile],
@@ -4517,6 +4589,7 @@ fn render_tab_strip(
     color_titlebar: bool,
     (chrome_zoom, editor_zoom, grid_zoom): (u32, u32, u32),
     strip: &TabStrip,
+    keybindings: &HashMap<String, String>,
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
     let t = *theme(cx);
@@ -5066,21 +5139,47 @@ fn render_tab_strip(
             ),
         )
         .children(session.is_open(session.active).then(|| {
-            let label = if session.split.is_some() {
-                "Exit split screen"
-            } else {
-                "Split screen"
+            let hint = |title: &str, action| {
+                let chord = chord_hint(action, keybindings);
+                if chord.is_empty() {
+                    title.to_owned()
+                } else {
+                    format!("{title}  {chord}")
+                }
             };
-            icon_button(
-                "toggle-split",
-                icon::SPLIT,
-                Tone::Quiet,
-                Control::Compact,
-                t,
-            )
-            .debug_selector(|| "toggle-split".into())
-            .tooltip_with_action(label, &ToggleSplit, None)
-            .on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleSplit), cx))
+            div()
+                .flex()
+                .flex_shrink_0()
+                .child(
+                    icon_button("split-right", icon::SPLIT, Tone::Quiet, Control::Compact, t)
+                        .debug_selector(|| "split-right".into())
+                        .tooltip(hint("Split right", "split_right"))
+                        .on_click(|_, window, cx| window.dispatch_action(Box::new(SplitRight), cx)),
+                )
+                .child(
+                    icon_button(
+                        "split-down",
+                        icon::SPLIT_DOWN,
+                        Tone::Quiet,
+                        Control::Compact,
+                        t,
+                    )
+                    .debug_selector(|| "split-down".into())
+                    .tooltip(hint("Split down", "split_down"))
+                    .on_click(|_, window, cx| window.dispatch_action(Box::new(SplitDown), cx)),
+                )
+                .children(session.split.is_some().then(|| {
+                    icon_button(
+                        "toggle-split",
+                        icon::MAXIMIZE,
+                        Tone::Quiet,
+                        Control::Compact,
+                        t,
+                    )
+                    .debug_selector(|| "toggle-split".into())
+                    .tooltip(hint("Exit split screen", "toggle_split"))
+                    .on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleSplit), cx))
+                }))
         }))
         .children((!zoom.is_empty()).then(|| {
             div()
