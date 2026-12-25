@@ -397,6 +397,7 @@ impl Workspace {
                     .map(|card| raised_card(card, card_theme))
                     .overflow_hidden()
                     .child(self.render_welcome_field(card_theme, cx))
+                    .children(self.driver_setup(card_theme, cx))
                     .map(|card| {
                         let engines = self.render_engine_grid(width, card_theme, &at, cx);
                         if picks_first {
@@ -496,7 +497,7 @@ impl Workspace {
                     .map(|(index, target)| {
                         let brand = theme::engine_brand(target.engine, t, &planes);
                         let tile = item(("welcome-engine", index))
-                            .w_full()
+                            .flex_1()
                             .child(
                                 item_content(t)
                                     .child(
@@ -511,7 +512,11 @@ impl Workspace {
                             .on_click(cx.listener(move |workspace, _, window, cx| {
                                 workspace.new_connection_on(target, window, cx);
                             }));
-                        posed(div().relative().min_w_0(), at(Part::Tile(index))).child(tile)
+                        posed(div().relative().min_w_0(), at(Part::Tile(index)))
+                            .flex()
+                            .items_center()
+                            .child(tile)
+                            .children(self.welcome_driver_button(target, t, cx))
                     }),
             )
     }

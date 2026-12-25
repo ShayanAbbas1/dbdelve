@@ -12,6 +12,7 @@ mod agent_write;
 mod cleanup;
 mod commands;
 mod diagrams;
+mod driver_manager;
 #[cfg(test)]
 mod e2e;
 mod editing;
@@ -107,9 +108,11 @@ pub(crate) struct Settings {
     pub(crate) match_system_appearance: bool,
     pub(crate) light_theme: String,
     pub(crate) dark_theme: String,
-    /// One request to GitHub at launch. Off switch because local-first users
-    /// get to say no to the only request DBDelve makes on its own.
+    /// The application update check and driver downloads have independent
+    /// permission. An existing update preference never authorizes a download.
     pub(crate) check_for_updates: bool,
+    pub(crate) update_drivers: bool,
+    pub(crate) driver_setup_dismissed: bool,
     /// Some people want the connection colour on the switcher only, not a
     /// painted band across the window.
     pub(crate) color_titlebar: bool,
@@ -193,6 +196,8 @@ impl Default for Settings {
                 .name
                 .to_string(),
             check_for_updates: true,
+            update_drivers: false,
+            driver_setup_dismissed: false,
             color_titlebar: true,
             client_sort: false,
             edit_mode: EditMode::Classic,
@@ -363,6 +368,7 @@ pub(crate) struct Workspace {
     pub(crate) copies: u64,
     /// Discovered once in `main`, before the profiles that name them load.
     pub(crate) plugins: Vec<&'static crate::db::Plugin>,
+    driver_manager: driver_manager::DriverManager,
     pub(crate) settings: Settings,
     /// The profile in front, by index; `None` is the welcome surface, which
     /// Disconnect leads back to with connections still listed on it.
@@ -739,6 +745,7 @@ impl Workspace {
             unavailable: Vec::new(),
             copies: 0,
             plugins,
+            driver_manager: driver_manager::DriverManager::discover(),
             settings: Settings::default(),
             active: None,
             form: None,
@@ -961,6 +968,9 @@ impl Workspace {
                 workspace.settings.row_limit = stored_settings.row_limit();
                 workspace.settings.check_for_updates =
                     stored_settings.check_for_updates.unwrap_or(true);
+                workspace.settings.update_drivers = stored_settings.update_drivers.unwrap_or(false);
+                workspace.settings.driver_setup_dismissed =
+                    stored_settings.driver_setup_dismissed.unwrap_or(false);
                 workspace.settings.color_titlebar = stored_settings.color_titlebar.unwrap_or(true);
                 workspace.settings.client_sort = stored_settings.client_sort.unwrap_or(false);
                 workspace.settings.edit_mode =
@@ -1119,6 +1129,10 @@ impl Workspace {
         if workspace.settings.check_for_updates {
             workspace.update_checks = Some(Self::check_for_updates(cx));
         }
+        workspace.refresh_driver_setup();
+        if workspace.settings.update_drivers {
+            workspace.update_installed_drivers(cx);
+        }
         workspace.theme_reloads = Some(Self::reload_themes(window, cx));
         workspace.refresh_system_color_watch(window, cx);
 
@@ -1239,6 +1253,7 @@ impl Workspace {
             if window.is_window_active() {
                 workspace.check_front_file(window, cx);
                 workspace.look_at_recent_files(cx);
+                workspace.refresh_installed_drivers(cx);
             } else if let Some(capture) = &mut workspace.rebinding {
                 // A release in another window never reaches this one.
                 capture.held_key = None;
@@ -2505,7 +2520,10 @@ impl Render for Workspace {
         };
         let failed = matches!(profile.state, ProfileState::Failed(_));
         let idle = matches!(profile.state, ProfileState::Idle);
+        let needs_driver =
+            (idle || failed) && self.missing_driver(profile.config.target()).is_some();
         let status = match &profile.state {
+            _ if needs_driver => "Driver required".to_string(),
             ProfileState::Idle => "Connection is idle.".to_string(),
             ProfileState::Connecting { .. } => {
                 format!("Connecting to {}…", profile.config.endpoint())
@@ -2765,7 +2783,7 @@ impl Render for Workspace {
                     .text_color(if failed { t.danger } else { t.text_muted })
                     .child(status),
             )
-            .when(failed || idle, |group| {
+            .when((failed || idle) && !needs_driver, |group| {
                 group.child(
                     div()
                         .flex_shrink_0()
@@ -3215,6 +3233,7 @@ impl Render for Workspace {
             .min_w_0()
             .flex()
             .flex_col()
+            .children(self.driver_setup(t, cx))
             .child(div().flex_1().min_h_0().child(views::render_main_content(
                 profile,
                 &self.profiles,

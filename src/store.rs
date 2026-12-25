@@ -914,6 +914,10 @@ pub struct StoredSettings {
     #[serde(default)]
     pub check_for_updates: Option<bool>,
     #[serde(default)]
+    pub update_drivers: Option<bool>,
+    #[serde(default)]
+    pub driver_setup_dismissed: Option<bool>,
+    #[serde(default)]
     pub color_titlebar: Option<bool>,
     #[serde(default)]
     pub client_sort: Option<bool>,
@@ -4479,6 +4483,8 @@ user = ""
         #[cfg(target_os = "windows")]
         let previous_appdata = std::env::var_os("APPDATA");
         #[cfg(target_os = "windows")]
+        let previous_local_appdata = std::env::var_os("LOCALAPPDATA");
+        #[cfg(target_os = "windows")]
         let previous_profile = std::env::var_os("USERPROFILE");
         // SAFETY: the lock above is what makes this the only thread reading or
         // writing the environment for as long as `body` runs.
@@ -4489,6 +4495,8 @@ user = ""
             {
                 std::env::set_var("USERPROFILE", &home);
                 std::env::set_var("APPDATA", home.join("AppData").join("Roaming"));
+                // Native drivers live outside the roaming profile.
+                std::env::set_var("LOCALAPPDATA", home.join("AppData").join("Local"));
             }
         }
         let outcome = body();
@@ -4505,6 +4513,10 @@ user = ""
                 match previous_appdata {
                     Some(value) => std::env::set_var("APPDATA", value),
                     None => std::env::remove_var("APPDATA"),
+                }
+                match previous_local_appdata {
+                    Some(value) => std::env::set_var("LOCALAPPDATA", value),
+                    None => std::env::remove_var("LOCALAPPDATA"),
                 }
                 match previous_profile {
                     Some(value) => std::env::set_var("USERPROFILE", value),
@@ -6780,6 +6792,8 @@ open_objects = []
                 preview_rows: Some(500),
                 opacity: Some(0.8),
                 check_for_updates: Some(false),
+                update_drivers: Some(true),
+                driver_setup_dismissed: Some(true),
                 color_titlebar: Some(false),
                 client_sort: Some(true),
                 qualify_completions: Some(true),

@@ -20,7 +20,7 @@ use serde::Deserialize;
 use crate::channel::{self, Channel};
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-mod download;
+pub(crate) mod download;
 #[cfg(any(target_os = "linux", windows, all(test, target_os = "macos")))]
 mod identity;
 // Also built into the macOS tests, which are the ones a Mac can run.

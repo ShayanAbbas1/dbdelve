@@ -7,7 +7,7 @@ use super::plugin::Plugin;
 use super::spec::{Abilities, SessionTimeZone};
 use super::{
     DbError, Engine, Fields, Property, RelationKind, SchemaExport, ServerConfig, Syntax,
-    clickhouse, duckdb, external, mssql, oracle, postgres, redis, turso,
+    clickhouse, duckdb_info, external, mssql, oracle, postgres, redis, turso,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,6 +49,13 @@ pub struct Target {
 }
 
 impl Target {
+    pub fn driver_id(self) -> Option<&'static str> {
+        match self.driver {
+            Driver::BuiltIn => self.engine.driver_id(),
+            Driver::Plugin(_) => None,
+        }
+    }
+
     pub fn built_in(engine: Engine) -> Self {
         Self {
             engine,
@@ -549,7 +556,7 @@ pub fn is_cancel(target: Target, error: &DbError) -> bool {
         Engine::Sqlite => message == "interrupted",
         Engine::Turso => message == turso::INTERRUPTED,
         // Followed by what became of the transaction a bracketed batch opened.
-        Engine::DuckDb => message.starts_with(duckdb::INTERRUPTED),
+        Engine::DuckDb => message.starts_with(duckdb_info::INTERRUPTED),
         // The second is dbdelve's own, a cancel between partitions.
         Engine::Databricks => message == "Cancelled.",
         Engine::Snowflake => matches!(message, "SQL execution canceled" | "Cancelled."),

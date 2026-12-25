@@ -1524,11 +1524,10 @@ fn postgres_plan(text: &str) -> Answer {
 /// A MongoDB `explain` reply as the driver hands it back: one column per
 /// top-level key.
 fn mongo_reply(json: &str) -> Answer {
-    let reply: mongodb::bson::Document =
-        serde_json::from_str(json).expect("the reply is valid JSON");
+    let reply: bson::Document = serde_json::from_str(json).expect("the reply is valid JSON");
     let columns = reply.keys().cloned().collect();
     let row = crate::db::Row::new(reply.values().map(|value| match value {
-        mongodb::bson::Bson::String(text) => Some(text.clone()),
+        bson::Bson::String(text) => Some(text.clone()),
         other => serde_json::to_string(other).ok(),
     }))
     .expect("the reply fits a row");
@@ -5132,6 +5131,7 @@ fn a_listing_that_lands_after_the_picker_closed_changes_nothing(cx: &mut TestApp
     });
 }
 
+#[cfg(feature = "native-clickhouse")]
 #[gpui::test]
 fn a_listing_from_an_earlier_open_that_lands_after_the_picker_was_put_up_again_changes_nothing(
     cx: &mut TestAppContext,
@@ -14521,6 +14521,198 @@ fn turning_the_tunnel_off_from_key_passphrase_hands_the_keyboard_to_password(
     });
 }
 
+/// A profile missing its native driver is still editable. Opening it or
+/// pasting a URL must never by itself fetch executable code.
+#[cfg(not(feature = "native-redis"))]
+#[gpui::test]
+fn a_missing_driver_can_be_installed_from_a_saved_connection_or_a_form(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_with_profiles(
+            cx,
+            r#"
+[[profiles]]
+id = "cache"
+name = "Cache"
+host = "cache.example.test"
+database = "0"
+user = "reader"
+engine = "redis"
+"#,
+        );
+        workspace.update(cx, |workspace, cx| workspace.activate(0, cx));
+        settle(cx);
+        assert!(cx.debug_bounds("install-driver-redis").is_some());
+        workspace.read_with(cx, |workspace, _| {
+            assert!(!workspace.settings.update_drivers);
+            assert!(matches!(
+                workspace.profile().unwrap().state,
+                ProfileState::Idle
+            ));
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.new_connection_in(None, window, cx);
+        });
+        settle(cx);
+        set_form_value(
+            &workspace,
+            cx,
+            |form| &form.url,
+            "redis://reader@cache.example.test/0",
+        );
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.fill_from_url(window, cx)
+        });
+        settle(cx);
+        assert!(cx.debug_bounds("install-driver-redis").is_some());
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.submit_connection(&SubmitConnection, window, cx)
+        });
+        settle(cx);
+        assert_eq!(
+            form_value(&workspace, cx, |form| &form.host),
+            "cache.example.test"
+        );
+        assert_eq!(
+            workspace.read_with(cx, |workspace, _| workspace.profiles.len()),
+            1
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(not(feature = "native-redis"))]
+#[gpui::test]
+fn driver_setup_editing_an_idle_profile_revokes_install_and_connect(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_with_profiles(
+            cx,
+            r#"
+[[profiles]]
+id = "cache"
+name = "Cache"
+host = "old.example.test"
+database = "0"
+user = "reader"
+engine = "redis"
+"#,
+        );
+        activate_by_id(&workspace, cx, "cache");
+        workspace.update_in(cx, |workspace, window, cx| {
+            let profile = workspace.profile().unwrap();
+            let generation = profile.generation;
+            let mut config = profile.config.clone();
+            config.server_mut().unwrap().host = "new.example.test".into();
+            workspace.save_profile("cache", "Cache".into(), config, None, window, cx);
+            assert!(workspace.issued_to("cache", generation).is_none());
+            assert!(matches!(
+                workspace.profile().unwrap().state,
+                ProfileState::Idle
+            ));
+        });
+        settle(cx);
+        assert!(cx.debug_bounds("install-driver-redis").is_some());
+        let saved = store::peek_profiles(&[]).unwrap();
+        assert_eq!(saved.profiles.len(), 1);
+        assert_eq!(saved.profiles[0].host, "new.example.test");
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(not(any(feature = "native-redis", feature = "native-clickhouse")))]
+#[gpui::test]
+fn driver_setup_offers_the_active_driver_alongside_install_all(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_with_profiles(
+            cx,
+            r#"
+[[profiles]]
+id = "cache"
+name = "Cache"
+host = "cache.example.test"
+database = "0"
+user = "reader"
+engine = "redis"
+
+[[profiles]]
+id = "reports"
+name = "Reports"
+host = "reports.example.test"
+database = "reports"
+user = "reader"
+engine = "clickhouse"
+"#,
+        );
+        for (id, action) in [
+            ("cache", "install-driver-redis"),
+            ("reports", "install-driver-clickhouse"),
+        ] {
+            activate_by_id(&workspace, cx, id);
+            assert!(cx.debug_bounds(action).is_some());
+            assert!(cx.debug_bounds("install-saved-drivers").is_some());
+            assert!(cx.debug_bounds("dismiss-driver-setup").is_some());
+        }
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(not(feature = "native-redis"))]
+#[gpui::test]
+fn dismissing_driver_setup_preserves_profiles_and_their_install_actions(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let profiles = format!(
+            "{}{}",
+            sqlite_profile("local", "Local", ""),
+            r#"
+[[profiles]]
+id = "cache"
+name = "Cache"
+host = "cache.example.test"
+database = "0"
+user = "reader"
+engine = "redis"
+"#
+        );
+        let (workspace, cx) = launch_with_settings(cx, "view_mode = \"complex\"", &profiles);
+        workspace.update(cx, |workspace, cx| workspace.activate(0, cx));
+        settle(cx);
+        assert!(cx.debug_bounds("install-saved-drivers").is_some());
+        let dismiss = cx
+            .debug_bounds("dismiss-driver-setup")
+            .expect("setup offered");
+        cx.simulate_click(dismiss.center(), gpui::Modifiers::default());
+        settle(cx);
+        assert!(cx.debug_bounds("install-saved-drivers").is_none());
+        workspace.update(cx, |workspace, cx| {
+            let row = connection_row("cache");
+            assert!(workspace.connections.nodes.contains_key(&row));
+            let generation = workspace.profiles[1].generation;
+            workspace.expand_node(&row.into(), cx);
+            assert_eq!(workspace.profiles[1].generation, generation);
+            assert_eq!(workspace.active, Some(0));
+            workspace.activate(1, cx);
+        });
+        settle(cx);
+        assert!(cx.debug_bounds("install-driver-redis").is_some());
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.show_settings(window, cx);
+            workspace.set_settings_tab(super::SettingsTab::Drivers, window, cx);
+        });
+        settle(cx);
+        let update = cx
+            .debug_bounds("driver-updates")
+            .expect("optional update switch");
+        cx.simulate_click(update.center(), gpui::Modifiers::default());
+        settle(cx);
+        let saved = store::peek_profiles(&[]).expect("settings saved");
+        let settings = saved.settings.unwrap();
+        assert_eq!(settings.driver_setup_dismissed, Some(true));
+        assert_eq!(settings.update_drivers, Some(true));
+        assert_eq!(settings.check_for_updates, Some(false));
+        assert_eq!(saved.profiles.len(), 2);
+        quit(workspace, cx);
+    });
+}
+
 /// The ODBC tile is picked from the engine picker by keyboard, and the
 /// keyboard goes on working through both field-set changes: the Connection
 /// field takes it, and Host takes it back once Postgres unmounts that field.
@@ -19395,6 +19587,7 @@ fn refused_table_copies_preserve_the_clipboard(cx: &mut TestAppContext) {
 
 /// One `[[profiles]]` table of a ClickHouse profile `Clicks` (id `clicks`) on
 /// a mock's `port`, as `profiles.toml` spells one.
+#[cfg(feature = "native-clickhouse")]
 fn clickhouse_profile(port: u16) -> String {
     format!(
         "[[profiles]]\nid = \"clicks\"\nname = \"Clicks\"\nhost = \"127.0.0.1\"\nport = {port}\n\
@@ -19404,6 +19597,7 @@ fn clickhouse_profile(port: u16) -> String {
 }
 
 /// The columns a ClickHouse mock answers a relations read with.
+#[cfg(feature = "native-clickhouse")]
 const RELATION_COLUMNS: [(&str, &str); 5] = [
     ("schema_name", "String"),
     ("relation_name", "String"),
@@ -19416,6 +19610,7 @@ const RELATION_COLUMNS: [(&str, &str); 5] = [
 /// `dbdelve_dev` does: one table in each, and those two as the databases the
 /// tree draws. A read that names `dbdelve_dev` alone gets that one's table
 /// only, as a server answering the `IN` list a filter writes does.
+#[cfg(feature = "native-clickhouse")]
 fn route_clickhouse_catalog(mock: &crate::db::clickhouse_mock::Mock) {
     use crate::db::clickhouse_mock::Response;
 
@@ -19455,6 +19650,7 @@ fn route_clickhouse_catalog(mock: &crate::db::clickhouse_mock::Mock) {
 /// The SQLite one is first because the launch connects only the profile it
 /// puts in front, and the ClickHouse one must not be connected before
 /// [`connect_clicks`] has filled its password slot.
+#[cfg(feature = "native-clickhouse")]
 fn launch_beside_a_clickhouse_mock(
     cx: &mut TestAppContext,
 ) -> (
@@ -19482,6 +19678,7 @@ fn launch_beside_a_clickhouse_mock(
     (mock, workspace, cx)
 }
 
+#[cfg(feature = "native-clickhouse")]
 fn clicks_connection_is_open(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> bool {
     workspace.read_with(cx, |workspace, _| {
         workspace
@@ -19493,6 +19690,7 @@ fn clicks_connection_is_open(workspace: &Entity<Workspace>, cx: &mut VisualTestC
 }
 
 /// Bring `clicks` to the front and wait until its connection is open.
+#[cfg(feature = "native-clickhouse")]
 fn connect_clicks(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) {
     workspace.update(cx, |workspace, _| {
         let profile = workspace
@@ -19515,6 +19713,7 @@ fn connect_clicks(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) {
 
 /// The generation and config of the profile `clicks`, which only a
 /// reconnect or an edit of the connection moves.
+#[cfg(feature = "native-clickhouse")]
 fn clicks_connection(
     workspace: &Entity<Workspace>,
     cx: &mut VisualTestContext,
@@ -19531,6 +19730,7 @@ fn clicks_connection(
 
 /// `clicks` connected in front, its filter picker open on it with `nomatch*`
 /// typed into the database patterns and its databases listed.
+#[cfg(feature = "native-clickhouse")]
 fn clicks_with_a_pattern_typed(
     cx: &mut TestAppContext,
 ) -> (
@@ -19568,6 +19768,7 @@ fn clicks_with_a_pattern_typed(
 /// inside `run_until_parked`, so a held one could never be released. The read
 /// is under way because it was started here and the scheduler has not run
 /// since, which the assert at the save shows.
+#[cfg(feature = "native-clickhouse")]
 fn save_the_filter_during_the_first_read(
     workspace: &Entity<Workspace>,
     cx: &mut VisualTestContext,
@@ -19586,6 +19787,7 @@ fn save_the_filter_during_the_first_read(
     });
 }
 
+#[cfg(feature = "native-clickhouse")]
 #[gpui::test]
 fn a_filter_saved_while_the_first_catalog_read_runs_is_not_left_waiting_when_that_read_fails(
     cx: &mut TestAppContext,
@@ -19645,6 +19847,7 @@ fn a_filter_saved_while_the_first_catalog_read_runs_is_not_left_waiting_when_tha
     });
 }
 
+#[cfg(feature = "native-clickhouse")]
 #[gpui::test]
 fn a_connect_that_fails_leaves_no_saved_filter_waiting(cx: &mut TestAppContext) {
     use crate::db::clickhouse_mock::Response;
@@ -40138,6 +40341,7 @@ fn bring_forward(workspace: &Entity<Workspace>, cx: &mut VisualTestContext, tab:
     settle(cx);
 }
 
+#[cfg(feature = "native-databricks")]
 #[gpui::test]
 fn databricks_mock_exports_both_chunks_and_reviews_a_grid_edit(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
@@ -40267,6 +40471,7 @@ fn databricks_mock_exports_both_chunks_and_reviews_a_grid_edit(cx: &mut TestAppC
 /// A Snowflake relation tab, opened on the recorded mock, which no result of
 /// is ever editable (`docs/agents/engines.md`): its keys are declared and not
 /// enforced, so Row mode has no row to send and nothing to switch to.
+#[cfg(feature = "native-snowflake")]
 #[gpui::test]
 fn a_snowflake_table_offers_no_edit_mode(cx: &mut TestAppContext) {
     use crate::db::snowflake_mock::{Mock, Response};
@@ -49487,6 +49692,7 @@ fn opening_an_unread_schema_row_in_the_simple_tree_reads_it_once_and_again_after
     });
 }
 
+#[cfg(feature = "native-clickhouse")]
 #[gpui::test]
 fn select_database_keeps_a_catalog_listing_every_database_and_reads_the_one_moved_to(
     cx: &mut TestAppContext,

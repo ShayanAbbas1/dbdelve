@@ -8,7 +8,7 @@
 
 use super::{
     Builtin, ColumnDefinition, Fields, Property, RelationKind, Syntax, builtins, clickhouse,
-    duckdb, mongo, mssql, mysql, oracle, postgres, redis,
+    duckdb_info, mongo, mssql, mysql, oracle, postgres, redis,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -1966,7 +1966,7 @@ pub(crate) const DUCKDB: EngineSpec = EngineSpec {
         ..Abilities::NONE
     },
     hooks: Hooks {
-        fetched_literal: Some(duckdb::fetched_literal),
+        fetched_literal: Some(duckdb_info::fetched_literal),
         ..Hooks::NONE
     },
 };

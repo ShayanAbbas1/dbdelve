@@ -45,12 +45,24 @@ pub(super) fn selected<'a>(
     }
 }
 
+pub(super) fn for_server(server: &ServerConfig) -> Result<Option<TunnelConfig<'_>>, DbError> {
+    selected(
+        server.ssh.as_ref(),
+        server.ssm.as_ref(),
+        server.proxy.as_ref(),
+        server.kubernetes.as_ref(),
+        server.cloud_sql.as_ref(),
+    )
+}
+
 pub(crate) const ONE_WAY_IN: &str =
     "Choose one of SSH, AWS SSM, a proxy, Kubernetes or Cloud SQL, not more than one.";
 
 pub(super) enum Tunnel {
     Ssh(ssh::Tunnel),
     Ssm(ssm::Tunnel),
+    #[cfg(driver_worker)]
+    Forwarded(SocketAddr),
     Proxy(proxy::Tunnel),
     Kubernetes(k8s::Tunnel),
     CloudSql(cloudsql::Tunnel),
@@ -69,6 +81,11 @@ impl Tunnel {
         match self {
             Self::Ssh(t) => t.dial(),
             Self::Ssm(t) => t.dial(),
+            #[cfg(driver_worker)]
+            Self::Forwarded(address) => {
+                super::remote::check_ssm()?;
+                Ok(*address)
+            }
             Self::Proxy(t) => t.dial(),
             Self::Kubernetes(t) => t.dial(),
             Self::CloudSql(t) => t.dial(),
@@ -78,25 +95,50 @@ impl Tunnel {
         match self {
             Self::Ssh(t) => t.explain(error),
             Self::Ssm(t) => t.explain(error),
+            #[cfg(driver_worker)]
+            Self::Forwarded(_) => error,
             Self::Proxy(t) => t.explain(error),
             Self::Kubernetes(t) => t.explain(error),
             Self::CloudSql(t) => t.explain(error),
         }
     }
 }
+
+#[cfg(driver_worker)]
+pub(super) fn forwarded(
+    server: &ServerConfig,
+    address: Option<SocketAddr>,
+) -> Result<Arc<Tunnel>, DbError> {
+    Ok(Arc::new(Tunnel::Forwarded(forward_address(
+        server, address,
+    )?)))
+}
+
+/// The host owns SSM. A missing or mismatched address must never cause
+/// a worker to open another tunnel or dial the server directly.
+#[cfg(any(test, driver_worker))]
+fn forward_address(
+    server: &ServerConfig,
+    address: Option<SocketAddr>,
+) -> Result<SocketAddr, DbError> {
+    match (for_server(server)?, address) {
+        (Some(TunnelConfig::Ssm(_)), Some(address))
+            if address.ip().is_loopback() && address.port() != 0 =>
+        {
+            Ok(address)
+        }
+        _ => Err(plain_error(
+            "No valid SSM forward for this connection.".into(),
+        )),
+    }
+}
+
 pub(super) fn tunnelled<C>(
     server: &ServerConfig,
     default_port: u16,
     connect: impl FnOnce(Option<Arc<Tunnel>>) -> Result<C, DbError>,
 ) -> Result<C, DbError> {
-    let Some(config) = selected(
-        server.ssh.as_ref(),
-        server.ssm.as_ref(),
-        server.proxy.as_ref(),
-        server.kubernetes.as_ref(),
-        server.cloud_sql.as_ref(),
-    )?
-    else {
+    let Some(config) = for_server(server)? else {
         return connect(None);
     };
     let tunnel = Arc::new(Tunnel::open(
@@ -110,6 +152,24 @@ pub(super) fn tunnelled<C>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_an_ssm_profile_can_dial_a_host_owned_forward() {
+        let mut server = ServerConfig::default();
+        let local = "127.0.0.1:45001".parse().unwrap();
+        assert!(forward_address(&server, Some(local)).is_err());
+        server.ssm = Some(SsmTunnel {
+            target: "i-0123456789abcdef0".into(),
+            ..Default::default()
+        });
+        assert!(forward_address(&server, None).is_err());
+        for invalid in ["127.0.0.1:0", "192.0.2.1:45001"] {
+            assert!(forward_address(&server, Some(invalid.parse().unwrap())).is_err());
+        }
+        assert_eq!(forward_address(&server, Some(local)).unwrap(), local);
+        server.ssh = Some(SshTunnel::default());
+        assert!(forward_address(&server, Some(local)).is_err());
+    }
+
     #[test]
     fn ambiguous_transport_never_connects() {
         let ssh = || Some(SshTunnel::default());

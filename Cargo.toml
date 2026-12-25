@@ -109,7 +109,7 @@ rusqlite = { version = "0.40", default-features = false, features = [
 # opens with no extension downloaded at run time; `vtab` is duckdb-rs's
 # table-function API, through which `db::xlsx` adds `read_xlsx`. Its default
 # features only add a prebuilt-library download that `bundled` has no use for.
-duckdb = { version = "=1.20000.1", default-features = false, features = [
+duckdb = { optional = true, version = "=1.20000.1", default-features = false, features = [
     "bundled",
     "parquet",
     "json",
@@ -127,8 +127,8 @@ num-bigint = "=0.4.8"
 # Turso, a local file only, through the blocking rsapi; turso_core for its Value
 # and its schema parser (`db::turso::foreign_keys`), which the ER diagram reads
 # foreign keys through, so this pin also decides which keys a diagram draws.
-turso_sdk_kit = { version = "=0.8.2", default-features = false, features = ["fts"] }
-turso_core = "=0.8.2"
+turso_sdk_kit = { optional = true, version = "=0.8.2", default-features = false, features = ["fts"] }
+turso_core = { optional = true, version = "=0.8.2" }
 
 # MySQL. Blocking, and with no tokio anywhere in its tree -- rust-mysql-simple
 # is the sibling of the blocking `postgres` client, not of `mysql_async`.
@@ -267,6 +267,9 @@ tracing = "=0.1.44"
 tracing-subscriber = { version = "=0.3.23", default-features = false, features = ["fmt", "env-filter"] }
 tracing-appender = { version = "=0.2.5", default-features = false }
 
+# BSON also renders saved cells and query plans without a running driver.
+bson = "=2.15.0"
+
 # MongoDB. The official driver, async on tokio like tiberius and driven the
 # same way: each connection owns a runtime and every call is a `block_on` on
 # the background thread it already runs on. A multi-thread runtime of one
@@ -278,7 +281,7 @@ tracing-appender = { version = "=0.2.5", default-features = false }
 # `rustls-tls` is rustls 0.23 *on ring* with webpki-roots, the copies already in
 # the graph; `dns-resolver` is what resolves `mongodb+srv`; `compat-3-0-0` is
 # the 3.x API, which the crate makes every user name.
-mongodb = { version = "=3.9.1", default-features = false, features = [
+mongodb = { optional = true, version = "=3.9.1", default-features = false, features = [
     "compat-3-0-0",
     "rustls-tls",
     "dns-resolver",
@@ -295,14 +298,14 @@ mongodb = { version = "=3.9.1", default-features = false, features = [
 # `credentials-process` and `sso` are the two profile kinds the driver's own
 # feature set leaves out: `credential_process`, and IAM Identity Center.
 # `credentials-login` stays off.
-aws-config = { version = "=1.13.4", default-features = false, features = [
+aws-config = { optional = true, version = "=1.13.4", default-features = false, features = [
     "credentials-process",
     "sso",
 ] }
 # Already in the graph under aws-config, named for the provider trait the
 # credential cache implements, and for the config files and the environment a
 # profile listing reads.
-aws-credential-types = "=1.3.1"
+aws-credential-types = { optional = true, version = "=1.3.1" }
 aws-runtime = "=1.10.4"
 aws-types = "=1.7.0"
 # Redis, and what speaks its protocol (Valkey, KeyDB, Dragonfly). redis-rs's
@@ -315,7 +318,7 @@ aws-types = "=1.7.0"
 # `tls-rustls` is rustls 0.23 with its default features off, so on the `ring`
 # provider already linked and the platform trust store the Postgres path reads;
 # `tls-rustls-insecure` is what `require` and `verify-ca` are spelled with.
-redis = { version = "=1.7.1", default-features = false, features = [
+redis = { optional = true, version = "=1.7.1", default-features = false, features = [
     "tls-rustls",
     "tls-rustls-insecure",
 ] }
@@ -341,9 +344,10 @@ unicode-width = "=0.2.2"
 # appends to a body across read boundaries, and `memchr_iter` counts the rows
 # of a result being drained. Already in the graph through nucleo-matcher and
 # the regex stack; pinned to the locked version so naming it links no second copy.
-memchr = "=2.8.3"
+memchr = { optional = true, version = "=2.8.3" }
 
 serde = { version = "1", features = ["derive"] }
+rmp-serde = "1.3"
 # `raw_value` lets Import Rows keep a JSON number's own text (`import_rows::Json`),
 # which `Value` reads through an f64. Already on in the graph through gpui; named
 # so it does not depend on that. Not `arbitrary_precision`: that feature unifies
@@ -382,7 +386,7 @@ encoding_rs = "=0.8.35"
 # mysql and rusqlite. Vendored through `[patch.crates-io]` below. 26.0.0-beta.6
 # is the newest release and a beta: the pin is exact, and it is not bumped
 # unasked.
-oracledb = "=26.0.0-beta.6"
+oracledb = {version = "=26.0.0-beta.6", optional = true}
 
 # Classification only, for `sql::classify`: the mode check reads a typed
 # `Statement` so it cannot mistake one statement for another. tree-sitter-sequel
@@ -508,13 +512,13 @@ rmcp = { version = "=3.7.0", default-features = false, features = ["server", "tr
 [target.'cfg(any(target_os = "macos", target_os = "linux", windows))'.dependencies]
 minisign-verify = "=0.3.0"
 
-# Unpacking a Linux update tarball. Both already in the graph (tar through
-# libduckdb-sys's build, flate2 through mysql and zip) and pinned to the
-# versions locked there, so naming them adds no crate. No default features:
-# tar's only one restores extended attributes, which a release never carries.
+# Driver downloads on every desktop platform, and Linux updates.
+flate2 = "=1.1.9"
+
+# Unpacking a Linux update tarball. No default features: tar's only one
+# restores extended attributes, which a release never carries.
 [target.'cfg(target_os = "linux")'.dependencies]
 tar = { version = "=0.4.46", default-features = false }
-flate2 = "=1.1.9"
 # The desktop accent, through the portal client GPUI already uses.
 ashpd = { version = "=0.13.13", default-features = false, features = ["async-io", "settings"] }
 # GPUI's X11 window icon is an `image::RgbaImage`: the copy it already links.
@@ -533,10 +537,22 @@ minisign = "=0.10.0"
 # are written on.
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 tar = { version = "=0.4.46", default-features = false }
-flate2 = "=1.1.9"
 zip = { version = "=9.1.3", default-features = false, features = ["deflate"] }
 
 [features]
+# A development build can run all drivers locally. A packaged app selects
+# drivers explicitly, and each worker enables the driver it serves.
+desktop = ["dep:duckdb"]
+default = ["desktop", "native-oracle", "native-databricks", "native-redis", "native-mongodb", "native-turso", "native-clickhouse", "native-snowflake"]
+native-redis = ["dep:redis"]
+native-mongodb = ["dep:mongodb", "dep:aws-config", "dep:aws-credential-types"]
+native-turso = ["dep:turso_core", "dep:turso_sdk_kit"]
+native-clickhouse = ["dep:memchr"]
+native-snowflake = []
+native-oracle = ["dep:oracledb"]
+native-databricks = []
+driver-worker = []
+
 # Lets an end-to-end test point the updater at its own feed and key, and lets a
 # DBDELVE_VARIANT build update itself. Never on in a shipped build, so no
 # released app can be redirected to another feed or key.

@@ -1418,7 +1418,7 @@ mod tests {
         assert!(!degenerate(&sqlite));
         // One stage, one detail line and no figures: the shape of a flat plan,
         // told apart only by its text being a whole document.
-        let reply: mongodb::bson::Document = serde_json::from_str(
+        let reply: bson::Document = serde_json::from_str(
             r#"{"queryPlanner":{"winningPlan":{"stage":"COLLSCAN","direction":"forward"}},"ok":1}"#,
         )
         .expect("the reply parses");

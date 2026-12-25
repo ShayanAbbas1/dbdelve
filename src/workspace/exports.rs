@@ -2087,7 +2087,11 @@ mod tests {
 
     #[test]
     fn a_nul_in_a_files_text_runs_back_where_sql_is_sqlites() {
-        for (engine, name) in [(Engine::Sqlite, "sqlite-nul"), (Engine::Turso, "turso-nul")] {
+        for (engine, name) in [
+            (Engine::Sqlite, "sqlite-nul"),
+            #[cfg(feature = "native-turso")]
+            (Engine::Turso, "turso-nul"),
+        ] {
             let directory = scratch(name);
             let path = directory.join("rows.db").display().to_string();
             std::fs::write(&path, b"").unwrap();

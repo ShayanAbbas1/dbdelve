@@ -149,7 +149,7 @@ fn parse_linked(columns: &[String], rows: &[Row]) -> Option<Plan> {
 /// top-level field, rendered as Relaxed Extended JSON. The tree is in
 /// `inputStage`/`inputStages` nesting, and an aggregate's pipeline in `stages`.
 fn parse_document(columns: &[String], rows: &[Row]) -> Option<Plan> {
-    use mongodb::bson::{Bson, Document};
+    use bson::{Bson, Document};
 
     let [row] = rows else {
         return None;
@@ -209,7 +209,7 @@ fn parse_document(columns: &[String], rows: &[Row]) -> Option<Plan> {
 
 /// The winning plan of one `queryPlanner`, with what each stage did where the
 /// reply came from an `executionStats` run.
-fn plan_of(holder: &mongodb::bson::Document, depth: usize, plan: &mut Plan) {
+fn plan_of(holder: &bson::Document, depth: usize, plan: &mut Plan) {
     let winning = holder
         .get_document("queryPlanner")
         .and_then(|planner| planner.get_document("winningPlan"));
@@ -247,8 +247,8 @@ fn plan_of(holder: &mongodb::bson::Document, depth: usize, plan: &mut Plan) {
     }
 }
 
-fn push_stage(stage: &mongodb::bson::Document, depth: usize, plan: &mut Plan) {
-    use mongodb::bson::Bson;
+fn push_stage(stage: &bson::Document, depth: usize, plan: &mut Plan) {
+    use bson::Bson;
 
     const COUNTERS: [&str; 19] = [
         "stage",
@@ -302,7 +302,7 @@ fn push_stage(stage: &mongodb::bson::Document, depth: usize, plan: &mut Plan) {
 /// What a stage reports having done. `executionTimeMillisEstimate` includes
 /// the stage's inputs, as Postgres' `actual time` does, so `fill_self_ms`
 /// subtracts it the same way. Absent from a `queryPlanner` reply.
-fn actual_of(stage: &mongodb::bson::Document) -> Option<Actual> {
+fn actual_of(stage: &bson::Document) -> Option<Actual> {
     Some(Actual {
         startup_ms: 0.0,
         total_ms: millis(stage.get("executionTimeMillisEstimate")?)?,
@@ -311,8 +311,8 @@ fn actual_of(stage: &mongodb::bson::Document) -> Option<Actual> {
     })
 }
 
-fn millis(value: &mongodb::bson::Bson) -> Option<f64> {
-    use mongodb::bson::Bson;
+fn millis(value: &bson::Bson) -> Option<f64> {
+    use bson::Bson;
     match value {
         Bson::Int32(n) => Some(f64::from(*n)),
         Bson::Int64(n) => Some(*n as f64),
@@ -321,9 +321,9 @@ fn millis(value: &mongodb::bson::Bson) -> Option<f64> {
     }
 }
 
-fn shown(value: &mongodb::bson::Bson) -> String {
+fn shown(value: &bson::Bson) -> String {
     match value {
-        mongodb::bson::Bson::String(text) => text.clone(),
+        bson::Bson::String(text) => text.clone(),
         other => serde_json::to_string(other).unwrap_or_default(),
     }
 }
@@ -781,10 +781,10 @@ mod tests {
     /// What the driver hands back for an `explain`: one row, a column per
     /// top-level field, each document or array as one line of JSON.
     fn explain_reply(json: &str) -> Plan {
-        let reply: mongodb::bson::Document = serde_json::from_str(json).unwrap();
+        let reply: bson::Document = serde_json::from_str(json).unwrap();
         let columns: Vec<String> = reply.keys().cloned().collect();
         let row = Row::new(reply.values().map(|value| match value {
-            mongodb::bson::Bson::String(text) => Some(text.clone()),
+            bson::Bson::String(text) => Some(text.clone()),
             other => serde_json::to_string(other).ok(),
         }))
         .unwrap();

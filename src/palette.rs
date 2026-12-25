@@ -3787,7 +3787,13 @@ fn engine_items(workspace: &Workspace) -> Vec<Item> {
     crate::db::Target::tiles(&workspace.plugins)
         .map(|target| {
             let picked = current.is_some_and(|current| target.is_tile_of(current));
-            let hint = if picked { "current" } else { "" };
+            let hint = if workspace.missing_driver(target).is_some() {
+                "Install in form"
+            } else if picked {
+                "current"
+            } else {
+                ""
+            };
             Item::new(target.label(), target.logo(), Command::SetTarget(target)).hint(hint)
         })
         .collect()
@@ -3796,9 +3802,8 @@ fn engine_items(workspace: &Workspace) -> Vec<Item> {
 /// Where [`engine_items`] lists the form's current engine, for the palette to
 /// open on.
 pub(crate) fn active_engine_row(workspace: &Workspace) -> Option<usize> {
-    engine_items(workspace)
-        .iter()
-        .position(|item| item.hint.as_ref() == "current")
+    let current = workspace.form.as_ref()?.target();
+    crate::db::Target::tiles(&workspace.plugins).position(|target| target.is_tile_of(current))
 }
 
 fn k8s_empty_status<T>(
