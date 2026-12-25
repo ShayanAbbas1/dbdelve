@@ -243,6 +243,12 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   drag, because the strip's bounds and glide are keyed by `TabKey`, which is
   per connection (`ponytail:` in `render_tab_strip`: key them by connection and
   tab to lift it); another connection's chip is reordered after a click.
+- **Split the active pane** with the split button beside New Query or
+  Cmd/Ctrl+K followed by an arrow. Each leaf of `TabSplit` shows one open
+  tab. Drag a chip or pane title to an edge to move it beside the target.
+  A centre drop swaps visible panes or shows a hidden tab in that pane.
+  `tab_drag::landing` drives both the preview and drop. Only a release
+  inside the tab strip reorders chips.
 - **The titlebar's All connections button opens the palette on Connections**
   (`Workspace::open_connections`, also `SwitchConnection`, no default chord).
   Breadcrumbs use the palette's fuzzy matcher on local rows. A project

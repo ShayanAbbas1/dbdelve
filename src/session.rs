@@ -3499,6 +3499,22 @@ impl TabSplit {
         }
     }
 
+    pub(crate) fn swap_tabs(&mut self, a: Tab, b: Tab) {
+        let Self::Pair { children, .. } = self else {
+            return;
+        };
+        let [left, right] = children.as_mut();
+        if let (Some(one), Some(two)) = (left.pane_mut(a), right.pane_mut(b)) {
+            std::mem::swap(one, two);
+        } else if let (Some(one), Some(two)) = (left.pane_mut(b), right.pane_mut(a)) {
+            std::mem::swap(one, two);
+        } else if left.focus(a).is_some() {
+            left.swap_tabs(a, b);
+        } else {
+            right.swap_tabs(a, b);
+        }
+    }
+
     fn first(&self) -> Tab {
         match self {
             Self::Pane { tab, .. } => *tab,

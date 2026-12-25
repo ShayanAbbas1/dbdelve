@@ -1897,6 +1897,7 @@ fn split_screen_run_buttons_target_their_own_buffer_on_the_first_click(cx: &mut 
         };
         cx.simulate_input("select 1");
         let first = run(cx);
+        click_selector(cx, "split-menu");
         click_selector(cx, "split-right");
         cx.simulate_input("select 2 union all select 3");
         let second = run(cx);
@@ -1931,6 +1932,7 @@ fn split_screen_four_panes_run_resize_and_hide_independently(cx: &mut TestAppCon
         cx.simulate_keystrokes("secondary-k right");
         settle(cx);
         let b = fill(cx, 2);
+        click_selector(cx, "split-menu");
         click_selector(cx, "split-down");
         let c = fill(cx, 3);
         click_selector(cx, a);
@@ -1964,6 +1966,7 @@ fn split_screen_four_panes_run_resize_and_hide_independently(cx: &mut TestAppCon
         assert_eq!(cx.debug_bounds(d).unwrap().center(), tl);
         assert_eq!(cx.debug_bounds(c).unwrap().center(), br);
         workspace.read_with(cx, |w, _| assert_eq!(w.strip_chips().len(), 4));
+        click_selector(cx, "split-menu");
         click_selector(cx, "split-down");
         assert!(cx.debug_bounds(a).is_some());
         workspace.read_with(cx, |w, _| assert_eq!(w.strip_chips().len(), 4));
@@ -1989,8 +1992,10 @@ fn split_screen_three_columns_keep_run_visible_and_close_locally(cx: &mut TestAp
             })
         };
         let first = run(cx);
+        click_selector(cx, "split-menu");
         click_selector(cx, "split-right");
         let middle = run(cx);
+        click_selector(cx, "split-menu");
         click_selector(cx, "split-right");
         let last = run(cx);
         let [left, center, right] = [first, middle, last].map(|id| cx.debug_bounds(id).unwrap());
@@ -2007,11 +2012,69 @@ fn split_screen_three_columns_keep_run_visible_and_close_locally(cx: &mut TestAp
     });
 }
 
+fn pane_title(cx: &mut VisualTestContext, tab: Tab) -> gpui::Bounds<gpui::Pixels> {
+    cx.debug_bounds(format!("pane-title-{tab:?}").leak())
+        .expect("pane title")
+}
+
+#[gpui::test]
+fn split_screen_menu_places_new_queries_left_and_above(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_resize(gpui::size(gpui::px(1400.), gpui::px(940.)));
+        let first = strip_chips(&workspace, cx)[0].1;
+        click_selector(cx, "split-menu");
+        click_selector(cx, "split-left");
+        let second = strip_chips(&workspace, cx)[1].1;
+        assert!(pane_title(cx, second).left() < pane_title(cx, first).left());
+        click_selector(cx, "split-menu");
+        click_selector(cx, "split-up");
+        let third = strip_chips(&workspace, cx)[2].1;
+        assert!(pane_title(cx, third).top() < pane_title(cx, second).top());
+        assert_eq!(pane_title(cx, third).left(), pane_title(cx, second).left());
+        assert!(editor_has_keyboard(&workspace, cx));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn split_screen_drag_tab_to_edge_then_swap_and_move_pane_headers(cx: &mut TestAppContext) {
+    use gpui::{point, px};
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_resize(gpui::size(px(1440.), px(980.)));
+        cx.simulate_input("select 10");
+        new_query_tab(&workspace, cx);
+        cx.simulate_input("select 20");
+        let chips = strip_chips(&workspace, cx);
+        let (a, b) = (chips[0].1, chips[1].1);
+        let from = chip_part(cx, "", &chips[0].0, a).unwrap().center();
+        let right = point(px(1390.), px(500.));
+        drag(cx, from, right);
+        let left_title = pane_title(cx, b);
+        let right_title = pane_title(cx, a);
+        assert!(right_title.left() > left_title.left());
+        assert_eq!(buffer(&workspace, cx), "select 10");
+        assert_eq!(strip_chips(&workspace, cx), chips);
+        let center = point(px(515.), px(510.));
+        drag(cx, right_title.center(), center);
+        assert_eq!(pane_title(cx, a), left_title);
+        assert_eq!(pane_title(cx, b), right_title);
+        drag(cx, left_title.center(), point(px(1120.), px(900.)));
+        assert!(pane_title(cx, a).top() > pane_title(cx, b).top());
+        assert_eq!(pane_title(cx, a).left(), pane_title(cx, b).left());
+        assert_eq!(strip_chips(&workspace, cx), chips);
+        assert_eq!(buffer(&workspace, cx), "select 10");
+        quit(workspace, cx);
+    });
+}
+
 #[gpui::test]
 fn split_screen_replaces_only_the_focused_pane_and_closes_to_its_peer(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite_holding(cx, "create table items(id integer)");
         let id = open_own_table(&workspace, cx, "items");
+        click_selector(cx, "split-menu");
         click_selector(cx, "split-right");
         assert!(editor_has_keyboard(&workspace, cx));
         click_selector(cx, "split-preview");
@@ -2084,6 +2147,7 @@ fn split_screen_rebuilt_during_a_save_ignores_an_earlier_hide(cx: &mut TestAppCo
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite_holding(cx, FIVE_BIRDS);
         let (id, grid) = open_in_row_mode(&workspace, cx);
+        click_selector(cx, "split-menu");
         click_selector(cx, "split-right");
         click_selector(cx, "split-preview");
         focus_grid(&grid, cx);
@@ -2122,6 +2186,7 @@ fn split_screen_stale_menu_actions_cannot_target_another_query(cx: &mut TestAppC
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite(cx);
         let editor = query_tab(&workspace, cx, |tab, _, _| tab.editor.entity_id());
+        click_selector(cx, "split-menu");
         click_selector(cx, "split-right");
         cx.simulate_input("select 123");
         let limit = query_tab(&workspace, cx, |tab, _, _| tab.row_limit);
@@ -2159,6 +2224,7 @@ fn split_screen_stale_menu_actions_cannot_target_another_query(cx: &mut TestAppC
 fn split_screen_resizes_and_stays_with_its_connection(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = a_in_front_of_b(cx, "view_mode = \"complex\"");
+        click_selector(cx, "split-menu");
         click_selector(cx, "split-right");
         let left = cx.debug_bounds("focus-other-pane").unwrap();
         let edge = gpui::point(left.right(), left.center().y);
@@ -2168,6 +2234,7 @@ fn split_screen_resizes_and_stays_with_its_connection(cx: &mut TestAppContext) {
         let resized = cx.debug_bounds("focus-other-pane").unwrap();
         activate_by_id(&workspace, cx, "b");
         assert!(cx.debug_bounds("focus-other-pane").is_none());
+        click_selector(cx, "split-menu");
         click_selector(cx, "split-right");
         assert!(cx.debug_bounds("focus-other-pane").unwrap().right() < resized.right());
         activate_by_id(&workspace, cx, "a");

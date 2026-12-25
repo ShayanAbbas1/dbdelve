@@ -6,15 +6,15 @@
 use super::sidebar::front_row_id;
 use super::*;
 use crate::actions::{
-    FocusSidebar, HidePane, OpenSidebarItem, SplitDown, SplitRight, ToggleResults,
-    ToggleResultsFocus, ToggleSplit,
+    FocusSidebar, HidePane, OpenSidebarItem, SplitDown, SplitLeft, SplitRight, SplitUp,
+    ToggleResults, ToggleResultsFocus, ToggleSplit,
 };
 use crate::explorer::Shortcut;
 use crate::map::{self, Crs, Layer};
 use crate::map_view::{MapView, Mount};
 use crate::session::{AfterEdits, PendingDiscard, ResultView, TabSplit};
 use crate::sidebar::{ViewMode, connection_row};
-use crate::tab_drag::{self, Drag, Slot};
+use crate::tab_drag::{self, Drag, DragTab, Side, Slot};
 
 /// How tall an Edit mode input grows before it scrolls instead.
 const ROW_INPUT_MAX_LINES: usize = 8;
@@ -902,7 +902,20 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.split_pane(gpui::Axis::Horizontal, window, cx);
+        self.split_pane(Side::Right, window, cx);
+    }
+
+    pub(crate) fn split_left(
+        &mut self,
+        _: &SplitLeft,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.split_pane(Side::Left, window, cx);
+    }
+
+    pub(crate) fn split_up(&mut self, _: &SplitUp, window: &mut Window, cx: &mut Context<Self>) {
+        self.split_pane(Side::Up, window, cx);
     }
 
     pub(crate) fn split_down(
@@ -911,7 +924,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.split_pane(gpui::Axis::Vertical, window, cx);
+        self.split_pane(Side::Down, window, cx);
     }
 
     pub(crate) fn hide_pane(&mut self, _: &HidePane, window: &mut Window, cx: &mut Context<Self>) {
@@ -956,7 +969,7 @@ impl Workspace {
         }
     }
 
-    fn split_pane(&mut self, axis: gpui::Axis, window: &mut Window, cx: &mut Context<Self>) {
+    fn split_pane(&mut self, side: Side, window: &mut Window, cx: &mut Context<Self>) {
         let Some(profile) = self.profile() else {
             return;
         };
@@ -971,23 +984,88 @@ impl Workspace {
         else {
             return;
         };
+        self.place_beside(active, other, side, window, cx);
+    }
+
+    pub(crate) fn drop_pane(
+        &mut self,
+        drag: &DragTab,
+        target: Tab,
+        side: Option<Side>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(profile) = self.profile() else {
+            return;
+        };
+        let session = &profile.session;
+        let source = drag.tab;
+        if drag.workspace != cx.entity_id()
+            || drag.profile != profile.id
+            || source == target
+            || !session.is_open(source)
+            || !session.is_open(target)
+            || !session.shows(target)
+        {
+            return;
+        }
+        if let Some(side) = side {
+            self.place_beside(target, source, side, window, cx);
+            return;
+        }
+        // A hidden tab dropped onto the active surface follows the same Row
+        // save path as a normal tab click. Visible panes trade places.
+        let swap = session.shows(source);
+        if (swap || target != session.active)
+            && let Some(tree) = self.profile_mut().and_then(|p| p.session.split.as_mut())
+        {
+            // Swap the leaves themselves, keeping their focus subscriptions.
+            if swap {
+                tree.swap_tabs(source, target);
+            } else if let Some(leaf) = tree.pane_mut(target) {
+                *leaf = Self::tab_pane(source, window, cx);
+            }
+        }
+        self.activate_tab(source, window, cx);
+    }
+
+    fn place_beside(
+        &mut self,
+        target: Tab,
+        other: Tab,
+        side: Side,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let axis = match side {
+            Side::Left | Side::Right => gpui::Axis::Horizontal,
+            Side::Up | Side::Down => gpui::Axis::Vertical,
+        };
+        let mut children = Box::new([
+            Self::tab_pane(target, window, cx),
+            Self::tab_pane(other, window, cx),
+        ]);
+        if matches!(side, Side::Left | Side::Up) {
+            children.swap(0, 1);
+        }
         let pair = TabSplit::Pair {
             axis,
             size: cx.new(|_| gpui_component::resizable::ResizableState::default()),
-            children: Box::new([
-                Self::tab_pane(active, window, cx),
-                Self::tab_pane(other, window, cx),
-            ]),
+            children,
         };
         if let Some(profile) = self.profile_mut() {
-            match &mut profile.session.split {
+            let session = &mut profile.session;
+            if session.shows(other) {
+                session.remove_pane(other);
+            }
+            match &mut session.split {
                 Some(tree) => {
-                    let Some(pane) = tree.pane_mut(active) else {
+                    let Some(pane) = tree.pane_mut(target) else {
                         return;
                     };
                     *pane = pair;
                 }
-                None => profile.session.split = Some(pair),
+                None => session.split = Some(pair),
             }
         }
         // A Row save can delay activation, but the peer is visible now.
@@ -1018,6 +1096,28 @@ impl Workspace {
         };
         let (index, tab) = chips[(at as isize + step).rem_euclid(chips.len() as isize) as usize];
         self.activate_chip(index, tab, window, cx);
+    }
+
+    pub(crate) fn drag_label(
+        &mut self,
+        source: &DragTab,
+        grab: gpui::Point<gpui::Pixels>,
+        label: gpui::SharedString,
+        cx: &mut Context<Self>,
+    ) -> Entity<DragLabel> {
+        // Within the strip, the chip itself already follows the pointer.
+        let strip = self.tab_strip.drag.as_ref().and_then(|drag| {
+            self.tab_strip
+                .bounds
+                .borrow()
+                .iter()
+                .find(|(key, _)| key == &drag.key)
+                .map(|(_, bounds)| bounds.top()..bounds.bottom())
+        });
+        let label = cx.new(|_| DragLabel { label, grab, strip });
+        self.tab_strip.source = Some((source.clone(), label.downgrade()));
+        cx.notify();
+        label
     }
 
     /// A chip has been picked up. The chips are what the strip last drew, so
@@ -1052,9 +1152,15 @@ impl Workspace {
         cx.notify();
     }
 
-    pub(crate) fn move_tab_drag(&mut self, pointer_x: f32, cx: &mut Context<Self>) {
+    pub(crate) fn move_tab_drag(&mut self, pointer_x: Option<f32>, cx: &mut Context<Self>) {
         if let Some(drag) = &mut self.tab_strip.drag {
-            drag.pointer_x = pointer_x;
+            drag.pointer_x = pointer_x.unwrap_or_else(|| drag.slots[drag.index].left + drag.grab);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn cancel_tab_drag(&mut self, cx: &mut Context<Self>) {
+        if self.tab_strip.drag.take().is_some() {
             cx.notify();
         }
     }

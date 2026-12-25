@@ -150,8 +150,8 @@ InterSystems IRIS, Microsoft Access and more. See
 
   ![Completing accounts. to its columns in a join](assets/screenshots/completion.png)
 
-- **Split screen.** Split any pane right or down to compare results, with
-  a **Run** button in every query pane.
+- **Split screen.** Drag a tab to a pane edge or use the split menu to compare
+  results, with **Run** always visible in each query pane.
 
   ![Four SQLite queries with their results in a grid](assets/screenshots/split-screen.png)
 

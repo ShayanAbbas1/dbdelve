@@ -6393,6 +6393,7 @@ impl Workspace {
                                 });
                                 cx.new(|_| DragLabel {
                                     label: dragged.label.clone(),
+                                    strip: None,
                                     grab,
                                 })
                             })

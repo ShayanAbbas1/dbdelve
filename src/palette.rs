@@ -511,6 +511,8 @@ pub enum Command {
     ToggleResults,
     ToggleSplit,
     SplitRight,
+    SplitLeft,
+    SplitUp,
     SplitDown,
     HidePane,
     ToggleRowPanel,
@@ -5550,6 +5552,14 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
         items.push(bound(
             command("Split right", icon::SPLIT, Command::SplitRight, WINDOW),
             "split_right",
+        ));
+        items.push(bound(
+            command("Split left", icon::SPLIT, Command::SplitLeft, WINDOW),
+            "split_left",
+        ));
+        items.push(bound(
+            command("Split up", icon::SPLIT_DOWN, Command::SplitUp, WINDOW),
+            "split_up",
         ));
         items.push(bound(
             command("Split down", icon::SPLIT_DOWN, Command::SplitDown, WINDOW),

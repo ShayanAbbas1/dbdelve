@@ -24,6 +24,7 @@ mod files;
 mod filter_picker;
 mod filters;
 mod folders;
+pub(crate) use folders::DragLabel;
 mod forms;
 mod grant_edits;
 mod grants_dialog;
@@ -3393,6 +3394,8 @@ impl Render for Workspace {
                     .on_action(cx.listener(Self::go_to_column))
                     .on_action(cx.listener(Self::toggle_split))
                     .on_action(cx.listener(Self::split_right))
+                    .on_action(cx.listener(Self::split_left))
+                    .on_action(cx.listener(Self::split_up))
                     .on_action(cx.listener(Self::split_down))
                     .on_action(cx.listener(Self::hide_pane))
                     .on_action(cx.listener(Self::toggle_results))

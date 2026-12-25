@@ -6,7 +6,7 @@
 use super::*;
 use crate::actions::{
     About, CheckForUpdates, CopyDiagnostics, FocusSidebar, HidePane, OpenLogsFolder, SplitDown,
-    SplitRight, ToggleResults, ToggleResultsFocus, ToggleSplit,
+    SplitLeft, SplitRight, SplitUp, ToggleResults, ToggleResultsFocus, ToggleSplit,
 };
 use crate::channel::{self, Channel};
 use crate::keybindings;
@@ -1122,6 +1122,8 @@ impl Workspace {
             }
             Command::ToggleSplit => self.toggle_split(&ToggleSplit, window, cx),
             Command::SplitRight => self.split_right(&SplitRight, window, cx),
+            Command::SplitLeft => self.split_left(&SplitLeft, window, cx),
+            Command::SplitUp => self.split_up(&SplitUp, window, cx),
             Command::SplitDown => self.split_down(&SplitDown, window, cx),
             Command::HidePane => self.hide_pane(&HidePane, window, cx),
             Command::ToggleResults => self.toggle_results(&ToggleResults, window, cx),

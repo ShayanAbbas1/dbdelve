@@ -49,12 +49,12 @@ use crate::{
     InsertForm, TabKey, Workspace,
     actions::{
         AcceptCompletion, AddFilter, CancelQuery, CommitTransaction, CopyCell, CopySelection,
-        CustomRowLimit, ExplainQuery, FormatQuery, ImportRows, ImportRowsFromClipboard,
+        CustomRowLimit, ExplainQuery, FormatQuery, HidePane, ImportRows, ImportRowsFromClipboard,
         LimitTarget, NewQuery, NewRow, NextPage, PreviousPage, QueryChoice, QueryMenu,
         RemoveFilter, RollbackTransaction, RunQuery, SaveQuery, SetDefaultRowLimit, SetEditMode,
-        SetFilterColumn, SetFilterOperator, SetFilterRaw, SetRowLimit, SplitDown, SplitRight,
-        ToggleAutoCommit, ToggleComment, ToggleFilterJoin, ToggleNextJoin, ToggleResults,
-        ToggleRowPanel, ToggleSplit,
+        SetFilterColumn, SetFilterOperator, SetFilterRaw, SetRowLimit, SplitDown, SplitLeft,
+        SplitRight, SplitUp, ToggleAutoCommit, ToggleComment, ToggleFilterJoin, ToggleNextJoin,
+        ToggleResults, ToggleRowPanel, ToggleSplit,
     },
     db,
     db::{Engine, ExplainMode, RoutineKind, Target},
@@ -275,8 +275,12 @@ pub fn render_main_content(
                 Tab::Object(_) => None,
             };
             let (glyph, label) = pane_label(profile, tab);
-            let workspace = cx.entity().downgrade();
-            let profile_id = profile.id.clone();
+            let workspace = cx.entity();
+            let source = DragTab {
+                workspace: cx.entity_id(),
+                profile: profile.id.clone(),
+                tab,
+            };
             let header = control_row()
                 .gap(px(layout::SPACE_SM))
                 .border_b_1()
@@ -285,39 +289,33 @@ pub fn render_main_content(
                 .text_color(if active { t.text } else { t.text_muted })
                 .text_size(px(layout::chrome(layout::TEXT_SM)))
                 .child(
-                    icon_button("pane-menu", glyph, Tone::Quiet, Control::Compact, t)
-                        .tooltip("Pane actions")
-                        .dropdown_menu(move |menu, _, _| {
-                            // A native shortcut hint shows only the first stroke
-                            // of a chord. Distinguish the two axes with icons.
-                            let item = |label: &'static str, glyph, command: Command| {
-                                let workspace = workspace.clone();
-                                let id = profile_id.clone();
-                                PopupMenuItem::new(label).icon(icon(glyph)).on_click(
-                                    move |_, window, cx| {
-                                        _ = workspace.update(cx, |w, cx| {
-                                            if w.profile().is_some_and(|p| {
-                                                p.id == id && p.session.active == tab
-                                            }) {
-                                                w.run_command(command.clone(), window, cx);
-                                            }
-                                        });
-                                    },
-                                )
-                            };
-                            menu.item(item("Split Right", icon::SPLIT, Command::SplitRight))
-                                .item(item("Split Down", icon::SPLIT_DOWN, Command::SplitDown))
-                                .separator()
-                                .item(item("Hide Pane", icon::CLOSE, Command::HidePane))
-                        }),
-                )
-                .child(
                     div()
+                        .id("pane-title")
+                        .debug_selector(move || format!("pane-title-{tab:?}"))
+                        .flex()
                         .flex_1()
                         .min_w_0()
-                        .truncate()
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(label),
+                        .h_full()
+                        .items_center()
+                        .gap(px(layout::SPACE_SM))
+                        .cursor(gpui::CursorStyle::OpenHand)
+                        .child(
+                            icon(glyph)
+                                .size(px(layout::chrome(layout::ICON_SIZE)))
+                                .text_color(if active { t.accent } else { t.text_muted }),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(label.clone()),
+                        )
+                        .on_drag(source, move |source, grab, _, cx| {
+                            workspace.update(cx, |w, cx| {
+                                w.drag_label(source, grab, label.clone().into(), cx)
+                            })
+                        }),
                 )
                 .children(query.map(|query| {
                     query_actions(query, profile.config.engine(), custom_limit, true, cx)
@@ -352,7 +350,9 @@ pub fn render_main_content(
                             }
                         }))
                 });
-            content.into_any_element()
+            content
+                .children(pane_target(profile, tab, strip, cx))
+                .into_any_element()
         };
         let (layout, width, height) = render_split(split, &mut pane);
         // Keep Run reachable even when the layout outgrows the window.
@@ -369,7 +369,12 @@ pub fn render_main_content(
             )
             .into_any_element()
     } else {
-        surface(session.active, cx)
+        div()
+            .relative()
+            .size_full()
+            .child(surface(session.active, cx))
+            .children(pane_target(profile, session.active, strip, cx))
+            .into_any_element()
     };
 
     div()
@@ -390,6 +395,57 @@ pub fn render_main_content(
         ))
         .child(div().flex_1().min_h_0().child(body))
         .into_any_element()
+}
+
+/// Only mounted while a tab is in hand. Cover grids as well as editors so
+/// their own hitboxes cannot swallow the drop. Paint and drop use the same
+/// measured bounds, including after resizing a nested group.
+fn pane_target(
+    profile: &Profile,
+    tab: Tab,
+    strip: &TabStrip,
+    cx: &mut Context<Workspace>,
+) -> Option<impl IntoElement + use<>> {
+    let (source, label) = strip.source.as_ref()?;
+    if !cx.has_active_drag()
+        || label.upgrade().is_none()
+        || source.tab == tab
+        || source.profile != profile.id
+    {
+        return None;
+    }
+    let bounds = Rc::new(Cell::new(gpui::Bounds::default()));
+    let measured = bounds.clone();
+    let accent = theme(cx).accent;
+    Some(
+        div()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .debug_selector(move || format!("pane-target-{tab:?}"))
+            .child(
+                gpui::canvas(
+                    move |area, _, _| measured.set(area),
+                    move |area, _, window, _| {
+                        let pointer = window.mouse_position();
+                        if area.contains(&pointer) {
+                            let (_, preview) = crate::tab_drag::landing(area, pointer);
+                            window.paint_quad(
+                                gpui::fill(preview.inset(px(2.)), Hsla::from(accent.alpha(0.18)))
+                                    .corner_radii(px(layout::RADIUS_CONTROL))
+                                    .border_widths(px(1.))
+                                    .border_color(accent.alpha(0.75)),
+                            );
+                        }
+                    },
+                )
+                .size_full(),
+            )
+            .on_drop(cx.listener(move |w, drag: &DragTab, window, cx| {
+                let (side, _) = crate::tab_drag::landing(bounds.get(), window.mouse_position());
+                w.drop_pane(drag, tab, side, window, cx);
+            })),
+    )
 }
 
 /// A divider must leave room for every pane below it on its own axis.
@@ -4886,6 +4942,7 @@ fn render_tab_strip(
     // where it sits for the drag that may start from it. The others slide by
     // however far the drag has made room.
     let drag_layout = strip.drag.as_ref().map(|drag| (drag, drag.layout()));
+    let owner = cx.entity();
     let draggable = |chip: Stateful<Div>, key: TabKey| {
         let target = drag_layout.as_ref().and_then(|(drag, layout)| {
             let at = drag.slots.iter().position(|slot| slot.key == key)?;
@@ -4902,7 +4959,15 @@ fn render_tab_strip(
             Some((offset, false)) => strip.shift.glide(&key, offset),
             None => strip.shift.glide(&key, 0.),
         };
-        let begin = workspace.clone();
+        let begin = owner.clone();
+        let Some(tab) = session.tab_of(&key) else {
+            return chip;
+        };
+        let source = DragTab {
+            workspace: owner.entity_id(),
+            profile: front.id.clone(),
+            tab,
+        };
         let (begin_key, bounds_key) = (key.clone(), key);
         let bounds = strip.bounds.clone();
         chip.relative()
@@ -4912,12 +4977,16 @@ fn render_tab_strip(
             .when(held, |chip| {
                 chip.bg(t.overlay).rounded(px(layout::RADIUS_CONTROL))
             })
-            .on_drag(DragTab, move |_, _, window, cx| {
+            .on_drag(source, move |source, grab, window, cx| {
                 let pointer = f32::from(window.mouse_position().x);
-                _ = begin.update(cx, |workspace, cx| {
+                begin.update(cx, |workspace, cx| {
+                    let label = workspace
+                        .profile()
+                        .map(|p| pane_label(p, tab).1)
+                        .unwrap_or_default();
                     workspace.begin_tab_drag(begin_key.clone(), pointer, cx);
-                });
-                cx.new(|_| gpui::Empty)
+                    workspace.drag_label(source, grab, label.into(), cx)
+                })
             })
             .on_prepaint(move |chip, _, _| {
                 let mut bounds = bounds.borrow_mut();
@@ -5234,9 +5303,13 @@ fn render_tab_strip(
                 .on_drag_move::<DragTab>({
                     let workspace = workspace.clone();
                     move |event, _, cx| {
+                        if !event.bounds.contains(&event.event.position) {
+                            _ = workspace.update(cx, |w, cx| w.move_tab_drag(None, cx));
+                            return;
+                        }
                         let pointer = f32::from(event.event.position.x);
                         _ = workspace.update(cx, |workspace, cx| {
-                            workspace.move_tab_drag(pointer, cx);
+                            workspace.move_tab_drag(Some(pointer), cx);
                         });
                     }
                 })
@@ -5249,7 +5322,7 @@ fn render_tab_strip(
                 .on_mouse_up_out(gpui::MouseButton::Left, {
                     let workspace = workspace.clone();
                     move |_, _, cx| {
-                        _ = workspace.update(cx, |workspace, cx| workspace.end_tab_drag(cx));
+                        _ = workspace.update(cx, |workspace, cx| workspace.cancel_tab_drag(cx));
                     }
                 })
                 .children(tabs),
@@ -5282,26 +5355,55 @@ fn render_tab_strip(
                     format!("{title}  {chord}")
                 }
             };
+            let items = [
+                ("Split Right", "split_right", "split-right"),
+                ("Split Left", "split_left", "split-left"),
+                ("Split Up", "split_up", "split-up"),
+                ("Split Down", "split_down", "split-down"),
+            ]
+            .map(|(label, key, id)| (label, chord_hint(key, keybindings), id));
+            let split = session.split.is_some();
             div()
                 .flex()
                 .flex_shrink_0()
                 .child(
-                    icon_button("split-right", icon::SPLIT, Tone::Quiet, Control::Compact, t)
-                        .debug_selector(|| "split-right".into())
-                        .tooltip(hint("Split right", "split_right"))
-                        .on_click(|_, window, cx| window.dispatch_action(Box::new(SplitRight), cx)),
-                )
-                .child(
-                    icon_button(
-                        "split-down",
-                        icon::SPLIT_DOWN,
-                        Tone::Quiet,
-                        Control::Compact,
-                        t,
-                    )
-                    .debug_selector(|| "split-down".into())
-                    .tooltip(hint("Split down", "split_down"))
-                    .on_click(|_, window, cx| window.dispatch_action(Box::new(SplitDown), cx)),
+                    icon_button("split-menu", icon::SPLIT, Tone::Quiet, Control::Compact, t)
+                        .debug_selector(|| "split-menu".into())
+                        .tooltip("Split pane")
+                        .dropdown_menu(move |menu, _, _| {
+                            let mut menu = menu.min_w(px(layout::chrome(210.))).scrollable(false);
+                            let actions: [Box<dyn gpui::Action>; 4] = [
+                                Box::new(SplitRight),
+                                Box::new(SplitLeft),
+                                Box::new(SplitUp),
+                                Box::new(SplitDown),
+                            ];
+                            for ((label, chord, id), action) in
+                                items.clone().into_iter().zip(actions)
+                            {
+                                menu = menu.item(
+                                    PopupMenuItem::element(move |_, _| {
+                                        div()
+                                            .debug_selector(move || id.into())
+                                            .flex()
+                                            .flex_1()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(layout::SPACE_MD))
+                                            .child(label)
+                                            .child(
+                                                div().text_color(t.text_muted).child(chord.clone()),
+                                            )
+                                    })
+                                    .action(action),
+                                );
+                            }
+                            if split {
+                                menu.separator().menu("Hide Pane", Box::new(HidePane))
+                            } else {
+                                menu
+                            }
+                        }),
                 )
                 .children(session.split.is_some().then(|| {
                     icon_button(

@@ -276,6 +276,8 @@ actions!(
         ToggleResults,
         ToggleSplit,
         SplitRight,
+        SplitLeft,
+        SplitUp,
         SplitDown,
         HidePane,
         ToggleRowPanel,
