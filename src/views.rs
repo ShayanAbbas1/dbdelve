@@ -69,7 +69,7 @@ use crate::{
     palette::Command,
     result_grid,
     result_grid::{NewValue, ResultGrid},
-    scroller::{SmoothScrollable, scroll_to, smooth, smooth_for, smooth_scoped},
+    scroller::{SmoothScrollable, scroll_to, smooth_for, smooth_scoped},
     selectable::SelectableStyledText,
     session::{
         Conflict, EditMode, Explained, FileBinding, ObjectBody, ObjectTab, OpenRoutine, Profile,
@@ -222,10 +222,10 @@ pub fn render_main_content(
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
     let session = &profile.session;
-    let mut surface = |tab: Tab, cx: &mut Context<Workspace>| {
+    let mut surface = |tab: Tab, pane: usize, cx: &mut Context<Workspace>| {
         // Only the focused tab owns the shared inspector inputs and
         // commands. Its neighbour can still paint its own buffer and rows.
-        let row_panel = (tab == session.active).then_some(row_panel);
+        let row_panel = (pane == session.active_pane).then_some(row_panel);
         let object = match tab {
             Tab::Object(id) => session.objects.iter().find(|object| object.id == id),
             Tab::Query(_) => None,
@@ -252,6 +252,7 @@ pub fn render_main_content(
             ),
             None => render_query_surface(
                 profile,
+                pane,
                 match tab {
                     Tab::Query(id) => session.query_tab(id),
                     Tab::Object(_) => None,
@@ -268,90 +269,71 @@ pub fn render_main_content(
     };
     let body = if let Some(split) = &session.split {
         let t = *theme(cx);
-        let mut pane = |tab: Tab, other_focus: &gpui::FocusHandle| {
-            let active = tab == session.active;
+        let mut pane = |group: &crate::session::Pane| {
+            let tab = group.tab;
+            let id = group.id;
+            let active = id == session.active_pane;
             let query = match tab {
                 Tab::Query(id) => session.query_tab(id),
                 Tab::Object(_) => None,
             };
-            let (glyph, label) = pane_label(profile, tab);
-            let workspace = cx.entity();
-            let source = DragTab {
-                workspace: cx.entity_id(),
-                profile: profile.id.clone(),
-                tab,
-            };
-            let header = control_row()
-                .gap(px(layout::SPACE_SM))
-                .border_b_1()
-                .border_color(if active { t.accent.opaque() } else { t.border })
-                .when(active, |bar| bar.bg(t.accent.alpha(0.06)))
-                .text_color(if active { t.text } else { t.text_muted })
-                .text_size(px(layout::chrome(layout::TEXT_SM)))
-                .child(
-                    div()
-                        .id("pane-title")
-                        .debug_selector(move || format!("pane-title-{tab:?}"))
-                        .flex()
-                        .flex_1()
-                        .min_w_0()
-                        .h_full()
-                        .items_center()
-                        .gap(px(layout::SPACE_SM))
-                        .cursor(gpui::CursorStyle::OpenHand)
-                        .child(
-                            icon(glyph)
-                                .size(px(layout::chrome(layout::ICON_SIZE)))
-                                .text_color(if active { t.accent } else { t.text_muted }),
-                        )
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .font_weight(FontWeight::MEDIUM)
-                                .child(label.clone()),
-                        )
-                        .on_drag(source, move |source, grab, _, cx| {
-                            workspace.update(cx, |w, cx| {
-                                w.drag_label(source, grab, label.clone().into(), cx)
-                            })
-                        }),
-                )
-                .children(query.map(|query| {
-                    query_actions(query, profile.config.engine(), custom_limit, true, cx)
-                }));
-            let body = surface(tab, cx);
+            let header = render_tab_strip(
+                profile,
+                Some(group),
+                profiles,
+                mode,
+                color_titlebar,
+                zoom,
+                strip,
+                keybindings,
+                cx,
+            );
+            let tools = query.map(|query| {
+                control_row()
+                    .justify_end()
+                    .border_b_1()
+                    .border_color(t.border)
+                    .child(query_actions(
+                        query,
+                        profile.config.engine(),
+                        custom_limit,
+                        true,
+                        cx,
+                    ))
+            });
+            let body = surface(tab, id, cx);
             let body = if !active && query.is_none() {
-                inactive_preview(body, tab, cx)
+                inactive_preview(body, id, tab, cx)
             } else {
                 body
             };
             let content = div()
-                .id(SharedString::from(tab.scroll_scope(&profile.id)))
+                .id(SharedString::from(format!("pane-{}-{id}", profile.id)))
                 .relative()
                 .size_full()
                 .flex()
                 .flex_col()
                 .overflow_hidden()
                 .child(header)
+                .children(tools)
                 .child(div().flex_1().min_h_0().child(body))
                 // The editor must receive the original press to place its
                 // caret. Activate before dispatch, unless a Row save holds us.
                 .when(!active, |pane| {
-                    pane.track_focus(other_focus)
+                    pane.track_focus(&group.focus)
                         .debug_selector(|| "focus-other-pane".into())
                         .capture_any_mouse_down(cx.listener(move |workspace, _, window, cx| {
-                            workspace.activate_tab(tab, window, cx);
+                            workspace.switch_tab(id, tab, false, window, cx);
                             if workspace
                                 .profile()
-                                .is_none_or(|profile| profile.session.active != tab)
+                                .is_none_or(|profile| profile.session.active_pane != id)
                             {
                                 cx.stop_propagation();
                             }
                         }))
                 });
             content
-                .children(pane_target(profile, tab, strip, cx))
+                .children(pane_target(profile, id, tab, strip, cx))
                 .into_any_element()
         };
         let (layout, width, height) = render_split(split, &mut pane);
@@ -372,8 +354,8 @@ pub fn render_main_content(
         div()
             .relative()
             .size_full()
-            .child(surface(session.active, cx))
-            .children(pane_target(profile, session.active, strip, cx))
+            .child(surface(session.active, 0, cx))
+            .children(pane_target(profile, 0, session.active, strip, cx))
             .into_any_element()
     };
 
@@ -383,16 +365,19 @@ pub fn render_main_content(
         .flex_col()
         // Chrome, so the strip reads as the frame the surfaces sit in --
         // and chrome is the frost, which is already painted beneath it.
-        .child(render_tab_strip(
-            profile,
-            profiles,
-            mode,
-            color_titlebar,
-            zoom,
-            strip,
-            keybindings,
-            cx,
-        ))
+        .children(session.split.is_none().then(|| {
+            render_tab_strip(
+                profile,
+                None,
+                profiles,
+                mode,
+                color_titlebar,
+                zoom,
+                strip,
+                keybindings,
+                cx,
+            )
+        }))
         .child(div().flex_1().min_h_0().child(body))
         .into_any_element()
 }
@@ -402,6 +387,7 @@ pub fn render_main_content(
 /// measured bounds, including after resizing a nested group.
 fn pane_target(
     profile: &Profile,
+    id: usize,
     tab: Tab,
     strip: &TabStrip,
     cx: &mut Context<Workspace>,
@@ -409,7 +395,7 @@ fn pane_target(
     let (source, label) = strip.source.as_ref()?;
     if !cx.has_active_drag()
         || label.upgrade().is_none()
-        || source.tab == tab
+        || (source.pane == id && source.tab == tab && profile.session.pane_tabs().len() == 1)
         || source.profile != profile.id
     {
         return None;
@@ -421,6 +407,9 @@ fn pane_target(
         div()
             .absolute()
             .inset_0()
+            .when(profile.session.split.is_some(), |el| {
+                el.top(px(layout::chrome(layout::TAB_HEIGHT)))
+            })
             .occlude()
             .debug_selector(move || format!("pane-target-{tab:?}"))
             .child(
@@ -443,7 +432,7 @@ fn pane_target(
             )
             .on_drop(cx.listener(move |w, drag: &DragTab, window, cx| {
                 let (side, _) = crate::tab_drag::landing(bounds.get(), window.mouse_position());
-                w.drop_pane(drag, tab, side, window, cx);
+                w.drop_pane(drag, id, side, None, window, cx);
             })),
     )
 }
@@ -451,12 +440,12 @@ fn pane_target(
 /// A divider must leave room for every pane below it on its own axis.
 fn render_split(
     node: &crate::session::TabSplit,
-    pane: &mut impl FnMut(Tab, &gpui::FocusHandle) -> AnyElement,
+    pane: &mut impl FnMut(&crate::session::Pane) -> AnyElement,
 ) -> (AnyElement, f32, f32) {
     use crate::session::TabSplit;
     match node {
-        TabSplit::Pane { tab, focus, .. } => (
-            pane(*tab, focus),
+        TabSplit::Pane(group) => (
+            pane(group),
             180.,
             layout::EDITOR_MIN_HEIGHT
                 + layout::RESULTS_MIN_HEIGHT
@@ -501,7 +490,12 @@ fn scratch_label(position: usize) -> String {
 
 /// Grids can have a live edit under the pointer. The first press
 /// selects the pane without changing a cell or firing a grid command.
-fn inactive_preview(body: AnyElement, tab: Tab, cx: &mut Context<Workspace>) -> AnyElement {
+fn inactive_preview(
+    body: AnyElement,
+    pane: usize,
+    tab: Tab,
+    cx: &mut Context<Workspace>,
+) -> AnyElement {
     div()
         .relative()
         .size_full()
@@ -519,7 +513,7 @@ fn inactive_preview(body: AnyElement, tab: Tab, cx: &mut Context<Workspace>) -> 
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |workspace, _, window, cx| {
-                        workspace.activate_tab(tab, window, cx);
+                        workspace.switch_tab(pane, tab, false, window, cx);
                         cx.stop_propagation();
                     }),
                 ),
@@ -703,6 +697,7 @@ fn render_editor_surface(
 #[allow(clippy::too_many_arguments)]
 fn render_query_surface(
     profile: &Profile,
+    pane: usize,
     tab: Option<&QueryTab>,
     editor_font_size: f32,
     row_panel: Option<&RowPanel>,
@@ -775,6 +770,37 @@ fn render_query_surface(
             cx,
         ),
     });
+    // GPUI stores the caret, focus handle and last measured bounds on the editor.
+    // Mounting it twice sends clicks to the wrong coordinates. Only the focused
+    // view edits the document. Other visible views mirror its text.
+    let editor = if row_panel.is_none()
+        && tab.file.is_some()
+        && profile.session.split.as_ref().is_some_and(|tree| {
+            tree.find(&|p| p.id != pane && p.tab == Tab::Query(tab.id))
+                .is_some()
+        }) {
+        let text = tab.editor.read(cx).value();
+        let syntax = profile.config.engine().syntax();
+        let mirror = window.use_keyed_state(
+            format!("file-preview-{}-{pane}-{}", profile.id, tab.id),
+            cx,
+            |window, cx| {
+                EditorState::new(window, cx)
+                    .language(syntax.highlighter())
+                    .soft_wrap(false)
+                    .placeholder(syntax.placeholder())
+                    .default_value(text.to_string())
+            },
+        );
+        if mirror.read(cx).value() != text {
+            mirror.update(cx, |state, cx| {
+                state.set_value(text.to_string(), window, cx)
+            });
+        }
+        mirror
+    } else {
+        tab.editor.clone()
+    };
     render_editor_surface(
         // Keyed by the buffer rather than the profile: two query tabs are two
         // splits, and sharing one id would carry the first one's drag position
@@ -783,7 +809,7 @@ fn render_query_surface(
             gpui::ElementId::from("query-result-split"),
             gpui::SharedString::from(format!("{}-{}", profile.id, tab.id)),
         )),
-        &tab.editor,
+        &editor,
         editor_font_size,
         &tab.query,
         tab.file
@@ -822,7 +848,7 @@ fn render_query_surface(
         if row_panel.is_some() {
             bottom
         } else {
-            bottom.map(|body| inactive_preview(body, Tab::Query(tab.id), cx))
+            bottom.map(|body| inactive_preview(body, pane, Tab::Query(tab.id), cx))
         },
         cx,
     )
@@ -4775,6 +4801,7 @@ pub(crate) fn render_transaction(
 #[allow(clippy::too_many_arguments)]
 fn render_tab_strip(
     front: &Profile,
+    pane: Option<&crate::session::Pane>,
     profiles: &[Profile],
     mode: ViewMode,
     color_titlebar: bool,
@@ -4786,8 +4813,12 @@ fn render_tab_strip(
     let t = *theme(cx);
     let workspace = cx.entity().downgrade();
     let session = &front.session;
-    let runnable = session.editor(session.active).is_some();
-    let complex = mode == ViewMode::Complex;
+    let pane_id = pane.map_or(0, |p| p.id);
+    let focused = pane_id == session.active_pane;
+    let split = pane.is_some();
+    let current = pane.map_or(session.active, |p| p.tab);
+    let runnable = session.editor(current).is_some();
+    let complex = mode == ViewMode::Complex && !split;
     let code = fonts(cx).editor.clone();
 
     // Full height, so the rail at its foot lands on the strip's hairline.
@@ -4965,6 +4996,7 @@ fn render_tab_strip(
         };
         let source = DragTab {
             workspace: owner.entity_id(),
+            pane: pane_id,
             profile: front.id.clone(),
             tab,
         };
@@ -4984,11 +5016,22 @@ fn render_tab_strip(
                         .profile()
                         .map(|p| pane_label(p, tab).1)
                         .unwrap_or_default();
-                    workspace.begin_tab_drag(begin_key.clone(), pointer, cx);
+                    if !split {
+                        workspace.begin_tab_drag(begin_key.clone(), pointer, cx);
+                    }
                     workspace.drag_label(source, grab, label.into(), cx)
                 })
             })
+            .when(split, |chip| {
+                chip.on_drop(cx.listener(move |w, drag: &DragTab, window, cx| {
+                    w.drop_pane(drag, pane_id, None, Some(tab), window, cx);
+                    cx.stop_propagation();
+                }))
+            })
             .on_prepaint(move |chip, _, _| {
+                if split {
+                    return;
+                }
                 let mut bounds = bounds.borrow_mut();
                 match bounds.iter_mut().find(|(key, _)| *key == bounds_key) {
                     Some(entry) => entry.1 = chip,
@@ -5026,7 +5069,7 @@ fn render_tab_strip(
         let tint = tint_of(profile);
         // The chip in front is one of the connection in front only; every
         // connection keeps its own tab in front for when it comes back.
-        let active_is = |tab: Tab| is_front && session.active == tab;
+        let active_is = |tab: Tab| is_front && current == tab;
         let rail_of = |tab: Tab, group: &str| rail(active_is(tab), tint, group);
         let icon_of = |tab: Tab, path: &'static str| match tint {
             Some(color) => tinted_icon(color, profile, tab, path),
@@ -5246,7 +5289,12 @@ fn render_tab_strip(
         let default_keys = session.default_chips();
         let order = session.strip_order();
         let mut placed: Vec<(TabKey, AnyElement)> = default_keys.into_iter().zip(tabs).collect();
-        placed.sort_by_key(|(key, _)| order.iter().position(|placed| placed == key));
+        if let Some(p) = pane {
+            placed.retain(|(k, _)| session.tab_of(k).is_some_and(|t| p.tabs.contains(&t)));
+            placed.sort_by_key(|(k, _)| p.tabs.iter().position(|t| Some(*t) == session.tab_of(k)));
+        } else {
+            placed.sort_by_key(|(key, _)| order.iter().position(|placed| placed == key));
+        }
         placed.into_iter().map(|(_, chip)| chip).collect()
     };
     // Simple mode draws the connection in front; complex mode every one, in
@@ -5291,7 +5339,11 @@ fn render_tab_strip(
                 .right_0()
                 .bottom_0()
                 .h(px(1.))
-                .bg(t.border),
+                .bg(if focused && split {
+                    t.accent.opaque()
+                } else {
+                    t.border
+                }),
         )
         .text_size(px(layout::chrome(layout::TEXT_SM)))
         .child(
@@ -5304,7 +5356,16 @@ fn render_tab_strip(
                 .items_center()
                 .gap(px(layout::SPACE_XS / 2.))
                 .overflow_x_scroll()
-                .smooth_scroll(&smooth("tab-strip", cx))
+                .smooth_scroll(&smooth_scoped(
+                    "tab-strip",
+                    pane.map_or_else(String::new, |p| format!("{}-{}", front.id, p.id)),
+                    cx,
+                ))
+                .when(split, |bar| {
+                    bar.on_drop(cx.listener(move |w, drag: &DragTab, window, cx| {
+                        w.drop_pane(drag, pane_id, None, None, window, cx)
+                    }))
+                })
                 .on_drag_move::<DragTab>({
                     let workspace = workspace.clone();
                     move |event, _, cx| {
@@ -5373,7 +5434,13 @@ fn render_tab_strip(
                 .flex_shrink_0()
                 .child(
                     icon_button("split-menu", icon::SPLIT, Tone::Quiet, Control::Compact, t)
-                        .debug_selector(|| "split-menu".into())
+                        .debug_selector(move || {
+                            if focused {
+                                "split-menu".into()
+                            } else {
+                                format!("split-menu-{pane_id}")
+                            }
+                        })
                         .tooltip("Split pane")
                         .dropdown_menu(move |menu, _, _| {
                             let mut menu = menu.min_w(px(layout::chrome(210.))).scrollable(false);
@@ -5418,7 +5485,13 @@ fn render_tab_strip(
                         Control::Compact,
                         t,
                     )
-                    .debug_selector(|| "toggle-split".into())
+                    .debug_selector(move || {
+                        if focused {
+                            "toggle-split".into()
+                        } else {
+                            format!("toggle-split-{pane_id}")
+                        }
+                    })
                     .tooltip(hint("Exit split screen", "toggle_split"))
                     .on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleSplit), cx))
                 }))

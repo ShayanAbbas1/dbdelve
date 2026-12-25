@@ -3249,11 +3249,15 @@ impl Workspace {
     }
 
     pub(crate) fn activate_tab(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
-        self.switch_tab(tab, false, window, cx);
+        let Some(profile) = self.profile() else {
+            return;
+        };
+        self.switch_tab(profile.session.destination(tab), tab, false, window, cx);
     }
 
-    pub(super) fn switch_tab(
+    pub(crate) fn switch_tab(
         &mut self,
+        pane: usize,
         tab: Tab,
         hide_current: bool,
         window: &mut Window,
@@ -3271,14 +3275,24 @@ impl Workspace {
             return;
         };
         let front = profile.session.active;
-        if front != tab && profile.session.edit_mode(front) == EditMode::Row {
+        let current = profile.session.active_pane;
+        if profile
+            .session
+            .split
+            .as_ref()
+            .is_some_and(|tree| tree.get(pane).is_none())
+        {
+            return;
+        }
+        if (front != tab || pane != current) && profile.session.edit_mode(front) == EditMode::Row {
             let then = if let Some(handles) = profile
                 .session
                 .split
                 .as_ref()
-                .and_then(|tree| tree.handles(front, tab))
+                .and_then(|tree| tree.handles(current, pane))
             {
                 AfterEdits::FocusPane {
+                    pane,
                     handles,
                     next: tab,
                     hide_current,
@@ -3292,12 +3306,22 @@ impl Workspace {
         }
         if let Some(profile) = self.profile_mut() {
             let session = &mut profile.session;
-            if hide_current {
-                session.remove_pane(front);
-            } else if !session.shows(tab)
-                && let Some(pane) = session.split.as_mut().and_then(|tree| tree.pane_mut(front))
-            {
-                *pane = Self::tab_pane(tab, window, cx);
+            let merging = if hide_current {
+                session.pane_tabs()
+            } else {
+                Vec::new()
+            };
+            if let Some(group) = session.split.as_mut().and_then(|tree| tree.group_mut(pane)) {
+                session.active_pane = pane;
+                for t in merging.iter().copied().chain([tab]) {
+                    if !group.tabs.contains(&t) {
+                        group.tabs.push(t)
+                    }
+                }
+                group.tab = tab;
+            }
+            for t in merging {
+                session.detach(Some(current), t)
             }
             profile.session.active = tab;
             profile.session.clear_prompts();
