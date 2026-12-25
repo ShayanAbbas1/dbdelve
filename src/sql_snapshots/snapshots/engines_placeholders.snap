@@ -79,3 +79,9 @@ source: src/sql_snapshots.rs
 [generic] database => |Optional|
 [generic] user => |Required|
 [generic] path => |/path/to/app.sqlite|
+[oracle] name => |Named after the database|
+[oracle] host => |localhost|
+[oracle] port => ||
+[oracle] database => |Optional|
+[oracle] user => |Required|
+[oracle] path => |/path/to/app.sqlite|

@@ -411,6 +411,8 @@ pub enum Engine {
     /// SQL with no dialect of its own, reached through a plugin. No built-in
     /// driver: nothing in DBDelve opens a connection to it.
     Generic,
+    /// Generic SQL with Oracle's paging, reached the same way.
+    Oracle,
 }
 
 /// The words an engine's plans use for each kind of number they can carry:
@@ -526,9 +528,14 @@ impl ExplainMode {
     }
 }
 
-/// Why a profile cannot be made for `Engine::Generic` from anything but a plugin.
-pub(crate) const GENERIC_REFUSAL: &str =
-    "Generic SQL has no driver of its own; connect through ODBC.";
+/// Why a profile cannot be made for an engine with no built-in driver from
+/// anything but a plugin.
+pub(crate) fn no_driver_refusal(engine: Engine) -> String {
+    format!(
+        "{} has no driver of its own; connect through ODBC.",
+        engine.label()
+    )
+}
 
 impl Engine {
     /// Everything that sets this engine apart, as data.
@@ -547,6 +554,7 @@ impl Engine {
             Self::MongoDb => &spec::MONGODB,
             Self::Redis => &spec::REDIS,
             Self::Generic => &spec::GENERIC,
+            Self::Oracle => &spec::ORACLE,
         }
     }
 
@@ -576,7 +584,7 @@ impl Engine {
     }
 
     /// Presentation order, which is the order the form's chips appear in.
-    pub const ALL: [Self; Self::Generic as usize + 1] = [
+    pub const ALL: [Self; 14] = [
         Self::Postgres,
         Self::MySql,
         Self::MariaDb,
@@ -590,6 +598,7 @@ impl Engine {
         Self::MongoDb,
         Self::Redis,
         Self::Generic,
+        Self::Oracle,
     ];
 
     pub fn label(self) -> &'static str {
@@ -771,7 +780,7 @@ impl Engine {
             // timing (D-19): structure only.
             Self::ClickHouse => PlanBasis::NONE,
             // Its spec has no `explain_plan`: never asked for a plan.
-            Self::Generic => PlanBasis::NONE,
+            Self::Generic | Self::Oracle => PlanBasis::NONE,
         }
     }
 
@@ -804,7 +813,12 @@ impl Engine {
             | Self::MariaDb
             | Self::SqlServer
             | Self::MongoDb => true,
-            Self::Turso | Self::Snowflake | Self::ClickHouse | Self::Redis | Self::Generic => false,
+            Self::Turso
+            | Self::Snowflake
+            | Self::ClickHouse
+            | Self::Redis
+            | Self::Generic
+            | Self::Oracle => false,
         }
     }
 
@@ -844,7 +858,7 @@ impl Engine {
             Self::ClickHouse => None,
             // A plugin's server is not known to read `BEGIN` as opening a
             // transaction (Db2 has no such statement), so none is driven.
-            Self::Generic => None,
+            Self::Generic | Self::Oracle => None,
         }
     }
 
@@ -1091,7 +1105,8 @@ impl Engine {
             | Self::Snowflake
             | Self::ClickHouse
             | Self::SqlServer
-            | Self::Generic => false,
+            | Self::Generic
+            | Self::Oracle => false,
         }
     }
 
@@ -2209,7 +2224,7 @@ impl ConnectionConfig {
             Engine::Snowflake => {
                 Err("Snowflake has no connection URL. Fill the fields in instead.".to_string())
             }
-            Engine::Generic => Err(GENERIC_REFUSAL.to_string()),
+            engine @ (Engine::Generic | Engine::Oracle) => Err(no_driver_refusal(engine)),
         }
     }
 
@@ -4140,6 +4155,23 @@ impl Connection {
         }
     }
 
+    /// A routine's whole `CREATE` statement, for reading: nothing dbdelve does
+    /// runs it. Only where [`Target::reads_routine_ddl`]; every other
+    /// connection's catalog already holds it.
+    pub fn routine_ddl(
+        &self,
+        schema: &str,
+        name: &str,
+        kind: RoutineKind,
+    ) -> Result<String, DbError> {
+        match self {
+            Self::MySql(connection) => connection.routine_ddl(schema, name, kind),
+            _ => Err(plain_error(
+                "This connection reads a routine's definition with its catalog.".into(),
+            )),
+        }
+    }
+
     /// A table's DDL for a schema export. An engine that adds its foreign keys
     /// after the rows gets them as statements of their own; every other
     /// engine's is [`Connection::ddl`] whole, its keys declared with the table.
@@ -5168,6 +5200,9 @@ pub struct Reference {
     pub referenced_column: String,
 }
 
+/// The most result grids shown for one submission, including its first set.
+pub(crate) const RESULT_GRID_LIMIT: usize = 16;
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct QueryResult {
     pub columns: Vec<Column>,
@@ -5197,8 +5232,8 @@ pub struct QueryResult {
     pub notice: Option<String>,
     /// What the server said while running the submission, in the order it said
     /// it: SQL Server's `PRINT` and informational messages, Postgres notices,
-    /// MySQL warnings. The whole submission's, on its first result; the sets
-    /// in `rest` carry none.
+    /// MySQL warnings. The first result can also explain why some sets were
+    /// omitted. The sets in `rest` carry no messages of their own.
     pub messages: Vec<String>,
     /// Each cell's type, row by row, where a column's type is not every one of
     /// its cells': a MongoDB field holds whatever each document put there. The
@@ -5225,11 +5260,8 @@ pub struct QueryResult {
     /// because these are the sets of one submission and a set has no
     /// submission of its own.
     ///
-    /// Empty on every engine but SQL Server. Everywhere else a submission
-    /// holds one statement — that is the unit `sql::queued_statements` splits
-    /// those engines on — so there is never a second set to carry. SQL Server
-    /// is split on the `GO`-separated batch instead, because a batch is a
-    /// scope boundary, and one batch readily returns several.
+    /// Used by SQL Server batches and MySQL or MariaDB procedure calls. A
+    /// single submission can return more than one set on these paths.
     pub rest: Vec<QueryResult>,
 }
 
@@ -5521,6 +5553,47 @@ pub fn render(cells: Vec<(usize, usize, String)>) -> Vec<(usize, usize, String, 
 }
 
 impl QueryResult {
+    /// Bound the number of grids the workspace can create from a submission.
+    pub(crate) fn limit_result_grids(&mut self) -> usize {
+        let extra_limit = RESULT_GRID_LIMIT - 1;
+        let omitted = self.rest.len().saturating_sub(extra_limit);
+        if omitted > 0 {
+            self.rest.truncate(extra_limit);
+            self.note_result_set_limit(omitted);
+        }
+        self.rest.len()
+    }
+
+    /// The first result can land without a window. Say what could not be shown.
+    pub(crate) fn keep_sets_with_grids(&mut self, extra_grids: usize) {
+        let omitted = self.rest.len().saturating_sub(extra_grids);
+        if omitted > 0 {
+            self.rest.truncate(extra_grids);
+            let sets = if omitted == 1 { "set" } else { "sets" };
+            self.note_result_sets(format!(
+                "Could not display {omitted} additional result {sets} because no window was available."
+            ));
+        }
+    }
+
+    pub(super) fn note_result_set_limit(&mut self, omitted: usize) {
+        let sets = if omitted == 1 { "set" } else { "sets" };
+        self.note_result_sets(format!(
+            "The display limit is {RESULT_GRID_LIMIT} result sets. Omitted {omitted} additional {sets}."
+        ));
+    }
+
+    fn note_result_sets(&mut self, message: String) {
+        match &mut self.notice {
+            Some(notice) => {
+                notice.push_str("\n\n");
+                notice.push_str(&message);
+            }
+            None => self.notice = Some(message.clone()),
+        }
+        self.messages.push(message);
+    }
+
     pub(crate) fn missing(&self, row: usize, col: usize) -> bool {
         self.cell_types.get(row).and_then(|types| types.get(col)) == Some(&MISSING)
     }
@@ -7947,7 +8020,7 @@ mod tests {
         let shapes = every_shape();
         assert_eq!(
             shapes.len(),
-            Engine::ALL.len(),
+            Target::tiles(&[crate::store::tests::odbc_plugin()]).count(),
             "a variant was added without a shape here"
         );
         for config in shapes {
@@ -9303,7 +9376,7 @@ mod tests {
         assert_eq!(Engine::parse("generic"), Ok(Engine::Generic));
         assert_eq!(
             ConnectionConfig::from_url("generic://x").unwrap_err(),
-            GENERIC_REFUSAL
+            "Generic SQL has no driver of its own; connect through ODBC."
         );
         assert!(!Target::tiles(&[]).any(|target| target.engine == Engine::Generic));
         assert_eq!(
@@ -10257,6 +10330,7 @@ mod tests {
                     | Engine::MongoDb
                     | Engine::Redis
                     | Engine::Generic
+                    | Engine::Oracle
             );
             assert_eq!(config.agent_reads_are_held(), expected, "{engine:?}");
         }

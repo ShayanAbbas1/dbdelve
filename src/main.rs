@@ -4,6 +4,7 @@
 mod actions;
 mod agent;
 mod channel;
+mod choices;
 mod completion;
 mod connection_form;
 mod db;
@@ -79,14 +80,14 @@ use actions::{
     NextProfile, NextResult, NextTab, OpenLogsFolder, OpenReference, OpenSettings, OpenSqlFiles,
     PreviousEdit, PreviousPage, PreviousProfile, PreviousResult, PreviousTab, Quit,
     RefreshConnection, RefreshRelation, RefuseEdit, RemoveFilter, RequestWriteMode,
-    ResetConfirmations, ResetEditorZoom, RollbackTransaction, RunQuery, SaveQuery, SaveQueryAs,
-    SearchEverything, SelectDatabase, SelectTheme, SetDefault, SetDefaultRowLimit, SetEmpty,
-    SetFilterColumn, SetFilterOperator, SetFilterRaw, SetMode, SetNull, SetQueryLimit, SetRowLimit,
-    ShowAll, ShowAllColumns, ShowEditor, ShowMessages, ShowReferences, SortActiveColumn,
-    SortColumn, SubmitConnection, SwitchConnection, ToggleAutoCommit, ToggleComment,
-    ToggleFilterJoin, ToggleJsonResults, ToggleMapResults, ToggleNextJoin, TogglePinColumn,
-    ToggleResults, ToggleRowEdit, ToggleRowPanel, ToggleSidebar, ToggleStructure, ZoomEditorIn,
-    ZoomEditorOut,
+    ResetConfirmations, ResetEditorZoom, RevertCell, RollbackTransaction, RunQuery, SaveQuery,
+    SaveQueryAs, SearchEverything, SelectDatabase, SelectTheme, SetDefault, SetDefaultRowLimit,
+    SetEmpty, SetFilterColumn, SetFilterOperator, SetFilterRaw, SetMode, SetNull, SetQueryLimit,
+    SetRowLimit, ShowAll, ShowAllColumns, ShowEditor, ShowMessages, ShowReferences,
+    SortActiveColumn, SortColumn, SubmitConnection, SwitchConnection, ToggleAutoCommit,
+    ToggleComment, ToggleFilterJoin, ToggleJsonResults, ToggleMapResults, ToggleNextJoin,
+    TogglePinColumn, ToggleResults, ToggleRowEdit, ToggleRowPanel, ToggleSidebar, ToggleStructure,
+    ZoomEditorIn, ZoomEditorOut,
 };
 use completion::SchemaCompletions;
 use connection_form::{ConnectionForm, default_profile_name};

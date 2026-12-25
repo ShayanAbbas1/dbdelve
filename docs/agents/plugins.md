@@ -23,6 +23,13 @@ plugin that ships. Where the code is:
   has one, is a statement the plugin can run on its one session. ClickHouse is
   left out, since its hold rides on each request and nothing a plugin is sent
   carries it. A plugin defines no engine, no fields and no spelling.
+- **An Oracle ODBC preview checks the visible columns first.** A driver
+  unable to fetch an `MDSYS.SDO_GEOMETRY` object can return no rows without
+  an error. On generated table previews only, `external::oracle` consults
+  `SYS.ALL_TAB_COLS` on the same session. It preserves the visible column
+  order and shows a text marker for non-NULL spatial cells, so a copy cannot
+  pass a missing value off as NULL. The projection passes the select gate
+  again and receives no edit target. A user's own query never takes this path.
 - **A plugin writes rows only in a proven dialect, and nothing else.**
   `external::writes_rows` is the allowlist, Postgres and Generic SQL, each
   with a conformance subject passing `generated_writes_round_trip` through a

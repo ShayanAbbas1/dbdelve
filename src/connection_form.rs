@@ -1320,7 +1320,9 @@ impl ConnectionForm {
             // An ACL user and a password are both optional: a server with
             // neither configured takes any connection.
             Engine::Redis => ConnectionConfig::Redis(self.server_requiring(&[], cx)?),
-            Engine::Generic => return Err(crate::db::GENERIC_REFUSAL.to_string()),
+            engine @ (Engine::Generic | Engine::Oracle) => {
+                return Err(crate::db::no_driver_refusal(engine));
+            }
         };
         self.named(config, cx)
     }
@@ -3652,6 +3654,11 @@ mod tests {
             suggested_dialect(Engine::Postgres, &reported("PostgreSQL")),
             None
         );
+        assert_eq!(
+            suggested_dialect(Engine::Generic, &reported("Oracle")),
+            Some(Engine::Oracle)
+        );
+        assert_eq!(suggested_dialect(Engine::Oracle, &reported("Oracle")), None);
         assert_eq!(
             suggested_dialect(Engine::Generic, &reported("DB2/LINUXX8664")),
             None
