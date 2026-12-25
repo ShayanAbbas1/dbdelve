@@ -7,7 +7,7 @@ use super::plugin::Plugin;
 use super::spec::{Abilities, SessionTimeZone};
 use super::{
     DbError, Engine, Fields, Property, RelationKind, SchemaExport, ServerConfig, Syntax,
-    clickhouse, duckdb, external, mssql, postgres, redis, turso,
+    clickhouse, duckdb, external, mssql, oracle, postgres, redis, turso,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -554,11 +554,12 @@ pub fn is_cancel(target: Target, error: &DbError) -> bool {
         Engine::Databricks => message == "Cancelled.",
         Engine::Snowflake => matches!(message, "SQL execution canceled" | "Cancelled."),
         Engine::SqlServer => message.starts_with(mssql::CANCELLED),
+        Engine::Oracle => oracle::is_cancel(message),
         Engine::MongoDb => message == "Cancelled.",
         Engine::Redis => message == redis::CANCELLED,
         Engine::ClickHouse => message == clickhouse::CANCELLED,
         // Nothing built in reaches them.
-        Engine::Generic | Engine::Oracle => false,
+        Engine::Generic => false,
     }
 }
 
@@ -619,6 +620,10 @@ pub fn cancel_cost(
              next command opens a new one."
                 .into(),
         ),
+        Engine::Oracle => Some(
+            "Cancel closes encrypted sessions and sessions that do not acknowledge the break. Uncommitted changes may roll back. Check the server before retrying."
+                .into(),
+        ),
         Engine::ClickHouse if !reads => Some(
             "ClickHouse has no transaction to roll back: what the statement had already written \
              stays."
@@ -632,8 +637,7 @@ pub fn cancel_cost(
         | Engine::Databricks
         | Engine::Snowflake
         | Engine::MongoDb
-        | Engine::Generic
-        | Engine::Oracle => None,
+        | Engine::Generic => None,
     }
 }
 
@@ -1037,7 +1041,7 @@ mod tests {
                 }
                 Engine::MySql | Engine::MariaDb | Engine::ClickHouse => Levels::DatabaseIsSchema,
                 Engine::MongoDb | Engine::Redis => Levels::DatabaseHoldsObjects,
-                Engine::Sqlite | Engine::Turso | Engine::Generic | Engine::Oracle => Levels::Flat,
+                Engine::Sqlite | Engine::Turso | Engine::Oracle | Engine::Generic => Levels::Flat,
             };
             assert_eq!(Target::built_in(engine).levels(), levels, "{engine:?}");
             // A plugin has none of the abilities whatever dialect it speaks.

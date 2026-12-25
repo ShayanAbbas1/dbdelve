@@ -168,12 +168,72 @@ pub(crate) fn value(
     column: Option<&str>,
     engine: Engine,
 ) -> Result<Option<Value>, String> {
-    match cell {
+    let parsed = match cell {
         Cell::Missing => Ok(None),
         Cell::Json(json) => json_value(json, rule, options, column, engine).map(Some),
         Cell::Text { text, quoted } => {
             text_value(text, *quoted, rule, options, column, engine).map(Some)
         }
+    }?;
+    if engine.implicit_import_transaction()
+        && let Some(column) = column
+    {
+        return parsed.map(|value| oracle_value(value, column)).transpose();
+    }
+    Ok(parsed)
+}
+
+/// Only quoted literals and NULL pass the SQL import gate. Avoid implicit
+/// date conversion and a decimal point interpreted as a grouping character
+/// by the destination session's NLS settings.
+fn oracle_value(value: Value, column: &str) -> Result<Value, String> {
+    let Some(text) = value.shown() else {
+        return Ok(Value::Null);
+    };
+    if text.is_empty() {
+        return Ok(Value::Null);
+    }
+    if text.len() > 4000 || text.contains('\0') {
+        return Err(
+            "Oracle imports allow up to 4000 bytes per value and no NUL characters.".into(),
+        );
+    }
+    let ty = column.to_ascii_uppercase();
+    match ty.split('(').next().unwrap_or_default().trim() {
+        "VARCHAR2" | "NVARCHAR2" | "CHAR" | "NCHAR" | "CLOB" | "NCLOB" | "LONG" => Ok(value),
+        "NUMBER" | "FLOAT" | "BINARY_FLOAT" | "BINARY_DOUBLE" => {
+            if text.contains(',') {
+                return Err("Choose a number rule to interpret the comma in this number.".into());
+            }
+            let Value::Number(n) = number(&text, Decimal::Dot)? else {
+                unreachable!()
+            };
+            let (mantissa, exponent) = n.split_once(['e', 'E']).unwrap_or((&n, "0"));
+            if let Some((whole, fraction)) = mantissa.split_once('.') {
+                let shift = exponent
+                    .parse::<i64>()
+                    .ok()
+                    .and_then(|e| e.checked_sub(fraction.len() as i64))
+                    .ok_or("Invalid Oracle numeric exponent.")?;
+                // Keep all digits, even beyond floating-point precision.
+                Ok(Value::Number(format!("{whole}{fraction}E{shift}")))
+            } else {
+                Ok(Value::Number(n))
+            }
+        }
+        "RAW" => {
+            let hex = text.strip_prefix("0x").unwrap_or(&text);
+            if hex.is_empty()
+                || !hex.len().is_multiple_of(2)
+                || !hex.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                return Err("RAW requires pairs of hexadecimal digits.".into());
+            }
+            Ok(Value::Text(hex.into()))
+        }
+        _ => Err(format!(
+            "Import Rows cannot safely write Oracle {column} values. Skip this column."
+        )),
     }
 }
 
@@ -514,6 +574,21 @@ mod tests {
     }
     fn v(cell: Cell, rule: Rule, o: &Options) -> Result<Option<Value>, String> {
         value(&cell, &rule, o, None, Engine::Postgres)
+    }
+
+    #[test]
+    fn oracle_imports_check_literal_sizes_nulls_and_hex_before_sending() {
+        let checked = |text: &str, ty: &str| oracle_value(Value::Text(text.into()), ty);
+        assert_eq!(checked("", "VARCHAR2(1)"), Ok(Value::Null));
+        assert_eq!(checked("0x00AB", "RAW(2)"), Ok(Value::Text("00AB".into())));
+        assert!(checked("0xBAD", "RAW(2)").is_err());
+        assert!(checked(&"é".repeat(2001), "CLOB").is_err());
+        assert!(checked("a\0b", "CLOB").is_err());
+        assert!(checked("1,5", "NUMBER").is_err());
+        assert_eq!(
+            checked("-12345678901234567890.1E2", "NUMBER"),
+            Ok(Value::Number("-123456789012345678901E1".into()))
+        );
     }
 
     #[test]

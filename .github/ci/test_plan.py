@@ -43,6 +43,8 @@ class Selection(unittest.TestCase):
         self.assertEqual(self.choose("dev/db2/seed.sh"), {"db2"})
         self.assertEqual(self.choose("dev/db2/seed.sh", "dev/mysql/init.sql"), LIVE | {"db2"})
         self.assertEqual(self.choose("dev/sqlite/seed.sql"), LIVE)
+        self.assertEqual(self.choose("dev/oracle/init/001-dbdelve-demo.sql"), LIVE)
+        self.assertEqual(self.choose("src/db/oracle.rs"), APP)
         self.assertEqual(self.choose("dev/duckdb/seed.sql"), APP)
         self.assertEqual(self.choose("src/db/mysql.rs"), APP)
         self.assertEqual(self.choose("src/db/mysql.rs", "src/db/spec.rs"), HOST)

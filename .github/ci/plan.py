@@ -20,7 +20,7 @@ PORTABLE = {
 # alone does not exercise it. Shared specs, gates and driver dispatch still do.
 NATIVE = {
     "src/db/clickhouse.rs", "src/db/duckdb.rs", "src/db/mongo.rs", "src/db/mssql.rs",
-    "src/db/mysql.rs", "src/db/postgres.rs", "src/db/redis.rs",
+    "src/db/mysql.rs", "src/db/oracle.rs", "src/db/postgres.rs", "src/db/redis.rs",
     "src/db/snowflake.rs", "src/db/sqlite.rs", "src/db/turso.rs",
 }
 PRESENTATION = {
@@ -43,7 +43,8 @@ def suites(path):
     if path.startswith("dev/db2/"):
         return {"db2"}
     if path.startswith((
-        "dev/clickhouse/", "dev/mongo/", "dev/mssql/", "dev/mysql/", "dev/postgres/",
+        "dev/clickhouse/", "dev/mongo/", "dev/mssql/", "dev/mysql/", "dev/oracle/",
+        "dev/postgres/",
         "dev/proxy/", "dev/redis/", "dev/sqlite/", "dev/ssh/",
     )):
         return LIVE

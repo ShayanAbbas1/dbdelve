@@ -8,7 +8,7 @@
 
 use super::{
     Builtin, ColumnDefinition, Fields, Property, RelationKind, Syntax, builtins, clickhouse,
-    duckdb, mongo, mssql, mysql, postgres, redis,
+    duckdb, mongo, mssql, mysql, oracle, postgres, redis,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -481,6 +481,9 @@ pub struct SqlSpec {
     /// One submission is already one transaction, so a generated batch
     /// needs no brackets.
     pub implicit_transaction: bool,
+    /// DML and locking reads start a transaction that outlives the statement.
+    /// A DDL statement commits it and the driver does not autocommit writes.
+    pub manual_dml: bool,
     pub skip_duplicates: SkipDuplicates,
     /// The markers the structure queries write into a column's default for
     /// one the server fills itself.
@@ -606,6 +609,7 @@ impl SqlSpec {
         count_all: CountAll::Count,
         transaction: Transaction::Begin,
         implicit_transaction: false,
+        manual_dml: false,
         skip_duplicates: SkipDuplicates::None,
         generated_defaults: &[],
         identity_defaults: &[],
@@ -772,6 +776,7 @@ pub enum Paging {
 pub enum SelectTop {
     Limit,
     Top,
+    /// `FETCH FIRST n ROWS ONLY`, which Oracle has in place of `LIMIT`.
     FetchFirst,
 }
 
@@ -2599,6 +2604,83 @@ pub(crate) const CLICKHOUSE: EngineSpec = EngineSpec {
     },
 };
 
+pub(crate) const ORACLE: EngineSpec = EngineSpec {
+    id: "oracle",
+    built_in_driver: true,
+    dbms_names: &["Oracle"],
+    label: "Oracle",
+    schemes: &["oracle"],
+    file_extensions: &[],
+    // A generic database glyph: Simple Icons carries no Oracle logo.
+    logo: "icons/engine-oracle.svg",
+    brand: 0xC74634,
+    syntax: Syntax::Sql,
+    layout: Fields::Server,
+    default_port: Some(oracle::DEFAULT_PORT),
+    takes_options: false,
+    takes_service: false,
+    takes_startup_script: false,
+    keeps_alive: false,
+    driver_properties: &[],
+    resolves_srv: false,
+    // The "database" a profile names is a service, and a service holds users:
+    // there is no list of databases to put the system ones last in.
+    system_databases: &[],
+    binary_types: &["raw", "long raw", "blob", "bfile"],
+    binary_text: Some(BinaryText::ZeroX),
+    numeric_types: &["binary_float", "binary_double"],
+    type_wrappers: &[],
+    hints: Hints {
+        database: "Service name",
+        user: "Required",
+        ..Hints::DEFAULT
+    },
+    sql: SqlSpec {
+        // Oracle reads a bare name as upper case, so `emp` is `EMP` and a
+        // quoted `"emp"` is another table.
+        identifier_folds_upper: true,
+        paging: Paging::OffsetFetchByKey,
+        manual_dml: true,
+        generated_defaults: &[
+            DefaultMarker::Exact("GENERATED AS IDENTITY"),
+            DefaultMarker::Exact("GENERATED ALWAYS AS VIRTUAL"),
+        ],
+        identity_defaults: &[DefaultMarker::Exact("GENERATED AS IDENTITY")],
+        select_top: SelectTop::FetchFirst,
+        // The grammar the filter gate reads has no `ESCAPE`, and Oracle has no
+        // default escape character: see `SubstringMatch::LikePlain`.
+        substring: SubstringMatch::LikePlain,
+        regex: RegexMatch::RegexpLike,
+        // `BEGIN` opens a PL/SQL block, and a transaction opens itself with the
+        // first statement. Nothing here sends a bracketed batch yet: the grid
+        // does not write on this engine, so `transactions` stays off.
+        transactions: false,
+        // The parser stays Generic on purpose. It is the strictest: a call it
+        // does not know needs Read-write, and `s.NEXTVAL` is read as the
+        // sequence advance it is. sqlparser's Oracle dialect would loosen both.
+        parser_dialect: ParserDialect::Generic,
+        // No session-level read-only: `SET TRANSACTION READ ONLY` ends with the
+        // transaction. A Read-only profile is held by `sql::gate` alone.
+        read_only_session: ReadOnlySession::None,
+        builtin_functions: include_str!("functions/generic.txt"),
+        break_text: BreakText::PipedChr,
+        builtins: builtins::ansi::BUILTINS,
+        ..SqlSpec::ANSI
+    },
+    // Imports own a session and can commit its implicit transaction.
+    // Grid writes would share the user's pending work.
+    abilities: Abilities {
+        imports: true,
+        copies_ddl: true,
+        draws_diagrams: true,
+        ..Abilities::NONE
+    },
+    hooks: Hooks {
+        fetched_literal: Some(oracle::fetched_literal),
+        ..Hooks::NONE
+    },
+};
+
 pub(crate) const GENERIC: EngineSpec = EngineSpec {
     id: "generic",
     built_in_driver: false,
@@ -2645,20 +2727,4 @@ pub(crate) const GENERIC: EngineSpec = EngineSpec {
     },
     abilities: Abilities::NONE,
     hooks: Hooks::NONE,
-};
-
-/// Oracle through the ODBC bridge: Generic SQL with Oracle's paging, since
-/// Oracle has no `LIMIT` (ORA-00933). `OFFSET … FETCH` needs 12.1 or later.
-pub(crate) const ORACLE: EngineSpec = EngineSpec {
-    id: "oracle",
-    dbms_names: &["Oracle"],
-    label: "Oracle",
-    schemes: &["oracle"],
-    brand: 0xC74634,
-    sql: SqlSpec {
-        paging: Paging::OffsetFetchByKey,
-        select_top: SelectTop::FetchFirst,
-        ..GENERIC.sql
-    },
-    ..GENERIC
 };

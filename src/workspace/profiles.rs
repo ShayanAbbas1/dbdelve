@@ -860,6 +860,7 @@ impl Workspace {
             | ConnectionConfig::MySql(server)
             | ConnectionConfig::MariaDb(server)
             | ConnectionConfig::SqlServer(server)
+            | ConnectionConfig::Oracle(server)
             | ConnectionConfig::ClickHouse(server)
             | ConnectionConfig::Redis(server)
             | ConnectionConfig::MongoDb(crate::db::MongoConfig { server, .. }) => {
@@ -4726,6 +4727,7 @@ fn stored_config(
         | Engine::MySql
         | Engine::MariaDb
         | Engine::SqlServer
+        | Engine::Oracle
         | Engine::ClickHouse
         | Engine::MongoDb
         | Engine::Redis => {
@@ -4761,6 +4763,7 @@ fn stored_config(
                 Engine::MySql => ConnectionConfig::MySql(server),
                 Engine::MariaDb => ConnectionConfig::MariaDb(server),
                 Engine::SqlServer => ConnectionConfig::SqlServer(server),
+                Engine::Oracle => ConnectionConfig::Oracle(server),
                 Engine::ClickHouse => ConnectionConfig::ClickHouse(server),
                 Engine::Redis => ConnectionConfig::Redis(server),
                 Engine::MongoDb => ConnectionConfig::MongoDb(crate::db::MongoConfig {
@@ -4779,7 +4782,7 @@ fn stored_config(
         }
         // `restored_config` and `decode_profiles` hold such a profile back
         // before it reaches here.
-        engine @ (Engine::Generic | Engine::Oracle) => {
+        engine @ Engine::Generic => {
             unreachable!("{}", crate::db::no_driver_refusal(engine))
         }
         Engine::Databricks => ConnectionConfig::Databricks(crate::db::DatabricksConfig {

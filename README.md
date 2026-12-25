@@ -66,10 +66,10 @@ from source and where your data lives are all in [docs/install.md](docs/install.
 ## Supported databases
 
 Postgres, MySQL, MariaDB, SQLite, Turso, DuckDB, Snowflake, Databricks,
-SQL Server, MongoDB, Redis (and Valkey, KeyDB, Dragonfly) and ClickHouse.
+SQL Server, Oracle, MongoDB, Redis (and Valkey, KeyDB, Dragonfly) and ClickHouse.
 
 Any other database with an ODBC driver is reachable through the bundled ODBC
-bridge, with that driver installed: IBM Db2, Oracle, SAP HANA, SAP ASE
+bridge, with that driver installed: IBM Db2, SAP HANA, SAP ASE
 (Sybase), Informix, Teradata, Vertica, Exasol, Firebird, Amazon Redshift,
 Google BigQuery, Apache Hive, Trino and Presto, Dremio,
 InterSystems IRIS, Microsoft Access and more. See
@@ -132,7 +132,7 @@ InterSystems IRIS, Microsoft Access and more. See
   rest. Each diagram tab shows one schema. Click a
   table to light up what it joins, drag cards where you want them, and export
   the diagram as SVG, PNG or Mermaid. Postgres, MySQL, MariaDB, SQL Server,
-  SQLite, Turso, DuckDB and Snowflake.
+  SQLite, Turso, DuckDB, Snowflake and Oracle.
 
   ![The ER diagram of the public schema: accounts in focus, joined to orders by a one-to-many edge, the rest of the tables dimmed, and a minimap in the corner](assets/screenshots/diagram.png)
 

@@ -27922,6 +27922,39 @@ fn ssm_form_reopens_with_the_same_route(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn an_oracle_wallet_survives_edits_in_every_tls_mode(cx: &mut TestAppContext) {
+    use crate::db::SslMode;
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        cx.update(|window, cx| {
+            workspace.update(cx, |_, cx| {
+                let config = ConnectionConfig::from_url(
+                    "oracle://ada@db.example.test/FREEPDB1?sslmode=require&sslrootcert=/wallet",
+                )
+                .unwrap();
+                let mut form = ConnectionForm::new(Some(&config), window, cx);
+                for mode in [
+                    SslMode::Require,
+                    SslMode::Prefer,
+                    SslMode::VerifyCa,
+                    SslMode::VerifyFull,
+                ] {
+                    form.set_sslmode(mode);
+                    assert!(form.shows_root_certificate(cx));
+                    assert_eq!(
+                        form.server(cx).unwrap().root_certificate.as_deref(),
+                        Some("/wallet")
+                    );
+                }
+                form.set_sslmode(SslMode::Disable);
+                assert!(!form.shows_root_certificate(cx));
+                assert!(form.server(cx).unwrap().root_certificate.is_none());
+            });
+        });
+    });
+}
+
+#[gpui::test]
 fn a_url_fills_the_client_certificate_only_where_its_engine_takes_one(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch(cx);

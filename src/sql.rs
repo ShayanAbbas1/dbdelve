@@ -368,6 +368,10 @@ pub fn paged(engine: Engine, statement: &str, key: &[String]) -> Option<String> 
     }
 }
 
+/// What an `OFFSET … FETCH` page is ordered by when nothing orders it: a
+/// constant, so the clause is satisfied and no row order is promised.
+const UNORDERED: &str = " ORDER BY (SELECT NULL)";
+
 /// A generated preview's page, spelled the way `spec` reads one.
 ///
 /// Every engine but SQL Server takes the `LIMIT … OFFSET …` a preview is
@@ -450,7 +454,7 @@ pub(crate) fn sql_paged(spec: &EngineSpec, statement: &str, key: &[String]) -> O
         Some(_) => String::new(),
         None => {
             key.iter()
-                .fold("ORDER BY (SELECT NULL)".to_string(), |order, column| {
+                .fold(UNORDERED.trim_start().to_string(), |order, column| {
                     format!("{order}, {}", spec.quote_identifier(column))
                 })
                 + " "
@@ -490,12 +494,18 @@ pub(crate) fn offset_fetch(statement: &str) -> Option<(&str, usize, usize)> {
 pub fn unpaged(statement: &str) -> String {
     let unpage = || {
         let (head, offset, rows) = offset_fetch(statement)?;
-        // A sort the user asked for ends in its direction, never in a quoted
-        // key column, so one inside a filter's string literal is left alone.
-        let head = head
-            .rsplit_once(" ORDER BY (SELECT NULL)")
-            .filter(|(_, key)| key.is_empty() || (key.starts_with(", ") && key.ends_with('"')))
-            .map_or(head, |(head, _)| head);
+        // Only a real ORDER token starts the pager's marker. Both a
+        // filter literal and a quoted key can contain a marker of their own.
+        let tokens = located_tokens(&GenericDialect {}, head)?;
+        let head = tokens.iter().rev().find_map(|(token, range)| {
+            if !matches!(token, Token::Word(word) if word.keyword == Keyword::ORDER && word.quote_style.is_none()) {
+                return None;
+            }
+            let start = range.start.checked_sub(1)?;
+            let order = head.get(start..)?;
+            let key = order.strip_prefix(UNORDERED)?;
+            (key.is_empty() || (key.starts_with(", ") && key.ends_with('"'))).then(|| &head[..start])
+        }).unwrap_or(head);
         Some(format!("{head} LIMIT {rows} OFFSET {offset}"))
     };
     unpage()
@@ -6194,6 +6204,24 @@ pub(crate) fn leaves(engine: Engine, sql: &str) -> Leaves {
             };
             if defines_stored_program(engine, &tokens) {
                 leaves.transaction = Some(false);
+            } else if engine.spec().sql.manual_dml
+                && matches!(
+                    first,
+                    Some(
+                        Keyword::BEGIN
+                            | Keyword::DECLARE
+                            | Keyword::CALL
+                            | Keyword::INSERT
+                            | Keyword::UPDATE
+                            | Keyword::DELETE
+                            | Keyword::MERGE
+                            | Keyword::LOCK
+                    )
+                )
+            {
+                // PL/SQL and dialect-specific DML can escape the Generic
+                // parser. Keep their session until an explicit end is known.
+                leaves.transaction = Some(true);
             }
         }
     }
@@ -6572,7 +6600,25 @@ fn savepoint_opens_transaction(engine: Engine) -> bool {
 
 impl Leaves {
     fn add(&mut self, engine: Engine, statement: &Statement) {
+        let manual_dml = engine.spec().sql.manual_dml;
+        let ddl_commits = manual_dml || implicitly_commits(engine);
         match statement {
+            // A procedure can write even if its invocation names no table.
+            // Assume pending work until the user commits or rolls back.
+            Statement::Insert(_)
+            | Statement::Update(_)
+            | Statement::Delete(_)
+            | Statement::Merge(_)
+            | Statement::Call(_)
+            | Statement::Declare { .. }
+            | Statement::StartTransaction { .. }
+            | Statement::Savepoint { .. }
+            | Statement::LockTables { .. }
+            | Statement::Set(Set::SetTransaction { .. })
+                if manual_dml =>
+            {
+                self.transaction = Some(true)
+            }
             // A T-SQL `BEGIN … END` block, which opens no transaction itself.
             Statement::StartTransaction {
                 has_end_keyword: true,
@@ -6622,11 +6668,11 @@ impl Leaves {
             | Statement::Pragma { is_eq: true, .. } => self.settings = true,
             Statement::CreateTable(table) => {
                 self.settings |= table.temporary || table.name.to_string().starts_with('#');
-                if !table.temporary && implicitly_commits(engine) {
+                if !table.temporary && ddl_commits {
                     self.transaction = Some(false);
                 }
             }
-            Statement::Drop { temporary, .. } if !temporary && implicitly_commits(engine) => {
+            Statement::Drop { temporary, .. } if !temporary && ddl_commits => {
                 self.transaction = Some(false)
             }
             Statement::CreateView(_)
@@ -6657,11 +6703,14 @@ impl Leaves {
             | Statement::Analyze(_)
             | Statement::OptimizeTable { .. }
             | Statement::Flush { .. }
-                if implicitly_commits(engine) =>
+                if ddl_commits =>
             {
                 self.transaction = Some(false)
             }
             Statement::Query(query) => {
+                if manual_dml && locks_rows(query) {
+                    self.transaction = Some(true);
+                }
                 if let SetExpr::Select(select) = query.body.as_ref()
                     && let Some(into) = &select.into
                 {
@@ -7110,11 +7159,30 @@ fn analyze_option_is_on(option: &UtilityOption) -> bool {
     }
 }
 
+// A lock in a subquery can outlive its outer SELECT, too.
+fn locks_rows(query: &Query) -> bool {
+    struct Locks;
+    impl Visitor for Locks {
+        type Break = ();
+        fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
+            if query.locks.is_empty() {
+                ControlFlow::Continue(())
+            } else {
+                ControlFlow::Break(())
+            }
+        }
+    }
+    query.visit(&mut Locks).is_break()
+}
+
 /// A CTE body can be a `DELETE`. `WITH x AS (DELETE FROM t RETURNING *) SELECT *
 /// FROM x` parses as `Statement::Query`, so reading only the top-level variant
 /// calls a statement that empties a table a read.
 fn query_verdict(spec: &SqlSpec, query: &Query) -> Reading {
     let mut reading = set_expr_verdict(spec, &query.body);
+    if spec.manual_dml && locks_rows(query) {
+        reading = reading.max(Verdict::WRITE.into());
+    }
     if let Some(with) = &query.with {
         for cte in &with.cte_tables {
             reading = reading.max(query_verdict(spec, &cte.query));
@@ -7873,6 +7941,60 @@ mod tests {
                 assert_eq!(classify(engine, verb).mode, Mode::ReadOnly, "{engine:?}");
             }
         }
+    }
+
+    #[test]
+    fn oracle_locks_need_write_access_and_leave_a_transaction() {
+        for sql in [
+            "SELECT * FROM t FOR UPDATE",
+            "SELECT * FROM t FOR UPDATE NOWAIT",
+            "SELECT * FROM (SELECT id FROM t FOR UPDATE) x",
+        ] {
+            assert_eq!(classify(Engine::Oracle, sql).mode, Mode::ReadWrite, "{sql}");
+            assert_eq!(leaves(Engine::Oracle, sql).transaction, Some(true), "{sql}");
+        }
+        let literal = "SELECT 'FOR UPDATE' FROM DUAL";
+        assert_eq!(classify(Engine::Oracle, literal), Verdict::READ);
+        assert_eq!(leaves(Engine::Oracle, literal).transaction, None);
+    }
+
+    #[test]
+    fn oracle_tracks_pending_work_until_a_transaction_end_or_ddl() {
+        for sql in [
+            "INSERT INTO t VALUES (1)",
+            "UPDATE t SET a = 2",
+            "DELETE FROM t",
+            "MERGE INTO t USING s ON (s.id = t.id) WHEN MATCHED THEN UPDATE SET t.a = s.a",
+            "BEGIN p; END",
+            "DECLARE n INTEGER; BEGIN p; END",
+            "CALL p()",
+            "SAVEPOINT s",
+            "UPDATE t SET a = 2; ROLLBACK TO SAVEPOINT s",
+        ] {
+            assert_eq!(leaves(Engine::Oracle, sql).transaction, Some(true), "{sql}");
+        }
+        for sql in [
+            "COMMIT",
+            "ROLLBACK",
+            "CREATE TABLE u (id INT)",
+            "DROP TABLE u",
+            "ALTER TABLE t ADD b INT",
+            "TRUNCATE TABLE t",
+        ] {
+            assert_eq!(
+                leaves(Engine::Oracle, sql).transaction,
+                Some(false),
+                "{sql}"
+            );
+        }
+        assert_eq!(
+            leaves(Engine::Oracle, "ROLLBACK TO SAVEPOINT s").transaction,
+            None
+        );
+        assert_eq!(
+            leaves(Engine::Postgres, "UPDATE t SET a = 2").transaction,
+            None
+        );
     }
 
     #[test]
@@ -11266,6 +11388,15 @@ mod tests {
     }
 
     #[test]
+    fn unpaging_keeps_a_marker_in_a_filter_literal() {
+        let sql = format!(r#"SELECT * FROM "t" WHERE "v" = '{UNORDERED}, x' LIMIT 10 OFFSET 2"#);
+        for key in ["ID".to_string(), format!("ID{UNORDERED}, X")] {
+            let page = paged(Engine::SqlServer, &sql, &[key]).unwrap();
+            assert_eq!(unpaged(&page), sql);
+        }
+    }
+
+    #[test]
     fn an_unpaged_preview_reads_back_the_sort_it_runs_with() {
         let unsorted = "SELECT * FROM \"dbo\".\"accounts\" LIMIT 1000 OFFSET 0";
         let sorted = with_order_by(
@@ -12858,9 +12989,9 @@ mod tests {
             }
         }
         // `s.NEXTVAL` only where the server spells an advance that way: Db2
-        // and Oracle behind Generic, and Snowflake. Anywhere else, and quoted
+        // through Generic, Oracle and Snowflake. Anywhere else, and quoted
         // anywhere, it is a column.
-        for engine in [Engine::Generic, Engine::Snowflake] {
+        for engine in [Engine::Generic, Engine::Oracle, Engine::Snowflake] {
             for sql in [
                 "SELECT s.NEXTVAL FROM SYSIBM.SYSDUMMY1",
                 "SELECT DELVETEST.SEQ.NEXTVAL FROM SYSIBM.SYSDUMMY1",
@@ -14814,9 +14945,7 @@ mod tests {
     fn a_function_stays_a_read_on_an_engine_that_does_not_list_it() {
         use crate::db::{Engine, Syntax};
 
-        // Generic SQL and Oracle are left out: only a call to a function on
-        // their built-in list (`src/db/functions/generic.txt`) is a read
-        // there, so any call they do not know is a write.
+        // The Generic parser holds unlisted calls to Read-write.
         for engine in Engine::ALL.into_iter().filter(|engine| {
             engine.syntax() == Syntax::Sql
                 && *engine != Engine::Postgres
@@ -14893,12 +15022,11 @@ mod tests {
             .filter(|engine| engine.syntax() == Syntax::Sql)
         {
             for sql in ["SELECT my_function(1)", "SELECT * FROM my_function(1)"] {
-                // Generic SQL reads only a call to a function on its built-in
-                // list (`src/db/functions/generic.txt`) as a read: nothing on
-                // that server holds a function of the user's to reads.
-                let expected = match engine.reads_only_listed_calls() {
-                    true => Mode::ReadWrite,
-                    false => Mode::ReadOnly,
+                // Oracle and Generic SQL have no session hold on a user's function.
+                let expected = if engine.reads_only_listed_calls() {
+                    Mode::ReadWrite
+                } else {
+                    Mode::ReadOnly
                 };
                 assert_eq!(classify(engine, sql).mode, expected, "{engine:?}: {sql}");
             }
@@ -16051,7 +16179,8 @@ mod tests {
         // the submission one it may lex otherwise (`lexes_apart`).
         for engine in sql_engines().filter(|engine| {
             !marker_engines().any(|marker| marker == *engine)
-                && !matches!(engine, Engine::MySql | Engine::Generic | Engine::Oracle)
+                && *engine != Engine::MySql
+                && engine.spec().sql.parser_dialect != crate::db::ParserDialect::Generic
         }) {
             assert!(
                 is_plain_read(engine, "/*M!100100 DROP TABLE t */"),

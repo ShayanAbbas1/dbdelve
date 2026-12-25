@@ -414,7 +414,8 @@ impl ConnectionForm {
         // and Disable the client certificate's, either of which may be the one
         // holding focus.
         if (self.sslmode.checks_certificate() && !mode.checks_certificate())
-            || (mode == SslMode::Disable && self.shows_client_certificate())
+            || (mode == SslMode::Disable
+                && (self.shows_client_certificate() || self.uses_oracle_wallet()))
         {
             self.needs_focus = Some(self.password.clone());
         }
@@ -1262,6 +1263,7 @@ impl ConnectionForm {
             Engine::MySql => ConnectionConfig::MySql(self.server(cx)?),
             Engine::MariaDb => ConnectionConfig::MariaDb(self.server(cx)?),
             Engine::SqlServer => ConnectionConfig::SqlServer(self.server(cx)?),
+            Engine::Oracle => ConnectionConfig::Oracle(self.server(cx)?),
             // A blank username sends none, and the server signs in `default`.
             Engine::ClickHouse => ConnectionConfig::ClickHouse(self.server_requiring(&[], cx)?),
             Engine::Snowflake => ConnectionConfig::Snowflake(self.account(cx)?),
@@ -1320,7 +1322,7 @@ impl ConnectionForm {
             // An ACL user and a password are both optional: a server with
             // neither configured takes any connection.
             Engine::Redis => ConnectionConfig::Redis(self.server_requiring(&[], cx)?),
-            engine @ (Engine::Generic | Engine::Oracle) => {
+            engine @ Engine::Generic => {
                 return Err(crate::db::no_driver_refusal(engine));
             }
         };
@@ -1615,7 +1617,11 @@ impl ConnectionForm {
             }
         }
         let beside_a_service = self.typed_service(cx).is_some();
-        let root_certificate = root_certificate_placeholder(self.sslmode, beside_a_service);
+        let root_certificate = if self.uses_oracle_wallet() {
+            "Directory containing ewallet.pem"
+        } else {
+            root_certificate_placeholder(self.sslmode, beside_a_service)
+        };
         let from_command = self.typed_password_command(cx).is_some();
         let secrets = SecretField::ALL.map(|field| {
             let at = field as usize;
@@ -1724,9 +1730,17 @@ impl ConnectionForm {
         self.target().takes_aws_iam() && crate::db::uses_aws_iam(&self.options.read(cx).value())
     }
 
+    pub(crate) fn uses_oracle_wallet(&self) -> bool {
+        self.driver == Driver::BuiltIn && self.engine == Engine::Oracle
+    }
+
     /// Whether the root certificate field means anything for what is typed.
     pub(crate) fn shows_root_certificate(&self, cx: &App) -> bool {
-        consults_root_certificate(self.sslmode, self.typed_service(cx).as_deref())
+        if self.uses_oracle_wallet() {
+            self.sslmode != SslMode::Disable
+        } else {
+            consults_root_certificate(self.sslmode, self.typed_service(cx).as_deref())
+        }
     }
 
     /// Whether the client certificate fields mean anything for what is typed.
@@ -1736,6 +1750,17 @@ impl ConnectionForm {
 
     /// What Encryption means for what is typed.
     pub(crate) fn encryption_explanation(&self, cx: &App) -> &'static str {
+        if self.uses_oracle_wallet() {
+            return match self.sslmode {
+                SslMode::Disable => self.sslmode.explanation(),
+                SslMode::Prefer => {
+                    "Try verified TLS first. If setup fails, retry without encryption."
+                }
+                SslMode::Require | SslMode::VerifyCa | SslMode::VerifyFull => {
+                    "Require TLS and verify the server certificate."
+                }
+            };
+        }
         // An AWS IAM login is made over TLS or not at all.
         match (self.uses_aws_iam(cx), self.sslmode) {
             (true, SslMode::Disable) => {
@@ -1879,7 +1904,8 @@ impl ConnectionForm {
 
         // Kept only where it is consulted. A path left behind by switching down
         // to `require` would be stored and shown as though it were in force.
-        let root_certificate = consults_root_certificate(self.sslmode, service.as_deref())
+        let root_certificate = self
+            .shows_root_certificate(cx)
             .then(|| read(&self.root_certificate))
             .filter(|path| !path.is_empty());
         let (client_certificate, client_key) = if self.shows_client_certificate() {
@@ -2487,6 +2513,7 @@ pub(crate) fn default_profile_name(config: &ConnectionConfig) -> String {
         | ConnectionConfig::MySql(server)
         | ConnectionConfig::MariaDb(server)
         | ConnectionConfig::SqlServer(server)
+        | ConnectionConfig::Oracle(server)
         | ConnectionConfig::ClickHouse(server)
         | ConnectionConfig::MongoDb(MongoConfig { server, .. }) => if server.database.is_empty() {
             config

@@ -686,10 +686,7 @@ impl Workspace {
         let started = Instant::now();
         dialog.error = None;
         dialog.phase = ImportPhase::Running {
-            run: Run::new(
-                plan.chunks.iter().map(|chunk| chunk.len()).collect(),
-                plan.begin.is_some(),
-            ),
+            run: Run::for_plan(&plan),
             plan,
             connection: None,
             cancel: CancelToken::default(),
@@ -864,7 +861,7 @@ impl Workspace {
         };
         let stopped = stopped_note(
             &format!("`{}.{}`", dialog.schema, dialog.table),
-            plan.begin.is_some(),
+            plan.atomic(),
             run.inserted(),
             plan.chunks.iter().map(|chunk| chunk.len()).sum(),
         );
@@ -903,6 +900,9 @@ impl Workspace {
         let (schema, table) = (dialog.schema.clone(), dialog.table.clone());
         let (changed, closes) = match outcome {
             Outcome::Imported { .. } => (true, true),
+            // Refresh and require fresh review to avoid resending a file
+            // that the server may already have committed.
+            _ if outcome.commit_unconfirmed(plan) => (true, true),
             Outcome::Cancelled { committed } => (committed > 0, true),
             // A lost acknowledgement may hide a committed chunk. Refresh
             // and require a fresh review before the file can be sent again.

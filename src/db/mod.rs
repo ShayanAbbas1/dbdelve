@@ -39,6 +39,7 @@ mod mssql;
 mod mysql;
 mod mysql_roles;
 pub(crate) mod odbc_string;
+mod oracle;
 mod password_command;
 pub(crate) mod plugin;
 mod postgres;
@@ -406,13 +407,12 @@ pub enum Engine {
     Databricks,
     ClickHouse,
     SqlServer,
+    Oracle,
     MongoDb,
     Redis,
     /// SQL with no dialect of its own, reached through a plugin. No built-in
     /// driver: nothing in DBDelve opens a connection to it.
     Generic,
-    /// Generic SQL with Oracle's paging, reached the same way.
-    Oracle,
 }
 
 /// The words an engine's plans use for each kind of number they can carry:
@@ -551,10 +551,10 @@ impl Engine {
             Self::Databricks => &spec::DATABRICKS,
             Self::ClickHouse => &spec::CLICKHOUSE,
             Self::SqlServer => &spec::SQL_SERVER,
+            Self::Oracle => &spec::ORACLE,
             Self::MongoDb => &spec::MONGODB,
             Self::Redis => &spec::REDIS,
             Self::Generic => &spec::GENERIC,
-            Self::Oracle => &spec::ORACLE,
         }
     }
 
@@ -584,7 +584,7 @@ impl Engine {
     }
 
     /// Presentation order, which is the order the form's chips appear in.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; Self::Generic as usize + 1] = [
         Self::Postgres,
         Self::MySql,
         Self::MariaDb,
@@ -595,10 +595,10 @@ impl Engine {
         Self::Databricks,
         Self::ClickHouse,
         Self::SqlServer,
+        Self::Oracle,
         Self::MongoDb,
         Self::Redis,
         Self::Generic,
-        Self::Oracle,
     ];
 
     pub fn label(self) -> &'static str {
@@ -780,7 +780,7 @@ impl Engine {
             // timing (D-19): structure only.
             Self::ClickHouse => PlanBasis::NONE,
             // Its spec has no `explain_plan`: never asked for a plan.
-            Self::Generic | Self::Oracle => PlanBasis::NONE,
+            Self::Oracle | Self::Generic => PlanBasis::NONE,
         }
     }
 
@@ -816,9 +816,9 @@ impl Engine {
             Self::Turso
             | Self::Snowflake
             | Self::ClickHouse
+            | Self::Oracle
             | Self::Redis
-            | Self::Generic
-            | Self::Oracle => false,
+            | Self::Generic => false,
         }
     }
 
@@ -856,9 +856,11 @@ impl Engine {
             // Its spec says `transactions: false`: no statement opens one that
             // a later submission could close, so there is nothing to drive.
             Self::ClickHouse => None,
+            // BEGIN opens a PL/SQL block on Oracle.
+            Self::Oracle => None,
             // A plugin's server is not known to read `BEGIN` as opening a
             // transaction (Db2 has no such statement), so none is driven.
-            Self::Generic | Self::Oracle => None,
+            Self::Generic => None,
         }
     }
 
@@ -1015,6 +1017,12 @@ impl Engine {
         }
     }
 
+    /// The first INSERT opens the import's transaction. Its own connection
+    /// has no auto-commit, so only a final COMMIT makes the rows durable.
+    pub fn implicit_import_transaction(self) -> bool {
+        self.spec().sql.manual_dml
+    }
+
     /// The statement that opens a transaction spanning an import's chunks, or
     /// why there cannot be one.
     pub fn all_or_nothing(self) -> Result<&'static str, &'static str> {
@@ -1108,8 +1116,8 @@ impl Engine {
             | Self::Snowflake
             | Self::ClickHouse
             | Self::SqlServer
-            | Self::Generic
-            | Self::Oracle => false,
+            | Self::Oracle
+            | Self::Generic => false,
         }
     }
 
@@ -1361,6 +1369,14 @@ impl Engine {
             Syntax::Sql => self.spec().quote_value(value, data_type),
             Syntax::Mongo | Syntax::Redis => self.quote_literal(value),
         }
+    }
+
+    /// Refuse SQL output when this engine cannot replay the displayed cell.
+    pub fn check_insert_value(self, value: &str, data_type: &str) -> Result<(), &'static str> {
+        if self == Self::Oracle {
+            oracle::check_insert_value(value, data_type)?;
+        }
+        Ok(())
     }
 
     /// [`Hooks::fetched_literal`].
@@ -1781,6 +1797,7 @@ pub enum ConnectionConfig {
     MySql(ServerConfig),
     MariaDb(ServerConfig),
     SqlServer(ServerConfig),
+    Oracle(ServerConfig),
     Sqlite {
         path: String,
         statement_timeout: u32,
@@ -1908,6 +1925,7 @@ impl ConnectionConfig {
             Self::MySql(_) => Engine::MySql,
             Self::MariaDb(_) => Engine::MariaDb,
             Self::SqlServer(_) => Engine::SqlServer,
+            Self::Oracle(_) => Engine::Oracle,
             Self::Sqlite { .. } => Engine::Sqlite,
             Self::Turso { .. } => Engine::Turso,
             Self::DuckDb { .. } => Engine::DuckDb,
@@ -1946,6 +1964,7 @@ impl ConnectionConfig {
             | Self::MySql(server)
             | Self::MariaDb(server)
             | Self::SqlServer(server)
+            | Self::Oracle(server)
             | Self::ClickHouse(server)
             | Self::Redis(server) => Some(server),
             Self::MongoDb(mongo) => Some(&mongo.server),
@@ -1966,6 +1985,7 @@ impl ConnectionConfig {
             | Self::MySql(server)
             | Self::MariaDb(server)
             | Self::SqlServer(server)
+            | Self::Oracle(server)
             | Self::ClickHouse(server)
             | Self::Redis(server) => Some(server),
             Self::MongoDb(mongo) => Some(&mut mongo.server),
@@ -2106,6 +2126,7 @@ impl ConnectionConfig {
             Self::MySql(server)
             | Self::MariaDb(server)
             | Self::SqlServer(server)
+            | Self::Oracle(server)
             | Self::ClickHouse(server) => server.database = name,
             Self::MongoDb(mongo) => mongo.set_database(name),
             Self::Snowflake(account) => account.set_database(name),
@@ -2205,6 +2226,7 @@ impl ConnectionConfig {
             Engine::MySql => mysql::config_from_url(url).map(Self::MySql),
             Engine::MariaDb => server_from_url(url, "MariaDB").map(Self::MariaDb),
             Engine::SqlServer => mssql::config_from_url(url).map(Self::SqlServer),
+            Engine::Oracle => server_from_url(url, "Oracle").map(Self::Oracle),
             Engine::MongoDb => mongo::config_from_url(url).map(Self::MongoDb),
             Engine::Redis => redis::config_from_url(url).map(Self::Redis),
             Engine::ClickHouse => server_from_url(url, "ClickHouse").map(Self::ClickHouse),
@@ -2226,7 +2248,7 @@ impl ConnectionConfig {
             Engine::Snowflake => {
                 Err("Snowflake has no connection URL. Fill the fields in instead.".to_string())
             }
-            engine @ (Engine::Generic | Engine::Oracle) => Err(no_driver_refusal(engine)),
+            engine @ Engine::Generic => Err(no_driver_refusal(engine)),
         }
     }
 
@@ -2239,6 +2261,7 @@ impl ConnectionConfig {
             | Self::MySql(server)
             | Self::MariaDb(server)
             | Self::SqlServer(server)
+            | Self::Oracle(server)
             | Self::ClickHouse(server)
             | Self::Redis(server) => server.statement_timeout,
             Self::MongoDb(mongo) => mongo.server.statement_timeout,
@@ -2268,6 +2291,7 @@ impl ConnectionConfig {
             | Self::MariaDb(server)
             | Self::SqlServer(server)
             | Self::ClickHouse(server)
+            | Self::Oracle(server)
             | Self::Redis(server) => server.statement_timeout = seconds,
             Self::MongoDb(mongo) => mongo.server.statement_timeout = seconds,
             Self::Sqlite {
@@ -2333,6 +2357,7 @@ impl ConnectionConfig {
             | Self::MariaDb(server)
             | Self::SqlServer(server)
             | Self::ClickHouse(server)
+            | Self::Oracle(server)
             | Self::Redis(server) => {
                 found.server(server);
                 found.name(&self.endpoint());
@@ -2483,6 +2508,7 @@ impl ConnectionConfig {
             Self::MySql(server)
             | Self::MariaDb(server)
             | Self::SqlServer(server)
+            | Self::Oracle(server)
             | Self::ClickHouse(server)
             | Self::Redis(server) => vec![
                 server.endpoint(),
@@ -2545,6 +2571,7 @@ impl ConnectionConfig {
             Self::MySql(server)
             | Self::MariaDb(server)
             | Self::SqlServer(server)
+            | Self::Oracle(server)
             | Self::ClickHouse(server)
             | Self::Redis(server) => server.endpoint(),
             Self::MongoDb(mongo) => mongo.endpoint(),
@@ -2689,6 +2716,7 @@ pub enum Connection {
     /// MariaDB's too: one driver, which holds the engine it was opened for.
     MySql(mysql::Connection),
     SqlServer(mssql::Connection),
+    Oracle(oracle::Connection),
     Sqlite(sqlite::Connection),
     Turso(turso::Connection),
     DuckDb(duckdb::Connection),
@@ -2723,6 +2751,7 @@ impl Connection {
             ConnectionConfig::SqlServer(server) => {
                 mssql::Connection::open(&server).map(Self::SqlServer)
             }
+            ConnectionConfig::Oracle(server) => oracle::Connection::open(&server).map(Self::Oracle),
             ConnectionConfig::Sqlite {
                 path,
                 statement_timeout,
@@ -2879,6 +2908,7 @@ impl Connection {
             Self::Postgres(connection) => connection.query(sql, fetch),
             Self::MySql(connection) => connection.query(sql, fetch),
             Self::SqlServer(connection) => connection.query(sql, fetch),
+            Self::Oracle(connection) => connection.query_with(sql, cancel, fetch),
             Self::Sqlite(connection) => connection.query(sql, fetch),
             Self::Turso(connection) => connection.query(sql, fetch),
             Self::DuckDb(connection) => connection.query(sql, fetch),
@@ -3112,6 +3142,7 @@ impl Connection {
                 | Self::Databricks(_)
                 | Self::Snowflake(_)
                 | Self::ClickHouse(_)
+                | Self::Oracle(_)
                 | Self::Redis(_)
                 | Self::External(_) => unverifiable(),
             }
@@ -3147,6 +3178,7 @@ impl Connection {
             Self::Postgres(connection) => connection.alongside().map(Self::Postgres),
             Self::MySql(connection) => connection.alongside().map(Self::MySql),
             Self::SqlServer(connection) => Ok(Self::SqlServer(connection.alongside())),
+            Self::Oracle(connection) => connection.alongside().map(Self::Oracle),
             Self::Sqlite(connection) => connection.alongside().map(Self::Sqlite),
             Self::Turso(connection) => connection.alongside().map(Self::Turso),
             Self::DuckDb(connection) => connection.alongside().map(Self::DuckDb),
@@ -3191,6 +3223,7 @@ impl Connection {
             Self::Postgres(connection) => connection.alongside().map(Self::Postgres),
             Self::MySql(connection) => connection.alongside().map(Self::MySql),
             Self::SqlServer(connection) => Ok(Self::SqlServer(connection.alongside())),
+            Self::Oracle(connection) => connection.alongside().map(Self::Oracle),
             Self::Sqlite(connection) => connection.alongside().map(Self::Sqlite),
             Self::Turso(connection) => connection.alongside().map(Self::Turso),
             Self::DuckDb(connection) => connection.alongside().map(Self::DuckDb),
@@ -3265,9 +3298,9 @@ impl Connection {
             Self::Postgres(connection) => connection.on_database(database).map(Self::Postgres),
             Self::SqlServer(connection) => connection.on_database(database).map(Self::SqlServer),
             Self::ClickHouse(connection) => connection.on_database(database).map(Self::ClickHouse),
-            Self::Sqlite(_) | Self::Turso(_) | Self::External(_) => Err(plain_error(
-                "This connection has no other database to open a session on.".into(),
-            )),
+            Self::Sqlite(_) | Self::Turso(_) | Self::Oracle(_) | Self::External(_) => Err(
+                plain_error("This connection has no other database to open a session on.".into()),
+            ),
         }
     }
 
@@ -3323,6 +3356,9 @@ impl Connection {
         limit: Option<usize>,
     ) -> Result<QueryResult, DbError> {
         match self {
+            Self::Oracle(connection) if sql == "ROLLBACK" => {
+                connection.rollback_import(sql, cancel)
+            }
             Self::SqlServer(connection) => connection.generated(
                 sql,
                 Fetch {
@@ -3377,6 +3413,7 @@ impl Connection {
             ),
             Self::Postgres(_)
             | Self::MySql(_)
+            | Self::Oracle(_)
             | Self::Sqlite(_)
             | Self::Turso(_)
             | Self::DuckDb(_)
@@ -3408,6 +3445,7 @@ impl Connection {
             Self::Postgres(connection) => connection.catalog(),
             Self::MySql(connection) => connection.catalog(shown),
             Self::SqlServer(connection) => connection.catalog(),
+            Self::Oracle(connection) => connection.catalog(&CancelToken::default()),
             Self::Sqlite(connection) => connection.catalog(),
             Self::Turso(connection) => connection.catalog(),
             Self::DuckDb(connection) => connection.catalog(),
@@ -3441,6 +3479,7 @@ impl Connection {
             Self::Snowflake(connection) => connection.catalog_cancellable(cancel),
             Self::Databricks(connection) => connection.catalog_cancellable(cancel),
             Self::ClickHouse(connection) => connection.catalog_cancellable(shown, cancel),
+            Self::Oracle(connection) => connection.catalog(cancel),
             Self::MongoDb(connection) => connection.catalog_cancellable(cancel),
             Self::Redis(connection) => connection.catalog(),
             Self::External(connection) => connection.catalog(),
@@ -3470,6 +3509,7 @@ impl Connection {
             | Self::ClickHouse(_)
             | Self::MongoDb(_)
             | Self::Redis(_)
+            | Self::Oracle(_)
             | Self::External(_) => Ok(Catalog::default()),
         }?;
         Ok(shown.narrow_catalog(catalog))
@@ -3519,6 +3559,7 @@ impl Connection {
                 || connection.sequences_cancellable(cancel),
             ),
             Self::ClickHouse(_) => Ok(Catalog::default()),
+            Self::Oracle(connection) => connection.routines(cancel),
             Self::MongoDb(connection) => connection.routines(),
             Self::Databricks(_) | Self::Redis(_) | Self::External(_) => Ok(Catalog::default()),
         }?;
@@ -3549,6 +3590,7 @@ impl Connection {
             | Self::Snowflake(_)
             | Self::ClickHouse(_)
             | Self::Redis(_)
+            | Self::Oracle(_)
             | Self::External(_) => Ok(Sizes::new()),
         }
     }
@@ -3583,6 +3625,7 @@ impl Connection {
             Self::ClickHouse(connection) => {
                 connection.structure_cancellable(schema, relation, cancel)
             }
+            Self::Oracle(connection) => connection.structure(schema, relation, cancel),
             Self::MongoDb(connection) => connection.structure_cancellable(schema, relation, cancel),
             Self::Redis(connection) => connection.structure(schema, relation),
             Self::External(connection) => connection.structure(schema, relation),
@@ -3611,6 +3654,7 @@ impl Connection {
                     connection.sequences()
                 })
             }
+            Self::Oracle(connection) => connection.routines(&CancelToken::default()),
             Self::Sqlite(connection) => connection.routines(),
             Self::Turso(connection) => connection.routines(),
             Self::DuckDb(connection) => {
@@ -3649,6 +3693,7 @@ impl Connection {
             Self::MySql(connection) => connection.sizes(shown),
             Self::MongoDb(connection) => connection.sizes(),
             Self::SqlServer(_)
+            | Self::Oracle(_)
             | Self::Sqlite(_)
             | Self::Turso(_)
             | Self::DuckDb(_)
@@ -3678,6 +3723,7 @@ impl Connection {
             | Self::ClickHouse(_)
             | Self::MongoDb(_)
             | Self::Redis(_)
+            | Self::Oracle(_)
             | Self::External(_) => Ok(Catalog::default()),
         }?;
         Ok(shown.narrow_catalog(catalog))
@@ -3700,6 +3746,7 @@ impl Connection {
             | Self::ClickHouse(_)
             | Self::MongoDb(_)
             | Self::Redis(_)
+            | Self::Oracle(_)
             | Self::External(_) => Ok(Sizes::new()),
         }
     }
@@ -3730,9 +3777,11 @@ impl Connection {
             Self::DuckDb(connection) => connection.references(schema, relation),
             Self::External(connection) => connection.references(schema, relation),
             // Nothing declares one document's field a reference to another's.
-            Self::Snowflake(_) | Self::ClickHouse(_) | Self::MongoDb(_) | Self::Redis(_) => {
-                Ok(Vec::new())
-            }
+            Self::Snowflake(_)
+            | Self::ClickHouse(_)
+            | Self::Oracle(_)
+            | Self::MongoDb(_)
+            | Self::Redis(_) => Ok(Vec::new()),
         }
     }
 
@@ -3744,6 +3793,7 @@ impl Connection {
             Self::Postgres(connection) => connection.databases(),
             Self::MySql(connection) => connection.databases(),
             Self::SqlServer(connection) => connection.databases(),
+            Self::Oracle(connection) => connection.databases(&CancelToken::default()),
             Self::MongoDb(connection) => connection.databases(),
             Self::Redis(connection) => connection.databases(),
             Self::Snowflake(connection) => connection.databases(),
@@ -3782,6 +3832,7 @@ impl Connection {
             | Self::Snowflake(_)
             | Self::MongoDb(_)
             | Self::Redis(_)
+            | Self::Oracle(_)
             | Self::External(_) => self.databases(engine, &Shown::everything()),
         }
     }
@@ -3886,6 +3937,9 @@ impl Connection {
             Self::Postgres(connection) => connection.structure(schema, relation),
             Self::MySql(connection) => connection.structure(schema, relation),
             Self::SqlServer(connection) => connection.structure(schema, relation),
+            Self::Oracle(connection) => {
+                connection.structure(schema, relation, &CancelToken::default())
+            }
             Self::Sqlite(connection) => connection.structure(schema, relation),
             Self::Turso(connection) => connection.structure(schema, relation),
             Self::DuckDb(connection) => connection.structure(schema, relation),
@@ -3943,6 +3997,7 @@ impl Connection {
             Self::Turso(connection) => connection.schema_graph(schemas),
             Self::DuckDb(connection) => connection.schema_graph(schemas),
             Self::Snowflake(connection) => connection.schema_graph(schemas),
+            Self::Oracle(connection) => connection.schema_graph(schemas, cancel),
             Self::ClickHouse(_) | Self::MongoDb(_) | Self::Redis(_) => Err(plain_error(
                 "This engine declares no foreign keys to draw.".into(),
             )),
@@ -4032,6 +4087,9 @@ impl Connection {
             Self::Postgres(connection) => connection.ddl(schema, relation, kind),
             Self::MySql(connection) => connection.ddl(schema, relation),
             Self::SqlServer(connection) => connection.ddl(schema, relation, kind),
+            Self::Oracle(connection) => {
+                connection.ddl(schema, relation, kind, &CancelToken::default())
+            }
             Self::Sqlite(connection) => connection.ddl(schema, relation),
             Self::Turso(connection) => connection.ddl(schema, relation),
             Self::DuckDb(connection) => connection.ddl(schema, relation),
@@ -4067,9 +4125,11 @@ impl Connection {
             Self::Turso(connection) => connection.references(schema, relation),
             Self::DuckDb(connection) => connection.references(schema, relation),
             Self::External(connection) => connection.references(schema, relation),
-            Self::Snowflake(_) | Self::ClickHouse(_) | Self::MongoDb(_) | Self::Redis(_) => {
-                Ok(Vec::new())
-            }
+            Self::Snowflake(_)
+            | Self::ClickHouse(_)
+            | Self::Oracle(_)
+            | Self::MongoDb(_)
+            | Self::Redis(_) => Ok(Vec::new()),
         }
     }
 
@@ -4087,6 +4147,7 @@ impl Connection {
             Self::Postgres(connection) => connection.databases(),
             Self::MySql(connection) => connection.databases_cancellable(cancel),
             Self::SqlServer(connection) => connection.databases_cancellable(cancel),
+            Self::Oracle(connection) => connection.databases(cancel),
             Self::MongoDb(connection) => connection.databases(),
             Self::Redis(connection) => connection.databases(),
             Self::Snowflake(connection) => connection.databases_cancellable(cancel),
@@ -4126,6 +4187,7 @@ impl Connection {
             Self::ClickHouse(connection) => {
                 connection.ddl_cancellable(schema, relation, kind, cancel)
             }
+            Self::Oracle(connection) => connection.ddl(schema, relation, kind, cancel),
             Self::MongoDb(connection) => connection.ddl(schema, relation),
             Self::Redis(connection) => connection.ddl(schema, relation),
             Self::Databricks(_) | Self::External(_) => Err(plain_error(
@@ -4149,6 +4211,7 @@ impl Connection {
             | Self::Turso(_)
             | Self::Databricks(_)
             | Self::ClickHouse(_)
+            | Self::Oracle(_)
             | Self::MongoDb(_)
             | Self::Redis(_)
             | Self::External(_) => Err(plain_error(
@@ -4241,7 +4304,12 @@ impl Connection {
             stops_alongside.then(|| {
                 alongside
                     .iter()
-                    .map(|connection| connection.cancel(&CancelToken::default()))
+                    .map(|connection| match connection {
+                        // The sending lock is already held. Re-entering
+                        // stop_alongside with this token would deadlock.
+                        Self::Oracle(oracle) => oracle.cancel(cancel),
+                        _ => connection.cancel(&CancelToken::default()),
+                    })
                     .fold(Ok(()), Result::and)
             })
         }) {
@@ -4251,6 +4319,7 @@ impl Connection {
             Self::Postgres(connection) => connection.cancel(),
             Self::MySql(connection) => connection.cancel(),
             Self::SqlServer(connection) => connection.cancel(),
+            Self::Oracle(connection) => connection.cancel(cancel),
             Self::Sqlite(connection) => connection.cancel(),
             Self::Turso(connection) => connection.cancel(),
             Self::DuckDb(connection) => connection.cancel(),
@@ -4260,6 +4329,16 @@ impl Connection {
             Self::MongoDb(connection) => connection.cancel(cancel),
             Self::Redis(connection) => connection.cancel(),
             Self::External(connection) => connection.cancel(cancel),
+        }
+    }
+
+    /// A late Cancel can retire an Oracle session even on success. Checking
+    /// the flag costs no round trip and cannot wait on the next statement.
+    pub fn lost_after_query(&self, failed: bool, alongside: bool) -> bool {
+        if failed && !alongside {
+            self.is_lost()
+        } else {
+            matches!(self, Self::Oracle(connection) if connection.retired())
         }
     }
 
@@ -4274,6 +4353,7 @@ impl Connection {
         match self {
             Self::Postgres(connection) => connection.is_lost(),
             Self::MySql(connection) => connection.is_lost(),
+            Self::Oracle(connection) => connection.is_lost(),
             Self::External(connection) => connection.is_lost(),
             Self::SqlServer(_)
             | Self::Sqlite(_)
@@ -4309,6 +4389,7 @@ impl Connection {
             | Self::Snowflake(_)
             | Self::ClickHouse(_)
             | Self::MongoDb(_)
+            | Self::Oracle(_)
             | Self::External(_) => Ok(()),
         }
     }
@@ -4331,6 +4412,7 @@ impl Connection {
             Self::Postgres(_) => Engine::Postgres,
             Self::MySql(connection) => connection.engine(),
             Self::SqlServer(_) => Engine::SqlServer,
+            Self::Oracle(_) => Engine::Oracle,
             Self::Sqlite(_) => Engine::Sqlite,
             Self::Turso(_) => Engine::Turso,
             Self::DuckDb(_) => Engine::DuckDb,
@@ -7179,6 +7261,7 @@ pub(crate) fn every_shape() -> Vec<ConnectionConfig> {
         ConnectionConfig::MySql(ServerConfig::default()),
         ConnectionConfig::MariaDb(ServerConfig::default()),
         ConnectionConfig::SqlServer(ServerConfig::default()),
+        ConnectionConfig::Oracle(ServerConfig::default()),
         ConnectionConfig::Sqlite {
             path: "/tmp/a.db".into(),
             statement_timeout: 0,
@@ -8022,7 +8105,7 @@ mod tests {
         let shapes = every_shape();
         assert_eq!(
             shapes.len(),
-            Target::tiles(&[crate::store::tests::odbc_plugin()]).count(),
+            Engine::ALL.len(),
             "a variant was added without a shape here"
         );
         for config in shapes {
@@ -10331,8 +10414,8 @@ mod tests {
                     | Engine::Databricks
                     | Engine::MongoDb
                     | Engine::Redis
-                    | Engine::Generic
                     | Engine::Oracle
+                    | Engine::Generic
             );
             assert_eq!(config.agent_reads_are_held(), expected, "{engine:?}");
         }

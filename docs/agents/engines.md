@@ -1409,20 +1409,6 @@ Decided, and not to be re-litigated:
   unreadable to sqlparser, so in Read-only it asks for Read-write. Db2 for z/OS
   before V12 has no `OFFSET`, so previews and pages fail loudly there. Generic
   writes no `SUBSTR`; a user's past the value's length is Db2's error.
-- **Oracle is Generic SQL with Oracle's paging** (`spec::ORACLE`, no
-  built-in driver, reached only through ODBC, suggested when the driver
-  reports `Oracle`). Oracle has no `LIMIT` (ORA-00933), so a preview's page is
-  re-spelled after the gate as `FETCH FIRST n ROWS ONLY`, or `OFFSET n ROWS
-  FETCH NEXT m ROWS ONLY` past the first (`Paging::OffsetFetchByKey`, 12.1 and
-  later). An unsorted page is ordered by the relation's key alone: SQL
-  Server's `ORDER BY (SELECT NULL)` needs a `FROM` on Oracle before 23, so a
-  keyless page is left unordered, and the sort is read back from the
-  statement it was paged from, as on ClickHouse. Select Top puts the first
-  page directly in the editor. For a header sort, `sql::sort_tree` checks
-  that the equivalent `LIMIT` parses at the same byte in the outer query,
-  then the splice keeps the original `FETCH FIRST`. Everything else, the gates
-  included, is Generic's; rows are read-only, since no conformance subject
-  proves Oracle's writes (`external::writes_rows`).
 - **An engine through ODBC is its built-in spec with the plugin's driver.** The
   form's SQL dialect picks the spec, so quoting, paging and the Read-only hold
   are the dialect's own, while abilities are `Target`'s, for a plugin only
@@ -1431,6 +1417,71 @@ Decided, and not to be re-litigated:
   (`EngineSpec::dbms_names`), suggests that dialect, one click to take it; a
   dialect that also has a built-in driver says what the built-in does that
   the plugin cannot.
+
+## Oracle
+
+Oracle runs on its own driver (`src/db/oracle.rs`, the vendored `oracledb`, see
+`stack.md`). The grid stays read-only. Copy DDL, Show DDL and Import Rows
+are independent capabilities. A profile's
+Database field is a **service name** (Easy Connect cannot name a SID), which is
+why the DBeaver and TablePlus importers still refuse Oracle: their connections
+may name a SID, and an imported profile that cannot connect is worse than none.
+
+- **Editor writes stay pending.** Oracle has no autocommit and DBDelve
+  adds none: a `DML` stays in the user's transaction, and the result's notice
+  says to run `COMMIT`. A session dropped with work open rolls it back.
+- **`''` is NULL.** A catalog column meant to be empty arrives NULL, which the
+  shared assemblers refuse; `oracle::emptied` gives those columns the empty
+  string back. A grid cell that is empty reads as NULL for the same reason.
+- **ER diagrams** read base tables and declared keys from the `ALL_*` views.
+  Oracle names the referenced constraint, so matching child and parent columns
+  takes the referenced owner and constraint name, then each column’s position.
+  A unique index can stand alone or back a constraint. Count it once and
+  leave out function-based indexes, whose expressions can change equality.
+- **Both drivers use Oracle 12.1 or later paging** (`Paging::OffsetFetchByKey`).
+  After the gate, a preview uses `FETCH FIRST n ROWS ONLY` for the first page
+  and `OFFSET n ROWS FETCH NEXT m ROWS ONLY` for later pages. An unsorted
+  page follows the relation's key when known. A keyless page stays unordered
+  because SQL Server's `ORDER BY (SELECT NULL)` needs a `FROM` before Oracle
+  23. The workspace reads the sort from the statement before paging, as on
+  ClickHouse. Select Top puts `FETCH FIRST 100 ROWS ONLY` in the editor.
+  For a header sort, `sql::sort_tree` checks that the equivalent `LIMIT`
+  parses at the same byte in the outer query, then the splice keeps the
+  original `FETCH FIRST`.
+- **The parser stays `Generic`.** It is the strictest: a function call it does
+  not know needs Read-write, and `seq.NEXTVAL` is read as the advance it is.
+  sqlparser's Oracle dialect would loosen both, and the Read-only hold is the
+  gate alone (`ReadOnlySession::None`: `SET TRANSACTION READ ONLY` ends with the
+  transaction).
+- **A PL/SQL block gets its `;` back.** The statement splitter drops a final
+  `;`, which SQL must not have and a block must; the driver restores it when
+  the statement is PL/SQL. It is the one place the text sent differs from the
+  text cut.
+- **`sslmode`.** `disable` is plaintext. `prefer` tries TLS, then plaintext,
+  but only when the TLS attempt failed below the login: a refused password is
+  never sent twice, which would count twice against an account lockout.
+  `require`, `verify-ca` and `verify-full` all verify the certificate, as the
+  driver always does, so they ask for no less than the mode says. The
+  certificate field is the wallet directory (`ewallet.pem`). Through a tunnel
+  the three refuse by name: the driver verifies against the address it dials.
+- **Cancel** targets the active run. A TCP session survives when the server
+  acknowledges the break. A late reply, an unacknowledged break or TLS
+  cancellation retires the session. Uncommitted work may roll back once
+  Oracle detects the disconnect. The statement's outcome can remain unknown.
+- **Import Rows** uses a separate session. The first INSERT starts the
+  transaction and the last step commits it. An INSERT failure or cancellation
+  during insertion triggers rollback. After the last INSERT lands, Cancel
+  no longer stops the queued COMMIT. Cleanup gets a fresh token because the
+  cancelled one refuses further submissions. A five-second watchdog closes
+  the import session if rollback stalls. One INSERT per row works before Oracle 23.
+  A decimal is quoted as digits and an exponent to avoid a session-dependent
+  decimal separator. Dates, intervals and unsupported types are refused at
+  validation, keeping the generated write gate unchanged.
+- **Grid writes wait on** a transaction the apply can bracket (`BEGIN` opens a PL/SQL
+  block, and a transaction opens itself with the first statement:
+  `Transaction` has no Oracle spelling yet) and on the write gate reading
+  Oracle's date literals, which it does not. The planned answer is session
+  `NLS_*` settings and string literals, not a wider whitelist.
 
 ## Agent connections
 

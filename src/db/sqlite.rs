@@ -410,13 +410,13 @@ impl<F: Fn(&str) -> Result<QueryResult, DbError>> Schema<F> {
             | Engine::MariaDb
             | Engine::DuckDb
             | Engine::SqlServer
+            | Engine::Oracle
             | Engine::Snowflake
             | Engine::Databricks
             | Engine::ClickHouse
             | Engine::MongoDb
             | Engine::Redis
-            | Engine::Generic
-            | Engine::Oracle => unreachable!("only SQLite and Turso read pragmas"),
+            | Engine::Generic => unreachable!("only SQLite and Turso read pragmas"),
         }
     }
 
@@ -429,13 +429,13 @@ impl<F: Fn(&str) -> Result<QueryResult, DbError>> Schema<F> {
             | Engine::MariaDb
             | Engine::DuckDb
             | Engine::SqlServer
+            | Engine::Oracle
             | Engine::Snowflake
             | Engine::Databricks
             | Engine::ClickHouse
             | Engine::MongoDb
             | Engine::Redis
-            | Engine::Generic
-            | Engine::Oracle => unreachable!("only SQLite and Turso read pragmas"),
+            | Engine::Generic => unreachable!("only SQLite and Turso read pragmas"),
         }
     }
 

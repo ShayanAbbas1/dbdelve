@@ -81,6 +81,14 @@ source: src/sql_snapshots.rs
 [mssql] Analyze of update => (none)
 [mssql] Analyze of delete => (none)
 [mssql] Analyze of writable cte => (none)
+[oracle] Plan of read => (none)
+[oracle] Plan of update => (none)
+[oracle] Plan of delete => (none)
+[oracle] Plan of writable cte => (none)
+[oracle] Analyze of read => (none)
+[oracle] Analyze of update => (none)
+[oracle] Analyze of delete => (none)
+[oracle] Analyze of writable cte => (none)
 [mongodb] Plan of read: db.c.find({a: 1}).explain("queryPlanner") => |ro=run rw=run full=run|
 [mongodb] Plan of update: db.c.updateOne({a: 1}, {$set: {a: 2}}).explain("queryPlanner") => |ro=refuse(Unreadable) rw=refuse(Unreadable) full=refuse(Unreadable)|
 [mongodb] Plan of delete: db.c.deleteMany({a: 1}).explain("queryPlanner") => |ro=refuse(Unreadable) rw=refuse(Unreadable) full=refuse(Unreadable)|
@@ -99,11 +107,3 @@ source: src/sql_snapshots.rs
 [generic] Analyze of update => (none)
 [generic] Analyze of delete => (none)
 [generic] Analyze of writable cte => (none)
-[oracle] Plan of read => (none)
-[oracle] Plan of update => (none)
-[oracle] Plan of delete => (none)
-[oracle] Plan of writable cte => (none)
-[oracle] Analyze of read => (none)
-[oracle] Analyze of update => (none)
-[oracle] Analyze of delete => (none)
-[oracle] Analyze of writable cte => (none)

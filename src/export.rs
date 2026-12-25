@@ -177,14 +177,21 @@ impl Inserts {
         }
     }
 
-    fn statement(&self, row: &Row) -> String {
+    fn statement(&self, row: &Row) -> io::Result<String> {
+        for (index, column) in &self.written {
+            if let (Some(value), Some(ty)) = (row.get(*index), column.data_type.as_deref()) {
+                self.engine
+                    .check_insert_value(value, ty)
+                    .map_err(io::Error::other)?;
+            }
+        }
         let values = self
             .written
             .iter()
             .map(|(index, column)| insert_literal(self.engine, row.get(*index), column, false))
             .collect::<Vec<_>>()
             .join(", ");
-        format!("{}{values});", self.opening)
+        Ok(format!("{}{values});", self.opening))
     }
 }
 
@@ -980,7 +987,7 @@ impl<W: Write> Writer<W> {
                     if let (0, Some((before, _))) = (self.written, &inserts.around) {
                         out.write_all(before.as_bytes())?;
                     }
-                    out.write_all(inserts.statement(row).as_bytes())?;
+                    out.write_all(inserts.statement(row)?.as_bytes())?;
                     out.write_all(b"\n")?;
                     self.written += 1;
                 }
