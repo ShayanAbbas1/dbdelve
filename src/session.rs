@@ -1801,6 +1801,9 @@ pub(crate) struct PendingExport {
     /// The tab it was asked over.
     pub(crate) tab: Tab,
     pub(crate) showing: usize,
+    /// The rows it speaks of (`ResultGrid::rows_id`): a batch can bring
+    /// another result to the front before the answer.
+    pub(crate) rows_id: u64,
     /// What the tab is showing, in the dialog's words.
     pub(crate) situation: String,
     pub(crate) to: ExportTo,

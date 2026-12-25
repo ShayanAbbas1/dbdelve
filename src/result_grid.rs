@@ -1855,9 +1855,15 @@ impl ResultGrid {
     /// cuts to them ([`Self::covered`]) and they are painted one by one. One
     /// cell is the ring's, which is a row selection as it always was.
     fn picks_cells(&self) -> bool {
-        !self.selected_cols.is_empty()
+        self.picks_columns()
             || (!self.cell_picks.is_empty()
                 && (self.selected_rows.len() > 1 || self.cell_cols.len() > 1))
+    }
+
+    /// Whether a whole column is picked, which covers every row fetched so far
+    /// rather than rows the user chose.
+    pub(crate) fn picks_columns(&self) -> bool {
+        !self.selected_cols.is_empty()
     }
 
     /// Whether a cell is in what a copy takes ([`Self::covered`]), so what is

@@ -1979,12 +1979,19 @@ impl Workspace {
 
     /// Export's Copy to clipboard: the rows picked in the grid, or the whole
     /// result with none picked. A pick is whole however short the result fell,
-    /// so only the latter asks.
+    /// so only the latter asks. A column picked while rows are arriving is not
+    /// whole yet, and is refused.
     pub(super) fn copy_picked_or_results(&mut self, format: ExportFormat, cx: &mut Context<Self>) {
         let Some(rows) = self.picked_rows(format, cx) else {
             self.copy_results_as(format, cx);
             return;
         };
+        if let Some(short @ Short::Streaming) = self.short(cx)
+            && self.shown_grid(cx).is_some_and(|grid| grid.picks_columns())
+        {
+            self.note(short.refusal("copying"), cx);
+            return;
+        }
         let copied = format!(
             "Copied {} selected {} as {}.",
             group_thousands(rows.rows.len() as u64),
@@ -2216,6 +2223,9 @@ impl Workspace {
             self.note(short.refusal("copying"), cx);
             return;
         };
+        let Some(rows_id) = self.shown_grid(cx).map(ResultGrid::rows_id) else {
+            return;
+        };
         let Some(profile) = self.profile_mut() else {
             return;
         };
@@ -2223,6 +2233,7 @@ impl Workspace {
             format,
             tab: profile.session.active,
             showing,
+            rows_id,
             situation: short.situation(),
             to: ExportTo::Clipboard {
                 remedy: short.remedy(),
@@ -2315,17 +2326,18 @@ impl Workspace {
         .detach();
     }
 
+    /// The grid of the result in front.
+    pub(super) fn shown_grid<'a>(&self, cx: &'a App) -> Option<&'a ResultGrid> {
+        let results = self.profile()?.session.active_results()?;
+        Some(results.read(cx).delegate())
+    }
+
     /// How the rows in front fall short of the result they came from, if
     /// they do: a restored snapshot holds at most `GRID_ROW_CAP` rows of a
     /// larger result, and a run at most the row limit. Writing those out
     /// unasked is quietly short of the result.
     pub(crate) fn short(&self, cx: &App) -> Option<Short> {
-        let grid = self
-            .profile()?
-            .session
-            .active_results()?
-            .read(cx)
-            .delegate();
+        let grid = self.shown_grid(cx)?;
         let showing = grid.result().rows.len();
         if grid.streamed_set().is_some() {
             return Some(Short::Streaming);

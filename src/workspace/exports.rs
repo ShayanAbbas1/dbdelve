@@ -71,6 +71,9 @@ impl Workspace {
             return;
         };
         let every_row = self.refetch();
+        let Some(rows_id) = self.shown_grid(cx).map(ResultGrid::rows_id) else {
+            return;
+        };
         let Some(profile) = self.profile_mut() else {
             return;
         };
@@ -78,6 +81,7 @@ impl Workspace {
             format,
             tab: profile.session.active,
             showing,
+            rows_id,
             situation: short.situation(),
             to: ExportTo::File { every_row },
         });
@@ -560,7 +564,8 @@ impl Workspace {
     }
 
     /// The dialog's answer: every row, or the rows shown. A file's save panel
-    /// asks where next.
+    /// asks where next. An answer about rows no longer in front does nothing
+    /// but say so.
     pub(crate) fn answer_pending_export(&mut self, every_row: bool, cx: &mut Context<Self>) {
         // Unconditional, as `cancel_pending_run`'s is: a dialog answered from
         // the keyboard stays up holding it until something redraws.
@@ -572,6 +577,17 @@ impl Workspace {
             return;
         };
         if profile.session.active != pending.tab {
+            return;
+        }
+        if self.shown_grid(cx).map(ResultGrid::rows_id) != Some(pending.rows_id) {
+            let done = match pending.to {
+                ExportTo::File { .. } => "exported",
+                ExportTo::Clipboard { .. } => "copied",
+            };
+            self.note(
+                format!("The result changed while the dialog was open, so nothing was {done}."),
+                cx,
+            );
             return;
         }
         match (every_row, pending.to) {
