@@ -5611,6 +5611,140 @@ pub(crate) fn bare_words(engine: Engine, sql: &str) -> Option<Vec<String>> {
     )
 }
 
+/// One part of a dotted name as the server reads it: unquoted, and whether it
+/// was quoted, which is what decides whether its case counts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NamePart {
+    pub value: String,
+    pub quoted: bool,
+}
+
+/// Resolve only a relation in the statement under the pointer. A column,
+/// alias or keyword can have precisely the spelling of a real table, so the
+/// catalog alone is not enough to turn a word into a link.
+pub(crate) fn name_at(
+    engine: Engine,
+    sql: &str,
+    offset: usize,
+) -> Option<(Range<usize>, Vec<NamePart>)> {
+    let dialect = dialect(engine)?;
+    let range = Buffer::for_engine(engine, sql).statement_at(offset)?;
+    let statement = &sql[range.clone()];
+    let before = statement.get(..offset.checked_sub(range.start)?)?;
+    let at = Location::new(
+        1 + before.bytes().filter(|byte| *byte == b'\n').count() as u64,
+        1 + before.rsplit('\n').next()?.chars().count() as u64,
+    );
+    let parsed = SqlParser::parse_sql(dialect.as_ref(), statement).ok()?;
+    let mut visitor = RelationAt {
+        at,
+        postgres: engine.spec().sql.parser_dialect == ParserDialect::PostgreSql,
+        aliases: Vec::new(),
+    };
+    let name = parsed.visit(&mut visitor).break_value()??;
+    let mut offset_of = location_offsets(statement);
+    let mut whole = 0..0;
+    let mut parts = Vec::new();
+    for part in &name.0 {
+        let ident = part.as_ident()?;
+        let start = offset_of(ident.span.start);
+        if parts.is_empty() {
+            whole.start = start;
+        } else if statement.get(whole.end..start)?.trim() != "." {
+            // A comment between the two parts is never itself a link.
+            return None;
+        }
+        whole.end = offset_of(ident.span.end);
+        parts.push(NamePart {
+            value: ident.value.clone(),
+            quoted: ident.quote_style.is_some(),
+        });
+    }
+    Some((range.start + whole.start..range.start + whole.end, parts))
+}
+
+struct RelationAt {
+    at: Location,
+    postgres: bool,
+    aliases: Vec<(String, Location)>,
+}
+
+impl RelationAt {
+    fn identifier(&self, ident: &sqlparser::ast::Ident) -> String {
+        if self.postgres && ident.quote_style.is_some() {
+            ident.value.clone()
+        } else {
+            ident.value.to_ascii_lowercase()
+        }
+    }
+
+    fn covers(&self, name: &ObjectName) -> bool {
+        use sqlparser::ast::Spanned;
+        let span = name.span();
+        span.start <= self.at && self.at <= span.end
+    }
+}
+
+impl Visitor for RelationAt {
+    type Break = Option<ObjectName>;
+
+    fn pre_visit_table_factor(&mut self, table: &TableFactor) -> ControlFlow<Self::Break> {
+        // The parser visits the name of a table-valued function as a relation.
+        if let TableFactor::Table {
+            name,
+            args: Some(_),
+            ..
+        } = table
+            && self.covers(name)
+        {
+            return ControlFlow::Break(None);
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<Self::Break> {
+        if let Some(with) = &query.with {
+            for cte in &with.cte_tables {
+                // PostgreSQL's non-recursive WITH exposes an alias only to
+                // later definitions and the body. RECURSIVE exposes them all.
+                let visible = if self.postgres && !with.recursive {
+                    cte.closing_paren_token.0.span.end
+                } else {
+                    Location::new(0, 0)
+                };
+                self.aliases
+                    .push((self.identifier(&cte.alias.name), visible));
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, query: &Query) -> ControlFlow<Self::Break> {
+        if let Some(with) = &query.with {
+            self.aliases
+                .truncate(self.aliases.len() - with.cte_tables.len());
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_relation(&mut self, name: &ObjectName) -> ControlFlow<Self::Break> {
+        if !self.covers(name) {
+            return ControlFlow::Continue(());
+        }
+        if let [ObjectNamePart::Identifier(ident)] = name.0.as_slice() {
+            let key = self.identifier(ident);
+            if self
+                .aliases
+                .iter()
+                .any(|(alias, visible)| *visible <= self.at && *alias == key)
+            {
+                return ControlFlow::Break(None);
+            }
+        }
+        ControlFlow::Break(Some(name.clone()))
+    }
+}
+
 /// Whether `sql` is nothing but queries that only read: no `SET`, `USE`,
 /// transaction control, declaration or `SELECT … INTO`, no call that reads or
 /// changes what only its session holds, and nothing `classify` cannot read.
@@ -7389,11 +7523,24 @@ fn located_prefix(dialect: &dyn Dialect, sql: &str) -> (Vec<(Token, Range<usize>
     let whole = Tokenizer::new(dialect, sql)
         .tokenize_with_location_into_buf(&mut tokens)
         .is_ok();
+    let mut offset_of = location_offsets(sql);
+    let tokens = tokens
+        .into_iter()
+        .map(|token| {
+            let start = offset_of(token.span.start);
+            (token.token, start..offset_of(token.span.end))
+        })
+        .collect();
+    (tokens, whole)
+}
+
+/// Convert locations in source order.
+fn location_offsets(sql: &str) -> impl FnMut(Location) -> usize + '_ {
     // Spans are lines and columns of chars, in source order, so one walk
     // forward through the text turns them all into byte offsets.
     let mut chars = sql.char_indices().peekable();
     let (mut line, mut column) = (1, 1);
-    let mut offset_of = |location: Location| {
+    move |location: Location| {
         while (line, column) < (location.line, location.column) {
             let Some((_, c)) = chars.next() else {
                 break;
@@ -7405,15 +7552,7 @@ fn located_prefix(dialect: &dyn Dialect, sql: &str) -> (Vec<(Token, Range<usize>
             }
         }
         chars.peek().map_or(sql.len(), |(offset, _)| *offset)
-    };
-    let tokens = tokens
-        .into_iter()
-        .map(|token| {
-            let start = offset_of(token.span.start);
-            (token.token, start..offset_of(token.span.end))
-        })
-        .collect();
-    (tokens, whole)
+    }
 }
 
 /// Whether `sql` opens a `$$` or `$tag$` body anywhere.
@@ -16124,5 +16263,109 @@ mod tests {
                 "{engine:?}"
             );
         }
+    }
+
+    /// [`name_at`] for a caret at `|`, as each part's text and whether it was
+    /// quoted, and the text the whole name covers.
+    fn name_at_caret(engine: Engine, sql: &str) -> Option<(String, Vec<(String, bool)>)> {
+        let offset = sql.find('|').expect("the test must mark the caret");
+        let sql = sql.replace('|', "");
+        let (range, parts) = name_at(engine, &sql, offset)?;
+        let parts = parts
+            .into_iter()
+            .map(|part| (part.value, part.quoted))
+            .collect();
+        Some((sql[range].to_string(), parts))
+    }
+
+    #[test]
+    fn postgres_relation_links_honor_cte_scope_and_quoted_case() {
+        let linked = |sql| name_at_caret(Engine::Postgres, sql).is_some();
+        assert!(linked(
+            "WITH birds AS (SELECT * FROM bir|ds) SELECT * FROM birds"
+        ));
+        assert!(!linked(
+            "WITH birds AS (SELECT * FROM birds) SELECT * FROM bir|ds"
+        ));
+        assert!(!linked(
+            "WITH RECURSIVE birds AS (SELECT * FROM bir|ds) SELECT * FROM birds"
+        ));
+        assert!(!linked(
+            "WITH birds AS (SELECT 1), b AS (SELECT * FROM bir|ds) SELECT * FROM b"
+        ));
+        assert!(linked(
+            "WITH b AS (SELECT * FROM bir|ds), birds AS (SELECT 1) SELECT * FROM b"
+        ));
+        assert!(linked(r#"WITH "Birds" AS (SELECT 1) SELECT * FROM bir|ds"#));
+        assert!(!linked(
+            r#"WITH "Birds" AS (SELECT 1) SELECT * FROM "Bir|ds""#
+        ));
+        assert!(!linked(
+            r#"WITH BIRDS AS (SELECT 1) SELECT * FROM "bir|ds""#
+        ));
+        assert!(linked(r#"WITH birds AS (SELECT 1) SELECT * FROM "Bir|ds""#));
+    }
+
+    #[test]
+    fn the_name_at_a_caret_is_the_whole_dotted_name_unquoted() {
+        let pg = Engine::Postgres;
+        let bare = |name: &str| (name.to_string(), false);
+        let quoted = |name: &str| (name.to_string(), true);
+        assert_eq!(
+            name_at_caret(pg, "SELECT * FROM public.comp|anies WHERE id = 1"),
+            Some((
+                "public.companies".to_string(),
+                vec![bare("public"), bare("companies")]
+            ))
+        );
+        // Either end of a name is on it, as a click on its last half-letter is.
+        assert_eq!(
+            name_at_caret(pg, "SELECT * FROM |companies"),
+            Some(("companies".to_string(), vec![bare("companies")]))
+        );
+        assert_eq!(
+            name_at_caret(pg, "SELECT * FROM companies|;"),
+            Some(("companies".to_string(), vec![bare("companies")]))
+        );
+        assert_eq!(
+            name_at_caret(pg, "SELECT * FROM \"Fo|o\""),
+            Some(("\"Foo\"".to_string(), vec![quoted("Foo")]))
+        );
+
+        assert_eq!(name_at_caret(pg, "SELECT |* FROM companies"), None);
+        assert_eq!(name_at_caret(pg, "SELECT 'compa|nies'"), None);
+        assert_eq!(name_at_caret(pg, "SELECT 1 -- compa|nies"), None);
+        assert_eq!(name_at_caret(pg, "SELECT * FROM public|."), None);
+
+        assert_eq!(name_at_caret(pg, "SELECT * FROM bir|ds()"), None);
+        assert_eq!(
+            name_at_caret(pg, "SELECT * FROM public./*bi|rds*/birds"),
+            None
+        );
+        assert_eq!(name_at_caret(pg, "SELECT bird|s FROM birds"), None);
+        assert_eq!(name_at_caret(pg, "SEL|ECT birds FROM birds"), None);
+        assert_eq!(name_at_caret(pg, "SELECT * FROM birds AS bir|ds"), None);
+        assert_eq!(
+            name_at_caret(pg, "WITH birds AS (SELECT 1) SELECT * FROM bir|ds"),
+            None
+        );
+        assert_eq!(
+            name_at_caret(pg, "SELECT '🐦'; SELECT 'ñ'\nFROM bir|ds"),
+            Some(("birds".to_string(), vec![bare("birds")]))
+        );
+        assert_eq!(
+            name_at_caret(Engine::SqlServer, "SELECT * FROM [bir|ds]"),
+            Some(("[birds]".to_string(), vec![quoted("birds")]))
+        );
+
+        // A double quote opens a string where the dialect says so.
+        let mysql = Engine::MySql;
+        assert_eq!(name_at_caret(mysql, "SELECT \"compa|nies\""), None);
+        assert_eq!(
+            name_at_caret(mysql, "SELECT * FROM `compa|nies`"),
+            Some(("`companies`".to_string(), vec![quoted("companies")]))
+        );
+        let mongo = Engine::MongoDb;
+        assert_eq!(name_at_caret(mongo, "db.comp|anies.find()"), None);
     }
 }

@@ -1718,6 +1718,22 @@ every raw bar as well, from `Session::completions`, the provider it last built,
 which is also where a bar turned raw later takes it from. A new bar starts raw:
 one waiting on a column ignores whatever is typed into it.
 
+- **Ctrl-click (Cmd-click on macOS) on a relation's name opens it.** It is the
+  editor's own Go to Definition (`RelationLinks`, installed beside the
+  completion provider on every query buffer): holding the modifier underlines
+  a name the catalog lists, and the click opens it through
+  `open_explorer_target`, as the explorer and Go to Object do, so it runs
+  nothing but that tab's preview and never touches the buffer. The name is
+  read from the dialect's parsed statement (`sql::name_at`) so a column or
+  CTE with the same spelling does not open a table. A bound tab links only
+  inside its database's loaded catalog. A bare name matches in any
+  case and a quoted one exactly, and one listed in several schemas resolves to
+  the session's schema (`Profile::schema_in`) or to nothing, never a guess.
+  Anything else is an ordinary click. The link carries the byte range and
+  hex-encoded names in a `dbdelve:relation/` URI. The editor is mid-update
+  when its handler runs, so the deferred open resolves the range again to
+  reject a stale hover after an edit.
+
 ## Storage and platforms
 
 - **Storage** is decided in `store.rs`: Application Support on macOS,
