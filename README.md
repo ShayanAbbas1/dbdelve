@@ -145,17 +145,8 @@ InterSystems IRIS, Microsoft Access and more. See
 
   ![Completing accounts. to its columns in a join](assets/screenshots/completion.png)
 
-- **Split screen.** Use the columns or rows button beside **+** to split the
-  focused pane right or down. Repeat in any pane for more columns, rows or a
-  grid. The shortcuts are `Ctrl+K →` and `Ctrl+K ↓` (`Cmd` on macOS).
-  A split shows a neighbouring tab that isn't already visible, or starts a
-  new query. Each editor keeps **Run** in its header. Click it to run that
-  query without first placing the cursor in the editor.
-
-  Drag a divider to resize. Click the icon beside a pane's title for **Split
-  Right**, **Split Down** or **Hide Pane**. Hiding a pane keeps its tab open.
-  Choose another tab to replace the focused pane, or click a visible tab to
-  focus it. Press `Ctrl+K S` to return to one pane with all tabs still open.
+- **Split screen.** Split any pane right or down to compare results, with
+  a **Run** button in every query pane.
 
   ![Four SQLite queries with their results in a grid](assets/screenshots/split-screen.png)
 
