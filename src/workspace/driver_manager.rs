@@ -288,7 +288,7 @@ impl Workspace {
         if matches!(job, Job::Remove) && self.driver_in_use(id) {
             return;
         }
-        if matches!(job, Job::Install(_) | Job::Remove) {
+        if self.palette.is_none() && matches!(job, Job::Install(_) | Job::Remove) {
             self.leave_driver_button();
         }
         self.driver_manager.errors.remove(id);
@@ -444,6 +444,40 @@ impl Workspace {
             )
         })
         .into_any_element()
+    }
+
+    pub(crate) fn picker_driver_button(
+        &self,
+        target: Target,
+        t: Theme,
+    ) -> Option<gpui_component::button::Button> {
+        let id = self.missing_driver(target)?;
+        let key = format!("picker-install-{id}");
+        let control = if let Some(job) = self.driver_manager.busy.get(id) {
+            button(key, job.label(), Tone::Quiet, Control::Compact, t).disabled(true)
+        } else {
+            let error = self.driver_manager.errors.get(id);
+            ui::icon_label_button(
+                key,
+                icon::EXPORT,
+                if error.is_some() { "Retry" } else { "Install" },
+                Tone::Quiet,
+                Control::Compact,
+                t,
+            )
+            .tooltip(
+                error
+                    .cloned()
+                    .unwrap_or_else(|| format!("Install the {} driver", target.label())),
+            )
+        };
+        Some(control.debug_selector(move || format!("picker-install-{id}")))
+    }
+
+    pub(crate) fn install_from_picker(&mut self, target: Target, cx: &mut Context<Self>) {
+        if let Some(id) = self.missing_driver(target) {
+            self.change_driver(id, Job::Install(Arc::default()), None, cx);
+        }
     }
 
     pub(super) fn welcome_driver_button(

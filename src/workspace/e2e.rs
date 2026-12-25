@@ -14614,6 +14614,54 @@ engine = "redis"
     });
 }
 
+/// An install click must not select the row or steal focus from the filter.
+/// Block the driver directory in the disposable home to force a local retry.
+#[cfg(all(unix, not(feature = "native-redis")))]
+#[gpui::test]
+fn driver_setup_picker_install_keeps_the_form_and_filter(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        let directory = store::dbdelve_directory().unwrap();
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join("drivers"), b"blocked").unwrap();
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.new_connection_in(None, window, cx);
+        });
+        settle(cx);
+        set_form_value(&workspace, cx, |form| &form.host, "draft.example.test");
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.open_palette(PaletteMode::Engine, window, cx);
+        });
+        settle(cx);
+        cx.simulate_input("redi");
+        settle(cx);
+        let install = cx.debug_bounds("picker-install-redis").unwrap();
+        cx.simulate_click(install.center(), gpui::Modifiers::default());
+        settle(cx);
+        assert!(palette_mode(&workspace, cx) == Some(PaletteMode::Engine));
+        assert_eq!(
+            form_value(&workspace, cx, |form| &form.host),
+            "draft.example.test"
+        );
+        workspace.read_with(cx, |workspace, _| {
+            assert!(
+                workspace
+                    .driver_description("redis")
+                    .contains("not private")
+            );
+        });
+        assert!(cx.debug_bounds("picker-install-redis").is_some());
+        cx.simulate_input("x");
+        settle(cx);
+        assert!(cx.debug_bounds("picker-install-redis").is_none());
+        cx.simulate_keystrokes("backspace enter");
+        settle(cx);
+        assert!(palette_mode(&workspace, cx).is_none());
+        assert!(cx.debug_bounds("install-driver-redis").is_some());
+        quit(workspace, cx);
+    });
+}
+
 /// A profile missing its native driver is still editable. Opening it or
 /// pasting a URL must never by itself fetch executable code.
 #[cfg(not(feature = "native-redis"))]

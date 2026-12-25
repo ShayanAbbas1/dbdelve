@@ -225,8 +225,9 @@ no **Install** action beside it, you can connect immediately.
 
 Release packages include Postgres, MySQL, MariaDB, SQLite, DuckDB, SQL Server
 and the ODBC bridge. ClickHouse, Databricks, MongoDB, Oracle, Redis, Snowflake and Turso have
-separate DBDelve drivers. Pick **Install** on the welcome screen or open
-**Settings → Drivers**. The first installation needs access to GitHub Releases.
+separate DBDelve drivers. Choose **Install** beside an engine in the connection
+picker to download it without leaving the list. You can also install drivers
+from the welcome screen or **Settings → Drivers**. The first installation needs access to GitHub Releases.
 DBDelve downloads the signed metadata for your platform, verifies the executable
 and checks that it starts before making it available. No restart is needed.
 

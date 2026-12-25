@@ -177,8 +177,9 @@ it.
 ## Database drivers
 
 The download button beside a welcome tile opens the form and starts the
-install. The tile itself, the engine picker and a pasted URL only open or
-retarget the form. The form keeps its fields and offers Install in the fixed
+install. In the engine picker, the download button starts installation in
+place and keeps the search field focused. The row itself, a welcome tile
+and a pasted URL only open or retarget the form. The form keeps its fields and offers Install in the fixed
 header. Settings > Drivers lists the native tiles, offers Install for each
 optional one and Manage once it is available. Manage can update or repair the
 driver, or remove it while its connections are closed. The separate driver
