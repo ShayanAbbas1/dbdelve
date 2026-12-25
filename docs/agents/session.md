@@ -1909,11 +1909,21 @@ and idle, and `begin_connect` stops before reading secrets or opening tunnels.
 The connection form also gates Test and submitting a new connection while an
 installation is missing. Saving an existing profile remains possible.
 
-The setup prompt groups saved profiles by missing driver. Dismissing the
-group offer is stored as `driver_setup_dismissed`. The active profile can
-still install its own driver. Only the explicit Install and connect actions
-resume a saved connection, after checking its identity, generation and target.
-Installing in Settings or the connection form alone never starts a session.
+On first launch with an extracted engine, capture only its previously
+saved native profiles before environment or file opens. The per-variant
+`driver-migrations.json` records the original profile IDs while setup is
+pending. It also records completed and deliberately removed engines.
+The profile lock protects that small read-modify-write. Downloads run in
+the background under a separate lock. A failed download can retry on the
+next launch for those same profiles. New profiles and imports do not
+become background download requests.
+
+The setup prompt groups missing drivers. Dismissing it is stored as
+`driver_setup_dismissed`. The active profile can still install its own
+driver. Only an explicit Install and connect or the original startup
+connection blocked on migration may resume after setup. Check the profile
+identity, generation and target again at completion. Installing in Settings
+or the connection form alone never starts a session.
 
 ## The connection form
 

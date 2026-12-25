@@ -552,17 +552,28 @@ pub(crate) fn no_driver_refusal(engine: Engine) -> String {
 }
 
 impl Engine {
+    // The package ID survives a change in how the current build ships
+    // this engine. The updater needs it before replacing a linked driver.
+    fn native_package(self) -> Option<(&'static str, bool)> {
+        Some(match self {
+            Self::Turso => ("turso", cfg!(feature = "native-turso")),
+            Self::MongoDb => ("mongodb", cfg!(feature = "native-mongodb")),
+            Self::ClickHouse => ("clickhouse", cfg!(feature = "native-clickhouse")),
+            Self::Oracle => ("oracle", cfg!(feature = "native-oracle")),
+            Self::Databricks => ("databricks", cfg!(feature = "native-databricks")),
+            Self::Snowflake => ("snowflake", cfg!(feature = "native-snowflake")),
+            Self::Redis => ("redis", cfg!(feature = "native-redis")),
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn native_driver_id(self) -> Option<&'static str> {
+        self.native_package().map(|(id, _)| id)
+    }
+
     pub fn driver_id(self) -> Option<&'static str> {
-        match self {
-            Self::Turso if !cfg!(feature = "native-turso") => Some("turso"),
-            Self::MongoDb if !cfg!(feature = "native-mongodb") => Some("mongodb"),
-            Self::ClickHouse if !cfg!(feature = "native-clickhouse") => Some("clickhouse"),
-            Self::Oracle if !cfg!(feature = "native-oracle") => Some("oracle"),
-            Self::Databricks if !cfg!(feature = "native-databricks") => Some("databricks"),
-            Self::Snowflake if !cfg!(feature = "native-snowflake") => Some("snowflake"),
-            Self::Redis if !cfg!(feature = "native-redis") => Some("redis"),
-            _ => None,
-        }
+        let (id, linked) = self.native_package()?;
+        (!linked).then_some(id)
     }
 
     /// Everything that sets this engine apart, as data.

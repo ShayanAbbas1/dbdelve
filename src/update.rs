@@ -59,6 +59,7 @@ pub(crate) struct Release {
 pub(crate) struct Update {
     pub(crate) release: Release,
     pub(crate) state: State,
+    pub(crate) driver_list: Option<Asset>,
 }
 
 pub(crate) enum State {
@@ -93,6 +94,7 @@ pub(crate) struct Progress {
     received: AtomicU64,
     total: AtomicU64,
     installing: AtomicBool,
+    preparing_drivers: AtomicBool,
 }
 
 impl Progress {
@@ -107,6 +109,9 @@ impl Progress {
 
     /// What the titlebar pill reads while the update runs.
     pub(crate) fn label(&self) -> String {
+        if self.preparing_drivers.load(Ordering::Relaxed) {
+            return "Preparing drivers…".into();
+        }
         if self.installing.load(Ordering::Relaxed) {
             return "Installing\u{2026}".into();
         }
@@ -214,11 +219,121 @@ fn checked(
     Check::Newer(Update {
         state: installer(channel, &version, &latest.assets)
             .map_or(State::Link, |installer| State::Ready(Arc::new(installer))),
+        driver_list: asset(
+            &format!("{}-{version}-drivers-v1.txt", channel.slug()),
+            &latest.assets,
+        ),
         release: Release {
             version,
             url: latest.html_url,
         },
     })
+}
+
+/// Only built-in native drivers that can become separate downloads are
+/// candidates. The updater never needs a profile, URL or credentials.
+pub(crate) fn linked_drivers(
+    targets: impl Iterator<Item = crate::db::Target>,
+) -> Vec<&'static str> {
+    let mut ids = targets
+        .filter(|target| target.driver_id().is_none())
+        .filter_map(crate::db::Target::native_driver_id)
+        .collect::<Vec<_>>();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+const NO_DRIVER_LIST: &str = "Could not verify the update’s driver list. Retry later.";
+const DRIVER_FAILED: &str =
+    "Driver setup failed. Check your connection and disk space, then retry.";
+
+/// The release's signature binds this list to its version and channel. The
+/// same catalog of workers can serve a nightly with some drivers still linked
+/// and a stable release where all of them have become separate downloads.
+pub(crate) fn prepare_drivers(
+    linked: &[&str],
+    list: Option<&Asset>,
+    progress: &Progress,
+) -> Result<(), &'static str> {
+    if linked.is_empty() {
+        return Ok(());
+    }
+    progress.preparing_drivers.store(true, Ordering::Relaxed);
+    let result = prepare_saved_drivers(linked, list);
+    progress.preparing_drivers.store(false, Ordering::Relaxed);
+    result
+}
+
+fn prepare_saved_drivers(linked: &[&str], list: Option<&Asset>) -> Result<(), &'static str> {
+    const MAX_LIST: u64 = 4096;
+    let asset = list
+        .filter(|file| (1..=MAX_LIST).contains(&file.size))
+        .ok_or(NO_DRIVER_LIST)?;
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(30)))
+        .max_idle_connections(0)
+        .user_agent(channel::user_agent())
+        .build()
+        .into();
+    let key = download::release_key().ok_or(NO_DRIVER_LIST)?;
+    let signature =
+        download::fetch_signature(&agent, &asset.signature_url).map_err(|_| NO_DRIVER_LIST)?;
+    let bytes = agent
+        .get(&asset.url)
+        .call()
+        .and_then(|mut response| {
+            response
+                .body_mut()
+                .with_config()
+                .limit(MAX_LIST)
+                .read_to_vec()
+        })
+        .map_err(|_| NO_DRIVER_LIST)?;
+    if bytes.len() as u64 != asset.size {
+        return Err(NO_DRIVER_LIST);
+    }
+    download::verify_contents(&bytes[..], &signature, &key, &asset.name)
+        .map_err(|_| NO_DRIVER_LIST)?;
+    let list = std::str::from_utf8(&bytes).map_err(|_| NO_DRIVER_LIST)?;
+    ensure_extracted(linked, list, |id| {
+        // A nightly can temporarily link a previously extracted engine.
+        // Re-extraction must still respect a deliberate removal.
+        if crate::store::driver_migrations::removed(id)? {
+            return Ok(());
+        }
+        crate::drivers::ensure(id)
+    })
+}
+
+fn ensure_extracted(
+    linked: &[&str],
+    list: &str,
+    mut ensure: impl FnMut(&str) -> Result<(), String>,
+) -> Result<(), &'static str> {
+    if list == "none\n" {
+        return Ok(());
+    }
+    if list.is_empty()
+        || !list.ends_with('\n')
+        || list.lines().any(|id| {
+            id.is_empty()
+                || id == "none"
+                || !id
+                    .bytes()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        })
+    {
+        return Err(NO_DRIVER_LIST);
+    }
+    // Only pass IDs from this application's allowlist to the installer. A
+    // future app can add new IDs without blocking this client's upgrade.
+    for &id in linked {
+        if list.lines().any(|name| name == id) && ensure(id).is_err() {
+            return Err(DRIVER_FAILED);
+        }
+    }
+    Ok(())
 }
 
 /// The highest release of `channel` among `releases`, whatever order the feed
@@ -664,6 +779,90 @@ mod tests {
             serde_json::from_str(r#"{"tag_name": "v0.8.0", "html_url": "https://example.test"}"#)
                 .unwrap();
         assert_eq!(asset("DBDelve-0.8.0.dmg", &without_assets.assets), None);
+    }
+
+    #[test]
+    fn driver_list_requires_the_target_version_channel_and_signature() {
+        let name = "dbdelve-nightly-1.0.0-nightly.20270101.1-drivers-v1.txt";
+        let found = |names: &[&str]| {
+            let release = Latest {
+                tag_name: "v1.0.0-nightly.20270101.1".into(),
+                html_url: String::new(),
+                assets: names
+                    .iter()
+                    .map(|name| super::LatestAsset {
+                        name: (*name).to_owned(),
+                        browser_download_url: format!("https://example.test/{name}"),
+                        size: 64,
+                    })
+                    .collect(),
+            };
+            let Check::Newer(update) = checked(
+                Channel::Nightly,
+                "feed",
+                Ok::<_, &str>(Some(release)),
+                "0.9.0",
+            ) else {
+                panic!("expected a newer nightly");
+            };
+            update.driver_list
+        };
+        assert!(found(&[name]).is_none());
+        for other in [
+            name.replace("dbdelve-nightly", "dbdelve"),
+            name.replace("20270101", "20261231"),
+        ] {
+            assert!(found(&[&other, &format!("{other}.minisig")]).is_none());
+        }
+        assert_eq!(
+            found(&[name, &format!("{name}.minisig")]).unwrap().name,
+            name
+        );
+    }
+
+    #[test]
+    fn only_linked_drivers_used_by_saved_targets_need_a_preflight() {
+        use crate::db::{Engine, Target};
+
+        let targets = Engine::ALL.into_iter().map(Target::built_in);
+        let linked = super::linked_drivers(targets.clone().chain(targets.clone()));
+        for target in targets {
+            if let Some(id) = target.native_driver_id() {
+                let count = linked.iter().filter(|&&entry| entry == id).count();
+                assert_eq!(count, usize::from(target.driver_id().is_none()));
+            }
+        }
+        let progress = Progress::default();
+        assert!(super::prepare_drivers(&[], None, &progress).is_ok());
+        assert_eq!(
+            super::prepare_drivers(&["redis"], None, &progress),
+            Err(super::NO_DRIVER_LIST)
+        );
+        assert_eq!(progress.label(), "Updating…");
+    }
+
+    #[test]
+    fn preparation_only_installs_saved_drivers_the_release_extracts() {
+        let linked = ["mongodb", "redis", "turso"];
+        let mut tried = Vec::new();
+        super::ensure_extracted(&linked, "none\n", |_| panic!("nothing extracted")).unwrap();
+        super::ensure_extracted(&linked, "clickhouse\nredis\nturso\n", |id| {
+            tried.push(id.to_string());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(tried, ["redis", "turso"]);
+        for invalid in ["", "redis", "redis\n../turso\n", "none\nredis\n"] {
+            assert_eq!(
+                super::ensure_extracted(&linked, invalid, |_| panic!("invalid list")),
+                Err(super::NO_DRIVER_LIST)
+            );
+        }
+        let failed = super::ensure_extracted(&linked, "redis\nturso\n", |id| {
+            assert_eq!(id, "redis", "stop on the first failure");
+            Err("offline".into())
+        });
+        assert_eq!(failed, Err(super::DRIVER_FAILED));
     }
 
     #[test]

@@ -230,10 +230,22 @@ separate DBDelve drivers. Pick **Install** on the welcome screen or open
 DBDelve downloads the signed metadata for your platform, verifies the executable
 and checks that it starts before making it available. No restart is needed.
 
-When upgrading, you can install the drivers for your saved profiles together
-or dismiss the prompt and install them individually later. Saved connections
-and passwords remain in place. Install drivers before going offline. An
-installed driver works without contacting the download service.
+### Keeping existing connections on upgrade
+
+If a driver you use moves out of the app, DBDelve prepares it for you.
+The in-app updater checks the signed list for the next version and gets the
+drivers needed by your saved connections before replacing the app. If that
+step fails, the current version stays in place and you can retry.
+
+Older versions and external installers can skip this check. In that case
+DBDelve prepares missing drivers in the background on first launch. Open
+the upgraded app while online before traveling. Without a network connection,
+a driver that was only inside the previous app cannot run until its first
+download completes. Your profiles and passwords stay in place. Setup never
+opens a database connection or sends the profile to the download service.
+
+Once installed, a driver works offline. If setup fails you can retry from
+the saved connection or **Settings → Drivers**.
 
 In **Settings → Drivers**, use **Manage** to check for updates, repair a
 damaged installation or remove a driver after disconnecting. Automatic checks

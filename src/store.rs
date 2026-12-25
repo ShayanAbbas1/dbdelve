@@ -14,6 +14,7 @@ use crate::db::{
 pub(crate) use secrets::Pending;
 use secrets::{Secret, SystemKeychain};
 
+pub(crate) mod driver_migrations;
 pub(crate) mod secrets;
 pub(crate) mod stable_import;
 pub(crate) mod window;

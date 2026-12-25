@@ -182,8 +182,10 @@ retarget the form. The form keeps its fields and offers Install in the fixed
 header. Settings > Drivers lists the native tiles, offers Install for each
 optional one and Manage once it is available. Manage can update or repair the
 driver, or remove it while its connections are closed. The separate driver
-update setting is opt-in. Enabling the application update check alone never
-authorizes a driver download.
+update setting is opt-in. App update checks do not install anything.
+Installing an app update prepares any linked driver a saved connection
+needs that the new version delivers separately. First-launch migration can
+recover skipped upgrades without connecting or moving keyboard focus.
 
 A job belongs to the workspace (`workspace/driver_manager.rs`). Closing a
 form leaves the job running, so reopening it or looking in Settings shows the

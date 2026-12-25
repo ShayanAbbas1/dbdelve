@@ -881,6 +881,8 @@ impl Workspace {
         };
 
         let mut load_failure = None;
+        let imported_secrets = store::stable_import::take_secrets_to_copy();
+        let mut driver_restore = None;
         // Read once, here, to decide whether to listen. The window keeps no
         // copy: a saved one is what would write `true` back over another
         // window's kill switch (see `agent_access_to_save`).
@@ -1039,6 +1041,11 @@ impl Workspace {
                     .chain(workspace.unavailable.iter().map(|gone| gone.id.as_str()))
                     .collect::<Vec<_>>();
                 workspace.projects = projects::normalized_projects(projects, &live);
+                // Snapshot only restored profiles, before environment connections,
+                // file opens or imports can add anything to the workspace.
+                if !cfg!(test) && (!cfg!(debug_assertions) || !store::is_shipped_build()) {
+                    driver_restore = Some(workspace.saved_drivers(imported_secrets.is_some()));
+                }
                 // Only a restore that hid a profile read as Postgres leaves a
                 // choice at launch. Saving after the loop and the projects
                 // writes the whole file, and clears the choice so another
@@ -1271,7 +1278,7 @@ impl Workspace {
         })
         .detach();
 
-        match store::stable_import::take_secrets_to_copy() {
+        match imported_secrets {
             // The connect reads its password from the keychain, which the
             // copy is about to write, so it waits for the copy.
             Some(secrets) => {
@@ -1281,6 +1288,9 @@ impl Workspace {
                 });
             }
             None => workspace.connect_active(cx),
+        }
+        if let Some(restore) = driver_restore {
+            workspace.migrate_saved_drivers(restore, crate::drivers::ensure, cx);
         }
         workspace
     }
@@ -1671,6 +1681,9 @@ impl Workspace {
             update.state = state;
             return;
         };
+        let driver_list = update.driver_list.clone();
+        let linked =
+            update::linked_drivers(self.profiles.iter().map(|profile| profile.config.target()));
         cx.notify();
 
         // The pill's percentage moves on this tick alone: the download goes to
@@ -1702,7 +1715,10 @@ impl Workspace {
 
         let install = spawn_blocking(cx.background_executor(), {
             let installer = installer.clone();
-            move || update::install(&installer, &progress)
+            move || {
+                update::prepare_drivers(&linked, driver_list.as_ref(), &progress)?;
+                update::install(&installer, &progress)
+            }
         });
         cx.spawn(async move |workspace, cx| {
             let installed = install.await;

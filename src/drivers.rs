@@ -72,10 +72,10 @@ fn parse(record: &str, id: &str, key: &PublicKey) -> Result<Manifest, String> {
 }
 
 fn directory(id: &str) -> Result<PathBuf, String> {
-    if !matches!(
-        id,
-        "clickhouse" | "oracle" | "databricks" | "mongodb" | "redis" | "snowflake" | "turso"
-    ) {
+    if !crate::db::Engine::ALL
+        .into_iter()
+        .any(|engine| engine.native_driver_id() == Some(id))
+    {
         return Err("Unknown database driver.".into());
     }
     #[cfg(windows)]
@@ -329,18 +329,42 @@ fn probe(path: &Path, id: &str) -> Result<(), String> {
 }
 
 pub(crate) fn install(id: &str, progress: impl Fn(u64, u64)) -> Result<(), String> {
-    fetch(id, progress, false)
+    fetch(id, progress, Operation::Install)
 }
 
 pub(crate) fn update(id: &str) -> Result<(), String> {
-    fetch(id, |_, _| {}, true)
+    fetch(id, |_, _| {}, Operation::Update)
 }
 
-fn fetch(id: &str, progress: impl Fn(u64, u64), updating: bool) -> Result<(), String> {
+// Upgrading the app must not update a working driver or require a network
+// round trip to keep one. Never pass connection details to the installer.
+pub(crate) fn ensure(id: &str) -> Result<(), String> {
+    fetch(id, |_, _| {}, Operation::Ensure)
+}
+
+#[derive(PartialEq)]
+enum Operation {
+    Install,
+    Update,
+    Ensure,
+}
+
+fn usable(dir: &Path, active: &Manifest) -> bool {
+    active
+        .verified(dir)
+        .and_then(|verified| probe(&verified.path, &active.driver))
+        .is_ok()
+}
+
+fn fetch(id: &str, progress: impl Fn(u64, u64), operation: Operation) -> Result<(), String> {
     let dir = directory(id)?;
     let _lock = lock(&dir)?;
     let key = release_key()?;
     let previous = active(&dir, id, &key);
+    if operation == Operation::Ensure && previous.as_ref().is_ok_and(|old| usable(&dir, old)) {
+        return Ok(());
+    }
+    let updating = operation == Operation::Update;
     // Removal may have won the lock since the background check was queued.
     if updating && previous.is_err() {
         return Ok(());
@@ -627,7 +651,9 @@ mod tests {
         let dir = tmp.path();
         let (key, good, record, gzip) =
             package(b"#!/bin/sh\ntest \"$1\" = --driver-check && echo redis\n");
+        assert!(!usable(dir, &good));
         activate(dir, &good, &record, &gzip[..], |_, _| {}).unwrap();
+        assert!(usable(dir, &good));
         let (_, bad, wrong, gzip) = package(b"#!/bin/sh\necho turso\n");
         for data in [&gzip[..], &gzip[..gzip.len() - 1]] {
             assert!(activate(dir, &bad, &wrong, data, |_, _| {}).is_err());
@@ -635,5 +661,8 @@ mod tests {
             assert_eq!(current.verified(dir).unwrap().path, good.path(dir));
             assert_eq!(fs::read_dir(dir).unwrap().count(), 2);
         }
+        assert!(usable(dir, &good));
+        fs::write(good.path(dir), b"damaged").unwrap();
+        assert!(!usable(dir, &good));
     }
 }

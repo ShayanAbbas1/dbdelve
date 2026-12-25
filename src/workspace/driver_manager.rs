@@ -6,6 +6,27 @@ use std::time::Duration;
 
 use super::*;
 use crate::drivers;
+use crate::store::driver_migrations;
+
+pub(super) struct DriverRestore {
+    candidates: driver_migrations::Candidates,
+    active: Option<String>,
+}
+
+impl DriverRestore {
+    // Capture the generation only after the ordinary startup connect
+    // encountered the missing driver. An environment override or a file
+    // opened on launch may already have changed the profile in front.
+    pub(super) fn resume(&self, workspace: &Workspace) -> Option<(String, u64)> {
+        let profile = workspace.profile()?;
+        let id = workspace.missing_driver(profile.config.target())?;
+        (self.active.as_ref() == Some(&profile.id)
+            && self.candidates.get(id)?.contains(&profile.id)
+            && workspace.form.is_none()
+            && matches!(profile.state, ProfileState::Idle))
+        .then(|| (profile.id.clone(), profile.generation))
+    }
+}
 
 #[derive(Default)]
 pub(super) struct DriverManager {
@@ -16,6 +37,7 @@ pub(super) struct DriverManager {
     revision: u64,
     installed: HashMap<&'static str, Option<(u64, u64)>>,
     needed: Vec<(&'static str, &'static str)>,
+    removed: std::collections::BTreeSet<&'static str>,
     busy: HashMap<&'static str, Job>,
     errors: HashMap<&'static str, String>,
 }
@@ -23,6 +45,7 @@ pub(super) struct DriverManager {
 #[derive(Clone)]
 enum Job {
     Install(Arc<AtomicU8>),
+    Migrate(fn(&str) -> Result<(), String>),
     Update,
     Remove,
 }
@@ -35,6 +58,7 @@ impl Job {
                 100 => "Verifying…".into(),
                 n => format!("{n}%"),
             },
+            Self::Migrate(_) => "Installing…".into(),
             Self::Update => "Checking…".into(),
             Self::Remove => "Removing…".into(),
         }
@@ -133,6 +157,72 @@ impl Workspace {
         .detach();
     }
 
+    pub(super) fn saved_drivers(&self, imported: bool) -> DriverRestore {
+        // Include empty entries: first run with no profiles still establishes
+        // a baseline. Drivers still linked into this build have no entry yet.
+        let mut candidates = driver_migrations::Candidates::new();
+        for id in Engine::ALL.into_iter().filter_map(Engine::driver_id) {
+            candidates.entry(id).or_default();
+        }
+        if !imported && !self.settings.driver_setup_dismissed {
+            for profile in &self.profiles {
+                if let Some(id) = self.missing_driver(profile.config.target()) {
+                    candidates.entry(id).or_default().insert(profile.id.clone());
+                }
+            }
+        }
+        DriverRestore {
+            candidates,
+            active: self.profile().map(|profile| profile.id.clone()),
+        }
+    }
+
+    pub(super) fn migrate_saved_drivers(
+        &mut self,
+        restore: DriverRestore,
+        ensure: fn(&str) -> Result<(), String>,
+        cx: &mut Context<Self>,
+    ) {
+        if restore.candidates.is_empty() {
+            return;
+        }
+        let resume = restore.resume(self);
+        let plan = spawn_blocking(cx.background_executor(), move || {
+            driver_migrations::plan(restore.candidates)
+        });
+        cx.spawn(async move |workspace, cx| {
+            let plan = match plan.await {
+                Ok(plan) => plan,
+                Err(error) => {
+                    tracing::warn!("Could not check saved connection driver upgrades: {error}");
+                    return;
+                }
+            };
+            _ = workspace.update(cx, |workspace, cx| {
+                workspace.driver_manager.removed.extend(plan.removed);
+                if !workspace.settings.driver_setup_dismissed {
+                    for (id, saved) in plan.pending {
+                        if !workspace.driver_manager.removed.contains(id)
+                            && workspace.profiles.iter().any(|profile| {
+                                saved.contains(&profile.id)
+                                    && workspace.missing_driver(profile.config.target()) == Some(id)
+                            })
+                        {
+                            let resume = resume
+                                .as_ref()
+                                .filter(|(profile, _)| saved.contains(profile))
+                                .cloned();
+                            workspace.change_driver(id, Job::Migrate(ensure), resume, cx);
+                        }
+                    }
+                }
+                workspace.refresh_driver_setup();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     // Restore, import, saving profiles and completing a download can change
     // this list. An editor repaint should never walk every saved profile.
     pub(super) fn refresh_driver_setup(&mut self) {
@@ -141,6 +231,7 @@ impl Workspace {
             for saved in &self.profiles {
                 let target = saved.config.target();
                 if let Some(id) = self.missing_driver(target)
+                    && !self.driver_manager.removed.contains(id)
                     && !self
                         .driver_manager
                         .needed
@@ -175,6 +266,15 @@ impl Workspace {
         }
     }
 
+    pub(super) fn can_resume_driver(&self, id: &str, profile_id: &str, generation: u64) -> bool {
+        self.form.is_none()
+            && self.profile().is_some_and(|profile| {
+                profile.id == profile_id
+                    && profile.generation == generation
+                    && profile.config.target().driver_id() == Some(id)
+            })
+    }
+
     fn change_driver(
         &mut self,
         id: &'static str,
@@ -188,7 +288,7 @@ impl Workspace {
         if matches!(job, Job::Remove) && self.driver_in_use(id) {
             return;
         }
-        if !matches!(job, Job::Update) {
+        if matches!(job, Job::Install(_) | Job::Remove) {
             self.leave_driver_button();
         }
         self.driver_manager.errors.remove(id);
@@ -220,15 +320,24 @@ impl Workspace {
             .detach();
         }
         let work = spawn_blocking(cx.background_executor(), move || {
+            let removed = matches!(job, Job::Remove);
+            let manual = matches!(job, Job::Remove | Job::Install(_));
             let result = match job {
                 Job::Install(percent) => drivers::install(id, |done, total| {
                     if let Some(value) = done.saturating_mul(100).checked_div(total) {
                         percent.store(value.min(100) as u8, Ordering::Relaxed);
                     }
                 }),
+                Job::Migrate(ensure) => driver_migrations::ensure_pending(id, ensure),
                 Job::Update => drivers::update(id),
                 Job::Remove => drivers::remove(id),
             };
+            if result.is_ok()
+                && manual
+                && let Err(error) = driver_migrations::finish(id, removed)
+            {
+                tracing::warn!("Could not record the {id} driver change: {error}");
+            }
             (result, drivers::installed(id).then(|| drivers::details(id)))
         });
         cx.spawn(async move |workspace, cx| {
@@ -248,27 +357,18 @@ impl Workspace {
                 }
                 if let Err(message) = result {
                     manager.errors.insert(id, message);
-                } else if matches!(finished, Some(Job::Remove))
-                    && !workspace.settings.driver_setup_dismissed
-                    && workspace
-                        .profiles
-                        .iter()
-                        .any(|profile| profile.config.target().driver_id() == Some(id))
-                {
-                    // Removing deliberately should not immediately bring back
-                    // the bulk migration prompt for this profile.
-                    workspace.settings.driver_setup_dismissed = true;
-                    workspace.remember_profiles(cx);
-                } else if let Some((profile_id, generation)) = resume
+                } else if matches!(finished, Some(Job::Remove)) {
+                    manager.removed.insert(id);
+                } else {
+                    manager.removed.remove(id);
+                }
+                if !manager.errors.contains_key(id)
+                    && let Some((profile_id, generation)) = resume
                     && matches!(state, Some(Some(_)))
-                    && workspace.form.is_none()
-                    && let Some(profile) = workspace.profile()
-                    && profile.id == profile_id
-                    && profile.generation == generation
-                    && profile.config.target().driver_id() == Some(id)
+                    && workspace.can_resume_driver(id, &profile_id, generation)
                 {
-                    // The original action was Install and connect. Switching
-                    // or editing the profile while waiting revokes it.
+                    // Only resume the original startup or Install and connect
+                    // action. Switching or editing while waiting revokes it.
                     workspace.connect_active(cx);
                 }
                 workspace.refresh_driver_setup();
@@ -384,7 +484,9 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let busy = self.driver_manager.busy.get(id);
-        let action = if resume.is_some()
+        let action = if resume.is_some() && self.driver_manager.errors.contains_key(id) {
+            "Retry and connect".into()
+        } else if resume.is_some()
             && self.driver_manager.needed.len() > 1
             && let Some(profile) = self.profile()
         {
@@ -411,6 +513,20 @@ impl Workspace {
         .into_any_element()
     }
 
+    fn dismiss_driver_setup(&self, busy: bool, t: Theme, cx: &mut Context<Self>) -> AnyElement {
+        button("later-drivers", "Dismiss", Tone::Quiet, Control::Compact, t)
+            .debug_selector(|| "dismiss-driver-setup".into())
+            .disabled(busy)
+            .on_click(cx.listener(|workspace, _, _, cx| {
+                workspace.settings.driver_setup_dismissed = true;
+                workspace.refresh_driver_setup();
+                workspace.remember_profiles(cx);
+                workspace.leave_driver_button();
+                cx.notify();
+            }))
+            .into_any_element()
+    }
+
     pub(super) fn driver_prompt(
         &self,
         target: Target,
@@ -428,8 +544,19 @@ impl Workspace {
                         .min_w_0()
                         .text_color(if error.is_some() { t.danger } else { t.text })
                         .child(error.cloned().unwrap_or_else(|| {
-                            format!("Install the {} driver to connect.", target.label())
+                            if matches!(self.driver_manager.busy.get(id), Some(Job::Migrate(_))) {
+                                format!(
+                                    "Restoring the {} driver for saved connections.",
+                                    target.label()
+                                )
+                            } else {
+                                format!("Install the {} driver to connect.", target.label())
+                            }
                         })),
+                )
+                .children(
+                    (error.is_some() && resume.is_some() && !self.settings.driver_setup_dismissed)
+                        .then(|| self.dismiss_driver_setup(false, t, cx)),
                 )
                 .child(self.install_button(id, resume, t, cx))
                 .into_any_element(),
@@ -442,7 +569,12 @@ impl Workspace {
             matches!(profile.state, ProfileState::Idle | ProfileState::Failed(_))
                 && self.missing_driver(profile.config.target()).is_some()
         });
-        if needed.is_empty() || (needed.len() == 1 && current.is_some()) {
+        if needed.is_empty()
+            || (needed.len() == 1
+                && current.is_some_and(|profile| {
+                    profile.config.target().driver_id() == Some(needed[0].0)
+                }))
+        {
             let profile = current?;
             return self.driver_prompt(
                 profile.config.target(),
@@ -467,8 +599,18 @@ impl Workspace {
             .any(|(id, _)| self.driver_manager.busy.contains_key(id));
         let label = if busy {
             "Installing…"
-        } else if current.is_some() {
+        } else if current.is_some_and(|profile| {
+            needed
+                .iter()
+                .any(|(id, _)| profile.config.target().driver_id() == Some(*id))
+        }) {
             "Install all and connect"
+        } else if failed.is_some() {
+            if needed.len() > 1 {
+                "Retry all"
+            } else {
+                "Retry"
+            }
         } else if needed.len() > 1 {
             "Install all"
         } else {
@@ -497,18 +639,7 @@ impl Workspace {
                             failed.unwrap_or_else(|| format!("Saved connections need {names}.")),
                         ),
                 )
-                .child(
-                    button("later-drivers", "Dismiss", Tone::Quiet, Control::Compact, t)
-                        .debug_selector(|| "dismiss-driver-setup".into())
-                        .disabled(busy)
-                        .on_click(cx.listener(|workspace, _, _, cx| {
-                            workspace.settings.driver_setup_dismissed = true;
-                            workspace.refresh_driver_setup();
-                            workspace.remember_profiles(cx);
-                            workspace.leave_driver_button();
-                            cx.notify();
-                        })),
-                )
+                .child(self.dismiss_driver_setup(busy, t, cx))
                 .child(
                     bulk.debug_selector(|| "install-saved-drivers".into())
                         .disabled(busy)

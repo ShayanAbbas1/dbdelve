@@ -5748,6 +5748,7 @@ mod tests {
 
     fn update_in(state: update::State) -> update::Update {
         update::Update {
+            driver_list: None,
             release: update::Release {
                 version: "9.9.9".into(),
                 url: "https://example.test/v9.9.9".into(),

@@ -49,6 +49,13 @@ pub struct Target {
 }
 
 impl Target {
+    pub(crate) fn native_driver_id(self) -> Option<&'static str> {
+        match self.driver {
+            Driver::BuiltIn => self.engine.native_driver_id(),
+            Driver::Plugin(_) => None,
+        }
+    }
+
     pub fn driver_id(self) -> Option<&'static str> {
         match self.driver {
             Driver::BuiltIn => self.engine.driver_id(),
@@ -842,6 +849,38 @@ mod tests {
             assert!(!plugin.ordered_edits(), "{engine:?}");
             assert!(!plugin.keeps_edits(), "{engine:?}");
         }
+    }
+
+    #[test]
+    fn upgrade_driver_ids_follow_native_profiles_even_when_linked() {
+        let mut packages = Vec::new();
+        for engine in Engine::ALL {
+            let target = Target::built_in(engine);
+            if let Some(id) = target.native_driver_id() {
+                packages.push(id);
+            }
+            if target.driver_id().is_some() {
+                assert_eq!(target.driver_id(), target.native_driver_id());
+            }
+            let bridge = Target {
+                engine,
+                driver: Driver::Plugin(odbc()),
+            };
+            assert_eq!(bridge.native_driver_id(), None);
+        }
+        packages.sort_unstable();
+        assert_eq!(
+            packages,
+            [
+                "clickhouse",
+                "databricks",
+                "mongodb",
+                "oracle",
+                "redis",
+                "snowflake",
+                "turso"
+            ]
+        );
     }
 
     #[test]

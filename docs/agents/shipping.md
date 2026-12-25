@@ -287,6 +287,21 @@ that driver linked. The resulting Cargo feature list is identical on every
 platform. A published stable build requires the complete catalog. Dry app
 builds exercise the desktop with all seven extracted.
 
+The release workflow signs and publishes `<channel slug>-<version>-drivers-v1.txt`
+with the app assets. It lists one separately delivered driver ID per line,
+or `none` on its own line when all drivers are bundled.
+
+When a saved profile uses a currently linked optional driver, **Update and
+restart** verifies that list against the app release key. It prepares only
+the listed drivers needed by those profiles. A missing list, bad signature
+or failed driver setup stops the update before any app files change. The
+previous app stays usable and **Try again** rechecks the installed drivers.
+Only driver IDs leave the profile selection step. Existing remote drivers
+and ODBC are unaffected. An older app that predates this check, or an
+upgrade outside the app, relies on automatic setup at first launch.
+The first build with this updater can still include every engine. Launching
+that build before extraction enables the preflight on the next in-app update.
+
 To release one driver or the whole set, run **native drivers**
 (`.github/workflows/drivers.yml`) from main. Leave **publish** off for a
 rehearsal. Inspect the worker tests and timings before repeating with

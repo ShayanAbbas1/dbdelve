@@ -14521,6 +14521,99 @@ fn turning_the_tunnel_off_from_key_passphrase_hands_the_keyboard_to_password(
     });
 }
 
+#[cfg(not(feature = "native-redis"))]
+#[gpui::test]
+fn driver_setup_migrates_once_per_engine_without_connecting_or_rewriting_profiles(
+    cx: &mut TestAppContext,
+) {
+    thread_local! {
+        static CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+    fn offline(id: &str) -> Result<(), String> {
+        assert_eq!(id, "redis");
+        CALLS.set(CALLS.get() + 1);
+        Err("Offline".into())
+    }
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_with_profiles(
+            cx,
+            r#"
+[[profiles]]
+id = "cache"
+name = "Cache"
+host = "cache.example.test"
+database = "0"
+user = "reader"
+engine = "redis"
+
+[[profiles]]
+id = "other"
+name = "Other"
+host = "other.example.test"
+database = "0"
+user = "reader"
+engine = "redis"
+"#,
+        );
+        activate_by_id(&workspace, cx, "cache");
+        let restore = workspace.read_with(cx, |workspace, _| workspace.saved_drivers(false));
+        workspace.update(cx, |workspace, cx| workspace.connect_active(cx));
+        settle(cx);
+        let (original, attempt) = workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.saved_drivers(true).resume(workspace).is_none());
+            let (id, generation) = restore
+                .resume(workspace)
+                .expect("restored connect blocked by driver");
+            assert!(workspace.can_resume_driver("redis", &id, generation));
+            assert!(!workspace.can_resume_driver("turso", &id, generation));
+            (id, generation)
+        });
+        activate_by_id(&workspace, cx, "other");
+        workspace.read_with(cx, |workspace, _| {
+            assert!(restore.resume(workspace).is_none());
+            assert!(!workspace.can_resume_driver("redis", &original, attempt));
+        });
+        activate_by_id(&workspace, cx, "cache");
+        workspace.read_with(cx, |workspace, _| {
+            assert!(!workspace.can_resume_driver("redis", &original, attempt));
+        });
+        let file = store::dbdelve_directory().unwrap().join("profiles.toml");
+        let before = std::fs::read(&file).unwrap();
+        let generation =
+            workspace.read_with(cx, |workspace, _| workspace.profile().unwrap().generation);
+        for expected in 1..=2 {
+            workspace.update(cx, |workspace, cx| {
+                workspace.migrate_saved_drivers(workspace.saved_drivers(false), offline, cx)
+            });
+            settle(cx);
+            assert_eq!(CALLS.get(), expected);
+            assert!(cx.debug_bounds("install-driver-redis").is_some());
+            assert_eq!(std::fs::read(&file).unwrap(), before);
+            workspace.read_with(cx, |workspace, _| {
+                assert_eq!(workspace.profile().unwrap().generation, generation);
+                assert!(
+                    workspace
+                        .profiles
+                        .iter()
+                        .filter(|p| p.config.target().driver_id() == Some("redis"))
+                        .all(|p| matches!(p.state, ProfileState::Idle))
+                );
+            });
+        }
+        let dismiss = cx
+            .debug_bounds("dismiss-driver-setup")
+            .expect("offline migration can be dismissed");
+        cx.simulate_click(dismiss.center(), gpui::Modifiers::default());
+        settle(cx);
+        workspace.update(cx, |workspace, cx| {
+            workspace.migrate_saved_drivers(workspace.saved_drivers(false), offline, cx)
+        });
+        settle(cx);
+        assert_eq!(CALLS.get(), 2);
+        quit(workspace, cx);
+    });
+}
+
 /// A profile missing its native driver is still editable. Opening it or
 /// pasting a URL must never by itself fetch executable code.
 #[cfg(not(feature = "native-redis"))]
