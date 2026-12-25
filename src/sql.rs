@@ -263,6 +263,24 @@ impl SortKey {
     }
 }
 
+/// Select Top's `FETCH FIRST` is outside the grammar. For sorting alone,
+/// parse a copy with a LIMIT at the same byte and require it to be the
+/// outer query's entire limit. Only offsets up to its start are used, so
+/// the splice always keeps the original FETCH clause.
+fn sort_tree(engine: Engine, sql: &str) -> Option<Tree> {
+    parse(sql).or_else(|| {
+        if engine.spec().sql.paging != Paging::OffsetFetchByKey {
+            return None;
+        }
+        let (head, rows) = first_page(sql)?;
+        let copy = format!("{head} LIMIT {rows}");
+        let tree = parse(&copy)?;
+        let anchor = clause_anchor(&tree, &copy)?;
+        let limit = child_of_kind(&anchor, "limit")?;
+        (limit.byte_range() == (head.len() + 1..copy.len())).then_some(tree)
+    })
+}
+
 /// The keys of a statement's `ORDER BY`, in order. `Some(empty)` is a statement
 /// that could carry one and does not; `None` is a statement dbdelve cannot read
 /// well enough to say without guessing.
@@ -274,7 +292,7 @@ pub fn order_by(engine: Engine, statement: &str) -> Option<Vec<SortKey>> {
         Syntax::Sql => {}
     }
     let sql = statement;
-    let tree = parse(sql)?;
+    let tree = sort_tree(engine, sql)?;
     let anchor = clause_anchor(&tree, sql)?;
     let Some(clause) = child_of_kind(&anchor, "order_by") else {
         return Some(Vec::new());
@@ -326,7 +344,7 @@ pub fn with_order_by(engine: Engine, statement: &str, keys: &[SortKey]) -> Optio
         Syntax::Sql => {}
     }
     let sql = statement;
-    let tree = parse(sql)?;
+    let tree = sort_tree(engine, sql)?;
     let anchor = clause_anchor(&tree, sql)?;
     let clause = match keys.is_empty() {
         true => String::new(),
@@ -377,8 +395,11 @@ pub fn paged(engine: Engine, statement: &str, key: &[String]) -> Option<String> 
 /// columns that tell its rows apart: without a total order the server may hand
 /// the same row to two pages and none to another. The key follows a
 /// `(SELECT NULL)` that orders nothing, which is how [`unpaged`] tells it from
-/// a sort the user asked for, and is all there is when no key is known. A
-/// preview with no limit is one page already, and comes back as it is.
+/// a sort the user asked for, and is all there is when no key is known. Oracle
+/// reads the same clauses but takes no `(SELECT NULL)` before 23, so its page
+/// is ordered by the key alone, or not at all, and a first page is a bare
+/// `FETCH FIRST`. A preview with no limit is one page already, and comes back
+/// as it is.
 ///
 /// `None` for a statement this cannot read, or whose limit it cannot.
 pub(crate) fn sql_paged(spec: &EngineSpec, statement: &str, key: &[String]) -> Option<String> {
@@ -390,22 +411,27 @@ pub(crate) fn sql_paged(spec: &EngineSpec, statement: &str, key: &[String]) -> O
     let Some(limit) = child_of_kind(&anchor, "limit") else {
         return Some(statement.to_string());
     };
+    let quoted_key = || {
+        key.iter()
+            .map(|column| spec.quote_identifier(column))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     if spec.sql.paging == Paging::LimitOffsetByKey {
         // Without a key (none declared, or an expression such as `toDate(ts)`)
         // the page stays unordered: there is nothing honest to order it by.
         if child_of_kind(&anchor, "order_by").is_some() || key.is_empty() {
             return Some(statement.to_string());
         }
-        let order = key
-            .iter()
-            .map(|column| spec.quote_identifier(column))
-            .collect::<Vec<_>>()
-            .join(", ");
         return Some(splice(
             statement,
             &tree,
             limit.byte_range(),
-            &format!("ORDER BY {order} {}", &statement[limit.byte_range()]),
+            &format!(
+                "ORDER BY {} {}",
+                quoted_key(),
+                &statement[limit.byte_range()]
+            ),
         ));
     }
     let number = |node: tree_sitter::Node| -> Option<usize> {
@@ -419,6 +445,22 @@ pub(crate) fn sql_paged(spec: &EngineSpec, statement: &str, key: &[String]) -> O
         Some(offset) => number(offset)?,
         None => 0,
     };
+    if spec.sql.paging == Paging::OffsetFetchByKey {
+        let order = match child_of_kind(&anchor, "order_by").is_some() || key.is_empty() {
+            true => String::new(),
+            false => format!("ORDER BY {} ", quoted_key()),
+        };
+        let fetch = match offset {
+            0 => format!("FETCH FIRST {rows} ROWS ONLY"),
+            _ => format!("OFFSET {offset} ROWS FETCH NEXT {rows} ROWS ONLY"),
+        };
+        return Some(splice(
+            statement,
+            &tree,
+            limit.byte_range(),
+            &format!("{order}{fetch}"),
+        ));
+    }
     let order = match child_of_kind(&anchor, "order_by") {
         Some(_) => String::new(),
         None => {
@@ -437,6 +479,14 @@ pub(crate) fn sql_paged(spec: &EngineSpec, statement: &str, key: &[String]) -> O
     ))
 }
 
+fn first_page(statement: &str) -> Option<(&str, &str)> {
+    let (head, rows) = statement
+        .strip_suffix(" ROWS ONLY")?
+        .rsplit_once(" FETCH FIRST ")?;
+    rows.parse::<usize>().ok()?;
+    Some((head, rows))
+}
+
 /// The exact trailer `sql_paged` writes for SQL Server. Keep the order,
 /// including an implicit key, for a server that needs an older paging syntax.
 pub(crate) fn offset_fetch(statement: &str) -> Option<(&str, usize, usize)> {
@@ -447,9 +497,11 @@ pub(crate) fn offset_fetch(statement: &str) -> Option<(&str, usize, usize)> {
 }
 
 /// [`paged`] undone: the `LIMIT … OFFSET …` spelling back from the
-/// `OFFSET … FETCH` one, so the preview that runs can be read by the same
-/// parse that wrote it. Anything not in exactly the shape `paged` writes
-/// comes back unchanged.
+/// `OFFSET … FETCH` and `FETCH FIRST` ones, so the preview that runs can be
+/// read by the same parse that wrote it. Anything not in exactly the shape
+/// `paged` writes comes back unchanged. The key Oracle's page is ordered by
+/// carries no marker and stays: its caller reads the statement it was paged
+/// from instead (`statement_before_paging`).
 pub fn unpaged(statement: &str) -> String {
     let unpage = || {
         let (head, offset, rows) = offset_fetch(statement)?;
@@ -461,7 +513,9 @@ pub fn unpaged(statement: &str) -> String {
             .map_or(head, |(head, _)| head);
         Some(format!("{head} LIMIT {rows} OFFSET {offset}"))
     };
-    unpage().unwrap_or_else(|| statement.to_string())
+    unpage()
+        .or_else(|| first_page(statement).map(|(head, rows)| format!("{head} LIMIT {rows}")))
+        .unwrap_or_else(|| statement.to_string())
 }
 
 /// [`sql_update_statement`] for `engine`. MongoDB's and Redis's edits are
@@ -10985,8 +11039,12 @@ mod tests {
                  ORDER BY \"id\" DESC OFFSET 20 ROWS FETCH NEXT 10 ROWS ONLY"
             )
         );
-        // Every other engine runs the statement the gate read, unchanged.
-        for engine in Engine::ALL.into_iter().filter(|e| *e != Engine::SqlServer) {
+        // Every other engine but Oracle, which has no `LIMIT`, runs the
+        // statement the gate read, unchanged.
+        for engine in Engine::ALL
+            .into_iter()
+            .filter(|e| !matches!(e, Engine::SqlServer | Engine::Oracle))
+        {
             assert_eq!(
                 paged(engine, &sorted, &[]).as_deref(),
                 Some(sorted.as_str()),
@@ -11118,6 +11176,87 @@ mod tests {
         .unwrap();
         let quoted_page = paged(Engine::SqlServer, &quoted, &key).unwrap();
         assert_eq!(unpaged(&quoted_page), quoted);
+    }
+
+    #[test]
+    fn an_oracle_select_top_sorts_before_the_fetch_and_keeps_its_bound() {
+        let engine = Engine::Oracle;
+        let sql = crate::explorer::select_top_sql(engine, "HR", "EMPLOYEES").unwrap();
+        assert_eq!(
+            Buffer::for_engine(engine, &sql).statement_at(0),
+            Some(0..sql.len())
+        );
+        assert_eq!(order_by(engine, &sql), Some(vec![]));
+        let keys = [SortKey::new(r#""NAME""#, false)];
+        let sorted = with_order_by(engine, &sql, &keys).unwrap();
+        assert_eq!(
+            sorted,
+            r#"SELECT * FROM "HR"."EMPLOYEES" ORDER BY "NAME" DESC FETCH FIRST 100 ROWS ONLY"#
+        );
+        assert_eq!(classify(engine, &sorted).mode, Mode::ReadOnly);
+        assert_eq!(order_by(engine, &sorted).unwrap(), keys);
+        let other = [SortKey::new(r#""ID""#, true)];
+        let replaced = with_order_by(engine, &sorted, &other).unwrap();
+        assert_eq!(order_by(engine, &replaced).unwrap(), other);
+        assert_eq!(with_order_by(engine, &replaced, &[]), Some(sql));
+        for bad in [
+            "DELETE FROM t FETCH FIRST 100 ROWS ONLY",
+            "SELECT * FROM t; SELECT * FROM u FETCH FIRST 100 ROWS ONLY",
+            "SELECT * FROM t FETCH FIRST ? ROWS ONLY",
+            "SELECT * FROM t WHERE x = ' FETCH FIRST 100 ROWS ONLY",
+        ] {
+            assert!(order_by(engine, bad).is_none(), "{bad}");
+            assert!(with_order_by(engine, bad, &keys).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn an_oracle_page_is_fetched_without_limit_and_ordered_by_the_key_alone() {
+        let first = "SELECT * FROM \"HR\".\"EMPLOYEES\" LIMIT 100";
+        let third = "SELECT * FROM \"HR\".\"EMPLOYEES\" LIMIT 100 OFFSET 200";
+        let key = ["EMPLOYEE_ID".to_string()];
+        let first_page = paged(Engine::Oracle, first, &key).unwrap();
+        assert_eq!(
+            first_page,
+            "SELECT * FROM \"HR\".\"EMPLOYEES\" ORDER BY \"EMPLOYEE_ID\" \
+             FETCH FIRST 100 ROWS ONLY"
+        );
+        let third_page = paged(Engine::Oracle, third, &key).unwrap();
+        assert_eq!(
+            third_page,
+            "SELECT * FROM \"HR\".\"EMPLOYEES\" ORDER BY \"EMPLOYEE_ID\" \
+             OFFSET 200 ROWS FETCH NEXT 100 ROWS ONLY"
+        );
+        // `(SELECT NULL)` needs a FROM on Oracle before 23: a keyless page
+        // stays unordered.
+        assert_eq!(
+            paged(Engine::Oracle, third, &[]).as_deref(),
+            Some("SELECT * FROM \"HR\".\"EMPLOYEES\" OFFSET 200 ROWS FETCH NEXT 100 ROWS ONLY")
+        );
+        // A sort the user asked for is the order, key or no key.
+        let sorted =
+            with_order_by(Engine::Oracle, third, &[SortKey::new("\"NAME\"", true)]).unwrap();
+        assert_eq!(
+            paged(Engine::Oracle, &sorted, &key),
+            paged(Engine::Oracle, &sorted, &[])
+        );
+        assert!(
+            !paged(Engine::Oracle, &sorted, &key)
+                .unwrap()
+                .contains("EMPLOYEE_ID")
+        );
+        for page in [&first_page, &third_page] {
+            assert!(!page.contains("LIMIT"), "{page}");
+            assert_eq!(
+                classify(Engine::Oracle, page).mode,
+                Mode::ReadOnly,
+                "{page}"
+            );
+        }
+        assert_eq!(
+            unpaged("SELECT * FROM \"HR\".\"EMPLOYEES\" FETCH FIRST 100 ROWS ONLY"),
+            "SELECT * FROM \"HR\".\"EMPLOYEES\" LIMIT 100"
+        );
     }
 
     #[test]
@@ -14469,13 +14608,13 @@ mod tests {
     fn a_function_stays_a_read_on_an_engine_that_does_not_list_it() {
         use crate::db::{Engine, Syntax};
 
-        // Generic is left out: only a call to a function on its built-in list
-        // (`src/db/functions/generic.txt`) is a read there, so any call it
-        // does not know is a write.
+        // Generic SQL and Oracle are left out: only a call to a function on
+        // their built-in list (`src/db/functions/generic.txt`) is a read
+        // there, so any call they do not know is a write.
         for engine in Engine::ALL.into_iter().filter(|engine| {
             engine.syntax() == Syntax::Sql
                 && *engine != Engine::Postgres
-                && *engine != Engine::Generic
+                && !engine.reads_only_listed_calls()
         }) {
             assert_eq!(
                 classify(engine, "SELECT pg_stat_reset()").mode,
@@ -14551,9 +14690,9 @@ mod tests {
                 // Generic SQL reads only a call to a function on its built-in
                 // list (`src/db/functions/generic.txt`) as a read: nothing on
                 // that server holds a function of the user's to reads.
-                let expected = match engine {
-                    Engine::Generic => Mode::ReadWrite,
-                    _ => Mode::ReadOnly,
+                let expected = match engine.reads_only_listed_calls() {
+                    true => Mode::ReadWrite,
+                    false => Mode::ReadOnly,
                 };
                 assert_eq!(classify(engine, sql).mode, expected, "{engine:?}: {sql}");
             }
@@ -14734,7 +14873,7 @@ mod tests {
                 for engine in sql_engines() {
                     // Generic reads any call it does not know as a write.
                     if engine.spec().sql.denied_functions.contains(name)
-                        || engine == Engine::Generic
+                        || engine.reads_only_listed_calls()
                     {
                         continue;
                     }
@@ -14792,7 +14931,7 @@ mod tests {
         }
         for sql in ["SELECT lo_get(1)", "SELECT loread(0, 10)"] {
             // Generic reads only a known side-effect-free built-in as a read.
-            for engine in sql_engines().filter(|engine| *engine != Engine::Generic) {
+            for engine in sql_engines().filter(|engine| !engine.reads_only_listed_calls()) {
                 assert!(is_plain_read(engine, sql), "{engine:?}: {sql}");
             }
         }
@@ -15702,12 +15841,11 @@ mod tests {
         use crate::db::Engine;
 
         // MySQL holds the marker unreadable (see the test above). Generic
-        // cannot tell which server runs it, so any `/*M!` makes the submission
-        // one it may lex otherwise (`lexes_apart`).
+        // and Oracle cannot tell which server runs it, so any `/*M!` makes
+        // the submission one it may lex otherwise (`lexes_apart`).
         for engine in sql_engines().filter(|engine| {
             !marker_engines().any(|marker| marker == *engine)
-                && *engine != Engine::MySql
-                && *engine != Engine::Generic
+                && !matches!(engine, Engine::MySql | Engine::Generic | Engine::Oracle)
         }) {
             assert!(
                 is_plain_read(engine, "/*M!100100 DROP TABLE t */"),
@@ -15758,7 +15896,7 @@ mod tests {
             // MySQL holds any marker unreadable, and Generic any comment that
             // opens with one, since neither knows the server runs nothing.
             match engine {
-                Engine::MySql | Engine::Generic => {
+                Engine::MySql | Engine::Generic | Engine::Oracle => {
                     assert!(is_unreadable(engine, "/*M!*/"), "{engine:?}")
                 }
                 _ => assert!(is_plain_read(engine, "/*M!*/"), "{engine:?}"),

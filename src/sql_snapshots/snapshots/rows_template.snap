@@ -133,3 +133,14 @@ source: src/sql_snapshots.rs
 [generic] only a sql server computed column => |INSERT INTO "public"."accounts" ("total") VALUES (?);|
 [generic] empty => (none)
 [generic] awkward names => |INSERT INTO "public"."accounts" ("we""ird", "back`tick", "with space", "ümlaut", "[x]", "") VALUES (?, ?, ?, ?, ?, ?);|
+[oracle] ordinary => |INSERT INTO "public"."accounts" ("id", "Name", "total", "seq", "rid", "it's") VALUES (?, ?, ?, ?, ?, ?);|
+[oracle] postgres generated => |INSERT INTO "public"."accounts" ("a", "b", "c") VALUES (?, ?, ?);|
+[oracle] mysql generated => |INSERT INTO "public"."accounts" ("a", "b", "c", "d") VALUES (?, ?, ?, ?);|
+[oracle] sql server computed => |INSERT INTO "public"."accounts" ("a", "total", "flat", "ident", "dflt") VALUES (?, ?, ?, ?, ?);|
+[oracle] look-alikes => |INSERT INTO "public"."accounts" ("a", "b", "c", "d") VALUES (?, ?, ?, ?);|
+[oracle] all generated, sql server => |INSERT INTO "public"."accounts" ("total", "ident", "g", "s") VALUES (?, ?, ?, ?);|
+[oracle] all dropped, postgres => |INSERT INTO "public"."accounts" ("b", "c") VALUES (?, ?);|
+[oracle] all dropped, mysql => |INSERT INTO "public"."accounts" ("b", "c") VALUES (?, ?);|
+[oracle] only a sql server computed column => |INSERT INTO "public"."accounts" ("total") VALUES (?);|
+[oracle] empty => (none)
+[oracle] awkward names => |INSERT INTO "public"."accounts" ("we""ird", "back`tick", "with space", "ümlaut", "[x]", "") VALUES (?, ?, ?, ?, ?, ?);|

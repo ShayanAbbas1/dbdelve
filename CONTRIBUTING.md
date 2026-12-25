@@ -254,6 +254,7 @@ chore(release): bump version to 0.3.8
 | Scope         | Covers                                                                  |
 | ------------- | ----------------------------------------------------------------------- |
 | `postgres`, `mysql`, `sqlite`, `mssql`, `mongo`, `redis`, `snowflake`, `turso`, `duckdb`, `clickhouse` | One engine's module in `src/db/` (MySQL covers MariaDB) |
+| `oracle`      | The Oracle dialect spoken through the ODBC bridge                       |
 | `db`          | Engine dispatch and what every engine shares (`src/db/mod.rs`)          |
 | `ssh`         | SSH tunnels                                                             |
 | `plugins`     | The plugin host, the protocol and the bridges under `plugins/`          |
