@@ -30961,7 +30961,14 @@ fn tab_menu_follows_strip_order_and_targets_the_clicked_chip(cx: &mut TestAppCon
         new_query_tab(&workspace, cx);
         let query = strip_chips(&workspace, cx)[1].clone();
         open_tab_menu(cx, &chips[1]);
+        let active = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, _| {
+                workspace.profile().unwrap().session.active
+            })
+        };
+        assert_eq!(active(cx), query.1);
         choose_tab_menu_item(cx, 1); // Close the background object
+        assert_eq!(active(cx), query.1);
         assert_eq!(strip_chips(&workspace, cx), [query]);
         quit(workspace, cx);
     });
@@ -30986,6 +30993,63 @@ fn tab_menu_in_complex_mode_only_closes_the_clicked_connections_tabs(cx: &mut Te
         choose_tab_menu_item(cx, 2); // Close All, with Others, Left and Right disabled
         assert_eq!(front_profile(&workspace, cx), "b");
         assert_eq!(strip_chips(&workspace, cx), chips[..2]);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn tab_menu_ignores_a_choice_after_the_strip_changed(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        new_query_tab(&workspace, cx);
+        new_query_tab(&workspace, cx);
+        let chips = strip_chips(&workspace, cx);
+        open_tab_menu(cx, &chips[0]);
+        workspace.update(cx, |workspace, cx| workspace.move_tab(-1, cx));
+        settle(cx);
+        let moved = strip_chips(&workspace, cx);
+        assert_ne!(moved, chips);
+        assert!(menu_is_up(cx));
+        choose_tab_menu_item(cx, 2); // Close Others from the old strip
+        assert_eq!(strip_chips(&workspace, cx), moved);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn tab_menu_close_others_leaves_an_edit_being_sent_alone(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        draft_by_default(&workspace, cx);
+        run_in_front(&workspace, cx, "select * from birds");
+        let grid = query_tab(&workspace, cx, |tab, _, _| tab.results.clone());
+        stage(
+            &grid,
+            cx,
+            0,
+            1,
+            crate::result_grid::NewValue::Value("finch".into()),
+        );
+        new_query_tab(&workspace, cx);
+        new_query_tab(&workspace, cx);
+        // Hold the write in flight through the menu's event loop.
+        workspace.update(cx, |workspace, _| {
+            workspace.profile_mut().unwrap().session.queries[0].query = QueryState::Running {
+                started: std::time::Instant::now(),
+                cancelling: None,
+                cancel: crate::db::CancelToken::default(),
+            };
+        });
+        let mut chips = strip_chips(&workspace, cx);
+        open_tab_menu(cx, &chips[2]);
+        choose_tab_menu_item(cx, 2); // Close Others
+        chips.remove(1); // only the clean background tab
+        assert_eq!(strip_chips(&workspace, cx), chips);
+        assert_eq!(pending_of(&grid, cx), 1);
+        assert_eq!(
+            profile_notice(&workspace, cx).as_deref(),
+            Some("A tab whose edits are still being sent was left open.")
+        );
         quit(workspace, cx);
     });
 }
