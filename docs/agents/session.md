@@ -1568,6 +1568,19 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   statement on one. `copy` follows the selector, and a single cell still
   copies its raw value without waiting on anything.
 
+  The Export menu's Copy to Clipboard takes the rows or cells picked in the
+  grid, and the whole result when none are picked or another view hides the
+  grid. The palette's Copy Results and the `copy_results` binding always take
+  the whole result. A whole result that fell short (the row limit, a cancel, a
+  snapshot) is never copied short unasked: the dialog Export to File uses asks
+  first (`ExportTo::Clipboard`). It offers only the rows shown, because every
+  row on the clipboard would be held in memory past the row limit. The dialog
+  answers only for the rows it was asked over (`PendingExport::rows_id`), since
+  a batch can bring another result to the front under it. A whole column picked
+  while rows are arriving is refused, and picked rows or cells copy. Picking an
+  "Export as" format moves the keyboard to the grid only while rows are picked
+  there, so `cmd+c` copies them and nobody typing in the editor is interrupted.
+
   A copy as INSERTs of a table needs what the server fills of it, which one
   read on a session of its own tells (`knowing_the_table_then`). Three things
   about that wait are easy to break:

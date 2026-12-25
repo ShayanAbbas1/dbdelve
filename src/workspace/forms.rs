@@ -2826,7 +2826,7 @@ impl Workspace {
                 let all = self
                     .profile()
                     .and_then(|profile| profile.session.pending_export.as_ref())
-                    .is_some_and(|pending| pending.every_row.is_ok());
+                    .is_some_and(|pending| pending.offers_every_row());
                 if all { 3 } else { 2 }
             }
             Some("extension-mismatch") => 2,
@@ -2986,7 +2986,7 @@ impl Workspace {
         });
         let every_row = session
             .and_then(|session| session.pending_export.as_ref())
-            .is_some_and(|pending| pending.every_row.is_ok());
+            .is_some_and(|pending| pending.offers_every_row());
         match (dialog, choice) {
             ("import-choice", 0) => self.confirm_import(window, cx),
             ("import-choice", 2) => self.open_palette(PaletteMode::ImportProject, window, cx),

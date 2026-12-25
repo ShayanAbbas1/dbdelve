@@ -19028,6 +19028,259 @@ fn copy_results_formats_work_from_menu_and_palette_and_restore_focus(cx: &mut Te
     });
 }
 
+/// Export's Copy to clipboard takes the rows picked in the grid, which a
+/// capped result does not stop, since the pick is whole. With none picked it
+/// asks before it copies a capped result short.
+#[gpui::test]
+fn copy_to_clipboard_takes_the_selection_and_asks_over_a_capped_result(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_input(
+            "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 5000) \
+             SELECT x FROM n",
+        );
+        cx.simulate_keystrokes("secondary-enter");
+        settle(cx);
+        let copy_from_menu = |cx: &mut VisualTestContext| {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string("before".into()));
+            let bounds = cx.debug_bounds("export-results").expect("Export is drawn");
+            cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+            settle(cx);
+            cx.simulate_keystrokes("down");
+            press(cx, "enter");
+            settle(cx);
+        };
+        let copied = |cx: &mut VisualTestContext| {
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .expect("the clipboard holds text")
+        };
+
+        copy_from_menu(cx);
+        assert_eq!(copied(cx), "before", "copied short without asking");
+        assert_eq!(front_dialog(&workspace, cx), Some("pending-export"));
+        press(cx, "escape");
+        assert_eq!(front_dialog(&workspace, cx), None);
+        assert_eq!(copied(cx), "before");
+
+        copy_from_menu(cx);
+        press(cx, "enter");
+        assert_eq!(front_dialog(&workspace, cx), None);
+        let text = copied(cx);
+        assert_eq!(text.lines().count(), 1_001, "a header and the rows shown");
+        assert_eq!(text.lines().last(), Some("1000"));
+
+        let first = cx.debug_bounds("row-number-0").unwrap().center();
+        cx.simulate_click(first, gpui::Modifiers::default());
+        let third = cx.debug_bounds("row-number-2").unwrap().center();
+        cx.simulate_click(third, gpui::Modifiers::secondary_key());
+        settle(cx);
+        copy_from_menu(cx);
+        assert_eq!(front_dialog(&workspace, cx), None);
+        assert_eq!(copied(cx), "x\n1\n3\n");
+        assert_eq!(
+            shown_notice(&workspace, cx).as_deref(),
+            Some("Copied 2 selected rows as TSV.")
+        );
+        // The menu hands the keyboard to the rows, so the chord copies too.
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("before".into()));
+        cx.simulate_keystrokes("secondary-c");
+        assert_eq!(copied(cx), "x\n1\n3\n");
+
+        // The JSON view shows no selection, so the copy is of the whole result.
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.set_result_view(crate::session::ResultView::Json, window, cx)
+        });
+        settle(cx);
+        copy_from_menu(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("pending-export"));
+
+        quit(workspace, cx);
+    });
+}
+
+/// Picking a format in "Export as" hands the keyboard to the rows picked in the
+/// grid, wherever it was: the chord that copies them so works at once.
+#[gpui::test]
+fn picking_an_export_format_leaves_the_keyboard_on_the_selection(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(
+            cx,
+            "create table people (id integer primary key, name text);
+             insert into people values (1, 'ana'), (2, 'bo'), (3, 'cy');",
+        );
+        cx.executor().allow_parking();
+        let csv = crate::export::ExportFormat::ALL
+            .iter()
+            .position(|format| *format == crate::export::ExportFormat::Csv)
+            .expect("the selector lists CSV");
+        let pick_csv = |cx: &mut VisualTestContext| {
+            let bounds = cx.debug_bounds("export-format").unwrap();
+            cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+            settle(cx);
+            cx.simulate_keystrokes(&"down ".repeat(csv + 1));
+            press(cx, "enter");
+            settle(cx);
+        };
+        let editor_has_keyboard = |cx: &mut VisualTestContext| {
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.profile().unwrap().session.queries[0]
+                    .editor
+                    .focus_handle(cx)
+                    .contains_focused(window, cx)
+            })
+        };
+        cx.simulate_input("select * from people order by id");
+        cx.simulate_keystrokes("secondary-enter");
+        settle(cx);
+        // With no rows picked, whoever was typing goes on typing.
+        assert!(editor_has_keyboard(cx));
+        pick_csv(cx);
+        assert!(editor_has_keyboard(cx));
+
+        let first = cx.debug_bounds("row-number-0").unwrap().center();
+        cx.simulate_click(first, gpui::Modifiers::default());
+        let third = cx.debug_bounds("row-number-2").unwrap().center();
+        cx.simulate_click(third, gpui::Modifiers::secondary_key());
+        settle(cx);
+
+        // Back in the editor, which the menu alone would hand the keyboard to.
+        cx.simulate_keystrokes("secondary-k r");
+        settle(cx);
+        assert!(editor_has_keyboard(cx));
+        pick_csv(cx);
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("before".into()));
+        cx.simulate_keystrokes("secondary-c");
+        assert_eq!(
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
+            Some("id,name\n1,ana\n3,cy\n")
+        );
+        quit(workspace, cx);
+    });
+}
+
+/// A column picked while rows are arriving covers only those that are in, so
+/// Export's Copy to clipboard waits for the rest as it does with nothing
+/// picked. Rows picked by then are whole and copy.
+#[gpui::test]
+fn copy_to_clipboard_refuses_a_column_whose_rows_are_still_arriving(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(
+            cx,
+            "create table people (id integer primary key, name text);
+             insert into people values (1, 'ana'), (2, 'bo'), (3, 'cy');",
+        );
+        cx.executor().allow_parking();
+        cx.simulate_input("select * from people order by id");
+        cx.simulate_keystrokes("secondary-enter");
+        settle(cx);
+        // The same rows, as they stand part way through a run.
+        workspace.update(cx, |workspace, cx| {
+            let profile = workspace.profile().unwrap();
+            let mode = profile.mode;
+            let results = profile.session.active_results().unwrap().clone();
+            results.update(cx, |table, cx| {
+                let rows = table.delegate().result().clone();
+                *table.delegate_mut() =
+                    crate::result_grid::ResultGrid::new(rows, mode).streaming(1);
+                table.refresh(cx);
+            });
+        });
+        settle(cx);
+        let copy_from_menu = |cx: &mut VisualTestContext| {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string("before".into()));
+            let bounds = cx.debug_bounds("export-results").expect("Export is drawn");
+            cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+            settle(cx);
+            cx.simulate_keystrokes("down");
+            press(cx, "enter");
+            settle(cx);
+            cx.read_from_clipboard().and_then(|item| item.text())
+        };
+
+        let header = cx.debug_bounds("column-header-1").unwrap().center();
+        cx.simulate_click(header, gpui::Modifiers::secondary_key());
+        settle(cx);
+        assert_eq!(copy_from_menu(cx).as_deref(), Some("before"));
+        assert_eq!(
+            shown_notice(&workspace, cx).as_deref(),
+            Some("Rows are still arriving. Wait for the statement to finish before copying.")
+        );
+
+        let first = cx.debug_bounds("row-number-0").unwrap().center();
+        cx.simulate_click(first, gpui::Modifiers::default());
+        settle(cx);
+        assert_eq!(copy_from_menu(cx).as_deref(), Some("id\tname\n1\tana\n"));
+        quit(workspace, cx);
+    });
+}
+
+/// The dialog over a result that fell short speaks for that result alone. If
+/// another took its place before the answer, nothing is copied or exported.
+#[gpui::test]
+fn a_copy_or_export_dialog_does_not_answer_for_another_result(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.executor().allow_parking();
+        let numbers = |from: usize| {
+            format!(
+                "WITH RECURSIVE n(x) AS (SELECT {from} UNION ALL SELECT x + 1 FROM n \
+                 WHERE x < 90000) SELECT x FROM n"
+            )
+        };
+        cx.simulate_input(&format!("{}; {}", numbers(1), numbers(50_001)));
+        cx.simulate_keystrokes("secondary-a secondary-enter");
+        settle(cx);
+        let id = query_tab(&workspace, cx, |tab, _, _| tab.id);
+        let show = |index: usize, cx: &mut VisualTestContext| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.show_queued_result(crate::session::Tab::Query(id), index, cx)
+            });
+            settle(cx);
+        };
+        let format = crate::export::ExportFormat::Tsv;
+
+        show(0, cx);
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("before".into()));
+        workspace.update(cx, |workspace, cx| workspace.copy_results_as(format, cx));
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("pending-export"));
+        show(1, cx);
+        workspace.update(cx, |workspace, cx| {
+            workspace.answer_pending_export(false, cx)
+        });
+        settle(cx);
+        assert_eq!(
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
+            Some("before")
+        );
+        assert_eq!(
+            shown_notice(&workspace, cx).as_deref(),
+            Some("The result changed while the dialog was open, so nothing was copied.")
+        );
+
+        show(0, cx);
+        workspace.update(cx, |workspace, cx| workspace.export_results(format, cx));
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("pending-export"));
+        show(1, cx);
+        workspace.update(cx, |workspace, cx| {
+            workspace.answer_pending_export(false, cx)
+        });
+        settle(cx);
+        assert!(!cx.did_prompt_for_new_path());
+        assert_eq!(
+            shown_notice(&workspace, cx).as_deref(),
+            Some("The result changed while the dialog was open, so nothing was exported.")
+        );
+        quit(workspace, cx);
+    });
+}
+
 #[gpui::test]
 fn refused_table_copies_preserve_the_clipboard(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
