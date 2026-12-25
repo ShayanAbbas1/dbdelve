@@ -78,6 +78,17 @@ source: src/sql_snapshots.rs
 [snowflake] only a sql server computed column => |INSERT INTO "public"."accounts" ("total") VALUES (?);|
 [snowflake] empty => (none)
 [snowflake] awkward names => |INSERT INTO "public"."accounts" ("we""ird", "back`tick", "with space", "ümlaut", "[x]", "") VALUES (?, ?, ?, ?, ?, ?);|
+[databricks] ordinary => |INSERT INTO `public`.`accounts` (`id`, `Name`, `total`, `seq`, `rid`, `it's`) VALUES (?, ?, ?, ?, ?, ?);|
+[databricks] postgres generated => |INSERT INTO `public`.`accounts` (`a`, `b`, `c`) VALUES (?, ?, ?);|
+[databricks] mysql generated => |INSERT INTO `public`.`accounts` (`a`, `b`, `c`, `d`) VALUES (?, ?, ?, ?);|
+[databricks] sql server computed => |INSERT INTO `public`.`accounts` (`a`, `total`, `flat`, `ident`, `dflt`) VALUES (?, ?, ?, ?, ?);|
+[databricks] look-alikes => |INSERT INTO `public`.`accounts` (`a`, `b`, `c`, `d`) VALUES (?, ?, ?, ?);|
+[databricks] all generated, sql server => |INSERT INTO `public`.`accounts` (`total`, `ident`, `g`, `s`) VALUES (?, ?, ?, ?);|
+[databricks] all dropped, postgres => |INSERT INTO `public`.`accounts` (`b`, `c`) VALUES (?, ?);|
+[databricks] all dropped, mysql => |INSERT INTO `public`.`accounts` (`b`, `c`) VALUES (?, ?);|
+[databricks] only a sql server computed column => |INSERT INTO `public`.`accounts` (`total`) VALUES (?);|
+[databricks] empty => (none)
+[databricks] awkward names => |INSERT INTO `public`.`accounts` (`we"ird`, `back``tick`, `with space`, `ümlaut`, `[x]`, ``) VALUES (?, ?, ?, ?, ?, ?);|
 [clickhouse] ordinary => |INSERT INTO `public`.`accounts` (`id`, `Name`, `total`, `seq`, `rid`, `it's`) VALUES (?, ?, ?, ?, ?, ?);|
 [clickhouse] postgres generated => |INSERT INTO `public`.`accounts` (`a`, `b`, `c`) VALUES (?, ?, ?);|
 [clickhouse] mysql generated => |INSERT INTO `public`.`accounts` (`a`, `b`, `c`, `d`) VALUES (?, ?, ?, ?);|

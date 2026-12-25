@@ -7,6 +7,12 @@ Decided, and not to be re-litigated:
   MariaDB unless a bullet names it. A profile stored before it existed says
   `mysql` and stays MySQL. The `live_` tests in `mysql.rs` run once per server
   (`on_mysql::`, `on_mariadb::`).
+- **A MySQL or MariaDB `CALL` keeps its first 16 result sets in order.** The
+  first streams and stays selected for a standalone call. Later sets land in
+  `QueryResult::rest`. The row limit applies to each kept set, and a capped
+  call still runs to completion because the procedure can write. The status
+  bar says how many sets were omitted. Its final OK packet does not replace
+  a result set's row count. The procedure's grids are read-only.
 - **Ten functions generate the SQL DBDelve runs, and every one quotes through the engine's
   `EngineSpec` (`Engine::quote_*` forwards to it on SQL engines):**
   `explorer::preview_sql`, `explorer::probe_sql` (the reference arrow's
@@ -483,6 +489,19 @@ Decided, and not to be re-litigated:
   TRANSACTION READ ONLY`, ClickHouse `readonly=2` on each request. So on the
   other four, Read-only refuses a statement `sql::classify` cannot
   read rather than offering to run it once (`Engine::holds_read_only`).
+- **Databricks SQL uses one warehouse and catalog per profile.** The
+  Statement Execution API takes a single statement with its catalog and
+  optional schema on every request. A generated preview names its own
+  schema. Catalog and structure come from Unity Catalog's
+  `information_schema`. The bearer token uses a dedicated Keychain service
+  bound to the normalized workspace host. On macOS the vault requires
+  version 4 while it holds a token. A changed workspace needs a fresh token before Test
+  or Save, and a duplicate starts without one. The profile file stores
+  the catalog in `database` and the warehouse ID in `warehouse`.
+  The grid is read-only. Import Rows targets tables only, with one reviewed
+  INSERT per chunk. A lost acknowledgement stops the import because retrying
+  could duplicate committed rows. A warehouse has no Read-only session hold, so
+  use an identity with the intended grants. See [Databricks SQL](../databricks.md).
 - **Snowflake has no session, because it is spoken to over its SQL REST API.**
   It publishes no Rust driver. Each submission is one HTTPS request, so nothing
   set in one run reaches the next, an open transaction included. The API does
@@ -531,6 +550,11 @@ Decided, and not to be re-litigated:
   `Catalog::by_name` is the display order. Until `Routines::Loaded`, a stored
   routine tab stays pending rather than being resolved against a catalog that
   cannot have it yet.
+- **A MySQL or MariaDB routine's tab reads its own definition.** Their catalog
+  holds the body alone, and `SHOW CREATE` takes one routine at a time, so the
+  tab asks when it is shown (`Target::reads_routine_ddl`) and not with the
+  catalog. It is drawn as the server returns it, `DEFINER` included. One
+  withheld from the user is an error in the tab, never the body in its place.
 - **MySQL before 8.0 reads one database's relations at a time.** It has no
   data dictionary: `information_schema.TABLES` opens every table's `.frm` for
   `TABLE_TYPE`, so the whole server's relations took seconds (2.5 s cold for
@@ -749,9 +773,13 @@ Decided, and not to be re-litigated:
   the first page waits for the structure (`Engine::pages_by_key`), and the
   `(SELECT NULL)` is how `sql::unpaged` tells it from a user's sort. It
   replaces only the `limit` node the parse tree locates, with the two integers
-  read out of it; what runs, and what the tab shows, is the T-SQL. A user's own
-  `TOP` or `[bracketed]` statement cannot be sorted from a header, for the
-  grammar's reason.
+  read out of it. The tab shows that T-SQL. On SQL Server before 2012,
+  the driver rechecks the generated select without its paging trailer and
+  sends `TOP (m + n)` in place of `OFFSET … FETCH`. It drops the first
+  `m` rows as they arrive, before counting or streaming the page. This
+  costs extra traffic on deep pages but keeps the same ordering and columns.
+  A user's own `TOP` or `[bracketed]` statement cannot be sorted from a
+  header because the grammar cannot read it.
 - **A SQL Server buffer is split a batch at a time** (`Buffer::for_engine`):
   `GO` lines are separators never sent, `[names]` are quoted, a routine's body
   runs to the end of its batch and a `BEGIN … END` block is never cut. A
@@ -767,29 +795,24 @@ Decided, and not to be re-litigated:
   it once is not what the buffer says.
   Format Query reflows each batch alone with sqlformat's SQL Server dialect,
   which reads `[names]`, and leaves every `GO` line as written.
-- **A SQL Server batch keeps every result set it returns, not the last one.**
+- **A SQL Server batch collects its result sets in order.**
   Because the unit sent there is the batch, `SELECT 1; SELECT 2;` is one
   submission where on every other engine it is two, and a submission that kept
   only its last set would show one result where the others show two.
   `mssql::collect` opens a set per description (`open_set`) rather than
   starting the kept one over, and `collected_sets` hands them back as the first
-  carrying the others in `QueryResult::rest` — one level deep, a submission's
-  sets and never a tree, and empty on the other five engines, which have no
-  second set to carry. `columns`, `rows`, `bytes`, `rows_affected` and `edit`
+  carrying the others in `QueryResult::rest`, one level deep.
+  `columns`, `rows`, `bytes`, `rows_affected` and `edit`
   are each set's own; `elapsed` is the submission's, and every set carries it.
   `Collected::sets` is still the count, and still decides both the
   `SELECT @@ROWCOUNT` follow-up and the editability describe, so **a multi-set
   batch stays uneditable**. `Workspace::advance_queue` lands each extra set in
   the tab's queue as a `Finished` of its own, labelled `Result 2`, `Result 3`
   and so on, since a set after the first has no statement of its own to be
-  named after. The grids those sets need are the ones the run reserved in
-  `Queue::spare`, because the completion handler has no `Window` to build one
-  with: `sql::expected_sets` reserves one per statement in the batch, which is
-  an upper bound for an ordinary batch and not for a procedure, a loop or a
-  trigger, and a set past the last spare is dropped with a notice saying so
-  rather than silently. A batch that returns one set after all leaves a queue
-  of one result, which `advance_queue` drops, so an ordinary run is exactly
-  what it always was.
+  named after. The completion handler keeps the first 16 sets before building
+  grids, since the SQL text cannot predict how many sets a procedure or loop
+  will return. It reports omitted sets and still lands the first result and
+  records the query's outcome when no window is available for the extra grids.
 - **SQL Server's messages (`PRINT`, `RAISERROR` at severity 10 or less, a
   `USE`'s "Changed database context") are heard, not read.** tiberius 0.12.3
   drops INFO tokens from its stream and only logs a `tracing` event, so
@@ -1408,11 +1431,16 @@ may name a SID, and an imported profile that cannot connect is worse than none.
   takes the referenced owner and constraint name, then each column’s position.
   A unique index can stand alone or back a constraint. Count it once and
   leave out function-based indexes, whose expressions can change equality.
-- **Pages are `OFFSET n ROWS FETCH NEXT m ROWS ONLY`**, ordered by
-  `(SELECT NULL FROM DUAL)` when nothing else orders them
-  (`Paging::OffsetFetchDual`; Oracle has no `FROM`-less `SELECT`).
-  `sql::unpaged` reads both spellings back. A top-100 is
-  `FETCH FIRST 100 ROWS ONLY` (`SelectTop::FetchFirst`).
+- **Both drivers use Oracle 12.1 or later paging** (`Paging::OffsetFetchByKey`).
+  After the gate, a preview uses `FETCH FIRST n ROWS ONLY` for the first page
+  and `OFFSET n ROWS FETCH NEXT m ROWS ONLY` for later pages. An unsorted
+  page follows the relation's key when known. A keyless page stays unordered
+  because SQL Server's `ORDER BY (SELECT NULL)` needs a `FROM` before Oracle
+  23. The workspace reads the sort from the statement before paging, as on
+  ClickHouse. Select Top puts `FETCH FIRST 100 ROWS ONLY` in the editor.
+  For a header sort, `sql::sort_tree` checks that the equivalent `LIMIT`
+  parses at the same byte in the outer query, then the splice keeps the
+  original `FETCH FIRST`.
 - **The parser stays `Generic`.** It is the strictest: a function call it does
   not know needs Read-write, and `seq.NEXTVAL` is read as the advance it is.
   sqlparser's Oracle dialect would loosen both, and the Read-only hold is the

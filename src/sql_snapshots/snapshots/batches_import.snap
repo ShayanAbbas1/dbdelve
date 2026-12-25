@@ -1287,6 +1287,163 @@ source: src/sql_snapshots.rs
 [snowflake] relation backslash · skip=true
   error: |This engine cannot skip rows that already exist.|
 
+[databricks] base · skip=false
+  |INSERT INTO `public`.`accounts` (`id`, `Name`, `flag`, `at`) VALUES ('1', 'it\\u0027s \\\\ é', 'true', '2024-01-02T03:04:05.123Z'),|
+  |('-2.5', NULL, 'false', '')|
+  = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
+
+[databricks] base · skip=true
+  error: |This engine cannot skip rows that already exist.|
+
+[databricks] json cell · skip=false
+  |INSERT INTO `public`.`accounts` (`id`, `doc`) VALUES ('1', '{"a":[1,"it\\u0027s",null,{"b":true}],"c":"x\\\\\\\\\\\\\\\\y"}')|
+  = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
+
+[databricks] json cell · skip=true
+  error: |This engine cannot skip rows that already exist.|
+
+[databricks] json null and scalar · skip=false
+  |INSERT INTO `public`.`accounts` (`doc`) VALUES ('null'),|
+  |('"text"'),|
+  |('7')|
+  = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
+
+[databricks] json null and scalar · skip=true
+  error: |This engine cannot skip rows that already exist.|
+
+[databricks] missing cell · skip=false
+  error: |A value is missing from a row to insert.|
+
+[databricks] missing cell · skip=true
+  error: |A value is missing from a row to insert.|
+
+[databricks] empty columns · skip=false
+  error: |There is nothing in this row to insert.|
+
+[databricks] empty columns · skip=true
+  error: |There is nothing in this row to insert.|
+
+[databricks] empty rows · skip=false
+  error: |There are no rows to insert.|
+
+[databricks] empty rows · skip=true
+  error: |There are no rows to insert.|
+
+[databricks] big numbers · skip=false
+  |INSERT INTO `public`.`accounts` (`n`) VALUES ('9223372036854775807'),|
+  |('9223372036854775808'),|
+  |('0.1'),|
+  |('12345678901234567890')|
+  = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
+
+[databricks] big numbers · skip=true
+  error: |This engine cannot skip rows that already exist.|
+
+[databricks] conflict column we"ird · skip=false
+  |INSERT INTO `public`.`accounts` (`we"ird`) VALUES ('v')|
+  = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
+
+[databricks] conflict column we"ird · skip=true
+  error: |This engine cannot skip rows that already exist.|
+
+[databricks] conflict column back`tick · skip=false
+  |INSERT INTO `public`.`accounts` (`back``tick`) VALUES ('v')|
+  = write_on=false select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
+
+[databricks] conflict column back`tick · skip=true
+  error: |This engine cannot skip rows that already exist.|
+
+[databricks] conflict column it's · skip=false
+  |INSERT INTO `public`.`accounts` (`it's`) VALUES ('v')|
+  = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
+
+[databricks] conflict column it's · skip=true
+  error: |This engine cannot skip rows that already exist.|
+
+[databricks] conflict column [x] · skip=false
+  |INSERT INTO `public`.`accounts` (`[x]`) VALUES ('v')|
+  = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
+
+[databricks] conflict column [x] · skip=true
+  error: |This engine cannot skip rows that already exist.|
+
+[databricks] conflict column a.b · skip=false
+  |INSERT INTO `public`.`accounts` (`a.b`) VALUES ('v')|
+  = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
+
+[databricks] conflict column a.b · skip=true
+  error: |This engine cannot skip rows that already exist.|
+
+[databricks] conflict column  · skip=false
+  |INSERT INTO `public`.`accounts` (``) VALUES ('v')|
+  = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
+
+[databricks] conflict column  · skip=true
+  error: |This engine cannot skip rows that already exist.|
+
+[databricks] operator column · skip=false
+  |INSERT INTO `public`.`accounts` (`$set`) VALUES ('v')|
+  = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
+
+[databricks] operator column · skip=true
+  error: |This engine cannot skip rows that already exist.|
+
+[databricks] relation plain · skip=false
+  |INSERT INTO `public`.`accounts` (`id`, `Name`, `flag`, `at`) VALUES ('1', 'it\\u0027s \\\\ é', 'true', '2024-01-02T03:04:05.123Z'),|
+  |('-2.5', NULL, 'false', '')|
+  = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
+
+[databricks] relation plain · skip=true
+  error: |This engine cannot skip rows that already exist.|
+
+[databricks] relation quotes · skip=false
+  |INSERT INTO `my "odd" schema`.`it's ``tick`` "dq"` (`id`, `Name`, `flag`, `at`) VALUES ('1', 'it\\u0027s \\\\ é', 'true', '2024-01-02T03:04:05.123Z'),|
+  |('-2.5', NULL, 'false', '')|
+  = write_on=false select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
+
+[databricks] relation quotes · skip=true
+  error: |This engine cannot skip rows that already exist.|
+
+[databricks] relation unicode · skip=false
+  |INSERT INTO `données`.`Ünïcødé 表` (`id`, `Name`, `flag`, `at`) VALUES ('1', 'it\\u0027s \\\\ é', 'true', '2024-01-02T03:04:05.123Z'),|
+  |('-2.5', NULL, 'false', '')|
+  = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
+
+[databricks] relation unicode · skip=true
+  error: |This engine cannot skip rows that already exist.|
+
+[databricks] relation reserved · skip=false
+  |INSERT INTO `select`.`order` (`id`, `Name`, `flag`, `at`) VALUES ('1', 'it\\u0027s \\\\ é', 'true', '2024-01-02T03:04:05.123Z'),|
+  |('-2.5', NULL, 'false', '')|
+  = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
+
+[databricks] relation reserved · skip=true
+  error: |This engine cannot skip rows that already exist.|
+
+[databricks] relation mixed case · skip=false
+  |INSERT INTO `Sales`.`OrderLines` (`id`, `Name`, `flag`, `at`) VALUES ('1', 'it\\u0027s \\\\ é', 'true', '2024-01-02T03:04:05.123Z'),|
+  |('-2.5', NULL, 'false', '')|
+  = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
+
+[databricks] relation mixed case · skip=true
+  error: |This engine cannot skip rows that already exist.|
+
+[databricks] relation brackets and dots · skip=false
+  |INSERT INTO `[dbo]`.`a.b` (`id`, `Name`, `flag`, `at`) VALUES ('1', 'it\\u0027s \\\\ é', 'true', '2024-01-02T03:04:05.123Z'),|
+  |('-2.5', NULL, 'false', '')|
+  = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
+
+[databricks] relation brackets and dots · skip=true
+  error: |This engine cannot skip rows that already exist.|
+
+[databricks] relation backslash · skip=false
+  |INSERT INTO `back\\slash`.`trail\\` (`id`, `Name`, `flag`, `at`) VALUES ('1', 'it\\u0027s \\\\ é', 'true', '2024-01-02T03:04:05.123Z'),|
+  |('-2.5', NULL, 'false', '')|
+  = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
+
+[databricks] relation backslash · skip=true
+  error: |This engine cannot skip rows that already exist.|
+
 [clickhouse] base · skip=false
   |INSERT INTO `public`.`accounts` (`id`, `Name`, `flag`, `at`) VALUES ('1', 'it''s \\\\ é', 'true', '2024-01-02T03:04:05.123Z'),|
   |('-2.5', NULL, 'false', '')|

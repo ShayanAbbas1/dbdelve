@@ -738,6 +738,8 @@ pub(super) fn check_insert_value(value: &str, data_type: &str) -> Result<(), &'s
         {
             return Err("Cannot export this Oracle binary as an INSERT. Choose CSV or JSON.");
         }
+    } else if base == "DATE" && date_literal(value).is_none() {
+        return Err("Cannot replay this Oracle DATE as an INSERT. Choose CSV or JSON.");
     } else if value.len() > 4000 {
         return Err("Value exceeds the Oracle SQL literal limit. Choose CSV or JSON.");
     } else if data_type.contains("TIME ZONE") || data_type.starts_with("INTERVAL") {
@@ -770,6 +772,54 @@ pub(super) fn check_insert_value(value: &str, data_type: &str) -> Result<(), &'s
     Ok(())
 }
 
+/// Native DATEs use a T separator. ODBC can return a space, omit the
+/// time, or append zero fractional seconds. Never guess a local date format.
+fn date_literal(value: &str) -> Option<String> {
+    use time::macros::format_description;
+
+    let (sign, date) = match value.strip_prefix('-') {
+        Some(date) => ("-", date),
+        None => ("", value),
+    };
+    let (year, rest) = date.split_once('-')?;
+    if !(1..=4).contains(&year.len()) || !year.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let day = format!("{year:0>4}-{}", rest.get(..5)?);
+    time::Date::parse(&day, format_description!("[year]-[month]-[day]")).ok()?;
+    let (rest, mask) = match rest.as_bytes().get(5) {
+        None => (rest, ""),
+        Some(b'T' | b' ') => {
+            let rest = match rest.split_once('.') {
+                Some((time, fraction))
+                    if !fraction.is_empty() && fraction.bytes().all(|b| b == b'0') =>
+                {
+                    time
+                }
+                Some(_) => return None,
+                None => rest,
+            };
+            time::Time::parse(
+                rest.get(6..)?,
+                format_description!("[hour]:[minute]:[second]"),
+            )
+            .ok()?;
+            (
+                rest,
+                if rest.as_bytes()[5] == b'T' {
+                    r#""T"HH24:MI:SS"#
+                } else {
+                    " HH24:MI:SS"
+                },
+            )
+        }
+        _ => return None,
+    };
+    let signed = if sign.is_empty() { "" } else { "S" };
+    let text = literal(&format!("{sign}{year:0>4}-{rest}"));
+    Some(format!("TO_DATE({text}, '{signed}YYYY-MM-DD{mask}')"))
+}
+
 /// SQL exports start from the driver's display text. Oracle LONG is text,
 /// and its dates must be independent of the importing session's NLS settings.
 pub(super) fn fetched_literal(value: &str, data_type: &str) -> Option<String> {
@@ -784,17 +834,13 @@ pub(super) fn fetched_literal(value: &str, data_type: &str) -> Option<String> {
         "LONG" if value.parse::<f64>().is_ok() => Some(literal(value)),
         // The driver pads the signed year including its minus sign.
         // Oracle's SYYYY takes the sign in addition to the four digits.
-        "DATE" | "TIMESTAMP" if !ty.contains("TIME ZONE") && value.starts_with('-') => {
+        "DATE" => date_literal(value),
+        "TIMESTAMP" if !ty.contains("TIME ZONE") && value.starts_with('-') => {
             let (year, rest) = value[1..].split_once('-')?;
             let text = literal(&format!("-{year:0>4}-{rest}"));
-            let function = if base == "DATE" {
-                "TO_DATE"
-            } else {
-                "TO_TIMESTAMP"
-            };
             let fraction = if rest.contains('.') { ".FF9" } else { "" };
             Some(format!(
-                "{function}({text}, 'SYYYY-MM-DD\"T\"HH24:MI:SS{fraction}')"
+                "TO_TIMESTAMP({text}, 'SYYYY-MM-DD\"T\"HH24:MI:SS{fraction}')"
             ))
         }
         // A D suffix makes this a binary double before Oracle can round
@@ -814,10 +860,6 @@ pub(super) fn fetched_literal(value: &str, data_type: &str) -> Option<String> {
                 format!("{number:e}D")
             })
         }
-        "DATE" => Some(format!(
-            "TO_DATE({}, 'YYYY-MM-DD\"T\"HH24:MI:SS')",
-            literal(value)
-        )),
         "TIMESTAMP" if !ty.contains("TIME ZONE") => Some(format!(
             "TIMESTAMP {}",
             literal(&value.replacen('T', " ", 1))
@@ -1051,6 +1093,36 @@ mod tests {
             Some("'0007'")
         );
         assert_eq!(engine.fetched_literal("0xDEAD", "VARCHAR2(8)"), None);
+    }
+
+    #[test]
+    fn oracle_date_exports_match_native_and_odbc_text() {
+        for (value, expected) in [
+            ("2024-05-06", "TO_DATE('2024-05-06', 'YYYY-MM-DD')"),
+            (
+                "2024-05-06 07:08:09",
+                "TO_DATE('2024-05-06 07:08:09', 'YYYY-MM-DD HH24:MI:SS')",
+            ),
+            (
+                "2024-05-06 07:08:09.000",
+                "TO_DATE('2024-05-06 07:08:09', 'YYYY-MM-DD HH24:MI:SS')",
+            ),
+            (
+                "2024-05-06T07:08:09",
+                r#"TO_DATE('2024-05-06T07:08:09', 'YYYY-MM-DD"T"HH24:MI:SS')"#,
+            ),
+        ] {
+            assert!(check_insert_value(value, "DATE").is_ok());
+            assert_eq!(fetched_literal(value, "DATE").as_deref(), Some(expected));
+        }
+        for value in [
+            "2024-13-06",
+            "06/05/2024",
+            "2024-05-06 07:08:09.1",
+            "2024-05-06X07:08:09",
+        ] {
+            assert!(check_insert_value(value, "DATE").is_err());
+        }
     }
 
     #[test]
@@ -1386,9 +1458,12 @@ mod tests {
     #[ignore]
     fn live_every_listed_relation_can_be_described_and_read() {
         let connection = live();
-        let catalog = connection.catalog(&CancelToken::default()).unwrap();
+        let mut catalog = connection.catalog(&CancelToken::default()).unwrap();
         let mut checked = 0;
-        for schema in &catalog.schemas {
+        for schema in &mut catalog.schemas {
+            // The concurrent import test can drop its table between this
+            // catalog read and either the structure or DDL query.
+            schema.relations.retain(|r| !r.name.starts_with("DBD_IMP_"));
             for relation in schema.relations.iter().take(5) {
                 let structure = connection
                     .structure(&schema.name, &relation.name, &CancelToken::default())

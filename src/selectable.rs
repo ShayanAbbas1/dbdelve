@@ -18,11 +18,70 @@ use gpui_base::{
     TextSelection, TextSelectionHandle, TextSelectionRegistration, TextSelectionRun, Theme,
 };
 
+const GS: &str = "<GS>";
+type Highlights = Vec<(Range<usize>, HighlightStyle)>;
+
+pub(crate) fn value_chars(text: &str) -> usize {
+    text.chars().count() + text.matches('\x1d').count() * (GS.len() - 1)
+}
+
+/// Mark only real separators. A literal "<GS>" beside one stays in the value's ink.
+fn marked(text: &str, muted: gpui::Hsla) -> Option<(SharedString, Highlights)> {
+    if !text.contains('\x1d') {
+        return None;
+    }
+    let style = HighlightStyle {
+        color: Some(muted),
+        font_style: Some(gpui::FontStyle::Italic),
+        ..Default::default()
+    };
+    let highlights = text
+        .match_indices('\x1d')
+        .enumerate()
+        .map(|(i, (at, _))| {
+            let start = at + i * (GS.len() - 1);
+            (start..start + GS.len(), style)
+        })
+        .collect();
+    Some((text.replace('\x1d', GS).into(), highlights))
+}
+
+pub(crate) fn grid_value(text: SharedString, muted: gpui::Hsla) -> gpui::AnyElement {
+    match marked(&text, muted) {
+        Some((shown, highlights)) => StyledText::new(shown)
+            .with_highlights(highlights)
+            .into_any_element(),
+        None => text.into_any_element(),
+    }
+}
+
+/// A drag can stop inside a marker. Copy its one byte even when the selection
+/// covered just part of it, without interpreting literal marker text.
+fn selected_source(source: &str, range: Range<usize>) -> &str {
+    if range.is_empty() {
+        return "";
+    }
+    let offset = |mut pos: usize, end: bool| {
+        for (at, _) in source.match_indices('\x1d') {
+            if pos <= at {
+                break;
+            }
+            if pos < at + GS.len() {
+                return at + usize::from(end);
+            }
+            pos -= GS.len() - 1;
+        }
+        pos
+    };
+    &source[offset(range.start, false)..offset(range.end, true)]
+}
+
 /// A run of highlighted text that owns its own selection.
 pub(crate) struct SelectableStyledText {
     id: ElementId,
     text: SharedString,
     styled: StyledText,
+    source: Option<SharedString>,
     document_order: u64,
 }
 
@@ -44,7 +103,18 @@ impl SelectableStyledText {
             id: id.into(),
             styled: StyledText::new(text.clone()).with_highlights(highlights),
             text,
+            source: None,
             document_order: 0,
+        }
+    }
+
+    pub(crate) fn value(id: SharedString, text: SharedString, muted: gpui::Hsla) -> Self {
+        match marked(&text, muted) {
+            Some((shown, highlights)) => Self {
+                source: Some(text),
+                ..Self::new(id, shown, highlights)
+            },
+            None => Self::new(id, text, Vec::new()),
         }
     }
 
@@ -66,7 +136,7 @@ impl IntoElement for SelectableStyledText {
 }
 
 impl Element for SelectableStyledText {
-    type RequestLayoutState = TextSelectionHandle;
+    type RequestLayoutState = Rc<TextSelectionHandle>;
     type PrepaintState = Hitbox;
 
     fn id(&self) -> Option<ElementId> {
@@ -87,18 +157,20 @@ impl Element for SelectableStyledText {
         // Kept across frames, so a selection survives the repaint it causes,
         // but only while the text is the same: the same id can be drawn over
         // another value, and a selection must not carry over onto it.
+        let source = self.source.as_ref().unwrap_or(&self.text);
+        type Retained = (SharedString, Rc<TextSelectionHandle>, Rc<Subscription>);
         let handle = window.with_element_state(
             global_id.expect("SelectableStyledText has an id"),
-            |retained: Option<(SharedString, TextSelectionHandle, Rc<Subscription>)>, window| {
+            |retained: Option<Retained>, window| {
                 let (text, handle, repaint) = retained
-                    .filter(|(text, ..)| *text == self.text)
+                    .filter(|(text, ..)| text == source)
                     .unwrap_or_else(|| {
-                        let handle = TextSelectionHandle::new(self.text.clone(), cx);
+                        let handle = Rc::new(TextSelectionHandle::new(source.clone(), cx));
                         // The layer moves the selection on every mouse move but
                         // repaints nothing, so without this a drag is invisible
                         // until the button comes up.
                         let repaint = Rc::new(handle.refresh_window_on_change(window, cx));
-                        (self.text.clone(), handle, repaint)
+                        (source.clone(), handle, repaint)
                     });
                 (handle.clone(), (text, handle, repaint))
             },
@@ -141,13 +213,27 @@ impl Element for SelectableStyledText {
     ) {
         let layout = self.styled.layout().clone();
         let selected_before = TextSelection::selected_text(window, cx);
-        let projection = handle.update_runs(
-            &[
-                TextSelectionRun::new(self.text.clone(), layout.clone(), bounds)
-                    .with_document_order(self.document_order),
-            ],
-            cx,
-        );
+        let run = TextSelectionRun::new(self.text.clone(), layout.clone(), bounds)
+            .with_document_order(self.document_order);
+        let projection = handle.update_runs(std::slice::from_ref(&run), cx);
+        if let Some(source) = self.source.clone() {
+            // Copy can follow a new drag before the next paint. Project the
+            // current selection, without making the handle own itself.
+            let weak = Rc::downgrade(handle);
+            handle.copy_with(
+                move |cx| {
+                    let Some(handle) = weak.upgrade() else {
+                        return String::new();
+                    };
+                    let current = handle.update_runs(std::slice::from_ref(&run), cx);
+                    current.ranges()[0]
+                        .clone()
+                        .map(|range| selected_source(&source, range).to_owned())
+                        .unwrap_or_default()
+                },
+                cx,
+            );
+        }
         if selected_before != TextSelection::selected_text(window, cx) {
             window.refresh();
         }
@@ -218,6 +304,23 @@ mod tests {
     use gpui::{point, px, size};
 
     use super::*;
+
+    #[test]
+    fn only_real_group_separators_are_marked_and_selection_recovers_their_bytes() {
+        let raw = "é<GS>\x1d\x1d界";
+        let (shown, highlights) = marked(raw, gpui::black()).unwrap();
+        assert_eq!(&*shown, "é<GS><GS><GS>界");
+        assert_eq!(highlights.len(), 2);
+        assert_eq!(highlights[0].0, 6..10);
+        assert_eq!(highlights[1].0, 10..14);
+        assert_eq!(selected_source(raw, 0..shown.len()), raw);
+        assert_eq!(selected_source(raw, 2..6), "<GS>");
+        assert_eq!(selected_source(raw, 7..9), "\x1d");
+        assert_eq!(selected_source(raw, 9..11), "\x1d\x1d");
+        assert_eq!(selected_source(raw, 14..shown.len()), "界");
+        assert_eq!(selected_source(raw, 8..8), "");
+        assert!(marked("<GS>", gpui::black()).is_none());
+    }
 
     #[test]
     fn a_selection_over_three_lines_fills_the_middle_one_whole() {

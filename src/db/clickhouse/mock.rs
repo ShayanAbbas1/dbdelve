@@ -1073,14 +1073,18 @@ mod tests {
         let mock = Mock::start();
         mock.on_statement(
             "slow",
-            [Response::body("x").delayed(Duration::from_millis(300))],
+            [Response::body("x").delayed(Duration::from_secs(1))],
         );
         mock.on_statement("fast", [Response::body("y")]);
         let state = Arc::clone(&mock.state);
         let port = mock.port;
         let first =
             std::thread::spawn(move || text(post(&Mock { port, state }, "session_id=s1", "slow")));
-        std::thread::sleep(Duration::from_millis(100));
+        // Not a fixed pause: a busy machine can start the first request late.
+        while mock.state().sessions.get("s1") != Some(&true) {
+            assert!(!first.is_finished(), "the first request held no session");
+            std::thread::sleep(POLL);
+        }
         let (status, body) = failure_for(&mock, "session_id=s1", "fast");
         assert_eq!(status, 500);
         assert!(body.contains("SESSION_IS_LOCKED"), "{body}");

@@ -179,21 +179,6 @@ pub(crate) fn queued_statements(
         .collect()
 }
 
-/// How many result sets one submission of `sql` is expected to return: the
-/// statements inside it on SQL Server, where the unit submitted is the batch,
-/// and one everywhere else, where the unit submitted is the statement.
-///
-/// An expectation, not a promise. A statement returns at most one set and
-/// usually none, so this is an upper bound for the ordinary batch -- but a
-/// procedure call, a loop or a trigger can return more sets than the batch has
-/// statements, and there is no reading that off the text.
-pub(crate) fn expected_sets(engine: Engine, sql: &str) -> usize {
-    match batches_on(engine) {
-        true => tsql_statements(sql, 0..sql.len()).len().max(1),
-        false => 1,
-    }
-}
-
 /// One range per `GO`-separated batch, trimmed, skipping any that holds no
 /// statement -- a batch of nothing but comments is not a batch to send, the
 /// same judgement `one_batch` makes.
@@ -263,6 +248,24 @@ impl SortKey {
     }
 }
 
+/// Select Top's `FETCH FIRST` is outside the grammar. For sorting alone,
+/// parse a copy with a LIMIT at the same byte and require it to be the
+/// outer query's entire limit. Only offsets up to its start are used, so
+/// the splice always keeps the original FETCH clause.
+fn sort_tree(engine: Engine, sql: &str) -> Option<Tree> {
+    parse(sql).or_else(|| {
+        if engine.spec().sql.paging != Paging::OffsetFetchByKey {
+            return None;
+        }
+        let (head, rows) = first_page(sql)?;
+        let copy = format!("{head} LIMIT {rows}");
+        let tree = parse(&copy)?;
+        let anchor = clause_anchor(&tree, &copy)?;
+        let limit = child_of_kind(&anchor, "limit")?;
+        (limit.byte_range() == (head.len() + 1..copy.len())).then_some(tree)
+    })
+}
+
 /// The keys of a statement's `ORDER BY`, in order. `Some(empty)` is a statement
 /// that could carry one and does not; `None` is a statement dbdelve cannot read
 /// well enough to say without guessing.
@@ -274,7 +277,7 @@ pub fn order_by(engine: Engine, statement: &str) -> Option<Vec<SortKey>> {
         Syntax::Sql => {}
     }
     let sql = statement;
-    let tree = parse(sql)?;
+    let tree = sort_tree(engine, sql)?;
     let anchor = clause_anchor(&tree, sql)?;
     let Some(clause) = child_of_kind(&anchor, "order_by") else {
         return Some(Vec::new());
@@ -326,7 +329,7 @@ pub fn with_order_by(engine: Engine, statement: &str, keys: &[SortKey]) -> Optio
         Syntax::Sql => {}
     }
     let sql = statement;
-    let tree = parse(sql)?;
+    let tree = sort_tree(engine, sql)?;
     let anchor = clause_anchor(&tree, sql)?;
     let clause = match keys.is_empty() {
         true => String::new(),
@@ -368,15 +371,6 @@ pub fn paged(engine: Engine, statement: &str, key: &[String]) -> Option<String> 
 /// What an `OFFSET … FETCH` page is ordered by when nothing orders it: a
 /// constant, so the clause is satisfied and no row order is promised.
 const UNORDERED: &str = " ORDER BY (SELECT NULL)";
-/// [`UNORDERED`] as Oracle spells it, which has no `SELECT` without a `FROM`.
-const UNORDERED_DUAL: &str = " ORDER BY (SELECT NULL FROM DUAL)";
-
-fn unordered(paging: Paging) -> &'static str {
-    match paging {
-        Paging::OffsetFetchDual => UNORDERED_DUAL.trim_start(),
-        _ => UNORDERED.trim_start(),
-    }
-}
 
 /// A generated preview's page, spelled the way `spec` reads one.
 ///
@@ -390,8 +384,11 @@ fn unordered(paging: Paging) -> &'static str {
 /// columns that tell its rows apart: without a total order the server may hand
 /// the same row to two pages and none to another. The key follows a
 /// `(SELECT NULL)` that orders nothing, which is how [`unpaged`] tells it from
-/// a sort the user asked for, and is all there is when no key is known. A
-/// preview with no limit is one page already, and comes back as it is.
+/// a sort the user asked for, and is all there is when no key is known. Oracle
+/// reads the same clauses but takes no `(SELECT NULL)` before 23, so its page
+/// is ordered by the key alone, or not at all, and a first page is a bare
+/// `FETCH FIRST`. A preview with no limit is one page already, and comes back
+/// as it is.
 ///
 /// `None` for a statement this cannot read, or whose limit it cannot.
 pub(crate) fn sql_paged(spec: &EngineSpec, statement: &str, key: &[String]) -> Option<String> {
@@ -403,22 +400,27 @@ pub(crate) fn sql_paged(spec: &EngineSpec, statement: &str, key: &[String]) -> O
     let Some(limit) = child_of_kind(&anchor, "limit") else {
         return Some(statement.to_string());
     };
+    let quoted_key = || {
+        key.iter()
+            .map(|column| spec.quote_identifier(column))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     if spec.sql.paging == Paging::LimitOffsetByKey {
         // Without a key (none declared, or an expression such as `toDate(ts)`)
         // the page stays unordered: there is nothing honest to order it by.
         if child_of_kind(&anchor, "order_by").is_some() || key.is_empty() {
             return Some(statement.to_string());
         }
-        let order = key
-            .iter()
-            .map(|column| spec.quote_identifier(column))
-            .collect::<Vec<_>>()
-            .join(", ");
         return Some(splice(
             statement,
             &tree,
             limit.byte_range(),
-            &format!("ORDER BY {order} {}", &statement[limit.byte_range()]),
+            &format!(
+                "ORDER BY {} {}",
+                quoted_key(),
+                &statement[limit.byte_range()]
+            ),
         ));
     }
     let number = |node: tree_sitter::Node| -> Option<usize> {
@@ -432,11 +434,27 @@ pub(crate) fn sql_paged(spec: &EngineSpec, statement: &str, key: &[String]) -> O
         Some(offset) => number(offset)?,
         None => 0,
     };
+    if spec.sql.paging == Paging::OffsetFetchByKey {
+        let order = match child_of_kind(&anchor, "order_by").is_some() || key.is_empty() {
+            true => String::new(),
+            false => format!("ORDER BY {} ", quoted_key()),
+        };
+        let fetch = match offset {
+            0 => format!("FETCH FIRST {rows} ROWS ONLY"),
+            _ => format!("OFFSET {offset} ROWS FETCH NEXT {rows} ROWS ONLY"),
+        };
+        return Some(splice(
+            statement,
+            &tree,
+            limit.byte_range(),
+            &format!("{order}{fetch}"),
+        ));
+    }
     let order = match child_of_kind(&anchor, "order_by") {
         Some(_) => String::new(),
         None => {
             key.iter()
-                .fold(unordered(spec.sql.paging).to_string(), |order, column| {
+                .fold(UNORDERED.trim_start().to_string(), |order, column| {
                     format!("{order}, {}", spec.quote_identifier(column))
                 })
                 + " "
@@ -450,17 +468,32 @@ pub(crate) fn sql_paged(spec: &EngineSpec, statement: &str, key: &[String]) -> O
     ))
 }
 
+fn first_page(statement: &str) -> Option<(&str, &str)> {
+    let (head, rows) = statement
+        .strip_suffix(" ROWS ONLY")?
+        .rsplit_once(" FETCH FIRST ")?;
+    rows.parse::<usize>().ok()?;
+    Some((head, rows))
+}
+
+/// The exact trailer `sql_paged` writes for SQL Server. Keep the order,
+/// including an implicit key, for a server that needs an older paging syntax.
+pub(crate) fn offset_fetch(statement: &str) -> Option<(&str, usize, usize)> {
+    let (head, tail) = statement.rsplit_once(" OFFSET ")?;
+    let (offset, tail) = tail.split_once(" ROWS FETCH NEXT ")?;
+    let rows = tail.strip_suffix(" ROWS ONLY")?;
+    Some((head, offset.parse().ok()?, rows.parse().ok()?))
+}
+
 /// [`paged`] undone: the `LIMIT … OFFSET …` spelling back from the
-/// `OFFSET … FETCH` one, so the preview that runs can be read by the same
-/// parse that wrote it. Anything not in exactly the shape `paged` writes
-/// comes back unchanged.
+/// `OFFSET … FETCH` and `FETCH FIRST` ones, so the preview that runs can be
+/// read by the same parse that wrote it. Anything not in exactly the shape
+/// `paged` writes comes back unchanged. The key Oracle's page is ordered by
+/// carries no marker and stays: its caller reads the statement it was paged
+/// from instead (`statement_before_paging`).
 pub fn unpaged(statement: &str) -> String {
     let unpage = || {
-        let (head, tail) = statement.rsplit_once(" OFFSET ")?;
-        let (offset, tail) = tail.split_once(" ROWS FETCH NEXT ")?;
-        let rows = tail.strip_suffix(" ROWS ONLY")?;
-        offset.parse::<usize>().ok()?;
-        rows.parse::<usize>().ok()?;
+        let (head, offset, rows) = offset_fetch(statement)?;
         // Only a real ORDER token starts the pager's marker. Both a
         // filter literal and a quoted key can contain a marker of their own.
         let tokens = located_tokens(&GenericDialect {}, head)?;
@@ -470,12 +503,14 @@ pub fn unpaged(statement: &str) -> String {
             }
             let start = range.start.checked_sub(1)?;
             let order = head.get(start..)?;
-            let key = order.strip_prefix(UNORDERED).or_else(|| order.strip_prefix(UNORDERED_DUAL))?;
+            let key = order.strip_prefix(UNORDERED)?;
             (key.is_empty() || (key.starts_with(", ") && key.ends_with('"'))).then(|| &head[..start])
         }).unwrap_or(head);
         Some(format!("{head} LIMIT {rows} OFFSET {offset}"))
     };
-    unpage().unwrap_or_else(|| statement.to_string())
+    unpage()
+        .or_else(|| first_page(statement).map(|(head, rows)| format!("{head} LIMIT {rows}")))
+        .unwrap_or_else(|| statement.to_string())
 }
 
 /// [`sql_update_statement`] for `engine`. MongoDB's and Redis's edits are
@@ -5017,6 +5052,7 @@ fn parser(dialect: ParserDialect) -> Box<dyn Dialect> {
         ParserDialect::Sqlite => Box::new(SQLiteDialect {}),
         ParserDialect::DuckDb => Box::new(DuckDbDialect {}),
         ParserDialect::Snowflake => Box::new(SnowflakeDialect {}),
+        ParserDialect::Databricks => Box::new(sqlparser::dialect::DatabricksDialect),
         ParserDialect::MsSql => Box::new(MsSqlDialect {}),
         ParserDialect::ClickHouse => Box::new(ClickHouseDialect {}),
     }
@@ -5569,6 +5605,140 @@ pub(crate) fn bare_words(engine: Engine, sql: &str) -> Option<Vec<String>> {
             })
             .collect(),
     )
+}
+
+/// One part of a dotted name as the server reads it: unquoted, and whether it
+/// was quoted, which is what decides whether its case counts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NamePart {
+    pub value: String,
+    pub quoted: bool,
+}
+
+/// Resolve only a relation in the statement under the pointer. A column,
+/// alias or keyword can have precisely the spelling of a real table, so the
+/// catalog alone is not enough to turn a word into a link.
+pub(crate) fn name_at(
+    engine: Engine,
+    sql: &str,
+    offset: usize,
+) -> Option<(Range<usize>, Vec<NamePart>)> {
+    let dialect = dialect(engine)?;
+    let range = Buffer::for_engine(engine, sql).statement_at(offset)?;
+    let statement = &sql[range.clone()];
+    let before = statement.get(..offset.checked_sub(range.start)?)?;
+    let at = Location::new(
+        1 + before.bytes().filter(|byte| *byte == b'\n').count() as u64,
+        1 + before.rsplit('\n').next()?.chars().count() as u64,
+    );
+    let parsed = SqlParser::parse_sql(dialect.as_ref(), statement).ok()?;
+    let mut visitor = RelationAt {
+        at,
+        postgres: engine.spec().sql.parser_dialect == ParserDialect::PostgreSql,
+        aliases: Vec::new(),
+    };
+    let name = parsed.visit(&mut visitor).break_value()??;
+    let mut offset_of = location_offsets(statement);
+    let mut whole = 0..0;
+    let mut parts = Vec::new();
+    for part in &name.0 {
+        let ident = part.as_ident()?;
+        let start = offset_of(ident.span.start);
+        if parts.is_empty() {
+            whole.start = start;
+        } else if statement.get(whole.end..start)?.trim() != "." {
+            // A comment between the two parts is never itself a link.
+            return None;
+        }
+        whole.end = offset_of(ident.span.end);
+        parts.push(NamePart {
+            value: ident.value.clone(),
+            quoted: ident.quote_style.is_some(),
+        });
+    }
+    Some((range.start + whole.start..range.start + whole.end, parts))
+}
+
+struct RelationAt {
+    at: Location,
+    postgres: bool,
+    aliases: Vec<(String, Location)>,
+}
+
+impl RelationAt {
+    fn identifier(&self, ident: &sqlparser::ast::Ident) -> String {
+        if self.postgres && ident.quote_style.is_some() {
+            ident.value.clone()
+        } else {
+            ident.value.to_ascii_lowercase()
+        }
+    }
+
+    fn covers(&self, name: &ObjectName) -> bool {
+        use sqlparser::ast::Spanned;
+        let span = name.span();
+        span.start <= self.at && self.at <= span.end
+    }
+}
+
+impl Visitor for RelationAt {
+    type Break = Option<ObjectName>;
+
+    fn pre_visit_table_factor(&mut self, table: &TableFactor) -> ControlFlow<Self::Break> {
+        // The parser visits the name of a table-valued function as a relation.
+        if let TableFactor::Table {
+            name,
+            args: Some(_),
+            ..
+        } = table
+            && self.covers(name)
+        {
+            return ControlFlow::Break(None);
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<Self::Break> {
+        if let Some(with) = &query.with {
+            for cte in &with.cte_tables {
+                // PostgreSQL's non-recursive WITH exposes an alias only to
+                // later definitions and the body. RECURSIVE exposes them all.
+                let visible = if self.postgres && !with.recursive {
+                    cte.closing_paren_token.0.span.end
+                } else {
+                    Location::new(0, 0)
+                };
+                self.aliases
+                    .push((self.identifier(&cte.alias.name), visible));
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, query: &Query) -> ControlFlow<Self::Break> {
+        if let Some(with) = &query.with {
+            self.aliases
+                .truncate(self.aliases.len() - with.cte_tables.len());
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_relation(&mut self, name: &ObjectName) -> ControlFlow<Self::Break> {
+        if !self.covers(name) {
+            return ControlFlow::Continue(());
+        }
+        if let [ObjectNamePart::Identifier(ident)] = name.0.as_slice() {
+            let key = self.identifier(ident);
+            if self
+                .aliases
+                .iter()
+                .any(|(alias, visible)| *visible <= self.at && *alias == key)
+            {
+                return ControlFlow::Break(None);
+            }
+        }
+        ControlFlow::Break(Some(name.clone()))
+    }
 }
 
 /// Whether `sql` is nothing but queries that only read: no `SET`, `USE`,
@@ -7407,11 +7577,24 @@ fn located_prefix(dialect: &dyn Dialect, sql: &str) -> (Vec<(Token, Range<usize>
     let whole = Tokenizer::new(dialect, sql)
         .tokenize_with_location_into_buf(&mut tokens)
         .is_ok();
+    let mut offset_of = location_offsets(sql);
+    let tokens = tokens
+        .into_iter()
+        .map(|token| {
+            let start = offset_of(token.span.start);
+            (token.token, start..offset_of(token.span.end))
+        })
+        .collect();
+    (tokens, whole)
+}
+
+/// Convert locations in source order.
+fn location_offsets(sql: &str) -> impl FnMut(Location) -> usize + '_ {
     // Spans are lines and columns of chars, in source order, so one walk
     // forward through the text turns them all into byte offsets.
     let mut chars = sql.char_indices().peekable();
     let (mut line, mut column) = (1, 1);
-    let mut offset_of = |location: Location| {
+    move |location: Location| {
         while (line, column) < (location.line, location.column) {
             let Some((_, c)) = chars.next() else {
                 break;
@@ -7423,15 +7606,7 @@ fn located_prefix(dialect: &dyn Dialect, sql: &str) -> (Vec<(Token, Range<usize>
             }
         }
         chars.peek().map_or(sql.len(), |(offset, _)| *offset)
-    };
-    let tokens = tokens
-        .into_iter()
-        .map(|token| {
-            let start = offset_of(token.span.start);
-            (token.token, start..offset_of(token.span.end))
-        })
-        .collect();
-    (tokens, whole)
+    }
 }
 
 /// Whether `sql` opens a `$$` or `$tag$` body anywhere.
@@ -8443,18 +8618,6 @@ mod tests {
         ] {
             assert!(split_texts(Engine::SqlServer, sql).is_empty(), "{sql}");
         }
-    }
-
-    /// A batch is what SQL Server is sent, so a grid is reserved per statement
-    /// inside it; everywhere else a submission is one statement and answers
-    /// with at most one set.
-    #[test]
-    fn a_sql_server_batch_expects_a_result_set_per_statement_in_it() {
-        let sql = "SELECT 1; SELECT 2;";
-        assert_eq!(expected_sets(Engine::SqlServer, sql), 2);
-        assert_eq!(expected_sets(Engine::Postgres, sql), 1);
-        assert_eq!(expected_sets(Engine::SqlServer, "SELECT 1"), 1);
-        assert_eq!(expected_sets(Engine::SqlServer, ""), 1);
     }
 
     #[test]
@@ -11086,6 +11249,29 @@ mod tests {
     }
 
     #[test]
+    fn databricks_previews_are_gated_and_warehouse_calls_are_not_plain_reads() {
+        let engine = Engine::Databricks;
+        let preview =
+            crate::explorer::preview_sql(engine, "sales", "order lines", "`id` > 10", Some(25), 50);
+        assert_eq!(
+            preview,
+            "SELECT * FROM `sales`.`order lines` WHERE `id` > 10 LIMIT 25 OFFSET 50"
+        );
+        assert!(is_generated_select(engine, &preview));
+        assert_eq!(classify(engine, &preview), Verdict::READ);
+        assert!(!is_generated_select(
+            engine,
+            &format!("{preview}; DELETE FROM t")
+        ));
+        assert_ne!(
+            classify(engine, "SELECT http_request('connection')"),
+            Verdict::READ
+        );
+        assert!(!engine.holds_read_only());
+        assert_eq!(engine.begins_transaction(), None);
+    }
+
+    #[test]
     fn a_sql_server_preview_is_paged_with_offset_and_fetch() {
         let statement = |limit: &str| format!("SELECT * FROM \"dbo\".\"accounts\"{limit}");
         // `OFFSET` needs an `ORDER BY`, so an unsorted page gets one that
@@ -11111,19 +11297,8 @@ mod tests {
                  ORDER BY \"id\" DESC OFFSET 20 ROWS FETCH NEXT 10 ROWS ONLY"
             )
         );
-        // Oracle takes the same clause, ordered by what it can spell: a scalar
-        // subquery on `DUAL`, and no `FROM`-less `SELECT`.
-        let unsorted = paged(Engine::Oracle, &statement(" LIMIT 1000"), &["id".into()]).unwrap();
-        assert_eq!(
-            unsorted,
-            "SELECT * FROM \"dbo\".\"accounts\" ORDER BY (SELECT NULL FROM DUAL), \"id\" OFFSET 0 ROWS FETCH NEXT 1000 ROWS ONLY"
-        );
-        assert_eq!(unpaged(&unsorted), statement(" LIMIT 1000 OFFSET 0"));
-        assert_eq!(
-            paged(Engine::Oracle, &sorted, &[]).as_deref(),
-            paged(Engine::SqlServer, &sorted, &[]).as_deref()
-        );
-        // Every other engine runs the statement the gate read, unchanged.
+        // Every other engine but Oracle, which has no `LIMIT`, runs the
+        // statement the gate read, unchanged.
         for engine in Engine::ALL
             .into_iter()
             .filter(|e| !matches!(e, Engine::SqlServer | Engine::Oracle))
@@ -11144,19 +11319,10 @@ mod tests {
 
     #[test]
     fn unpaging_keeps_a_marker_in_a_filter_literal() {
-        for (engine, marker) in [
-            (Engine::Oracle, UNORDERED),
-            (Engine::SqlServer, UNORDERED_DUAL),
-        ] {
-            let sql = format!(r#"SELECT * FROM "t" WHERE "v" = '{marker}, x' LIMIT 10 OFFSET 2"#);
-            for key in [
-                "ID".to_string(),
-                format!("ID{marker}, X"),
-                format!("ID{UNORDERED_DUAL}{UNORDERED}, X"),
-            ] {
-                let page = paged(engine, &sql, &[key]).unwrap();
-                assert_eq!(unpaged(&page), sql);
-            }
+        let sql = format!(r#"SELECT * FROM "t" WHERE "v" = '{UNORDERED}, x' LIMIT 10 OFFSET 2"#);
+        for key in ["ID".to_string(), format!("ID{UNORDERED}, X")] {
+            let page = paged(Engine::SqlServer, &sql, &[key]).unwrap();
+            assert_eq!(unpaged(&page), sql);
         }
     }
 
@@ -11277,6 +11443,87 @@ mod tests {
         .unwrap();
         let quoted_page = paged(Engine::SqlServer, &quoted, &key).unwrap();
         assert_eq!(unpaged(&quoted_page), quoted);
+    }
+
+    #[test]
+    fn an_oracle_select_top_sorts_before_the_fetch_and_keeps_its_bound() {
+        let engine = Engine::Oracle;
+        let sql = crate::explorer::select_top_sql(engine, "HR", "EMPLOYEES").unwrap();
+        assert_eq!(
+            Buffer::for_engine(engine, &sql).statement_at(0),
+            Some(0..sql.len())
+        );
+        assert_eq!(order_by(engine, &sql), Some(vec![]));
+        let keys = [SortKey::new(r#""NAME""#, false)];
+        let sorted = with_order_by(engine, &sql, &keys).unwrap();
+        assert_eq!(
+            sorted,
+            r#"SELECT * FROM "HR"."EMPLOYEES" ORDER BY "NAME" DESC FETCH FIRST 100 ROWS ONLY"#
+        );
+        assert_eq!(classify(engine, &sorted).mode, Mode::ReadOnly);
+        assert_eq!(order_by(engine, &sorted).unwrap(), keys);
+        let other = [SortKey::new(r#""ID""#, true)];
+        let replaced = with_order_by(engine, &sorted, &other).unwrap();
+        assert_eq!(order_by(engine, &replaced).unwrap(), other);
+        assert_eq!(with_order_by(engine, &replaced, &[]), Some(sql));
+        for bad in [
+            "DELETE FROM t FETCH FIRST 100 ROWS ONLY",
+            "SELECT * FROM t; SELECT * FROM u FETCH FIRST 100 ROWS ONLY",
+            "SELECT * FROM t FETCH FIRST ? ROWS ONLY",
+            "SELECT * FROM t WHERE x = ' FETCH FIRST 100 ROWS ONLY",
+        ] {
+            assert!(order_by(engine, bad).is_none(), "{bad}");
+            assert!(with_order_by(engine, bad, &keys).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn an_oracle_page_is_fetched_without_limit_and_ordered_by_the_key_alone() {
+        let first = "SELECT * FROM \"HR\".\"EMPLOYEES\" LIMIT 100";
+        let third = "SELECT * FROM \"HR\".\"EMPLOYEES\" LIMIT 100 OFFSET 200";
+        let key = ["EMPLOYEE_ID".to_string()];
+        let first_page = paged(Engine::Oracle, first, &key).unwrap();
+        assert_eq!(
+            first_page,
+            "SELECT * FROM \"HR\".\"EMPLOYEES\" ORDER BY \"EMPLOYEE_ID\" \
+             FETCH FIRST 100 ROWS ONLY"
+        );
+        let third_page = paged(Engine::Oracle, third, &key).unwrap();
+        assert_eq!(
+            third_page,
+            "SELECT * FROM \"HR\".\"EMPLOYEES\" ORDER BY \"EMPLOYEE_ID\" \
+             OFFSET 200 ROWS FETCH NEXT 100 ROWS ONLY"
+        );
+        // `(SELECT NULL)` needs a FROM on Oracle before 23: a keyless page
+        // stays unordered.
+        assert_eq!(
+            paged(Engine::Oracle, third, &[]).as_deref(),
+            Some("SELECT * FROM \"HR\".\"EMPLOYEES\" OFFSET 200 ROWS FETCH NEXT 100 ROWS ONLY")
+        );
+        // A sort the user asked for is the order, key or no key.
+        let sorted =
+            with_order_by(Engine::Oracle, third, &[SortKey::new("\"NAME\"", true)]).unwrap();
+        assert_eq!(
+            paged(Engine::Oracle, &sorted, &key),
+            paged(Engine::Oracle, &sorted, &[])
+        );
+        assert!(
+            !paged(Engine::Oracle, &sorted, &key)
+                .unwrap()
+                .contains("EMPLOYEE_ID")
+        );
+        for page in [&first_page, &third_page] {
+            assert!(!page.contains("LIMIT"), "{page}");
+            assert_eq!(
+                classify(Engine::Oracle, page).mode,
+                Mode::ReadOnly,
+                "{page}"
+            );
+        }
+        assert_eq!(
+            unpaged("SELECT * FROM \"HR\".\"EMPLOYEES\" FETCH FIRST 100 ROWS ONLY"),
+            "SELECT * FROM \"HR\".\"EMPLOYEES\" LIMIT 100"
+        );
     }
 
     #[test]
@@ -15858,8 +16105,8 @@ mod tests {
         use crate::db::Engine;
 
         // MySQL holds the marker unreadable (see the test above). Generic
-        // cannot tell which server runs it, so any `/*M!` makes the submission
-        // one it may lex otherwise (`lexes_apart`).
+        // and Oracle cannot tell which server runs it, so any `/*M!` makes
+        // the submission one it may lex otherwise (`lexes_apart`).
         for engine in sql_engines().filter(|engine| {
             !marker_engines().any(|marker| marker == *engine)
                 && *engine != Engine::MySql
@@ -16142,5 +16389,109 @@ mod tests {
                 "{engine:?}"
             );
         }
+    }
+
+    /// [`name_at`] for a caret at `|`, as each part's text and whether it was
+    /// quoted, and the text the whole name covers.
+    fn name_at_caret(engine: Engine, sql: &str) -> Option<(String, Vec<(String, bool)>)> {
+        let offset = sql.find('|').expect("the test must mark the caret");
+        let sql = sql.replace('|', "");
+        let (range, parts) = name_at(engine, &sql, offset)?;
+        let parts = parts
+            .into_iter()
+            .map(|part| (part.value, part.quoted))
+            .collect();
+        Some((sql[range].to_string(), parts))
+    }
+
+    #[test]
+    fn postgres_relation_links_honor_cte_scope_and_quoted_case() {
+        let linked = |sql| name_at_caret(Engine::Postgres, sql).is_some();
+        assert!(linked(
+            "WITH birds AS (SELECT * FROM bir|ds) SELECT * FROM birds"
+        ));
+        assert!(!linked(
+            "WITH birds AS (SELECT * FROM birds) SELECT * FROM bir|ds"
+        ));
+        assert!(!linked(
+            "WITH RECURSIVE birds AS (SELECT * FROM bir|ds) SELECT * FROM birds"
+        ));
+        assert!(!linked(
+            "WITH birds AS (SELECT 1), b AS (SELECT * FROM bir|ds) SELECT * FROM b"
+        ));
+        assert!(linked(
+            "WITH b AS (SELECT * FROM bir|ds), birds AS (SELECT 1) SELECT * FROM b"
+        ));
+        assert!(linked(r#"WITH "Birds" AS (SELECT 1) SELECT * FROM bir|ds"#));
+        assert!(!linked(
+            r#"WITH "Birds" AS (SELECT 1) SELECT * FROM "Bir|ds""#
+        ));
+        assert!(!linked(
+            r#"WITH BIRDS AS (SELECT 1) SELECT * FROM "bir|ds""#
+        ));
+        assert!(linked(r#"WITH birds AS (SELECT 1) SELECT * FROM "Bir|ds""#));
+    }
+
+    #[test]
+    fn the_name_at_a_caret_is_the_whole_dotted_name_unquoted() {
+        let pg = Engine::Postgres;
+        let bare = |name: &str| (name.to_string(), false);
+        let quoted = |name: &str| (name.to_string(), true);
+        assert_eq!(
+            name_at_caret(pg, "SELECT * FROM public.comp|anies WHERE id = 1"),
+            Some((
+                "public.companies".to_string(),
+                vec![bare("public"), bare("companies")]
+            ))
+        );
+        // Either end of a name is on it, as a click on its last half-letter is.
+        assert_eq!(
+            name_at_caret(pg, "SELECT * FROM |companies"),
+            Some(("companies".to_string(), vec![bare("companies")]))
+        );
+        assert_eq!(
+            name_at_caret(pg, "SELECT * FROM companies|;"),
+            Some(("companies".to_string(), vec![bare("companies")]))
+        );
+        assert_eq!(
+            name_at_caret(pg, "SELECT * FROM \"Fo|o\""),
+            Some(("\"Foo\"".to_string(), vec![quoted("Foo")]))
+        );
+
+        assert_eq!(name_at_caret(pg, "SELECT |* FROM companies"), None);
+        assert_eq!(name_at_caret(pg, "SELECT 'compa|nies'"), None);
+        assert_eq!(name_at_caret(pg, "SELECT 1 -- compa|nies"), None);
+        assert_eq!(name_at_caret(pg, "SELECT * FROM public|."), None);
+
+        assert_eq!(name_at_caret(pg, "SELECT * FROM bir|ds()"), None);
+        assert_eq!(
+            name_at_caret(pg, "SELECT * FROM public./*bi|rds*/birds"),
+            None
+        );
+        assert_eq!(name_at_caret(pg, "SELECT bird|s FROM birds"), None);
+        assert_eq!(name_at_caret(pg, "SEL|ECT birds FROM birds"), None);
+        assert_eq!(name_at_caret(pg, "SELECT * FROM birds AS bir|ds"), None);
+        assert_eq!(
+            name_at_caret(pg, "WITH birds AS (SELECT 1) SELECT * FROM bir|ds"),
+            None
+        );
+        assert_eq!(
+            name_at_caret(pg, "SELECT '🐦'; SELECT 'ñ'\nFROM bir|ds"),
+            Some(("birds".to_string(), vec![bare("birds")]))
+        );
+        assert_eq!(
+            name_at_caret(Engine::SqlServer, "SELECT * FROM [bir|ds]"),
+            Some(("[birds]".to_string(), vec![quoted("birds")]))
+        );
+
+        // A double quote opens a string where the dialect says so.
+        let mysql = Engine::MySql;
+        assert_eq!(name_at_caret(mysql, "SELECT \"compa|nies\""), None);
+        assert_eq!(
+            name_at_caret(mysql, "SELECT * FROM `compa|nies`"),
+            Some(("`companies`".to_string(), vec![quoted("companies")]))
+        );
+        let mongo = Engine::MongoDb;
+        assert_eq!(name_at_caret(mongo, "db.comp|anies.find()"), None);
     }
 }

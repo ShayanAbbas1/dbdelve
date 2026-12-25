@@ -142,7 +142,7 @@ turso_core = "=0.8.2"
 # Keychain the Postgres path reads. That divergence is deliberate and recorded
 # in the multi-engine spec, section 4.3: it fails loudly rather than quietly
 # accepting less than the sslmode asked for.
-mysql = { version = "28", default-features = false, features = [
+mysql = { version = "28.0.3", default-features = false, features = [
     "minimal-rust",
     "buffer-pool",
     "rustls-tls-ring",
@@ -591,6 +591,9 @@ members = [
 default-members = ["."]
 
 [patch.crates-io]
+# gpui-pre-macos 0.3.9 requires the 0.26 adapter. Drop this backport of
+# AccessKit#835 once GPUI accepts accesskit_macos 0.27.2 or newer.
+accesskit_macos = { path = "vendor/accesskit_macos" }
 gpui-pre = { path = "vendor/gpui-pre" }
 gpui-pre-apple = { path = "vendor/gpui-pre-apple" }
 gpui-pre-wgpu = { path = "vendor/gpui-pre-wgpu" }

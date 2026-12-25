@@ -3357,6 +3357,14 @@ mod tests {
     }
 
     #[test]
+    fn oracle_selects_its_top_rows_with_fetch_first() {
+        assert_eq!(
+            select_top_sql(Engine::Oracle, "HR", "EMPLOYEES").as_deref(),
+            Some(r#"SELECT * FROM "HR"."EMPLOYEES" FETCH FIRST 100 ROWS ONLY"#)
+        );
+    }
+
+    #[test]
     fn a_paged_preview_carries_its_offset_after_the_limit() {
         assert_eq!(
             preview_sql(

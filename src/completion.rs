@@ -25,17 +25,19 @@
 use std::{cell::RefCell, collections::HashMap, ops::Range, rc::Rc, sync::Arc};
 
 use gpui::{App, Result, Task, WeakEntity, Window};
-use gpui_component::input::{CompletionProvider, Rope, RopeExt};
+use gpui_component::input::{
+    CompletionProvider, DefinitionProvider, Rope, RopeExt, ShowDocumentHandler,
+};
 use lsp_types::{
     CompletionContext, CompletionItem, CompletionItemKind, CompletionResponse, CompletionTextEdit,
-    Documentation, MarkupContent, MarkupKind, TextEdit,
+    Documentation, LocationLink, MarkupContent, MarkupKind, ShowDocumentParams, TextEdit,
 };
 
 use crate::{
     Workspace,
     db::{
-        Builtin, BuiltinKind, Catalog, Engine, ForeignKey, Reference, RelationKind, Structure,
-        Syntax,
+        Builtin, BuiltinKind, Catalog, Engine, ForeignKey, Reference, Relation, RelationKind,
+        Schema, Structure, Syntax,
     },
     fuzzy::{Fuzzy, Query},
     mql::{self, Completing},
@@ -183,6 +185,30 @@ const KEYWORDS: &[&str] = &[
     "WHEN",
     "WHERE",
     "WITH",
+];
+
+/// Offer these in the query editor, but keep them out of `is_keyword`.
+/// A type such as `text` can also be a table name or alias.
+const DEFINITION_WORDS: &[&str] = &[
+    "ALTER",
+    "BIGINT",
+    "BOOLEAN",
+    "CHECK",
+    "COLUMN",
+    "CONSTRAINT",
+    "CREATE",
+    "DECIMAL",
+    "DEFAULT",
+    "FOREIGN KEY",
+    "INTEGER",
+    "NOT NULL",
+    "PRIMARY KEY",
+    "REFERENCES",
+    "SMALLINT",
+    "TABLE",
+    "TEXT",
+    "UNIQUE",
+    "VARCHAR",
 ];
 
 /// Keywords after which an identifier names a relation.
@@ -740,9 +766,15 @@ impl SchemaCompletions {
         // A keyword the dialect also has as a built-in (`NULL`, `COALESCE`) is
         // offered once, as the built-in, which knows how it is written.
         let builtins = self.engine.builtins();
+        let definitions = if scope.is_none() {
+            DEFINITION_WORDS
+        } else {
+            &[]
+        };
         candidates.extend(
             KEYWORDS
                 .iter()
+                .chain(definitions)
                 .filter(|keyword| {
                     !builtins
                         .iter()
@@ -1077,6 +1109,185 @@ impl CompletionProvider for FilterCompletions {
     ) -> Task<Result<CompletionResponse>> {
         let (items, wanted) = self.items(&text.to_string(), offset);
         self.schema.respond(text, items, wanted, cx)
+    }
+}
+
+/// Ctrl-click (Cmd-click on macOS) on a relation's name in a query buffer. It
+/// is the editor's own Go to Definition, which underlines the name while the
+/// modifier is held and takes the click, answered from the catalog the
+/// explorer lists with a link [`show_relation`] opens. Nothing here runs SQL
+/// or edits the buffer.
+///
+/// Reads the profile when asked rather than holding a snapshot, so an
+/// unqualified name resolves in the schema the session is in now.
+pub struct RelationLinks {
+    profile: String,
+    workspace: WeakEntity<Workspace>,
+}
+
+impl RelationLinks {
+    pub fn new(profile: String, workspace: WeakEntity<Workspace>) -> Self {
+        Self { profile, workspace }
+    }
+}
+
+impl DefinitionProvider for RelationLinks {
+    fn definitions(
+        &self,
+        text: &Rope,
+        offset: usize,
+        _: &mut Window,
+        cx: &mut App,
+    ) -> Task<Result<Vec<LocationLink>>> {
+        let link = self
+            .workspace
+            .upgrade()
+            .and_then(|workspace| relation_link(workspace.read(cx), &self.profile, text, offset));
+        Task::ready(Ok(link.into_iter().collect()))
+    }
+}
+
+fn relation_link(
+    workspace: &Workspace,
+    id: &str,
+    text: &Rope,
+    offset: usize,
+) -> Option<LocationLink> {
+    let profile = workspace.profile()?;
+    let (catalog, binding) = workspace.linked_catalog(id)?;
+    let buffer = text.to_string();
+    let (range, parts) = sql::name_at(profile.config.engine(), &buffer, offset)?;
+    let schema_in = match binding {
+        Some(binding) if profile.config.target().catalog_lists_databases() => {
+            Some(binding.database.clone())
+        }
+        Some(binding) => binding.schema.clone(),
+        None => profile.schema_in(),
+    };
+    let (schema, relation) = relation_named(catalog, &parts, schema_in.as_deref())?;
+    Some(LocationLink {
+        origin_selection_range: Some(lsp_types::Range {
+            start: text.offset_to_position(range.start),
+            end: text.offset_to_position(range.end),
+        }),
+        target_uri: relation_uri(range, &schema.name, &relation.name)?,
+        target_range: lsp_types::Range::default(),
+        target_selection_range: lsp_types::Range::default(),
+    })
+}
+
+/// Opens the relation a [`RelationLinks`] link names, as the explorer opens
+/// one, on `profile`.
+pub fn show_relation(
+    profile: String,
+    query: u64,
+    workspace: WeakEntity<Workspace>,
+) -> ShowDocumentHandler {
+    Rc::new(
+        move |params: &ShowDocumentParams, window: &mut Window, cx: &mut App| {
+            let Some((start, schema, name)) = relation_of(&params.uri) else {
+                return false;
+            };
+            let uri = params.uri.clone();
+            let (profile, workspace) = (profile.clone(), workspace.clone());
+            // The editor is mid-update here, and opening a tab reads it.
+            window.defer(cx, move |window, cx| {
+                workspace
+                    .update(cx, |workspace, cx| {
+                        // An edit may leave the editor's cached hover link in
+                        // place. Its full range and target must still agree.
+                        let current = workspace
+                            .profile()
+                            .and_then(|front| front.session.active_query_tab())
+                            .filter(|tab| tab.id == query)
+                            .and_then(|tab| {
+                                relation_link(
+                                    workspace,
+                                    &profile,
+                                    tab.editor.read(cx).text(),
+                                    start,
+                                )
+                            });
+                        if current.is_some_and(|link| link.target_uri == uri) {
+                            workspace
+                                .open_relation_named(&profile, query, &schema, &name, window, cx)
+                        }
+                    })
+                    .ok();
+            });
+            true
+        },
+    )
+}
+
+/// The scheme and path a [`RelationLinks`] link starts with. Names are hex so
+/// that any a server allows survives the URI's grammar.
+const RELATION_LINK: &str = "dbdelve:relation/";
+
+fn relation_uri(range: Range<usize>, schema: &str, name: &str) -> Option<lsp_types::Uri> {
+    let link = format!(
+        "{RELATION_LINK}{}/{}/{}/{}",
+        range.start,
+        range.end,
+        hex::encode(schema),
+        hex::encode(name)
+    );
+    link.parse().ok()
+}
+
+fn relation_of(uri: &lsp_types::Uri) -> Option<(usize, String, String)> {
+    let (start, rest) = uri.as_str().strip_prefix(RELATION_LINK)?.split_once('/')?;
+    let (_, names) = rest.split_once('/')?;
+    let (schema, name) = names.split_once('/')?;
+    let text = |encoded: &str| String::from_utf8(hex::decode(encoded).ok()?).ok();
+    Some((start.parse().ok()?, text(schema)?, text(name)?))
+}
+
+/// The relation a dotted name names, as the catalog lists it: `schema.name`,
+/// or a bare `name` wherever it is listed. A quoted part matches exactly and a
+/// bare one in any case, since an engine folds a bare name one way or the
+/// other. Where several match, the one in `schema_in`, the session's schema,
+/// and then the one spelled exactly; where that still leaves several, none,
+/// rather than a guess at which was meant.
+///
+/// ponytail: a name qualified by its database as well (`db.schema.name`)
+/// names nothing; the upgrade is matching its first part to
+/// [`Catalog::database`].
+fn relation_named<'a>(
+    catalog: &'a Catalog,
+    parts: &[sql::NamePart],
+    schema_in: Option<&str>,
+) -> Option<(&'a Schema, &'a Relation)> {
+    let matches = |part: &sql::NamePart, name: &str| match part.quoted {
+        true => part.value == name,
+        false => part.value.eq_ignore_ascii_case(name),
+    };
+    let (schema, name) = match parts {
+        [name] => (None, name),
+        [schema, name] => (Some(schema), name),
+        _ => return None,
+    };
+    let found = catalog
+        .schemas
+        .iter()
+        .filter(|listed| schema.is_none_or(|schema| matches(schema, &listed.name)))
+        .flat_map(|listed| {
+            listed
+                .relations
+                .iter()
+                .filter(|relation| matches(name, &relation.name))
+                .map(move |relation| (listed, relation))
+        })
+        .collect::<Vec<_>>();
+    let rank = |(listed, relation): &(&Schema, &Relation)| {
+        let exact = relation.name == name.value;
+        (Some(listed.name.as_str()) == schema_in, exact)
+    };
+    let best = found.iter().map(rank).max()?;
+    let mut top = found.into_iter().filter(|found| rank(found) == best);
+    match (top.next(), top.next()) {
+        (Some(only), None) => Some(only),
+        _ => None,
     }
 }
 
@@ -1784,6 +1995,24 @@ mod tests {
         assert!(
             !offered.iter().any(|label| label == "AND"),
             "a relation position offered a keyword: {offered:?}"
+        );
+    }
+
+    #[test]
+    fn definition_words_leave_relation_names_aliases_and_raw_filters_alone() {
+        assert!(
+            !labels("SELECT * FROM tab|")
+                .iter()
+                .any(|name| name == "TABLE")
+        );
+        assert_eq!(
+            labels("SELECT text.| FROM accounts text"),
+            labels("SELECT accounts.| FROM accounts")
+        );
+        assert!(
+            !filter_items(Engine::Postgres, "accounts", "tab|")
+                .iter()
+                .any(|(_, name)| name == "TABLE")
         );
     }
 
@@ -2845,5 +3074,60 @@ mod tests {
         let text = "id IN (SELECT id FROM cust";
         let (items, _) = bar.items(text, text.len());
         assert_eq!(items[0].1.written(Engine::Postgres), "customers");
+    }
+
+    /// The schema and relation [`relation_named`] finds for the name at `|`,
+    /// with `schema_in` the session's schema.
+    fn named(sql: &str, schema_in: Option<&str>) -> Option<(String, String)> {
+        let mut catalog = schemas();
+        catalog.schemas[0].relations.push(relation("Events"));
+        catalog.schemas[1].relations.push(relation("accounts"));
+        let offset = sql.find('|').expect("the test must mark the caret");
+        let sql = sql.replace('|', "");
+        let (_, parts) = sql::name_at(Engine::Postgres, &sql, offset)?;
+        let (schema, relation) = relation_named(&catalog, &parts, schema_in)?;
+        Some((schema.name.clone(), relation.name.clone()))
+    }
+
+    #[test]
+    fn a_name_in_a_statement_finds_the_one_relation_it_means() {
+        let found = |schema: &str, name: &str| Some((schema.to_string(), name.to_string()));
+        assert_eq!(
+            named("SELECT * FROM aud|it.events", None),
+            found("audit", "events")
+        );
+        assert_eq!(named("SELECT * FROM AUDIT.ORD|ERS", None), None);
+        assert_eq!(
+            named("SELECT * FROM ORD|ERS", None),
+            found("public", "orders")
+        );
+        assert_eq!(named("SELECT * FROM \"ORD|ERS\"", None), None);
+        // Listed in two schemas: the session's, and otherwise neither.
+        assert_eq!(named("SELECT * FROM acc|ounts", None), None);
+        assert_eq!(
+            named("SELECT * FROM acc|ounts", Some("audit")),
+            found("audit", "accounts")
+        );
+        // `Events` and `events` both match a bare name; the exact spelling wins.
+        assert_eq!(
+            named("SELECT * FROM even|ts", None),
+            found("audit", "events")
+        );
+        assert_eq!(
+            named("SELECT * FROM \"Even|ts\"", None),
+            found("public", "Events")
+        );
+        assert_eq!(named("SELECT * FROM missing.acc|ounts", None), None);
+    }
+
+    #[test]
+    fn a_relation_link_carries_any_name_back_whole() {
+        let uri = relation_uri(3..18, "my schema", "a/b.c\"d").expect("a link is a valid URI");
+        assert_eq!(
+            relation_of(&uri),
+            Some((3, "my schema".to_string(), "a/b.c\"d".to_string()))
+        );
+        let other = "https://example.com".parse().expect("a valid URI");
+        assert_eq!(relation_of(&other), None);
     }
 }

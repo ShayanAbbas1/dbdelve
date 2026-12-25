@@ -46,8 +46,14 @@ You can export query results to CSV and JSON. For SQL INSERT exports, prefer
 CSV or JSON when a value exceeds Oracle’s standard literal limit (4000 bytes
 of text or 2000 bytes of binary), or includes time zones or intervals. The
 exporter refuses those INSERTs and unsupported column types such as JSON,
-VECTOR and objects. Check empty LOBs before moving data. CSV and JSON
-exports use the values displayed in the grid, including any placeholders.
+VECTOR and objects. CSV and JSON exports use the values displayed in the
+grid, including any placeholders.
+
+**Empty LOBs can be lost on export.** The native driver reads CLOB, NCLOB
+and BLOB values as LONG text or bytes. A zero-length LOB can arrive as NULL,
+so the grid and SQL INSERT exports can show NULL for a non-null value.
+Check `DBMS_LOB.GETLENGTH(column_name)` in the source query before moving
+data. An empty LOB has length zero and a NULL LOB has NULL length.
 
 **Import Rows** accepts CSV, TSV, JSON or clipboard data for tables on a
 Read-write or Full profile. It uses a separate session and commits the whole

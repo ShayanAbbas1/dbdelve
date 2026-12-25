@@ -179,7 +179,7 @@ docker compose down -v && docker compose up -d --wait
 
 ## Before opening a PR
 
-CI runs these; run them locally first:
+Run these locally before opening a pull request:
 
 ```sh
 cargo fmt --check
@@ -187,9 +187,18 @@ cargo clippy --all-targets -- -D warnings
 cargo test -- --include-ignored   # needs the databases up, see above
 ```
 
-CI also lints and runs the unit tests on macOS and Windows, so keep the crate
-building on all three platforms — `cargo build` on the platform you have is
-usually enough to catch anything platform-specific.
+The **ci** workflow lists selected suites in the run summary. Each PR runs
+the checks for its changed files (`.github/ci/plan.py`). Full CI includes
+Linux, macOS, Windows, Db2, plugins and the vendored renderer tests.
+
+For drafts, CI can defer macOS, Windows and Db2 until the PR is marked
+**Ready for review**. A platform-only change still runs on its own runner.
+To request full coverage, add the `ci:full` label before pushing a commit,
+reopening the PR or marking it ready. The label alone does not start a run.
+To check a branch in this repository
+directly, choose **Actions → ci → Run workflow** and select the branch.
+Manual runs always use the full suite and test the branch tip. The PR
+workflow tests the merge with the base branch.
 
 ## Code conventions
 

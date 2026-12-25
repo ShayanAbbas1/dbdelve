@@ -95,7 +95,7 @@ services:
       APP_USER: dbdelve
       APP_USER_PASSWORD: dbdelve
     ports:
-      - "${DBDELVE_ORACLE_PORT:-51521}:1521"
+      - "127.0.0.1:${DBDELVE_ORACLE_PORT:-51521}:1521"
     volumes:
       - dbdelve-oracle-data:/opt/oracle/oradata
       - ./dev/oracle/init:/container-entrypoint-initdb.d:ro

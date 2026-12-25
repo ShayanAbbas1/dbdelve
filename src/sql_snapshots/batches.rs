@@ -377,6 +377,7 @@ fn expect_by_engine(engine: Engine, skip: bool) -> bool {
         | Engine::Oracle
         | Engine::Generic => !skip,
         Engine::Redis => false,
+        Engine::Databricks => !skip,
         _ => true,
     }
 }

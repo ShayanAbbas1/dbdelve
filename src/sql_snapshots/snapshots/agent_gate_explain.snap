@@ -57,6 +57,14 @@ source: src/sql_snapshots.rs
 [snowflake] Analyze of update => (none)
 [snowflake] Analyze of delete => (none)
 [snowflake] Analyze of writable cte => (none)
+[databricks] Plan of read => (none)
+[databricks] Plan of update => (none)
+[databricks] Plan of delete => (none)
+[databricks] Plan of writable cte => (none)
+[databricks] Analyze of read => (none)
+[databricks] Analyze of update => (none)
+[databricks] Analyze of delete => (none)
+[databricks] Analyze of writable cte => (none)
 [clickhouse] Plan of read: EXPLAIN SELECT a FROM t => |ro=run rw=run full=run|
 [clickhouse] Plan of update: EXPLAIN UPDATE t SET a = 1 WHERE id = 1 => |ro=run rw=run full=run|
 [clickhouse] Plan of delete: EXPLAIN DELETE FROM t WHERE id = 1 => |ro=run rw=run full=run|

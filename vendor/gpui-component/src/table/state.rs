@@ -9,7 +9,7 @@ use crate::{
     },
     h_flex,
     menu::{ContextMenuExt, PopupMenu},
-    scroll::{ScrollableMask, Scrollbar},
+    scroll::{ScrollableMask, Scrollbar, ScrollbarMode},
     v_flex,
 };
 use gpui::{
@@ -2540,7 +2540,17 @@ where
             )
     }
 
-    fn render_horizontal_scrollbar(&self, right_gutter: Pixels) -> impl IntoElement {
+    fn render_horizontal_scrollbar(
+        &self,
+        right_gutter: Pixels,
+        mode: ScrollbarMode,
+    ) -> impl IntoElement {
+        // dbdelve patch: a mouse without sideways scrolling needs to be able
+        // to wake the hidden bar from its gutter. Keep the OS's Always setting.
+        let mode = match mode {
+            ScrollbarMode::Scrolling => ScrollbarMode::Hover,
+            other => other,
+        };
         div()
             .absolute()
             .debug_selector(|| "table-scrollbar-horizontal".into())
@@ -2548,7 +2558,11 @@ where
             .right(right_gutter)
             .bottom_0()
             .h(Scrollbar::width())
-            .child(Scrollbar::horizontal(&self.horizontal_scroll_handle).viewport_from_layout())
+            .child(
+                Scrollbar::horizontal(&self.horizontal_scroll_handle)
+                    .mode(mode)
+                    .viewport_from_layout(),
+            )
     }
 }
 
@@ -2781,7 +2795,9 @@ where
             })
             .when(!window.is_inspector_picking(cx), |this| {
                 this.when(show_horizontal, |this| {
-                    this.child(self.render_horizontal_scrollbar(right_gutter))
+                    this.child(
+                        self.render_horizontal_scrollbar(right_gutter, cx.theme().scrollbar_mode),
+                    )
                 })
                 .when(reserve_right_gutter && rows_count > 0, |this| {
                     this.child(self.render_vertical_scrollbar(bottom_gutter))

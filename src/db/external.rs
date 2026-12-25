@@ -12,6 +12,7 @@ mod db2;
 pub(crate) mod echo;
 mod edit;
 mod host;
+mod oracle;
 #[cfg(test)]
 mod psqlodbc;
 mod rows;
@@ -341,10 +342,41 @@ impl Connection {
         cancel: &CancelToken,
         fetch: Fetch,
     ) -> Result<QueryResult, DbError> {
-        match plugin_writes(self.config.speaks, sql)? {
-            Some(statements) => self.write(statements, cancel),
-            None => self.query(sql, cancel, fetch),
+        if let Some(statements) = plugin_writes(self.config.speaks, sql)? {
+            return self.write(statements, cancel);
         }
+        let engine = self.config.speaks;
+        if self.config.plugin.id == "odbc"
+            && self
+                .opened
+                .dbms_name
+                .split_whitespace()
+                .next()
+                .is_some_and(|name| name.eq_ignore_ascii_case("Oracle"))
+            && let Some(catalog) = oracle::catalog(engine, sql)
+        {
+            let _session = self.host.session();
+            // A driver or account without dictionary access should still
+            // browse ordinary tables. A lost or cancelled run ends here.
+            let projection = match self.query_held(&catalog, cancel, Fetch::default()) {
+                Err(error) if self.is_lost() || cancel.is_asked() || error.message == CANCELLED => {
+                    return Err(error);
+                }
+                Err(_) => None,
+                Ok(columns) => oracle::project(engine, sql, &columns.rows)?,
+            };
+            if let Some(projected) = projection {
+                // Never infer an edit target from the original wildcard:
+                // projected spatial values are display text only.
+                let mut result = self.query_held(&projected, cancel, fetch)?;
+                result.read_only_reason = Some(
+                    "Oracle ODBC cannot return SDO_GEOMETRY values, so this preview is read-only."
+                        .into(),
+                );
+                return Ok(result);
+            }
+        }
+        self.query(sql, cancel, fetch)
     }
 
     /// Whether the plugin runs DBDelve's writes, all or none, through its
