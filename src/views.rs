@@ -37,7 +37,7 @@ use gpui_component::{
         self, Editor, EditorMode, EditorState, Input, InputModeKind, InputState, Rope, Textarea,
         TextareaState,
     },
-    menu::DropdownMenu,
+    menu::{DropdownMenu, PopupMenuItem},
     resizable::{ResizableState, h_resizable, resizable_panel, v_resizable},
     scroll::Scrollbar,
     spinner::Spinner,
@@ -49,11 +49,12 @@ use crate::{
     InsertForm, TabKey, Workspace,
     actions::{
         AcceptCompletion, AddFilter, CancelQuery, CommitTransaction, CopyCell, CopySelection,
-        CustomRowLimit, ExplainQuery, FormatQuery, ImportRows, ImportRowsFromClipboard,
-        LimitTarget, NewQuery, NewRow, NextPage, PreviousPage, RemoveFilter, RollbackTransaction,
-        RunQuery, SaveQuery, SetDefaultRowLimit, SetEditMode, SetFilterColumn, SetFilterOperator,
-        SetFilterRaw, SetQueryLimit, SetRowLimit, ToggleAutoCommit, ToggleComment,
-        ToggleFilterJoin, ToggleNextJoin, ToggleResults, ToggleRowPanel,
+        CustomRowLimit, ExplainQuery, FormatQuery, HidePane, ImportRows, ImportRowsFromClipboard,
+        LimitTarget, NewQuery, NewRow, NextPage, PreviousPage, QueryChoice, QueryMenu,
+        RemoveFilter, RollbackTransaction, RunQuery, SaveQuery, SetDefaultRowLimit, SetEditMode,
+        SetFilterColumn, SetFilterOperator, SetFilterRaw, SetRowLimit, SplitDown, SplitLeft,
+        SplitRight, SplitUp, ToggleAutoCommit, ToggleComment, ToggleFilterJoin, ToggleNextJoin,
+        ToggleResults, ToggleRowPanel, ToggleSplit,
     },
     db,
     db::{Engine, ExplainMode, RoutineKind, Target},
@@ -220,36 +221,160 @@ pub fn render_main_content(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
-    let body = match profile.session.active_object() {
-        Some(tab) => render_object(
-            tab,
-            profile,
-            // A diagram reads the connection's own database, so a tab of
-            // another one offers none.
-            profile.draws_diagrams() && tab.database.is_none(),
-            matches!(profile.state, ProfileState::Failed(_)),
-            row_panel,
-            profile
-                .session
-                .insert_form
-                .as_ref()
-                .filter(|form| form.tab == profile.session.active),
-            (tab.takes_imports(profile.config.target()) && profile.mode >= Mode::ReadWrite)
-                .then(|| chord_hint("import_rows_from_clipboard", keybindings)),
-            bottom_corners,
-            window,
-            cx,
-        ),
-        None => render_query_surface(
-            profile,
-            editor_font_size,
-            row_panel,
-            plan_copied,
-            custom_limit,
-            bottom_corners,
-            window,
-            cx,
-        ),
+    let session = &profile.session;
+    let mut surface = |tab: Tab, cx: &mut Context<Workspace>| {
+        // Only the focused tab owns the shared inspector inputs and
+        // commands. Its neighbour can still paint its own buffer and rows.
+        let row_panel = (tab == session.active).then_some(row_panel);
+        let object = match tab {
+            Tab::Object(id) => session.objects.iter().find(|object| object.id == id),
+            Tab::Query(_) => None,
+        };
+        match object {
+            Some(tab) => render_object(
+                tab,
+                profile,
+                // A diagram reads the connection's own database, so a tab of
+                // another one offers none.
+                profile.draws_diagrams() && tab.database.is_none(),
+                matches!(profile.state, ProfileState::Failed(_)),
+                row_panel,
+                profile
+                    .session
+                    .insert_form
+                    .as_ref()
+                    .filter(|form| form.tab == Tab::Object(tab.id)),
+                (tab.takes_imports(profile.config.target()) && profile.mode >= Mode::ReadWrite)
+                    .then(|| chord_hint("import_rows_from_clipboard", keybindings)),
+                bottom_corners,
+                window,
+                cx,
+            ),
+            None => render_query_surface(
+                profile,
+                match tab {
+                    Tab::Query(id) => session.query_tab(id),
+                    Tab::Object(_) => None,
+                },
+                editor_font_size,
+                row_panel,
+                plan_copied,
+                custom_limit,
+                bottom_corners,
+                window,
+                cx,
+            ),
+        }
+    };
+    let body = if let Some(split) = &session.split {
+        let t = *theme(cx);
+        let mut pane = |tab: Tab, other_focus: &gpui::FocusHandle| {
+            let active = tab == session.active;
+            let query = match tab {
+                Tab::Query(id) => session.query_tab(id),
+                Tab::Object(_) => None,
+            };
+            let (glyph, label) = pane_label(profile, tab);
+            let workspace = cx.entity();
+            let source = DragTab {
+                workspace: cx.entity_id(),
+                profile: profile.id.clone(),
+                tab,
+            };
+            let header = control_row()
+                .gap(px(layout::SPACE_SM))
+                .border_b_1()
+                .border_color(if active { t.accent.opaque() } else { t.border })
+                .when(active, |bar| bar.bg(t.accent.alpha(0.06)))
+                .text_color(if active { t.text } else { t.text_muted })
+                .text_size(px(layout::chrome(layout::TEXT_SM)))
+                .child(
+                    div()
+                        .id("pane-title")
+                        .debug_selector(move || format!("pane-title-{tab:?}"))
+                        .flex()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .items_center()
+                        .gap(px(layout::SPACE_SM))
+                        .cursor(gpui::CursorStyle::OpenHand)
+                        .child(
+                            icon(glyph)
+                                .size(px(layout::chrome(layout::ICON_SIZE)))
+                                .text_color(if active { t.accent } else { t.text_muted }),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(label.clone()),
+                        )
+                        .on_drag(source, move |source, grab, _, cx| {
+                            workspace.update(cx, |w, cx| {
+                                w.drag_label(source, grab, label.clone().into(), cx)
+                            })
+                        }),
+                )
+                .children(query.map(|query| {
+                    query_actions(query, profile.config.engine(), custom_limit, true, cx)
+                }));
+            let body = surface(tab, cx);
+            let body = if !active && query.is_none() {
+                inactive_preview(body, tab, cx)
+            } else {
+                body
+            };
+            let content = div()
+                .id(SharedString::from(tab.scroll_scope(&profile.id)))
+                .relative()
+                .size_full()
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .child(header)
+                .child(div().flex_1().min_h_0().child(body))
+                // The editor must receive the original press to place its
+                // caret. Activate before dispatch, unless a Row save holds us.
+                .when(!active, |pane| {
+                    pane.track_focus(other_focus)
+                        .debug_selector(|| "focus-other-pane".into())
+                        .capture_any_mouse_down(cx.listener(move |workspace, _, window, cx| {
+                            workspace.activate_tab(tab, window, cx);
+                            if workspace
+                                .profile()
+                                .is_none_or(|profile| profile.session.active != tab)
+                            {
+                                cx.stop_propagation();
+                            }
+                        }))
+                });
+            content
+                .children(pane_target(profile, tab, strip, cx))
+                .into_any_element()
+        };
+        let (layout, width, height) = render_split(split, &mut pane);
+        // Keep Run reachable even when the layout outgrows the window.
+        div()
+            .id(SharedString::from(format!("panes-{}", profile.id)))
+            .size_full()
+            .overflow_scroll()
+            .child(
+                div()
+                    .size_full()
+                    .min_w(px(width))
+                    .min_h(px(height))
+                    .child(layout),
+            )
+            .into_any_element()
+    } else {
+        div()
+            .relative()
+            .size_full()
+            .child(surface(session.active, cx))
+            .children(pane_target(profile, session.active, strip, cx))
+            .into_any_element()
     };
 
     div()
@@ -265,10 +390,191 @@ pub fn render_main_content(
             color_titlebar,
             zoom,
             strip,
+            keybindings,
             cx,
         ))
         .child(div().flex_1().min_h_0().child(body))
         .into_any_element()
+}
+
+/// Only mounted while a tab is in hand. Cover grids as well as editors so
+/// their own hitboxes cannot swallow the drop. Paint and drop use the same
+/// measured bounds, including after resizing a nested group.
+fn pane_target(
+    profile: &Profile,
+    tab: Tab,
+    strip: &TabStrip,
+    cx: &mut Context<Workspace>,
+) -> Option<impl IntoElement + use<>> {
+    let (source, label) = strip.source.as_ref()?;
+    if !cx.has_active_drag()
+        || label.upgrade().is_none()
+        || source.tab == tab
+        || source.profile != profile.id
+    {
+        return None;
+    }
+    let bounds = Rc::new(Cell::new(gpui::Bounds::default()));
+    let measured = bounds.clone();
+    let accent = theme(cx).accent;
+    Some(
+        div()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .debug_selector(move || format!("pane-target-{tab:?}"))
+            .child(
+                gpui::canvas(
+                    move |area, _, _| measured.set(area),
+                    move |area, _, window, _| {
+                        let pointer = window.mouse_position();
+                        if area.contains(&pointer) {
+                            let (_, preview) = crate::tab_drag::landing(area, pointer);
+                            window.paint_quad(
+                                gpui::fill(preview.inset(px(2.)), Hsla::from(accent.alpha(0.18)))
+                                    .corner_radii(px(layout::RADIUS_CONTROL))
+                                    .border_widths(px(1.))
+                                    .border_color(accent.alpha(0.75)),
+                            );
+                        }
+                    },
+                )
+                .size_full(),
+            )
+            .on_drop(cx.listener(move |w, drag: &DragTab, window, cx| {
+                let (side, _) = crate::tab_drag::landing(bounds.get(), window.mouse_position());
+                w.drop_pane(drag, tab, side, window, cx);
+            })),
+    )
+}
+
+/// A divider must leave room for every pane below it on its own axis.
+fn render_split(
+    node: &crate::session::TabSplit,
+    pane: &mut impl FnMut(Tab, &gpui::FocusHandle) -> AnyElement,
+) -> (AnyElement, f32, f32) {
+    use crate::session::TabSplit;
+    match node {
+        TabSplit::Pane { tab, focus, .. } => (
+            pane(*tab, focus),
+            180.,
+            layout::EDITOR_MIN_HEIGHT
+                + layout::RESULTS_MIN_HEIGHT
+                + 2. * layout::chrome(layout::TAB_HEIGHT),
+        ),
+        TabSplit::Pair {
+            axis,
+            size,
+            children,
+        } => {
+            let (a, aw, ah) = render_split(&children[0], pane);
+            let (b, bw, bh) = render_split(&children[1], pane);
+            let id = SharedString::from(format!("divider-{:?}", size.entity_id()));
+            let (group, first, second, width, height) = match axis {
+                gpui::Axis::Horizontal => (h_resizable(id), aw, bw, aw + bw, ah.max(bh)),
+                gpui::Axis::Vertical => (v_resizable(id), ah, bh, aw.max(bw), ah + bh),
+            };
+            let element = group
+                .with_state(size)
+                .child(
+                    resizable_panel()
+                        .size_range(px(first)..gpui::Pixels::MAX)
+                        .child(a),
+                )
+                .child(
+                    resizable_panel()
+                        .size_range(px(second)..gpui::Pixels::MAX)
+                        .child(b),
+                )
+                .into_any_element();
+            (element, width, height)
+        }
+    }
+}
+
+fn scratch_label(position: usize) -> String {
+    match position {
+        0 => "New Query".to_string(),
+        _ => format!("New Query {}", position + 1),
+    }
+}
+
+/// Grids can have a live edit under the pointer. The first press
+/// selects the pane without changing a cell or firing a grid command.
+fn inactive_preview(body: AnyElement, tab: Tab, cx: &mut Context<Workspace>) -> AnyElement {
+    div()
+        .relative()
+        .size_full()
+        .child(body)
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .occlude()
+                .debug_selector(|| "split-preview".into())
+                .cursor_pointer()
+                // Occlusion hides the parent hitbox from capture too.
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |workspace, _, window, cx| {
+                        workspace.activate_tab(tab, window, cx);
+                        cx.stop_propagation();
+                    }),
+                ),
+        )
+        .into_any_element()
+}
+
+fn object_glyph(object: &ObjectTab) -> &'static str {
+    match object.body {
+        ObjectBody::Structure { .. } => icon::STRUCTURE,
+        ObjectBody::Diagram { .. } => icon::DIAGRAM,
+        ObjectBody::Users { .. } => icon::USERS,
+        _ => object.kind.map_or(icon::TABLE, object_icon),
+    }
+}
+
+fn pane_label(profile: &Profile, tab: Tab) -> (&'static str, String) {
+    let session = &profile.session;
+    let (glyph, mut label) = match tab {
+        Tab::Object(id) => session
+            .objects
+            .iter()
+            .find(|object| object.id == id)
+            .map(|object| (object_glyph(object), object.label().to_owned())),
+        Tab::Query(id) => session.query_tab(id).map(|query| match &query.file {
+            Some(file) => (
+                saved_query_icon(profile.config.engine().syntax()),
+                crate::explorer::file_label(
+                    &file.path,
+                    session
+                        .queries
+                        .iter()
+                        .filter_map(|q| q.file.as_ref())
+                        .map(|file| file.path.as_path()),
+                ),
+            ),
+            None => (
+                icon::SCRATCH_QUERY,
+                scratch_label(
+                    session
+                        .queries
+                        .iter()
+                        .take_while(|q| q.id != id)
+                        .filter(|q| q.file.is_none())
+                        .count(),
+                ),
+            ),
+        }),
+    }
+    .unwrap_or_default();
+    if let Some(context) = chip_context(profile, tab, false) {
+        label.push_str(" · ");
+        label.push_str(&context);
+    }
+    (glyph, label)
 }
 
 fn completion_target(editor: &Entity<EditorState>) -> Div {
@@ -397,15 +703,16 @@ fn render_editor_surface(
 #[allow(clippy::too_many_arguments)]
 fn render_query_surface(
     profile: &Profile,
+    tab: Option<&QueryTab>,
     editor_font_size: f32,
-    row_panel: &RowPanel,
+    row_panel: Option<&RowPanel>,
     plan_copied: bool,
     custom_limit: Option<&(LimitTarget, Entity<InputState>)>,
     bottom_corners: gpui::Corners<gpui::Pixels>,
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
-    let Some(tab) = profile.session.active_query_tab() else {
+    let Some(tab) = tab else {
         let t = *theme(cx);
         return div()
             .size_full()
@@ -482,8 +789,41 @@ fn render_query_surface(
         tab.file
             .as_ref()
             .and_then(|file| render_file_banner(tab.id, file, cx)),
-        render_query_toolbar(&profile.session, profile.config.target(), custom_limit, cx),
-        bottom,
+        if row_panel.is_some() {
+            render_query_toolbar(&profile.session, profile.config.target(), custom_limit, cx)
+        } else {
+            let label = match shown_state {
+                _ if tab.results_hidden => "Results hidden".to_string(),
+                _ if tab.messages_shown() => "Messages".to_string(),
+                QueryState::Complete { rows, .. } => format!(
+                    "{} {}",
+                    group_thousands(*rows as u64),
+                    if *rows == 1 { "row" } else { "rows" }
+                ),
+                QueryState::Running { .. } => "Running…".to_string(),
+                QueryState::Failed(_) => "Query failed".to_string(),
+                QueryState::Explained { .. } => "Plan".to_string(),
+                QueryState::Idle => "Results".to_string(),
+            };
+            let t = *theme(cx);
+            control_row()
+                .border_t_1()
+                .border_color(t.border)
+                .text_size(px(layout::chrome(layout::TEXT_SM)))
+                .text_color(t.text_muted)
+                .child(
+                    icon(icon::RESULTS)
+                        .size(px(layout::chrome(layout::ICON_SIZE)))
+                        .text_color(t.text_muted),
+                )
+                .child(label)
+                .into_any_element()
+        },
+        if row_panel.is_some() {
+            bottom
+        } else {
+            bottom.map(|body| inactive_preview(body, Tab::Query(tab.id), cx))
+        },
         cx,
     )
 }
@@ -1064,7 +1404,7 @@ fn render_object(
     profile: &Profile,
     draws_diagrams: bool,
     disconnected: bool,
-    row_panel: &RowPanel,
+    row_panel: Option<&RowPanel>,
     form: Option<&InsertForm>,
     import_invite: Option<String>,
     bottom_corners: gpui::Corners<gpui::Pixels>,
@@ -1157,19 +1497,23 @@ fn render_object(
     let key_tree_controls = engine
         .groups_keys_as_tree()
         .then_some((key_tree.enabled, key_delimiter_input.as_ref()));
-    let controls = div()
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .gap(px(layout::SPACE_SM))
-        .children(result_view_tabs(&profile.session, cx))
-        .child(relation_controls(
-            false,
-            takes_inserts,
-            key_tree_controls,
-            cx,
-        ))
-        .into_any_element();
+    let controls = if row_panel.is_none() {
+        div().into_any_element()
+    } else {
+        div()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap(px(layout::SPACE_SM))
+            .children(result_view_tabs(&profile.session, cx))
+            .child(relation_controls(
+                false,
+                takes_inserts,
+                key_tree_controls,
+                cx,
+            ))
+            .into_any_element()
+    };
     div()
         .size_full()
         .flex()
@@ -1829,7 +2173,7 @@ fn render_results(
     folded: bool,
     editing: bool,
     split: &Entity<ResizableState>,
-    row_panel: &RowPanel,
+    row_panel: Option<&RowPanel>,
     form: Option<&InsertForm>,
     // The chord that pastes, when an empty table should say rows can be
     // brought in: one that takes imports, in a mode that writes them.
@@ -1842,7 +2186,11 @@ fn render_results(
 ) -> AnyElement {
     let t = *theme(cx);
     let grid = results.read(cx).delegate();
-    let shown = session.shown_view(cx);
+    let shown = if row_panel.is_some() {
+        session.shown_view(cx)
+    } else {
+        ResultView::Table
+    };
     // The switch between the views sits on the bar above (`result_view_tabs`).
     let (json, map) = match shown {
         ResultView::Json if let Some(json) = session.json_results() => {
@@ -2364,7 +2712,7 @@ fn render_result_body(
     folded: bool,
     editing: bool,
     split: &Entity<ResizableState>,
-    row_panel: &RowPanel,
+    row_panel: Option<&RowPanel>,
     form: Option<&InsertForm>,
     import_invite: Option<String>,
     key_tree: Option<(u64, &crate::key_tree::KeyTreeState, &gpui::FocusHandle)>,
@@ -2701,7 +3049,8 @@ fn render_result_body(
     let panel = match form {
         _ if query_tab.is_some_and(QueryTab::messages_shown) => None,
         Some(form) => Some((render_new_row_panel(engine, form, scope, cx), false)),
-        None => render_row_inspector(results, folded, edit, row_panel, scope, cx)
+        None => row_panel
+            .and_then(|panel| render_row_inspector(results, folded, edit, panel, scope, cx))
             .map(|panel| (panel, folded)),
     };
     let body = div().size_full().flex().min_h_0();
@@ -3788,13 +4137,16 @@ pub(crate) fn row_limit_menu(
     let label = limit.map_or_else(|| "No limit".to_string(), rows_label);
     let pick = move |rows: Option<usize>| -> Box<dyn gpui::Action> {
         match target {
-            LimitTarget::Query(_) => Box::new(SetQueryLimit { rows }),
+            LimitTarget::Query(editor) => Box::new(QueryMenu {
+                editor,
+                choice: QueryChoice::Limit(rows),
+            }),
             LimitTarget::Relation(_) => Box::new(SetRowLimit { rows }),
             LimitTarget::Default => Box::new(SetDefaultRowLimit { rows }),
         }
     };
     let id = match target {
-        LimitTarget::Query(id) => gpui::ElementId::from(("query-limit", id)),
+        LimitTarget::Query(id) => gpui::ElementId::from(("query-limit", id.as_u64())),
         LimitTarget::Relation(id) => ("relation-limit", id).into(),
         LimitTarget::Default => "default-limit".into(),
     };
@@ -4420,6 +4772,7 @@ pub(crate) fn render_transaction(
 /// tab drawn as one more pill would read as one more toggle. The tab in front
 /// is its name at full ink over a rail on the strip's hairline; the rest are
 /// muted names that show a faint rail under the pointer.
+#[allow(clippy::too_many_arguments)]
 fn render_tab_strip(
     front: &Profile,
     profiles: &[Profile],
@@ -4427,6 +4780,7 @@ fn render_tab_strip(
     color_titlebar: bool,
     (chrome_zoom, editor_zoom, grid_zoom): (u32, u32, u32),
     strip: &TabStrip,
+    keybindings: &HashMap<String, String>,
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
     let t = *theme(cx);
@@ -4588,6 +4942,7 @@ fn render_tab_strip(
     // where it sits for the drag that may start from it. The others slide by
     // however far the drag has made room.
     let drag_layout = strip.drag.as_ref().map(|drag| (drag, drag.layout()));
+    let owner = cx.entity();
     let draggable = |chip: Stateful<Div>, key: TabKey| {
         let target = drag_layout.as_ref().and_then(|(drag, layout)| {
             let at = drag.slots.iter().position(|slot| slot.key == key)?;
@@ -4604,7 +4959,15 @@ fn render_tab_strip(
             Some((offset, false)) => strip.shift.glide(&key, offset),
             None => strip.shift.glide(&key, 0.),
         };
-        let begin = workspace.clone();
+        let begin = owner.clone();
+        let Some(tab) = session.tab_of(&key) else {
+            return chip;
+        };
+        let source = DragTab {
+            workspace: owner.entity_id(),
+            profile: front.id.clone(),
+            tab,
+        };
         let (begin_key, bounds_key) = (key.clone(), key);
         let bounds = strip.bounds.clone();
         chip.relative()
@@ -4614,12 +4977,16 @@ fn render_tab_strip(
             .when(held, |chip| {
                 chip.bg(t.overlay).rounded(px(layout::RADIUS_CONTROL))
             })
-            .on_drag(DragTab, move |_, _, window, cx| {
+            .on_drag(source, move |source, grab, window, cx| {
                 let pointer = f32::from(window.mouse_position().x);
-                _ = begin.update(cx, |workspace, cx| {
+                begin.update(cx, |workspace, cx| {
+                    let label = workspace
+                        .profile()
+                        .map(|p| pane_label(p, tab).1)
+                        .unwrap_or_default();
                     workspace.begin_tab_drag(begin_key.clone(), pointer, cx);
-                });
-                cx.new(|_| gpui::Empty)
+                    workspace.drag_label(source, grab, label.into(), cx)
+                })
             })
             .on_prepaint(move |chip, _, _| {
                 let mut bounds = bounds.borrow_mut();
@@ -4671,10 +5038,7 @@ fn render_tab_strip(
                 let group = format!("unsaved-query-tab-{pid}-{id}");
                 let open_workspace = workspace.clone();
                 let close_workspace = workspace.clone();
-                let label = match position {
-                    0 => "New Query".to_string(),
-                    _ => format!("New Query {}", position + 1),
-                };
+                let label = scratch_label(position);
                 let active = active_is(this);
                 chip(active, &group)
                     .id(SharedString::from(format!("unsaved-query-tab-{pid}-{id}")))
@@ -4823,15 +5187,7 @@ fn render_tab_strip(
                     move || name
                 })
                 .child(rail_of(this, &group))
-                .child(icon_of(
-                    this,
-                    match object.body {
-                        ObjectBody::Structure { .. } => icon::STRUCTURE,
-                        ObjectBody::Diagram { .. } => icon::DIAGRAM,
-                        ObjectBody::Users { .. } => icon::USERS,
-                        _ => object.kind.map_or(icon::TABLE, object_icon),
-                    },
-                ))
+                .child(icon_of(this, object_glyph(object)))
                 .child(name_label(object.label().to_string()))
                 // One relation can have as many tabs as it has filters (spec §6.3),
                 // so a strip that labelled them all `customers` would cost a click
@@ -4947,9 +5303,13 @@ fn render_tab_strip(
                 .on_drag_move::<DragTab>({
                     let workspace = workspace.clone();
                     move |event, _, cx| {
+                        if !event.bounds.contains(&event.event.position) {
+                            _ = workspace.update(cx, |w, cx| w.move_tab_drag(None, cx));
+                            return;
+                        }
                         let pointer = f32::from(event.event.position.x);
                         _ = workspace.update(cx, |workspace, cx| {
-                            workspace.move_tab_drag(pointer, cx);
+                            workspace.move_tab_drag(Some(pointer), cx);
                         });
                     }
                 })
@@ -4962,7 +5322,7 @@ fn render_tab_strip(
                 .on_mouse_up_out(gpui::MouseButton::Left, {
                     let workspace = workspace.clone();
                     move |_, _, cx| {
-                        _ = workspace.update(cx, |workspace, cx| workspace.end_tab_drag(cx));
+                        _ = workspace.update(cx, |workspace, cx| workspace.cancel_tab_drag(cx));
                     }
                 })
                 .children(tabs),
@@ -4986,6 +5346,78 @@ fn render_tab_strip(
                 }),
             ),
         )
+        .children(session.is_open(session.active).then(|| {
+            let hint = |title: &str, action| {
+                let chord = chord_hint(action, keybindings);
+                if chord.is_empty() {
+                    title.to_owned()
+                } else {
+                    format!("{title}  {chord}")
+                }
+            };
+            let items = [
+                ("Split Right", "split_right", "split-right"),
+                ("Split Left", "split_left", "split-left"),
+                ("Split Up", "split_up", "split-up"),
+                ("Split Down", "split_down", "split-down"),
+            ]
+            .map(|(label, key, id)| (label, chord_hint(key, keybindings), id));
+            let split = session.split.is_some();
+            div()
+                .flex()
+                .flex_shrink_0()
+                .child(
+                    icon_button("split-menu", icon::SPLIT, Tone::Quiet, Control::Compact, t)
+                        .debug_selector(|| "split-menu".into())
+                        .tooltip("Split pane")
+                        .dropdown_menu(move |menu, _, _| {
+                            let mut menu = menu.min_w(px(layout::chrome(210.))).scrollable(false);
+                            let actions: [Box<dyn gpui::Action>; 4] = [
+                                Box::new(SplitRight),
+                                Box::new(SplitLeft),
+                                Box::new(SplitUp),
+                                Box::new(SplitDown),
+                            ];
+                            for ((label, chord, id), action) in
+                                items.clone().into_iter().zip(actions)
+                            {
+                                menu = menu.item(
+                                    PopupMenuItem::element(move |_, _| {
+                                        div()
+                                            .debug_selector(move || id.into())
+                                            .flex()
+                                            .flex_1()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(layout::SPACE_MD))
+                                            .child(label)
+                                            .child(
+                                                div().text_color(t.text_muted).child(chord.clone()),
+                                            )
+                                    })
+                                    .action(action),
+                                );
+                            }
+                            if split {
+                                menu.separator().menu("Hide Pane", Box::new(HidePane))
+                            } else {
+                                menu
+                            }
+                        }),
+                )
+                .children(session.split.is_some().then(|| {
+                    icon_button(
+                        "toggle-split",
+                        icon::MAXIMIZE,
+                        Tone::Quiet,
+                        Control::Compact,
+                        t,
+                    )
+                    .debug_selector(|| "toggle-split".into())
+                    .tooltip(hint("Exit split screen", "toggle_split"))
+                    .on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleSplit), cx))
+                }))
+        }))
         .children((!zoom.is_empty()).then(|| {
             div()
                 .flex_shrink_0()
@@ -5007,9 +5439,7 @@ fn render_query_toolbar(
     custom_limit: Option<&(LimitTarget, Entity<InputState>)>,
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
-    let engine = target.engine;
     let t = *theme(cx);
-    let workspace = cx.entity().downgrade();
     // Drawn only once there is a plan to turn to. Before that the pair would be
     // a control with one working half, which is the same as no control at all.
     // Nor while the pane it flips is hidden.
@@ -5063,11 +5493,10 @@ fn render_query_toolbar(
         .on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleResults), cx))
     });
 
-    let save_workspace = workspace.clone();
-    let run_workspace = workspace.clone();
-
     control_row()
         .gap(px(layout::SPACE_SM))
+        .id("query-toolbar")
+        .overflow_x_scroll()
         // Between the buffer and this bar; the split's handle is under it.
         .border_t_1()
         .border_color(t.border)
@@ -5077,22 +5506,64 @@ fn render_query_toolbar(
         .children(result_view_tabs(session, cx))
         .child(div().flex_1())
         .children(new_row)
-        .children(session.active_query_tab().map(|_| {
+        .children(
+            session
+                .active_query_tab()
+                .filter(|_| session.split.is_none())
+                .map(|tab| query_actions(tab, target.engine, custom_limit, false, cx)),
+        )
+        .into_any_element()
+}
+
+/// In a split these sit above the buffer so Run stays in the same place
+/// when results open, close or grow in either pane.
+fn query_actions(
+    tab: &QueryTab,
+    engine: Engine,
+    custom_limit: Option<&(LimitTarget, Entity<InputState>)>,
+    split: bool,
+    cx: &mut Context<Workspace>,
+) -> impl IntoElement {
+    let t = *theme(cx);
+    let target = LimitTarget::Query(tab.editor.entity_id());
+    let editing = custom_limit
+        .filter(|(editing, _)| *editing == target)
+        .map(|(_, input)| input);
+    let editor = tab.editor.entity_id();
+    // Tab ids repeat across connections. Never run a different buffer
+    // if the target changed between pointer down and release.
+    let owns_buffer = move |workspace: &Workspace| workspace.owns_query_editor(editor);
+    let run = if split {
+        icon_label_button(
+            "run-query",
+            icon::RUN,
+            "Run",
+            Tone::Primary,
+            Control::Compact,
+            t,
+        )
+        .disabled(matches!(tab.query, QueryState::Running { .. }))
+    } else {
+        icon_button("run-query", icon::RUN, Tone::Primary, Control::Compact, t)
+    };
+    let id = tab.id;
+    let tools = div()
+        .id("query-tools")
+        .min_w_0()
+        .overflow_x_scroll()
+        .flex()
+        .items_center()
+        .gap(px(layout::SPACE_SM))
+        .child(
             icon_button("save-query", icon::SAVE, Tone::Quiet, Control::Compact, t)
                 .tooltip_with_action("Save", &SaveQuery, None)
-                .on_click(move |_, window, cx| {
-                    _ = save_workspace.update(cx, |workspace, cx| {
+                .on_click(cx.listener(move |workspace, _, window, cx| {
+                    if owns_buffer(workspace) {
                         workspace.save_query(&SaveQuery, window, cx);
-                    });
-                })
-        }))
-        .children(session.active_query_tab().map(|tab| {
-            let target = LimitTarget::Query(tab.id);
-            let editing = custom_limit
-                .filter(|(editing, _)| *editing == target)
-                .map(|(_, input)| input);
-            row_limit_menu(target, tab.row_limit, editing, t)
-        }))
+                    }
+                })),
+        )
+        .child(row_limit_menu(target, tab.row_limit, editing, t))
         // Beside Run, because it asks about the same statement Run would run.
         // A menu rather than a button: the two modes differ by whether the
         // statement is executed, and a single button would have to pick one of
@@ -5126,25 +5597,32 @@ fn render_query_toolbar(
                             .fold(menu, |menu, mode| {
                                 menu.menu(
                                     format!("{} — {}", mode.label(), mode.caption()),
-                                    Box::new(ExplainQuery { mode }),
+                                    Box::new(QueryMenu {
+                                        editor,
+                                        choice: QueryChoice::Explain(mode),
+                                    }),
                                 )
                             })
                     })
                 }),
+        );
+    div()
+        .flex()
+        .min_w_0()
+        .items_center()
+        .gap(px(layout::SPACE_SM))
+        .child(tools)
+        .child(
+            div().flex_shrink_0().child(
+                run.debug_selector(move || format!("run-query-{id}"))
+                    .tooltip_with_action("Run", &RunQuery, None)
+                    .on_click(cx.listener(move |workspace, _, window, cx| {
+                        if owns_buffer(workspace) {
+                            workspace.run_query(&RunQuery, window, cx);
+                        }
+                    })),
+            ),
         )
-        .child({
-            // Filled where its neighbours are ghosts: running the buffer is
-            // what the surface is for, and the fill is the only hierarchy
-            // available without spending a colour on it.
-            icon_button("run-query", icon::RUN, Tone::Primary, Control::Compact, t)
-                .tooltip_with_action("Run", &RunQuery, None)
-                .on_click(move |_, window, cx| {
-                    _ = run_workspace.update(cx, |workspace, cx| {
-                        workspace.run_query(&RunQuery, window, cx);
-                    });
-                })
-        })
-        .into_any_element()
 }
 
 /// A relation's two views, each a tab of its own, and its New row: on the right

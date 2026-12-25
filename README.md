@@ -149,6 +149,11 @@ InterSystems IRIS, Microsoft Access and more. See
 
   ![Completing accounts. to its columns in a join](assets/screenshots/completion.png)
 
+- **Split screen.** Drag a tab to a pane edge or use the split menu to compare
+  results, with **Run** always visible in each query pane.
+
+  ![Four SQLite queries with their results in a grid](assets/screenshots/split-screen.png)
+
 - **Keyboard-first.** One palette for commands, tables, saved queries, history
   and connections, and every shortcut rebindable.
 

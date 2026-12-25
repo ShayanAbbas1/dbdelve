@@ -1828,6 +1828,437 @@ fn a_note_about_one_tab_shows_only_while_that_tab_is_in_front(cx: &mut TestAppCo
 }
 
 #[gpui::test]
+fn split_screen_keeps_both_buffers_and_runs_only_the_focused_one(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_input("select 1");
+        cx.simulate_keystrokes("secondary-k s");
+        settle(cx);
+        assert!(editor_has_keyboard(&workspace, cx));
+        assert_eq!(buffer(&workspace, cx), "");
+        cx.simulate_input("select 2");
+        let left = cx.debug_bounds("focus-other-pane").unwrap();
+        click_selector(cx, "focus-other-pane");
+        let right = cx.debug_bounds("focus-other-pane").unwrap();
+        assert!(left.center().x < right.center().x);
+        assert!(editor_has_keyboard(&workspace, cx));
+        assert_eq!(buffer(&workspace, cx), "select 1");
+        cx.simulate_keystrokes("secondary-enter");
+        cx.run_until_parked();
+        query_tab(&workspace, cx, |tab, _, _| {
+            assert!(matches!(tab.query, QueryState::Complete { rows: 1, .. }));
+        });
+
+        click_selector(cx, "split-preview");
+        assert_eq!(buffer(&workspace, cx), "select 2");
+        query_tab(&workspace, cx, |tab, _, _| {
+            assert!(matches!(tab.query, QueryState::Idle))
+        });
+        // GPUI dispatches focus-in only in an active window. Keyboard
+        // traversal can reach the other grid without a pointer click.
+        cx.update(|window, _| window.activate_window());
+        settle(cx);
+        cx.update(|window, cx| {
+            assert!(window.is_window_active());
+            let session = &workspace.read(cx).profile().unwrap().session;
+            session
+                .results(
+                    session
+                        .split
+                        .as_ref()
+                        .unwrap()
+                        .sibling(session.active)
+                        .unwrap(),
+                )
+                .unwrap()
+                .focus_handle(cx)
+                .focus(window, cx);
+        });
+        settle(cx);
+        assert_eq!(buffer(&workspace, cx), "select 1");
+        assert!(grid_has_keyboard(&workspace, cx));
+        click_selector(cx, "toggle-split");
+        assert!(cx.debug_bounds("focus-other-pane").is_none());
+        assert!(editor_has_keyboard(&workspace, cx));
+        workspace.read_with(cx, |w, _| assert_eq!(w.strip_chips().len(), 2));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn split_screen_run_buttons_target_their_own_buffer_on_the_first_click(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_resize(gpui::size(gpui::px(1280.), gpui::px(850.)));
+        let run = |cx: &mut VisualTestContext| -> &'static str {
+            query_tab(&workspace, cx, |tab, _, _| {
+                format!("run-query-{}", tab.id).leak()
+            })
+        };
+        cx.simulate_input("select 1");
+        let first = run(cx);
+        click_selector(cx, "split-menu");
+        click_selector(cx, "split-right");
+        cx.simulate_input("select 2 union all select 3");
+        let second = run(cx);
+        let left = cx.debug_bounds(first).unwrap().center();
+        let right = cx.debug_bounds(second).unwrap().center();
+        assert!(left.x < right.x);
+        for (at, count) in [(left, 1), (right, 2), (left, 1)] {
+            cx.simulate_click(at, gpui::Modifiers::default());
+            settle(cx);
+            query_tab(&workspace, cx, |tab, _, _| {
+                assert!(matches!(tab.query, QueryState::Complete { rows, .. } if rows == count));
+            });
+            assert_eq!(cx.debug_bounds(first).unwrap().center(), left);
+            assert_eq!(cx.debug_bounds(second).unwrap().center(), right);
+        }
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn split_screen_four_panes_run_resize_and_hide_independently(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_resize(gpui::size(gpui::px(1440.), gpui::px(980.)));
+        let fill = |cx: &mut VisualTestContext, count: usize| -> &'static str {
+            cx.simulate_input(&vec!["select 1"; count].join(" union all "));
+            query_tab(&workspace, cx, |tab, _, _| {
+                format!("run-query-{}", tab.id).leak()
+            })
+        };
+        let a = fill(cx, 1);
+        cx.simulate_keystrokes("secondary-k right");
+        settle(cx);
+        let b = fill(cx, 2);
+        click_selector(cx, "split-menu");
+        click_selector(cx, "split-down");
+        let c = fill(cx, 3);
+        click_selector(cx, a);
+        cx.simulate_keystrokes("secondary-k down");
+        settle(cx);
+        let d = fill(cx, 4);
+        let [tl, tr, br, bl] = [a, b, c, d].map(|id| cx.debug_bounds(id).unwrap().center());
+        assert!(tl.x < tr.x && tl.y < bl.y);
+        assert_eq!((tl.x, tr.x, tl.y, bl.y), (bl.x, br.x, tr.y, br.y));
+        for (at, count) in [(tr, 2), (bl, 4), (br, 3), (tl, 1)] {
+            cx.simulate_click(at, gpui::Modifiers::default());
+            settle(cx);
+            query_tab(&workspace, cx, |tab, _, _| {
+                assert!(matches!(tab.query, QueryState::Complete {rows,..} if rows == count));
+            });
+            assert_eq!(
+                [a, b, c, d].map(|id| cx.debug_bounds(id).unwrap().center()),
+                [tl, tr, br, bl]
+            );
+        }
+        let edge = gpui::point(
+            bl.x - gpui::px(100.),
+            bl.y - gpui::px(crate::theme::layout::chrome(crate::theme::layout::TAB_HEIGHT) / 2.),
+        );
+        drag(cx, edge, edge + gpui::point(gpui::px(0.), gpui::px(45.)));
+        assert!(cx.debug_bounds(d).unwrap().center().y > bl.y);
+        assert_eq!(cx.debug_bounds(c).unwrap().center(), br);
+        cx.dispatch_action(crate::actions::HidePane);
+        settle(cx);
+        assert!(cx.debug_bounds(a).is_none());
+        assert_eq!(cx.debug_bounds(d).unwrap().center(), tl);
+        assert_eq!(cx.debug_bounds(c).unwrap().center(), br);
+        workspace.read_with(cx, |w, _| assert_eq!(w.strip_chips().len(), 4));
+        click_selector(cx, "split-menu");
+        click_selector(cx, "split-down");
+        assert!(cx.debug_bounds(a).is_some());
+        workspace.read_with(cx, |w, _| assert_eq!(w.strip_chips().len(), 4));
+        cx.simulate_keystrokes("secondary-w");
+        settle(cx);
+        assert!(cx.debug_bounds(a).is_none());
+        assert_eq!(cx.debug_bounds(d).unwrap().center(), tl);
+        assert_eq!(cx.debug_bounds(c).unwrap().center(), br);
+        click_selector(cx, "toggle-split");
+        workspace.read_with(cx, |w, _| assert_eq!(w.strip_chips().len(), 3));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn split_screen_three_columns_keep_run_visible_and_close_locally(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_resize(gpui::size(gpui::px(1080.), gpui::px(760.)));
+        let run = |cx: &mut VisualTestContext| -> &'static str {
+            query_tab(&workspace, cx, |tab, _, _| {
+                format!("run-query-{}", tab.id).leak()
+            })
+        };
+        let first = run(cx);
+        click_selector(cx, "split-menu");
+        click_selector(cx, "split-right");
+        let middle = run(cx);
+        click_selector(cx, "split-menu");
+        click_selector(cx, "split-right");
+        let last = run(cx);
+        let [left, center, right] = [first, middle, last].map(|id| cx.debug_bounds(id).unwrap());
+        assert!(left.right() < center.left() && center.right() < right.left());
+        assert!(right.right() <= gpui::px(1080.));
+        click_selector(cx, middle);
+        cx.simulate_keystrokes("secondary-w");
+        settle(cx);
+        assert!(cx.debug_bounds(middle).is_none());
+        assert_eq!(cx.debug_bounds(first).unwrap(), left);
+        assert_eq!(cx.debug_bounds(last).unwrap(), right);
+        assert_eq!(run(cx), last);
+        quit(workspace, cx);
+    });
+}
+
+fn pane_title(cx: &mut VisualTestContext, tab: Tab) -> gpui::Bounds<gpui::Pixels> {
+    cx.debug_bounds(format!("pane-title-{tab:?}").leak())
+        .expect("pane title")
+}
+
+#[gpui::test]
+fn split_screen_menu_places_new_queries_left_and_above(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_resize(gpui::size(gpui::px(1400.), gpui::px(940.)));
+        let first = strip_chips(&workspace, cx)[0].1;
+        click_selector(cx, "split-menu");
+        click_selector(cx, "split-left");
+        let second = strip_chips(&workspace, cx)[1].1;
+        assert!(pane_title(cx, second).left() < pane_title(cx, first).left());
+        click_selector(cx, "split-menu");
+        click_selector(cx, "split-up");
+        let third = strip_chips(&workspace, cx)[2].1;
+        assert!(pane_title(cx, third).top() < pane_title(cx, second).top());
+        assert_eq!(pane_title(cx, third).left(), pane_title(cx, second).left());
+        assert!(editor_has_keyboard(&workspace, cx));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn split_screen_drag_tab_to_edge_then_swap_and_move_pane_headers(cx: &mut TestAppContext) {
+    use gpui::{point, px};
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_resize(gpui::size(px(1440.), px(980.)));
+        cx.simulate_input("select 10");
+        new_query_tab(&workspace, cx);
+        cx.simulate_input("select 20");
+        let chips = strip_chips(&workspace, cx);
+        let (a, b) = (chips[0].1, chips[1].1);
+        let from = chip_part(cx, "", &chips[0].0, a).unwrap().center();
+        let right = point(px(1390.), px(500.));
+        drag(cx, from, right);
+        let left_title = pane_title(cx, b);
+        let right_title = pane_title(cx, a);
+        assert!(right_title.left() > left_title.left());
+        assert_eq!(buffer(&workspace, cx), "select 10");
+        assert_eq!(strip_chips(&workspace, cx), chips);
+        let center = point(px(515.), px(510.));
+        drag(cx, right_title.center(), center);
+        assert_eq!(pane_title(cx, a), left_title);
+        assert_eq!(pane_title(cx, b), right_title);
+        drag(cx, left_title.center(), point(px(1120.), px(900.)));
+        assert!(pane_title(cx, a).top() > pane_title(cx, b).top());
+        assert_eq!(pane_title(cx, a).left(), pane_title(cx, b).left());
+        assert_eq!(strip_chips(&workspace, cx), chips);
+        assert_eq!(buffer(&workspace, cx), "select 10");
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn split_screen_replaces_only_the_focused_pane_and_closes_to_its_peer(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, "create table items(id integer)");
+        let id = open_own_table(&workspace, cx, "items");
+        click_selector(cx, "split-menu");
+        click_selector(cx, "split-right");
+        assert!(editor_has_keyboard(&workspace, cx));
+        click_selector(cx, "split-preview");
+        workspace.read_with(cx, |w, _| {
+            assert_eq!(w.profile().unwrap().session.active, Tab::Object(id))
+        });
+        click_selector(cx, "split-preview");
+        assert!(editor_has_keyboard(&workspace, cx));
+        cx.simulate_keystrokes("secondary-t");
+        settle(cx);
+        workspace.read_with(cx, |w, _| {
+            let session = &w.profile().unwrap().session;
+            assert_eq!(
+                session
+                    .split
+                    .as_ref()
+                    .unwrap()
+                    .sibling(session.active)
+                    .unwrap(),
+                Tab::Object(id)
+            );
+            assert_eq!(session.queries.len(), 2);
+        });
+        cx.simulate_keystrokes("secondary-w");
+        settle(cx);
+        assert!(cx.debug_bounds("focus-other-pane").is_none());
+        workspace.read_with(cx, |w, _| {
+            assert_eq!(w.profile().unwrap().session.active, Tab::Object(id));
+            assert_eq!(w.strip_chips().len(), 2);
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn exiting_split_screen_during_a_row_save_keeps_the_current_tab(cx: &mut TestAppContext) {
+    use crate::{actions::ToggleSplit, result_grid::NewValue};
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, FIVE_BIRDS);
+        let (id, grid) = open_in_row_mode(&workspace, cx);
+        focus_grid(&grid, cx);
+        ring_on(&grid, cx, 0, 1);
+        stage(&grid, cx, 0, 1, NewValue::Value("robin".into()));
+        workspace.update_in(cx, |w, window, cx| {
+            w.toggle_split(&ToggleSplit, window, cx);
+            assert!(w.profile().unwrap().session.running(Tab::Object(id)));
+            w.toggle_split(&ToggleSplit, window, cx);
+        });
+        settle(cx);
+        settle(cx);
+        assert_eq!(
+            on_disk("select name from birds where id = 1").as_deref(),
+            Some("robin")
+        );
+        workspace.read_with(cx, |w, _| {
+            let session = &w.profile().unwrap().session;
+            assert!(session.split.is_none());
+            assert_eq!(session.active, Tab::Object(id));
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn split_screen_rebuilt_during_a_save_ignores_an_earlier_hide(cx: &mut TestAppContext) {
+    use crate::{
+        actions::{HidePane, ToggleSplit},
+        result_grid::NewValue,
+    };
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, FIVE_BIRDS);
+        let (id, grid) = open_in_row_mode(&workspace, cx);
+        click_selector(cx, "split-menu");
+        click_selector(cx, "split-right");
+        click_selector(cx, "split-preview");
+        focus_grid(&grid, cx);
+        ring_on(&grid, cx, 0, 1);
+        stage(&grid, cx, 0, 1, NewValue::Value("robin".into()));
+        workspace.update_in(cx, |w, window, cx| {
+            w.hide_pane(&HidePane, window, cx);
+            assert!(w.profile().unwrap().session.running(Tab::Object(id)));
+            w.toggle_split(&ToggleSplit, window, cx);
+            w.toggle_split(&ToggleSplit, window, cx);
+        });
+        settle(cx);
+        settle(cx);
+        assert_eq!(
+            on_disk("select name from birds where id = 1").as_deref(),
+            Some("robin")
+        );
+        workspace.read_with(cx, |w, _| {
+            let session = &w.profile().unwrap().session;
+            assert!(
+                session
+                    .split
+                    .as_ref()
+                    .unwrap()
+                    .sibling(Tab::Object(id))
+                    .is_some()
+            );
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn split_screen_stale_menu_actions_cannot_target_another_query(cx: &mut TestAppContext) {
+    use crate::actions::{QueryChoice, QueryMenu};
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        let editor = query_tab(&workspace, cx, |tab, _, _| tab.editor.entity_id());
+        click_selector(cx, "split-menu");
+        click_selector(cx, "split-right");
+        cx.simulate_input("select 123");
+        let limit = query_tab(&workspace, cx, |tab, _, _| tab.row_limit);
+        cx.dispatch_action(crate::actions::CustomRowLimit {
+            target: crate::actions::LimitTarget::Query(editor),
+        });
+        settle(cx);
+        for choice in [
+            QueryChoice::Limit(Some(17)),
+            QueryChoice::Explain(crate::db::ExplainMode::Plan),
+        ] {
+            cx.dispatch_action(QueryMenu { editor, choice });
+            settle(cx);
+        }
+        query_tab(&workspace, cx, |tab, _, _| {
+            assert_eq!(tab.row_limit, limit);
+            assert!(matches!(tab.query, QueryState::Idle));
+            assert!(tab.plan_shown().is_none());
+        });
+        workspace.read_with(cx, |w, _| assert!(w.custom_limit.is_none()));
+        let editor = query_tab(&workspace, cx, |tab, _, _| tab.editor.entity_id());
+        cx.dispatch_action(QueryMenu {
+            editor,
+            choice: QueryChoice::Limit(Some(17)),
+        });
+        settle(cx);
+        query_tab(&workspace, cx, |tab, _, _| {
+            assert_eq!(tab.row_limit, Some(17))
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn split_screen_resizes_and_stays_with_its_connection(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = a_in_front_of_b(cx, "view_mode = \"complex\"");
+        click_selector(cx, "split-menu");
+        click_selector(cx, "split-right");
+        let left = cx.debug_bounds("focus-other-pane").unwrap();
+        let edge = gpui::point(left.right(), left.center().y);
+        drag(cx, edge, edge + gpui::point(gpui::px(60.), gpui::px(0.)));
+        assert!(cx.debug_bounds("focus-other-pane").unwrap().right() > left.right());
+
+        let resized = cx.debug_bounds("focus-other-pane").unwrap();
+        activate_by_id(&workspace, cx, "b");
+        assert!(cx.debug_bounds("focus-other-pane").is_none());
+        click_selector(cx, "split-menu");
+        click_selector(cx, "split-right");
+        assert!(cx.debug_bounds("focus-other-pane").unwrap().right() < resized.right());
+        activate_by_id(&workspace, cx, "a");
+        assert_eq!(cx.debug_bounds("focus-other-pane").unwrap(), resized);
+        workspace.update_in(cx, |w, window, cx| {
+            let session = &w.profile().unwrap().session;
+            let other = session
+                .split
+                .as_ref()
+                .unwrap()
+                .sibling(session.active)
+                .unwrap();
+            w.close_chip(w.active.unwrap(), other, window, cx);
+            // Even a deferred activation cannot bring a closed peer back.
+            w.activate_tab(other, window, cx);
+        });
+        settle(cx);
+        assert!(cx.debug_bounds("focus-other-pane").is_none());
+        assert!(editor_has_keyboard(&workspace, cx));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn the_move_tab_chords_reorder_the_strip(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite(cx);

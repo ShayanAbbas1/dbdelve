@@ -98,9 +98,9 @@ pub(crate) struct SetRowLimit {
 }
 
 /// Whose row limit a control sets.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LimitTarget {
-    Query(u64),
+    Query(gpui::EntityId),
     Relation(u64),
     /// The Settings row limit every new tab starts from.
     Default,
@@ -114,10 +114,25 @@ pub(crate) struct SetDefaultRowLimit {
 }
 
 /// Swap a row-limit menu for a field to type a number of one's own into.
-#[derive(Clone, PartialEq, Eq, Deserialize, Action)]
+#[derive(Clone, PartialEq, Eq, Action)]
 #[action(namespace = dbdelve, no_json)]
 pub(crate) struct CustomRowLimit {
     pub(crate) target: LimitTarget,
+}
+
+/// A popover can outlive a pane switch. The editor entity identifies its
+/// owner even across connections with matching numeric tab ids.
+#[derive(Clone, PartialEq, Eq, Action)]
+#[action(namespace = dbdelve, no_json)]
+pub(crate) struct QueryMenu {
+    pub(crate) editor: gpui::EntityId,
+    pub(crate) choice: QueryChoice,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum QueryChoice {
+    Explain(ExplainMode),
+    Limit(Option<usize>),
 }
 
 /// How many rows a query tab keeps of what its statements return, `None` for
@@ -259,6 +274,12 @@ actions!(
         DisconnectAgents,
         ShowAgentActivity,
         ToggleResults,
+        ToggleSplit,
+        SplitRight,
+        SplitLeft,
+        SplitUp,
+        SplitDown,
+        HidePane,
         ToggleRowPanel,
         ToggleRowEdit,
         ToggleJsonResults,

@@ -1,19 +1,65 @@
 //! Where every chip of the tab strip sits while one of them is being dragged.
 //!
-//! The dragged chip follows the pointer sideways and never leaves the strip;
-//! the others slide to open the slot it would drop into. Everything here is
-//! arithmetic over the chips' bounds as they were when the drag began, so the
-//! result does not depend on where the chips have since been drawn.
+//! Inside the strip the chip follows the pointer sideways, and
+//! the others slide to open a slot using the original chip bounds.
+//! Outside the strip, the pointer chooses a destination within a pane.
 
 use std::{cell::RefCell, rc::Rc};
 
 use gpui::{Bounds, Pixels};
 
-use crate::{scroller::Shift, session::TabKey};
+use crate::{
+    scroller::Shift,
+    session::{Tab, TabKey},
+};
 
-/// The value a chip's drag carries. Which chip it is lives in the workspace's
-/// `TabStrip`; gpui only needs a type to tell this drag from any other.
-pub(crate) struct DragTab;
+#[derive(Clone)]
+pub(crate) struct DragTab {
+    pub(crate) workspace: gpui::EntityId,
+    pub(crate) profile: String,
+    pub(crate) tab: Tab,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Side {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+/// The centre exchanges panes. The nearest edge splits the target in half.
+/// Normalize the axes so a short pane still has usable left and right zones.
+pub(crate) fn landing(
+    bounds: Bounds<Pixels>,
+    at: gpui::Point<Pixels>,
+) -> (Option<Side>, Bounds<Pixels>) {
+    let x = (at.x - bounds.left()) / bounds.size.width;
+    let y = (at.y - bounds.top()) / bounds.size.height;
+    let dx = x.min(1. - x);
+    let dy = y.min(1. - y);
+    let mut preview = bounds;
+    let side = if dx.min(dy) >= 0.30 {
+        None
+    } else if dx <= dy {
+        preview.size.width *= 0.5;
+        if x < 0.5 {
+            Some(Side::Left)
+        } else {
+            preview.origin.x = bounds.center().x;
+            Some(Side::Right)
+        }
+    } else {
+        preview.size.height *= 0.5;
+        if y < 0.5 {
+            Some(Side::Up)
+        } else {
+            preview.origin.y = bounds.center().y;
+            Some(Side::Down)
+        }
+    };
+    (side, preview)
+}
 
 /// A drag in progress: the chips as they sat when it began, and where the
 /// pointer has got to since.
@@ -38,6 +84,9 @@ pub(crate) type ChipBounds = Rc<RefCell<Vec<(TabKey, Bounds<Pixels>)>>>;
 #[derive(Default)]
 pub(crate) struct TabStrip {
     pub(crate) drag: Option<Drag>,
+    /// GPUI holds the label only for the duration of the drag, including
+    /// cancellation. Other drags (files, dividers) must never light up panes.
+    pub(crate) source: Option<(DragTab, gpui::WeakEntity<crate::workspace::DragLabel>)>,
     pub(crate) bounds: ChipBounds,
     /// Where each chip is drawn, gliding to where the drag has made room.
     pub(crate) shift: Shift<TabKey>,
