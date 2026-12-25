@@ -30088,6 +30088,56 @@ fn close_window(workspace: Entity<Workspace>, cx: &mut VisualTestContext) {
     );
 }
 
+#[gpui::test]
+fn a_query_lands_after_its_window_closes(cx: &mut TestAppContext) {
+    use std::time::{Duration, Instant};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                let tab = workspace.profile().unwrap().session.active;
+                workspace.execute_own("SELECT 1".into(), tab, None, cx);
+            });
+            window.remove_window();
+        });
+
+        // Wait for the answer without advancing the running tab's timers.
+        // If the landing regresses, those timers would never stop.
+        let answered = |workspace: &Workspace| {
+            workspace
+                .profile()
+                .unwrap()
+                .session
+                .history
+                .iter()
+                .any(|entry| entry.sql == "SELECT 1" && entry.ms.is_some())
+        };
+        let executor = cx.executor();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !workspace.read_with(&cx.cx, |workspace, _| answered(workspace)) {
+            assert!(Instant::now() < deadline, "the query did not answer");
+            if !executor.tick() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        workspace.read_with(&cx.cx, |workspace, _| {
+            let session = &workspace.profile().unwrap().session;
+            let state = &session.active_query_tab().unwrap().query;
+            assert!(matches!(state, QueryState::Complete { rows: 1, .. }));
+            assert!(
+                session
+                    .history
+                    .iter()
+                    .any(|entry| entry.sql == "SELECT 1" && entry.rows == Some(1))
+            );
+        });
+        drop(workspace);
+        cx.cx.update(|_| {});
+    });
+}
+
 /// A second window over the same home, once `close_window` has closed the
 /// first.
 fn launch_again(cx: &mut VisualTestContext) -> (Entity<Workspace>, &mut VisualTestContext) {

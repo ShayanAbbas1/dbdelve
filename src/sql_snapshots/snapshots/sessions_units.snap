@@ -8,7 +8,6 @@ source: src/sql_snapshots.rs
 [postgres] queued 0..8 => |SELECT 1|
 [postgres] queued 10..18 => |SELECT 2|
 [postgres] queued in 0..9 0..8 => |SELECT 1|
-[postgres] expected_sets => |1|
 [postgres] split_reads => (none)
 [postgres] one_batch => |SELECT 1; SELECT 2|
 [postgres] batch_counts => |ok|
@@ -19,7 +18,6 @@ source: src/sql_snapshots.rs
 [mysql] queued 0..8 => |SELECT 1|
 [mysql] queued 10..18 => |SELECT 2|
 [mysql] queued in 0..9 0..8 => |SELECT 1|
-[mysql] expected_sets => |1|
 [mysql] split_reads => (none)
 [mysql] one_batch => |SELECT 1; SELECT 2|
 [mysql] batch_counts => |ok|
@@ -30,7 +28,6 @@ source: src/sql_snapshots.rs
 [mariadb] queued 0..8 => |SELECT 1|
 [mariadb] queued 10..18 => |SELECT 2|
 [mariadb] queued in 0..9 0..8 => |SELECT 1|
-[mariadb] expected_sets => |1|
 [mariadb] split_reads => (none)
 [mariadb] one_batch => |SELECT 1; SELECT 2|
 [mariadb] batch_counts => |ok|
@@ -41,7 +38,6 @@ source: src/sql_snapshots.rs
 [sqlite] queued 0..8 => |SELECT 1|
 [sqlite] queued 10..18 => |SELECT 2|
 [sqlite] queued in 0..9 0..8 => |SELECT 1|
-[sqlite] expected_sets => |1|
 [sqlite] split_reads => (none)
 [sqlite] one_batch => |SELECT 1; SELECT 2|
 [sqlite] batch_counts => |ok|
@@ -52,7 +48,6 @@ source: src/sql_snapshots.rs
 [turso] queued 0..8 => |SELECT 1|
 [turso] queued 10..18 => |SELECT 2|
 [turso] queued in 0..9 0..8 => |SELECT 1|
-[turso] expected_sets => |1|
 [turso] split_reads => (none)
 [turso] one_batch => |SELECT 1; SELECT 2|
 [turso] batch_counts => |ok|
@@ -63,7 +58,6 @@ source: src/sql_snapshots.rs
 [duckdb] queued 0..8 => |SELECT 1|
 [duckdb] queued 10..18 => |SELECT 2|
 [duckdb] queued in 0..9 0..8 => |SELECT 1|
-[duckdb] expected_sets => |1|
 [duckdb] split_reads => (none)
 [duckdb] one_batch => |SELECT 1; SELECT 2|
 [duckdb] batch_counts => |ok|
@@ -74,7 +68,6 @@ source: src/sql_snapshots.rs
 [snowflake] queued 0..8 => |SELECT 1|
 [snowflake] queued 10..18 => |SELECT 2|
 [snowflake] queued in 0..9 0..8 => |SELECT 1|
-[snowflake] expected_sets => |1|
 [snowflake] split_reads => (none)
 [snowflake] one_batch => |SELECT 1; SELECT 2|
 [snowflake] batch_counts => |ok|
@@ -85,7 +78,6 @@ source: src/sql_snapshots.rs
 [clickhouse] queued 0..8 => |SELECT 1|
 [clickhouse] queued 10..18 => |SELECT 2|
 [clickhouse] queued in 0..9 0..8 => |SELECT 1|
-[clickhouse] expected_sets => |1|
 [clickhouse] split_reads => (none)
 [clickhouse] one_batch => |SELECT 1; SELECT 2|
 [clickhouse] batch_counts => |ok|
@@ -95,7 +87,6 @@ source: src/sql_snapshots.rs
 [mssql] statement 10..18 => |SELECT 2|
 [mssql] queued 0..18 => |SELECT 1; SELECT 2|
 [mssql] queued in 0..9 0..18 => |SELECT 1; SELECT 2|
-[mssql] expected_sets => |2|
 [mssql] split_reads 0..8 => |SELECT 1|
 [mssql] split_reads 10..18 => |SELECT 2|
 [mssql] one_batch => |SELECT 1; SELECT 2|
@@ -109,7 +100,6 @@ source: src/sql_snapshots.rs
 [mongodb] queued 10..16 => |SELECT|
 [mongodb] queued 17..18 => |2|
 [mongodb] queued in 0..9 0..8 => |SELECT 1|
-[mongodb] expected_sets => |1|
 [mongodb] split_reads => (none)
 [mongodb] one_batch => |SELECT 1; SELECT 2|
 [mongodb] batch_counts => |ok|
@@ -118,7 +108,6 @@ source: src/sql_snapshots.rs
 [redis] statement 0..18 => |SELECT 1; SELECT 2|
 [redis] queued 0..18 => |SELECT 1; SELECT 2|
 [redis] queued in 0..9 0..18 => |SELECT 1; SELECT 2|
-[redis] expected_sets => |1|
 [redis] split_reads => (none)
 [redis] one_batch => |SELECT 1; SELECT 2|
 [redis] batch_counts => |ok|
@@ -129,7 +118,6 @@ source: src/sql_snapshots.rs
 [generic] queued 0..8 => |SELECT 1|
 [generic] queued 10..18 => |SELECT 2|
 [generic] queued in 0..9 0..8 => |SELECT 1|
-[generic] expected_sets => |1|
 [generic] split_reads => (none)
 [generic] one_batch => |SELECT 1; SELECT 2|
 [generic] batch_counts => |ok|
@@ -153,7 +141,6 @@ source: src/sql_snapshots.rs
 [postgres] queued 0..8 => |SELECT 1|
 [postgres] queued 10..26 => |GO\u{a}SELECT 2\u{a}GO 2|
 [postgres] queued in 0..9 0..8 => |SELECT 1|
-[postgres] expected_sets => |1|
 [postgres] split_reads => (none)
 [postgres] one_batch => |SELECT 1;\u{a}GO\u{a}SELECT 2\u{a}GO 2\u{a}|
 [postgres] batch_counts => |ok|
@@ -164,7 +151,6 @@ source: src/sql_snapshots.rs
 [mysql] queued 0..8 => |SELECT 1|
 [mysql] queued 10..26 => |GO\u{a}SELECT 2\u{a}GO 2|
 [mysql] queued in 0..9 0..8 => |SELECT 1|
-[mysql] expected_sets => |1|
 [mysql] split_reads => (none)
 [mysql] one_batch => |SELECT 1;\u{a}GO\u{a}SELECT 2\u{a}GO 2\u{a}|
 [mysql] batch_counts => |ok|
@@ -175,7 +161,6 @@ source: src/sql_snapshots.rs
 [mariadb] queued 0..8 => |SELECT 1|
 [mariadb] queued 10..26 => |GO\u{a}SELECT 2\u{a}GO 2|
 [mariadb] queued in 0..9 0..8 => |SELECT 1|
-[mariadb] expected_sets => |1|
 [mariadb] split_reads => (none)
 [mariadb] one_batch => |SELECT 1;\u{a}GO\u{a}SELECT 2\u{a}GO 2\u{a}|
 [mariadb] batch_counts => |ok|
@@ -186,7 +171,6 @@ source: src/sql_snapshots.rs
 [sqlite] queued 0..8 => |SELECT 1|
 [sqlite] queued 10..26 => |GO\u{a}SELECT 2\u{a}GO 2|
 [sqlite] queued in 0..9 0..8 => |SELECT 1|
-[sqlite] expected_sets => |1|
 [sqlite] split_reads => (none)
 [sqlite] one_batch => |SELECT 1;\u{a}GO\u{a}SELECT 2\u{a}GO 2\u{a}|
 [sqlite] batch_counts => |ok|
@@ -197,7 +181,6 @@ source: src/sql_snapshots.rs
 [turso] queued 0..8 => |SELECT 1|
 [turso] queued 10..26 => |GO\u{a}SELECT 2\u{a}GO 2|
 [turso] queued in 0..9 0..8 => |SELECT 1|
-[turso] expected_sets => |1|
 [turso] split_reads => (none)
 [turso] one_batch => |SELECT 1;\u{a}GO\u{a}SELECT 2\u{a}GO 2\u{a}|
 [turso] batch_counts => |ok|
@@ -208,7 +191,6 @@ source: src/sql_snapshots.rs
 [duckdb] queued 0..8 => |SELECT 1|
 [duckdb] queued 10..26 => |GO\u{a}SELECT 2\u{a}GO 2|
 [duckdb] queued in 0..9 0..8 => |SELECT 1|
-[duckdb] expected_sets => |1|
 [duckdb] split_reads => (none)
 [duckdb] one_batch => |SELECT 1;\u{a}GO\u{a}SELECT 2\u{a}GO 2\u{a}|
 [duckdb] batch_counts => |ok|
@@ -219,7 +201,6 @@ source: src/sql_snapshots.rs
 [snowflake] queued 0..8 => |SELECT 1|
 [snowflake] queued 10..26 => |GO\u{a}SELECT 2\u{a}GO 2|
 [snowflake] queued in 0..9 0..8 => |SELECT 1|
-[snowflake] expected_sets => |1|
 [snowflake] split_reads => (none)
 [snowflake] one_batch => |SELECT 1;\u{a}GO\u{a}SELECT 2\u{a}GO 2\u{a}|
 [snowflake] batch_counts => |ok|
@@ -230,7 +211,6 @@ source: src/sql_snapshots.rs
 [clickhouse] queued 0..8 => |SELECT 1|
 [clickhouse] queued 10..26 => |GO\u{a}SELECT 2\u{a}GO 2|
 [clickhouse] queued in 0..9 0..8 => |SELECT 1|
-[clickhouse] expected_sets => |1|
 [clickhouse] split_reads => (none)
 [clickhouse] one_batch => |SELECT 1;\u{a}GO\u{a}SELECT 2\u{a}GO 2\u{a}|
 [clickhouse] batch_counts => |ok|
@@ -241,7 +221,6 @@ source: src/sql_snapshots.rs
 [mssql] queued 0..9 => |SELECT 1;|
 [mssql] queued 13..21 => |SELECT 2|
 [mssql] queued in 0..9 0..9 => |SELECT 1;|
-[mssql] expected_sets => |2|
 [mssql] split_reads 0..8 => |SELECT 1|
 [mssql] split_reads 13..21 => |SELECT 2|
 [mssql] one_batch => error: |GO 2 repeats its batch, and dbdelve runs a batch once.|
@@ -261,7 +240,6 @@ source: src/sql_snapshots.rs
 [mongodb] queued 22..24 => |GO|
 [mongodb] queued 25..26 => |2|
 [mongodb] queued in 0..9 0..8 => |SELECT 1|
-[mongodb] expected_sets => |1|
 [mongodb] split_reads => (none)
 [mongodb] one_batch => |SELECT 1;\u{a}GO\u{a}SELECT 2\u{a}GO 2\u{a}|
 [mongodb] batch_counts => |ok|
@@ -276,7 +254,6 @@ source: src/sql_snapshots.rs
 [redis] queued 13..21 => |SELECT 2|
 [redis] queued 22..26 => |GO 2|
 [redis] queued in 0..9 0..9 => |SELECT 1;|
-[redis] expected_sets => |1|
 [redis] split_reads => (none)
 [redis] one_batch => |SELECT 1;\u{a}GO\u{a}SELECT 2\u{a}GO 2\u{a}|
 [redis] batch_counts => |ok|
@@ -287,7 +264,6 @@ source: src/sql_snapshots.rs
 [generic] queued 0..8 => |SELECT 1|
 [generic] queued 10..26 => |GO\u{a}SELECT 2\u{a}GO 2|
 [generic] queued in 0..9 0..8 => |SELECT 1|
-[generic] expected_sets => |1|
 [generic] split_reads => (none)
 [generic] one_batch => |SELECT 1;\u{a}GO\u{a}SELECT 2\u{a}GO 2\u{a}|
 [generic] batch_counts => |ok|
@@ -309,7 +285,6 @@ source: src/sql_snapshots.rs
 [postgres] statement 0..26 => |SELECT 'GO'\u{a}-- GO\u{a}SELECT 2|
 [postgres] queued 0..26 => |SELECT 'GO'\u{a}-- GO\u{a}SELECT 2|
 [postgres] queued in 0..9 0..26 => |SELECT 'GO'\u{a}-- GO\u{a}SELECT 2|
-[postgres] expected_sets => |1|
 [postgres] split_reads => (none)
 [postgres] one_batch => |SELECT 'GO'\u{a}-- GO\u{a}SELECT 2|
 [postgres] batch_counts => |ok|
@@ -318,7 +293,6 @@ source: src/sql_snapshots.rs
 [mysql] statement 0..26 => |SELECT 'GO'\u{a}-- GO\u{a}SELECT 2|
 [mysql] queued 0..26 => |SELECT 'GO'\u{a}-- GO\u{a}SELECT 2|
 [mysql] queued in 0..9 0..26 => |SELECT 'GO'\u{a}-- GO\u{a}SELECT 2|
-[mysql] expected_sets => |1|
 [mysql] split_reads => (none)
 [mysql] one_batch => |SELECT 'GO'\u{a}-- GO\u{a}SELECT 2|
 [mysql] batch_counts => |ok|
@@ -327,7 +301,6 @@ source: src/sql_snapshots.rs
 [mariadb] statement 0..26 => |SELECT 'GO'\u{a}-- GO\u{a}SELECT 2|
 [mariadb] queued 0..26 => |SELECT 'GO'\u{a}-- GO\u{a}SELECT 2|
 [mariadb] queued in 0..9 0..26 => |SELECT 'GO'\u{a}-- GO\u{a}SELECT 2|
-[mariadb] expected_sets => |1|
 [mariadb] split_reads => (none)
 [mariadb] one_batch => |SELECT 'GO'\u{a}-- GO\u{a}SELECT 2|
 [mariadb] batch_counts => |ok|
@@ -336,7 +309,6 @@ source: src/sql_snapshots.rs
 [sqlite] statement 0..26 => |SELECT 'GO'\u{a}-- GO\u{a}SELECT 2|
 [sqlite] queued 0..26 => |SELECT 'GO'\u{a}-- GO\u{a}SELECT 2|
 [sqlite] queued in 0..9 0..26 => |SELECT 'GO'\u{a}-- GO\u{a}SELECT 2|
-[sqlite] expected_sets => |1|
 [sqlite] split_reads => (none)
 [sqlite] one_batch => |SELECT 'GO'\u{a}-- GO\u{a}SELECT 2|
 [sqlite] batch_counts => |ok|
@@ -345,7 +317,6 @@ source: src/sql_snapshots.rs
 [turso] statement 0..26 => |SELECT 'GO'\u{a}-- GO\u{a}SELECT 2|
 [turso] queued 0..26 => |SELECT 'GO'\u{a}-- GO\u{a}SELECT 2|
 [turso] queued in 0..9 0..26 => |SELECT 'GO'\u{a}-- GO\u{a}SELECT 2|
-[turso] expected_sets => |1|
 [turso] split_reads => (none)
 [turso] one_batch => |SELECT 'GO'\u{a}-- GO\u{a}SELECT 2|
 [turso] batch_counts => |ok|
@@ -354,7 +325,6 @@ source: src/sql_snapshots.rs
 [duckdb] statement 0..26 => |SELECT 'GO'\u{a}-- GO\u{a}SELECT 2|
 [duckdb] queued 0..26 => |SELECT 'GO'\u{a}-- GO\u{a}SELECT 2|
 [duckdb] queued in 0..9 0..26 => |SELECT 'GO'\u{a}-- GO\u{a}SELECT 2|
-[duckdb] expected_sets => |1|
 [duckdb] split_reads => (none)
 [duckdb] one_batch => |SELECT 'GO'\u{a}-- GO\u{a}SELECT 2|
 [duckdb] batch_counts => |ok|
@@ -363,7 +333,6 @@ source: src/sql_snapshots.rs
 [snowflake] statement 0..26 => |SELECT 'GO'\u{a}-- GO\u{a}SELECT 2|
 [snowflake] queued 0..26 => |SELECT 'GO'\u{a}-- GO\u{a}SELECT 2|
 [snowflake] queued in 0..9 0..26 => |SELECT 'GO'\u{a}-- GO\u{a}SELECT 2|
-[snowflake] expected_sets => |1|
 [snowflake] split_reads => (none)
 [snowflake] one_batch => |SELECT 'GO'\u{a}-- GO\u{a}SELECT 2|
 [snowflake] batch_counts => |ok|
@@ -372,7 +341,6 @@ source: src/sql_snapshots.rs
 [clickhouse] statement 0..26 => |SELECT 'GO'\u{a}-- GO\u{a}SELECT 2|
 [clickhouse] queued 0..26 => |SELECT 'GO'\u{a}-- GO\u{a}SELECT 2|
 [clickhouse] queued in 0..9 0..26 => |SELECT 'GO'\u{a}-- GO\u{a}SELECT 2|
-[clickhouse] expected_sets => |1|
 [clickhouse] split_reads => (none)
 [clickhouse] one_batch => |SELECT 'GO'\u{a}-- GO\u{a}SELECT 2|
 [clickhouse] batch_counts => |ok|
@@ -381,7 +349,6 @@ source: src/sql_snapshots.rs
 [mssql] statement 0..26 => |SELECT 'GO'\u{a}-- GO\u{a}SELECT 2|
 [mssql] queued 0..26 => |SELECT 'GO'\u{a}-- GO\u{a}SELECT 2|
 [mssql] queued in 0..9 0..26 => |SELECT 'GO'\u{a}-- GO\u{a}SELECT 2|
-[mssql] expected_sets => |1|
 [mssql] split_reads => (none)
 [mssql] one_batch => |SELECT 'GO'\u{a}-- GO\u{a}SELECT 2|
 [mssql] batch_counts => |ok|
@@ -392,7 +359,6 @@ source: src/sql_snapshots.rs
 [mongodb] queued 0..24 => |SELECT 'GO'\u{a}-- GO\u{a}SELECT|
 [mongodb] queued 25..26 => |2|
 [mongodb] queued in 0..9 0..24 => |SELECT 'GO'\u{a}-- GO\u{a}SELECT|
-[mongodb] expected_sets => |1|
 [mongodb] split_reads => (none)
 [mongodb] one_batch => |SELECT 'GO'\u{a}-- GO\u{a}SELECT 2|
 [mongodb] batch_counts => |ok|
@@ -405,7 +371,6 @@ source: src/sql_snapshots.rs
 [redis] queued 12..17 => |-- GO|
 [redis] queued 18..26 => |SELECT 2|
 [redis] queued in 0..9 0..11 => |SELECT 'GO'|
-[redis] expected_sets => |1|
 [redis] split_reads => (none)
 [redis] one_batch => |SELECT 'GO'\u{a}-- GO\u{a}SELECT 2|
 [redis] batch_counts => |ok|
@@ -414,7 +379,6 @@ source: src/sql_snapshots.rs
 [generic] statement 0..26 => |SELECT 'GO'\u{a}-- GO\u{a}SELECT 2|
 [generic] queued 0..26 => |SELECT 'GO'\u{a}-- GO\u{a}SELECT 2|
 [generic] queued in 0..9 0..26 => |SELECT 'GO'\u{a}-- GO\u{a}SELECT 2|
-[generic] expected_sets => |1|
 [generic] split_reads => (none)
 [generic] one_batch => |SELECT 'GO'\u{a}-- GO\u{a}SELECT 2|
 [generic] batch_counts => |ok|
@@ -434,7 +398,6 @@ source: src/sql_snapshots.rs
 [postgres] statement 0..11 => |SELECT 1\u{a}GO|
 [postgres] queued 0..11 => |SELECT 1\u{a}GO|
 [postgres] queued in 0..9 0..11 => |SELECT 1\u{a}GO|
-[postgres] expected_sets => |1|
 [postgres] split_reads => (none)
 [postgres] one_batch => |SELECT 1\u{a}GO|
 [postgres] batch_counts => |ok|
@@ -443,7 +406,6 @@ source: src/sql_snapshots.rs
 [mysql] statement 0..11 => |SELECT 1\u{a}GO|
 [mysql] queued 0..11 => |SELECT 1\u{a}GO|
 [mysql] queued in 0..9 0..11 => |SELECT 1\u{a}GO|
-[mysql] expected_sets => |1|
 [mysql] split_reads => (none)
 [mysql] one_batch => |SELECT 1\u{a}GO|
 [mysql] batch_counts => |ok|
@@ -452,7 +414,6 @@ source: src/sql_snapshots.rs
 [mariadb] statement 0..11 => |SELECT 1\u{a}GO|
 [mariadb] queued 0..11 => |SELECT 1\u{a}GO|
 [mariadb] queued in 0..9 0..11 => |SELECT 1\u{a}GO|
-[mariadb] expected_sets => |1|
 [mariadb] split_reads => (none)
 [mariadb] one_batch => |SELECT 1\u{a}GO|
 [mariadb] batch_counts => |ok|
@@ -461,7 +422,6 @@ source: src/sql_snapshots.rs
 [sqlite] statement 0..11 => |SELECT 1\u{a}GO|
 [sqlite] queued 0..11 => |SELECT 1\u{a}GO|
 [sqlite] queued in 0..9 0..11 => |SELECT 1\u{a}GO|
-[sqlite] expected_sets => |1|
 [sqlite] split_reads => (none)
 [sqlite] one_batch => |SELECT 1\u{a}GO|
 [sqlite] batch_counts => |ok|
@@ -470,7 +430,6 @@ source: src/sql_snapshots.rs
 [turso] statement 0..11 => |SELECT 1\u{a}GO|
 [turso] queued 0..11 => |SELECT 1\u{a}GO|
 [turso] queued in 0..9 0..11 => |SELECT 1\u{a}GO|
-[turso] expected_sets => |1|
 [turso] split_reads => (none)
 [turso] one_batch => |SELECT 1\u{a}GO|
 [turso] batch_counts => |ok|
@@ -479,7 +438,6 @@ source: src/sql_snapshots.rs
 [duckdb] statement 0..11 => |SELECT 1\u{a}GO|
 [duckdb] queued 0..11 => |SELECT 1\u{a}GO|
 [duckdb] queued in 0..9 0..11 => |SELECT 1\u{a}GO|
-[duckdb] expected_sets => |1|
 [duckdb] split_reads => (none)
 [duckdb] one_batch => |SELECT 1\u{a}GO|
 [duckdb] batch_counts => |ok|
@@ -488,7 +446,6 @@ source: src/sql_snapshots.rs
 [snowflake] statement 0..11 => |SELECT 1\u{a}GO|
 [snowflake] queued 0..11 => |SELECT 1\u{a}GO|
 [snowflake] queued in 0..9 0..11 => |SELECT 1\u{a}GO|
-[snowflake] expected_sets => |1|
 [snowflake] split_reads => (none)
 [snowflake] one_batch => |SELECT 1\u{a}GO|
 [snowflake] batch_counts => |ok|
@@ -497,7 +454,6 @@ source: src/sql_snapshots.rs
 [clickhouse] statement 0..11 => |SELECT 1\u{a}GO|
 [clickhouse] queued 0..11 => |SELECT 1\u{a}GO|
 [clickhouse] queued in 0..9 0..11 => |SELECT 1\u{a}GO|
-[clickhouse] expected_sets => |1|
 [clickhouse] split_reads => (none)
 [clickhouse] one_batch => |SELECT 1\u{a}GO|
 [clickhouse] batch_counts => |ok|
@@ -506,7 +462,6 @@ source: src/sql_snapshots.rs
 [mssql] statement 0..8 => |SELECT 1|
 [mssql] queued 0..8 => |SELECT 1|
 [mssql] queued in 0..9 0..8 => |SELECT 1|
-[mssql] expected_sets => |1|
 [mssql] split_reads 0..8 => |SELECT 1|
 [mssql] one_batch => |SELECT 1|
 [mssql] batch_counts => |ok|
@@ -520,7 +475,6 @@ source: src/sql_snapshots.rs
 [mongodb] queued 9..11 => |GO|
 [mongodb] queued in 0..9 0..6 => |SELECT|
 [mongodb] queued in 0..9 7..8 => |1|
-[mongodb] expected_sets => |1|
 [mongodb] split_reads => (none)
 [mongodb] one_batch => |SELECT 1\u{a}GO|
 [mongodb] batch_counts => |ok|
@@ -531,7 +485,6 @@ source: src/sql_snapshots.rs
 [redis] queued 0..8 => |SELECT 1|
 [redis] queued 9..11 => |GO|
 [redis] queued in 0..9 0..8 => |SELECT 1|
-[redis] expected_sets => |1|
 [redis] split_reads => (none)
 [redis] one_batch => |SELECT 1\u{a}GO|
 [redis] batch_counts => |ok|
@@ -540,7 +493,6 @@ source: src/sql_snapshots.rs
 [generic] statement 0..11 => |SELECT 1\u{a}GO|
 [generic] queued 0..11 => |SELECT 1\u{a}GO|
 [generic] queued in 0..9 0..11 => |SELECT 1\u{a}GO|
-[generic] expected_sets => |1|
 [generic] split_reads => (none)
 [generic] one_batch => |SELECT 1\u{a}GO|
 [generic] batch_counts => |ok|
@@ -564,7 +516,6 @@ source: src/sql_snapshots.rs
 [postgres] queued 28..41 => |DELETE FROM u|
 [postgres] queued 43..46 => |END|
 [postgres] queued in 0..9 0..26 => |IF 1=1 BEGIN DELETE FROM t|
-[postgres] expected_sets => |1|
 [postgres] split_reads => (none)
 [postgres] one_batch => |IF 1=1 BEGIN DELETE FROM t; DELETE FROM u; END|
 [postgres] batch_counts => |ok|
@@ -577,7 +528,6 @@ source: src/sql_snapshots.rs
 [mysql] queued 28..41 => |DELETE FROM u|
 [mysql] queued 43..46 => |END|
 [mysql] queued in 0..9 0..26 => |IF 1=1 BEGIN DELETE FROM t|
-[mysql] expected_sets => |1|
 [mysql] split_reads => (none)
 [mysql] one_batch => |IF 1=1 BEGIN DELETE FROM t; DELETE FROM u; END|
 [mysql] batch_counts => |ok|
@@ -590,7 +540,6 @@ source: src/sql_snapshots.rs
 [mariadb] queued 28..41 => |DELETE FROM u|
 [mariadb] queued 43..46 => |END|
 [mariadb] queued in 0..9 0..26 => |IF 1=1 BEGIN DELETE FROM t|
-[mariadb] expected_sets => |1|
 [mariadb] split_reads => (none)
 [mariadb] one_batch => |IF 1=1 BEGIN DELETE FROM t; DELETE FROM u; END|
 [mariadb] batch_counts => |ok|
@@ -603,7 +552,6 @@ source: src/sql_snapshots.rs
 [sqlite] queued 28..41 => |DELETE FROM u|
 [sqlite] queued 43..46 => |END|
 [sqlite] queued in 0..9 0..26 => |IF 1=1 BEGIN DELETE FROM t|
-[sqlite] expected_sets => |1|
 [sqlite] split_reads => (none)
 [sqlite] one_batch => |IF 1=1 BEGIN DELETE FROM t; DELETE FROM u; END|
 [sqlite] batch_counts => |ok|
@@ -616,7 +564,6 @@ source: src/sql_snapshots.rs
 [turso] queued 28..41 => |DELETE FROM u|
 [turso] queued 43..46 => |END|
 [turso] queued in 0..9 0..26 => |IF 1=1 BEGIN DELETE FROM t|
-[turso] expected_sets => |1|
 [turso] split_reads => (none)
 [turso] one_batch => |IF 1=1 BEGIN DELETE FROM t; DELETE FROM u; END|
 [turso] batch_counts => |ok|
@@ -629,7 +576,6 @@ source: src/sql_snapshots.rs
 [duckdb] queued 28..41 => |DELETE FROM u|
 [duckdb] queued 43..46 => |END|
 [duckdb] queued in 0..9 0..26 => |IF 1=1 BEGIN DELETE FROM t|
-[duckdb] expected_sets => |1|
 [duckdb] split_reads => (none)
 [duckdb] one_batch => |IF 1=1 BEGIN DELETE FROM t; DELETE FROM u; END|
 [duckdb] batch_counts => |ok|
@@ -642,7 +588,6 @@ source: src/sql_snapshots.rs
 [snowflake] queued 28..41 => |DELETE FROM u|
 [snowflake] queued 43..46 => |END|
 [snowflake] queued in 0..9 0..26 => |IF 1=1 BEGIN DELETE FROM t|
-[snowflake] expected_sets => |1|
 [snowflake] split_reads => (none)
 [snowflake] one_batch => |IF 1=1 BEGIN DELETE FROM t; DELETE FROM u; END|
 [snowflake] batch_counts => |ok|
@@ -655,7 +600,6 @@ source: src/sql_snapshots.rs
 [clickhouse] queued 28..41 => |DELETE FROM u|
 [clickhouse] queued 43..46 => |END|
 [clickhouse] queued in 0..9 0..26 => |IF 1=1 BEGIN DELETE FROM t|
-[clickhouse] expected_sets => |1|
 [clickhouse] split_reads => (none)
 [clickhouse] one_batch => |IF 1=1 BEGIN DELETE FROM t; DELETE FROM u; END|
 [clickhouse] batch_counts => |ok|
@@ -664,7 +608,6 @@ source: src/sql_snapshots.rs
 [mssql] statement 0..46 => |IF 1=1 BEGIN DELETE FROM t; DELETE FROM u; END|
 [mssql] queued 0..46 => |IF 1=1 BEGIN DELETE FROM t; DELETE FROM u; END|
 [mssql] queued in 0..9 0..46 => |IF 1=1 BEGIN DELETE FROM t; DELETE FROM u; END|
-[mssql] expected_sets => |1|
 [mssql] split_reads => (none)
 [mssql] one_batch => |IF 1=1 BEGIN DELETE FROM t; DELETE FROM u; END|
 [mssql] batch_counts => |ok|
@@ -677,7 +620,6 @@ source: src/sql_snapshots.rs
 [mongodb] queued 28..41 => |DELETE FROM u|
 [mongodb] queued 43..46 => |END|
 [mongodb] queued in 0..9 0..26 => |IF 1=1 BEGIN DELETE FROM t|
-[mongodb] expected_sets => |1|
 [mongodb] split_reads => (none)
 [mongodb] one_batch => |IF 1=1 BEGIN DELETE FROM t; DELETE FROM u; END|
 [mongodb] batch_counts => |ok|
@@ -686,7 +628,6 @@ source: src/sql_snapshots.rs
 [redis] statement 0..46 => |IF 1=1 BEGIN DELETE FROM t; DELETE FROM u; END|
 [redis] queued 0..46 => |IF 1=1 BEGIN DELETE FROM t; DELETE FROM u; END|
 [redis] queued in 0..9 0..46 => |IF 1=1 BEGIN DELETE FROM t; DELETE FROM u; END|
-[redis] expected_sets => |1|
 [redis] split_reads => (none)
 [redis] one_batch => |IF 1=1 BEGIN DELETE FROM t; DELETE FROM u; END|
 [redis] batch_counts => |ok|
@@ -699,7 +640,6 @@ source: src/sql_snapshots.rs
 [generic] queued 28..41 => |DELETE FROM u|
 [generic] queued 43..46 => |END|
 [generic] queued in 0..9 0..26 => |IF 1=1 BEGIN DELETE FROM t|
-[generic] expected_sets => |1|
 [generic] split_reads => (none)
 [generic] one_batch => |IF 1=1 BEGIN DELETE FROM t; DELETE FROM u; END|
 [generic] batch_counts => |ok|
@@ -725,7 +665,6 @@ source: src/sql_snapshots.rs
 [postgres] queued 0..18 => |DECLARE @x int = 1|
 [postgres] queued 20..51 => |SELECT @x\u{a}GO\u{a}SELECT * FROM #tmp|
 [postgres] queued in 0..9 0..18 => |DECLARE @x int = 1|
-[postgres] expected_sets => |1|
 [postgres] split_reads => (none)
 [postgres] one_batch => |DECLARE @x int = 1;\u{a}SELECT @x\u{a}GO\u{a}SELECT * FROM #tmp|
 [postgres] batch_counts => |ok|
@@ -736,7 +675,6 @@ source: src/sql_snapshots.rs
 [mysql] queued 0..18 => |DECLARE @x int = 1|
 [mysql] queued 20..46 => |SELECT @x\u{a}GO\u{a}SELECT * FROM|
 [mysql] queued in 0..9 0..18 => |DECLARE @x int = 1|
-[mysql] expected_sets => |1|
 [mysql] split_reads => (none)
 [mysql] one_batch => |DECLARE @x int = 1;\u{a}SELECT @x\u{a}GO\u{a}SELECT * FROM #tmp|
 [mysql] batch_counts => |ok|
@@ -747,7 +685,6 @@ source: src/sql_snapshots.rs
 [mariadb] queued 0..18 => |DECLARE @x int = 1|
 [mariadb] queued 20..46 => |SELECT @x\u{a}GO\u{a}SELECT * FROM|
 [mariadb] queued in 0..9 0..18 => |DECLARE @x int = 1|
-[mariadb] expected_sets => |1|
 [mariadb] split_reads => (none)
 [mariadb] one_batch => |DECLARE @x int = 1;\u{a}SELECT @x\u{a}GO\u{a}SELECT * FROM #tmp|
 [mariadb] batch_counts => |ok|
@@ -758,7 +695,6 @@ source: src/sql_snapshots.rs
 [sqlite] queued 0..18 => |DECLARE @x int = 1|
 [sqlite] queued 20..51 => |SELECT @x\u{a}GO\u{a}SELECT * FROM #tmp|
 [sqlite] queued in 0..9 0..18 => |DECLARE @x int = 1|
-[sqlite] expected_sets => |1|
 [sqlite] split_reads => (none)
 [sqlite] one_batch => |DECLARE @x int = 1;\u{a}SELECT @x\u{a}GO\u{a}SELECT * FROM #tmp|
 [sqlite] batch_counts => |ok|
@@ -769,7 +705,6 @@ source: src/sql_snapshots.rs
 [turso] queued 0..18 => |DECLARE @x int = 1|
 [turso] queued 20..51 => |SELECT @x\u{a}GO\u{a}SELECT * FROM #tmp|
 [turso] queued in 0..9 0..18 => |DECLARE @x int = 1|
-[turso] expected_sets => |1|
 [turso] split_reads => (none)
 [turso] one_batch => |DECLARE @x int = 1;\u{a}SELECT @x\u{a}GO\u{a}SELECT * FROM #tmp|
 [turso] batch_counts => |ok|
@@ -780,7 +715,6 @@ source: src/sql_snapshots.rs
 [duckdb] queued 0..18 => |DECLARE @x int = 1|
 [duckdb] queued 20..51 => |SELECT @x\u{a}GO\u{a}SELECT * FROM #tmp|
 [duckdb] queued in 0..9 0..18 => |DECLARE @x int = 1|
-[duckdb] expected_sets => |1|
 [duckdb] split_reads => (none)
 [duckdb] one_batch => |DECLARE @x int = 1;\u{a}SELECT @x\u{a}GO\u{a}SELECT * FROM #tmp|
 [duckdb] batch_counts => |ok|
@@ -791,7 +725,6 @@ source: src/sql_snapshots.rs
 [snowflake] queued 0..18 => |DECLARE @x int = 1|
 [snowflake] queued 20..46 => |SELECT @x\u{a}GO\u{a}SELECT * FROM|
 [snowflake] queued in 0..9 0..18 => |DECLARE @x int = 1|
-[snowflake] expected_sets => |1|
 [snowflake] split_reads => (none)
 [snowflake] one_batch => |DECLARE @x int = 1;\u{a}SELECT @x\u{a}GO\u{a}SELECT * FROM #tmp|
 [snowflake] batch_counts => |ok|
@@ -802,7 +735,6 @@ source: src/sql_snapshots.rs
 [clickhouse] queued 0..18 => |DECLARE @x int = 1|
 [clickhouse] queued 20..51 => |SELECT @x\u{a}GO\u{a}SELECT * FROM #tmp|
 [clickhouse] queued in 0..9 0..18 => |DECLARE @x int = 1|
-[clickhouse] expected_sets => |1|
 [clickhouse] split_reads => (none)
 [clickhouse] one_batch => |DECLARE @x int = 1;\u{a}SELECT @x\u{a}GO\u{a}SELECT * FROM #tmp|
 [clickhouse] batch_counts => |ok|
@@ -814,7 +746,6 @@ source: src/sql_snapshots.rs
 [mssql] queued 0..29 => |DECLARE @x int = 1;\u{a}SELECT @x|
 [mssql] queued 33..51 => |SELECT * FROM #tmp|
 [mssql] queued in 0..9 0..29 => |DECLARE @x int = 1;\u{a}SELECT @x|
-[mssql] expected_sets => |2|
 [mssql] split_reads => (none)
 [mssql] one_batch => error: |The selection holds more than one batch separated by GO, and dbdelve sends one batch at a time.|
 [mssql] batch_counts => |ok|
@@ -833,7 +764,6 @@ source: src/sql_snapshots.rs
 [mongodb] queued 30..32 => |GO|
 [mongodb] queued 33..51 => |SELECT * FROM #tmp|
 [mongodb] queued in 0..9 0..10 => |DECLARE @x|
-[mongodb] expected_sets => |1|
 [mongodb] split_reads => (none)
 [mongodb] one_batch => |DECLARE @x int = 1;\u{a}SELECT @x\u{a}GO\u{a}SELECT * FROM #tmp|
 [mongodb] batch_counts => |ok|
@@ -848,7 +778,6 @@ source: src/sql_snapshots.rs
 [redis] queued 30..32 => |GO|
 [redis] queued 33..51 => |SELECT * FROM #tmp|
 [redis] queued in 0..9 0..19 => |DECLARE @x int = 1;|
-[redis] expected_sets => |1|
 [redis] split_reads => (none)
 [redis] one_batch => |DECLARE @x int = 1;\u{a}SELECT @x\u{a}GO\u{a}SELECT * FROM #tmp|
 [redis] batch_counts => |ok|
@@ -859,7 +788,6 @@ source: src/sql_snapshots.rs
 [generic] queued 0..18 => |DECLARE @x int = 1|
 [generic] queued 20..51 => |SELECT @x\u{a}GO\u{a}SELECT * FROM #tmp|
 [generic] queued in 0..9 0..18 => |DECLARE @x int = 1|
-[generic] expected_sets => |1|
 [generic] split_reads => (none)
 [generic] one_batch => |DECLARE @x int = 1;\u{a}SELECT @x\u{a}GO\u{a}SELECT * FROM #tmp|
 [generic] batch_counts => |ok|
@@ -881,7 +809,6 @@ source: src/sql_snapshots.rs
 [postgres] statement => (none)
 [postgres] queued => (none)
 [postgres] queued in 0..9 => (none)
-[postgres] expected_sets => |1|
 [postgres] split_reads => (none)
 [postgres] one_batch => |/* only a comment */|
 [postgres] batch_counts => |ok|
@@ -890,7 +817,6 @@ source: src/sql_snapshots.rs
 [mysql] statement => (none)
 [mysql] queued => (none)
 [mysql] queued in 0..9 => (none)
-[mysql] expected_sets => |1|
 [mysql] split_reads => (none)
 [mysql] one_batch => |/* only a comment */|
 [mysql] batch_counts => |ok|
@@ -899,7 +825,6 @@ source: src/sql_snapshots.rs
 [mariadb] statement => (none)
 [mariadb] queued => (none)
 [mariadb] queued in 0..9 => (none)
-[mariadb] expected_sets => |1|
 [mariadb] split_reads => (none)
 [mariadb] one_batch => |/* only a comment */|
 [mariadb] batch_counts => |ok|
@@ -908,7 +833,6 @@ source: src/sql_snapshots.rs
 [sqlite] statement => (none)
 [sqlite] queued => (none)
 [sqlite] queued in 0..9 => (none)
-[sqlite] expected_sets => |1|
 [sqlite] split_reads => (none)
 [sqlite] one_batch => |/* only a comment */|
 [sqlite] batch_counts => |ok|
@@ -917,7 +841,6 @@ source: src/sql_snapshots.rs
 [turso] statement => (none)
 [turso] queued => (none)
 [turso] queued in 0..9 => (none)
-[turso] expected_sets => |1|
 [turso] split_reads => (none)
 [turso] one_batch => |/* only a comment */|
 [turso] batch_counts => |ok|
@@ -926,7 +849,6 @@ source: src/sql_snapshots.rs
 [duckdb] statement => (none)
 [duckdb] queued => (none)
 [duckdb] queued in 0..9 => (none)
-[duckdb] expected_sets => |1|
 [duckdb] split_reads => (none)
 [duckdb] one_batch => |/* only a comment */|
 [duckdb] batch_counts => |ok|
@@ -935,7 +857,6 @@ source: src/sql_snapshots.rs
 [snowflake] statement => (none)
 [snowflake] queued => (none)
 [snowflake] queued in 0..9 => (none)
-[snowflake] expected_sets => |1|
 [snowflake] split_reads => (none)
 [snowflake] one_batch => |/* only a comment */|
 [snowflake] batch_counts => |ok|
@@ -944,7 +865,6 @@ source: src/sql_snapshots.rs
 [clickhouse] statement => (none)
 [clickhouse] queued => (none)
 [clickhouse] queued in 0..9 => (none)
-[clickhouse] expected_sets => |1|
 [clickhouse] split_reads => (none)
 [clickhouse] one_batch => |/* only a comment */|
 [clickhouse] batch_counts => |ok|
@@ -953,7 +873,6 @@ source: src/sql_snapshots.rs
 [mssql] statement => (none)
 [mssql] queued => (none)
 [mssql] queued in 0..9 => (none)
-[mssql] expected_sets => |1|
 [mssql] split_reads => (none)
 [mssql] one_batch => ||
 [mssql] batch_counts => |ok|
@@ -962,7 +881,6 @@ source: src/sql_snapshots.rs
 [mongodb] statement => (none)
 [mongodb] queued => (none)
 [mongodb] queued in 0..9 => (none)
-[mongodb] expected_sets => |1|
 [mongodb] split_reads => (none)
 [mongodb] one_batch => |/* only a comment */|
 [mongodb] batch_counts => |ok|
@@ -971,7 +889,6 @@ source: src/sql_snapshots.rs
 [redis] statement 0..20 => |/* only a comment */|
 [redis] queued 0..20 => |/* only a comment */|
 [redis] queued in 0..9 0..20 => |/* only a comment */|
-[redis] expected_sets => |1|
 [redis] split_reads => (none)
 [redis] one_batch => |/* only a comment */|
 [redis] batch_counts => |ok|
@@ -980,7 +897,6 @@ source: src/sql_snapshots.rs
 [generic] statement => (none)
 [generic] queued => (none)
 [generic] queued in 0..9 => (none)
-[generic] expected_sets => |1|
 [generic] split_reads => (none)
 [generic] one_batch => |/* only a comment */|
 [generic] batch_counts => |ok|
@@ -1002,7 +918,6 @@ source: src/sql_snapshots.rs
 [postgres] queued 0..18 => |SELECT 'a\u{a}GO\u{a}b'\u{a}GO|
 [postgres] queued 19..27 => |SELECT 2|
 [postgres] queued in 0..9 0..18 => |SELECT 'a\u{a}GO\u{a}b'\u{a}GO|
-[postgres] expected_sets => |1|
 [postgres] split_reads => (none)
 [postgres] one_batch => |SELECT 'a\u{a}GO\u{a}b'\u{a}GO\u{a}SELECT 2|
 [postgres] batch_counts => |ok|
@@ -1013,7 +928,6 @@ source: src/sql_snapshots.rs
 [mysql] queued 0..18 => |SELECT 'a\u{a}GO\u{a}b'\u{a}GO|
 [mysql] queued 19..27 => |SELECT 2|
 [mysql] queued in 0..9 0..18 => |SELECT 'a\u{a}GO\u{a}b'\u{a}GO|
-[mysql] expected_sets => |1|
 [mysql] split_reads => (none)
 [mysql] one_batch => |SELECT 'a\u{a}GO\u{a}b'\u{a}GO\u{a}SELECT 2|
 [mysql] batch_counts => |ok|
@@ -1024,7 +938,6 @@ source: src/sql_snapshots.rs
 [mariadb] queued 0..18 => |SELECT 'a\u{a}GO\u{a}b'\u{a}GO|
 [mariadb] queued 19..27 => |SELECT 2|
 [mariadb] queued in 0..9 0..18 => |SELECT 'a\u{a}GO\u{a}b'\u{a}GO|
-[mariadb] expected_sets => |1|
 [mariadb] split_reads => (none)
 [mariadb] one_batch => |SELECT 'a\u{a}GO\u{a}b'\u{a}GO\u{a}SELECT 2|
 [mariadb] batch_counts => |ok|
@@ -1035,7 +948,6 @@ source: src/sql_snapshots.rs
 [sqlite] queued 0..18 => |SELECT 'a\u{a}GO\u{a}b'\u{a}GO|
 [sqlite] queued 19..27 => |SELECT 2|
 [sqlite] queued in 0..9 0..18 => |SELECT 'a\u{a}GO\u{a}b'\u{a}GO|
-[sqlite] expected_sets => |1|
 [sqlite] split_reads => (none)
 [sqlite] one_batch => |SELECT 'a\u{a}GO\u{a}b'\u{a}GO\u{a}SELECT 2|
 [sqlite] batch_counts => |ok|
@@ -1046,7 +958,6 @@ source: src/sql_snapshots.rs
 [turso] queued 0..18 => |SELECT 'a\u{a}GO\u{a}b'\u{a}GO|
 [turso] queued 19..27 => |SELECT 2|
 [turso] queued in 0..9 0..18 => |SELECT 'a\u{a}GO\u{a}b'\u{a}GO|
-[turso] expected_sets => |1|
 [turso] split_reads => (none)
 [turso] one_batch => |SELECT 'a\u{a}GO\u{a}b'\u{a}GO\u{a}SELECT 2|
 [turso] batch_counts => |ok|
@@ -1057,7 +968,6 @@ source: src/sql_snapshots.rs
 [duckdb] queued 0..18 => |SELECT 'a\u{a}GO\u{a}b'\u{a}GO|
 [duckdb] queued 19..27 => |SELECT 2|
 [duckdb] queued in 0..9 0..18 => |SELECT 'a\u{a}GO\u{a}b'\u{a}GO|
-[duckdb] expected_sets => |1|
 [duckdb] split_reads => (none)
 [duckdb] one_batch => |SELECT 'a\u{a}GO\u{a}b'\u{a}GO\u{a}SELECT 2|
 [duckdb] batch_counts => |ok|
@@ -1068,7 +978,6 @@ source: src/sql_snapshots.rs
 [snowflake] queued 0..18 => |SELECT 'a\u{a}GO\u{a}b'\u{a}GO|
 [snowflake] queued 19..27 => |SELECT 2|
 [snowflake] queued in 0..9 0..18 => |SELECT 'a\u{a}GO\u{a}b'\u{a}GO|
-[snowflake] expected_sets => |1|
 [snowflake] split_reads => (none)
 [snowflake] one_batch => |SELECT 'a\u{a}GO\u{a}b'\u{a}GO\u{a}SELECT 2|
 [snowflake] batch_counts => |ok|
@@ -1079,7 +988,6 @@ source: src/sql_snapshots.rs
 [clickhouse] queued 0..18 => |SELECT 'a\u{a}GO\u{a}b'\u{a}GO|
 [clickhouse] queued 19..27 => |SELECT 2|
 [clickhouse] queued in 0..9 0..18 => |SELECT 'a\u{a}GO\u{a}b'\u{a}GO|
-[clickhouse] expected_sets => |1|
 [clickhouse] split_reads => (none)
 [clickhouse] one_batch => |SELECT 'a\u{a}GO\u{a}b'\u{a}GO\u{a}SELECT 2|
 [clickhouse] batch_counts => |ok|
@@ -1090,7 +998,6 @@ source: src/sql_snapshots.rs
 [mssql] queued 0..15 => |SELECT 'a\u{a}GO\u{a}b'|
 [mssql] queued 19..27 => |SELECT 2|
 [mssql] queued in 0..9 0..15 => |SELECT 'a\u{a}GO\u{a}b'|
-[mssql] expected_sets => |2|
 [mssql] split_reads 0..15 => |SELECT 'a\u{a}GO\u{a}b'|
 [mssql] split_reads 19..27 => |SELECT 2|
 [mssql] one_batch => error: |The selection holds more than one batch separated by GO, and dbdelve sends one batch at a time.|
@@ -1113,7 +1020,6 @@ source: src/sql_snapshots.rs
 [mongodb] queued 26..27 => |2|
 [mongodb] queued in 0..9 0..8 => |SELECT '|
 [mongodb] queued in 0..9 8..9 => |a|
-[mongodb] expected_sets => |1|
 [mongodb] split_reads => (none)
 [mongodb] one_batch => |SELECT 'a\u{a}GO\u{a}b'\u{a}GO\u{a}SELECT 2|
 [mongodb] batch_counts => |ok|
@@ -1130,7 +1036,6 @@ source: src/sql_snapshots.rs
 [redis] queued 16..18 => |GO|
 [redis] queued 19..27 => |SELECT 2|
 [redis] queued in 0..9 0..9 => |SELECT 'a|
-[redis] expected_sets => |1|
 [redis] split_reads => (none)
 [redis] one_batch => |SELECT 'a\u{a}GO\u{a}b'\u{a}GO\u{a}SELECT 2|
 [redis] batch_counts => |ok|
@@ -1141,7 +1046,6 @@ source: src/sql_snapshots.rs
 [generic] queued 0..18 => |SELECT 'a\u{a}GO\u{a}b'\u{a}GO|
 [generic] queued 19..27 => |SELECT 2|
 [generic] queued in 0..9 0..18 => |SELECT 'a\u{a}GO\u{a}b'\u{a}GO|
-[generic] expected_sets => |1|
 [generic] split_reads => (none)
 [generic] one_batch => |SELECT 'a\u{a}GO\u{a}b'\u{a}GO\u{a}SELECT 2|
 [generic] batch_counts => |ok|
@@ -1165,7 +1069,6 @@ source: src/sql_snapshots.rs
 [postgres] queued 9..20 => |SELECT 1\u{a}GO|
 [postgres] queued 21..29 => |SELECT 2|
 [postgres] queued in 0..9 => (none)
-[postgres] expected_sets => |1|
 [postgres] split_reads => (none)
 [postgres] one_batch => |/*\u{a}GO\u{a}*/\u{a}SELECT 1\u{a}GO\u{a}SELECT 2|
 [postgres] batch_counts => |ok|
@@ -1176,7 +1079,6 @@ source: src/sql_snapshots.rs
 [mysql] queued 9..20 => |SELECT 1\u{a}GO|
 [mysql] queued 21..29 => |SELECT 2|
 [mysql] queued in 0..9 => (none)
-[mysql] expected_sets => |1|
 [mysql] split_reads => (none)
 [mysql] one_batch => |/*\u{a}GO\u{a}*/\u{a}SELECT 1\u{a}GO\u{a}SELECT 2|
 [mysql] batch_counts => |ok|
@@ -1187,7 +1089,6 @@ source: src/sql_snapshots.rs
 [mariadb] queued 9..20 => |SELECT 1\u{a}GO|
 [mariadb] queued 21..29 => |SELECT 2|
 [mariadb] queued in 0..9 => (none)
-[mariadb] expected_sets => |1|
 [mariadb] split_reads => (none)
 [mariadb] one_batch => |/*\u{a}GO\u{a}*/\u{a}SELECT 1\u{a}GO\u{a}SELECT 2|
 [mariadb] batch_counts => |ok|
@@ -1198,7 +1099,6 @@ source: src/sql_snapshots.rs
 [sqlite] queued 9..20 => |SELECT 1\u{a}GO|
 [sqlite] queued 21..29 => |SELECT 2|
 [sqlite] queued in 0..9 => (none)
-[sqlite] expected_sets => |1|
 [sqlite] split_reads => (none)
 [sqlite] one_batch => |/*\u{a}GO\u{a}*/\u{a}SELECT 1\u{a}GO\u{a}SELECT 2|
 [sqlite] batch_counts => |ok|
@@ -1209,7 +1109,6 @@ source: src/sql_snapshots.rs
 [turso] queued 9..20 => |SELECT 1\u{a}GO|
 [turso] queued 21..29 => |SELECT 2|
 [turso] queued in 0..9 => (none)
-[turso] expected_sets => |1|
 [turso] split_reads => (none)
 [turso] one_batch => |/*\u{a}GO\u{a}*/\u{a}SELECT 1\u{a}GO\u{a}SELECT 2|
 [turso] batch_counts => |ok|
@@ -1220,7 +1119,6 @@ source: src/sql_snapshots.rs
 [duckdb] queued 9..20 => |SELECT 1\u{a}GO|
 [duckdb] queued 21..29 => |SELECT 2|
 [duckdb] queued in 0..9 => (none)
-[duckdb] expected_sets => |1|
 [duckdb] split_reads => (none)
 [duckdb] one_batch => |/*\u{a}GO\u{a}*/\u{a}SELECT 1\u{a}GO\u{a}SELECT 2|
 [duckdb] batch_counts => |ok|
@@ -1231,7 +1129,6 @@ source: src/sql_snapshots.rs
 [snowflake] queued 9..20 => |SELECT 1\u{a}GO|
 [snowflake] queued 21..29 => |SELECT 2|
 [snowflake] queued in 0..9 => (none)
-[snowflake] expected_sets => |1|
 [snowflake] split_reads => (none)
 [snowflake] one_batch => |/*\u{a}GO\u{a}*/\u{a}SELECT 1\u{a}GO\u{a}SELECT 2|
 [snowflake] batch_counts => |ok|
@@ -1242,7 +1139,6 @@ source: src/sql_snapshots.rs
 [clickhouse] queued 9..20 => |SELECT 1\u{a}GO|
 [clickhouse] queued 21..29 => |SELECT 2|
 [clickhouse] queued in 0..9 => (none)
-[clickhouse] expected_sets => |1|
 [clickhouse] split_reads => (none)
 [clickhouse] one_batch => |/*\u{a}GO\u{a}*/\u{a}SELECT 1\u{a}GO\u{a}SELECT 2|
 [clickhouse] batch_counts => |ok|
@@ -1253,7 +1149,6 @@ source: src/sql_snapshots.rs
 [mssql] queued 0..17 => |/*\u{a}GO\u{a}*/\u{a}SELECT 1|
 [mssql] queued 21..29 => |SELECT 2|
 [mssql] queued in 0..9 0..17 => |/*\u{a}GO\u{a}*/\u{a}SELECT 1|
-[mssql] expected_sets => |2|
 [mssql] split_reads 9..17 => |SELECT 1|
 [mssql] split_reads 21..29 => |SELECT 2|
 [mssql] one_batch => error: |The selection holds more than one batch separated by GO, and dbdelve sends one batch at a time.|
@@ -1265,7 +1160,6 @@ source: src/sql_snapshots.rs
 [mongodb] queued 9..27 => |SELECT 1\u{a}GO\u{a}SELECT|
 [mongodb] queued 28..29 => |2|
 [mongodb] queued in 0..9 => (none)
-[mongodb] expected_sets => |1|
 [mongodb] split_reads => (none)
 [mongodb] one_batch => |/*\u{a}GO\u{a}*/\u{a}SELECT 1\u{a}GO\u{a}SELECT 2|
 [mongodb] batch_counts => |ok|
@@ -1286,7 +1180,6 @@ source: src/sql_snapshots.rs
 [redis] queued in 0..9 0..2 => |/*|
 [redis] queued in 0..9 3..5 => |GO|
 [redis] queued in 0..9 6..8 => |*/|
-[redis] expected_sets => |1|
 [redis] split_reads => (none)
 [redis] one_batch => |/*\u{a}GO\u{a}*/\u{a}SELECT 1\u{a}GO\u{a}SELECT 2|
 [redis] batch_counts => |ok|
@@ -1297,7 +1190,6 @@ source: src/sql_snapshots.rs
 [generic] queued 9..20 => |SELECT 1\u{a}GO|
 [generic] queued 21..29 => |SELECT 2|
 [generic] queued in 0..9 => (none)
-[generic] expected_sets => |1|
 [generic] split_reads => (none)
 [generic] one_batch => |/*\u{a}GO\u{a}*/\u{a}SELECT 1\u{a}GO\u{a}SELECT 2|
 [generic] batch_counts => |ok|
@@ -1321,7 +1213,6 @@ source: src/sql_snapshots.rs
 [postgres] queued 0..8 => |SELECT 1|
 [postgres] queued 24..36 => |SELECT 'a;b'|
 [postgres] queued in 0..9 0..8 => |SELECT 1|
-[postgres] expected_sets => |1|
 [postgres] split_reads => (none)
 [postgres] one_batch => |SELECT 1 -- trailing\u{a};\u{a}\u{a}SELECT 'a;b'|
 [postgres] batch_counts => |ok|
@@ -1332,7 +1223,6 @@ source: src/sql_snapshots.rs
 [mysql] queued 0..8 => |SELECT 1|
 [mysql] queued 24..36 => |SELECT 'a;b'|
 [mysql] queued in 0..9 0..8 => |SELECT 1|
-[mysql] expected_sets => |1|
 [mysql] split_reads => (none)
 [mysql] one_batch => |SELECT 1 -- trailing\u{a};\u{a}\u{a}SELECT 'a;b'|
 [mysql] batch_counts => |ok|
@@ -1343,7 +1233,6 @@ source: src/sql_snapshots.rs
 [mariadb] queued 0..8 => |SELECT 1|
 [mariadb] queued 24..36 => |SELECT 'a;b'|
 [mariadb] queued in 0..9 0..8 => |SELECT 1|
-[mariadb] expected_sets => |1|
 [mariadb] split_reads => (none)
 [mariadb] one_batch => |SELECT 1 -- trailing\u{a};\u{a}\u{a}SELECT 'a;b'|
 [mariadb] batch_counts => |ok|
@@ -1354,7 +1243,6 @@ source: src/sql_snapshots.rs
 [sqlite] queued 0..8 => |SELECT 1|
 [sqlite] queued 24..36 => |SELECT 'a;b'|
 [sqlite] queued in 0..9 0..8 => |SELECT 1|
-[sqlite] expected_sets => |1|
 [sqlite] split_reads => (none)
 [sqlite] one_batch => |SELECT 1 -- trailing\u{a};\u{a}\u{a}SELECT 'a;b'|
 [sqlite] batch_counts => |ok|
@@ -1365,7 +1253,6 @@ source: src/sql_snapshots.rs
 [turso] queued 0..8 => |SELECT 1|
 [turso] queued 24..36 => |SELECT 'a;b'|
 [turso] queued in 0..9 0..8 => |SELECT 1|
-[turso] expected_sets => |1|
 [turso] split_reads => (none)
 [turso] one_batch => |SELECT 1 -- trailing\u{a};\u{a}\u{a}SELECT 'a;b'|
 [turso] batch_counts => |ok|
@@ -1376,7 +1263,6 @@ source: src/sql_snapshots.rs
 [duckdb] queued 0..8 => |SELECT 1|
 [duckdb] queued 24..36 => |SELECT 'a;b'|
 [duckdb] queued in 0..9 0..8 => |SELECT 1|
-[duckdb] expected_sets => |1|
 [duckdb] split_reads => (none)
 [duckdb] one_batch => |SELECT 1 -- trailing\u{a};\u{a}\u{a}SELECT 'a;b'|
 [duckdb] batch_counts => |ok|
@@ -1387,7 +1273,6 @@ source: src/sql_snapshots.rs
 [snowflake] queued 0..8 => |SELECT 1|
 [snowflake] queued 24..36 => |SELECT 'a;b'|
 [snowflake] queued in 0..9 0..8 => |SELECT 1|
-[snowflake] expected_sets => |1|
 [snowflake] split_reads => (none)
 [snowflake] one_batch => |SELECT 1 -- trailing\u{a};\u{a}\u{a}SELECT 'a;b'|
 [snowflake] batch_counts => |ok|
@@ -1398,7 +1283,6 @@ source: src/sql_snapshots.rs
 [clickhouse] queued 0..8 => |SELECT 1|
 [clickhouse] queued 24..36 => |SELECT 'a;b'|
 [clickhouse] queued in 0..9 0..8 => |SELECT 1|
-[clickhouse] expected_sets => |1|
 [clickhouse] split_reads => (none)
 [clickhouse] one_batch => |SELECT 1 -- trailing\u{a};\u{a}\u{a}SELECT 'a;b'|
 [clickhouse] batch_counts => |ok|
@@ -1408,7 +1292,6 @@ source: src/sql_snapshots.rs
 [mssql] statement 24..36 => |SELECT 'a;b'|
 [mssql] queued 0..36 => |SELECT 1 -- trailing\u{a};\u{a}\u{a}SELECT 'a;b'|
 [mssql] queued in 0..9 0..36 => |SELECT 1 -- trailing\u{a};\u{a}\u{a}SELECT 'a;b'|
-[mssql] expected_sets => |2|
 [mssql] split_reads 0..8 => |SELECT 1|
 [mssql] split_reads 24..36 => |SELECT 'a;b'|
 [mssql] one_batch => |SELECT 1 -- trailing\u{a};\u{a}\u{a}SELECT 'a;b'|
@@ -1422,7 +1305,6 @@ source: src/sql_snapshots.rs
 [mongodb] queued 24..30 => |SELECT|
 [mongodb] queued 31..36 => |'a;b'|
 [mongodb] queued in 0..9 0..20 => |SELECT 1 -- trailing|
-[mongodb] expected_sets => |1|
 [mongodb] split_reads => (none)
 [mongodb] one_batch => |SELECT 1 -- trailing\u{a};\u{a}\u{a}SELECT 'a;b'|
 [mongodb] batch_counts => |ok|
@@ -1435,7 +1317,6 @@ source: src/sql_snapshots.rs
 [redis] queued 21..22 => |;|
 [redis] queued 24..36 => |SELECT 'a;b'|
 [redis] queued in 0..9 0..20 => |SELECT 1 -- trailing|
-[redis] expected_sets => |1|
 [redis] split_reads => (none)
 [redis] one_batch => |SELECT 1 -- trailing\u{a};\u{a}\u{a}SELECT 'a;b'|
 [redis] batch_counts => |ok|
@@ -1446,7 +1327,6 @@ source: src/sql_snapshots.rs
 [generic] queued 0..8 => |SELECT 1|
 [generic] queued 24..36 => |SELECT 'a;b'|
 [generic] queued in 0..9 0..8 => |SELECT 1|
-[generic] expected_sets => |1|
 [generic] split_reads => (none)
 [generic] one_batch => |SELECT 1 -- trailing\u{a};\u{a}\u{a}SELECT 'a;b'|
 [generic] batch_counts => |ok|
@@ -1468,7 +1348,6 @@ source: src/sql_snapshots.rs
 [postgres] statement 0..27 => |db.a.find({})\u{a}db.b.find({})|
 [postgres] queued 0..27 => |db.a.find({})\u{a}db.b.find({})|
 [postgres] queued in 0..9 0..27 => |db.a.find({})\u{a}db.b.find({})|
-[postgres] expected_sets => |1|
 [postgres] split_reads => (none)
 [postgres] one_batch => |db.a.find({})\u{a}db.b.find({})|
 [postgres] batch_counts => |ok|
@@ -1477,7 +1356,6 @@ source: src/sql_snapshots.rs
 [mysql] statement 0..27 => |db.a.find({})\u{a}db.b.find({})|
 [mysql] queued 0..27 => |db.a.find({})\u{a}db.b.find({})|
 [mysql] queued in 0..9 0..27 => |db.a.find({})\u{a}db.b.find({})|
-[mysql] expected_sets => |1|
 [mysql] split_reads => (none)
 [mysql] one_batch => |db.a.find({})\u{a}db.b.find({})|
 [mysql] batch_counts => |ok|
@@ -1486,7 +1364,6 @@ source: src/sql_snapshots.rs
 [mariadb] statement 0..27 => |db.a.find({})\u{a}db.b.find({})|
 [mariadb] queued 0..27 => |db.a.find({})\u{a}db.b.find({})|
 [mariadb] queued in 0..9 0..27 => |db.a.find({})\u{a}db.b.find({})|
-[mariadb] expected_sets => |1|
 [mariadb] split_reads => (none)
 [mariadb] one_batch => |db.a.find({})\u{a}db.b.find({})|
 [mariadb] batch_counts => |ok|
@@ -1495,7 +1372,6 @@ source: src/sql_snapshots.rs
 [sqlite] statement 0..27 => |db.a.find({})\u{a}db.b.find({})|
 [sqlite] queued 0..27 => |db.a.find({})\u{a}db.b.find({})|
 [sqlite] queued in 0..9 0..27 => |db.a.find({})\u{a}db.b.find({})|
-[sqlite] expected_sets => |1|
 [sqlite] split_reads => (none)
 [sqlite] one_batch => |db.a.find({})\u{a}db.b.find({})|
 [sqlite] batch_counts => |ok|
@@ -1504,7 +1380,6 @@ source: src/sql_snapshots.rs
 [turso] statement 0..27 => |db.a.find({})\u{a}db.b.find({})|
 [turso] queued 0..27 => |db.a.find({})\u{a}db.b.find({})|
 [turso] queued in 0..9 0..27 => |db.a.find({})\u{a}db.b.find({})|
-[turso] expected_sets => |1|
 [turso] split_reads => (none)
 [turso] one_batch => |db.a.find({})\u{a}db.b.find({})|
 [turso] batch_counts => |ok|
@@ -1513,7 +1388,6 @@ source: src/sql_snapshots.rs
 [duckdb] statement 0..27 => |db.a.find({})\u{a}db.b.find({})|
 [duckdb] queued 0..27 => |db.a.find({})\u{a}db.b.find({})|
 [duckdb] queued in 0..9 0..27 => |db.a.find({})\u{a}db.b.find({})|
-[duckdb] expected_sets => |1|
 [duckdb] split_reads => (none)
 [duckdb] one_batch => |db.a.find({})\u{a}db.b.find({})|
 [duckdb] batch_counts => |ok|
@@ -1522,7 +1396,6 @@ source: src/sql_snapshots.rs
 [snowflake] statement 0..27 => |db.a.find({})\u{a}db.b.find({})|
 [snowflake] queued 0..27 => |db.a.find({})\u{a}db.b.find({})|
 [snowflake] queued in 0..9 0..27 => |db.a.find({})\u{a}db.b.find({})|
-[snowflake] expected_sets => |1|
 [snowflake] split_reads => (none)
 [snowflake] one_batch => |db.a.find({})\u{a}db.b.find({})|
 [snowflake] batch_counts => |ok|
@@ -1531,7 +1404,6 @@ source: src/sql_snapshots.rs
 [clickhouse] statement 0..27 => |db.a.find({})\u{a}db.b.find({})|
 [clickhouse] queued 0..27 => |db.a.find({})\u{a}db.b.find({})|
 [clickhouse] queued in 0..9 0..27 => |db.a.find({})\u{a}db.b.find({})|
-[clickhouse] expected_sets => |1|
 [clickhouse] split_reads => (none)
 [clickhouse] one_batch => |db.a.find({})\u{a}db.b.find({})|
 [clickhouse] batch_counts => |ok|
@@ -1540,7 +1412,6 @@ source: src/sql_snapshots.rs
 [mssql] statement 0..27 => |db.a.find({})\u{a}db.b.find({})|
 [mssql] queued 0..27 => |db.a.find({})\u{a}db.b.find({})|
 [mssql] queued in 0..9 0..27 => |db.a.find({})\u{a}db.b.find({})|
-[mssql] expected_sets => |1|
 [mssql] split_reads => (none)
 [mssql] one_batch => |db.a.find({})\u{a}db.b.find({})|
 [mssql] batch_counts => |ok|
@@ -1551,7 +1422,6 @@ source: src/sql_snapshots.rs
 [mongodb] queued 0..13 => |db.a.find({})|
 [mongodb] queued 14..27 => |db.b.find({})|
 [mongodb] queued in 0..9 0..13 => |db.a.find({})|
-[mongodb] expected_sets => |1|
 [mongodb] split_reads => (none)
 [mongodb] one_batch => |db.a.find({})\u{a}db.b.find({})|
 [mongodb] batch_counts => |ok|
@@ -1562,7 +1432,6 @@ source: src/sql_snapshots.rs
 [redis] queued 0..13 => |db.a.find({})|
 [redis] queued 14..27 => |db.b.find({})|
 [redis] queued in 0..9 0..13 => |db.a.find({})|
-[redis] expected_sets => |1|
 [redis] split_reads => (none)
 [redis] one_batch => |db.a.find({})\u{a}db.b.find({})|
 [redis] batch_counts => |ok|
@@ -1571,7 +1440,6 @@ source: src/sql_snapshots.rs
 [generic] statement 0..27 => |db.a.find({})\u{a}db.b.find({})|
 [generic] queued 0..27 => |db.a.find({})\u{a}db.b.find({})|
 [generic] queued in 0..9 0..27 => |db.a.find({})\u{a}db.b.find({})|
-[generic] expected_sets => |1|
 [generic] split_reads => (none)
 [generic] one_batch => |db.a.find({})\u{a}db.b.find({})|
 [generic] batch_counts => |ok|
@@ -1591,7 +1459,6 @@ source: src/sql_snapshots.rs
 [postgres] statement 0..5 => |GET a|
 [postgres] queued 0..5 => |GET a|
 [postgres] queued in 0..9 0..5 => |GET a|
-[postgres] expected_sets => |1|
 [postgres] split_reads => (none)
 [postgres] one_batch => |GET a\u{a}SET b 1|
 [postgres] batch_counts => |ok|
@@ -1600,7 +1467,6 @@ source: src/sql_snapshots.rs
 [mysql] statement 0..5 => |GET a|
 [mysql] queued 0..5 => |GET a|
 [mysql] queued in 0..9 0..5 => |GET a|
-[mysql] expected_sets => |1|
 [mysql] split_reads => (none)
 [mysql] one_batch => |GET a\u{a}SET b 1|
 [mysql] batch_counts => |ok|
@@ -1609,7 +1475,6 @@ source: src/sql_snapshots.rs
 [mariadb] statement 0..5 => |GET a|
 [mariadb] queued 0..5 => |GET a|
 [mariadb] queued in 0..9 0..5 => |GET a|
-[mariadb] expected_sets => |1|
 [mariadb] split_reads => (none)
 [mariadb] one_batch => |GET a\u{a}SET b 1|
 [mariadb] batch_counts => |ok|
@@ -1618,7 +1483,6 @@ source: src/sql_snapshots.rs
 [sqlite] statement 0..5 => |GET a|
 [sqlite] queued 0..5 => |GET a|
 [sqlite] queued in 0..9 0..5 => |GET a|
-[sqlite] expected_sets => |1|
 [sqlite] split_reads => (none)
 [sqlite] one_batch => |GET a\u{a}SET b 1|
 [sqlite] batch_counts => |ok|
@@ -1627,7 +1491,6 @@ source: src/sql_snapshots.rs
 [turso] statement 0..5 => |GET a|
 [turso] queued 0..5 => |GET a|
 [turso] queued in 0..9 0..5 => |GET a|
-[turso] expected_sets => |1|
 [turso] split_reads => (none)
 [turso] one_batch => |GET a\u{a}SET b 1|
 [turso] batch_counts => |ok|
@@ -1636,7 +1499,6 @@ source: src/sql_snapshots.rs
 [duckdb] statement 0..5 => |GET a|
 [duckdb] queued 0..5 => |GET a|
 [duckdb] queued in 0..9 0..5 => |GET a|
-[duckdb] expected_sets => |1|
 [duckdb] split_reads => (none)
 [duckdb] one_batch => |GET a\u{a}SET b 1|
 [duckdb] batch_counts => |ok|
@@ -1645,7 +1507,6 @@ source: src/sql_snapshots.rs
 [snowflake] statement 0..5 => |GET a|
 [snowflake] queued 0..5 => |GET a|
 [snowflake] queued in 0..9 0..5 => |GET a|
-[snowflake] expected_sets => |1|
 [snowflake] split_reads => (none)
 [snowflake] one_batch => |GET a\u{a}SET b 1|
 [snowflake] batch_counts => |ok|
@@ -1654,7 +1515,6 @@ source: src/sql_snapshots.rs
 [clickhouse] statement 0..5 => |GET a|
 [clickhouse] queued 0..5 => |GET a|
 [clickhouse] queued in 0..9 0..5 => |GET a|
-[clickhouse] expected_sets => |1|
 [clickhouse] split_reads => (none)
 [clickhouse] one_batch => |GET a\u{a}SET b 1|
 [clickhouse] batch_counts => |ok|
@@ -1663,7 +1523,6 @@ source: src/sql_snapshots.rs
 [mssql] statement 0..5 => |GET a|
 [mssql] queued 0..13 => |GET a\u{a}SET b 1|
 [mssql] queued in 0..9 0..13 => |GET a\u{a}SET b 1|
-[mssql] expected_sets => |1|
 [mssql] split_reads => (none)
 [mssql] one_batch => |GET a\u{a}SET b 1|
 [mssql] batch_counts => |ok|
@@ -1680,7 +1539,6 @@ source: src/sql_snapshots.rs
 [mongodb] queued in 0..9 0..3 => |GET|
 [mongodb] queued in 0..9 4..5 => |a|
 [mongodb] queued in 0..9 6..11 => |SET b|
-[mongodb] expected_sets => |1|
 [mongodb] split_reads => (none)
 [mongodb] one_batch => |GET a\u{a}SET b 1|
 [mongodb] batch_counts => |ok|
@@ -1692,7 +1550,6 @@ source: src/sql_snapshots.rs
 [redis] queued 6..13 => |SET b 1|
 [redis] queued in 0..9 0..5 => |GET a|
 [redis] queued in 0..9 6..13 => |SET b 1|
-[redis] expected_sets => |1|
 [redis] split_reads => (none)
 [redis] one_batch => |GET a\u{a}SET b 1|
 [redis] batch_counts => |ok|
@@ -1701,7 +1558,6 @@ source: src/sql_snapshots.rs
 [generic] statement 0..5 => |GET a|
 [generic] queued 0..5 => |GET a|
 [generic] queued in 0..9 0..5 => |GET a|
-[generic] expected_sets => |1|
 [generic] split_reads => (none)
 [generic] one_batch => |GET a\u{a}SET b 1|
 [generic] batch_counts => |ok|

@@ -529,34 +529,19 @@ impl Workspace {
             }
         };
 
-        // One statement is its own result, so it replaces whatever queue the
-        // tab was showing rather than appending to it. On SQL Server the
-        // submission is a whole batch, which can answer with a set per
-        // statement in it, so it gets a queue carrying nothing but the empty
-        // grids those sets will need -- `advance_queue` drops it again when
-        // only one set arrives.
-        if let Tab::Query(id) = tab {
-            let spare: Vec<_> = (1..sql::expected_sets(self.engine(), &sql))
-                .map(|_| crate::result_grid::new_grid(window, cx))
-                .collect();
-            if let Some(query) = self
+        // A new run replaces the results it was showing. If this submission
+        // returns more than one set, `advance_queue` opens its result picker.
+        if let Tab::Query(id) = tab
+            && let Some(query) = self
                 .profile_mut()
                 .and_then(|profile| profile.session.query_tab_mut(id))
-            {
-                query.queue = (!spare.is_empty()).then(|| Queue {
-                    sql: text.clone(),
-                    remaining: Vec::new(),
-                    done: Vec::new(),
-                    showing: 0,
-                    awaiting: true,
-                    spare,
-                });
-                // With the old queue goes the claim on the snapshots it was
-                // restored from, or the prune would keep files this tab will
-                // never show again and the next relaunch would raise a strip
-                // over one result.
-                query.queued_results = 0;
-            }
+        {
+            query.queue = None;
+            // With the old queue goes the claim on the snapshots it was
+            // restored from, or the prune would keep files this tab will
+            // never show again and the next relaunch would raise a strip
+            // over one result.
+            query.queued_results = 0;
         }
         self.sent_from(tab, start, &sql);
         self.execute_own(sql, tab, None, cx);
@@ -619,21 +604,15 @@ impl Workspace {
         let Some((first, rest)) = statements.split_first() else {
             return;
         };
-        // One grid per result the run can land, less the first, which the tab's
-        // own slot holds. That is one per statement on four engines; on SQL
-        // Server a batch can answer with a set per statement inside it.
-        let spares = statements
-            .iter()
-            .map(|range| sql::expected_sets(engine, &text[range.clone()]))
-            .sum::<usize>()
-            .saturating_sub(1);
+        // Each later statement needs a fresh grid so it cannot overwrite the
+        // previous statement's result. Extra sets use grids of their own.
         let queue = Queue {
             sql: text.clone(),
             remaining: rest.to_vec(),
             done: Vec::new(),
             showing: 0,
             awaiting: true,
-            spare: (0..spares)
+            spare: (0..rest.len())
                 .map(|_| crate::result_grid::new_grid(window, cx))
                 .collect(),
         };
@@ -669,11 +648,6 @@ impl Workspace {
         let Tab::Query(id) = tab else {
             return;
         };
-        let engine = self.engine();
-        let spares = statements
-            .iter()
-            .map(|range| sql::expected_sets(engine, &text[range.clone()]) - 1)
-            .sum::<usize>();
         let done = statements
             .iter()
             .map(|range| Finished {
@@ -682,9 +656,6 @@ impl Workspace {
                 state: QueryState::Idle,
                 grid: crate::result_grid::new_grid(window, cx),
             })
-            .collect();
-        let spare = (0..spares)
-            .map(|_| crate::result_grid::new_grid(window, cx))
             .collect();
         let Some(profile) = self.profile_mut() else {
             return;
@@ -699,7 +670,7 @@ impl Workspace {
             done,
             showing: 0,
             awaiting: false,
-            spare,
+            spare: Vec::new(),
         });
         query.query = QueryState::Running {
             started: std::time::Instant::now(),
@@ -802,18 +773,11 @@ impl Workspace {
     /// A statement run at once with others has landed in its own entry: put
     /// any further sets of its batch beside it, send the next waiting
     /// statement, and once none is out, hand the tab back.
-    fn land_lane(&mut self, tab: Tab, lane: Lane, rest: Vec<QueryResult>, cx: &mut Context<Self>) {
+    fn land_lane(&mut self, tab: Tab, lane: Lane, rest: Vec<Finished>, cx: &mut Context<Self>) {
         let Tab::Query(id) = tab else {
             return;
         };
-        let issued = self
-            .issued_to(&lane.profile, lane.generation)
-            .map(|profile| &*profile);
-        let engine = issued
-            .map(|profile| profile.config.engine())
-            .unwrap_or_default();
-        let (mode, client_keys) = Self::landing_view(issued, tab);
-        let (extra, dropped, out) = {
+        let out = {
             let Some(queue) = self
                 .issued_to(&lane.profile, lane.generation)
                 .and_then(|profile| profile.session.query_tab_mut(id))
@@ -824,25 +788,24 @@ impl Workspace {
             let Some(at) = queue.lane(lane.start) else {
                 return;
             };
-            let (extra, dropped) = queue.land_sets(at + 1, lane.start, rest);
-            let out = queue.done.iter().any(|finished| {
+            queue.land_sets(at + 1, rest);
+            queue.done.iter().any(|finished| {
                 matches!(
                     finished.state,
                     QueryState::Running { .. } | QueryState::Idle
                 )
-            });
-            (extra, dropped, out)
+            })
         };
-        self.show_sets(extra, dropped, engine, mode, client_keys.as_deref(), cx);
         if out {
             self.start_lane(tab, &lane.profile, lane.generation, cx);
             return;
         }
 
-        let Some(query) = self
-            .issued_to(&lane.profile, lane.generation)
-            .and_then(|profile| profile.session.query_tab_mut(id))
-        else {
+        let Some(profile) = self.issued_to(&lane.profile, lane.generation) else {
+            return;
+        };
+        let engine = profile.config.engine();
+        let Some(query) = profile.session.query_tab_mut(id) else {
             return;
         };
         let Some(queue) = &mut query.queue else {
@@ -874,10 +837,8 @@ impl Workspace {
     /// Land the statement that just finished in the queue's history, and send
     /// the next one — or park the decision when it failed with more to run.
     ///
-    /// `rest` is the submission's result sets after the first, which only a
-    /// SQL Server batch ever has. They land as results of their own, so the
-    /// strip reads one chip per result set however many submissions produced
-    /// them.
+    /// `rest` holds the submission's result sets after the first, each with
+    /// its own chip in the strip.
     ///
     /// On the profile the statement was issued to, `profile` on `generation`,
     /// which need not be the one in front by now.
@@ -886,7 +847,7 @@ impl Workspace {
         profile: &str,
         generation: u64,
         tab: Tab,
-        rest: Vec<db::QueryResult>,
+        rest: Vec<Finished>,
         cx: &mut Context<Self>,
     ) {
         let Tab::Query(id) = tab else {
@@ -896,8 +857,7 @@ impl Workspace {
         let engine = issued
             .map(|profile| profile.config.engine())
             .unwrap_or_default();
-        let (mode, client_keys) = Self::landing_view(issued, tab);
-        let (step, extra, dropped) = {
+        let step = {
             let Some(profile) = self.issued_to(profile, generation) else {
                 return;
             };
@@ -914,7 +874,7 @@ impl Workspace {
             let Some(query) = profile.session.query_tab_mut(id) else {
                 return;
             };
-            if query.queue.is_none() {
+            if query.queue.is_none() && rest.is_empty() {
                 return;
             }
             let failed = matches!(query.query, QueryState::Failed(_));
@@ -923,9 +883,14 @@ impl Workspace {
             // Always set for a statement sent from the buffer, which every
             // statement of a queue is.
             let (start, sent) = query.ran_from.clone().unwrap_or_default();
-            let Some(queue) = &mut query.queue else {
-                return;
-            };
+            let queue = query.queue.get_or_insert_with(|| Queue {
+                sql: String::new(),
+                remaining: Vec::new(),
+                done: Vec::new(),
+                showing: 0,
+                awaiting: true,
+                spare: Vec::new(),
+            });
             // Only a statement the queue itself sent is one of its results.
             if !std::mem::take(&mut queue.awaiting) {
                 return;
@@ -935,25 +900,18 @@ impl Workspace {
             {
                 error.message = format!("{}\n\n{note}", error.message.trim_end());
             }
-            // Only follow the result that just landed if the statement in
-            // flight was what the user was watching. Someone reading an
-            // earlier result stays on it.
-            let following = queue.showing >= queue.done.len();
-            queue.done.push(Finished {
-                sql: sent,
-                start,
-                state,
-                grid,
-            });
-
-            let (extra, dropped) = queue.land_sets(queue.done.len(), start, rest);
-            if following {
-                queue.showing = queue.done.len() - 1;
-            }
-            (next_step(failed, &queue.remaining), extra, dropped)
+            queue.land_statement(
+                Finished {
+                    sql: sent,
+                    start,
+                    state,
+                    grid,
+                },
+                rest,
+            );
+            next_step(failed, &queue.remaining)
         };
 
-        self.show_sets(extra, dropped, engine, mode, client_keys.as_deref(), cx);
         // The next statement is sent and gated through the profile in front,
         // whose tab ids count from zero like every other's.
         let in_front = self
@@ -992,57 +950,6 @@ impl Workspace {
                 }
                 cx.notify();
             }
-        }
-    }
-
-    /// The mode and in-memory sort a queue's result lands under, read before
-    /// the session is borrowed, for the reason the completion handler reads
-    /// them before `slot`.
-    fn landing_view(profile: Option<&Profile>, tab: Tab) -> (Mode, Option<Vec<SortKey>>) {
-        let mode = profile.map(|profile| profile.mode).unwrap_or_default();
-        let client_keys = profile
-            .and_then(|profile| profile.session.sorting(tab))
-            .and_then(Sorting::client_keys)
-            .map(<[SortKey]>::to_vec);
-        (mode, client_keys)
-    }
-
-    /// Fill the grids `Queue::land_sets` took for a batch's further sets, and say
-    /// how many found none.
-    fn show_sets(
-        &mut self,
-        extra: Vec<(Entity<TableState<ResultGrid>>, QueryResult)>,
-        dropped: usize,
-        engine: Engine,
-        mode: Mode,
-        client_keys: Option<&[SortKey]>,
-        cx: &mut Context<Self>,
-    ) {
-        for (grid, set) in extra {
-            // The server's sort is not carried over -- a header click reads
-            // the statement in the buffer, and this set is not the one the
-            // buffer names -- but the view's in-memory keys are, and there is
-            // no layout to carry. A multi-set batch is uneditable, so there is
-            // no target.
-            grid.update(cx, |table, cx| {
-                *table.delegate_mut() = ResultGrid::new(set, mode)
-                    .with_engine(engine)
-                    .with_client_sort(client_keys);
-                table.refresh(cx);
-            });
-        }
-        if dropped > 0 {
-            let (sets, them) = match dropped {
-                1 => ("set", "it is"),
-                _ => ("sets", "they are"),
-            };
-            self.note(
-                format!(
-                    "The batch returned {dropped} more result {sets} than there were grids \
-                     reserved for it, and {them} not shown."
-                ),
-                cx,
-            );
         }
     }
 
@@ -3168,6 +3075,21 @@ impl Workspace {
             let mut unrecorded = recorded
                 .as_ref()
                 .map(|entry| answered(entry, &result, feed.is_some(), started.elapsed(), target));
+            // Only the extra grids need a window. The submission still lands
+            // when that window has closed and the workspace is still alive.
+            let mut result = result;
+            let extra_count = result.as_mut().map_or(0, QueryResult::limit_result_grids);
+            let extra_grids: Vec<_> = if extra_count == 0 {
+                Vec::new()
+            } else {
+                workspace
+                    .update_in(cx, |_, window, cx| {
+                        (0..extra_count)
+                            .map(|_| crate::result_grid::new_grid(window, cx))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
             workspace
                 .update(cx, |workspace, cx| {
                     // A landing for a profile since reconnected is not use of
@@ -3265,6 +3187,15 @@ impl Workspace {
                             .and_then(Sorting::client_keys)
                             .filter(|_| typed.is_none())
                             .map(<[SortKey]>::to_vec);
+                        let start = match (lane.as_ref(), tab) {
+                            (Some(lane), _) => lane.start,
+                            (None, Tab::Query(id)) => profile
+                                .session
+                                .query_tab(id)
+                                .and_then(|query| query.ran_from.as_ref())
+                                .map_or(0, |(start, _)| *start),
+                            _ => 0,
+                        };
                         // Before `slot`: a tab closed mid-run still ran on the
                         // session that died.
                         if lost {
@@ -3647,7 +3578,33 @@ impl Workspace {
                                 // the sets behind the first become results of
                                 // their own and have no business inside this
                                 // one's snapshot.
-                                let rest = std::mem::take(&mut result.rest);
+                                result.keep_sets_with_grids(extra_grids.len());
+                                let rest = std::mem::take(&mut result.rest)
+                                    .into_iter()
+                                    .zip(extra_grids)
+                                    .enumerate()
+                                    .map(|(index, (set, grid))| {
+                                        let state = QueryState::Complete {
+                                            rows: set.total_rows(),
+                                            bytes: set.bytes,
+                                            elapsed: set.elapsed,
+                                            rows_affected: set.rows_affected,
+                                            messages: Vec::new(),
+                                        };
+                                        grid.update(cx, |table, cx| {
+                                            *table.delegate_mut() = ResultGrid::new(set, mode)
+                                                .with_engine(engine)
+                                                .with_client_sort(client_keys.as_deref());
+                                            table.refresh(cx);
+                                        });
+                                        Finished {
+                                            sql: format!("Result {}", index + 2),
+                                            start,
+                                            state,
+                                            grid,
+                                        }
+                                    })
+                                    .collect();
                                 let notice = result.notice.take();
                                 // An `INSERT … RETURNING` grid traces to its
                                 // table like any select, but applying an edit

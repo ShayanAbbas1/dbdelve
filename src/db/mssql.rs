@@ -4499,6 +4499,33 @@ mod tests {
     }
 
     #[test]
+    fn a_sql_server_batch_reports_sets_that_have_no_grid() {
+        use super::super::RESULT_GRID_LIMIT;
+
+        let mut sets = Vec::new();
+        for n in 1..=RESULT_GRID_LIMIT + 2 {
+            open_set(&mut sets, vec![named_column(&format!("set_{n}"))]);
+        }
+        let mut result = collected_sets(sets).result;
+        result.notice = Some("Existing notice.".into());
+        assert_eq!(result.limit_result_grids(), RESULT_GRID_LIMIT - 1);
+        assert_eq!(result.columns[0].name, "set_1");
+        assert_eq!(result.rest.last().unwrap().columns[0].name, "set_16");
+        result.keep_sets_with_grids(0);
+        assert!(result.rest.is_empty());
+        assert_eq!(result.columns[0].name, "set_1");
+        let messages = [
+            "The display limit is 16 result sets. Omitted 2 additional sets.",
+            "Could not display 15 additional result sets because no window was available.",
+        ];
+        assert_eq!(result.messages, messages);
+        assert_eq!(
+            result.notice.unwrap(),
+            ["Existing notice.", messages[0], messages[1]].join("\n\n")
+        );
+    }
+
+    #[test]
     fn a_preview_reads_unreadable_columns_as_text_and_nothing_else_is_rewritten() {
         let described = QueryResult {
             columns: ["column_name", "system_type_id"]
@@ -5172,6 +5199,34 @@ mod tests {
         assert!(write.columns.is_empty());
         assert_eq!(write.rows_affected, Some(1));
         assert!(write.rest.is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires the repository development database configured through dbdelve_MSSQL_URL"]
+    fn live_a_sql_server_batch_can_return_more_sets_than_the_grid_limit() {
+        use super::super::RESULT_GRID_LIMIT;
+
+        let batch = format!(
+            "DECLARE @n int = 1;
+             WHILE @n <= {} BEGIN
+                 SELECT @n AS item;
+                 SET @n += 1;
+             END",
+            RESULT_GRID_LIMIT + 2
+        );
+        let mut result = live().query(&batch, Fetch::default()).unwrap();
+        assert_eq!(result.rest.len(), RESULT_GRID_LIMIT + 1);
+        assert_eq!(result.limit_result_grids(), RESULT_GRID_LIMIT - 1);
+        assert_eq!(result.rows[0].get(0), Some("1"));
+        let last = RESULT_GRID_LIMIT.to_string();
+        assert_eq!(
+            result.rest.last().unwrap().rows[0].get(0),
+            Some(last.as_str())
+        );
+        assert_eq!(
+            result.notice.as_deref(),
+            Some("The display limit is 16 result sets. Omitted 2 additional sets.")
+        );
     }
 
     #[test]
