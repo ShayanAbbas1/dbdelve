@@ -1484,6 +1484,10 @@ pub fn select_top_sql(engine: Engine, schema: &str, relation: &str) -> Option<St
                 SelectTop::Top => {
                     format!("SELECT TOP 100 * FROM {}", spec.qualified(schema, relation))
                 }
+                SelectTop::FetchFirst => format!(
+                    "SELECT * FROM {} FETCH FIRST 100 ROWS ONLY",
+                    spec.qualified(schema, relation)
+                ),
             }
         }
         Syntax::Mongo => mql::browse::find_preview(relation, "", Some(100), 0),
@@ -3350,6 +3354,14 @@ mod tests {
                 "{engine:?}"
             );
         }
+    }
+
+    #[test]
+    fn oracle_selects_its_top_rows_with_fetch_first() {
+        assert_eq!(
+            select_top_sql(Engine::Oracle, "HR", "EMPLOYEES").as_deref(),
+            Some(r#"SELECT * FROM "HR"."EMPLOYEES" FETCH FIRST 100 ROWS ONLY"#)
+        );
     }
 
     #[test]

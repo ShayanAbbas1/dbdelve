@@ -755,6 +755,16 @@ pub(crate) fn render_settings_panel(
             div()
                 .id("settings-panel")
                 .track_focus(&workspace.settings_focus)
+                .capture_key_up(cx.listener(|workspace, event: &gpui::KeyUpEvent, _, _| {
+                    // XKB translates releases with the modifiers still down.
+                    // A press of ~ can therefore end with a release of grave.
+                    if let Some(capture) = &mut workspace.rebinding
+                        && let Some(held) = capture.held_key.as_deref()
+                        && keybindings::released_prefix_key(held, &event.keystroke.key)
+                    {
+                        capture.held_key = None;
+                    }
+                }))
                 .size_full()
                 .flex()
                 .flex_col()
@@ -1773,11 +1783,20 @@ fn render_keybinding(
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
     let id = spec.id;
-    if workspace.rebinding == Some(id) {
+    if let Some(capture) = workspace
+        .rebinding
+        .as_ref()
+        .filter(|capture| capture.id == id)
+    {
+        let prefix = &capture.prefix;
         return div()
             .text_size(px(layout::chrome(layout::TEXT_SM)))
             .text_color(t.accent)
-            .child("Press any key… (Esc to cancel)")
+            .child(if prefix.is_empty() {
+                "Press any key… (Esc to cancel)".to_string()
+            } else {
+                format!("{prefix} … Next key, Enter to save, Esc to cancel")
+            })
             .into_any_element();
     }
     let overrides = &workspace.settings.custom_keybindings;
@@ -1935,6 +1954,8 @@ mod tests {
             found("sort"),
             [
                 SettingId::DefaultSorting,
+                SettingId::Keybinding("close_other_tabs"),
+                SettingId::Keybinding("close_tabs_right"),
                 SettingId::Keybinding("reset_confirmations"),
                 SettingId::Keybinding("palette_history_filter"),
                 SettingId::Keybinding("palette_history_sort"),

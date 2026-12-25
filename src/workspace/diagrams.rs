@@ -378,9 +378,8 @@ impl Workspace {
             let Some(own) = reading.publish(session) else {
                 return Ok(None);
             };
-            let graph = without_hidden(own.schema_graph(std::slice::from_ref(&schema))?, |name| {
-                listed.shows_relation(&schema, name)
-            });
+            let graph = own.schema_graph_with(std::slice::from_ref(&schema), &reading.token)?;
+            let graph = without_hidden(graph, |name| listed.shows_relation(&schema, name));
             let keys_only =
                 wanted.unwrap_or(known_tables.unwrap_or(graph.tables.len()) > KEYS_ONLY_ABOVE);
             let scene = Scene::new(layout::schema(&graph, keys_only));
@@ -529,7 +528,7 @@ impl Workspace {
 fn stop_side_read(side: Arc<SideRead<Connection>>, cx: &mut Context<Workspace>) {
     spawn_cancel(cx.background_executor(), move || {
         if let Some(connection) = side.cancel() {
-            let _ = connection.cancel(&CancelToken::default());
+            let _ = connection.cancel(&side.token);
         }
     })
     .detach();
@@ -541,6 +540,7 @@ fn stop_side_read(side: Arc<SideRead<Connection>>, cx: &mut Context<Workspace>) 
 /// statements are out.
 pub(crate) struct SideRead<T> {
     state: Mutex<Side<T>>,
+    token: CancelToken,
 }
 
 enum Side<T> {
@@ -553,6 +553,7 @@ impl<T> SideRead<T> {
     fn new() -> Self {
         Self {
             state: Mutex::new(Side::Opening),
+            token: CancelToken::default(),
         }
     }
 

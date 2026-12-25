@@ -233,7 +233,16 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   tab, so the gate, the mode and the engine of what runs next are that
   connection's; a middle click or the close button does the same
   (`close_chip`), because a close acts on the front connection and two
-  connections' tab ids collide. Next Tab and Previous Tab walk the whole strip
+  connections' tab ids collide. A right click opens `Workspace::tab_menu`
+  without switching tabs. Its actions target that chip's connection alone.
+  Close Left and Close Right follow the dragged order, empty groups are
+  disabled, and all group closes share Close All's edit and save prompts.
+  Menu hints use `ui::chord_hint` for the full configured chord. Close
+  Others, Close Left and Close Right start unbound. Assigned shortcuts
+  target the focused tab using the same strip order as a right click.
+  Group closes keep running queries open. If activation would resume a
+  parked batch, the menu asks for an explicit connection switch first.
+  Next Tab and Previous Tab walk the whole strip
   and bring a connection forward when they step onto its chip. A coloured
   connection's chips carry its colour only while `color_titlebar` is on: every
   chip's icon in its ink, and the rail under the front chip in that ink
@@ -243,6 +252,12 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   drag, because the strip's bounds and glide are keyed by `TabKey`, which is
   per connection (`ponytail:` in `render_tab_strip`: key them by connection and
   tab to lift it); another connection's chip is reordered after a click.
+- **Split the active pane** with the split button beside New Query or
+  Cmd/Ctrl+K followed by an arrow. Each leaf of `TabSplit` shows one open
+  tab. Drag a chip or pane title to an edge to move it beside the target.
+  A centre drop swaps visible panes or shows a hidden tab in that pane.
+  `tab_drag::landing` drives both the preview and drop. Only a release
+  inside the tab strip reorders chips.
 - **The titlebar's All connections button opens the palette on Connections**
   (`Workspace::open_connections`, also `SwitchConnection`, no default chord).
   Breadcrumbs use the palette's fuzzy matcher on local rows. A project
@@ -679,11 +694,10 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   once.** `sql::queued_statements` splits it and `Queue` on
   the tab is the queue: `remaining` is what has not gone out, `done` holds a
   `Finished` per result kept, and `showing` says which of them the tab's one
-  `query`/`results` pair is displaying. That is one per statement on four
-  engines, where a submission holds one statement; on SQL Server the unit is
-  the batch, so one submission can land several (see the SQL Server batch-results bullet in
-  `docs/agents/engines.md`). Every statement has a chip from the moment Run is
-  pressed: those not yet sent read "queued" and cannot be selected. Each
+  `query`/`results` pair is displaying. A SQL Server batch or a MySQL or
+  MariaDB `CALL` can land several sets from one submission. Every statement
+  in a multi-statement run has a chip from the moment Run is pressed. Those
+  not yet sent read "queued" and cannot be selected. Each
   statement goes out through
   `execute_sql` separately, so `sql::classify` and `sql::gate` answer for each
   one on its own and a statement the gate stops parks a `PendingRun` the rest
@@ -1024,7 +1038,7 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   applies, sent through the same verified apply (the manifest is built from the
   query's projection by real column name); nothing is appended to the buffer and
   the history leaves out that generated run, where a recalled copy would run
-  unverified. On every other target (ClickHouse, Redis, Generic SQL, a plugin,
+  unverified. On every other target (ClickHouse, Databricks, Redis, Generic SQL, a plugin,
   Snowflake, Turso) an edit send clears the grid as it starts and a failure
   is `QueryState::Failed`: a batch with no transaction that failed part way has
   already applied some of a draft, and keeping it would send those rows again.
@@ -1554,6 +1568,19 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   statement on one. `copy` follows the selector, and a single cell still
   copies its raw value without waiting on anything.
 
+  The Export menu's Copy to Clipboard takes the rows or cells picked in the
+  grid, and the whole result when none are picked or another view hides the
+  grid. The palette's Copy Results and the `copy_results` binding always take
+  the whole result. A whole result that fell short (the row limit, a cancel, a
+  snapshot) is never copied short unasked: the dialog Export to File uses asks
+  first (`ExportTo::Clipboard`). It offers only the rows shown, because every
+  row on the clipboard would be held in memory past the row limit. The dialog
+  answers only for the rows it was asked over (`PendingExport::rows_id`), since
+  a batch can bring another result to the front under it. A whole column picked
+  while rows are arriving is refused, and picked rows or cells copy. Picking an
+  "Export as" format moves the keyboard to the grid only while rows are picked
+  there, so `cmd+c` copies them and nobody typing in the editor is interrupted.
+
   A copy as INSERTs of a table needs what the server fills of it, which one
   read on a session of its own tells (`knowing_the_table_then`). Three things
   about that wait are easy to break:
@@ -1639,6 +1666,10 @@ keywords that carry a statement's shape, and the dialect's built-in functions
 and values. It is a `CompletionProvider` implementation and nothing else: the
 popup, its scroll and its keys all belong to gpui-component.
 
+The query editor also offers common table definition words and column types.
+These suggestions stay out of raw filters and the lexer's list of keywords,
+since a name like `text` can still refer to a relation or alias.
+
 The built-ins are data, one table per dialect under `src/db/builtins/` read
 through `Engine::builtins`, offered wherever keywords are and never where a
 relation belongs; a keyword spelled like one is offered once, as the built-in,
@@ -1714,6 +1745,22 @@ every raw bar as well, from `Session::completions`, the provider it last built,
 which is also where a bar turned raw later takes it from. A new bar starts raw:
 one waiting on a column ignores whatever is typed into it.
 
+- **Ctrl-click (Cmd-click on macOS) on a relation's name opens it.** It is the
+  editor's own Go to Definition (`RelationLinks`, installed beside the
+  completion provider on every query buffer): holding the modifier underlines
+  a name the catalog lists, and the click opens it through
+  `open_explorer_target`, as the explorer and Go to Object do, so it runs
+  nothing but that tab's preview and never touches the buffer. The name is
+  read from the dialect's parsed statement (`sql::name_at`) so a column or
+  CTE with the same spelling does not open a table. A bound tab links only
+  inside its database's loaded catalog. A bare name matches in any
+  case and a quoted one exactly, and one listed in several schemas resolves to
+  the session's schema (`Profile::schema_in`) or to nothing, never a guess.
+  Anything else is an ordinary click. The link carries the byte range and
+  hex-encoded names in a `dbdelve:relation/` URI. The editor is mid-update
+  when its handler runs, so the deferred open resolves the range again to
+  reject a stale hover after an edit.
+
 ## Storage and platforms
 
 - **Storage** is decided in `store.rs`: Application Support on macOS,
@@ -1770,7 +1817,14 @@ one waiting on a column ignores whatever is typed into it.
 - **Keybindings** are spelled `secondary-`, which GPUI reads as Cmd on macOS and
   Ctrl elsewhere. Never `cmd-`: on Linux that is Super, which the window manager
   takes first. Every binding is rebindable from Settings (`keybindings.rs`), and
-  a rebind takes effect on the next launch.
+  a rebind takes effect on the next launch. The recorder intercepts keys
+  before GPUI can assemble a chord, so it waits for another stroke when
+  the keys so far start a longer binding. It ignores repeats until the
+  prefix key is released or the window loses focus. Enter saves just
+  the prefix. Saving warns if either shortcut may block the other.
+  Escape cancels. Linux XKB reports shifted punctuation as the resulting
+  symbol, so Previous Connection uses Ctrl+~ there and yields to an existing
+  override starting with that stroke.
   Minimize, Hide and Hide Others are macOS-only (`@macos`); each such default
   (Cmd-M, Cmd-H, Opt-Cmd-H) yields to any valid override starting with that
   chord, including a multi-stroke one.

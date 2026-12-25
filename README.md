@@ -29,7 +29,9 @@ I wanted something which is performant, modern and consumes little ram. The exis
 
 ## Install
 
-**macOS** (Apple Silicon, macOS 12 or later):
+**macOS** (Apple Silicon, macOS 12 or later)
+
+The cask requires Homebrew 6.0.13 or later. If yours is older, run `brew update` first.
 
 ```sh
 brew install --cask ShayanAbbas1/dbdelve/dbdelve
@@ -63,16 +65,15 @@ from source and where your data lives are all in [docs/install.md](docs/install.
 
 ## Supported databases
 
-Postgres, MySQL, MariaDB, SQLite, Turso, DuckDB, Snowflake, SQL Server, MongoDB,
-Redis (and Valkey, KeyDB, Dragonfly) and ClickHouse.
+Postgres, MySQL, MariaDB, SQLite, Turso, DuckDB, Snowflake, Databricks,
+SQL Server, Oracle, MongoDB, Redis (and Valkey, KeyDB, Dragonfly) and ClickHouse.
 
 Any other database with an ODBC driver is reachable through the bundled ODBC
-bridge, with that driver installed: IBM Db2, Oracle, SAP HANA, SAP ASE
+bridge, with that driver installed: IBM Db2, SAP HANA, SAP ASE
 (Sybase), Informix, Teradata, Vertica, Exasol, Firebird, Amazon Redshift,
-Google BigQuery, Databricks, Apache Hive, Trino and Presto, Dremio,
+Google BigQuery, Apache Hive, Trino and Presto, Dremio,
 InterSystems IRIS, Microsoft Access and more. See
 [Connecting through ODBC](docs/odbc.md).
-
 
 ![The welcome screen: paste a connection URL or pick one of the engines, import from DBeaver or TablePlus, or pick a theme](assets/screenshots/welcome.png)
 
@@ -100,6 +101,9 @@ InterSystems IRIS, Microsoft Access and more. See
 
 - **Edits you can read first.** Change a cell and DBDelve writes the `UPDATE`
   for you to check before it runs.
+- **Compare two query results.** Choose Compare → Pin result, pick a unique key,
+  then run a query with the same columns in that tab and choose Compare again.
+  Only fetched rows count, and the view flags either result that hit its limit.
 - **Keep the columns you need.** Hide or pin columns, and the layout survives
   a restart.
 - **Read a row in full** in the row panel, with JSON highlighted, and edit long
@@ -122,13 +126,13 @@ InterSystems IRIS, Microsoft Access and more. See
 
   ![An Explain Analyze plan for a join: each node with its actual and estimated rows and time, and a ×76 misestimate flagged](assets/screenshots/query-plan.png)
 
-- **See a schema as a diagram.** Tables are cards, and each foreign key is
+- **See a schema as a diagram.** Databricks draws the keys declared in Unity Catalog. Tables are cards, and each foreign key is
   drawn between the columns that hold it, marked one or many. Show the whole
   schema, or one table with its parents and children; Keys only hides the
-  rest, and several schemas share one diagram, each in its own frame. Click a
+  rest. Each diagram tab shows one schema. Click a
   table to light up what it joins, drag cards where you want them, and export
   the diagram as SVG, PNG or Mermaid. Postgres, MySQL, MariaDB, SQL Server,
-  SQLite, Turso, DuckDB and Snowflake.
+  SQLite, Turso, DuckDB, Snowflake and Oracle.
 
   ![The ER diagram of the public schema: accounts in focus, joined to orders by a one-to-many edge, the rest of the tables dimmed, and a minimap in the corner](assets/screenshots/diagram.png)
 
@@ -144,6 +148,11 @@ InterSystems IRIS, Microsoft Access and more. See
   the condition its foreign keys imply.
 
   ![Completing accounts. to its columns in a join](assets/screenshots/completion.png)
+
+- **Split screen.** Drag a tab to a pane edge or use the split menu to compare
+  results, with **Run** always visible in each query pane.
+
+  ![Four SQLite queries with their results in a grid](assets/screenshots/split-screen.png)
 
 - **Keyboard-first.** One palette for commands, tables, saved queries, history
   and connections, and every shortcut rebindable.

@@ -24,6 +24,7 @@ use gpui::{KeyBinding, Keystroke};
 
 use gpui_component::input::ShowCompletions;
 
+use crate::actions::CloseRelative;
 use crate::{
     actions::{
         About, AcceptCompletion, AddFilter, ApplyEdits, CancelQuery, CheckForUpdates, ClearFilter,
@@ -33,21 +34,22 @@ use crate::{
         DiagramFocusDown, DiagramFocusLeft, DiagramFocusRight, DiagramFocusUp, DiscardEdits,
         Disconnect, DisconnectAgents, EditCell, ExpandAllSchemas, ExplainQuery, FindInDiagram,
         FocusSidebar, FollowForeignKey, FormatQuery, FuzzyOpen, GoToColumn, Hide, HideColumn,
-        HideOthers, ImportConnections, ImportRows, ImportRowsFromClipboard, Minimize, MoveTabLeft,
-        MoveTabRight, NewConnection, NewProject, NewQuery, NewRow, NextDialogButton, NextEdit,
-        NextPage, NextProfile, NextResult, NextTab, OpenDiagramStructure, OpenDiagramTable,
-        OpenLogsFolder, OpenSettings, OpenSidebarItem, OpenSqlFiles, PaletteHistoryFilter,
-        PaletteHistorySort, PaletteNext, PaletteNextScope, PalettePrevious, PalettePreviousScope,
-        PaletteRowActions, PaletteScopeLeft, PaletteScopeRight, PreviousDialogButton, PreviousEdit,
-        PreviousPage, PreviousProfile, PreviousResult, PreviousTab, Quit, RefreshConnection,
-        RefreshRelation, ResetConfirmations, ResetEditorZoom, RollbackTransaction, RunQuery,
-        SaveQuery, SaveQueryAs, SearchEverything, SelectDatabase, SelectTheme, SetDefault,
-        SetEmpty, SetMode, SetNull, ShowAll, ShowAllColumns, ShowEditor, ShowMessages,
-        ShowReferences, SortActiveColumn, SubmitConnection, SwitchConnection, TickDialogBox,
-        ToggleAutoCommit, ToggleComment, ToggleJsonResults, ToggleMapResults, ToggleNextJoin,
-        TogglePinColumn, ToggleResults, ToggleResultsFocus, ToggleRowEdit, ToggleRowPanel,
-        ToggleSidebar, ToggleStructure, UsersListFirst, UsersListLast, UsersListNext,
-        UsersListPrevious, ZoomEditorIn, ZoomEditorOut,
+        HideOthers, HidePane, ImportConnections, ImportRows, ImportRowsFromClipboard, Minimize,
+        MoveTabLeft, MoveTabRight, NewConnection, NewProject, NewQuery, NewRow, NextDialogButton,
+        NextEdit, NextPage, NextProfile, NextResult, NextTab, OpenDiagramStructure,
+        OpenDiagramTable, OpenLogsFolder, OpenSettings, OpenSidebarItem, OpenSqlFiles,
+        PaletteHistoryFilter, PaletteHistorySort, PaletteNext, PaletteNextScope, PalettePrevious,
+        PalettePreviousScope, PaletteRowActions, PaletteScopeLeft, PaletteScopeRight,
+        PreviousDialogButton, PreviousEdit, PreviousPage, PreviousProfile, PreviousResult,
+        PreviousTab, Quit, RefreshConnection, RefreshRelation, ResetConfirmations, ResetEditorZoom,
+        RollbackTransaction, RunQuery, SaveQuery, SaveQueryAs, SearchEverything, SelectDatabase,
+        SelectTheme, SetDefault, SetEmpty, SetMode, SetNull, ShowAll, ShowAllColumns, ShowEditor,
+        ShowMessages, ShowReferences, SortActiveColumn, SplitDown, SplitLeft, SplitRight, SplitUp,
+        SubmitConnection, SwitchConnection, TickDialogBox, ToggleAutoCommit, ToggleComment,
+        ToggleJsonResults, ToggleMapResults, ToggleNextJoin, TogglePinColumn, ToggleResults,
+        ToggleResultsFocus, ToggleRowEdit, ToggleRowPanel, ToggleSidebar, ToggleSplit,
+        ToggleStructure, UsersListFirst, UsersListLast, UsersListNext, UsersListPrevious,
+        ZoomEditorIn, ZoomEditorOut,
     },
     db::ExplainMode,
     export::FixedCopy,
@@ -80,6 +82,24 @@ pub(crate) fn is_modifier(key: &str) -> bool {
     matches!(key, "shift" | "control" | "alt" | "platform" | "function")
 }
 
+/// XKB reports a translated symbol on key-up. GPUI omits the scan code,
+/// so also accept the shifted and plain symbols of the same US layout key.
+/// This comparison only ends repeat suppression. Bindings keep their symbols.
+pub(crate) fn released_prefix_key(held: &str, released: &str) -> bool {
+    if held == released {
+        return true;
+    }
+    let ([down], [up]) = (held.as_bytes(), released.as_bytes()) else {
+        return false;
+    };
+    const PLAIN: &[u8] = br#"`1234567890-=[]\;',./"#;
+    const SHIFT: &[u8] = br##"~!@#$%^&*()_+{}|:"<>?"##;
+    PLAIN
+        .iter()
+        .zip(SHIFT)
+        .any(|(a, b)| (down == a && up == b) || (down == b && up == a))
+}
+
 /// Whether GPUI can read `chord` back. `KeyBinding::new` panics on one it
 /// cannot, and the overrides come off disk -- a hand-edited `profiles.toml`
 /// gets its default back rather than a launch that dies on the keymap.
@@ -94,7 +114,7 @@ pub(crate) fn is_parseable(chord: &str) -> bool {
 // carrying a field can be bound too: `expr` cannot be followed by the closing
 // paren of the row, and every action is spelled here as a literal value.
 macro_rules! registry_spec {
-    (($id:literal, $label:literal, $context:expr, [$($default:literal),*], @macos, $($action:tt)+)) => {
+    (($id:literal, $label:literal, $context:expr, [$($default:expr),*], @macos, $($action:tt)+)) => {
         KeybindingSpec {
             id: $id,
             label: $label,
@@ -103,7 +123,7 @@ macro_rules! registry_spec {
             macos_only: true,
         }
     };
-    (($id:literal, $label:literal, $context:expr, [$($default:literal),*], $($action:tt)+)) => {
+    (($id:literal, $label:literal, $context:expr, [$($default:expr),*], $($action:tt)+)) => {
         KeybindingSpec {
             id: $id,
             label: $label,
@@ -115,7 +135,7 @@ macro_rules! registry_spec {
 }
 
 macro_rules! registry_binding {
-    (($id:literal, $label:literal, $context:expr, [$($default:literal),*], @macos, $($action:tt)+), $overrides:ident, $bindings:ident) => {
+    (($id:literal, $label:literal, $context:expr, [$($default:expr),*], @macos, $($action:tt)+), $overrides:ident, $bindings:ident) => {
         if cfg!(target_os = "macos") {
             let spec = registry_spec!(($id, $label, $context, [$($default),*], @macos, $($action)+));
             for chord in chords_for(&spec, $overrides) {
@@ -123,16 +143,10 @@ macro_rules! registry_binding {
             }
         }
     };
-    (($id:literal, $label:literal, $context:expr, [$($default:literal),*], $($action:tt)+), $overrides:ident, $bindings:ident) => {
-        match $overrides.get($id) {
-            Some(chord) if is_parseable(chord) => {
-                $bindings.push(KeyBinding::new(chord, $($action)+, $context))
-            }
-            _ => {
-                for default in [$($default),*] {
-                    $bindings.push(KeyBinding::new(default, $($action)+, $context));
-                }
-            }
+    (($id:literal, $label:literal, $context:expr, [$($default:expr),*], $($action:tt)+), $overrides:ident, $bindings:ident) => {
+        let spec = registry_spec!(($id, $label, $context, [$($default),*], $($action)+));
+        for chord in chords_for(&spec, $overrides) {
+            $bindings.push(KeyBinding::new(chord, $($action)+, $context));
         }
     };
 }
@@ -155,6 +169,14 @@ macro_rules! registry {
     };
 }
 
+// GPUI on Linux takes the shifted symbol from XKB and drops Shift for
+// punctuation. On a US layout Ctrl+Shift+grave therefore arrives as Ctrl+~.
+const PREVIOUS_PROFILE: &str = if cfg!(target_os = "linux") {
+    "ctrl-~"
+} else {
+    "ctrl-shift-`"
+};
+
 registry! {
     ("run_query", "Run Query", None, ["secondary-enter"], RunQuery),
     // Only the planning mode gets a chord. The other one runs the statement,
@@ -174,6 +196,9 @@ registry! {
     ("new_connection", "New Connection", None, ["secondary-shift-n"], NewConnection),
     ("new_project", "New Project", None, [], NewProject),
     ("close_tab", "Close Tab", None, ["secondary-w"], CloseTab),
+    ("close_other_tabs", "Close Other Tabs", None, [], CloseRelative::Others),
+    ("close_tabs_left", "Close Tabs to the Left", None, [], CloseRelative::Left),
+    ("close_tabs_right", "Close Tabs to the Right", None, [], CloseRelative::Right),
     // Zed's chord for closing every item in a pane.
     ("close_all_tabs", "Close All Tabs", None, ["secondary-k w"], CloseAllTabs),
     ("refresh_relation", "Refresh Rows", None, ["secondary-r"], RefreshRelation),
@@ -181,7 +206,7 @@ registry! {
     ("next_tab", "Next Tab", None, ["ctrl-tab"], NextTab),
     ("previous_tab", "Previous Tab", None, ["ctrl-shift-tab"], PreviousTab),
     ("next_profile", "Next Connection", None, ["ctrl-`"], NextProfile),
-    ("previous_profile", "Previous Connection", None, ["ctrl-shift-`"], PreviousProfile),
+    ("previous_profile", "Previous Connection", None, [PREVIOUS_PROFILE], PreviousProfile),
     ("show_editor", "Dismiss", None, ["escape"], ShowEditor),
     // Still keyed by the id of the cycle this replaced, so an override saved
     // against it keeps working.
@@ -242,6 +267,12 @@ registry! {
     ("toggle_sidebar", "Toggle Sidebar", None, ["secondary-shift-s"], ToggleSidebar),
     // The kill switch for agent access. Unscoped, so it fires wherever focus is.
     ("disconnect_agents", "Disconnect Agents", None, ["secondary-shift-k"], DisconnectAgents),
+    ("split_right", "Split Right", None, ["secondary-k right"], SplitRight),
+    ("split_left", "Split Left", None, ["secondary-k left"], SplitLeft),
+    ("split_up", "Split Up", None, ["secondary-k up"], SplitUp),
+    ("split_down", "Split Down", None, ["secondary-k down"], SplitDown),
+    ("hide_pane", "Hide Pane", None, [], HidePane),
+    ("toggle_split", "Toggle Split Screen", None, ["secondary-k s"], ToggleSplit),
     // The chord VS Code folds its bottom panel with.
     ("toggle_results", "Toggle Results", None, ["secondary-j"], ToggleResults),
     ("toggle_row_panel", "Toggle Row Panel", None, ["secondary-shift-i"], ToggleRowPanel),
@@ -395,7 +426,7 @@ fn same_chord(a: &str, b: &str) -> bool {
 }
 
 /// The chords currently in force for `spec`: its override if it has one,
-/// its shipped defaults otherwise, except that a macOS-only default is
+/// its shipped defaults otherwise, except that a new platform default is
 /// dropped while another action's override starts with it.
 pub(crate) fn chords_for<'a>(
     spec: &'a KeybindingSpec,
@@ -403,9 +434,8 @@ pub(crate) fn chords_for<'a>(
 ) -> Vec<&'a str> {
     match overrides.get(spec.id) {
         Some(chord) if is_parseable(chord) => vec![chord.as_str()],
-        // These defaults copy AppKit's and arrived after users could bind the
-        // same chords, so a user's binding keeps the chord.
-        _ if spec.macos_only
+        // Preserve shortcuts assigned before this default was introduced.
+        _ if (spec.macos_only || (cfg!(target_os = "linux") && spec.id == "previous_profile"))
             && available_registry().any(|other| {
                 other.id != spec.id
                     && overrides.get(other.id).is_some_and(|chord| {
@@ -422,6 +452,21 @@ pub(crate) fn chords_for<'a>(
         }
         _ => spec.defaults.to_vec(),
     }
+}
+
+/// The recorder intercepts strokes before GPUI sees them, so it has to
+/// recognize a prefix itself. Compare parsed keys so Ctrl-K on Linux and
+/// Cmd-K on macOS both find the shipped secondary-k chords.
+pub(crate) fn is_prefix(input: &str, overrides: &HashMap<String, String>) -> bool {
+    available_registry().any(|spec| {
+        chords_for(spec, overrides).into_iter().any(|bound| {
+            let mut strokes = bound.split_whitespace();
+            input
+                .split_whitespace()
+                .all(|key| strokes.next().is_some_and(|stroke| same_chord(key, stroke)))
+                && strokes.next().is_some()
+        })
+    })
 }
 
 /// The label of whichever action already holds `chord` in a context that
@@ -450,6 +495,20 @@ pub(crate) fn conflict(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_existing_ctrl_tilde_override_keeps_its_binding() {
+        let overrides = HashMap::from([("run_query".to_string(), "ctrl-~".to_string())]);
+        let keymap = gpui::Keymap::new(build_bindings(&overrides));
+        let (bindings, _) = keymap.bindings_for_input(&[Keystroke::parse("ctrl-~").unwrap()], &[]);
+        assert_eq!(bindings.len(), 1);
+        assert!(bindings[0].action().partial_eq(&RunQuery));
+        let previous = available_registry()
+            .find(|spec| spec.id == "previous_profile")
+            .unwrap();
+        assert!(chords_for(previous, &overrides).is_empty());
+    }
 
     #[test]
     fn same_context_collision_is_a_conflict() {

@@ -606,6 +606,13 @@ impl Workspace {
         }
 
         let transaction = match editing.engine.all_or_nothing() {
+            Ok(_) if editing.engine.implicit_import_transaction() => vec![
+                div().child("All or nothing").into_any_element(),
+                help(
+                    t,
+                    "Each row runs in its own INSERT on a separate session. The file commits only after every row succeeds.",
+                ),
+            ],
             Ok(_) => vec![
                 segments(
                     editing,

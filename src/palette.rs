@@ -509,6 +509,12 @@ pub enum Command {
     ExpandAllSchemas,
     ToggleResultsFocus,
     ToggleResults,
+    ToggleSplit,
+    SplitRight,
+    SplitLeft,
+    SplitUp,
+    SplitDown,
+    HidePane,
     ToggleRowPanel,
     ToggleRowEdit,
     /// Show the result in front as the view the row names, even if a chord
@@ -2832,6 +2838,7 @@ fn connection_items(workspace: &Workspace) -> Vec<Item> {
             name: &profile.name,
             host: match &profile.config {
                 ConnectionConfig::Snowflake(snowflake) => snowflake.host(),
+                ConnectionConfig::Databricks(config) => config.host.clone(),
                 config => config
                     .server()
                     .map(|server| server.host.clone())
@@ -4070,7 +4077,7 @@ fn schema_items_from<'a>(
 /// bar while its rows are not loading.
 pub(crate) fn row_limit_target(session: &Session) -> Option<(LimitTarget, Option<usize>)> {
     if let Some(tab) = session.active_query_tab() {
-        return Some((LimitTarget::Query(tab.id), tab.row_limit));
+        return Some((LimitTarget::Query(tab.editor.entity_id()), tab.row_limit));
     }
     let tab = session.active_object()?;
     match &tab.body {
@@ -5542,6 +5549,39 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
             "collapse_all_schemas",
         ));
     }
+    if session.is_open(session.active) {
+        items.push(bound(
+            command("Split right", icon::SPLIT, Command::SplitRight, WINDOW),
+            "split_right",
+        ));
+        items.push(bound(
+            command("Split left", icon::SPLIT, Command::SplitLeft, WINDOW),
+            "split_left",
+        ));
+        items.push(bound(
+            command("Split up", icon::SPLIT_DOWN, Command::SplitUp, WINDOW),
+            "split_up",
+        ));
+        items.push(bound(
+            command("Split down", icon::SPLIT_DOWN, Command::SplitDown, WINDOW),
+            "split_down",
+        ));
+        if session.split.is_some() {
+            items.push(bound(
+                command("Hide pane", icon::CLOSE, Command::HidePane, WINDOW),
+                "hide_pane",
+            ));
+        }
+        items.push(bound(
+            command(
+                "Toggle split screen",
+                icon::SPLIT,
+                Command::ToggleSplit,
+                WINDOW,
+            ),
+            "toggle_split",
+        ));
+    }
     if session.active_results().is_some() || session.active_object().is_some() {
         items.push(bound(
             command(
@@ -5585,22 +5625,23 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
     if session.offers_result_views(cx) {
         let shown = session.shown_view(cx);
         for view in ResultView::ALL {
-            let Some(binding) = view.binding().filter(|_| session.offers(view, cx)) else {
+            if view == ResultView::Table || !session.offers(view, cx) {
                 continue;
-            };
+            }
             let to = match shown == view {
                 true => ResultView::Table,
                 false => view,
             };
-            items.push(bound(
-                command(
-                    &format!("Show results {}", to.phrase()),
-                    to.icon(),
-                    Command::ShowResults(to),
-                    WINDOW,
-                ),
-                binding,
-            ));
+            let item = command(
+                &format!("Show results {}", to.phrase()),
+                to.icon(),
+                Command::ShowResults(to),
+                WINDOW,
+            );
+            items.push(match view.binding() {
+                Some(binding) => bound(item, binding),
+                None => item,
+            });
         }
     }
     if matches!(session.active, Tab::Query(_)) {

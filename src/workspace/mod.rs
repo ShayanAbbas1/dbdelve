@@ -19,10 +19,12 @@ mod exports;
 use exports::{ExportFormatMenu, ExportMenu, export_label};
 use transactions::Leaving;
 pub(crate) use transactions::answer_quit_from_app;
+mod comparison;
 mod files;
 mod filter_picker;
 mod filters;
 mod folders;
+pub(crate) use folders::DragLabel;
 mod forms;
 mod grant_edits;
 mod grants_dialog;
@@ -55,6 +57,7 @@ pub(crate) const THEME_RECHECK: std::time::Duration = std::time::Duration::from_
 use crate::export::{Delimited, ExportFormat, InsertTarget, LineEnd, Quoting};
 use gpui_component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
 
+pub(crate) use comparison::{Comparison, render_comparison};
 pub(crate) use diagrams::{SideRead, drawn_in_diagrams};
 pub(crate) use exports::{CsvOptionsDialog, SchemaExportDialog};
 pub(crate) use import_dialog::PreviewGrid;
@@ -68,7 +71,7 @@ pub(crate) use result_map::{ResultMap, render_result_map};
 pub(crate) use users::RolesSide;
 pub(crate) use users::{GrantsOf, GrantsView, RoleForm};
 
-use crate::actions::{DisconnectAgents, ShowAgentActivity};
+use crate::actions::{CloseRelative, DisconnectAgents, ShowAgentActivity};
 use crate::channel::Channel;
 use crate::connection_form::{
     Origin, drops_saved_proxy_password, drops_saved_ssh_password, passphrase_to_persist,
@@ -316,6 +319,14 @@ pub(crate) struct PendingImport {
     pub(crate) project: Option<String>,
 }
 
+pub(crate) struct Rebinding {
+    pub(crate) id: &'static str,
+    pub(crate) prefix: String,
+    // GPUI's keystroke interceptor omits the repeat flag. The panel sees
+    // key-up, so two presses of the same key still count as two strokes.
+    pub(crate) held_key: Option<String>,
+}
+
 pub(crate) struct Workspace {
     pub(crate) profiles: Vec<Profile>,
     /// How many connections each mode change's read-only hold was handed to,
@@ -396,10 +407,8 @@ pub(crate) struct Workspace {
     /// Whether the palette was opened from inside the settings panel -- a
     /// theme or a font being picked -- and so hands the keyboard back there.
     pub(crate) palette_from_settings: bool,
-    /// The action id currently listening for its next keystroke, if a
-    /// keyboard row has one mid-capture. Not persisted: a capture in progress
-    /// does not survive the panel closing, let alone a relaunch.
-    pub(crate) rebinding: Option<&'static str>,
+    /// Action and unfinished chord. Closing the panel discards both.
+    pub(crate) rebinding: Option<Rebinding>,
     /// Whether the explorer column is folded away. Not persisted: a hidden
     /// sidebar is a thing done for the next minute, not a preference.
     pub(crate) sidebar_hidden: bool,
@@ -1128,7 +1137,7 @@ impl Workspace {
             this.update(cx, |workspace, cx| {
                 // The palette opens over the panel and holds the keyboard
                 // while it does, as the connection form does in its place.
-                let Some(id) = workspace.rebinding.filter(|_| {
+                let Some(capture) = workspace.rebinding.as_mut().filter(|_| {
                     workspace.settings_open
                         && workspace.palette.is_none()
                         && workspace.form.is_none()
@@ -1150,14 +1159,31 @@ impl Workspace {
                 if keybindings::is_modifier(&keystroke.key) {
                     return;
                 }
+                cx.stop_propagation();
+                if capture.held_key.as_ref() == Some(&keystroke.key) {
+                    return;
+                }
+                let id = capture.id;
+                let mut chord = capture.prefix.clone();
                 if keystroke.key == "escape" {
                     workspace.cancel_rebind(cx);
+                } else if !chord.is_empty() && keystroke.unparse() == "enter" {
+                    workspace.apply_rebind(id, chord, cx);
                 } else {
                     // `unparse`, not `to_string` -- the latter is the glyphs
                     // a menu draws, and nothing reads those back.
-                    workspace.apply_rebind(id, keystroke.unparse(), cx);
+                    if !chord.is_empty() {
+                        chord.push(' ');
+                    }
+                    chord.push_str(&keystroke.unparse());
+                    if keybindings::is_prefix(&chord, &workspace.settings.custom_keybindings) {
+                        capture.prefix = chord;
+                        capture.held_key = Some(keystroke.key);
+                        cx.notify();
+                    } else {
+                        workspace.apply_rebind(id, chord, cx);
+                    }
                 }
-                cx.stop_propagation();
             })
             .ok();
         })
@@ -1213,6 +1239,9 @@ impl Workspace {
             if window.is_window_active() {
                 workspace.check_front_file(window, cx);
                 workspace.look_at_recent_files(cx);
+            } else if let Some(capture) = &mut workspace.rebinding {
+                // A release in another window never reaches this one.
+                capture.held_key = None;
             }
         })
         .detach();
@@ -2122,7 +2151,9 @@ impl Render for Workspace {
         self.sync_row_panel_filter(window, cx);
         self.sync_row_panel_inputs(window, cx);
         self.sync_row_panel_maps(cx);
+        self.sync_insert_choices(window, cx);
         self.sync_result_map(cx);
+        self.sync_comparison(window, cx);
         self.sync_import_sql(window, cx);
         // Where a query tab that reached the front without `activate_tab` gets
         // its snapshot read. `session.active` is written in three places --
@@ -2177,6 +2208,8 @@ impl Render for Workspace {
             let session = &profile.session;
             let view_unmounted = (session.view_focus.contains_focused(window, cx)
                 && !session.offers_result_views(cx))
+                || (session.comparison_focus.contains_focused(window, cx)
+                    && session.shown_view(cx) != ResultView::Compare)
                 || (session
                     .json_results()
                     .is_some_and(|json| json.pane.contains_focused(window, cx))
@@ -2294,7 +2327,7 @@ impl Render for Workspace {
                 Focus::KeyTree(handle)
                 | Focus::Diagram(handle)
                 | Focus::Users(handle)
-                | Focus::Map(handle),
+                | Focus::ViewSwitch(handle),
             ) => handle.focus(window, cx),
             Some(Focus::Window) => self.focus.focus(window, cx),
             None => {}
@@ -3338,6 +3371,7 @@ impl Render for Workspace {
                     .on_action(cx.listener(Self::toggle_messages))
                     .on_action(cx.listener(Self::copy_plan_action))
                     .on_action(cx.listener(Self::set_row_limit))
+                    .on_action(cx.listener(Self::query_menu))
                     .on_action(cx.listener(Self::set_query_limit))
                     .on_action(cx.listener(Self::pick_edit_mode))
                     .on_action(cx.listener(Self::custom_row_limit))
@@ -3356,8 +3390,15 @@ impl Render for Workspace {
                     .on_action(cx.listener(Self::save_query))
                     .on_action(cx.listener(Self::save_query_as))
                     .on_action(cx.listener(Self::close_tab))
+                    .on_action(cx.listener(Self::close_relative))
                     .on_action(cx.listener(Self::close_all_tabs))
                     .on_action(cx.listener(Self::go_to_column))
+                    .on_action(cx.listener(Self::toggle_split))
+                    .on_action(cx.listener(Self::split_right))
+                    .on_action(cx.listener(Self::split_left))
+                    .on_action(cx.listener(Self::split_up))
+                    .on_action(cx.listener(Self::split_down))
+                    .on_action(cx.listener(Self::hide_pane))
                     .on_action(cx.listener(Self::toggle_results))
                     .on_action(cx.listener(Self::toggle_row_panel))
                     .on_action(cx.listener(Self::toggle_json_results))

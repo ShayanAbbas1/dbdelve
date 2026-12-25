@@ -1,9 +1,9 @@
 # AGENTS.md
 
 DBDelve is a native database client in Rust on GPUI for macOS, Linux and Windows,
-speaking Postgres, MySQL, MariaDB, SQLite, DuckDB, Snowflake, SQL Server, MongoDB,
-Redis and ClickHouse, and, through a bundled ODBC bridge, anything an ODBC
-driver reaches.
+speaking Postgres, MySQL, MariaDB, SQLite, DuckDB, Snowflake, SQL Server, Oracle,
+MongoDB, Redis, Databricks and ClickHouse, and, through a bundled ODBC bridge,
+anything an ODBC driver reaches.
 
 The split everything below leans on is _whose SQL it is_. An editor buffer is
 the user's and is never touched uninvited; a browsing surface (an object tab's
@@ -82,12 +82,14 @@ require it, stop and raise it instead.
 
    A cell is editable only when DBDelve can name its row by primary key; when
    it cannot, the grid stays read-only and says why, and never guesses at a
-   predicate. The one exception is a table with no primary key, on Postgres,
-   MySQL, MariaDB, SQLite, DuckDB, SQL Server and ClickHouse: a row is named by
+   predicate. The one exception is a table with no enforced primary key, on Postgres,
+   MySQL, MariaDB, SQLite, DuckDB, SQL Server, Databricks and ClickHouse: a row is named by
    all of its values as read, a NULL as `IS NULL`, and a write runs only when
    exactly one row matches (on the six, the re-read and the count inside the
    apply's transaction; on ClickHouse, an exactly-one-row `COUNT(*)` with the
-   identical predicate before each write). A column that cannot be matched by
+   identical predicate before each write; on Databricks, a scalar count
+   of the identical predicate inside each Delta write and exactly one
+   affected row confirmed before continuing). A column that cannot be matched by
    equality leaves the grid read-only and says why; it is never left out of the
    `WHERE`, and no unique key, rowid or subset of the columns stands in for the
    rest. **Multi-row deletion by predicate is not admitted.**
@@ -217,7 +219,8 @@ in the graph.
   changes what DBDelve sends to the server. Treat them like the driver pins.
 - **gpui and gpui-component are vendored** under `vendor/` through
   `[patch.crates-io]`: five crates, for the backdrop blur and for a renderer
-  blend-factor fix that keeps glass from going grey. `Cargo.toml` says which
+  blend-factor fix that keeps glass from going grey. A sixth, `oracledb`, is
+  vendored for its own reasons (`docs/agents/stack.md`). `Cargo.toml` says which
   patch each crate carries and when it can be dropped. Every change there is
   marked `dbdelve patch` and re-applied by hand on a bump, so anything that can
   live in DBDelve's own code goes there instead.
@@ -261,6 +264,7 @@ postgresql://dbdelve:dbdelve@127.0.0.1:55432/dbdelve_dev
 mysql://dbdelve:dbdelve@127.0.0.1:53306/dbdelve_dev
 mariadb://dbdelve:dbdelve@127.0.0.1:53307/dbdelve_dev
 mssql://dbdelve:DBDelve_dev1@127.0.0.1:51433/dbdelve_dev
+oracle://dbdelve:dbdelve@127.0.0.1:51521/FREEPDB1?sslmode=disable
 redis://dbdelve:dbdelve@127.0.0.1:56379/0
 mongodb://dbdelve:dbdelve@127.0.0.1:57017/dbdelve_dev
 clickhouse://dbdelve:dbdelve@127.0.0.1:58123/dbdelve_dev?sslmode=disable

@@ -1615,14 +1615,24 @@ mod tests {
     }
 
     #[test]
-    fn the_ten_engines_add_nothing_to_a_review() {
+    fn only_clickhouse_and_databricks_add_notes_to_a_single_update() {
         for engine in Engine::ALL {
-            if engine != Engine::ClickHouse {
+            if engine == Engine::ClickHouse {
+                assert_eq!(engine.review_notes(UPDATE), [ONE_ROW]);
+                continue;
+            }
+            assert!(engine.review_notes(INSERT).is_empty(), "{engine:?}");
+            if engine == Engine::Databricks {
+                for statement in [UPDATE, DELETE] {
+                    let notes = engine.review_notes(statement);
+                    assert_eq!(notes.len(), 1);
+                    assert!(notes[0].contains("exactly one row"));
+                    assert!(notes[0].contains("stay committed"));
+                }
+            } else {
                 assert!(engine.review_notes(UPDATE).is_empty(), "{engine:?}");
-                assert!(engine.review_notes(INSERT).is_empty(), "{engine:?}");
             }
         }
-        assert!(!Engine::ClickHouse.review_notes(UPDATE).is_empty());
     }
 
     #[test]

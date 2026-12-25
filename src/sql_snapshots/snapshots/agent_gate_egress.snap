@@ -112,6 +112,17 @@ source: src/sql_snapshots.rs
 [snowflake] a subquery: SELECT * FROM t WHERE id IN (SELECT id FROM 'b.csv') => |ro=run rw=run full=run|
 [snowflake] a dotted literal that is no path: SELECT * FROM t WHERE v = '1.2' => |ro=run rw=run full=run|
 [snowflake] a timestamp literal: SELECT * FROM t WHERE ts = '2024-01-02 03:04:05' => |ro=run rw=run full=run|
+[databricks] call remote_query: SELECT * FROM remote_query('x') => |ro=approve(ReadOnly) rw=approve(ReadOnly) full=approve(ReadOnly)|
+[databricks] call read_files: SELECT * FROM read_files('x') => |ro=approve(ReadOnly) rw=approve(ReadOnly) full=approve(ReadOnly)|
+[databricks] call ai_query: SELECT * FROM ai_query('x') => |ro=approve(ReadOnly) rw=approve(ReadOnly) full=approve(ReadOnly)|
+[databricks] a quoted path: SELECT * FROM 'data.csv' => |ro=approve(ReadOnly) rw=approve(ReadOnly) full=approve(ReadOnly)|
+[databricks] a double-quoted path: SELECT * FROM "data.csv" => |ro=approve(ReadOnly) rw=approve(ReadOnly) full=approve(ReadOnly)|
+[databricks] a url: SELECT * FROM 'https://example.com/x.parquet' => |ro=approve(ReadOnly) rw=approve(ReadOnly) full=approve(ReadOnly)|
+[databricks] a comma join: SELECT * FROM 'a.csv' a, 'b.csv' b => |ro=approve(ReadOnly) rw=approve(ReadOnly) full=approve(ReadOnly)|
+[databricks] a join: SELECT * FROM t JOIN 'b.csv' b ON t.id = b.id => |ro=approve(ReadOnly) rw=approve(ReadOnly) full=approve(ReadOnly)|
+[databricks] a subquery: SELECT * FROM t WHERE id IN (SELECT id FROM 'b.csv') => |ro=approve(ReadOnly) rw=approve(ReadOnly) full=approve(ReadOnly)|
+[databricks] a dotted literal that is no path: SELECT * FROM t WHERE v = '1.2' => |ro=approve(ReadOnly) rw=approve(ReadOnly) full=approve(ReadOnly)|
+[databricks] a timestamp literal: SELECT * FROM t WHERE ts = '2024-01-02 03:04:05' => |ro=run rw=run full=run|
 [clickhouse] call url: SELECT * FROM url('x') => |ro=approve(ReadOnly) rw=approve(ReadOnly) full=approve(ReadOnly)|
 [clickhouse] call urlcluster: SELECT * FROM urlcluster('x') => |ro=approve(ReadOnly) rw=approve(ReadOnly) full=approve(ReadOnly)|
 [clickhouse] call s3: SELECT * FROM s3('x') => |ro=approve(ReadOnly) rw=approve(ReadOnly) full=approve(ReadOnly)|
@@ -190,6 +201,15 @@ source: src/sql_snapshots.rs
 [mssql] a subquery: SELECT * FROM t WHERE id IN (SELECT id FROM 'b.csv') => |ro=run rw=run full=run|
 [mssql] a dotted literal that is no path: SELECT * FROM t WHERE v = '1.2' => |ro=run rw=run full=run|
 [mssql] a timestamp literal: SELECT * FROM t WHERE ts = '2024-01-02 03:04:05' => |ro=run rw=run full=run|
+[oracle] (no egress list) => (none)
+[oracle] a quoted path: SELECT * FROM 'data.csv' => |ro=run rw=run full=run|
+[oracle] a double-quoted path: SELECT * FROM "data.csv" => |ro=run rw=run full=run|
+[oracle] a url: SELECT * FROM 'https://example.com/x.parquet' => |ro=run rw=run full=run|
+[oracle] a comma join: SELECT * FROM 'a.csv' a, 'b.csv' b => |ro=run rw=run full=run|
+[oracle] a join: SELECT * FROM t JOIN 'b.csv' b ON t.id = b.id => |ro=run rw=run full=run|
+[oracle] a subquery: SELECT * FROM t WHERE id IN (SELECT id FROM 'b.csv') => |ro=run rw=run full=run|
+[oracle] a dotted literal that is no path: SELECT * FROM t WHERE v = '1.2' => |ro=run rw=run full=run|
+[oracle] a timestamp literal: SELECT * FROM t WHERE ts = '2024-01-02 03:04:05' => |ro=run rw=run full=run|
 [mongodb] a quoted path: SELECT * FROM 'data.csv' => |ro=refuse(Unreadable) rw=refuse(Unreadable) full=refuse(Unreadable)|
 [mongodb] a double-quoted path: SELECT * FROM "data.csv" => |ro=refuse(Unreadable) rw=refuse(Unreadable) full=refuse(Unreadable)|
 [mongodb] a url: SELECT * FROM 'https://example.com/x.parquet' => |ro=refuse(Unreadable) rw=refuse(Unreadable) full=refuse(Unreadable)|

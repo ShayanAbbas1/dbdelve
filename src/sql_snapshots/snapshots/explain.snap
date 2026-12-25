@@ -190,6 +190,30 @@ source: src/sql_snapshots.rs
 
 [snowflake] delete · Analyze
   (none)
+[databricks] plain · Plan · explainable => |ok|
+
+[databricks] plain · Plan
+  (none)
+[databricks] filtered · Plan · explainable => |ok|
+
+[databricks] filtered · Plan
+  (none)
+[databricks] delete · Plan · explainable => |ok|
+
+[databricks] delete · Plan
+  (none)
+[databricks] plain · Analyze · explainable => |ok|
+
+[databricks] plain · Analyze
+  (none)
+[databricks] filtered · Analyze · explainable => |ok|
+
+[databricks] filtered · Analyze
+  (none)
+[databricks] delete · Analyze · explainable => |ok|
+
+[databricks] delete · Analyze
+  (none)
 [clickhouse] plain · Plan · explainable => |ok|
 
 [clickhouse] plain · Plan
@@ -240,6 +264,30 @@ source: src/sql_snapshots.rs
 [mssql] delete · Analyze · explainable => |ok|
 
 [mssql] delete · Analyze
+  (none)
+[oracle] plain · Plan · explainable => |ok|
+
+[oracle] plain · Plan
+  (none)
+[oracle] filtered · Plan · explainable => |ok|
+
+[oracle] filtered · Plan
+  (none)
+[oracle] delete · Plan · explainable => |ok|
+
+[oracle] delete · Plan
+  (none)
+[oracle] plain · Analyze · explainable => |ok|
+
+[oracle] plain · Analyze
+  (none)
+[oracle] filtered · Analyze · explainable => |ok|
+
+[oracle] filtered · Analyze
+  (none)
+[oracle] delete · Analyze · explainable => |ok|
+
+[oracle] delete · Analyze
   (none)
 [mongodb] plain · Plan · explainable => |ok|
 

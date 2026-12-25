@@ -242,7 +242,7 @@ passes first. It admits exactly five shapes:
   `X'00' 'aa'` as one literal, with no comment anywhere in the batch (the
   grammar reads MySQL's `#` as an operator, so a `#` counts). No number, column, function call,
   concatenation or subquery is a value DBDelve sets. The predicate is not
-  read on this arm (ClickHouse's, which names rows by every value, is);
+  read on this arm except on ClickHouse and Databricks, which match every value;
   the bytes literal is admitted only as a set value, never in a key, a
   `DELETE` or an `INSERT`. Postgres's is an escape string so that
   `standard_conforming_strings` cannot change what it means, MySQL's is
@@ -265,7 +265,11 @@ passes first. It admits exactly five shapes:
   (never `IS NOT NULL`) on Postgres, MySQL, MariaDB, SQLite, DuckDB and SQL
   Server (`SqlSpec::null_terms`); ClickHouse, whose drafts are not verified,
   also admits `toString(col) = '…'` (the only function call admitted, over a
-  bare column) under `SqlSpec::row_terms`. The `IS NULL` term is read through
+  bare column) under `SqlSpec::row_terms`. Databricks requires every
+  `UPDATE` and `DELETE` to end in `AND (SELECT COUNT(*) FROM <t> WHERE <p>) = 1`
+  (`SqlSpec::counted_match`). The outer predicate permits only equalities and
+  `IS NULL`. The right branch of the outermost AND must count the exact table
+  and predicate from the tree (`sql::write_columns`). The `IS NULL` term is read through
   the spoken engine's spec, so a plugin that speaks one of those dialects is
   admitted it too (`generated_writes`); its driver holds each statement to
   exactly one row or saves nothing;
@@ -373,13 +377,15 @@ A cell is editable only when DBDelve can name its row by primary key; when
 it cannot, the grid stays read-only and says why, and never guesses at a
 predicate.
 
-The one exception is a table with no primary key: a row is named by all of its
+The one exception is a table with no enforced primary key: a row is named by all of its
 values as read, a NULL as `IS NULL`, and a write runs only when exactly one row
 matches. Only a plain read of that one table (`sql::table_read`) is edited so:
 a self-join's columns each name the table, but not which row of it. On the six verified engines the re-read must return one row and the
 write must count one, inside the apply's transaction
 (`sql::draft_deletes_match` holds a `DELETE` to every column of the grid's
-key, as a set). On ClickHouse, before each `UPDATE`, `DELETE` or `ALTER` write,
+key, as a set). Databricks counts matches within the write to keep the
+count and change in one Delta snapshot. It stops the batch unless the
+warehouse confirms one affected row. On ClickHouse, before each `UPDATE`, `DELETE` or `ALTER` write,
 an exactly-one-row `COUNT(*)` with the identical predicate (`sql::row_guard`)
 must return one. An update on a table lacking the block columns is spelled
 `ALTER TABLE <t> UPDATE <assignments> WHERE <predicate> SETTINGS
@@ -587,6 +593,12 @@ as a plain write that names none, and that stays a residual. The option words
 are matched anywhere after the name, so a key or value spelled like one is named
 an expiry too, which is the safe direction. Only the agent path reads either:
 the human path rates all of these as writes.
+
+**Databricks SQL has no persistent session.** The agent gate refuses
+credential lookups (`SqlSpec::disclosure_functions`) and asks before
+external reads such as `read_files` and paths quoted with backticks.
+The human and agent gates both require more than Read-only for
+`http_request` and reflective Java calls.
 
 **Egress is its own list.** `SqlSpec::egress_functions` names the functions that
 read a file, a URL, a program or another server, or run text that may

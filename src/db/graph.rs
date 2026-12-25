@@ -1,7 +1,7 @@
 //! The tables and declared keys of one or more schemas, as the ER diagram
 //! draws them.
 //!
-//! Read in bulk by [`super::Connection::schema_graph`], separately from the
+//! Read in bulk by [`super::Connection::schema_graph_with`], separately from the
 //! catalog, which must never hold columns, and slimmer than a [`super::Structure`]
 //! per table: no defaults, indexes or constraint text, only what a card and an
 //! edge show. Names are [`SharedString`] because that is what shaping text
@@ -16,7 +16,7 @@ use super::{DbError, Engine, QueryResult, nullable_cell, required_cell, unexpect
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SchemaGraph {
     /// The schemas read, in the order they were asked for, each once
-    /// ([`super::Connection::schema_graph`] drops a repeat).
+    /// ([`super::Connection::schema_graph_with`] drops a repeat).
     pub schemas: Vec<SharedString>,
     /// Base tables only, in the order the catalog lists them. Partitions are
     /// folded into their parent, and views are not drawn.

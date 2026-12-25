@@ -324,6 +324,35 @@ impl Workspace {
                     );
                 }
             }
+            Fields::Warehouse => {
+                connection.extend(
+                    [
+                        field_row("host", "Workspace host", &form.host, bare(&form.host), t),
+                        field_row(
+                            "warehouse",
+                            "Warehouse ID",
+                            &form.warehouse,
+                            bare(&form.warehouse),
+                            t,
+                        ),
+                        field_row(
+                            "database",
+                            "Catalog",
+                            &form.database,
+                            bare(&form.database),
+                            t,
+                        ),
+                        field_row(
+                            "password",
+                            "Access token",
+                            &form.password,
+                            secret_field(form, SecretField::Password, t, cx),
+                            t,
+                        ),
+                    ]
+                    .map(IntoElement::into_any_element),
+                );
+            }
             Fields::Server => {
                 // An SRV name takes no port: its records name each server's
                 // own.
@@ -557,20 +586,25 @@ impl Workspace {
             // reads as though it does. Beside a service it makes `require`
             // check, and the service may be what sets a verifying mode.
             if form.shows_root_certificate(cx) {
+                let browse =
+                    browse_button("browse-root-certificate", &form.root_certificate, t, cx);
                 security.push(
                     field_row(
                         "root-certificate",
-                        "Root certificate",
+                        if form.uses_oracle_wallet() {
+                            "Wallet directory"
+                        } else {
+                            "Root certificate"
+                        },
                         &form.root_certificate,
                         mono_field(&form.root_certificate),
                         t,
                     )
-                    .child(browse_button(
-                        "browse-root-certificate",
-                        &form.root_certificate,
-                        t,
-                        cx,
-                    ))
+                    .child(if form.uses_oracle_wallet() {
+                        browse.tooltip("Choose a directory")
+                    } else {
+                        browse
+                    })
                     .into_any_element(),
                 );
             }
@@ -2559,9 +2593,13 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let wallet = self
+            .form
+            .as_ref()
+            .is_some_and(|form| form.uses_oracle_wallet() && input == form.root_certificate);
         let chosen = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
+            files: !wallet,
+            directories: wallet,
             multiple: false,
             prompt: Some("Choose".into()),
         });
@@ -2576,7 +2614,9 @@ impl Workspace {
                     // The dialog does not hold the window: by now the form may
                     // be another one, or its field gone with the engine or a
                     // switch, and the pick no longer has anywhere to go.
-                    if !shown_file_fields(form, cx).contains(&&input) {
+                    if !shown_file_fields(form, cx).contains(&&input)
+                        || wallet != (form.uses_oracle_wallet() && input == form.root_certificate)
+                    {
                         return;
                     }
                     let path = path.to_string_lossy().into_owned();
@@ -2797,7 +2837,7 @@ impl Workspace {
                 let all = self
                     .profile()
                     .and_then(|profile| profile.session.pending_export.as_ref())
-                    .is_some_and(|pending| pending.every_row.is_ok());
+                    .is_some_and(|pending| pending.offers_every_row());
                 if all { 3 } else { 2 }
             }
             Some("extension-mismatch") => 2,
@@ -2957,7 +2997,7 @@ impl Workspace {
         });
         let every_row = session
             .and_then(|session| session.pending_export.as_ref())
-            .is_some_and(|pending| pending.every_row.is_ok());
+            .is_some_and(|pending| pending.offers_every_row());
         match (dialog, choice) {
             ("import-choice", 0) => self.confirm_import(window, cx),
             ("import-choice", 2) => self.open_palette(PaletteMode::ImportProject, window, cx),
@@ -6393,6 +6433,7 @@ impl Workspace {
                                 });
                                 cx.new(|_| DragLabel {
                                     label: dragged.label.clone(),
+                                    strip: None,
                                     grab,
                                 })
                             })
@@ -7624,6 +7665,7 @@ fn bare(input: &Entity<InputState>) -> Input {
 fn shown_file_fields<'a>(form: &'a ConnectionForm, cx: &App) -> Vec<&'a Entity<InputState>> {
     let fields = form.target().fields();
     match fields {
+        Fields::Warehouse => Vec::new(),
         Fields::File => vec![&form.path],
         Fields::Account => vec![&form.private_key],
         Fields::Server | Fields::ConnectionString => {

@@ -1,0 +1,88 @@
+import subprocess
+import unittest
+from unittest.mock import patch
+
+from plan import APP, DESKTOP, FULL, HOST, LIVE, plan
+
+
+class Selection(unittest.TestCase):
+    def choose(self, *paths, versions=(b"", b""), **options):
+        names = b"".join(path.encode() + b"\0" for path in paths)
+        with patch("subprocess.check_output", side_effect=[b"base\n", names, *versions]):
+            return plan(options.pop("event", "pull_request"), "base", **options)
+
+    def test_docs_and_portable_changes(self):
+        self.assertEqual(self.choose("README.md", "assets/screenshots/a.png"), set())
+        self.assertEqual(self.choose("flake.lock", "nix/package.nix"), set())
+        self.assertEqual(self.choose("src/completion.rs", "docs/agents/session.md"), {"linux"})
+        for asset in ("install.sh", "dbdelve.desktop"):
+            self.assertEqual(self.choose("assets/linux/" + asset), {"linux", "macos"})
+        self.assertEqual(self.choose("assets/linux/icons/dbdelve-32.png"), {"linux"})
+        self.assertEqual(self.choose("assets/themes/zed/ayu.json"), DESKTOP)
+        self.assertEqual(self.choose("src/views.rs", "src/icons.rs"), DESKTOP)
+        self.assertEqual(self.choose("src/views.rs", "src/workspace/e2e.rs"), APP)
+
+    def test_portable_guards_both_sides(self):
+        cfg = b'#[cfg(target_os = "macos")]'
+        self.assertEqual(self.choose("src/map.rs", versions=(cfg, b"")), HOST)
+        self.assertEqual(self.choose("src/map.rs", versions=(b"", cfg)), HOST)
+        self.assertEqual(self.choose("src/map.rs", versions=(b"", b"#[cfg(test)]")), {"linux"})
+        self.assertEqual(self.choose("src/map.rs", versions=(b"", b"fn live_x()")), HOST)
+        self.assertEqual(self.choose("src/explain.rs"), LIVE)
+        self.assertEqual(self.choose("src/sql.rs"), LIVE | {"db2", "plugins"})
+        self.assertEqual(self.choose("src/sql.rs", "src/views.rs"), HOST)
+        self.assertEqual(self.choose("src/mql.rs"), LIVE)
+
+    def test_platform_consumers(self):
+        self.assertEqual(self.choose("vendor/accesskit_macos/src/view.rs"), {"macos", "vendor"})
+        self.assertEqual(self.choose("assets/windows/dbdelve.ico"), {"windows"})
+        self.assertEqual(self.choose("src/update/linux.rs"), {"linux", "macos"})
+        self.assertEqual(self.choose("assets/windows/dbdelve.iss"), {"macos", "windows"})
+
+    def test_union_and_full_fallback(self):
+        self.assertEqual(self.choose("dev/db2/seed.sh"), {"db2"})
+        self.assertEqual(self.choose("dev/db2/seed.sh", "dev/mysql/init.sql"), LIVE | {"db2"})
+        self.assertEqual(self.choose("dev/sqlite/seed.sql"), LIVE)
+        self.assertEqual(self.choose("dev/oracle/init/001-dbdelve-demo.sql"), LIVE)
+        self.assertEqual(self.choose("src/db/oracle.rs"), APP)
+        self.assertEqual(self.choose("dev/duckdb/seed.sql"), APP)
+        self.assertEqual(self.choose("src/db/mysql.rs"), APP)
+        self.assertEqual(self.choose("src/db/mysql.rs", "src/db/spec.rs"), HOST)
+        for path in (
+            "src/db/external.rs", "plugins/odbc/src/main.rs", "compose.yaml",
+            "src/db/functions/generic.txt", "src/db/functions/postgres.txt",
+            "src/db/target.rs", "Cargo.lock", "unknown\nfile", "src/new.rs",
+        ):
+            self.assertEqual(self.choose(path), HOST)
+        for path in ("vendor/gpui-pre/src/lib.rs", ".github/ci/plan.py", ".github/workflows/ci.yml"):
+            self.assertEqual(self.choose(*(["docs/test"] * 301), path), FULL, path)
+
+    def test_drafts_defer_only_known_changes_with_linux_coverage(self):
+        self.assertEqual(self.choose("src/workspace/e2e.rs", draft=True), LIVE)
+        self.assertEqual(self.choose("src/views.rs", draft=True), {"linux"})
+        self.assertEqual(self.choose("src/db/mod.rs", draft=True), LIVE | {"plugins"})
+        self.assertEqual(self.choose("src/update/macos.rs", draft=True), {"macos"})
+        self.assertEqual(self.choose("dev/db2/seed.sh", draft=True), {"db2"})
+        self.assertEqual(self.choose("src/views.rs", "unknown", draft=True), HOST)
+        self.assertEqual(self.choose("src/db/new.rs", draft=True), HOST)
+        self.assertEqual(self.choose("src/db/external/db2.rs", draft=True), HOST)
+        self.assertEqual(self.choose("Cargo.lock", draft=True), HOST)
+        self.assertEqual(self.choose(".github/workflows/ci.yml", draft=True), FULL)
+        self.assertEqual(self.choose("src/views.rs", draft=True, force=True), FULL)
+
+    def test_mixed_drafts_keep_platform_specific_coverage(self):
+        self.assertEqual(self.choose("assets/linux/app", "dev/db2/seed.sql", draft=True),
+                         {"linux", "db2"})
+        self.assertEqual(self.choose("src/update/macos.rs", "assets/linux/app", draft=True),
+                         {"linux", "macos"})
+
+    def test_full_runs_and_missing_history(self):
+        self.assertEqual(self.choose("src/map.rs", event="push"), FULL)
+        self.assertEqual(self.choose("README.md", event="push"), set())
+        self.assertEqual(plan("workflow_dispatch", ""), FULL)
+        self.assertEqual(plan("pull_request", "base", force=True), FULL)
+        self.assertEqual(self.choose(), FULL)
+        with patch("subprocess.check_output", return_value=b"other"):
+            self.assertEqual(plan("pull_request", "base"), FULL)
+        with patch("subprocess.check_output", side_effect=subprocess.CalledProcessError(1, "git")):
+            self.assertEqual(plan("pull_request", "base"), FULL)

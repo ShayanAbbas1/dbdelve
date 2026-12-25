@@ -72,6 +72,55 @@ impl Workspace {
         }
     }
 
+    /// A bound query must never preview a namesake in the connection's
+    /// database. If its own catalog has not loaded yet, offer no link.
+    pub(crate) fn linked_catalog(&self, id: &str) -> Option<(&Catalog, Option<&Binding>)> {
+        let profile = self.profile().filter(|profile| profile.id == id)?;
+        let binding = profile.session.active_query_tab()?.binding.as_ref();
+        let database = binding.map(|binding| binding.database.as_str());
+        Some((catalog_in(profile, database)?, binding))
+    }
+
+    /// Recheck the catalog and the front tab after the deferred click.
+    pub(crate) fn open_relation_named(
+        &mut self,
+        profile: &str,
+        query: u64,
+        schema: &str,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.profile().map(|front| front.session.active) != Some(Tab::Query(query)) {
+            return;
+        }
+        let Some((catalog, binding)) = self.linked_catalog(profile) else {
+            return;
+        };
+        let target = || {
+            let schema_index = catalog
+                .schemas
+                .iter()
+                .position(|listed| listed.name == schema)?;
+            let relation_index = catalog.schemas[schema_index]
+                .relations
+                .iter()
+                .position(|found| found.name == name)?;
+            Some(ExplorerTarget::Relation {
+                schema_index,
+                relation_index,
+            })
+        };
+        if let Some(target) = target() {
+            match binding {
+                Some(binding) => {
+                    self.open_object_on(profile, binding.database.clone(), target, window, cx)
+                }
+                None => self.open_explorer_target(target, window, cx),
+            }
+        }
+    }
+
     /// Open the object `target` names in the catalog read for `database`,
     /// another database of `profile`'s server, as a tab bound to it: the
     /// profile comes to the front first, and a database whose catalog has not
@@ -1839,8 +1888,8 @@ impl Workspace {
     }
 
     /// Tell a relation tab's grid what its structure says about its columns:
-    /// which carry a foreign key, which the server declared `NOT NULL`, and
-    /// which have a default.
+    /// which carry a foreign key, which the server declared `NOT NULL`, which
+    /// have a default, and the values an enum one takes.
     ///
     /// Called from both the structure's arrival and the rows', because they are
     /// two requests and either can land last. A completed run replaces the whole
@@ -1880,6 +1929,12 @@ impl Workspace {
         let not_nullable = columns_not_nullable(&structure.columns);
         let has_default = columns_with_defaults(engine, &structure.columns);
         let generated = columns_generated(engine, &structure.columns);
+        let choices: Vec<(String, Vec<String>)> = structure
+            .columns
+            .iter()
+            .filter(|column| !column.choices.is_empty())
+            .map(|column| (column.name.clone(), column.choices.clone()))
+            .collect();
         let results = results.clone();
         results.update(cx, |table, cx| {
             let grid = table.delegate_mut();
@@ -1889,6 +1944,7 @@ impl Workspace {
             grid.mark_opened(engine.opened_column());
             grid.mark_columns(&not_nullable, &has_default);
             grid.mark_generated(&generated);
+            grid.mark_choices(&choices);
             cx.notify();
         });
     }
@@ -3193,21 +3249,56 @@ impl Workspace {
     }
 
     pub(crate) fn activate_tab(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
+        self.switch_tab(tab, false, window, cx);
+    }
+
+    pub(super) fn switch_tab(
+        &mut self,
+        tab: Tab,
+        hide_current: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // Before anything is written: a Row view's edited row is saved and the
         // tab comes forward once it has landed (`AfterEdits::Activate`). A
         // Draft view is not asked, its draft stays with its tab. A tab just
         // closed holds no edits and mode, so `front_after_close` passes.
-        let front = self.profile().map(|profile| profile.session.active);
-        if let Some(front) = front
-            && front != tab
-            && self
-                .profile()
-                .is_some_and(|profile| profile.session.edit_mode(front) == EditMode::Row)
-            && self.held_for_edits(front, AfterEdits::Activate(tab), cx)
-        {
+        // A Row save can finish after the requested pane has closed.
+        let Some(profile) = self
+            .profile()
+            .filter(|profile| profile.session.is_open(tab))
+        else {
             return;
+        };
+        let front = profile.session.active;
+        if front != tab && profile.session.edit_mode(front) == EditMode::Row {
+            let then = if let Some(handles) = profile
+                .session
+                .split
+                .as_ref()
+                .and_then(|tree| tree.handles(front, tab))
+            {
+                AfterEdits::FocusPane {
+                    handles,
+                    next: tab,
+                    hide_current,
+                }
+            } else {
+                AfterEdits::Activate(tab)
+            };
+            if self.held_for_edits(front, then, cx) {
+                return;
+            }
         }
         if let Some(profile) = self.profile_mut() {
+            let session = &mut profile.session;
+            if hide_current {
+                session.remove_pane(front);
+            } else if !session.shows(tab)
+                && let Some(pane) = session.split.as_mut().and_then(|tree| tree.pane_mut(front))
+            {
+                *pane = Self::tab_pane(tab, window, cx);
+            }
             profile.session.active = tab;
             profile.session.clear_prompts();
             profile.session.editor_needs_focus = true;
