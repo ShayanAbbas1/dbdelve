@@ -1263,9 +1263,11 @@ impl Theme {
             component.colors.list_hover = self.element_hover.into();
             component.colors.list_active = self.selection.into();
             component.colors.list_active_border = self.accent.into();
-            component.colors.scrollbar = self.panel.into();
-            component.colors.scrollbar_thumb = self.border_strong.into();
-            component.colors.scrollbar_thumb_hover = self.element_active.into();
+            // The editor lays its track over text. An opaque track also
+            // cuts a solid strip through the glass in the table gutters.
+            component.colors.scrollbar = TRANSPARENT.into();
+            component.colors.scrollbar_thumb = self.scrollbar_thumb().into();
+            component.colors.scrollbar_thumb_hover = self.text.alpha(0.8).into();
             // The results pane already paints `data_glass` behind the grid, and a
             // second tint over it would only stack toward opaque.
             component.colors.table = TRANSPARENT.into();
@@ -1281,6 +1283,25 @@ impl Theme {
             component.colors.table_row_border = self.border.into();
             component.highlight_theme = self.highlight_theme();
         });
+
+        // Theme::update rebuilds Base's styles. Slim the paint after that
+        // projection, leaving the full track for picking and dragging.
+        let bar = &mut gpui_base::Theme::global_mut(cx).scrollbar;
+        let styles = bar
+            .styles()
+            .clone()
+            .track_active(|track| track.border_color(TRANSPARENT.into()))
+            .thumb(|thumb| thumb.width(gpui::px(layout::SPACE_XS)))
+            .thumb_hover(|thumb| thumb.width(gpui::px(layout::SPACE_SM)))
+            .thumb_active(|thumb| thumb.width(gpui::px(layout::SPACE_SM)));
+        *bar = bar.clone().with_styles(styles);
+    }
+
+    fn scrollbar_thumb(self) -> Rgba {
+        self.text.alpha(match self.appearance {
+            Appearance::Dark => 0.50,
+            Appearance::Light => 0.62,
+        })
     }
 
     /// Built through serde because `ThemeStyle`'s fields are private and it has
@@ -2393,6 +2414,21 @@ mod tests {
                 engine.label(),
                 worst(logo)
             );
+        }
+    }
+
+    #[test]
+    fn the_scrollbar_thumb_reads_on_every_plane() {
+        for t in Theme::all() {
+            for plane in [t.bg, t.panel, t.surface, t.overlay] {
+                check(
+                    t,
+                    "scrollbar thumb",
+                    t.scrollbar_thumb().flatten(plane),
+                    plane,
+                    AA_LARGE,
+                );
+            }
         }
     }
 
