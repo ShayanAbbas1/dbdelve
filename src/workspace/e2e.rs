@@ -2472,6 +2472,37 @@ fn split_screen_drag_another_connection_then_disconnect_it(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+fn split_screen_focus_keeps_a_parked_batch_paused(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = a_in_front_of_b(cx, "view_mode = \"complex\"");
+        cx.simulate_resize(gpui::size(gpui::px(1440.), gpui::px(900.)));
+        let tab = strip_chips(&workspace, cx)[0].1;
+        click_selector(cx, "split-menu");
+        click_selector(cx, "split-right");
+        activate_by_id(&workspace, cx, "b");
+        let left = chip_part(cx, "", "a", tab).unwrap().center();
+        let right = chip_part(cx, "", "b", tab).unwrap().center();
+        assert!(left.x < right.x);
+        workspace.update(cx, |w, _| {
+            let a = w.profiles.iter_mut().find(|p| p.id == "a").unwrap();
+            a.session.parked.push((tab, a.generation));
+        });
+        cx.simulate_click(left, gpui::Modifiers::default());
+        settle(cx);
+        assert_eq!(front_profile(&workspace, cx), "a");
+        assert_eq!(
+            selected_connections_row(&workspace, cx),
+            Some(connection_row("a"))
+        );
+        workspace.read_with(cx, |w, _| {
+            let a = w.profile().unwrap();
+            assert_eq!(a.session.parked, [(tab, a.generation)]);
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn split_screen_runs_on_two_databases_and_follows_focus(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         crate::IGNORE_ENVIRONMENT.set(true);
@@ -2533,6 +2564,16 @@ fn split_screen_runs_on_two_databases_and_follows_focus(cx: &mut TestAppContext)
         settle(cx);
         assert_eq!(front_profile(&workspace, cx), "b");
         assert_eq!(cx.debug_bounds(a).unwrap().center(), left);
+        assert!(buffer(&workspace, cx).is_empty());
+        cx.simulate_keystrokes("secondary-w");
+        settle(cx);
+        assert_eq!(buffer(&workspace, cx), sql);
+        cx.simulate_keystrokes("secondary-w");
+        settle(cx);
+        assert_eq!(front_profile(&workspace, cx), "a");
+        assert_eq!(buffer(&workspace, cx), sql);
+        assert_eq!(cx.debug_bounds(a).unwrap().center(), left);
+        assert_eq!(cx.debug_bounds("focus-other-pane").unwrap(), resized);
         quit(workspace, cx);
     });
 }
@@ -32733,9 +32774,9 @@ fn only_the_front_connections_chips_reorder_in_the_flat_strip(cx: &mut TestAppCo
                 cx.update(|window, cx| window.draw(cx).clear(cx));
             }
             let held = dragging(cx);
-            // Let go well below the chip: over it, the press would be a click
-            // and bring its connection forward.
-            let off = from + gpui::point(gpui::px(12.), gpui::px(300.));
+            // Release above the strip. A chip would activate on click,
+            // and a pane edge would accept even another connection's tab.
+            let off = gpui::point(from.x, gpui::px(2.));
             cx.simulate_mouse_move(off, gpui::MouseButton::Left, none);
             cx.simulate_mouse_up(off, gpui::MouseButton::Left, none);
             settle(cx);
@@ -32748,7 +32789,7 @@ fn only_the_front_connections_chips_reorder_in_the_flat_strip(cx: &mut TestAppCo
         assert!(pick_up(cx, &a.0, a.1), "the front connection's chip drags");
         assert!(
             !pick_up(cx, &b.0, b.1),
-            "another connection's chip is not dragged"
+            "another connection cannot reorder the front strip"
         );
         assert_eq!(front_profile(&workspace, cx), "a");
 

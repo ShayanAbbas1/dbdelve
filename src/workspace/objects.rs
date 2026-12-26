@@ -3271,13 +3271,25 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let tab = view.tab;
-        let Some(index) = self
-            .profiles
-            .iter()
-            .position(|p| p.id == view.profile && p.session.is_open(tab))
-        else {
+        let Some(index) = self.profiles.iter().position(|p| p.id == view.profile) else {
             return;
         };
+        let session = &self.profiles[index].session;
+        let open = session.is_open(tab);
+        // A connection whose last tab was closed can still be chosen in
+        // the picker. Its empty surface takes focus without reviving a tab.
+        let empty_surface = !open
+            && session.active == tab
+            && session.queries.is_empty()
+            && session.objects.is_empty()
+            && self
+                .split
+                .as_ref()
+                .and_then(|t| t.get(pane))
+                .is_some_and(|p| p.selected == view);
+        if !open && !empty_surface {
+            return;
+        }
         // Before anything is written: a Row view's edited row is saved and the
         // tab comes forward once it has landed (`AfterEdits::Activate`). A
         // Draft view is not asked, its draft stays with its tab. A tab just
@@ -3323,7 +3335,7 @@ impl Workspace {
         };
         if let Some(group) = self.split.as_mut().and_then(|tree| tree.group_mut(pane)) {
             self.active_pane = pane;
-            for t in merging.into_iter().chain([view.clone()]) {
+            for t in merging.into_iter().chain(open.then(|| view.clone())) {
                 if !group.tabs.contains(&t) {
                     group.tabs.push(t)
                 }
@@ -3333,11 +3345,10 @@ impl Workspace {
         if hide_current {
             self.detach_views(Some(current), |_| true);
         }
+        self.profiles[index].session.active = tab;
         if self.active != Some(index) {
             self.activate_profile(index, false, cx);
-        }
-        if let Some(profile) = self.profile_mut() {
-            profile.session.active = tab;
+        } else if let Some(profile) = self.profile_mut() {
             profile.session.clear_prompts();
             profile.session.editor_needs_focus = true;
         }

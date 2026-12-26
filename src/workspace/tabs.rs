@@ -928,8 +928,11 @@ impl Workspace {
         let id = tree
             .find(&|p| p.selected == selected)
             .map_or(self.active_pane, |p| p.id);
-        if id == self.active_pane && !tree.get(id).is_some_and(|p| p.tabs.contains(&selected)) {
-            tree.detach(None, &|v| v == &selected);
+        if id == self.active_pane
+            && !tree.get(id).is_some_and(|p| p.tabs.contains(&selected))
+            && let Some(source) = tree.find(&|p| p.tabs.contains(&selected)).map(|p| p.id)
+        {
+            tree.detach(Some(source), &|v| v == &selected);
         }
         let missing: Vec<_> = profile
             .session
@@ -938,7 +941,7 @@ impl Workspace {
             .map(|t| PaneTab::new(profile, t))
             .filter(|v| tree.find(&|p| p.tabs.contains(v)).is_none())
             .collect();
-        if let Some(group) = self.split.as_mut().and_then(|tree| tree.group_mut(id)) {
+        if let Some(group) = tree.group_mut(id) {
             self.active_pane = id;
             group.tabs.extend(missing);
             group.selected = selected;
@@ -1103,13 +1106,8 @@ impl Workspace {
         if self.split.is_some()
             && let Some(profile) = self.profiles.get(index)
         {
-            self.switch_view(
-                self.active_pane,
-                PaneTab::new(profile, tab),
-                false,
-                window,
-                cx,
-            );
+            let view = PaneTab::new(profile, tab);
+            self.switch_view(self.destination(&view), view, false, window, cx);
             return;
         }
         self.bring_forward(index, tab, window, cx);
