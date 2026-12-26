@@ -2519,6 +2519,19 @@ impl ConnectionConfig {
             || self.reaches() != edited.reaches()
     }
 
+    /// A stable file key for local snapshots. Use the same boundary as
+    /// `retargets`, without putting connection details in a filename.
+    pub(crate) fn snapshot_key(&self) -> String {
+        let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+        digest.update(&[u8::from(matches!(self, Self::External(_)))]);
+        let engine = self.engine().as_str();
+        for part in std::iter::once(engine).chain(self.reaches().iter().map(String::as_str)) {
+            digest.update(&(part.len() as u64).to_be_bytes());
+            digest.update(part.as_bytes());
+        }
+        hex::encode(digest.finish().as_ref())
+    }
+
     /// What [`Self::retargets`] compares, one string per part of the target.
     fn reaches(&self) -> Vec<String> {
         let tunnel = [
@@ -9053,6 +9066,19 @@ mod tests {
             change(&mut server);
             ConnectionConfig::postgres(server)
         };
+
+        assert_eq!(
+            stored.snapshot_key(),
+            edited(|server| server.password = "new password".into()).snapshot_key()
+        );
+        assert_ne!(
+            stored.snapshot_key(),
+            edited(|server| server.database = "another".into()).snapshot_key()
+        );
+        assert_ne!(
+            stored.snapshot_key(),
+            edited(|server| server.user = "another".into()).snapshot_key()
+        );
 
         // The same server and database, reached another way.
         assert!(!stored.retargets(&stored.clone()));

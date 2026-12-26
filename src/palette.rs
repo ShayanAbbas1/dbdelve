@@ -3526,7 +3526,7 @@ fn confirm_items(workspace: &Workspace, target: Target) -> Vec<Item> {
             (
                 format!("Remove {}", profile.name),
                 Command::RemoveConnection(index),
-                "its saved queries go too",
+                "also deletes saved queries and dashboard snapshots",
             )
         }
         Target::Project(at) => {
@@ -3546,7 +3546,7 @@ fn confirm_items(workspace: &Workspace, target: Target) -> Vec<Item> {
             (
                 format!("Remove {}", gone.name),
                 Command::RemoveUnavailable(at),
-                "its saved queries go too",
+                "also deletes saved queries and dashboard snapshots",
             )
         }
     };

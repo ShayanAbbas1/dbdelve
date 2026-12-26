@@ -80,6 +80,7 @@ pub(crate) struct Shim {
     /// Where `profiles.toml` lives, read on `list_tools` to omit schema tools
     /// denied by the owner's AI Features policy.
     profiles: Option<PathBuf>,
+    chat_session: Option<String>,
     progress_every: Duration,
     presence_retry: Duration,
     /// Whether this shim's one presence connection is open. A lock rather than
@@ -97,6 +98,7 @@ impl Shim {
         Self {
             socket,
             profiles,
+            chat_session: None,
             progress_every: PROGRESS_EVERY,
             presence_retry: PRESENCE_RETRY,
             presence: Arc::new(Mutex::new(false)),
@@ -295,6 +297,9 @@ impl ServerHandler for Shim {
             .map(|info| info.client_info.name.clone());
         for (_, args) in &mut calls {
             args.client = client.clone();
+            if tool == Tool::ExecuteSql {
+                args.chat_session = self.chat_session.clone();
+            }
         }
         // Encoded before anything is opened, because the app drops a first
         // frame past its limit and the agent would be told the app had closed.
@@ -506,7 +511,10 @@ pub(crate) fn run() -> i32 {
         }
     };
     runtime.block_on(async {
-        let shim = Shim::new(super::socket_path());
+        let mut shim = Shim::new(super::socket_path());
+        shim.chat_session = std::env::var("DBDELVE_CHAT_SESSION")
+            .ok()
+            .filter(|tag| tag.len() == 32 && tag.bytes().all(|b| b.is_ascii_hexdigit()));
         shim.keep_presence();
         let service = match shim.serve(stdio()).await {
             Ok(service) => service,
@@ -911,10 +919,25 @@ pub(crate) mod testing {
         tool: &str,
         arguments: Value,
     ) -> JoinHandle<Value> {
+        call(Shim::new(Ok(socket)), tool, arguments)
+    }
+
+    pub(crate) fn call_through_chat_shim(
+        socket: PathBuf,
+        tool: &str,
+        arguments: Value,
+        session: String,
+    ) -> JoinHandle<Value> {
+        let mut shim = Shim::new(Ok(socket));
+        shim.chat_session = Some(session);
+        call(shim, tool, arguments)
+    }
+
+    fn call(shim: Shim, tool: &str, arguments: Value) -> JoinHandle<Value> {
         let tool = tool.to_string();
         thread::spawn(move || {
             block_on(async move {
-                let mut client = Client::serve(Shim::new(Ok(socket)));
+                let mut client = Client::serve(shim);
                 client.initialize().await;
                 let answered = client.call(&tool, arguments).await;
                 answered
@@ -1004,6 +1027,14 @@ mod tests {
     };
     use crate::agent::{CallId, ConnId, Inbound, Listener, tests::short_socket_path};
 
+    #[test]
+    fn the_private_chat_session_is_never_a_tool_argument() {
+        let args = json!({"connection":"db", "sql":"select 1", "chat_session":"forged"});
+        assert!(Tool::ExecuteSql.check(args.as_object().unwrap()).is_err());
+        let plain = serde_json::to_value(CallArgs::default()).unwrap();
+        assert!(plain.get("chat_session").is_none());
+    }
+
     /// What the app side of a test heard from its connections.
     #[derive(Debug, PartialEq)]
     enum Seen {
@@ -1077,7 +1108,7 @@ mod tests {
                         Inbound::PresenceClosed { conn } => Seen::PresenceClosed(conn),
                         // The window's own bookkeeping: nothing here is about
                         // what the shim does.
-                        Inbound::Undelivered { .. } => continue,
+                        Inbound::Undelivered { .. } | Inbound::ChatDelivered { .. } => continue,
                     };
                     let _ = heard_by_test.send(seen);
                 }

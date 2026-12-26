@@ -138,20 +138,31 @@ pub(crate) fn text_kept(
     further: usize,
     note: Option<&str>,
 ) -> (String, Vec<usize>) {
-    let (text, written) = written_text(tables, further, note);
+    let (text, written) = written_text(tables, further, note, 0);
     (text, written.iter().map(|w| w.kept).collect())
+}
+
+/// Leave room for one local result receipt without splitting a row or
+/// changing how truncation and the audit count are determined.
+pub(crate) fn chat_text(table: Table, note: Option<&str>, receipt: &str) -> (String, usize) {
+    let tables = [table];
+    let (mut text, written) = written_text(&tables, 0, note, receipt.len());
+    text.push_str(receipt);
+    (text, written[0].kept)
 }
 
 fn written_text<'a>(
     tables: &'a [Table],
     further: usize,
     note: Option<&str>,
+    reserved: usize,
 ) -> (String, Vec<Written<'a>>) {
     let mut written: Vec<Written> = tables.iter().map(write).collect();
     let note = note
         .map(|note| format!("note: {note}\n"))
         .unwrap_or_default();
-    let mut body: usize = note.len()
+    let mut body: usize = reserved
+        + note.len()
         + written
             .iter()
             .map(|w| w.lead.len() + w.rows.iter().map(|(line, _)| line.len()).sum::<usize>())
@@ -667,6 +678,23 @@ mod tests {
                 .collect(),
             total,
         }
+    }
+
+    #[test]
+    fn chat_receipts_fit_the_budget_with_only_whole_rows_counted() {
+        let receipt = "DBDelve result_id: 0123456789abcdef0123456789abcdef\n";
+        let table = wide(100, &"x".repeat(1000), Total::Exact(100));
+        let (text, shown) = chat_text(table, Some("Page with LIMIT"), receipt);
+        assert!(text.len() <= RESULT_BUDGET);
+        assert!(text.ends_with(receipt));
+        assert!(text.starts_with(&format!(
+            "truncated: {shown} of 100 rows shown (byte budget)\nnote: Page with LIMIT\n"
+        )));
+        assert!((1..100).contains(&shown));
+        assert_eq!(
+            text.lines().filter(|line| line.starts_with('[')).count(),
+            shown
+        );
     }
 
     #[test]

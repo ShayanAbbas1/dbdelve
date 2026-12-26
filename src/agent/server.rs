@@ -345,6 +345,7 @@ fn call(
     // Made before the call is sent and shared with the window, so a window
     // that has not yet heard the hangup can still know the caller left.
     let gone = Arc::new(AtomicBool::new(false));
+    let chat = tool == Tool::ExecuteSql && args.chat_session.is_some();
     let call = Inbound::Call {
         id,
         tool,
@@ -359,10 +360,12 @@ fn call(
     watch_for_hangup(stream, id, &gone, inbound);
     // A dropped sender is a call that ended without an answer: nothing is
     // written, and the stream closing is what the caller sees.
-    if let Ok(reply) = answers.recv()
-        && !deliver(stream, &reply, &gone, REPLY_WRITE_TIMEOUT)
-    {
-        let _ = inbound.send(Inbound::Undelivered { id });
+    if let Ok(reply) = answers.recv() {
+        if !deliver(stream, &reply, &gone, REPLY_WRITE_TIMEOUT) {
+            let _ = inbound.send(Inbound::Undelivered { id });
+        } else if chat && reply.status == Status::Executed {
+            let _ = inbound.send(Inbound::ChatDelivered { id });
+        }
     }
     let _ = stream.shutdown(Shutdown::Both);
 }

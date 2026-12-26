@@ -54811,3 +54811,610 @@ fn each_key_tree_tab_keeps_its_own_scroll(cx: &mut TestAppContext) {
         quit(workspace, cx);
     });
 }
+
+#[gpui::test]
+fn a_chart_and_its_dashboard_never_rerun_the_query(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_resize(gpui::size(gpui::px(1500.), gpui::px(900.)));
+        run_in_front(
+            &workspace,
+            cx,
+            "select 'Apr' as month, 14 as orders union all select 'May', 27",
+        );
+        let history = history_sql(&workspace, cx);
+        click_selector(cx, "chart-results");
+        click_selector(cx, "chart-line");
+        click_selector(cx, "pin-chart");
+        assert!(cx.debug_bounds("dashboard-card-0").is_some());
+        click_selector(cx, "dashboard-close");
+        click_selector(cx, "dashboard");
+        assert!(cx.debug_bounds("dashboard-card-0").is_some());
+        click_selector(cx, "dashboard-close");
+        click_selector(cx, "table-results");
+        assert_eq!(history_sql(&workspace, cx), history);
+        assert!(query_tab(&workspace, cx, |tab, _, _| tab
+            .result_views
+            .chart
+            .is_some()));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn chat_respects_ai_features_and_hands_focus_back_to_the_query(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_resize(gpui::size(gpui::px(1500.), gpui::px(900.)));
+        settle(cx);
+        assert!(cx.debug_bounds("agent-chat").is_none());
+        workspace.update(cx, |w, cx| w.set_ai_features(true, cx));
+        settle(cx);
+        click_selector(cx, "agent-chat");
+        assert!(cx.debug_bounds("send-chat").is_some());
+        cx.simulate_input("What tables do I have?");
+        click_selector(cx, "hide-chat");
+        assert!(editor_has_keyboard(&workspace, cx));
+        click_selector(cx, "agent-chat");
+        workspace.update(cx, |w, cx| w.set_ai_features(false, cx));
+        settle(cx);
+        assert!(cx.debug_bounds("agent-chat").is_none());
+        assert!(cx.debug_bounds("send-chat").is_none());
+        assert!(workspace.read_with(cx, |w, _| w.chat.is_none()));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn chat_picker_fits_a_narrow_panel_and_switching_keeps_only_the_draft(cx: &mut TestAppContext) {
+    use super::acp::{Adapter, Connection, Event};
+    use crate::agent::policy::{PolicyLevel, PolicyRow};
+    use tokio::sync::mpsc;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_resize(gpui::size(gpui::px(1060.), gpui::px(790.)));
+        workspace.update(cx, |w, cx| {
+            w.set_ai_features(true, cx);
+            w.open_agent_visibility(0, cx);
+            w.confirm_agent_visibility(cx);
+            w.set_agent_policy(PolicyRow::Schema, PolicyLevel::Ask, cx);
+        });
+        settle(cx);
+        run_in_front(&workspace, cx, "select 42 as secret");
+        click_selector(cx, "agent-chat");
+        cx.simulate_input("Draft question");
+        click_selector(cx, "chat-columns");
+        let panel = cx.debug_bounds("agent-panel").unwrap();
+        let trigger = cx.debug_bounds("chat-adapter").unwrap();
+        assert!(trigger.left() >= panel.left() && trigger.right() <= panel.right());
+        // GPUI's debug_bounds takes a static selector. Keep the picker test
+        // in sync with the catalog as the adapter list changes.
+        let options: Vec<(&'static str, &'static str)> = Adapter::ALL
+            .iter()
+            .enumerate()
+            .map(|(i, adapter)| {
+                let row: &'static str = format!("chat-option-{i}").leak();
+                let current: &'static str = format!("chat-current-{}", adapter.label()).leak();
+                (row, current)
+            })
+            .collect();
+        click_selector(cx, "chat-adapter");
+        press(cx, "escape");
+        assert!(!menu_is_up(cx));
+        for (i, &(row, selected)) in options.iter().enumerate() {
+            click_selector(cx, "chat-adapter");
+            for &(option, _) in &options {
+                assert!(cx.debug_bounds(option).is_some(), "{option}");
+            }
+            click_selector(cx, row);
+            assert!(cx.debug_bounds(selected).is_some(), "{selected}");
+            click_selector(cx, "copy-agent-command");
+            assert_eq!(
+                cx.read_from_clipboard().unwrap().text().unwrap(),
+                Adapter::ALL[i].command_label()
+            );
+        }
+        let (prompts, mut sent) = mpsc::channel(1);
+        let (adapter, events) = mpsc::channel(4);
+        workspace.update(cx, |w, cx| {
+            w.chat
+                .as_mut()
+                .unwrap()
+                .listen(Connection { prompts, events }, cx)
+        });
+        click_selector(cx, "send-chat");
+        assert_eq!(sent.try_recv().unwrap(), "Draft question");
+        assert!(cx.debug_bounds("chat-adapter").is_none());
+        adapter.try_send(Event::Done(true)).unwrap();
+        settle(cx);
+        assert!(cx.debug_bounds("chat-adapter").is_none());
+        click_selector(cx, "reset-chat");
+        assert!(adapter.is_closed());
+        click_selector(cx, "chat-adapter");
+        click_selector(cx, options[0].0);
+        assert!(cx.debug_bounds(options[0].1).is_some());
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn chat_recovers_only_an_explicit_draft_after_a_hidden_request_disconnects(
+    cx: &mut TestAppContext,
+) {
+    use super::acp::{Adapter, Connection, Event, Permission};
+    use crate::agent::policy::{PolicyLevel, PolicyRow};
+    use tokio::sync::{mpsc, oneshot};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_resize(gpui::size(gpui::px(1180.), gpui::px(812.)));
+        workspace.update(cx, |w, cx| {
+            w.set_ai_features(true, cx);
+            w.open_agent_visibility(0, cx);
+            w.confirm_agent_visibility(cx);
+            w.set_agent_policy(PolicyRow::Schema, PolicyLevel::Ask, cx);
+        });
+        settle(cx);
+        run_in_front(&workspace, cx, "select 42 as orders");
+        click_selector(cx, "agent-chat");
+        let (prompts, mut sent) = mpsc::channel(1);
+        let (adapter, events) = mpsc::channel(4);
+        workspace.update(cx, |w, cx| {
+            w.chat
+                .as_mut()
+                .unwrap()
+                .listen(Connection { prompts, events }, cx)
+        });
+        click_selector(cx, "chat-columns");
+        let assert_visible = |cx: &mut VisualTestContext, selector: &'static str| {
+            let panel = cx.debug_bounds("agent-panel").unwrap();
+            let button = cx.debug_bounds(selector).unwrap();
+            assert!(
+                button.size.width > gpui::px(0.)
+                    && button.size.height > gpui::px(0.)
+                    && button.intersect(&panel) == button,
+                "{selector} {button:?} clipped by {panel:?}"
+            );
+        };
+        for selector in ["chat-example", "copy-agent-command", "send-chat"] {
+            assert_visible(cx, selector);
+        }
+        click_selector(cx, "chat-example");
+        assert!(sent.try_recv().is_err());
+        click_selector(cx, "send-chat");
+        let prompt = sent.try_recv().unwrap();
+        assert!(prompt.contains("orders"));
+        let question = prompt.lines().next().unwrap();
+        assert!(question.contains("dashboard"));
+        click_selector(cx, "hide-chat");
+        let (answer, mut decision) = oneshot::channel();
+        adapter
+            .try_send(Event::Permission(Permission {
+                scope: "Allow once".into(),
+                details: "Inspect".into(),
+                answer,
+            }))
+            .unwrap();
+        settle(cx);
+        click_selector(cx, "agent-chat-pending");
+        assert!(cx.debug_bounds("chat-permission").is_some());
+        drop(adapter);
+        settle(cx);
+        assert!(cx.debug_bounds("chat-permission").is_none());
+        assert_eq!(
+            decision.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        );
+        assert!(cx.debug_bounds("chat-recovery").is_some());
+        assert_visible(cx, "restore-chat");
+        assert_visible(cx, "copy-agent-command");
+        click_selector(cx, "copy-agent-command");
+        assert_eq!(
+            cx.read_from_clipboard().unwrap().text().unwrap(),
+            Adapter::default().command_label()
+        );
+        click_selector(cx, "agent-chat-input");
+        cx.simulate_input("Do not overwrite");
+        settle(cx);
+        click_selector(cx, "restore-chat");
+        assert!(cx.debug_bounds("chat-recovery").is_some());
+        click_selector(cx, "agent-chat-input");
+        cx.simulate_keystrokes("secondary-a secondary-c");
+        assert_eq!(
+            cx.read_from_clipboard().unwrap().text().unwrap(),
+            "Do not overwrite"
+        );
+        cx.simulate_keystrokes("secondary-a backspace");
+        settle(cx);
+        click_selector(cx, "restore-chat");
+        assert!(cx.debug_bounds("chat-recovery").is_none());
+        assert!(cx.debug_bounds("chat-adapter").is_some());
+        let (prompts, mut sent) = mpsc::channel(1);
+        let (_adapter, events) = mpsc::channel(4);
+        workspace.update(cx, |w, cx| {
+            w.chat
+                .as_mut()
+                .unwrap()
+                .listen(Connection { prompts, events }, cx)
+        });
+        assert!(sent.try_recv().is_err());
+        click_selector(cx, "send-chat");
+        assert_eq!(sent.try_recv().unwrap(), question);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn chat_attachments_stay_on_the_chosen_result_and_stop_cancels_permission(cx: &mut TestAppContext) {
+    use super::acp::{Connection, Event};
+    use crate::agent::policy::{PolicyLevel, PolicyRow};
+    use tokio::sync::{mpsc, oneshot};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_resize(gpui::size(gpui::px(1500.), gpui::px(900.)));
+        workspace.update(cx, |w, cx| {
+            w.set_ai_features(true, cx);
+            w.open_agent_visibility(0, cx);
+            w.confirm_agent_visibility(cx);
+            w.set_agent_policy(PolicyRow::Schema, PolicyLevel::Ask, cx);
+        });
+        settle(cx);
+        run_in_front(
+            &workspace,
+            cx,
+            "select 'private row' as month, 42 as orders",
+        );
+        let first = workspace.read_with(cx, |w, _| w.profile().unwrap().session.active);
+        click_selector(cx, "agent-chat");
+        let (prompts, mut sent) = mpsc::channel(1);
+        let (adapter, events) = mpsc::channel(4);
+        workspace.update(cx, |w, cx| {
+            w.chat
+                .as_mut()
+                .unwrap()
+                .listen(Connection { prompts, events }, cx);
+        });
+        cx.simulate_input("Chart this result");
+        click_selector(cx, "chat-columns");
+        workspace.update_in(cx, |w, window, cx| w.open_query_tab(None, window, cx));
+        settle(cx);
+        run_in_front(&workspace, cx, "select 10 as salary");
+        // Enter tests the send path even with the stale attachment's button disabled.
+        click_selector(cx, "agent-chat-input");
+        press(cx, "enter");
+        assert!(sent.try_recv().is_err());
+        workspace.update_in(cx, |w, window, cx| w.activate_tab(first, window, cx));
+        workspace.update(cx, |w, cx| {
+            w.set_agent_policy(PolicyRow::Schema, PolicyLevel::Deny, cx)
+        });
+        settle(cx);
+        click_selector(cx, "agent-chat-input");
+        press(cx, "enter");
+        assert!(sent.try_recv().is_err());
+
+        workspace.update(cx, |w, cx| {
+            w.set_agent_policy(PolicyRow::Schema, PolicyLevel::Ask, cx)
+        });
+        settle(cx);
+        click_selector(cx, "send-chat");
+        let prompt = sent
+            .try_recv()
+            .expect("only the original result may be sent");
+        assert!(prompt.contains("Chart this result"));
+        assert!(prompt.contains("orders"));
+        assert!(!prompt.contains("private row"));
+        assert!(!prompt.contains("salary"));
+        let chart = "Here\n```dbdelve-chart\n{\"kind\":\"bar\",\"x\":0,\"y\":1}\n```";
+        adapter.try_send(Event::Text(chart.into())).unwrap();
+        adapter.try_send(Event::Done(true)).unwrap();
+        settle(cx);
+        click_selector(cx, "edit-chat-chart");
+        assert!(cx.debug_bounds("pin-chart").is_some());
+
+        click_selector(cx, "agent-chat-input");
+        cx.simulate_input("Explain it");
+        click_selector(cx, "send-chat");
+        assert_eq!(sent.try_recv().unwrap(), "Explain it");
+        let (answer, mut decision) = oneshot::channel();
+        adapter
+            .try_send(Event::Permission(super::acp::Permission {
+                scope: "Grant for this turn".into(),
+                details: "Read".into(),
+                answer,
+            }))
+            .unwrap();
+        settle(cx);
+        assert!(cx.debug_bounds("chat-permission").is_some());
+        click_selector(cx, "reset-chat");
+        assert_eq!(
+            decision.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        );
+        assert!(adapter.is_closed());
+        assert!(cx.debug_bounds("chat-permission").is_none());
+        click_selector(cx, "reset-chat");
+        assert!(cx.debug_bounds("edit-chat-chart").is_none());
+        assert!(cx.debug_bounds("send-chat").is_some());
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_dashboard_keeps_the_readout_clear_of_table_paging(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        resize_to(&workspace, cx, 1180., false);
+        open_own_table(&workspace, cx, "birds");
+        click_selector(cx, "chart-results");
+        click_selector(cx, "dashboard");
+        // debug_bounds gives the layout rectangle before the right
+        // cluster clips its children. Check what can actually be painted.
+        let readout = cx.debug_bounds("query-readout").unwrap();
+        let paging = cx.debug_bounds("table-paging").unwrap();
+        let right = cx.debug_bounds("status-right").unwrap();
+        let visible = readout.intersect(&right);
+        assert!(
+            right.left() >= paging.right() && visible.size.width > gpui::px(0.),
+            "paging {paging:?}, right cluster {right:?}, readout {readout:?}, visible {visible:?}"
+        );
+        assert!(cx.debug_bounds("dashboard-close").is_some());
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_live_board_opens_saved_rows_and_refreshes_only_after_review(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        resize_to(&workspace, cx, 1350., false);
+        run_in_front(&workspace, cx, "select name, id from birds order by id");
+        let history = history_sql(&workspace, cx);
+        click_selector(cx, "chart-results");
+        click_selector(cx, "new-board");
+        assert_eq!(front_dialog(&workspace, cx), Some("board"));
+        cx.dispatch_action(crate::actions::RunQuery);
+        settle(cx);
+        assert_eq!(history_sql(&workspace, cx), history);
+        click_selector(cx, "board-filter-0");
+        click_selector(cx, "board-clear");
+        click_selector(cx, "board-save");
+        click_selector(cx, "board-save-confirm");
+        click_selector(cx, "board-close");
+        assert_eq!(front_dialog(&workspace, cx), None);
+        let database = store::dbdelve_directory().unwrap().join("e2e.db");
+        rusqlite::Connection::open(database)
+            .unwrap()
+            .execute_batch("insert into birds values(3,'robin')")
+            .unwrap();
+        click_selector(cx, "dashboard");
+        click_selector(cx, "open-boards");
+        click_selector(cx, "board-load-0");
+        let rows = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |w, _| w.board.as_ref().unwrap().row_count())
+        };
+        assert_eq!(rows(cx), 2);
+        click_selector(cx, "board-refresh");
+        press(cx, "escape");
+        assert_eq!(rows(cx), 2);
+        click_selector(cx, "board-refresh");
+        click_selector(cx, "board-refresh-confirm");
+        settle(cx);
+        assert_eq!(rows(cx), 3);
+        press(cx, "escape");
+        assert_eq!(front_dialog(&workspace, cx), None);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn chat_proposes_luau_without_opening_a_board_until_clicked(cx: &mut TestAppContext) {
+    use super::acp::{Connection, Event};
+    use crate::agent::policy::{PolicyLevel, PolicyRow};
+    use tokio::sync::mpsc;
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        resize_to(&workspace, cx, 1350., false);
+        workspace.update(cx, |w, cx| {
+            w.set_ai_features(true, cx);
+            w.open_agent_visibility(0, cx);
+            w.confirm_agent_visibility(cx);
+            w.set_agent_policy(PolicyRow::Schema, PolicyLevel::Ask, cx);
+        });
+        settle(cx);
+        run_in_front(&workspace, cx, "select 'January' as month, 42 as revenue");
+        click_selector(cx, "agent-chat");
+        let (prompts, mut sent) = mpsc::channel(1);
+        let (adapter, events) = mpsc::channel(4);
+        workspace.update(cx, |w, cx| {
+            w.chat
+                .as_mut()
+                .unwrap()
+                .listen(Connection { prompts, events }, cx)
+        });
+        cx.simulate_input("Build a dashboard");
+        click_selector(cx, "chat-columns");
+        click_selector(cx, "send-chat");
+        let prompt = sent.try_recv().unwrap();
+        assert!(prompt.contains("dbdelve-dashboard"));
+        assert!(!prompt.contains("January"));
+        adapter
+            .try_send(Event::Text(format!(
+                "```dbdelve-dashboard\n{}\n```",
+                super::visual::LUA_EXAMPLE
+            )))
+            .unwrap();
+        adapter.try_send(Event::Done(true)).unwrap();
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), None);
+        click_selector(cx, "open-chat-dashboard");
+        assert_eq!(front_dialog(&workspace, cx), Some("board"));
+        click_selector(cx, "board-edit");
+        click_selector(cx, "board-apply");
+        click_selector(cx, "board-close");
+        assert_eq!(front_dialog(&workspace, cx), None);
+        quit(workspace, cx);
+    });
+}
+
+/// The only simulated participant is the ACP peer. Its database call goes
+/// through the MCP handshake, socket, approval and agent's own SQLite reader.
+#[cfg(unix)]
+#[gpui::test]
+fn an_mcp_read_opens_a_board_without_a_grid_and_refreshes_only_on_confirmation(
+    cx: &mut TestAppContext,
+) {
+    use super::acp::{Connection, Event};
+    use crate::agent::policy::{PolicyLevel, PolicyRow};
+    use tokio::sync::mpsc;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_connections(
+            cx,
+            BIRDS,
+            "ai_features = true",
+            &sqlite_profile("birds", "Birds", "agent_visible = true"),
+        );
+        cx.executor().allow_parking();
+        front_saved_sqlite(&workspace, cx);
+        resize_to(&workspace, cx, 1450., false);
+        workspace.update(cx, |w, cx| {
+            w.set_agent_policy(PolicyRow::ExecuteSqlReads, PolicyLevel::Ask, cx);
+        });
+        run_command(&workspace, cx, Command::TurnOnAgentAccess);
+        assert!(!workspace.read_with(cx, |w, cx| {
+            w.profile().unwrap().session.offers_result_views(cx)
+        }));
+        click_selector(cx, "agent-chat");
+        click_selector(cx, "chat-mcp");
+        let (prompts, mut sent) = mpsc::channel(1);
+        let (adapter, events) = mpsc::channel(4);
+        workspace.update(cx, |w, cx| {
+            w.chat
+                .as_mut()
+                .unwrap()
+                .listen(Connection { prompts, events }, cx)
+        });
+        click_selector(cx, "agent-chat-input");
+        cx.simulate_input("Make a dashboard of the birds");
+        click_selector(cx, "send-chat");
+        let prompt = sent.try_recv().unwrap();
+        assert!(prompt.contains("execute_sql") && prompt.contains("dbdelve-dashboard"));
+        let session = workspace.read_with(cx, |w, _| w.chat_read_session().unwrap().to_owned());
+        let sql = "SELECT name, id FROM birds ORDER BY id";
+        let read = |cx: &mut VisualTestContext, session: String| {
+            let call = crate::agent::shim::testing::call_through_chat_shim(
+                crate::agent::socket_path().unwrap(),
+                "execute_sql",
+                serde_json::json!({ "connection": "Birds", "sql": sql }),
+                session,
+            );
+            drive_until(cx, |cx| {
+                call.is_finished() || !pending_calls(&workspace, cx).is_empty()
+            });
+            assert!(!call.is_finished(), "the MCP read needs user approval");
+            approve_front(cx);
+            drive_until(cx, |_| call.is_finished());
+            let reply = call.join().unwrap();
+            let text = reply["content"][0]["text"].as_str().unwrap();
+            assert!(text.contains("wren"), "{reply}");
+            settle(cx);
+            text.to_owned()
+        };
+        // An independent shim can request the very same approved read,
+        // but is not allowed to attach its result to this conversation.
+        let unrelated = read(cx, super::acp::session_key().unwrap());
+        assert!(!unrelated.contains("result_id:"));
+        let text = read(cx, session);
+        let id = text
+            .lines()
+            .last()
+            .unwrap()
+            .strip_prefix("DBDelve result_id: ")
+            .expect("read receipt");
+        settle(cx);
+
+        // A third row appears before the board even exists. Opening and
+        // filtering must use only the two rows from this tool response.
+        let database = store::dbdelve_directory().unwrap().join("e2e.db");
+        rusqlite::Connection::open(database)
+            .unwrap()
+            .execute_batch("INSERT INTO birds VALUES (3,'robin')")
+            .unwrap();
+        let source = r#"{"title":"Birds","filter":0,"cards":[
+            {"kind":"ranking","title":"By name","x":0,"aggregate":"count"},
+            {"kind":"heatmap","title":"Sightings","x":0,"group":1,"aggregate":"count"}
+        ]}"#;
+        adapter
+            .try_send(Event::Text(format!(
+                "```dbdelve-dashboard\nresult_id: {id}\n{source}\n```"
+            )))
+            .unwrap();
+        adapter.try_send(Event::Done(true)).unwrap();
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), None);
+        assert!(cx.debug_bounds("chat-dashboard-sql").is_some());
+        click_selector(cx, "open-chat-dashboard");
+        assert_eq!(front_dialog(&workspace, cx), Some("board"));
+        let rows = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |w, _| w.board.as_ref().unwrap().visible_rows())
+        };
+        assert_eq!(rows(cx), 2);
+        click_selector(cx, "board-rank-0-0");
+        assert_eq!(rows(cx), 1);
+        click_selector(cx, "board-clear");
+        assert!(cx.debug_bounds("board-heat-1-0-1").is_none());
+        click_selector(cx, "board-heat-1-1-1");
+        assert_eq!(rows(cx), 1);
+        click_selector(cx, "board-selection-1");
+        assert_eq!(rows(cx), 1, "the name filter remains");
+        click_selector(cx, "board-filter-1");
+        assert_eq!(rows(cx), 2);
+        click_selector(cx, "board-refresh");
+        press(cx, "escape");
+        assert_eq!(rows(cx), 2);
+        click_selector(cx, "board-refresh");
+        click_selector(cx, "board-refresh-confirm");
+        settle(cx);
+        assert_eq!(rows(cx), 3);
+        assert!(sent.try_recv().is_err(), "refresh never prompts the agent");
+        click_selector(cx, "board-save");
+        click_selector(cx, "board-save-snapshot");
+        let saved = workspace.read_with(cx, |w, _| {
+            super::board_data::Library::load(w.profile().unwrap()).unwrap()
+        });
+        assert_eq!(saved.boards[0].data.rows.len(), 3);
+        assert!(saved.boards[0].refresh.is_none());
+        click_selector(cx, "board-close");
+        assert!(!workspace.read_with(cx, |w, cx| {
+            w.profile().unwrap().session.offers_result_views(cx)
+        }));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_wide_board_table_pages_through_every_column(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        run_in_front(&workspace, cx, "SELECT 1,2,3,4,5,6,7,8,9,10,11,12,13");
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_board(
+                r#"{"title":"Wide","cards":[{"title":"Details","kind":"table"}]}"#.into(),
+                window,
+                cx,
+            )
+        });
+        settle(cx);
+        assert!(cx.debug_bounds("board-column-0-0").is_some());
+        assert!(cx.debug_bounds("board-column-0-12").is_none());
+        click_selector(cx, "board-next-columns-0");
+        assert!(cx.debug_bounds("board-column-0-12").is_some());
+        assert!(cx.debug_bounds("board-column-0-0").is_none());
+        click_selector(cx, "board-prev-columns-0");
+        assert!(cx.debug_bounds("board-column-0-0").is_some());
+        click_selector(cx, "board-close");
+        quit(workspace, cx);
+    });
+}

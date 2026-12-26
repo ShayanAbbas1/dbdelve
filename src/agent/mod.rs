@@ -176,6 +176,10 @@ pub(crate) struct CallArgs {
     /// [`tools::Tool::check`] refuses it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) client: Option<String>,
+    /// Private routing tag supplied by the local ACP shim. Never a tool
+    /// argument, a grant of database access, or part of the audit record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) chat_session: Option<String>,
 }
 
 /// What a connection thread tells the window.
@@ -207,6 +211,9 @@ pub(crate) enum Inbound {
     /// leaving and its `Hangup` reaching the window. Sent after the call has
     /// finished, so the window only ever marks what it logged.
     Undelivered { id: CallId },
+    /// The socket writer completed an in-app chat's execute_sql reply.
+    #[cfg(unix)]
+    ChatDelivered { id: CallId },
     /// A shim opened its presence connection: an agent is attached, though it
     /// may have asked nothing yet.
     PresenceOpened { conn: ConnId },

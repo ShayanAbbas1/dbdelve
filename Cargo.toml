@@ -21,6 +21,10 @@ publish = false
 # republish of zed main. gpui-component depends on it under the name `gpui`, so
 # taking it here is what keeps one copy of the framework in the graph.
 [dependencies]
+# Empty working directory for each local ACP session.
+tempfile = "=3.27.0"
+# Dashboard constructors run on a private Luau VM without I/O or host objects.
+mlua = { version = "=0.12.3", default-features = false, features = ["luau"] }
 gpui = { package = "gpui-pre", version = "=0.3.9" }
 gpui-component = { version = "=0.8.0", features = ["tree-sitter-sql", "tree-sitter-javascript", "tree-sitter-bash"] }
 
@@ -249,6 +253,7 @@ tokio = { version = "=1.53.1", default-features = false, features = [
     "sync",
     "macros",
     "io-util",
+    "process",
 ] }
 tokio-util = { version = "=0.7.19", default-features = false, features = ["compat"] }
 # `try_next` over tiberius's result stream. Already linked through tiberius.
@@ -473,9 +478,6 @@ gpui = { package = "gpui-pre", version = "=0.3.9", features = ["test-support"] }
 # accept and CI-strict behaviour instead of hand-rolled golden files; no
 # default features, so the colored-diff console stack stays out.
 insta = { version = "=1.49.0", default-features = false }
-# A directory of its own that goes when a test ends, passed or failed. The
-# version Cargo.lock already holds through other crates.
-tempfile = "=3.27.0"
 
 # The Job Object that ends an SSH tunnel's ssh.exe when DBDelve exits,
 # MoveFileExW for atomic no-overwrite query renames, and the file identity the

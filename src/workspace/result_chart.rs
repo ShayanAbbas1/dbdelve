@@ -1,0 +1,1017 @@
+//! A chart is a projection of fetched cells. Even an agent-supplied spec
+//! cannot name SQL, a data source, an expression or a piece of executable UI.
+
+use std::{cell::RefCell, path::PathBuf, rc::Rc};
+
+use super::*;
+use crate::ui::choice_button;
+use gpui_component::chart::{AreaChart, BarChart, LineChart};
+use serde::{Deserialize, Serialize};
+
+pub(super) const LIMIT: usize = 256;
+const MAX_CARDS: usize = 24;
+const MAX_KEY_BYTES: usize = 4096;
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Kind {
+    #[default]
+    Bar,
+    Line,
+    Area,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Spec {
+    kind: Kind,
+    x: usize,
+    // None counts rows by category, including non-numeric data.
+    y: Option<usize>,
+}
+
+impl Spec {
+    pub(super) fn valid(self, columns: usize) -> bool {
+        self.x < columns && self.y.is_none_or(|i| i < columns)
+    }
+
+    fn suggest(result: &db::QueryResult) -> Self {
+        let numeric = |i| {
+            result
+                .rows
+                .iter()
+                .take(12)
+                .any(|r| number(r.get(i)).is_some())
+        };
+        let y = (1..result.columns.len())
+            .find(|&i| numeric(i))
+            .or_else(|| numeric(0).then_some(0));
+        Self {
+            kind: Kind::Bar,
+            x: usize::from(y == Some(0) && result.columns.len() > 1),
+            y,
+        }
+    }
+}
+
+pub(super) fn number(value: Option<&str>) -> Option<f64> {
+    let value = value?;
+    if value.len() > 128 {
+        return None;
+    }
+    value.trim().parse::<f64>().ok().filter(|n| plottable(*n))
+}
+
+// The plotting library maps a domain to f32 pixels. Leave enough range
+// for its span, even for a series that crosses zero.
+pub(super) fn plottable(n: f64) -> bool {
+    n.is_finite()
+        && n.abs() <= f32::MAX as f64 / 4.
+        && (n == 0. || n.abs() >= f32::MIN_POSITIVE as f64)
+}
+
+#[derive(Default)]
+pub(crate) struct Chart {
+    choice: Option<((u64, u64), Spec)>,
+    // GPUI redraws for every pointer move over the interactive plot. Don't
+    // regroup text values or parse the same numbers on every frame.
+    projected: RefCell<Option<Projection>>,
+}
+
+struct Projection {
+    revision: (u64, u64),
+    spec: Spec,
+    snapshot: Rc<Snapshot>,
+}
+
+impl Chart {
+    fn projection(&self, grid: &ResultGrid) -> (Spec, Rc<Snapshot>) {
+        let revision = grid.fetched_revision();
+        let mut cache = self.projected.borrow_mut();
+        if let Some(projection) = cache.as_ref().filter(|p| p.revision == revision) {
+            return (projection.spec, projection.snapshot.clone());
+        }
+        let result = grid.result();
+        let spec = self
+            .choice
+            .filter(|(r, s)| *r == revision && s.valid(result.columns.len()))
+            .map(|(_, s)| s)
+            .unwrap_or_else(|| Spec::suggest(result));
+        let snapshot = Rc::new(Snapshot::project(result, spec));
+        *cache = Some(Projection {
+            revision,
+            spec,
+            snapshot: snapshot.clone(),
+        });
+        (spec, snapshot)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub(super) struct Snapshot {
+    pub(super) kind: Kind,
+    pub(super) title: String,
+    pub(super) coverage: String,
+    pub(super) points: Vec<(String, f64)>,
+}
+
+pub(super) fn short(text: &str) -> String {
+    let mut label = text.chars().take(20).collect::<String>();
+    if label.len() < text.len() {
+        label.push('…');
+    }
+    let display = one_line(&label);
+    if display.is_empty() {
+        "(blank)".into()
+    } else {
+        display
+    }
+}
+
+pub(super) fn grouped(value: f64, places: usize) -> String {
+    let text = format!("{:.*}", places, value.abs());
+    let (whole, fraction) = text.split_once('.').unwrap_or((&text, ""));
+    let fraction = fraction.trim_end_matches('0');
+    let mut label = ui::group_digits(whole);
+    if !fraction.is_empty() {
+        label.push('.');
+        label.push_str(fraction);
+    }
+    if value < 0. && label != "0" {
+        label.insert(0, '-');
+    }
+    label
+}
+
+fn tooltip_number(value: f64) -> gpui::SharedString {
+    if value != 0. && !(0.000001..1e12).contains(&value.abs()) {
+        return format!("{value:e}").into();
+    }
+    let places = value
+        .to_string()
+        .split_once('.')
+        .map_or(0, |(_, fraction)| fraction.len());
+    grouped(value, places).into()
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Axis {
+    low: f64,
+    high: f64,
+    ticks: usize,
+}
+
+impl Axis {
+    fn for_points(data: &[(String, f64)], kind: Kind) -> Self {
+        let (low, high) = data
+            .iter()
+            .fold((0.0_f64, 0.0_f64), |(a, b), (_, v)| (a.min(*v), b.max(*v)));
+        let span = high - low;
+        if span == 0. {
+            return Self {
+                low: 0.,
+                high: 1.,
+                ticks: 2,
+            };
+        }
+        let whole = data.iter().all(|(_, v)| v.fract() == 0.);
+        if kind == Kind::Bar {
+            // BarChart fits its own domain. Keep the ticks on actual data
+            // coordinates, preferring intervals that divide an integer span.
+            // The renderer multiplies the span by the tick index in
+            // f32 before dividing. Keep that intermediate finite.
+            let intervals = if span > f32::MAX as f64 / 6. {
+                2.
+            } else if whole {
+                [4., 5., 3., 6., 2.]
+                    .into_iter()
+                    .find(|n| span % n == 0.)
+                    .unwrap_or(if span < 5. { 1. } else { 4. })
+            } else {
+                4.
+            };
+            return Self {
+                low,
+                high,
+                ticks: intervals as usize + 1,
+            };
+        }
+        let ideal = span / 4.;
+        let unit = 10f64.powf(ideal.log10().floor());
+        let mut step = [1., 1.5, 2., 2.5, 5., 10.]
+            .into_iter()
+            .map(|n| n * unit)
+            .find(|n| *n >= ideal)
+            .unwrap_or(10. * unit);
+        if whole {
+            step = step.ceil();
+        }
+        let start = (low / step).floor();
+        let end = (high / step).ceil();
+        Self {
+            low: start * step,
+            high: end * step,
+            ticks: (end - start) as usize + 1,
+        }
+    }
+
+    fn label(self, value: f64) -> String {
+        let spacing = (self.high - self.low) / (self.ticks - 1) as f64;
+        // GPUI returns tick values in f32 pixels. Recover the tick from
+        // its position, so 123,456,789 does not become 123,456,792.
+        let tick = ((value - self.low) / spacing).round();
+        let value = self.low + tick * spacing;
+        if value.abs() < spacing * 1e-5 {
+            return "0".into();
+        }
+        if !(0.0001..1e10).contains(&value.abs()) {
+            return format!("{value:.2e}");
+        }
+        let places = (1. - spacing.log10().floor()).clamp(0., 6.) as usize;
+        grouped(value, places)
+    }
+}
+
+impl Snapshot {
+    pub(super) fn project(result: &db::QueryResult, spec: Spec) -> Self {
+        let mut points = Vec::<(String, f64)>::new();
+        let mut groups = HashMap::new();
+        let mut labels = HashSet::new();
+        let mut used = 0;
+        let mut oversized = 0;
+        for row in result.rows.iter().take(LIMIT) {
+            let key = row.get(spec.x);
+            let value = match spec.y {
+                Some(y) => {
+                    let Some(value) = number(row.get(y)) else {
+                        continue;
+                    };
+                    value
+                }
+                None => {
+                    if key.is_some_and(|s| s.len() > MAX_KEY_BYTES) {
+                        oversized += 1;
+                        continue;
+                    }
+                    let slot = *groups.entry(key).or_insert(points.len());
+                    if let Some(point) = points.get_mut(slot) {
+                        point.1 += 1.;
+                        used += 1;
+                        continue;
+                    }
+                    1.
+                }
+            };
+            // Category scales coalesce identical display labels, even those
+            // made identical by ellipsizing or by a literal "NULL".
+            let base = match key {
+                None => "NULL".into(),
+                Some("") => "(empty)".into(),
+                Some(text) => short(text),
+            };
+            let mut label = base.clone();
+            let mut suffix = 2;
+            while !labels.insert(label.clone()) {
+                label = format!("{base} · {suffix}");
+                suffix += 1;
+            }
+            points.push((label, value));
+            used += 1;
+        }
+        let name = |i: usize| short(&result.columns[i].name);
+        let title = format!(
+            "{} by {}",
+            spec.y.map(name).unwrap_or_else(|| "Row count".into()),
+            name(spec.x)
+        );
+        let total = result.rows.len();
+        let mut coverage = row_readout(used, total.min(LIMIT));
+        if total > LIMIT {
+            coverage.push_str(&format!(
+                " · first {LIMIT} of {} fetched",
+                group_thousands(total as u64)
+            ));
+        }
+        if oversized > 0 {
+            coverage.push_str(&format!(" · {oversized} oversized labels skipped"));
+        }
+        if result.capped_from.is_some() || result.stopped.is_some() {
+            coverage.push_str(" · partial result");
+        }
+        Self {
+            kind: spec.kind,
+            title,
+            coverage,
+            points,
+        }
+    }
+
+    pub(super) fn plot(&self, id: usize, t: Theme) -> AnyElement {
+        self.plot_in(id, t.accent.into())
+    }
+
+    pub(super) fn plot_in(&self, id: usize, color: gpui::Hsla) -> AnyElement {
+        let data = self.points.clone();
+        let ticks = if data.iter().any(|(x, _)| x.chars().count() > 10) {
+            2
+        } else if id == 0 {
+            8
+        } else {
+            4
+        };
+        let main = id == 0;
+        let id = ("result-plot", id);
+        if data.is_empty() {
+            return div()
+                .child("No rows to plot. Choose another column or try Row count.")
+                .into_any_element();
+        }
+        // A filter can leave one category. An area with no segment would
+        // vanish, so give that point the same marker as the line chart.
+        let kind = if self.kind == Kind::Area && data.len() == 1 {
+            Kind::Line
+        } else {
+            self.kind
+        };
+        let axis = Axis::for_points(&data, kind);
+        let show_values =
+            main && data.len() <= 8 && data.iter().all(|(_, v)| v.fract() == 0. && v.abs() < 1e6);
+        let plot = match kind {
+            Kind::Bar => {
+                let bars = BarChart::new(data)
+                    .id(id)
+                    .appear(false)
+                    .band(|p| p.0.clone())
+                    .value(|p| p.1)
+                    .value_axis(self.points.iter().any(|p| p.1 != 0.))
+                    .band_tick_count(ticks)
+                    .value_tick_count(axis.ticks)
+                    .value_tick_format(move |v| axis.label(v))
+                    .max_band_width(px(62.))
+                    .corner_radii(px(4.))
+                    .tooltip_value(|p, _| tooltip_number(p.1))
+                    .fill_gradient(move |_, _, _| {
+                        [
+                            gpui::linear_color_stop(color.opacity(0.65), 0.),
+                            gpui::linear_color_stop(color, 1.),
+                        ]
+                    });
+                if show_values {
+                    bars.label(|p| grouped(p.1, 0)).into_any_element()
+                } else {
+                    bars.into_any_element()
+                }
+            }
+            Kind::Line => LineChart::new(data)
+                .id(id)
+                .appear(false)
+                .x(|p| p.0.clone())
+                .y(|p| p.1)
+                .linear()
+                .dot()
+                .tooltip_value(|p, _| tooltip_number(p.1))
+                .y_axis(true)
+                .x_tick_count(ticks)
+                .y_domain(axis.low, axis.high)
+                .y_padding(0., 0.)
+                .y_tick_count(axis.ticks)
+                .y_tick_format(move |v| axis.label(v))
+                .stroke(color)
+                .into_any_element(),
+            Kind::Area => AreaChart::new(data)
+                .id(id)
+                .appear(false)
+                .x(|p| p.0.clone())
+                .y(|p| p.1)
+                .linear()
+                .y_axis(true)
+                .x_tick_count(ticks)
+                .y_domain(axis.low, axis.high)
+                .y_padding(0., 0.)
+                .y_tick_count(axis.ticks)
+                .y_tick_format(move |v| axis.label(v))
+                .stroke(color)
+                .tooltip_value(|p, _, _| tooltip_number(p.1))
+                .fill(gpui::linear_gradient(
+                    180.,
+                    gpui::linear_color_stop(color.opacity(0.36), 0.),
+                    gpui::linear_color_stop(color.opacity(0.035), 1.),
+                ))
+                .into_any_element(),
+        };
+        div()
+            .size_full()
+            .pt(px(layout::SPACE_SM))
+            .child(plot)
+            .into_any_element()
+    }
+}
+
+impl Workspace {
+    pub(super) fn choose_chart(
+        &mut self,
+        revision: (u64, u64),
+        spec: Spec,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.profile_mut().map(|p| &mut p.session) else {
+            return;
+        };
+        let Some(results) = session.active_results() else {
+            return;
+        };
+        let grid = results.read(cx).delegate();
+        if grid.fetched_revision() != revision || !spec.valid(grid.columns().len()) {
+            return;
+        }
+        if let Some(views) = session.result_views_mut(session.active) {
+            let chart = views.chart.get_or_insert_default();
+            chart.choice = Some((revision, spec));
+            chart.projected.take();
+            cx.notify();
+        }
+    }
+}
+
+pub(crate) fn render_chart(
+    session: &Session,
+    grid: &ResultGrid,
+    t: Theme,
+    cx: &Context<Workspace>,
+) -> AnyElement {
+    let result = grid.result();
+    if result.columns.is_empty() {
+        return div()
+            .child("This result has no columns.")
+            .into_any_element();
+    }
+    let revision = grid.fetched_revision();
+    let (spec, snapshot) = session
+        .result_views()
+        .and_then(|v| v.chart.as_deref())
+        .unwrap_or(&Chart::default())
+        .projection(grid);
+    let mut kinds = ui::segmented(t);
+    for (kind, label, id) in [
+        (Kind::Bar, "Bar", "chart-bar"),
+        (Kind::Line, "Line", "chart-line"),
+        (Kind::Area, "Area", "chart-area"),
+    ] {
+        kinds = kinds.child(
+            segmented_choice(id, label, spec.kind == kind, true, t)
+                .debug_selector(move || id.into())
+                .on_click(cx.listener(move |w, _, _, cx| {
+                    w.choose_chart(revision, Spec { kind, ..spec }, cx)
+                })),
+        );
+    }
+    let mut controls = div()
+        .flex()
+        .items_center()
+        .gap(px(layout::SPACE_SM))
+        .flex_wrap()
+        .child(kinds);
+    for (axis, selected) in [("X", Some(spec.x)), ("Y", spec.y)] {
+        let header = selected
+            .map(|i| short(&result.columns[i].name))
+            .unwrap_or_else(|| "Row count".into());
+        let workspace = cx.weak_entity();
+        let source = grid.shared_result();
+        controls = controls.child(
+            choice_button(axis, format!("{axis}  ·  {header}  ▾"), false, t, cx).dropdown_menu(
+                move |mut menu, _, _| {
+                    let item = |label: String, choice: Spec| {
+                        let workspace = workspace.clone();
+                        PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                            _ = workspace.update(cx, |w, cx| w.choose_chart(revision, choice, cx));
+                        })
+                    };
+                    if axis == "Y" {
+                        menu = menu.item(item("Row count".into(), Spec { y: None, ..spec }));
+                    }
+                    for (i, col) in source.columns.iter().enumerate() {
+                        let choice = if axis == "X" {
+                            Spec { x: i, ..spec }
+                        } else {
+                            Spec { y: Some(i), ..spec }
+                        };
+                        menu = menu.item(item(format!("{} · {}", i + 1, short(&col.name)), choice));
+                    }
+                    menu
+                },
+            ),
+        );
+    }
+    let plot = snapshot.plot(0, t);
+    let range = snapshot
+        .points
+        .iter()
+        .map(|p| p.1)
+        .fold(None, |range: Option<(f64, f64)>, value| {
+            Some(range.map_or((value, value), |(lo, hi)| (lo.min(value), hi.max(value))))
+        })
+        .filter(|(lo, hi)| lo < hi)
+        .map(|(lo, hi)| format!("Min {}    Max {}", tooltip_number(lo), tooltip_number(hi)))
+        .filter(|label| label.len() <= 38);
+    let title = snapshot.title.clone();
+    let coverage = snapshot.coverage.clone();
+    controls = controls
+        .child(div().flex_1())
+        .child(
+            ui::icon_label_button(
+                "new-board",
+                icon::PLUS,
+                "New board",
+                Tone::Quiet,
+                Control::Compact,
+                t,
+            )
+            .debug_selector(|| "new-board".into())
+            .tooltip("Build an interactive board from these rows")
+            .on_click(cx.listener(move |w, _, window, cx| {
+                if w.profile()
+                    .and_then(|p| p.session.active_results())
+                    .is_some_and(|g| g.read(cx).delegate().fetched_revision() == revision)
+                {
+                    w.open_board(String::new(), window, cx);
+                }
+            })),
+        )
+        .child(
+            ui::icon_label_button(
+                "pin-chart",
+                icon::PIN,
+                "Save snapshot",
+                Tone::Primary,
+                Control::Compact,
+                t,
+            )
+            .debug_selector(|| "pin-chart".into())
+            .disabled(snapshot.points.is_empty())
+            .tooltip("Save plotted labels and values locally on this connection’s dashboard")
+            .on_click(cx.listener(move |w, _, window, cx| {
+                if w.profile()
+                    .and_then(|p| p.session.active_results())
+                    .is_some_and(|g| g.read(cx).delegate().fetched_revision() == revision)
+                {
+                    w.dashboard(Some((*snapshot).clone()), window, cx);
+                }
+            })),
+        );
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .p(px(layout::SPACE_MD))
+        .gap(px(layout::SPACE_MD))
+        .overflow_hidden()
+        .child(controls)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(layout::SPACE_SM))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_size(px(layout::chrome(layout::TEXT_LG)))
+                        .child(title),
+                )
+                .children(range.map(|range| {
+                    div()
+                        .text_size(px(layout::chrome(layout::TEXT_SM)))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.text)
+                        .child(range)
+                }))
+                .child(
+                    div()
+                        .text_size(px(layout::chrome(layout::TEXT_SM)))
+                        .text_color(t.text_muted)
+                        .child(coverage),
+                ),
+        )
+        .child(div().flex_1().min_h_0().child(plot))
+        .into_any_element()
+}
+
+pub(super) struct Dashboard {
+    owner: String,
+    path: PathBuf,
+    cards: Vec<Snapshot>,
+    removing: Option<usize>,
+}
+
+impl Dashboard {
+    fn load(owner: String, path: PathBuf, add: Option<Snapshot>) -> Result<Self, String> {
+        // A second window can pin to this same board. Read its latest
+        // revision under the same lock we hold through atomic replacement.
+        let _lock = add.as_ref().map(|_| store::lock_profiles()).transpose()?;
+        let mut cards = read_cards(&path)?;
+        if let Some(card) = add {
+            if cards.len() >= MAX_CARDS {
+                return Err(format!(
+                    "This dashboard holds {MAX_CARDS} snapshots. Remove one to save another."
+                ));
+            }
+            cards.insert(0, card);
+            save_cards(&path, &cards)?;
+        }
+        Ok(Self {
+            owner,
+            path,
+            cards,
+            removing: None,
+        })
+    }
+
+    fn remove(&mut self, index: usize) -> Result<(), String> {
+        if index >= self.cards.len() {
+            return Ok(());
+        }
+        let _lock = store::lock_profiles()?;
+        let mut saved = read_cards(&self.path)?;
+        if saved != self.cards {
+            return Err("Dashboard changed. Reopen it before removing a snapshot.".into());
+        }
+        saved.remove(index);
+        save_cards(&self.path, &saved)?;
+        self.cards = saved;
+        self.removing = None;
+        Ok(())
+    }
+}
+
+impl Workspace {
+    pub(super) fn dashboard(
+        &mut self,
+        add: Option<Snapshot>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(profile) = self.profile() else {
+            return;
+        };
+        let result = store::dashboard_path(&profile.id, &profile.config)
+            .and_then(|path| Dashboard::load(profile.id.clone(), path, add));
+        match result {
+            Ok(board) => {
+                self.close_settings(window, cx);
+                if self.chat_open {
+                    self.chat_open = false;
+                    self.refocus_front();
+                }
+                self.dashboard = Some(board);
+                cx.notify();
+            }
+            Err(error) => self.note(error, cx),
+        }
+    }
+
+    pub(super) fn render_dashboard(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let board = self.dashboard.as_ref()?;
+        let profile = self.profile()?;
+        if board.owner != profile.id
+            || board.path != store::dashboard_path(&profile.id, &profile.config).ok()?
+        {
+            return None;
+        }
+        let t = *theme(cx);
+        let mut list = div()
+            .id("dashboard-cards")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll();
+        if board.cards.is_empty() {
+            list = list.child(
+                div()
+                    .p(px(layout::SPACE_LG))
+                    .text_color(t.text_muted)
+                    .child("Open Chart on a table or query and choose Save snapshot."),
+            );
+        }
+        for (i, card) in board.cards.iter().enumerate() {
+            let removing = board.removing == Some(i);
+            let header = div()
+                .flex()
+                .items_center()
+                .gap(px(layout::SPACE_SM))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(card.title.clone()),
+                )
+                .when(removing, |bar| {
+                    bar.child(
+                        button(
+                            ("confirm-remove-card", i),
+                            "Remove",
+                            Tone::Danger,
+                            Control::Compact,
+                            t,
+                        )
+                        .on_click(cx.listener(move |w, _, _, cx| {
+                            if let Some(board) = &mut w.dashboard
+                                && board.removing == Some(i)
+                                && let Err(error) = board.remove(i)
+                            {
+                                w.note(error, cx);
+                            }
+                            cx.notify();
+                        })),
+                    )
+                })
+                .child(
+                    icon_button(
+                        ("remove-card", i),
+                        if removing { icon::CLOSE } else { icon::DELETE },
+                        Tone::Quiet,
+                        Control::Compact,
+                        t,
+                    )
+                    .tooltip(if removing {
+                        "Cancel"
+                    } else {
+                        "Remove snapshot"
+                    })
+                    .on_click(cx.listener(move |w, _, _, cx| {
+                        if let Some(board) = &mut w.dashboard {
+                            board.removing = (!removing).then_some(i);
+                            cx.notify();
+                        }
+                    })),
+                );
+            list = list.child(
+                div()
+                    .debug_selector(move || format!("dashboard-card-{i}"))
+                    .p(px(layout::SPACE_MD))
+                    .mb(px(layout::SPACE_SM))
+                    .rounded(px(layout::RADIUS_PANEL))
+                    .border_1()
+                    .border_color(t.border)
+                    .bg(t.data_glass())
+                    .child(header)
+                    .child(
+                        div()
+                            .text_size(px(layout::chrome(layout::TEXT_SM)))
+                            .text_color(t.text_muted)
+                            .child(card.coverage.clone()),
+                    )
+                    .child(
+                        div()
+                            .mt(px(layout::SPACE_MD))
+                            .h(px(188.))
+                            .child(card.plot(i + 1, t)),
+                    ),
+            );
+        }
+        Some(
+            div()
+                .w(px(400.))
+                .h_full()
+                .flex()
+                .flex_col()
+                .border_l_1()
+                .border_color(t.border)
+                .p(px(layout::SPACE_MD))
+                .gap(px(layout::SPACE_SM))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_size(px(layout::chrome(layout::TEXT_LG)))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child("Dashboard"),
+                        )
+                        .child(
+                            icon_button(
+                                "dashboard-close",
+                                icon::CLOSE,
+                                Tone::Quiet,
+                                Control::Compact,
+                                t,
+                            )
+                            .debug_selector(|| "dashboard-close".into())
+                            .tooltip("Close dashboard")
+                            .on_click(cx.listener(|w, _, _, cx| {
+                                w.dashboard = None;
+                                cx.notify();
+                            })),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(layout::chrome(layout::TEXT_SM)))
+                        .text_color(t.text_muted)
+                        .child(format!(
+                            "{} · Local snapshots · No auto-refresh",
+                            short(&profile.name)
+                        )),
+                )
+                .child(
+                    ui::icon_label_button(
+                        "open-boards",
+                        icon::FOLDER,
+                        "Interactive boards",
+                        Tone::Quiet,
+                        Control::Standard,
+                        t,
+                    )
+                    .debug_selector(|| "open-boards".into())
+                    .on_click(cx.listener(|w, _, window, cx| w.open_board_library(window, cx))),
+                )
+                .child(list)
+                .into_any_element(),
+        )
+    }
+}
+
+fn read_cards(path: &std::path::Path) -> Result<Vec<Snapshot>, String> {
+    let invalid = "Could not read this dashboard. Its file was left unchanged.";
+    if std::fs::metadata(path).is_ok_and(|m| m.len() > 2 * 1024 * 1024) {
+        return Err(invalid.into());
+    }
+    let Some(data) = store::read_file(path)? else {
+        return Ok(vec![]);
+    };
+    let cards: Vec<Snapshot> = serde_json::from_str(&data).map_err(|_| invalid)?;
+    if cards.len() > MAX_CARDS
+        || cards.iter().any(|card| {
+            card.title.len() > 256
+                || card.coverage.len() > 256
+                || card.points.is_empty()
+                || card.points.len() > LIMIT
+                || card
+                    .points
+                    .iter()
+                    .any(|(label, value)| label.len() > 128 || !plottable(*value))
+        })
+    {
+        return Err(invalid.into());
+    }
+    Ok(cards)
+}
+
+fn save_cards(path: &std::path::Path, cards: &[Snapshot]) -> Result<(), String> {
+    store::write_file(
+        path,
+        &serde_json::to_string(cards).map_err(|e| e.to_string())?,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn project(rows: &[&[Option<&str>]], y: Option<usize>) -> Snapshot {
+        Snapshot::project(
+            &db::result(&["department", "orders"], rows),
+            Spec {
+                kind: Kind::Bar,
+                x: 0,
+                y,
+            },
+        )
+    }
+
+    #[test]
+    fn chart_ticks_use_round_steps_and_keep_precise_tooltips() {
+        for (kind, max, step, expected) in [
+            (Kind::Line, 583., 150., "150"),
+            (Kind::Area, 52400., 15000., "15,000"),
+            (Kind::Bar, 52400., 13100., "13,100"),
+        ] {
+            let axis = Axis::for_points(&[("Dec".into(), max)], kind);
+            assert_eq!((axis.high - axis.low) / (axis.ticks - 1) as f64, step);
+            assert_eq!(axis.label(step + 1e-5), expected);
+            assert!(axis.high >= max);
+        }
+        let large = Axis::for_points(&[("A".into(), 123_456_789.)], Kind::Bar);
+        assert_eq!(large.label(f64::from(large.high as f32)), "123,456,789");
+        let extremes = Axis::for_points(&[("A".into(), -8e37), ("B".into(), 8e37)], Kind::Bar);
+        assert!(((extremes.high - extremes.low) as f32 * (extremes.ticks - 1) as f32).is_finite());
+        let axis = Axis::for_points(&[("A".into(), -0.025), ("B".into(), 0.025)], Kind::Line);
+        assert!(axis.low <= -0.025 && axis.high >= 0.025);
+        assert_eq!(axis.label(-0.015000001), "-0.015");
+        assert_eq!(axis.label(-1e-9), "0");
+        assert_eq!(tooltip_number(-12345.6789).to_string(), "-12,345.6789");
+    }
+
+    #[test]
+    fn a_chart_preserves_duplicate_labels_and_skips_invalid_measures() {
+        let snapshot = project(
+            &[
+                &[Some("East"), Some("2")],
+                &[Some("West"), Some("-1")],
+                &[Some("East"), Some("5")],
+                &[None, Some("NaN")],
+                &[None, None],
+                &[None, Some("Infinity")],
+                &[None, Some("1e300")],
+                &[None, Some("bad")],
+            ],
+            Some(1),
+        );
+        assert_eq!(
+            snapshot.points,
+            vec![
+                ("East".into(), 2.),
+                ("West".into(), -1.),
+                ("East · 2".into(), 5.)
+            ]
+        );
+        assert_eq!(snapshot.coverage, "3 of 8 rows");
+    }
+
+    #[test]
+    fn grouped_counts_preserve_nulls_and_distinguish_truncated_labels() {
+        let long = "x".repeat(MAX_KEY_BYTES + 1);
+        let card = project(
+            &[
+                &[None, None],
+                &[Some("NULL"), None],
+                &[None, None],
+                &[Some("01234567890123456789a"), None],
+                &[Some("01234567890123456789b"), None],
+                &[Some(&long), None],
+            ],
+            None,
+        );
+        assert_eq!(card.points.len(), 4);
+        assert_eq!(card.points[0].1, 2.);
+        assert_ne!(card.points[0].0, card.points[1].0);
+        assert_ne!(card.points[2].0, card.points[3].0);
+        assert!(card.coverage.contains("oversized"));
+    }
+
+    #[test]
+    fn coverage_distinguishes_the_plot_bound_from_a_partial_fetch() {
+        let row = [Some("APAC"), Some("42")];
+        let mut result = db::result(&["region", "orders"], &vec![row.as_slice(); LIMIT + 1]);
+        result.capped_from = Some(10000);
+        let card = Snapshot::project(&result, Spec::suggest(&result));
+        assert_eq!(card.points.len(), LIMIT);
+        assert!(card.coverage.contains("first 256 of 257 fetched"));
+        assert!(card.coverage.contains("partial result"));
+    }
+
+    #[test]
+    fn a_malformed_dashboard_is_never_overwritten() {
+        store::tests::with_home(|| {
+            let path = store::query_directory("test").unwrap().join("board.json");
+            let card = project(&[&[Some(" "), Some("2")]], Some(1));
+            assert_eq!(card.points[0].0, "(blank)");
+            for invalid in [
+                "[",
+                r#"[{"kind":"bar","title":"X","coverage":"Y","points":[["a",1e300]]}]"#,
+            ] {
+                store::write_file(&path, invalid).unwrap();
+                assert!(Dashboard::load("test".into(), path.clone(), Some(card.clone())).is_err());
+                assert_eq!(store::read_file(&path).unwrap().as_deref(), Some(invalid));
+            }
+        })
+    }
+
+    #[test]
+    fn dashboard_files_follow_the_connection_and_protect_concurrent_changes() {
+        store::tests::with_home(|| {
+            let path = |name: &str| {
+                store::dashboard_path(
+                    "sales",
+                    &ConnectionConfig::Sqlite {
+                        path: name.into(),
+                        statement_timeout: 0,
+                    },
+                )
+                .unwrap()
+            };
+            let first = path("first");
+            let second = path("second");
+            let card = project(&[&[Some("A"), Some("2")]], Some(1));
+            let mut stale =
+                Dashboard::load("sales".into(), first.clone(), Some(card.clone())).unwrap();
+            assert!(read_cards(&second).unwrap().is_empty());
+            let mut current =
+                Dashboard::load("sales".into(), first.clone(), Some(card.clone())).unwrap();
+            assert!(stale.remove(0).is_err());
+            assert_eq!(read_cards(&first).unwrap().len(), 2);
+            current.remove(0).unwrap();
+            assert_eq!(read_cards(&first).unwrap(), vec![card]);
+            store::delete_queries("sales").unwrap();
+            assert!(read_cards(&first).unwrap().is_empty());
+        })
+    }
+}

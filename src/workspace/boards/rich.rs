@@ -1,0 +1,383 @@
+//! Clickable aggregates. Every interactive mark refers to the source cells,
+//! never to a shortened label or its position after sorting.
+
+use super::*;
+use crate::theme::color::{Srgb, contrast_ratio};
+use gpui::relative;
+use gpui_component::tooltip::Tooltip;
+
+const RANKS: usize = 6;
+const COLUMNS: usize = 12;
+const ROWS: usize = 8;
+
+pub(super) struct Ranking {
+    entries: Vec<(Category, f64, String)>,
+    zero: f32,
+    span: f64,
+}
+
+impl Ranking {
+    pub(super) fn new(
+        groups: Vec<Category>,
+        totals: Vec<Measure>,
+        card: &Card,
+        caption: &mut String,
+    ) -> Self {
+        let mut entries: Vec<_> = groups
+            .into_iter()
+            .zip(totals)
+            .filter_map(|(group, total)| {
+                let value = total.result(card.aggregate)?;
+                Some((group, value))
+            })
+            .collect();
+        // Equal values keep their first-seen order. Sort before truncating so
+        // the highest value can come from the very last fetched row.
+        entries.sort_by(|a, b| b.1.total_cmp(&a.1));
+        if entries.len() > RANKS {
+            caption.push_str(&format!(" · Top {RANKS} of {}", entries.len()));
+            entries.truncate(RANKS);
+        }
+        let lo = entries.last().map_or(0., |e| e.1.min(0.));
+        let hi = entries.first().map_or(0., |e| e.1.max(0.));
+        let span = if hi == lo { 1. } else { hi - lo };
+        let entries = entries
+            .into_iter()
+            .map(|(group, value)| (group, value, card.format.display(value)))
+            .collect();
+        Self {
+            entries,
+            zero: (-lo / span) as f32,
+            span,
+        }
+    }
+
+    pub(super) fn render(
+        &self,
+        id: usize,
+        color: Srgb,
+        t: Theme,
+        cx: &Context<Workspace>,
+    ) -> gpui::Div {
+        if self.entries.is_empty() {
+            return line("No values to rank").text_color(t.text_muted);
+        }
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .flex_grow(1.)
+            .justify_around()
+            .gap(px(3.));
+        for (i, (group, value, label)) in self.entries.iter().enumerate() {
+            let key = group.key;
+            let width = (value.abs() / self.span) as f32;
+            let (left, tint) = if *value < 0. {
+                ((self.zero - width).max(0.), t.danger)
+            } else {
+                (self.zero, color)
+            };
+            let tip = format!("{}  ·  {label}  ·  Filter board", group.label);
+            let track = div()
+                .relative()
+                .flex_1()
+                .min_w_0()
+                .h(px(13.))
+                .rounded(px(3.))
+                .bg(t.text.alpha(0.07))
+                .when(width > 0., |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .left(relative(left))
+                            .w(relative(width))
+                            .h_full()
+                            .rounded(px(3.))
+                            .bg(tint),
+                    )
+                })
+                .when(self.zero > 0. && self.zero < 1., |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .left(relative(self.zero))
+                            .w(px(1.))
+                            .top(px(-2.))
+                            .bottom(px(-2.))
+                            .bg(t.text_muted),
+                    )
+                });
+            body = body.child(
+                strip()
+                    .id(("board-rank", id * RANKS + i))
+                    .debug_selector(move || format!("board-rank-{id}-{i}"))
+                    .flex_grow(1.)
+                    .min_h(px(layout::chrome(29.)))
+                    .max_h(px(layout::chrome(58.)))
+                    .px(px(5.))
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(t.element_hover))
+                    .child(
+                        line((i + 1).to_string())
+                            .text_color(t.text_muted)
+                            .w(px(14.)),
+                    )
+                    .child(line(group.label.clone()).w(relative(0.28)))
+                    .child(track)
+                    .child(
+                        line(label.clone())
+                            .text_right()
+                            .w(relative(0.3))
+                            .font_weight(FontWeight::SEMIBOLD),
+                    )
+                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    .on_click(cx.listener(move |w, _, _, cx| w.board_select(Some(key), cx))),
+            );
+        }
+        body
+    }
+}
+
+pub(super) struct Heatmap {
+    x: Vec<Category>,
+    groups: Vec<Category>,
+    cells: Vec<Option<(f64, String)>>,
+    peak: f64,
+    axis: String,
+}
+
+pub(super) fn heatmap(data: &db::QueryResult, card: &Card, rows: &[usize]) -> View {
+    let column = card.x.expect("validated heatmap x");
+    let group = card.group.expect("validated heatmap group");
+    let (mut x, xs) = categories(data, rows, column, true);
+    let (mut groups, ys) = categories(data, rows, group, true);
+    let (width, height) = (x.len(), groups.len());
+    // Bound the matrix *before* allocating. Two high-cardinality dimensions
+    // can otherwise turn a small result into millions of empty cells.
+    x.truncate(COLUMNS);
+    groups.truncate(ROWS);
+    let mut totals = vec![Measure::default(); x.len() * groups.len()];
+    let mut skipped = 0;
+    for ((&row, i), j) in rows.iter().zip(xs).zip(ys) {
+        if i >= x.len() || j >= groups.len() {
+            continue;
+        }
+        if let Some(value) = amount(data, row, card) {
+            totals[j * x.len() + i].push(card.aggregate, value);
+        } else {
+            skipped += 1;
+        }
+    }
+    let mut peak = 0_f64;
+    let cells = totals
+        .into_iter()
+        .map(|total| {
+            // An absent pair isn't a measured zero, even in a count matrix.
+            if total.count == 0 {
+                return None;
+            }
+            let value = total.result(card.aggregate)?;
+            peak = peak.max(value.abs());
+            Some((value, card.format.display(value)))
+        })
+        .collect();
+    let mut caption = caption(data, card, skipped);
+    caption.push_str(&format!(
+        " · {} across {}",
+        short(&data.columns[group].name),
+        short(&data.columns[column].name)
+    ));
+    if width > COLUMNS || height > ROWS {
+        caption.insert_str(
+            0,
+            &format!(
+                "First {} × {} of {width} × {height} · ",
+                x.len(),
+                groups.len()
+            ),
+        );
+    }
+    let matrix = Heatmap {
+        x,
+        groups,
+        cells,
+        peak,
+        axis: short(&data.columns[group].name),
+    };
+    View {
+        content: Content::Heatmap(matrix),
+        caption,
+    }
+}
+
+fn ink(t: Theme, bg: Srgb) -> Srgb {
+    if contrast_ratio(t.text, bg) >= 4.5 {
+        t.text
+    } else if bg.relative_luminance() > 0.179 {
+        Srgb::new(0., 0., 0.)
+    } else {
+        Srgb::new(1., 1., 1.)
+    }
+}
+
+impl Heatmap {
+    pub(super) fn render(&self, id: usize, t: Theme, cx: &Context<Workspace>) -> gpui::Div {
+        if self.x.is_empty() {
+            return line("No rows to display").text_color(t.text_muted);
+        }
+        let cell = || {
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .justify_center()
+                .items_center()
+        };
+        let row = || {
+            div()
+                .flex()
+                .gap(px(4.))
+                .items_center()
+                .min_w(px(layout::chrome(94. + 74. * self.x.len() as f32)))
+        };
+        let label = |name: &str| {
+            line(name.to_owned())
+                .w(px(layout::chrome(88.)))
+                .flex_shrink_0()
+        };
+        let mut head = row().text_color(t.text_muted).child(label(&self.axis));
+        for category in &self.x {
+            head = head.child(cell().child(line(category.label.clone())));
+        }
+        let mut grid = div()
+            .id(("board-matrix", id))
+            .w_full()
+            .overflow_x_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .child(head);
+        for (j, group) in self.groups.iter().enumerate() {
+            let mut band = row().child(label(&group.label));
+            for (i, x) in self.x.iter().enumerate() {
+                let index = self.x.len() * j + i;
+                let frame = cell().rounded(px(5.)).h(px(layout::chrome(36.)));
+                let Some((value, text)) = &self.cells[index] else {
+                    band = band.child(frame.bg(t.panel).text_color(t.text_muted).child("—"));
+                    continue;
+                };
+                let tint = if *value < 0. { t.danger } else { t.accent };
+                let strength = if self.peak == 0. {
+                    0.
+                } else {
+                    (value.abs() / self.peak) as f32
+                };
+                let bg = tint.over(t.bg, 0.08 + 0.87 * strength);
+                let keys = [x.key, group.key];
+                let tip = format!(
+                    "{}  ·  {}  ·  {text}  ·  Filter board",
+                    group.label, x.label
+                );
+                band = band.child(
+                    frame
+                        .id(("board-heat", id * ROWS * COLUMNS + index))
+                        .debug_selector(move || format!("board-heat-{id}-{j}-{i}"))
+                        .bg(bg)
+                        .text_color(ink(t, bg))
+                        .font_weight(FontWeight::MEDIUM)
+                        .border_1()
+                        .border_color(bg)
+                        .cursor_pointer()
+                        .hover(|s| s.border_color(t.text))
+                        .child(line(text.clone()))
+                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                        .on_click(cx.listener(move |w, _, _, cx| w.board_select_keys(&keys, cx))),
+                );
+            }
+            grid = grid.child(band);
+        }
+        div().min_w_0().child(grid)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(rows: &[&[Option<&str>]]) -> Canvas {
+        Canvas::new(Board {
+            name: "Test".into(),
+            source: r#"{"title":"Test","cards":[
+                {"kind":"heatmap","title":"Totals","x":0,"group":1,"y":2,"aggregate":"sum","format":"usd"},
+                {"kind":"ranking","title":"Average","x":0,"y":2,"aggregate":"avg","format":"percent"}
+            ]}"#.into(),
+            data: Arc::new(db::result(&["month","region","amount"], rows)),
+            refresh: None,
+        }).unwrap()
+    }
+
+    #[test]
+    fn heatmap_distinguishes_absence_from_zero_and_filters_both_dimensions() {
+        let mut canvas = sample(&[
+            &[Some("Jan"), None, Some("-5")],
+            &[Some("Feb"), Some("NULL"), Some("0")],
+            &[Some("Jan"), None, Some("2")],
+            &[Some("Jan"), Some("NULL"), None],
+        ]);
+        let Content::Heatmap(matrix) = &canvas.views[0].content else {
+            panic!()
+        };
+        assert_ne!(matrix.groups[0].label, matrix.groups[1].label);
+        assert_eq!(
+            matrix.cells,
+            [
+                Some((-3., "-$3.00".into())),
+                None,
+                None,
+                Some((0., "$0.00".into()))
+            ]
+        );
+        assert!(canvas.views[0].caption.contains("1 skipped"));
+        assert_eq!(matrix.peak, 3.);
+        let keys = [matrix.x[0].key, matrix.groups[0].key];
+        let Content::Ranking(ranks) = &canvas.views[1].content else {
+            panic!()
+        };
+        assert_eq!(ranks.entries[1].2, "-150%");
+        assert_eq!(ranks.zero, 1.);
+        canvas.select_keys(&keys);
+        assert_eq!(canvas.rows, [0, 2]);
+        canvas.clear_column(1);
+        assert_eq!(canvas.rows, [0, 2, 3]);
+    }
+
+    #[test]
+    fn matrix_bounds_both_axes_and_ranking_sorts_before_limiting() {
+        let numbers: Vec<_> = (0..50).map(|v| v.to_string()).collect();
+        let records: Vec<_> = numbers.iter().map(|n| [Some(n.as_str()); 3]).collect();
+        let canvas = sample(&records.iter().map(|r| r.as_slice()).collect::<Vec<_>>());
+        let Content::Heatmap(matrix) = &canvas.views[0].content else {
+            panic!()
+        };
+        assert_eq!(matrix.cells.len(), ROWS * COLUMNS);
+        assert!(canvas.views[0].caption.contains("12 × 8 of 50 × 50"));
+        let Content::Ranking(ranking) = &canvas.views[1].content else {
+            panic!()
+        };
+        assert_eq!(ranking.entries.len(), RANKS);
+        assert_eq!(ranking.entries[0].0.key.row, 49);
+        assert_eq!(ranking.entries[0].2, "4,900%");
+    }
+
+    #[test]
+    fn every_heatmap_tint_keeps_values_legible() {
+        for t in [Theme::dark(), Theme::light()] {
+            for tint in [t.accent, t.danger] {
+                for step in 0..=100 {
+                    let bg = tint.over(t.bg, step as f32 / 100.);
+                    assert!(contrast_ratio(ink(t, bg), bg) >= 4.5);
+                }
+            }
+        }
+    }
+}

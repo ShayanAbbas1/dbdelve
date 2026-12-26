@@ -1,0 +1,520 @@
+//! A dashboard describes views of the result already in memory. JSON and
+//! Luau pass the same type and column checks before any renderer sees them.
+
+use mlua::{
+    Error, Lua, StdLib, Table, Value, VmState,
+    chunk::{ChunkMode, Compiler},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value as Json};
+use std::{
+    cell::Cell,
+    time::{Duration, Instant},
+};
+
+pub(super) const MAX_SOURCE: usize = 16 * 1024;
+const MAX_CARDS: usize = 12;
+const MAX_TITLE: usize = 100;
+
+pub(super) const LUA_EXAMPLE: &str = r#"return dashboard {
+    title = "Overview",
+    filter = 0,
+    cards = {
+        kpi { title = "Rows", aggregate = "count" },
+        bar { title = "Rows by category", x = 0, aggregate = "count" },
+        data_table { title = "Details", wide = true },
+    },
+}"#;
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Board {
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filter: Option<usize>,
+    pub cards: Vec<Card>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Card {
+    pub title: String,
+    pub kind: Kind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub x: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub y: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<usize>,
+    #[serde(default, skip_serializing_if = "Format::is_default")]
+    pub format: Format,
+    #[serde(default)]
+    pub aggregate: Aggregate,
+    #[serde(default)]
+    pub wide: bool,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Kind {
+    Kpi,
+    Bar,
+    Line,
+    Area,
+    Ranking,
+    Heatmap,
+    Table,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Aggregate {
+    Sum,
+    Avg,
+    Count,
+    Min,
+    Max,
+    #[default]
+    None,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Format {
+    #[default]
+    Number,
+    Usd,
+    Eur,
+    Gbp,
+    Percent,
+    Compact,
+}
+
+impl Format {
+    fn is_default(&self) -> bool {
+        *self == Self::Number
+    }
+
+    pub(super) fn display(self, value: f64) -> String {
+        use super::result_chart::grouped;
+        if !value.is_finite() {
+            return "—".into();
+        }
+        let number = |v: f64| {
+            if v != 0. && !(0.01..1e12).contains(&v.abs()) {
+                format!("{v:.3e}")
+            } else {
+                grouped(v, 2)
+            }
+        };
+        match self {
+            Self::Number => number(value),
+            Self::Percent => {
+                let scaled = value * 100.;
+                if scaled.is_finite() {
+                    format!("{}%", number(scaled))
+                } else {
+                    "—".into()
+                }
+            }
+            Self::Compact => {
+                for (scale, suffix) in [(1e12, "T"), (1e9, "B"), (1e6, "M"), (1e3, "K")] {
+                    if value.abs() >= scale {
+                        return format!("{}{suffix}", number(value / scale));
+                    }
+                }
+                number(value)
+            }
+            Self::Usd | Self::Eur | Self::Gbp => {
+                let symbol = match self {
+                    Self::Usd => "$",
+                    Self::Eur => "€",
+                    _ => "£",
+                };
+                let sign = if value < 0. { "-" } else { "" };
+                let mut amount = number(value.abs());
+                if !amount.contains('e') {
+                    match amount.split_once('.') {
+                        None => amount.push_str(".00"),
+                        Some((_, cents)) if cents.len() == 1 => amount.push('0'),
+                        _ => {}
+                    }
+                }
+                format!("{sign}{symbol}{amount}")
+            }
+        }
+    }
+}
+
+fn title_ok(title: &str) -> bool {
+    !title.is_empty()
+        && title.trim() == title
+        && title.chars().count() <= MAX_TITLE
+        && !title.contains(char::is_control)
+}
+
+impl Card {
+    fn validate(&self, columns: usize) -> Result<(), &'static str> {
+        if !title_ok(&self.title) {
+            return Err("Use a single-line title of 1–100 characters.");
+        }
+        if [self.x, self.y, self.group]
+            .into_iter()
+            .flatten()
+            .any(|i| i >= columns)
+        {
+            return Err("Column index outside this result. The first column is 0.");
+        }
+        if self.kind != Kind::Heatmap && self.group.is_some() {
+            return Err("Only a heatmap uses a group column.");
+        }
+        if !matches!(self.kind, Kind::Kpi | Kind::Ranking | Kind::Heatmap)
+            && self.format != Format::Number
+        {
+            return Err("Use a number format on a KPI, ranking or heatmap.");
+        }
+        match self.kind {
+            Kind::Heatmap
+                if self.x.is_none()
+                    || self.group.is_none()
+                    || self.x == self.group
+                    || self.aggregate == Aggregate::None =>
+            {
+                return Err("A heatmap needs different x and group columns and an aggregate.");
+            }
+            Kind::Table => {
+                return if self.x.is_none() && self.y.is_none() && self.aggregate == Aggregate::None
+                {
+                    Ok(())
+                } else {
+                    Err("Tables use all columns and no aggregation.")
+                };
+            }
+            Kind::Kpi if self.x.is_some() || self.aggregate == Aggregate::None => {
+                return Err("A KPI needs an aggregate and no x column.");
+            }
+            Kind::Bar | Kind::Line | Kind::Area | Kind::Ranking if self.x.is_none() => {
+                return Err("Choose an x column.");
+            }
+            _ => {}
+        }
+        match (self.aggregate, self.y) {
+            (Aggregate::Count, Some(_)) => Err("Count uses rows. Omit the y column."),
+            (Aggregate::Count, None) | (_, Some(_)) => Ok(()),
+            (_, None) => Err("Choose a numeric y column or use count."),
+        }
+    }
+}
+
+pub(super) fn parse(source: &str, columns: usize) -> Result<Board, String> {
+    if source.len() > MAX_SOURCE {
+        return Err("Use a dashboard source of at most 16 KiB.".into());
+    }
+    let source = source.trim();
+    if source.is_empty() || source.contains('\0') {
+        return Err("Enter a JSON object or Luau code returning a dashboard.".into());
+    }
+    let board: Board = if source.starts_with('{') {
+        serde_json::from_str(source)
+    } else {
+        let object = run_luau(source).map_err(|e| {
+            format!(
+                "Luau error · {}",
+                e.to_string().chars().take(240).collect::<String>()
+            )
+        })?;
+        serde_json::from_value(object)
+    }
+    .map_err(|e| {
+        format!(
+            "Invalid dashboard · {}",
+            e.to_string().chars().take(240).collect::<String>()
+        )
+    })?;
+    if !title_ok(&board.title) {
+        return Err("Give the dashboard a single-line title of 1–100 characters.".into());
+    }
+    if !(1..=MAX_CARDS).contains(&board.cards.len()) {
+        return Err(format!("Include 1–{MAX_CARDS} cards."));
+    }
+    if board.filter.is_some_and(|i| i >= columns) {
+        return Err("Choose a filter column in this result.".into());
+    }
+    for (index, card) in board.cards.iter().enumerate() {
+        card.validate(columns)
+            .map_err(|e| format!("Card {} · {e}", index + 1))?;
+    }
+    Ok(board)
+}
+
+// The returned environment has no fallback to the VM globals. Constructors
+// are Luau closures over static strings, with no Rust object or row access.
+const CONSTRUCTORS: &str = r#"
+local function card(kind)
+    return function(options)
+        options.kind = kind
+        return options
+    end
+end
+return {
+    dashboard = function(options) return options end,
+    kpi = card("kpi"), bar = card("bar"), line = card("line"),
+    area = card("area"), ranking = card("ranking"),
+    heatmap = card("heatmap"), data_table = card("table"),
+}
+"#;
+
+fn run_luau(source: &str) -> mlua::Result<Json> {
+    let lua = Lua::new_with(StdLib::NONE, Default::default())?;
+    lua.set_memory_limit(2 * 1024 * 1024)?;
+    lua.sandbox(true)?;
+    let env = lua
+        .load(CONSTRUCTORS)
+        .set_environment(lua.create_table()?)
+        .call::<Table>(())?;
+    env.set_readonly(true);
+    // Luau checks at loop backedges and calls, not on every opcode. Bound
+    // both those checkpoints and elapsed time, including costly expressions.
+    let remaining = Cell::new(10_000u32);
+    let start = Instant::now();
+    lua.set_interrupt(move |_| {
+        if remaining.get() == 0 || start.elapsed() > Duration::from_millis(50) {
+            return Err(Error::runtime("Dashboard execution limit exceeded."));
+        }
+        remaining.set(remaining.get() - 1);
+        Ok(VmState::Continue)
+    });
+    let board = lua
+        .load(source)
+        .set_mode(ChunkMode::Text)
+        .set_name("dashboard")
+        .set_compiler(Compiler::new().set_optimization_level(0))
+        .set_environment(env)
+        .call::<Table>(())?;
+    // Extraction never runs code. Leave room for errors and table handles
+    // even if the program filled the heap before returning.
+    lua.remove_interrupt();
+    lua.set_memory_limit(3 * 1024 * 1024)?;
+    object(board, true)
+}
+
+// Traverse only the three expected levels. A generic recursive conversion
+// would expand aliases or loop on a cyclic table before checking its shape.
+fn object(table: Table, board: bool) -> mlua::Result<Json> {
+    let mut map = Map::new();
+    for pair in table.pairs::<Value, Value>() {
+        let (key, value) = pair?;
+        let Value::String(name) = key else {
+            return Err(Error::runtime("Expected a named field."));
+        };
+        if name.as_bytes().len() > 32 || map.len() >= 8 {
+            return Err(Error::runtime("Unexpected field."));
+        }
+        let key = name.to_str()?.to_string();
+        let value = match value {
+            Value::String(s) if s.as_bytes().len() <= MAX_TITLE * 4 => {
+                Json::String(s.to_str()?.to_string())
+            }
+            Value::Integer(i) => Json::from(i),
+            Value::Boolean(b) => Json::from(b),
+            Value::Table(cards) if board && key == "cards" => cards_array(cards)?,
+            _ => return Err(Error::runtime(format!("Invalid value for {key}."))),
+        };
+        map.insert(key, value);
+    }
+    Ok(Json::Object(map))
+}
+
+fn cards_array(cards: Table) -> mlua::Result<Json> {
+    let len = cards.raw_len();
+    if !(1..=MAX_CARDS).contains(&len) {
+        return Err(Error::runtime(format!("Include 1–{MAX_CARDS} cards.")));
+    }
+    let mut array = vec![Json::Null; len];
+    for pair in cards.pairs::<Value, Table>() {
+        let (index, card) = pair?;
+        let Some(i) = index.as_usize().filter(|i| (1..=len).contains(i)) else {
+            return Err(Error::runtime(
+                "Cards must form a consecutive list starting at 1.",
+            ));
+        };
+        array[i - 1] = object(card, false)?;
+    }
+    Ok(Json::Array(array))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn documented_json_and_luau_examples_render_the_same_layout() {
+        let guide = include_str!("../../docs/visualizations.md");
+        let example = |fence: &str| {
+            guide
+                .split_once(fence)
+                .unwrap()
+                .1
+                .split_once("```")
+                .unwrap()
+                .0
+        };
+        let json = parse(example("```json"), 3).unwrap();
+        let luau = parse(example("```lua"), 3).unwrap();
+        assert_eq!(json, luau);
+    }
+
+    #[test]
+    fn formatted_heatmaps_and_rankings_use_the_same_grammar_in_both_languages() {
+        let lua = r#"return dashboard { title="Regions", cards={
+            heatmap {title="Sales", x=0, group=1, y=2, aggregate="sum", wide=true, format="usd"},
+            ranking {title="Top regions", x=1, aggregate="count", format="compact"}
+        }}"#;
+        let board = parse(lua, 3).unwrap();
+        assert_eq!(board.cards[0].kind, Kind::Heatmap);
+        assert_eq!(board.cards[0].group, Some(1));
+        assert_eq!(board.cards[0].format, Format::Usd);
+        assert_eq!(board.cards[1].kind, Kind::Ranking);
+        assert_eq!(board.cards[1].format, Format::Compact);
+        let json = serde_json::to_string(&board).unwrap();
+        assert_eq!(parse(&json, 3).unwrap(), board);
+        for invalid in [
+            lua.replace("group=1", "group=0"),
+            lua.replace("group=1", "group=3"),
+            lua.replace("group=1,", ""),
+            lua.replace("sum", "none"),
+            lua.replace("sum", "count"),
+            lua.replace("usd", "currency"),
+            lua.replace("ranking", "line"),
+            lua.replace("x=1,", ""),
+        ] {
+            assert!(parse(&invalid, 3).is_err(), "{invalid}");
+        }
+        let count = r#"{"title":"Valid","cards":[{"kind":"heatmap","title":"Counts","x":0,"group":1,"aggregate":"count"}]}"#;
+        assert!(parse(count, 2).is_ok());
+        assert!(parse(&count.replace("heatmap", "ranking"), 2).is_err());
+    }
+
+    #[test]
+    fn numbers_format_without_changing_the_underlying_measure() {
+        assert_eq!(Format::Number.display(-1234.5), "-1,234.5");
+        assert_eq!(Format::Usd.display(-1234.5), "-$1,234.50");
+        assert_eq!(Format::Eur.display(3.), "€3.00");
+        assert_eq!(Format::Gbp.display(1.23), "£1.23");
+        assert_eq!(Format::Percent.display(0.425), "42.5%");
+        assert_eq!(Format::Compact.display(-1250000.), "-1.25M");
+        assert_eq!(Format::Compact.display(1234.), "1.23K");
+        assert_eq!(Format::Number.display(0.001), "1.000e-3");
+        assert_eq!(Format::Percent.display(f64::MAX), "—");
+        assert_eq!(Format::Number.display(f64::NAN), "—");
+    }
+
+    #[test]
+    fn a_nested_luau_dashboard_and_its_saved_json_agree() {
+        let board = parse(LUA_EXAMPLE, 1).unwrap();
+        assert_eq!(board.filter, Some(0));
+        assert_eq!(board.cards[0].kind, Kind::Kpi);
+        assert_eq!(board.cards[1].aggregate, Aggregate::Count);
+        assert_eq!(board.cards[2].kind, Kind::Table);
+        assert!(board.cards[2].wide);
+        let saved = serde_json::to_string(&board).unwrap();
+        assert_eq!(parse(&saved, 1).unwrap(), board);
+        assert!(parse(&saved, 0).is_err());
+    }
+
+    #[test]
+    fn luau_can_compute_a_layout_without_seeing_values() {
+        let source = r#"
+            local cards = {}
+            for i=1, 3 do
+                cards[i] = line { title = "Series", x = 0, y = i, aggregate = "avg" }
+            end
+            return dashboard {title = "Trends", cards = cards}
+        "#;
+        let board = parse(source, 4).unwrap();
+        assert_eq!(board.cards[2].y, Some(3));
+        assert_eq!(board.cards[0].aggregate, Aggregate::Avg);
+        assert!(parse(source, 3).is_err());
+    }
+
+    #[test]
+    fn both_languages_reject_unexpected_fields_and_invalid_roles() {
+        for fields in [
+            r#""kind":"table","sql":"delete""#,
+            r#""kind":"table","x":0"#,
+            r#""kind":"kpi","aggregate":"count","y":1"#,
+            r#""kind":"kpi","aggregate":"none","y":1"#,
+            r#""kind":"bar","x":2,"aggregate":"count""#,
+            r#""kind":"line","x":0,"aggregate":"sum""#,
+            r#""kind":"area","y":0"#,
+            r#""kind":"bar","x":0,"y":-1"#,
+            r#""kind":"table","wide":1"#,
+            r#""kind":"custom""#,
+        ] {
+            let json = format!(r#"{{"title":"Report","cards":[{{"title":"Card",{fields}}}]}}"#);
+            assert!(parse(&json, 2).is_err(), "{json}");
+        }
+        for source in [
+            r#"return dashboard {title="Bad", cards={kpi {title="K",sql="x",aggregate="count"}}}"#,
+            r#"return dashboard {title="Bad", cards={area {title="A", x=1.1,y=0}}}"#,
+            r#"return dashboard {title="Bad", cards={hidden=bar {title="C", x=0,y=1}}}"#,
+            r#"return dashboard {title="Bad", cards={data_table {title="C", wide="yes"}}}"#,
+            r#"local obj={} obj.cards=obj return obj"#,
+            r#"{"title":"Zero","cards":[]}"#,
+            r#"{"title":"   ","cards":[{"title":"Valid","kind":"table"}]}"#,
+            r#"{"title":" Padded","cards":[{"title":"Valid","kind":"table"}]}"#,
+            r#"{"title":"Valid","cards":[{"title":"Padded ","kind":"table"}]}"#,
+            r#"{"title":"Bad","cards":[{"title":"A\nB","kind":"table"}]}"#,
+        ] {
+            assert!(parse(source, 2).is_err(), "{source}");
+        }
+    }
+
+    #[test]
+    fn only_constructors_are_available_and_the_environment_is_read_only() {
+        assert!(parse(&format!("local x=('a'):rep(2)\n{LUA_EXAMPLE}"), 1).is_err());
+        let forbidden = [
+            "os",
+            "io",
+            "debug",
+            "require",
+            "loadstring",
+            "load",
+            "getfenv",
+            "setfenv",
+            "pcall",
+            "coroutine",
+            "_G",
+            "print",
+            "buffer",
+            "string",
+            "table",
+            "sql",
+            "rows",
+        ];
+        for name in forbidden {
+            let source = format!("if {name} then return nil end\n{LUA_EXAMPLE}");
+            assert!(parse(&source, 1).is_ok(), "unexpected global {name}");
+        }
+        assert!(parse(&format!("leak=1\n{LUA_EXAMPLE}"), 1).is_err());
+        assert!(parse(&format!("bar=nil\n{LUA_EXAMPLE}"), 1).is_err());
+    }
+
+    #[test]
+    fn source_heap_execution_and_output_are_bounded() {
+        assert!(
+            parse(&" ".repeat(MAX_SOURCE + 1), 1)
+                .unwrap_err()
+                .contains("16 KiB")
+        );
+        assert!(
+            parse("while true do end", 1)
+                .unwrap_err()
+                .contains("execution limit")
+        );
+        let memory = parse("local s='abc' for i=1,30 do s=s..s end return s", 1).unwrap_err();
+        assert!(memory.to_lowercase().contains("memory"), "{memory}");
+        let overflow = "local a={} for i=1,13 do a[i]=data_table{title='More'} end return dashboard{title='Many',cards=a}";
+        assert!(parse(overflow, 1).is_err());
+    }
+}

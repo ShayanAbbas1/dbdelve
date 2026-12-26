@@ -86,6 +86,10 @@ pub(crate) struct AgentState {
     pub(crate) visibility_stamp: Option<(std::time::SystemTime, u64)>,
     /// The agent's own connections, by profile id: never the user's.
     pub(crate) lanes: HashMap<String, agent_read::Lane>,
+    /// Per-call session tags, retained only until the call is recorded.
+    pub(super) chat_reads: HashMap<u64, chat_result::Tag>,
+    /// Recent replies awaiting confirmation from their socket writers.
+    pub(super) pending_chat: VecDeque<(CallId, chat_result::Tag, chat_result::ResultSet)>,
     /// What opens an agent's connection; `None` is the real open. Tests put
     /// one here to stand in for an open that never returns.
     pub(crate) opener: Option<agent_read::Opener>,
@@ -347,6 +351,7 @@ impl AgentState {
         status: Status,
         facts: CallFacts,
     ) {
+        self.chat_reads.remove(&id.0);
         // What the in-memory log keeps of the statement and of an error that
         // may echo it, cut so the dialog stays cheap to draw.
         let cut_sql = facts.sql.clone().map(clipped);
@@ -1804,9 +1809,10 @@ impl Workspace {
         }
         // Turned off in another window: this one stops serving as if its own
         // switch were used, without writing what the file already says.
-        let turned_off = self.agent.bridge.is_some()
-            && self.agent.access_choice.is_none()
-            && (!self.settings.ai_features || self.saved_agent_access() == Some(false));
+        let turned_off = (!self.settings.ai_features && self.chat.is_some())
+            || (self.agent.bridge.is_some()
+                && self.agent.access_choice.is_none()
+                && (!self.settings.ai_features || self.saved_agent_access() == Some(false)));
         if turned_off {
             self.stop_serving(cx);
         }
@@ -2082,6 +2088,9 @@ impl Workspace {
     // trace an interrupted call leaves. The upgrade is a confirmation on quit,
     // which the owner declined (D-31).
     pub(crate) fn drop_bridge(&mut self) {
+        self.end_chat();
+        self.agent.chat_reads.clear();
+        self.agent.pending_chat.clear();
         self.agent.bridge = None;
         self.agent.presence.clear();
     }
@@ -2109,6 +2118,7 @@ impl Workspace {
     ///    another window to stop; what it can do is save the choice and say
     ///    that. The notice repeats on every press, since it stays true.
     pub(crate) fn disconnect_agents(&mut self, cx: &mut Context<Self>) {
+        self.end_chat();
         self.reject_every_call(cx);
         let was_serving = self.agent.bridge.is_some();
         // Saved while the bridge still holds the serving lock: a launch that
@@ -2355,6 +2365,14 @@ impl Workspace {
                     &sql,
                     mode,
                 );
+                // Only ordinary reads may supply local chat data. Policy still
+                // decides whether they run automatically, wait or are denied.
+                if verdict == AgentVerdict::Run
+                    && let Some(session) = args.chat_session
+                    && let Some(tag) = self.chat_read_tag(session, &resolved.id)
+                {
+                    self.agent.chat_reads.insert(id.0, tag);
+                }
                 let decision = resolve_sql(&self.settings.agent_policy, &verdict);
                 let (status, refused, audited) = match decision {
                     SqlPolicyDecision::RunRead => {
@@ -2837,7 +2855,10 @@ impl Workspace {
             Inbound::Hangup { id } => {
                 self.finish_call(id, Status::Cancelled, String::new(), cx);
             }
+            #[cfg(unix)]
+            Inbound::ChatDelivered { id } => self.finish_chat_delivery(id, true),
             Inbound::Undelivered { id } => {
+                self.finish_chat_delivery(id, false);
                 // Only the in-memory entry: the audit file is append-only and an
                 // outcome line already written is not rewritten. A write's own
                 // line says the caller was gone from the socket's flag, known

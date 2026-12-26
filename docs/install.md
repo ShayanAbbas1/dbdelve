@@ -311,6 +311,105 @@ in a `dbdelve-nightly` folder next to DBDelve's `dbdelve` one. DBDelve Nightly
 can import DBDelve's connections, saved passwords, queries and settings. It
 copies them and never writes to DBDelve's data.
 
+## Charts and dashboards
+
+Run a query or open a table preview, then select **Chart** beside **Table**.
+Choose **Bar**, **Line** or **Area**. Pick a label column for X and a numeric
+column for Y. **Row count** groups fetched rows by their X value. The chart
+uses the first 256 fetched rows in result order and skips unusable measures.
+The count beside the title tells you how much of the result it used.
+Row counts skip category labels larger than 4 KiB.
+For totals across a whole table, group and order the data in your query first.
+
+**Save snapshot** stores the plotted labels and values in a local JSON file
+under the connection's query directory. These files can contain sensitive data.
+The chart icon in the titlebar reopens the dashboard. You can collect snapshots
+from different queries on the same connection, up to 24 per target. Removing
+the connection also removes its snapshots. Opening a dashboard never
+replays SQL. Run a query again and save a new snapshot to capture new data.
+
+**New board** builds a dashboard from one result. Filter a category to update
+all cards together or drill into a chart and inspect the matching records.
+**Edit** lets you change the layout or measures using the
+[JSON and Luau grammar](visualizations.md). Change the title to save a separate board.
+Open **Dashboard → Interactive boards** to find your saved boards.
+
+A board can retain up to 2,000 fetched rows, 512 columns and 4 MiB of data.
+A chart displays up to 256 points. Each target has space for 24 boards and
+16 MiB in total. These local files can contain sensitive rows and SQL literals.
+Review the source before saving it or keep a data-only copy. For eligible
+reads, **Refresh** asks before running the original query on a separate
+connection. Check the new data and save again to keep it. A board never
+runs SQL because a script or an agent supplied a visualization.
+
+## Agent conversations
+
+Enable **Settings → AI Features** and open **Agent conversation** in the titlebar.
+Install your preferred CLI or adapter and sign in through the agent first.
+The executable must be on the app's PATH. Pick it from the **Agent** menu.
+
+| Agent | Installation or ACP reference | Command DBDelve runs | Sign in from a terminal |
+| --- | --- | --- | --- |
+| Codex | [@agentclientprotocol/codex-acp](https://www.npmjs.com/package/@agentclientprotocol/codex-acp) | `codex-acp` | `codex login` |
+| Claude Code | [@agentclientprotocol/claude-agent-acp](https://www.npmjs.com/package/@agentclientprotocol/claude-agent-acp) | `claude-agent-acp` | `claude auth login` |
+| OpenCode | [OpenCode CLI](https://opencode.ai/docs/acp/) | `opencode acp` | `opencode auth login` |
+| Antigravity | [Google Antigravity CLI](https://github.com/google-antigravity/antigravity-cli) | `agy acp --process-per-session` | `agy acp --login` |
+| Cursor | [Cursor CLI](https://cursor.com/docs/cli/acp) | `cursor-agent acp` | `cursor-agent login` |
+
+Codex and Claude Code use separate ACP adapters. The sign-in commands use
+their respective CLIs. OpenCode, Antigravity and Cursor include ACP in their
+CLIs. DBDelve launches the selected command directly. It never installs an
+adapter, runs a login command or switches agents automatically.
+
+The adapter starts on your first message and keeps the conversation across
+turns. Your harness controls sign-in, model availability, usage limits and
+billing. Check which credentials and tools it uses before sending data.
+Prompts, attachments and tool results can reach its provider.
+
+- **Insert example prompt** puts a suggestion into an empty composer.
+  Edit it before sending. The example changes when you attach a result or
+  enable MCP.
+- **DBDelve MCP** requests this window’s database tools for a new conversation
+  on macOS or Linux. Support for session-provided MCP servers varies by agent.
+  First enable the MCP server, choose visible connections and review tool
+  permissions as described below. Skip external registration when using the
+  panel. The harness can also have tools or servers configured independently.
+- **Attach columns** shares column names and types for one message on a
+  visible connection when schema access is allowed. The agent can retain
+  these names and types in its conversation context. Try “Plot revenue by
+  month as a line chart.” Keep the attached result selected until the reply
+  arrives. The app renders a valid chart proposal using local rows. **Edit
+  in Chart** lets you change it and save a snapshot.
+- Ask for a dashboard to combine several cards. Review the proposed
+  [JSON or Luau layout](visualizations.md) before choosing **Open dashboard**.
+  A Luau proposal runs in the local sandbox only when opened.
+- Review adapter permission requests in the panel. Database approvals still
+  appear in DBDelve. Hiding the panel keeps the conversation running.
+  The agent icon highlights when an adapter permission needs your attention.
+  Use **Show earlier messages** and **Show newer messages** to page through
+  longer chats.
+  **Stop agent** ends the session. **New chat** clears the panel history and lets
+  you switch agents. After switching, check your MCP and attachment choices
+  before sending.
+
+### If a conversation stops
+
+- **Adapter missing or blocked.** Check the executable name, permissions
+  and the PATH inherited by DBDelve. A desktop launcher can have a different
+  PATH from your terminal. Shell aliases and Windows installations that
+  provide only a `.cmd` wrapper may need a native executable on PATH.
+- **Sign-in or session setup failed.** Check the agent’s account from the
+  terminal. If you enabled **DBDelve MCP**, try a new chat with it off to
+  isolate MCP configuration issues.
+- **No response.** Startup has a one-minute limit. During a turn, DBDelve
+  allows five minutes to send each message or receive the next complete ACP
+  message. Time spent reviewing a permission does not count. Each complete
+  message starts a fresh interval. An answer can contain up to 128 KiB of
+  text and 128 tool calls.
+- **Restore question** starts a new conversation with your last question
+  in the composer. Clear any existing draft first. Review the question,
+  reattach columns or enable MCP if needed, then send it yourself.
+
 ## Connecting an agent
 
 On macOS and Linux, an agent such as Claude Code, Codex or Antigravity reaches a
@@ -349,8 +448,8 @@ claude mcp add --scope user dbdelve-dev -e DBDELVE_VARIANT=dev -- '/path/to/DBDe
 ```
 
 The path has to be absolute and the scope `user`, so that every project sees
-the server. DBDelve never runs `claude` and never edits its configuration; it
-only puts the line on the clipboard.
+the server. Copying a registration line only puts it on the clipboard.
+The in-app conversation panel starts its own ACP adapter separately.
 
 Claude Code sees only the connections you show to agents, and on each it has
 these tools:

@@ -1,0 +1,159 @@
+# Interactive dashboards
+
+Open **Chart** on a table or a query result and choose **New board**. The
+starter uses the fetched rows. Open **Edit** to see the column numbers, change
+the layout and choose **Apply changes**. Pick a filter value, then use a chart’s
+**Drill down** menu to narrow every card further. For example, choosing Europe
+and drilling into December shows only December rows for Europe. A new choice
+on the same column replaces the previous one. Click a selected value marked
+**×** to remove just that filter, or **All** to clear every filter.
+
+For example, suppose the result has columns `month`, `revenue` and `region`,
+in that order. Paste this JSON into the editor to compare monthly sales and
+filter by region.
+
+```json
+{
+  "title": "Sales overview",
+  "filter": 2,
+  "cards": [
+    {"kind": "kpi", "title": "Revenue", "aggregate": "sum", "y": 1},
+    {"kind": "kpi", "title": "Rows", "aggregate": "count"},
+    {"kind": "area", "title": "Revenue by month", "x": 0, "y": 1, "aggregate": "sum", "wide": true},
+    {"kind": "ranking", "title": "Top regions", "x": 2, "y": 1, "aggregate": "sum", "format": "usd"},
+    {"kind": "heatmap", "title": "Regional sales", "x": 0, "group": 2, "y": 1, "aggregate": "sum", "format": "compact", "wide": true},
+    {"kind": "table", "title": "Details", "wide": true}
+  ]
+}
+```
+
+## Layout rules
+
+- Use one title and a list of 1–12 cards. Board and card titles must have
+  1–100 characters, with no surrounding whitespace or control characters.
+- Column numbers start at 0. The optional board field `filter` chooses the
+  column for the filter buttons. Set `wide` to `true` on a card to request a
+  full row.
+- `bar`, `line` and `area` require `x`. Supply a numeric `y` for each row,
+  or group by `x` with `aggregate` set to `sum`, `avg`, `min` or `max`. The
+  default `none` keeps the original row order. Order your query for time
+  series. Check the caption for skipped values or omitted points.
+- A `kpi` needs an aggregate and has no `x`. On charts and KPIs,
+  `"aggregate": "count"` counts rows, including nulls. Omit `y` for counts.
+- A `ranking` takes the same fields as a bar chart. It sorts the measures
+  from highest to lowest and shows up to six entries. Click a bar to filter
+  the board by that category.
+- A `heatmap` needs two distinct column numbers, `x` across the top and
+  `group` down the side. Supply an aggregate and numeric `y` or use `count`
+  without `y`. The matrix shows the first 12 columns and eight groups in
+  result order. Click a cell to apply both filters. A dash marks an empty
+  cell. A zero is a measured value.
+- KPIs, rankings and heatmaps support an optional `format`. The default
+  `number` uses grouped digits. Use `usd`, `eur` or `gbp` for currency symbols,
+  `compact` for values like 1.25M, or `percent` to display 0.42 as 42%.
+  Formatting affects only the display and never converts currencies.
+- A `table` shows all result columns in pages of 12. Use **Previous columns**
+  and **Next columns** for wide results. Omit `x`, `y` and `aggregate`.
+- The board holds up to the first 2,000 fetched rows, 512 columns and 4 MiB
+  of serialized data. Each plot shows up to 256 points. Totals apply to the
+  board rows in the current selection. For whole-table totals, aggregate in
+  SQL before creating the board.
+
+## Luau layouts
+
+Choose **Copy Luau example** in the editor or paste this equivalent layout.
+Luau is useful for generating repeated cards. The constructor `data_table`
+creates a card of kind `table`.
+
+```lua
+return dashboard {
+    title = "Sales overview",
+    filter = 2,
+    cards = {
+        kpi {title = "Revenue", aggregate = "sum", y = 1},
+        kpi {title = "Rows", aggregate = "count"},
+        area {title = "Revenue by month", x = 0, y = 1, aggregate = "sum", wide = true},
+        ranking {title = "Top regions", x = 2, y = 1, aggregate = "sum", format = "usd"},
+        heatmap {title = "Regional sales", x = 0, group = 2, y = 1, aggregate = "sum", format = "compact", wide = true},
+        data_table {title = "Details", wide = true},
+    },
+}
+```
+
+Both formats accept up to 16 KiB of source and use the same layout checks.
+A source starting with `{` is JSON. Other input runs as text in a fresh,
+in-process Luau sandbox when you open or apply the layout or
+refresh a board. The only globals
+are `dashboard`, `kpi`, `bar`, `line`, `area`, `ranking`, `heatmap` and
+`data_table`. The program
+can build a layout with local variables, arithmetic and loops. It has no
+access to result rows, SQL, files, network or standard libraries.
+
+The VM has a 2 MiB heap budget while executing. At function calls and loop
+checkpoints, execution stops after 10,000 checks or 50 ms. The time limit
+is checked at those points, so it is not a hard deadline for parsing or
+rendering. DBDelve reads only the returned layout, with limited depth and
+size.
+
+## Ask an agent
+
+### Start with a table or query result
+
+On an agent-visible connection with schema sharing allowed, open the agent
+panel and choose **Attach columns** for this message. Try “Build a dashboard
+with revenue by month, a total and a region filter.” The attachment sends
+column names and types. The agent can use separately enabled MCP tools or
+tools from its own harness, which may share more data.
+
+The agent can propose one fenced `dbdelve-dashboard` block containing JSON
+or Luau. Review the source and choose **Open dashboard** to apply it to the
+attached result. Receiving a proposal never runs Luau. If you changed tabs,
+return to the original result. If you fetched new rows, attach the new
+result and ask again.
+
+### Let the agent query a shared connection
+
+On macOS or Linux, [enable DBDelve MCP](install.md#agent-conversations)
+and select the shared connection you want to use. Start a new chat with
+**DBDelve MCP** enabled and leave **Attach columns** off. Try “On the sales
+connection, query revenue by month and region. Build a dashboard with a
+total, a ranking and a regional heatmap.” Review database approval prompts
+as usual. Query results can reach the agent’s provider.
+
+The agent needs to support session-provided MCP servers. An eligible
+`execute_sql` read returns a local result ID on its final line. The agent
+copies that ID into the first line inside a `dbdelve-dashboard` fence,
+followed by the JSON or Luau layout. DBDelve matches the ID to one of the
+last three eligible reads from that turn. An ID from another chat or an
+earlier turn cannot supply data for a new proposal.
+
+Review the executed SQL, row count and layout in the panel. **Open
+dashboard** uses the local copy of those rows. It never runs SQL from
+the proposal. Keep the original connection selected and shared with
+read access. MCP reads fetch at most 100 rows, so ask for aggregation in
+SQL when the source contains more data. Check for a partial result before
+using a total.
+
+The chat keeps up to three completed query dashboards available to open.
+Save a board before clearing the chat if you need it later. If the agent
+cannot obtain an ID, run the query yourself and use **Attach columns**.
+
+## Save and refresh
+
+Choose **Save** to keep the layout and **all** board rows, including rows
+hidden by the selection, in a local JSON file for this connection. Treat
+that file as sensitive. Saving under the same title replaces the previous
+board. Edit the title to keep a separate copy. The library holds up to
+24 boards and 16 MiB per connection.
+
+When the original result came from an eligible read, **Save with refresh**
+also stores its SQL, including any literal values. Review the SQL first or
+choose **Save without SQL**. Reopen saved data through **Dashboard** →
+**Interactive boards**. Opening the layout does not contact the database.
+
+To update a linked board, choose **Refresh**, review the statement and
+choose **Run query**. DBDelve checks the connection and runs the read on
+a separate connection. A changed column list requires a new board. The
+refresh updates the rows in memory. A refresh can fetch up to 2,000 rows,
+so a board created from an MCP read may show more data after a refresh.
+Save again to keep the updated rows.

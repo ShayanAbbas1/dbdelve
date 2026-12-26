@@ -369,6 +369,10 @@ impl Workspace {
                 .editor
                 .focus_handle(cx)
                 .focus(window, cx),
+            ResultView::Chart => {
+                result_views.chart.get_or_insert_default();
+                view_focus.focus(window, cx);
+            }
             ResultView::Map | ResultView::Compare => view_focus.focus(window, cx),
         }
         session.editor_needs_focus = false;
@@ -2204,6 +2208,10 @@ impl Workspace {
         }
         if self.reference_popup.take().is_some() {
             cx.notify();
+            return;
+        }
+        if self.dialog_in_front.get() == Some("board") {
+            self.close_board(window, cx);
             return;
         }
         // Ahead of the client import's report, which it is drawn over. Only

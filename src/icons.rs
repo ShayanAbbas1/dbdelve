@@ -31,6 +31,7 @@ const PIN_FILLED_DATA: IconData = IconData {
 };
 
 const ICONS: &[(&str, &IconData)] = &[
+    ("icons/chart.svg", icondata_lu::LuChartColumn),
     ("icons/git-fork.svg", icondata_lu::LuGitFork),
     ("icons/chevron-down.svg", icondata_lu::LuChevronDown),
     ("icons/chevron-right.svg", icondata_lu::LuChevronRight),
@@ -79,6 +80,8 @@ const ICONS: &[(&str, &IconData)] = &[
     ("icons/square-play.svg", icondata_lu::LuSquarePlay),
     ("icons/list-ordered.svg", icondata_lu::LuListOrdered),
     ("icons/play.svg", icondata_lu::LuPlay),
+    ("icons/send.svg", icondata_lu::LuSend),
+    ("icons/circle-stop.svg", icondata_lu::LuCircleStop),
     ("icons/square-pen.svg", icondata_lu::LuSquarePen),
     ("icons/history.svg", icondata_lu::LuHistory),
     ("icons/refresh-cw.svg", icondata_lu::LuRefreshCw),
@@ -244,6 +247,7 @@ pub mod icon {
     pub const LEAVE_PROJECT: &str = "icons/folder-minus.svg";
     pub const ADD_TO_PROJECT: &str = "icons/folder-plus.svg";
     pub const TABLE: &str = "icons/table.svg";
+    pub const CHART: &str = "icons/chart.svg";
     pub const MAP: &str = "icons/map.svg";
     pub const PARTITIONED_TABLE: &str = "icons/layers.svg";
     pub const VIEW: &str = "icons/eye.svg";
@@ -278,6 +282,8 @@ pub mod icon {
     pub const SAVE: &str = "icons/save.svg";
     pub const RENAME: &str = "icons/pencil.svg";
     pub const RUN: &str = "icons/play.svg";
+    pub const SEND: &str = "icons/send.svg";
+    pub const STOP: &str = "icons/circle-stop.svg";
     /// A query plan: the branching the server said it would do.
     pub const PLAN: &str = "icons/git-fork.svg";
     pub const SCRATCH_QUERY: &str = "icons/square-pen.svg";
@@ -462,6 +468,8 @@ mod tests {
             icon::SAVE,
             icon::RENAME,
             icon::RUN,
+            icon::SEND,
+            icon::STOP,
             icon::PLAN,
             icon::SCRATCH_QUERY,
             icon::FONT,

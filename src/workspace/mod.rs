@@ -26,6 +26,11 @@ mod filter_picker;
 mod filters;
 mod folders;
 pub(crate) use folders::DragLabel;
+mod acp;
+mod board_data;
+mod boards;
+mod chat;
+mod chat_result;
 mod forms;
 mod grant_edits;
 mod grants_dialog;
@@ -38,7 +43,10 @@ mod profiles;
 mod projects;
 mod queries;
 mod query_move;
+mod result_chart;
 mod result_map;
+mod visual;
+pub(crate) use result_chart::{Chart, render_chart};
 mod sidebar;
 mod stable_import;
 mod tabs;
@@ -560,6 +568,10 @@ pub(crate) struct Workspace {
     /// Whether the `Agent activity` dialog is up. Only the popover's item
     /// opens it and only its own close and `escape` end it.
     pub(crate) agent_audit_open: bool,
+    dashboard: Option<result_chart::Dashboard>,
+    board: Option<boards::Studio>,
+    chat: Option<chat::Chat>,
+    chat_open: bool,
     /// Whether the titlebar MCP popover is open.
     pub(crate) agent_popover_open: bool,
     /// Whether the confirmation dialog for setting `execute_sql` writes to Auto
@@ -836,6 +848,10 @@ impl Workspace {
             agent_visibility_prompt: None,
             agent_visibility_blocks_commits: None,
             agent_audit_open: false,
+            dashboard: None,
+            board: None,
+            chat: None,
+            chat_open: false,
             agent_popover_open: false,
             agent_writes_auto_prompt: false,
             ai_listed_profiles: HashSet::new(),
@@ -2023,6 +2039,10 @@ impl Workspace {
                     .overflow_hidden()
                     .child(surface),
             )
+            .when(!self.settings_open, |pane| {
+                pane.children(self.render_dashboard(cx))
+                    .children(self.render_chat(cx))
+            })
             .children(self.settings_open.then(|| render_settings_panel(self, cx)))
             .into_any_element()
     }
@@ -2038,12 +2058,12 @@ impl Workspace {
         let summary = self.settings.agent_policy.summary();
         let status = match mark {
             ui::AgentMark::Listening => "MCP server listening".to_string(),
-            ui::AgentMark::Connected { waiting: 0 } => "Claude Code attached".to_string(),
+            ui::AgentMark::Connected { waiting: 0 } => "Agent attached".to_string(),
             ui::AgentMark::Connected { waiting: 1 } => {
-                "Claude Code attached \u{b7} 1 call waiting".to_string()
+                "Agent attached \u{b7} 1 call waiting".to_string()
             }
             ui::AgentMark::Connected { waiting } => {
-                format!("Claude Code attached \u{b7} {waiting} calls waiting")
+                format!("Agent attached \u{b7} {waiting} calls waiting")
             }
         };
         let shared_label = if shared == 1 {
@@ -3006,12 +3026,19 @@ impl Render for Workspace {
                     div()
                         .flex_1()
                         .min_w_0()
+                        .debug_selector(|| "status-right".into())
                         .justify_end()
+                        .overflow_hidden()
                         .flex()
                         .items_center()
                         .gap(px(layout::SPACE_SM))
                         .children(query_status.map(|query_status| {
                             div()
+                                .debug_selector(|| "query-readout".into())
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
                                 .text_color(match stale_buffer {
                                     true => t.text_muted,
                                     false => t.text_faint,
@@ -3061,6 +3088,17 @@ impl Render for Workspace {
                                 offered: export_offered,
                                 shown: export_shown_as,
                             };
+                            // Keep the row count visible beside a chart or agent panel.
+                            // The adjacent Export button already names the action.
+                            let label = export_label(export_shown_as, &self.settings.csv_export);
+                            let compact = !self.settings_open
+                                && (self.dashboard.is_some()
+                                    || (self.chat_open && self.settings.ai_features));
+                            let format_label = if compact {
+                                label
+                            } else {
+                                format!("Export as: {label}")
+                            };
                             div()
                                 .flex()
                                 .items_center()
@@ -3068,13 +3106,7 @@ impl Render for Workspace {
                                 .child(
                                     button(
                                         "export-format",
-                                        format!(
-                                            "Export as: {}",
-                                            export_label(
-                                                export_shown_as,
-                                                &self.settings.csv_export
-                                            )
-                                        ),
+                                        format_label,
                                         Tone::Quiet,
                                         Control::Compact,
                                         t,
@@ -3335,6 +3367,7 @@ impl Render for Workspace {
                 .into_any_element()
         };
 
+        let tab_actions = profile.session.import_rows.is_none() && self.board.is_none();
         div()
             .id("workspace")
             .key_context("Workspace")
@@ -3395,10 +3428,9 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::check_now))
             .on_action(cx.listener(Self::show_about))
             .on_action(cx.listener(Self::open_sql_files_action))
-            // Unregistered under the import dialog, which stops only the
-            // mouse: these act on the tab it covers, out of sight, and their
-            // menu items grey out with them.
-            .when(profile.session.import_rows.is_none(), |root| {
+            // Neither the import dialog nor a dashboard should let a shortcut
+            // run or change the query underneath it.
+            .when(tab_actions, |root| {
                 root.on_action(cx.listener(Self::run_query))
                     .on_action(cx.listener(Self::explain_query))
                     .on_action(cx.listener(Self::format_query))
@@ -3527,6 +3559,42 @@ impl Render for Workspace {
                                 })
                                 .into_any_element()
                         })
+                        .chain(Some(
+                            icon_button("dashboard", icon::CHART, Tone::Quiet, Control::Compact, t)
+                                .tooltip("Dashboard")
+                                .debug_selector(|| "dashboard".into())
+                                .on_click(
+                                    cx.listener(|w, _, window, cx| w.dashboard(None, window, cx)),
+                                )
+                                .into_any_element(),
+                        ))
+                        .chain(self.settings.ai_features.then(|| {
+                            let pending = self.hidden_chat_permission();
+                            let label = if pending {
+                                "Review agent permission request"
+                            } else {
+                                "Agent conversation"
+                            };
+                            icon_button(
+                                "agent-chat",
+                                icon::AGENT_VISIBLE,
+                                if pending { Tone::Primary } else { Tone::Quiet },
+                                Control::Compact,
+                                t,
+                            )
+                            .debug_selector(move || {
+                                if pending {
+                                    "agent-chat-pending"
+                                } else {
+                                    "agent-chat"
+                                }
+                                .into()
+                            })
+                            .accessibility_label(label)
+                            .tooltip(label)
+                            .on_click(cx.listener(|w, _, window, cx| w.toggle_chat(window, cx)))
+                            .into_any_element()
+                        }))
                         .chain(self.render_agent_mark(cx))
                         .chain(update_pill)
                         .collect(),
@@ -3594,7 +3662,8 @@ impl Render for Workspace {
                     .child(self.beside_settings(main_pane, cx))
                     .children(self.dialog_layer(
                         [
-                            // First, so it is drawn behind every other dialog: an
+                            ("board", self.render_boards(cx)),
+                            // Above boards but below other prompts, so an
                             // agent's unsolicited approval never covers one the user is
                             // already answering, and `escape` reaches it last.
                             ("agent-approval", self.render_agent_approval(cx)),

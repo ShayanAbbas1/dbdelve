@@ -1599,6 +1599,10 @@ impl Workspace {
         // A profile left idle, disconnected or never opened, opens on the
         // edited config whenever it is next picked.
         let retargeted = profile.config.retargets(&config);
+        if retargeted {
+            self.dashboard = None;
+            self.board = None;
+        }
         let reconnect = target_changed && !matches!(profile.state, ProfileState::Idle);
         // The visibility dialog's consent was given for the target it described.
         // A new engine makes its stated server-side facts stale; any other change
@@ -2085,6 +2089,8 @@ impl Workspace {
             return false;
         }
 
+        self.dashboard = None;
+        self.board = None;
         self.leave_database(window, cx);
 
         let Some(index) = self.active else {
@@ -4402,6 +4408,9 @@ impl Workspace {
         if let Err(message) = self.persist_buffer(cx) {
             self.note(message, cx);
         }
+        if self.active != Some(index) {
+            self.board = None;
+        }
         self.active = Some(index);
         self.crumb_picker = None;
         self.form = None;
@@ -4493,6 +4502,8 @@ impl Workspace {
 
         let stopped = self.abandon_import(&id, cx);
 
+        self.dashboard = None;
+        self.board = None;
         let removed = self.profiles.remove(index);
         // Removal does not pass through `set_agent_visible`, so it sweeps here
         // too: a call waiting on this profile has nothing left to be about.
@@ -5026,14 +5037,13 @@ fn held_by_unavailable(id: &str, unavailable: &[store::UnavailableProfile]) -> b
     unavailable.iter().any(|gone| gone.id == id)
 }
 
-/// What a removal took with it. The count is named because saved queries are
-/// the one thing a person could still want back, and a directory that outlived
-/// its profile is reported rather than passed over -- the id is derived from the
-/// name, so whatever is left there attaches itself to the next profile called
-/// the same thing.
+/// Report a directory that outlived its profile. The name determines
+/// the ID, so recreating a connection can bring old files back into view.
 pub(crate) fn removal_note(name: &str, queries: usize, problem: Option<String>) -> String {
     if let Some(problem) = problem {
-        return format!("Removed {name}, but its saved queries are still on disk: {problem}");
+        return format!(
+            "Removed {name}, but some saved queries or dashboard snapshots may remain on disk ({problem})"
+        );
     }
 
     match queries {
@@ -5975,7 +5985,7 @@ remote_port = 5432
         // The count is not mentioned when the files are still there to count.
         assert_eq!(
             removal_note("Prod", 7, Some("permission denied".into())),
-            "Removed Prod, but its saved queries are still on disk: permission denied"
+            "Removed Prod, but some saved queries or dashboard snapshots may remain on disk (permission denied)"
         );
     }
 }

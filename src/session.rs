@@ -2609,7 +2609,7 @@ impl Session {
         match self.shown_view(cx) {
             ResultView::Table => None,
             ResultView::Json => Some(Focus::Json(self.json_results()?.editor.clone())),
-            ResultView::Compare | ResultView::Map => {
+            ResultView::Chart | ResultView::Compare | ResultView::Map => {
                 Some(Focus::ViewSwitch(self.view_focus.clone()))
             }
         }
@@ -3117,6 +3117,7 @@ pub(crate) enum ResultView {
     #[default]
     Table,
     Json,
+    Chart,
     /// Every row's value of one spatial column, on one map.
     Map,
     Compare,
@@ -3124,13 +3125,20 @@ pub(crate) enum ResultView {
 
 impl ResultView {
     /// In the switch's order.
-    pub(crate) const ALL: [Self; 4] = [Self::Table, Self::Json, Self::Map, Self::Compare];
+    pub(crate) const ALL: [Self; 5] = [
+        Self::Table,
+        Self::Json,
+        Self::Chart,
+        Self::Map,
+        Self::Compare,
+    ];
 
     /// The switch's word for it, which also names its debug selector.
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Table => "Table",
             Self::Json => "JSON",
+            Self::Chart => "Chart",
             Self::Map => "Map",
             Self::Compare => "Compare",
         }
@@ -3140,6 +3148,7 @@ impl ResultView {
         match self {
             Self::Table => crate::icons::icon::TABLE,
             Self::Json => crate::icons::icon::QUERIES_MONGO,
+            Self::Chart => crate::icons::icon::CHART,
             Self::Map => crate::icons::icon::MAP,
             Self::Compare => crate::icons::icon::PIN,
         }
@@ -3149,7 +3158,7 @@ impl ResultView {
     /// table, the view every chord flips back to, has none of its own.
     pub(crate) fn binding(self) -> Option<&'static str> {
         match self {
-            Self::Table | Self::Compare => None,
+            Self::Table | Self::Chart | Self::Compare => None,
             Self::Json => Some("toggle_json_results"),
             Self::Map => Some("toggle_map_results"),
         }
@@ -3161,6 +3170,7 @@ impl ResultView {
         match self {
             Self::Table => "as a table",
             Self::Json => "as JSON",
+            Self::Chart => "as a chart",
             Self::Map => "on a map",
             Self::Compare => "in comparison view",
         }
@@ -3178,6 +3188,7 @@ impl ResultView {
 #[derive(Default)]
 pub(crate) struct ResultViews {
     pub(crate) shown: ResultView,
+    pub(crate) chart: Option<Box<crate::workspace::Chart>>,
     pub(crate) json: Option<crate::views::JsonResults>,
     pub(crate) map: Option<crate::workspace::ResultMap>,
     pub(crate) comparison: Option<Box<crate::workspace::Comparison>>,

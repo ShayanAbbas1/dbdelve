@@ -2325,6 +2325,12 @@ fn render_results(
     };
     let pane = div().flex_1().min_h_0();
     let pane = match json {
+        None if shown == ResultView::Chart => pane.child(crate::workspace::render_chart(
+            session,
+            results.read(cx).delegate(),
+            t,
+            cx,
+        )),
         None if shown == ResultView::Compare => {
             let current = results.read(cx).delegate().shared_result();
             pane.child(crate::workspace::render_comparison(session, current, t, cx))
@@ -4616,6 +4622,7 @@ pub(crate) fn render_paging(
 
     preview.map(|_| {
         div()
+            .debug_selector(|| "table-paging".into())
             .flex_shrink_0()
             .flex()
             .items_center()

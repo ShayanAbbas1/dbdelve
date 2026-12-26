@@ -2903,6 +2903,15 @@ fn query_path(profile_id: &str, name: &str) -> Result<PathBuf, String> {
     Ok(query_directory(profile_id)?.join(format!("{name}.sql")))
 }
 
+/// A profile's queries and dashboards share a lifecycle. Removing a
+/// profile removes both, even when its ID is reused on the next launch.
+pub(crate) fn dashboard_path(
+    profile_id: &str,
+    config: &crate::db::ConnectionConfig,
+) -> Result<PathBuf, String> {
+    Ok(query_directory(profile_id)?.join(format!(".dashboard-{}.json", config.snapshot_key())))
+}
+
 fn grids_directory(profile_id: &str) -> Result<PathBuf, String> {
     if let Some(reason) = unsafe_component(profile_id) {
         return Err(format!("Profile id {reason}."));

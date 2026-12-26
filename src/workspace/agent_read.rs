@@ -495,6 +495,7 @@ pub(crate) const NO_SUCH_ROUTINE: &str =
 /// What the audit learns of a read from how it ended, beyond what it sent.
 #[derive(Default)]
 pub(super) struct Ended {
+    capture: Option<Box<chat_result::ResultSet>>,
     /// How many rows went back and how many there were, when it was answered
     /// with a result.
     pub(super) rows: Option<(usize, Total)>,
@@ -585,6 +586,7 @@ impl Ran {
 /// ran the statement: a result can hold one very large cell, and copying it
 /// into text is not work for the thread that draws the window.
 struct Shaped {
+    capture: Option<Box<chat_result::ResultSet>>,
     text: String,
     /// How many rows went back and how many there were; `None` for a plan,
     /// whose input rows are not what is sent.
@@ -672,7 +674,11 @@ pub(super) fn table_of(engine: Engine, result: &QueryResult) -> result::Table {
 }
 
 /// A statement's rows as the agent reads them.
-fn shaped(engine: Engine, result: &QueryResult) -> Shaped {
+fn shaped(
+    engine: Engine,
+    result: &QueryResult,
+    capture: Option<Box<chat_result::ResultSet>>,
+) -> Shaped {
     let table = table_of(engine, result);
     let total = table.total;
     let more = match total {
@@ -684,8 +690,12 @@ fn shaped(engine: Engine, result: &QueryResult) -> Shaped {
          it with your own LIMIT and OFFSET.",
     );
     // The rows the byte budget dropped were not sent, so they are not counted.
-    let (text, shown) = result::text_shown(&[table], result.rest.len(), note);
+    let (text, shown) = match &capture {
+        Some(read) => result::chat_text(table, note, &read.receipt()),
+        None => result::text_shown(&[table], result.rest.len(), note),
+    };
     Shaped {
+        capture,
         text,
         rows: Some((shown, total)),
     }
@@ -696,7 +706,11 @@ fn shaped_plan(engine: Engine, result: &QueryResult) -> Shaped {
     let (_, text) = plan_reply(engine, result);
     // The plan's lines are rewritten into findings and a tree, so no count of
     // the server's rows says what the agent was sent.
-    Shaped { text, rows: None }
+    Shaped {
+        text,
+        rows: None,
+        capture: None,
+    }
 }
 
 impl Workspace {
@@ -904,6 +918,11 @@ impl Workspace {
             .map(|connection| (connection, lane.hidden.clone()));
         let engine = config.engine();
         let cancel = CancelToken::default();
+        let capture = self
+            .agent
+            .chat_reads
+            .get(&id.0)
+            .is_some_and(|tag| self.chat_read_allowed(tag, profile_id));
         let sent = work.sql();
         let approved = work.approved();
         if approved.is_none() {
@@ -944,8 +963,9 @@ impl Workspace {
                     }
                     let (ran, lost) = spawn_blocking(cx.background_executor(), {
                         let (work, cancel) = (work.clone(), cancel.clone());
+                        let origin = capture.then(|| (profile_id.clone(), config.clone()));
                         move || {
-                            let ran = run_work(work, connection, hidden, &cancel, engine);
+                            let ran = run_work(work, connection, hidden, &cancel, engine, origin);
                             // Asked only of a connection that sat idle between
                             // calls and then failed: the driver learns the
                             // server dropped it from the statement that finds
@@ -1059,7 +1079,12 @@ impl Workspace {
             Ran::Done {
                 connection,
                 hidden,
-                result: Ok(Shaped { text, rows }),
+                result:
+                    Ok(Shaped {
+                        text,
+                        rows,
+                        capture,
+                    }),
             } => {
                 // A DuckDB connection is let go here, so the next call opens
                 // afresh and sees what the user has committed since.
@@ -1067,6 +1092,7 @@ impl Workspace {
                     lane.connection = Some(connection);
                     lane.hidden = hidden;
                 }
+                ended.capture = capture;
                 ended.rows = rows;
                 (Status::Executed, text)
             }
@@ -1133,6 +1159,7 @@ impl Workspace {
         mut ended: Ended,
         cx: &mut Context<Self>,
     ) -> bool {
+        let capture = ended.capture.take();
         let found = self.agent.lanes.iter_mut().find_map(|(profile_id, lane)| {
             if lane
                 .running
@@ -1225,8 +1252,29 @@ impl Workspace {
             return true;
         }
         if status != Status::Cancelled {
-            // The caller may have hung up, and then nobody reads this.
-            let _ = reply.send(Reply { status, text });
+            let mut text = text;
+            let pending = capture.and_then(|read| {
+                if let Some(tag) = self.agent.chat_reads.get(&id.0)
+                    && self.chat_read_allowed(tag, &profile_id)
+                    && self.profile().is_some_and(|profile| read.matches(profile))
+                {
+                    return Some((id, tag.clone(), *read));
+                }
+                // The user switched targets or stopped the turn during the
+                // read. The agent still gets the admitted rows, no receipt.
+                if let Some(rows) = text.strip_suffix(&read.receipt()) {
+                    text.truncate(rows.len());
+                }
+                None
+            });
+            if reply.send(Reply { status, text }).is_ok()
+                && let Some(pending) = pending
+            {
+                if self.agent.pending_chat.len() == chat::RECENT_RESULTS {
+                    self.agent.pending_chat.pop_front();
+                }
+                self.agent.pending_chat.push_back(pending);
+            }
         }
         self.agent.record(id, tool, Some(name), None, status, facts);
         self.start_next(&profile_id, cx);
@@ -1361,9 +1409,10 @@ fn run_work(
     hidden: Vec<String>,
     cancel: &CancelToken,
     engine: Engine,
+    origin: Option<(String, ConnectionConfig)>,
 ) -> Ran {
     match work {
-        AgentWork::Query { sql, .. } => read_on(connection, hidden, &sql, cancel, engine),
+        AgentWork::Query { sql, .. } => read_on(connection, hidden, &sql, cancel, engine, origin),
         AgentWork::Databases => {
             let listed = list_databases(&connection, engine, cancel);
             Ran::Listed {
@@ -1418,6 +1467,7 @@ fn read_on(
     sql: &str,
     cancel: &CancelToken,
     engine: Engine,
+    origin: Option<(String, ConnectionConfig)>,
 ) -> Ran {
     let result = connection.query(
         sql,
@@ -1430,7 +1480,13 @@ fn read_on(
         },
     );
     let result = result
-        .map(|result| shaped(engine, &result))
+        .map(|result| {
+            let capture = origin.and_then(|(id, config)| {
+                chat_result::ResultSet::capture(&id, &config, &connection, sql, &result)
+                    .map(Box::new)
+            });
+            shaped(engine, &result, capture)
+        })
         .map_err(|error| with_similar_tables(&connection, error, cancel));
     Ran::Done {
         connection,
@@ -3301,6 +3357,7 @@ mod tests {
             "SELECT replace(hex(zeroblob(3000)), '0', 'x') AS wide",
             &CancelToken::default(),
             Engine::Sqlite,
+            None,
         );
         let Ran::Done {
             result, connection, ..

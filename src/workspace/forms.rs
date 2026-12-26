@@ -2846,7 +2846,8 @@ impl Workspace {
             // keyboard through and whose buttons act through their own handlers.
             // The role form's Tab reaches its buttons (`step_role_form`).
             Some(
-                "import-rows" | "schema-export" | "csv-options" | "filter-picker" | "role-form",
+                "board" | "import-rows" | "schema-export" | "csv-options" | "filter-picker"
+                | "role-form",
             )
             | None => 0,
             Some("show-grants") => 1,
