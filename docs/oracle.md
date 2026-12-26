@@ -6,8 +6,7 @@ before filling in the form.
 
 ## Connecting
 
-Choose **Install** beside **Oracle** in New Connection the first time you use it.
-Once installed, choose **Oracle** and enter the host, port (1521 when blank),
+Choose **Oracle** in New Connection and enter the host, port (1521 when blank),
 the **service name** in the Database field, username, password and TLS. A URL
 works too:
 

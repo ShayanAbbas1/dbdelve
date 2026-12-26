@@ -65,16 +65,13 @@ from source and where your data lives are all in [docs/install.md](docs/install.
 
 ## Supported databases
 
-Postgres, MySQL, MariaDB, SQLite, DuckDB and SQL Server come with the app.
-You can open CSV, Excel, JSON and Parquet files offline from the first launch.
+DBDelve natively supports Postgres, MySQL, MariaDB, SQLite, Turso, DuckDB,
+SQL Server, Oracle, MongoDB, Redis (including Valkey, KeyDB and Dragonfly),
+ClickHouse, Snowflake and Databricks. It also opens CSV, Excel, JSON and
+Parquet files.
 
-For ClickHouse, Databricks, MongoDB, Oracle, Redis (including Valkey, KeyDB and Dragonfly),
-Snowflake or Turso, choose **Install** beside the database. DBDelve verifies
-the driver and makes it available immediately. You can also install drivers
-before going offline or manage them in [Settings → Drivers](docs/install.md#database-drivers).
-
-Any other database with an ODBC driver is reachable through the bundled ODBC
-bridge, with that driver installed: IBM Db2, SAP HANA, SAP ASE
+Any other database with an ODBC driver is reachable through ODBC, with that
+driver installed: IBM Db2, SAP HANA, SAP ASE
 (Sybase), Informix, Teradata, Vertica, Exasol, Firebird, Amazon Redshift,
 Google BigQuery, Apache Hive, Trino and Presto, Dremio,
 InterSystems IRIS, Microsoft Access and more. See

@@ -220,14 +220,11 @@ the build needs.
 
 ## Database drivers
 
-During the rollout, a driver may already be built in. If you see
-no **Install** action beside it, you can connect immediately.
-
-Release packages include Postgres, MySQL, MariaDB, SQLite, DuckDB, SQL Server
-and the ODBC bridge. ClickHouse, Databricks, MongoDB, Oracle, Redis, Snowflake and Turso have
-separate DBDelve drivers. Choose **Install** beside an engine in the connection
-picker to download it without leaving the list. You can also install drivers
-from the welcome screen or **Settings → Drivers**. The first installation needs access to GitHub Releases.
+If a database shows **Install** beside it in the connection picker, choose it
+to download the driver without leaving the list. If it doesn't, you can connect
+right away. You can also install drivers from the welcome screen or
+**Settings → Drivers**, which lists what your copy of DBDelve includes. The
+first installation needs access to GitHub Releases.
 DBDelve downloads the signed metadata for your platform, verifies the executable
 and checks that it starts before making it available. No restart is needed.
 
@@ -263,7 +260,7 @@ The Nix build keeps the native drivers linked so Nix manages their updates.
 
 ## Other databases through ODBC
 
-Databases without a built-in engine, such as IBM Db2, connect through the ODBC
+Databases DBDelve doesn't support natively, such as IBM Db2, connect through the ODBC
 bridge that ships with DBDelve. You install your database's own ODBC driver;
 DBDelve doesn't bundle any.
 

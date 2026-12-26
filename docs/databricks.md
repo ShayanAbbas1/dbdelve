@@ -1,7 +1,6 @@
 # Connecting to Databricks SQL
 
-Select **Install** beside **Databricks** in New Connection the first time you use it.
-Once installed, choose **Databricks**. DBDelve uses the
+Choose **Databricks** in New Connection. DBDelve uses the
 [Statement Execution API](https://docs.databricks.com/api/workspace/statementexecution)
 over HTTPS. DBDelve verifies the workspace hostname and certificate using
 the system trust store.
