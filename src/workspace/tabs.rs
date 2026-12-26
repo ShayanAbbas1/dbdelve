@@ -2946,7 +2946,7 @@ impl Workspace {
 
     /// Focus back on the tab in front, unless what was just answered raised
     /// another question, which holds the keyboard itself.
-    fn refocus_unless_asking(&mut self) {
+    pub(super) fn refocus_unless_asking(&mut self) {
         let asking = self.profile().is_some_and(|profile| {
             profile.session.pending_discard.is_some() || profile.session.pending_overwrite.is_some()
         });

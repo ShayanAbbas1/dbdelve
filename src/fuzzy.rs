@@ -253,6 +253,17 @@ mod tests {
     }
 
     #[test]
+    fn a_literal_query_reads_no_atoms() {
+        for text in ["!new", "^new", "'new", "new$"] {
+            assert!(Fuzzy::new().matches(&Query::literal(text), text));
+            assert!(!Fuzzy::new().matches(&Query::literal(text), "new"));
+        }
+        let escaped = Query::literal(r"a\ b");
+        assert!(Fuzzy::new().matches(&escaped, r"a\ b"));
+        assert!(!Fuzzy::new().matches(&escaped, "a b"));
+    }
+
+    #[test]
     fn case_and_accents_do_not_matter() {
         assert_eq!(ranked(&["Café orders"], "CAFE"), ["Café orders"]);
     }

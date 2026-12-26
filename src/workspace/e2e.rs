@@ -40182,6 +40182,92 @@ fn discarding_a_refused_row_drops_only_that_row_and_the_others_are_saved_first(
     });
 }
 
+/// A switched bar's new box can take the focus while the row is being sent. A
+/// refused row takes that box away again, and the tab gets the focus.
+#[gpui::test]
+fn a_refused_row_puts_back_a_switched_filter_bar_and_the_focus(cx: &mut TestAppContext) {
+    use crate::result_grid::NewValue;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        let (id, grid) = open_in_row_mode(&workspace, cx);
+        click_selector(cx, "add-filter");
+        type_filter_value(cx, "id < 9");
+        press(cx, "escape");
+        press(cx, "enter");
+        settle(cx);
+
+        stage(&grid, cx, 0, 1, NewValue::Null);
+        workspace.update_in(cx, |workspace, window, cx| {
+            let old = workspace.filter_rows_mut(id).unwrap()[0].value.clone();
+            let action = crate::actions::SetFilterColumn {
+                row: 0,
+                column: "name".into(),
+            };
+            workspace.set_filter_column(&action, window, cx);
+            let new = workspace.filter_rows_mut(id).unwrap()[0].value.clone();
+            assert!(new != old, "a box of its own while the row is sent");
+            new.focus_handle(cx).focus(window, cx);
+        });
+        settle_through(cx);
+
+        assert!(refused_row(&grid, cx).is_some());
+        let raw = workspace.update(cx, |workspace, _| {
+            workspace.filter_rows_mut(id).unwrap()[0].raw
+        });
+        assert!(raw, "the bar is put back");
+        cx.update(|window, cx| assert!(grid.focus_handle(cx).is_focused(window)));
+        quit(workspace, cx);
+    });
+}
+
+/// The same where the bar keeps its box, and goes back to an operator that
+/// draws none.
+#[gpui::test]
+fn a_refused_row_puts_back_an_operator_without_a_box_and_the_focus(cx: &mut TestAppContext) {
+    use crate::{
+        actions::{SetFilterColumn, SetFilterOperator},
+        filter::Operator,
+        result_grid::NewValue,
+    };
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        let (id, grid) = open_in_row_mode(&workspace, cx);
+        click_selector(cx, "add-filter");
+        cx.dispatch_action(SetFilterColumn {
+            row: 0,
+            column: "name".into(),
+        });
+        settle(cx);
+        cx.dispatch_action(SetFilterOperator {
+            row: 0,
+            operator: Operator::IsNotNull,
+        });
+        settle(cx);
+
+        stage(&grid, cx, 0, 1, NewValue::Null);
+        workspace.update_in(cx, |workspace, window, cx| {
+            let action = SetFilterOperator {
+                row: 0,
+                operator: Operator::Equals,
+            };
+            workspace.set_filter_operator(&action, window, cx);
+            let input = workspace.filter_rows_mut(id).unwrap()[0].value.clone();
+            input.focus_handle(cx).focus(window, cx);
+        });
+        settle_through(cx);
+
+        assert!(refused_row(&grid, cx).is_some());
+        let operator = workspace.update(cx, |workspace, _| {
+            workspace.filter_rows_mut(id).unwrap()[0].operator
+        });
+        assert_eq!(operator, Operator::IsNotNull, "the bar is put back");
+        cx.update(|window, cx| assert!(grid.focus_handle(cx).is_focused(window)));
+        quit(workspace, cx);
+    });
+}
+
 #[gpui::test]
 fn a_refused_row_puts_a_changed_filter_bar_back(cx: &mut TestAppContext) {
     use crate::result_grid::NewValue;
@@ -41189,6 +41275,553 @@ fn reopening_filter_after_removing_its_focused_editor(cx: &mut TestAppContext) {
         assert!(cx.debug_bounds("remove-filter-0").is_none());
         click_selector(cx, "add-filter");
         assert!(cx.debug_bounds("remove-filter-0").is_some());
+        quit(workspace, cx);
+    });
+}
+
+/// Two enum columns to filter by, each with one value that starts with `s`.
+const FEELINGS: &str = "CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy'); \
+    CREATE TYPE size AS ENUM ('small', 'huge'); \
+    CREATE TABLE feelings (id INTEGER PRIMARY KEY, mood mood, size size); \
+    INSERT INTO feelings VALUES (1, 'sad', 'small'), (2, 'ok', 'huge'), \
+        (3, 'happy', 'huge'), (4, 'happy', 'small');";
+
+/// The values the completion popup of relation tab `id`'s first bar shows,
+/// empty while it is shut.
+fn offered_values(
+    workspace: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+    id: u64,
+) -> Vec<String> {
+    let input = workspace.update(cx, |workspace, _| {
+        workspace
+            .filter_row_mut(id, 0)
+            .expect("a bar")
+            .value
+            .clone()
+    });
+    input.read_with(cx, |input, _| {
+        let menu = input.completion_menu_state();
+        let items = menu.items.iter().filter(|_| menu.open);
+        items.map(|item| item.label.clone()).collect()
+    })
+}
+
+/// The first bar's box emptied and `text` typed into it.
+fn type_filter_value(cx: &mut VisualTestContext, text: &str) {
+    click_selector(cx, "filter-value");
+    cx.simulate_keystrokes("secondary-a backspace");
+    cx.simulate_input(text);
+    settle(cx);
+}
+
+/// The ids of the rows relation tab `id` holds.
+fn feelings_shown(workspace: &Entity<Workspace>, cx: &mut VisualTestContext, id: u64) -> String {
+    let grid = relation_grid(workspace, cx, id);
+    grid.read_with(cx, |grid, _| {
+        let grid = grid.delegate();
+        (0..).map_while(|row| grid.cell(row, 0)).collect()
+    })
+}
+
+/// Enter takes the value a popup offers and applies the bar once there is none
+/// to take: over a value typed whole, an emptied box, and text Escape was
+/// pressed over.
+#[gpui::test]
+fn enter_takes_an_enum_value_into_the_filter_bar_and_then_applies_it(cx: &mut TestAppContext) {
+    use crate::{
+        actions::{SetFilterColumn, SetFilterOperator},
+        filter::Operator,
+    };
+
+    store::tests::with_home(|| {
+        let (workspace, cx) =
+            launch_duckdb_seeded(cx, "", "", FEELINGS, "CREATE TABLE u (id INTEGER);");
+        let id = open_own_table(&workspace, cx, "feelings");
+        click_selector(cx, "add-filter");
+        cx.dispatch_action(SetFilterColumn {
+            row: 0,
+            column: "mood".into(),
+        });
+        settle(cx);
+        assert_eq!(feelings_shown(&workspace, cx, id), "1234");
+        assert_eq!(offered_values(&workspace, cx, id), ["sad", "ok", "happy"]);
+        press(cx, "escape");
+
+        type_filter_value(cx, "ha");
+        assert_eq!(offered_values(&workspace, cx, id), ["happy"]);
+        press(cx, "enter");
+        settle(cx);
+        assert_eq!(offered_values(&workspace, cx, id), [""; 0]);
+        assert_eq!(feelings_shown(&workspace, cx, id), "1234", "only written");
+        press(cx, "enter");
+        settle(cx);
+        assert_eq!(relation_view(&workspace, cx, id).0, "\"mood\" = 'happy'");
+        assert_eq!(feelings_shown(&workspace, cx, id), "34");
+
+        type_filter_value(cx, "sad");
+        press(cx, "enter");
+        settle(cx);
+        assert_eq!(feelings_shown(&workspace, cx, id), "1", "typed whole");
+
+        type_filter_value(cx, "");
+        assert_eq!(offered_values(&workspace, cx, id), [""; 0]);
+        press(cx, "enter");
+        settle(cx);
+        assert_eq!(feelings_shown(&workspace, cx, id), "1234", "emptied");
+
+        cx.simulate_keystrokes("ctrl-space");
+        settle(cx);
+        assert_eq!(offered_values(&workspace, cx, id), ["sad", "ok", "happy"]);
+        press(cx, "escape");
+
+        cx.dispatch_action(SetFilterOperator {
+            row: 0,
+            operator: Operator::InList,
+        });
+        settle(cx);
+        type_filter_value(cx, "sad, o");
+        assert_eq!(offered_values(&workspace, cx, id), ["ok"]);
+        press(cx, "enter");
+        settle(cx);
+        press(cx, "enter");
+        settle(cx);
+        assert_eq!(
+            relation_view(&workspace, cx, id).0,
+            "\"mood\" IN ('sad', 'ok')"
+        );
+        assert_eq!(feelings_shown(&workspace, cx, id), "12");
+
+        cx.simulate_keystrokes("backspace backspace");
+        settle(cx);
+        assert_eq!(offered_values(&workspace, cx, id), [""; 0], "deleted");
+        press(cx, "enter");
+        settle(cx);
+        assert_eq!(feelings_shown(&workspace, cx, id), "1", "item deleted");
+
+        cx.dispatch_action(SetFilterOperator {
+            row: 0,
+            operator: Operator::Contains,
+        });
+        settle(cx);
+        type_filter_value(cx, "a");
+        assert_eq!(offered_values(&workspace, cx, id), [""; 0], "a fragment");
+        press(cx, "enter");
+        settle(cx);
+        assert_eq!(feelings_shown(&workspace, cx, id), "134", "as typed");
+        cx.simulate_keystrokes("ctrl-space");
+        settle(cx);
+        assert_eq!(offered_values(&workspace, cx, id), ["sad", "happy"]);
+        press(cx, "escape");
+
+        cx.dispatch_action(SetFilterOperator {
+            row: 0,
+            operator: Operator::Equals,
+        });
+        settle(cx);
+        type_filter_value(cx, "s");
+        assert_eq!(offered_values(&workspace, cx, id), ["sad"]);
+        press(cx, "escape");
+        press(cx, "enter");
+        settle(cx);
+        assert_eq!(
+            relation_view(&workspace, cx, id).0,
+            "\"mood\" = 's'",
+            "text Escape was pressed over"
+        );
+        quit(workspace, cx);
+    });
+}
+
+/// Picking an enum column, or an operator over one, opens its values over an
+/// empty box and leaves the caret there; over any other box, or a change that
+/// waits on the tab's edits, nothing opens.
+#[gpui::test]
+fn picking_an_enum_column_for_a_filter_bar_shows_its_values(cx: &mut TestAppContext) {
+    use crate::{
+        actions::{SetFilterColumn, SetFilterOperator},
+        filter::Operator,
+        result_grid::NewValue,
+    };
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_duckdb_seeded(
+            cx,
+            "",
+            "mode = \"read-write\"",
+            FEELINGS,
+            "CREATE TABLE u (id INTEGER);",
+        );
+        let id = open_own_table(&workspace, cx, "feelings");
+        let operator = |cx: &mut VisualTestContext, operator| {
+            cx.dispatch_action(SetFilterOperator { row: 0, operator });
+            settle(cx);
+        };
+        let column = |cx: &mut VisualTestContext, column: &str| {
+            cx.dispatch_action(SetFilterColumn {
+                row: 0,
+                column: column.into(),
+            });
+            settle(cx);
+        };
+        let shut = [""; 0];
+
+        click_selector(cx, "add-filter");
+        // Through the menu itself, which hands focus back as it closes.
+        click_selector(cx, "filter-column-0");
+        cx.simulate_keystrokes("down down enter");
+        settle(cx);
+        assert_eq!(offered_values(&workspace, cx, id), ["sad", "ok", "happy"]);
+        cx.simulate_input("ha");
+        settle(cx);
+        assert_eq!(offered_values(&workspace, cx, id), ["happy"], "typed on");
+        cx.simulate_keystrokes("secondary-a backspace");
+        settle(cx);
+
+        column(cx, "size");
+        assert_eq!(offered_values(&workspace, cx, id), ["small", "huge"]);
+        press(cx, "escape");
+        settle(cx);
+        assert_eq!(offered_values(&workspace, cx, id), shut);
+        column(cx, "id");
+        assert_eq!(offered_values(&workspace, cx, id), shut, "no enum");
+        column(cx, "mood");
+        press(cx, "escape");
+
+        operator(cx, Operator::Contains);
+        assert_eq!(offered_values(&workspace, cx, id), shut, "a fragment");
+        operator(cx, Operator::IsNull);
+        assert_eq!(offered_values(&workspace, cx, id), shut, "no box");
+        operator(cx, Operator::InList);
+        assert_eq!(offered_values(&workspace, cx, id), ["sad", "ok", "happy"]);
+        press(cx, "down");
+        press(cx, "enter");
+        settle(cx);
+        press(cx, "enter");
+        settle(cx);
+        assert_eq!(feelings_shown(&workspace, cx, id), "2");
+
+        operator(cx, Operator::Equals);
+        assert_eq!(offered_values(&workspace, cx, id), shut, "a full box");
+        type_filter_value(cx, "");
+        operator(cx, Operator::NotEquals);
+        assert_eq!(offered_values(&workspace, cx, id), shut, "just emptied");
+        click_selector(cx, "filter-value");
+        press(cx, "enter");
+        settle(cx);
+        assert_eq!(feelings_shown(&workspace, cx, id), "1234", "cleared");
+
+        operator(cx, Operator::IsNotNull);
+        let grid = relation_grid(&workspace, cx, id);
+        stage(&grid, cx, 0, 1, NewValue::Value("ok".into()));
+        operator(cx, Operator::Equals);
+        assert_eq!(front_dialog(&workspace, cx), Some("discard"));
+        assert_eq!(offered_values(&workspace, cx, id), shut, "held");
+        press(cx, "escape");
+        settle(cx);
+        assert_eq!(offered_values(&workspace, cx, id), shut, "put back");
+        quit(workspace, cx);
+    });
+}
+
+/// A restored bar is built before its structure lands, and a cancelled change
+/// puts the old column back under the same box: either way the values are the
+/// ones of the column the bar shows.
+#[gpui::test]
+fn a_restored_or_put_back_filter_bar_completes_its_own_columns_values(cx: &mut TestAppContext) {
+    use crate::{filter::FilterBar, result_grid::NewValue};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_duckdb_seeded(
+            cx,
+            "",
+            "mode = \"read-write\"",
+            FEELINGS,
+            "CREATE TABLE u (id INTEGER);",
+        );
+        let id = workspace.update_in(cx, |workspace, window, cx| {
+            let opened = crate::session::OpenedObject::Relation {
+                schema: "main".into(),
+                name: "feelings".into(),
+                kind: Default::default(),
+                filter: "\"mood\" = 'happy'".into(),
+                filters: vec![FilterBar {
+                    column: Some("mood".into()),
+                    value: "happy".into(),
+                    ..Default::default()
+                }],
+            };
+            let id = workspace
+                .open_object(opened, None, window, cx)
+                .expect("the relation opens");
+            workspace.activate_tab(Tab::Object(id), window, cx);
+            id
+        });
+        settle(cx);
+        assert_eq!(offered_values(&workspace, cx, id), [""; 0], "restored");
+        type_filter_value(cx, "s");
+        assert_eq!(offered_values(&workspace, cx, id), ["sad"]);
+        press(cx, "escape");
+
+        let grid = relation_grid(&workspace, cx, id);
+        stage(&grid, cx, 0, 1, NewValue::Value("ok".into()));
+        cx.dispatch_action(crate::actions::SetFilterColumn {
+            row: 0,
+            column: "size".into(),
+        });
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("discard"));
+        press(cx, "escape");
+        settle(cx);
+        type_filter_value(cx, "s");
+        assert_eq!(offered_values(&workspace, cx, id), ["sad"]);
+        quit(workspace, cx);
+    });
+}
+
+/// An operator without a value takes the box away as the menu hands focus back
+/// to it: the tab takes the focus, or no key would reach anything.
+#[gpui::test]
+fn picking_an_operator_without_a_value_from_its_menu_focuses_the_tab(cx: &mut TestAppContext) {
+    use crate::{actions::SetFilterColumn, filter::Operator};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) =
+            launch_duckdb_seeded(cx, "", "", FEELINGS, "CREATE TABLE u (id INTEGER);");
+        let id = open_own_table(&workspace, cx, "feelings");
+        click_selector(cx, "add-filter");
+        cx.dispatch_action(SetFilterColumn {
+            row: 0,
+            column: "mood".into(),
+        });
+        settle(cx);
+        press(cx, "escape");
+        click_selector(cx, "filter-value");
+
+        click_selector(cx, "filter-operator-0");
+        // DuckDB offers every operator, so the menu lists them all.
+        for operator in Operator::ALL {
+            press(cx, "down");
+            if operator == Operator::IsNull {
+                break;
+            }
+        }
+        press(cx, "enter");
+        settle(cx);
+        assert_eq!(relation_view(&workspace, cx, id).0, "\"mood\" IS NULL");
+        let grid = relation_grid(&workspace, cx, id);
+        cx.update(|window, cx| assert!(grid.focus_handle(cx).is_focused(window)));
+        quit(workspace, cx);
+    });
+}
+
+/// The raw entry picked on a bar that is raw already changes nothing.
+#[gpui::test]
+fn picking_raw_sql_again_keeps_the_filter_it_applies(cx: &mut TestAppContext) {
+    use crate::actions::SetFilterRaw;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) =
+            launch_duckdb_seeded(cx, "", "", FEELINGS, "CREATE TABLE u (id INTEGER);");
+        let id = open_own_table(&workspace, cx, "feelings");
+        click_selector(cx, "add-filter");
+        type_filter_value(cx, "id = 1");
+        press(cx, "escape");
+        press(cx, "enter");
+        settle(cx);
+        assert_eq!(feelings_shown(&workspace, cx, id), "1");
+        cx.dispatch_action(SetFilterRaw { row: 0 });
+        settle(cx);
+        assert_eq!(feelings_shown(&workspace, cx, id), "1");
+        quit(workspace, cx);
+    });
+}
+
+/// A cancelled operator takes its hint out of the value box with it.
+#[gpui::test]
+fn cancelling_a_filter_bars_operator_restores_its_hint(cx: &mut TestAppContext) {
+    use crate::{
+        actions::{SetFilterColumn, SetFilterOperator},
+        filter::Operator,
+        result_grid::NewValue,
+    };
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_duckdb_seeded(
+            cx,
+            "",
+            "mode = \"read-write\"",
+            FEELINGS,
+            "CREATE TABLE u (id INTEGER);",
+        );
+        let id = open_own_table(&workspace, cx, "feelings");
+        let hint = |cx: &mut VisualTestContext| {
+            workspace.update(cx, |workspace, cx| {
+                let input = workspace
+                    .filter_row_mut(id, 0)
+                    .expect("a bar")
+                    .value
+                    .clone();
+                input.read(cx).presentation().placeholder().to_string()
+            })
+        };
+        click_selector(cx, "add-filter");
+        cx.dispatch_action(SetFilterColumn {
+            row: 0,
+            column: "mood".into(),
+        });
+        settle(cx);
+        press(cx, "escape");
+        type_filter_value(cx, "sad");
+        press(cx, "enter");
+        settle(cx);
+
+        let grid = relation_grid(&workspace, cx, id);
+        stage(&grid, cx, 0, 1, NewValue::Value("ok".into()));
+        cx.dispatch_action(SetFilterOperator {
+            row: 0,
+            operator: Operator::InList,
+        });
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("discard"));
+        assert_eq!(hint(cx), Operator::InList.placeholder());
+        press(cx, "escape");
+        settle(cx);
+        assert_eq!(hint(cx), Operator::Equals.placeholder());
+        quit(workspace, cx);
+    });
+}
+
+/// Cancelling a switch between a column and raw SQL brings the bar back with
+/// the text and the completions it had, in both directions.
+#[gpui::test]
+fn cancelling_a_filter_bars_switch_of_shape_restores_its_box(cx: &mut TestAppContext) {
+    use crate::{
+        actions::{SetFilterColumn, SetFilterRaw},
+        result_grid::NewValue,
+    };
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_duckdb_seeded(
+            cx,
+            "",
+            "mode = \"read-write\"",
+            FEELINGS,
+            "CREATE TABLE u (id INTEGER);",
+        );
+        let id = open_own_table(&workspace, cx, "feelings");
+        let held = |cx: &mut VisualTestContext| {
+            workspace.update(cx, |workspace, cx| {
+                let bar = workspace.filter_row_mut(id, 0).expect("a bar");
+                (bar.raw, bar.value.read(cx).value().to_string())
+            })
+        };
+        let mood = SetFilterColumn {
+            row: 0,
+            column: "mood".into(),
+        };
+
+        click_selector(cx, "add-filter");
+        cx.dispatch_action(mood.clone());
+        settle(cx);
+        press(cx, "escape");
+        type_filter_value(cx, "happy");
+        press(cx, "enter");
+        settle(cx);
+        assert_eq!(feelings_shown(&workspace, cx, id), "34");
+
+        let grid = relation_grid(&workspace, cx, id);
+        stage(&grid, cx, 0, 1, NewValue::Value("ok".into()));
+        cx.dispatch_action(SetFilterRaw { row: 0 });
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("discard"));
+        press(cx, "escape");
+        settle(cx);
+        assert_eq!(held(cx), (false, "happy".into()));
+        click_selector(cx, "filter-value");
+        cx.simulate_keystrokes("ctrl-space");
+        settle(cx);
+        assert_eq!(offered_values(&workspace, cx, id), ["happy"]);
+        press(cx, "escape");
+        type_filter_value(cx, "s");
+        assert_eq!(offered_values(&workspace, cx, id), ["sad"]);
+        press(cx, "escape");
+
+        // The edits go with the switch this time, and the box is SQL's.
+        cx.dispatch_action(SetFilterRaw { row: 0 });
+        settle(cx);
+        if front_dialog(&workspace, cx) == Some("discard") {
+            press(cx, "enter");
+            settle(cx);
+        }
+        assert_eq!(held(cx), (true, "s".into()));
+        assert_eq!(feelings_shown(&workspace, cx, id), "1234");
+        type_filter_value(cx, "mood = 'sad'");
+        press(cx, "escape");
+        press(cx, "enter");
+        settle(cx);
+        assert_eq!(feelings_shown(&workspace, cx, id), "1");
+
+        let grid = relation_grid(&workspace, cx, id);
+        stage(&grid, cx, 0, 1, NewValue::Value("ok".into()));
+        cx.dispatch_action(mood);
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("discard"));
+        press(cx, "escape");
+        settle(cx);
+        assert_eq!(held(cx), (true, "mood = 'sad'".into()));
+        type_filter_value(cx, "moo");
+        assert!(offered_values(&workspace, cx, id).contains(&"mood".to_string()));
+        quit(workspace, cx);
+    });
+}
+
+/// The new box a switch of shape gives a bar takes the focus the old one had,
+/// with the caret after the text it kept, and the tab takes it where the bar
+/// draws no box.
+#[gpui::test]
+fn a_filter_bar_that_changes_shape_keeps_the_focus(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) =
+            launch_duckdb_seeded(cx, "", "", FEELINGS, "CREATE TABLE u (id INTEGER);");
+        let id = open_own_table(&workspace, cx, "feelings");
+        let pick = |cx: &mut VisualTestContext, keys: &str| {
+            click_selector(cx, "filter-column-0");
+            cx.simulate_keystrokes(keys);
+            settle(cx);
+        };
+        let text = |cx: &mut VisualTestContext| {
+            workspace.update(cx, |workspace, cx| {
+                let bar = workspace.filter_row_mut(id, 0).expect("a bar");
+                (bar.raw, bar.value.read(cx).value().to_string())
+            })
+        };
+
+        click_selector(cx, "add-filter");
+        click_selector(cx, "filter-value");
+        pick(cx, "down enter");
+        cx.simulate_input("1");
+        settle(cx);
+        assert_eq!(text(cx), (false, "1".into()), "the id column's box");
+        pick(cx, "up enter");
+        cx.simulate_input("2");
+        settle(cx);
+        assert_eq!(text(cx), (true, "12".into()), "the raw box");
+
+        // A raw bar keeps the operator it had, and one that takes no value
+        // leaves the column's bar without a box to focus.
+        pick(cx, "down enter");
+        cx.dispatch_action(crate::actions::SetFilterOperator {
+            row: 0,
+            operator: crate::filter::Operator::IsNull,
+        });
+        settle(cx);
+        pick(cx, "up enter");
+        click_selector(cx, "filter-value");
+        pick(cx, "down enter");
+        assert!(!text(cx).0, "the id column's bar");
+        let grid = relation_grid(&workspace, cx, id);
+        cx.update(|window, cx| assert!(grid.focus_handle(cx).is_focused(window)));
         quit(workspace, cx);
     });
 }

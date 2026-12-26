@@ -14,7 +14,9 @@ use gpui_component::input::{CompletionProvider, EditorState, InputEvent};
 use serde::Deserialize;
 
 use crate::{
-    Workspace, db,
+    Workspace,
+    completion::ValueCompletions,
+    db,
     db::{Engine, EngineSpec, RegexMatch, SubstringMatch, Syntax},
     explorer::preview_sql,
     sql,
@@ -314,7 +316,7 @@ impl FilterRow {
 /// that ran on every keystroke would put a half-typed predicate on the wire.
 ///
 /// `completions` is what the bar offers while it is raw
-/// (`Session::filter_completions`).
+/// (`Session::filter_completions`); a column's bar has [`ValueCompletions`].
 pub(crate) fn filter_row(
     engine: Engine,
     id: u64,
@@ -325,7 +327,16 @@ pub(crate) fn filter_row(
 ) -> FilterRow {
     let applied = bar.value.clone();
     let (raw, operator) = (bar.raw, bar.operator);
+    let workspace = cx.weak_entity();
     let input = cx.new(|cx| {
+        let completions: Option<Rc<dyn CompletionProvider>> = match raw {
+            true => completions,
+            false => Some(Rc::new(ValueCompletions::new(
+                workspace,
+                id,
+                cx.entity_id(),
+            ))),
+        };
         let mut state = EditorState::new(window, cx)
             .line_number(false)
             .folding(false)
@@ -358,8 +369,9 @@ pub(crate) fn filter_row(
 /// Dress a bar's value box for the shape the bar has. Raw, it is written in
 /// the engine's own language, highlighted and completed as the query editor
 /// is; a column's bar holds a value to compare against, where a keyword's
-/// colour or a column offered would only be noise.
-pub(crate) fn shape_value(
+/// colour or a column offered would only be noise. `completions` is the
+/// shape's own source.
+fn shape_value(
     state: &mut EditorState,
     engine: Engine,
     raw: bool,
@@ -370,7 +382,7 @@ pub(crate) fn shape_value(
 ) {
     state.set_highlighter(value_language(engine, raw), cx);
     state.set_placeholder(value_placeholder(engine, raw, operator), window, cx);
-    state.lsp_mut().completion_provider = completions.filter(|_| raw);
+    state.lsp_mut().completion_provider = completions;
 }
 
 /// The grammar a bar's value is highlighted with, `"text"` being none.

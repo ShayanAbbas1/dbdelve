@@ -1406,6 +1406,10 @@ pub(crate) struct Session {
     /// `cmd+enter` reaches the workspace only through the focused element's
     /// dispatch path, so an unfocused editor makes the primary keystroke dead.
     pub(crate) editor_needs_focus: bool,
+    /// The relation tabs whose filter bars [`Self::put_back`] restored, each
+    /// with the value boxes no longer drawn, for
+    /// [`Workspace::settle_put_back_bars`] to finish.
+    pub(crate) bars_put_back: Vec<(u64, Vec<Entity<EditorState>>)>,
     /// The view switch can hold focus before the JSON editor has ever opened,
     /// and the Map view holds it while the map, which takes no keys, is shown.
     pub(crate) view_focus: gpui::FocusHandle,
@@ -2104,6 +2108,7 @@ impl Session {
             explorer_shortcuts: Arc::new(HashMap::new()),
             explorer_category_sizes: Arc::new(HashMap::new()),
             editor_needs_focus: true,
+            bars_put_back: Vec::new(),
             view_focus: cx.focus_handle(),
             comparison_focus: cx.focus_handle(),
             saved_queries,
@@ -2254,7 +2259,15 @@ impl Session {
                 .find(|tab| tab.id == id)
                 .map(|tab| &mut tab.body)
         {
-            *filters = rows;
+            let replaced = std::mem::replace(filters, rows);
+            let gone = replaced
+                .into_iter()
+                .map(|bar| bar.value)
+                .filter(|value| {
+                    !(filters.iter()).any(|bar| bar.value == *value && bar.shows_value())
+                })
+                .collect();
+            self.bars_put_back.push((id, gone));
         }
     }
 

@@ -1751,6 +1751,28 @@ every raw bar as well, from `Session::completions`, the provider it last built,
 which is also where a bar turned raw later takes it from. A new bar starts raw:
 one waiting on a column ignores whatever is typed into it.
 
+A column's bar on an enum column completes `ColumnDefinition::choices` through
+`ValueCompletions`: the whole box under `=`, `!=` and the substring operators,
+the item under the caret of an `IN` list (less the values it already names, and
+any holding a comma, which the list would split), and nothing under an order, a
+range or a pattern. A value the box cannot hold as written is offered nowhere:
+one edged with spaces, which the bar trims, or holding a line break, which its
+one row would hide. Values go in unquoted, as the bar quotes what it holds, so
+the predicate and its gate are what they were. The provider looks its bar up as
+it is asked rather than holding the values: a restored bar is built before its
+structure lands, and a cancelled change puts the old column and operator back
+under the same box. Switching a bar between a column and raw SQL gives it a new
+box (`Workspace::switch_filter_shape`), so that a cancelled switch brings back
+the old one with its text, highlighting and completions. Enter goes to an open
+popup first, so typing opens none over an emptied box, an item deleted from a
+list, an item that already is a value or any text under a substring operator,
+where a fragment is the point; `ctrl-space` still does. Over any other text
+Escape closes it and Enter then applies what was typed. Picking the column, or
+one of `=`, `!=`, `IN` and `NOT IN` over it, opens the values and moves the
+caret into the box (`Workspace::show_filter_choices`), but only while the box
+is empty and holds no applied value, and only once the change has gone ahead: a
+bar restored, put back or waiting on the tab's edits opens nothing.
+
 - **Ctrl-click (Cmd-click on macOS) on a relation's name opens it.** It is the
   editor's own Go to Definition (`RelationLinks`, installed beside the
   completion provider on every query buffer): holding the modifier underlines
