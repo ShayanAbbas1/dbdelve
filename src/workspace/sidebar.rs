@@ -760,8 +760,8 @@ impl Workspace {
         let Some(index) = self.profiles.iter().position(|p| p.id == profile) else {
             return;
         };
-        if self.active != Some(index) {
-            self.activate(index, cx);
+        if !self.ensure_front(index, cx) {
+            return;
         }
         // The connection's own database row is its own session, as an object
         // of it is; a schema of it is still bound, which a tab needs to run in
@@ -918,8 +918,8 @@ impl Workspace {
         if leaf.is_none() && query.is_none() && file.is_none() && hidden.is_none() {
             return false;
         }
-        if self.active != Some(index) {
-            self.activate(index, cx);
+        if !self.ensure_front(index, cx) {
+            return true;
         }
         if let Some(path) = file {
             self.open_listed_file(path, window, cx);

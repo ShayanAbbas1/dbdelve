@@ -5739,7 +5739,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
             command("Split down", icon::SPLIT_DOWN, Command::SplitDown, WINDOW),
             "split_down",
         ));
-        if session.split.is_some() {
+        if workspace.split.is_some() {
             items.push(bound(
                 command("Hide pane", icon::CLOSE, Command::HidePane, WINDOW),
                 "hide_pane",

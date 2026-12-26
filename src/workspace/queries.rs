@@ -1473,6 +1473,7 @@ impl Workspace {
         // default, which groups every untitled buffer ahead of the file tabs
         // and objects regardless of when each was opened.
         profile.session.place_last(TabKey::Unsaved(id));
+        self.register_pane_tab(Tab::Query(id));
         // ponytail: a bound tab completes from the profile's own catalog, not
         // its database's; the upgrade is a provider per (profile, database)
         // catalog.
@@ -1509,9 +1510,7 @@ impl Workspace {
             .is_some_and(|file| !profile.listed_files().contains(&file.path));
         let scratch_unread = closed.scratch_unread;
         let profile_id = profile.id.clone();
-        if let Some(fallback) = in_front {
-            self.front_after_close(fallback, window, cx);
-        }
+        self.retire_tab(Tab::Query(id), in_front, window, cx);
         if unlisted {
             self.refresh_query_library(&profile_id, cx);
         }

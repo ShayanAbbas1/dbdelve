@@ -419,6 +419,9 @@ pub(crate) struct Workspace {
     pub(crate) editor_zoom: u32,
     pub(crate) grid_zoom: u32,
     pub(crate) shell_split: Entity<ResizableState>,
+    pub(crate) split: Option<crate::session::TabSplit>,
+    pub(crate) active_pane: usize,
+    pub(crate) next_pane: usize,
     pub(crate) tab_strip: crate::tab_drag::TabStrip,
     /// The sidebar row a dragged shortcut would land beside, and whether
     /// after it: what draws the insertion line, and what a drop on that row
@@ -765,6 +768,9 @@ impl Workspace {
             editor_zoom: 100,
             grid_zoom: 100,
             shell_split: cx.new(|_| ResizableState::default()),
+            split: None,
+            active_pane: 0,
+            next_pane: 1,
             tab_strip: crate::tab_drag::TabStrip::default(),
             explorer_drop: None,
             sidebar_width: std::cell::Cell::new(px(layout::SIDEBAR_DEFAULT_WIDTH)),
@@ -3220,6 +3226,8 @@ impl Render for Workspace {
             .child(div().flex_1().min_h_0().child(views::render_main_content(
                 profile,
                 &self.profiles,
+                self.split.as_ref(),
+                self.active_pane,
                 self.view_mode(),
                 self.settings.color_titlebar,
                 self.editor_size(),

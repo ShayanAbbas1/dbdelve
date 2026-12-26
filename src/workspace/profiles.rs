@@ -2241,9 +2241,15 @@ impl Workspace {
             return;
         };
         let name = profile.name.clone();
+        let departing = profile.id.clone();
+        let was_split = self.split.is_some();
         self.active = None;
+        self.leave_connection(&departing, cx);
         self.remember_profiles(cx);
         self.rebuild_connections(cx);
+        if was_split && self.view_mode() == crate::sidebar::ViewMode::Complex {
+            self.select_pane_connection(cx);
+        }
         self.refocus_front();
         if let Err(message) = persisted {
             self.note(message, cx);
@@ -4332,6 +4338,28 @@ impl Workspace {
         if index >= self.profiles.len() {
             return;
         }
+        if self.active != Some(index) && self.split.is_some() {
+            if self.pane_switch_blocked(cx) {
+                return;
+            }
+            self.show_connection(index);
+        }
+        self.activate_profile(index, true, cx);
+        if self.split.is_some() {
+            self.select_front_row(cx);
+        }
+    }
+
+    /// Merely focusing another surface must never send a parked batch.
+    pub(super) fn activate_profile(
+        &mut self,
+        index: usize,
+        explicit: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if index >= self.profiles.len() {
+            return;
+        }
         if let Err(message) = self.persist_buffer(cx) {
             self.note(message, cx);
         }
@@ -4354,11 +4382,15 @@ impl Workspace {
             profile.session.pending_extension = warning;
         }
         self.connect_active(cx);
-        self.resume_parked(cx);
+        if explicit {
+            self.resume_parked(cx);
+        }
         // A connect that landed while this profile was behind another one ran
         // nothing on its tab in front, which may still be a restored snapshot
         // waiting for its first run.
-        if let Some(Tab::Object(object)) = self.profile().map(|profile| profile.session.active) {
+        if explicit
+            && let Some(Tab::Object(object)) = self.profile().map(|profile| profile.session.active)
+        {
             self.load_relation(object, cx);
         }
         cx.notify();
@@ -4451,6 +4483,7 @@ impl Workspace {
             removed_queries
         };
         self.active = active_after_removal(self.active, index, self.profiles.len());
+        self.leave_connection(&id, cx);
         self.remember_profiles(cx);
         self.rebuild_connections(cx);
         if self.profile().is_none() {

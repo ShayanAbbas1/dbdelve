@@ -138,8 +138,8 @@ impl Workspace {
         let Some(index) = self.profiles.iter().position(|found| found.id == profile) else {
             return;
         };
-        if self.active != Some(index) {
-            self.activate(index, cx);
+        if !self.ensure_front(index, cx) {
+            return;
         }
         let found = &self.profiles[index];
         if found.active_database().as_deref() == Some(database.as_str()) {
@@ -323,6 +323,7 @@ impl Workspace {
         // comes through here too, one object at a time and in its stored
         // order, so its objects still follow its queries.
         profile.session.place_last(TabKey::Object(id));
+        self.register_pane_tab(Tab::Object(id));
         Some(id)
     }
 
@@ -1142,10 +1143,15 @@ impl Workspace {
         let Some(index) = self.profiles.iter().position(|found| found.id == id) else {
             return false;
         };
+        self.ensure_front(index, cx)
+    }
+
+    /// A refused Row edit must also stop the command that requested the switch.
+    pub(super) fn ensure_front(&mut self, index: usize, cx: &mut Context<Self>) -> bool {
         if self.active != Some(index) {
             self.activate(index, cx);
         }
-        true
+        self.active == Some(index)
     }
 
     /// `database` as an object's own database says it: `None` for the
@@ -3252,41 +3258,47 @@ impl Workspace {
         let Some(profile) = self.profile() else {
             return;
         };
-        self.switch_tab(profile.session.destination(tab), tab, false, window, cx);
+        let view = crate::session::PaneTab::new(profile, tab);
+        self.switch_view(self.destination(&view), view, false, window, cx);
     }
 
-    pub(crate) fn switch_tab(
+    pub(super) fn switch_view(
         &mut self,
         pane: usize,
-        tab: Tab,
+        view: crate::session::PaneTab,
         hide_current: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let tab = view.tab;
+        let Some(index) = self
+            .profiles
+            .iter()
+            .position(|p| p.id == view.profile && p.session.is_open(tab))
+        else {
+            return;
+        };
         // Before anything is written: a Row view's edited row is saved and the
         // tab comes forward once it has landed (`AfterEdits::Activate`). A
         // Draft view is not asked, its draft stays with its tab. A tab just
         // closed holds no edits and mode, so `front_after_close` passes.
         // A Row save can finish after the requested pane has closed.
-        let Some(profile) = self
-            .profile()
-            .filter(|profile| profile.session.is_open(tab))
-        else {
+        let Some(profile) = self.profile() else {
             return;
         };
         let front = profile.session.active;
-        let current = profile.session.active_pane;
-        if profile
-            .session
+        let current = self.active_pane;
+        if self
             .split
             .as_ref()
             .is_some_and(|tree| tree.get(pane).is_none())
         {
             return;
         }
-        if (front != tab || pane != current) && profile.session.edit_mode(front) == EditMode::Row {
-            let then = if let Some(handles) = profile
-                .session
+        if (front != tab || pane != current || self.active != Some(index))
+            && profile.session.edit_mode(front) == EditMode::Row
+        {
+            let then = if let Some(handles) = self
                 .split
                 .as_ref()
                 .and_then(|tree| tree.handles(current, pane))
@@ -3294,7 +3306,7 @@ impl Workspace {
                 AfterEdits::FocusPane {
                     pane,
                     handles,
-                    next: tab,
+                    next: view.clone(),
                     hide_current,
                 }
             } else {
@@ -3304,25 +3316,27 @@ impl Workspace {
                 return;
             }
         }
-        if let Some(profile) = self.profile_mut() {
-            let session = &mut profile.session;
-            let merging = if hide_current {
-                session.pane_tabs()
-            } else {
-                Vec::new()
-            };
-            if let Some(group) = session.split.as_mut().and_then(|tree| tree.group_mut(pane)) {
-                session.active_pane = pane;
-                for t in merging.iter().copied().chain([tab]) {
-                    if !group.tabs.contains(&t) {
-                        group.tabs.push(t)
-                    }
+        let merging = if hide_current {
+            self.pane().map(|p| p.tabs.clone()).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if let Some(group) = self.split.as_mut().and_then(|tree| tree.group_mut(pane)) {
+            self.active_pane = pane;
+            for t in merging.into_iter().chain([view.clone()]) {
+                if !group.tabs.contains(&t) {
+                    group.tabs.push(t)
                 }
-                group.tab = tab;
             }
-            for t in merging {
-                session.detach(Some(current), t)
-            }
+            group.selected = view;
+        }
+        if hide_current {
+            self.detach_views(Some(current), |_| true);
+        }
+        if self.active != Some(index) {
+            self.activate_profile(index, false, cx);
+        }
+        if let Some(profile) = self.profile_mut() {
             profile.session.active = tab;
             profile.session.clear_prompts();
             profile.session.editor_needs_focus = true;
@@ -3398,9 +3412,7 @@ impl Workspace {
                 let _ = store::remove_grid(&profile_id, &key);
             }
         }
-        if let Some(fallback) = in_front {
-            self.front_after_close(fallback, window, cx);
-        }
+        self.retire_tab(Tab::Object(id), in_front, window, cx);
         self.remember_profiles(cx);
         cx.notify();
     }

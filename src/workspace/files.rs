@@ -135,7 +135,10 @@ impl Workspace {
                 let front = match database {
                     Some(index) => {
                         workspace.activate(index, cx);
-                        workspace.profile().map(|profile| profile.id.clone())
+                        workspace
+                            .profiles
+                            .get(index)
+                            .map(|profile| profile.id.clone())
                     }
                     None => front,
                 };
@@ -299,6 +302,7 @@ impl Workspace {
         let profile = self.profile_mut()?;
         profile.session.queries.push(tab);
         profile.session.place_last(TabKey::File(path.clone()));
+        self.register_pane_tab(Tab::Query(id));
         self.install_completions(&profile_id, cx);
         self.activate_tab(Tab::Query(id), window, cx);
         self.remember_file(&profile_id, &path, cx);
@@ -1045,6 +1049,10 @@ impl Workspace {
         // file ever opened is index 0, in front behind the New connection
         // form, which would cover the tabs this opens.
         self.activate(index, cx);
+        if self.active != Some(index) {
+            refused.push("Could not switch to the Files connection.".into());
+            return refused;
+        }
         let Some(profile_id) = self.profile().map(|profile| profile.id.clone()) else {
             return refused;
         };
