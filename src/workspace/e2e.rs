@@ -16027,6 +16027,33 @@ fn hovering_the_idle_horizontal_track_lets_a_mouse_reach_more_columns(cx: &mut T
     });
 }
 
+#[gpui::test]
+fn glass_shows_the_resize_grip_only_between_visible_panes(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.set_match_system_appearance(false, window, cx);
+            workspace.set_theme(None, theme::Theme::glass(), window, cx);
+        });
+        settle(cx);
+        let grip = cx.debug_bounds("query-split-grip").expect("resize grip");
+        cx.simulate_keystrokes("secondary-j");
+        settle(cx);
+        assert!(cx.debug_bounds("query-split-grip").is_none());
+        cx.simulate_keystrokes("secondary-j");
+        settle(cx);
+        assert_eq!(cx.debug_bounds("query-split-grip"), Some(grip));
+        // A second tab also exercises the inactive tab's hover styling.
+        cx.dispatch_action(crate::actions::NewQuery);
+        settle(cx);
+        assert_eq!(
+            workspace.read_with(cx, |w, _| w.profile().unwrap().session.queries.len()),
+            2
+        );
+        quit(workspace, cx);
+    });
+}
+
 #[cfg(debug_assertions)]
 #[gpui::test]
 fn result_grid_scrollbars_stay_outside_the_viewport(cx: &mut TestAppContext) {
