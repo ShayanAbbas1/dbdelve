@@ -3512,6 +3512,10 @@ impl Workspace {
                         profile
                             .database_catalogs_shown
                             .insert(database.clone(), asked);
+                        // As a reload of the connection's own does, and the
+                        // open bars are handed the new cache.
+                        profile.session.completion_columns.forget(&database);
+                        workspace.install_completions(&id, cx);
                         workspace.rebuild_connections(cx);
                         workspace.load_database_routines(&id, &database, generation, cx);
                         workspace.load_database_sizes(&id, &database, generation, cx);
@@ -3739,7 +3743,7 @@ impl Workspace {
         // reach without the relations having changed. A new cache and not a
         // cleared one, so a fetch still out writes into the one left behind:
         // a refresh keeps the generation that would otherwise turn it away.
-        profile.session.completion_columns = completion::ColumnCache::default();
+        profile.session.completion_columns = completion::ColumnCaches::default();
         self.install_completions(id, cx);
         self.rebuild_explorer(id, keep, cx);
         self.catalog_landed(id, cx);
@@ -4038,21 +4042,19 @@ impl Workspace {
         // on the session of its database. A query tab's buffer completes from
         // the profile's own catalog, whichever session it runs on, so the
         // columns come from the same place the names do.
-        let routed = match profile.session.active {
-            active @ Tab::Object(_) => profile.connection_for(active),
-            Tab::Query(_) => profile.route(None),
+        let binding = match profile.session.active {
+            active @ Tab::Object(_) => profile.binding_of(active),
+            Tab::Query(_) => None,
         };
+        let database = binding.as_ref().map(|binding| binding.database.as_str());
+        let columns = profile.session.completion_columns.of(database);
+        let routed = profile.route(binding);
         if !routed.is_available() {
             return false;
         }
         let id = profile.id.clone();
         let generation = profile.generation;
-        let columns = profile.session.completion_columns.clone();
 
-        // ponytail: the cache is keyed by schema and name alone, so a relation
-        // of that name in two databases shares one entry, and a tab of
-        // another database completes from whichever was read first. The
-        // upgrade is the database in the key.
         // Who points back is a second query, asked only while the joins it
         // feeds are being suggested. A failure costs those suggestions and not
         // the columns.
@@ -4116,7 +4118,7 @@ impl Workspace {
             CatalogState::Loaded(catalog, _) => Some(Rc::new(SchemaCompletions::new(
                 engine,
                 Arc::new(catalog.clone()),
-                profile.session.completion_columns.clone(),
+                profile.session.completion_columns.of(None),
                 self.settings.qualify_completions,
                 self.settings.alias_completions,
                 cx.weak_entity(),
@@ -4154,7 +4156,8 @@ impl Workspace {
             let ObjectBody::Relation { filters, .. } = &tab.body else {
                 continue;
             };
-            let completions = session.filter_completions(engine, &tab.schema, &tab.name);
+            let completions =
+                session.filter_completions(engine, tab.database.as_deref(), &tab.schema, &tab.name);
             for row in filters.iter().filter(|row| row.raw) {
                 row.value.update(cx, |editor, _| {
                     editor.lsp_mut().completion_provider = completions.clone();

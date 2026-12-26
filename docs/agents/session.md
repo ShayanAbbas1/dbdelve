@@ -189,7 +189,10 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   run reads at once (`ponytail:` upgrade: a session of the tab's own, which
   would also give a tab its own transaction and queue). A bound tab completes
   from the profile's own catalog (`ponytail:` upgrade: a provider per
-  (profile, database) catalog). Exporting every row of a bound tab's result is
+  (profile, database) catalog). A raw filter bar takes its names from there too,
+  but its columns and enum values from its tab's database
+  (`completion::ColumnCaches`), so a relation only that database
+  has gets none. Exporting every row of a bound tab's result is
   refused with a sentence (`Workspace::refetch`): that re-read runs on the
   profile's own session, which is another database's.
 - **An object tab carries its database** (`ObjectTab::database`, stored as
@@ -1688,7 +1691,8 @@ connection and duplicated into the provider's snapshot, all paid before anyone
 has asked a question. A relation's columns are fetched when a statement first
 names it, through `Connection::structure`, which the Structure tab already
 runs; so completion adds no SQL of its own to any engine. `Session::completion_columns`
-is the cache, cleared whenever the catalog reloads, and a miss is marked
+holds the cache, one per database, dropped whenever that database's catalog
+reloads (all of them with the connection's own), and a miss is marked
 `Loading` before the request so a relation is asked about once rather than once
 per keystroke. A name the catalog does not list is never fetched at all,
 otherwise a typo puts a describe on the wire for as long as it is on screen.
@@ -1776,8 +1780,9 @@ The provider is a snapshot, replaced whole when the catalog reloads
 the visible one.
 
 A raw filter bar completes too, through `FilterCompletions`: a `WHERE` names no
-relation, so the tab's schema and relation are handed to the same provider as
-its scope, whose columns lead the list. The name is never written into the text
+relation, so the tab's schema and relation are handed to the same provider (on
+another database's tab, a copy over that database's columns) as its
+scope, whose columns lead the list. The name is never written into the text
 the scan reads, where a `'`, a `--` or a space in it would read as a literal, a
 comment or two names. On MongoDB the text is read inside `db.c.find(`, since a
 document is only one inside a call, and the ranges are shifted back. A Redis

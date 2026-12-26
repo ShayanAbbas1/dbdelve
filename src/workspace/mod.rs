@@ -1871,7 +1871,7 @@ impl Workspace {
             if let Some(profile) = self.profiles.iter_mut().find(|profile| profile.id == id) {
                 // Columns cached while this was off were fetched without the
                 // reverse foreign keys the join conditions need.
-                profile.session.completion_columns = completion::ColumnCache::default();
+                profile.session.completion_columns = completion::ColumnCaches::default();
             }
             self.install_completions(&id, cx);
         }

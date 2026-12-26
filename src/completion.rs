@@ -130,6 +130,29 @@ const FETCHES_IN_FLIGHT: usize = 4;
 /// its result back before it touches this.
 pub type ColumnCache = Rc<RefCell<HashMap<(String, String), ColumnState>>>;
 
+/// A connection's column caches, one per database: a relation of the same
+/// schema and name in two of them has columns and enum values of its own in
+/// each.
+#[derive(Default)]
+pub struct ColumnCaches(RefCell<HashMap<Option<String>, ColumnCache>>);
+
+impl ColumnCaches {
+    /// The cache of `database`, `None` for the connection's own.
+    pub fn of(&self, database: Option<&str>) -> ColumnCache {
+        let mut caches = self.0.borrow_mut();
+        caches
+            .entry(database.map(str::to_string))
+            .or_default()
+            .clone()
+    }
+
+    /// Start `database` on a new cache, its catalog having been read again. A
+    /// fetch still out writes into the one left behind.
+    pub fn forget(&self, database: &str) {
+        self.0.borrow_mut().remove(&Some(database.to_string()));
+    }
+}
+
 /// Schema and relation pairs whose columns a completion wanted and the cache
 /// did not hold.
 type Wanted = Vec<(String, String)>;
@@ -373,6 +396,19 @@ impl SchemaCompletions {
             qualify,
             alias,
             workspace: Some(workspace),
+            fuzzy: RefCell::new(Fuzzy::new()),
+        }
+    }
+
+    /// This source over the columns of another database.
+    pub fn over(&self, columns: ColumnCache) -> Self {
+        Self {
+            engine: self.engine,
+            catalog: self.catalog.clone(),
+            columns,
+            qualify: self.qualify,
+            alias: self.alias,
+            workspace: self.workspace.clone(),
             fuzzy: RefCell::new(Fuzzy::new()),
         }
     }
@@ -1723,8 +1759,13 @@ fn relation_named<'a>(
 /// caret and edits nothing, so the input asks no provider and leaves the menu
 /// standing: the next Enter would replace the finished literal instead of
 /// breaking the line or applying the filter.
-pub fn close_past_literal(editor: &Entity<EditorState>, cx: &mut Context<Workspace>) {
-    cx.observe(editor, |_, editor, cx| {
+pub fn close_past_literal(
+    editor: &Entity<EditorState>,
+    engine: Engine,
+    cx: &mut Context<Workspace>,
+) {
+    let escapes = engine.backslash_escapes();
+    cx.observe(editor, move |_, editor, cx| {
         let state = editor.read(cx);
         let menu = state.completion_menu_state();
         let Some(CompletionTextEdit::Edit(edit)) = menu
@@ -1737,10 +1778,13 @@ pub fn close_past_literal(editor: &Entity<EditorState>, cx: &mut Context<Workspa
         };
         let text = state.text();
         let (start, caret) = (text.position_to_offset(&edit.range.start), state.cursor());
-        let past = caret > start + 1
+        // Read to its end, since the quote before the caret may be the first
+        // half of a doubled one.
+        let past = caret > start
             && caret >= text.position_to_offset(&edit.range.end)
             && text.char_at(start) == Some('\'')
-            && text.char_at(caret - 1) == Some('\'');
+            && literal_end(&text.slice(start..text.len()).to_string(), 0, escapes)
+                == Some(caret - start);
         if past {
             editor.update(cx, |editor, cx| editor.dismiss_completion_overlay(cx));
         }

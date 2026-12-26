@@ -356,7 +356,10 @@ pub(crate) fn filter_row(
         }
     })
     .detach();
-    crate::completion::close_past_literal(&input, cx);
+    // A column's bar holds a bare value, whose quotes are its own.
+    if raw {
+        crate::completion::close_past_literal(&input, engine, cx);
+    }
     FilterRow {
         column: bar.column,
         operator: bar.operator,

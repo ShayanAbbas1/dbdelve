@@ -202,7 +202,10 @@ impl Workspace {
 
         let id = profile.session.next_object_id;
         profile.session.next_object_id += 1;
-        let completions = profile.session.filter_completions(engine, &schema, &name);
+        let completions =
+            profile
+                .session
+                .filter_completions(engine, database.as_deref(), &schema, &name);
         // A data tab for the relation has already read this definition, and
         // reading it again is several statements -- on Snowflake, a warehouse
         // woken -- for the same answer. Recorded as asked, so `load_relation`
@@ -1748,18 +1751,13 @@ impl Workspace {
                         return;
                     }
                     // The same call completion makes, so completion should not
-                    // make it again for this relation. Not for another
-                    // database's: the cache is keyed by schema and name alone,
-                    // and this would answer for the profile's own `main.t`.
-                    let own = !profile
-                        .session
-                        .objects
-                        .iter()
-                        .any(|tab| tab.id == id && tab.database.is_some());
-                    if own && let Ok(structure) = &result {
+                    // make it again for this relation.
+                    let tab = profile.session.objects.iter().find(|tab| tab.id == id);
+                    if let (Some(tab), Ok(structure)) = (tab, &result) {
                         profile
                             .session
                             .completion_columns
+                            .of(tab.database.as_deref())
                             .borrow_mut()
                             .insert(key, completion::ColumnState::Loaded(structure.into()));
                     }

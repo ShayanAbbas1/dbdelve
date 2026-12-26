@@ -4858,6 +4858,31 @@ fn typing_an_enum_literal_to_its_closing_quote_closes_the_menu(cx: &mut TestAppC
 }
 
 #[gpui::test]
+fn half_of_a_doubled_quote_leaves_the_enum_menu_open(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_duckdb_seeded(cx, "", "mode = \"full\"", ENUM_SEED, "");
+        new_query_here(&workspace, cx, None, None);
+        let editor = query_tab(&workspace, cx, |tab, _, _| tab.editor.clone());
+        cx.simulate_input("SELECT * FROM tickets WHERE status");
+        settle(cx);
+        cx.simulate_input(" = 'it");
+        settle(cx);
+        // Without the quote the editor closes by itself, which would stand
+        // behind the caret and keep the menu.
+        cx.simulate_keystrokes("delete");
+        cx.simulate_input("''");
+        cx.simulate_keystrokes("delete");
+        settle(cx);
+        assert_eq!(
+            buffer(&workspace, cx),
+            "SELECT * FROM tickets WHERE status = 'it''"
+        );
+        assert_eq!(open_menu(&editor, cx), ["'it''s live'"]);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn a_raw_filter_offers_an_enum_columns_values_and_tab_writes_one(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_duckdb_seeded(cx, "", "mode = \"full\"", ENUM_SEED, "");
@@ -4908,6 +4933,97 @@ fn a_raw_filter_offers_an_enum_columns_values_and_tab_writes_one(cx: &mut TestAp
             applied,
             "status = 'it''s live' OR status IN ('draft') OR status = 'dr'"
         );
+        quit(workspace, cx);
+    });
+}
+
+/// The values `column = ` offers in a new raw bar on `main.tickets` of `database`.
+fn ticket_values(
+    workspace: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+    database: Option<&str>,
+    column: &str,
+) -> Vec<String> {
+    let id = workspace.update_in(cx, |workspace, window, cx| {
+        let opened = crate::session::OpenedObject::Relation {
+            schema: "main".into(),
+            name: "tickets".into(),
+            kind: Default::default(),
+            filter: String::new(),
+            filters: Vec::new(),
+        };
+        let id = workspace
+            .open_object(opened, database.map(str::to_string), window, cx)
+            .expect("the relation opens");
+        workspace.activate_tab(Tab::Object(id), window, cx);
+        id
+    });
+    settle(cx);
+    let input = workspace.update_in(cx, |workspace, window, cx| {
+        workspace.push_filter_row(id, window, cx);
+        let bars = workspace.filter_rows_mut(id).unwrap();
+        let input = bars.last().unwrap().value.clone();
+        input.update(cx, |input, cx| input.focus(window, cx));
+        input
+    });
+    settle(cx);
+    cx.simulate_input(column);
+    settle(cx);
+    cx.simulate_input(" = ");
+    settle(cx);
+    let mut offered = open_menu(&input, cx);
+    offered.retain(|label| label.starts_with('\''));
+    offered
+}
+
+#[gpui::test]
+fn a_raw_filter_offers_its_own_databases_enum_values(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let other = "CREATE TABLE tickets (id INTEGER, status ENUM('open', 'shut'));";
+        let (workspace, cx) = launch_duckdb_seeded(cx, "", "mode = \"full\"", ENUM_SEED, other);
+        attach_other(&workspace, cx);
+        // Each read after the other, so a shared answer would show.
+        let own = ["'draft'", "'it''s live'"];
+        assert_eq!(ticket_values(&workspace, cx, None, "status"), own);
+        let shown = ticket_values(&workspace, cx, Some("other"), "status");
+        assert_eq!(shown, ["'open'", "'shut'"]);
+        assert_eq!(ticket_values(&workspace, cx, None, "status"), own);
+
+        // A refresh of that database alone reads its columns again.
+        new_query_here(&workspace, cx, None, None);
+        run_in_front(
+            &workspace,
+            cx,
+            "ALTER TABLE other.main.tickets ADD COLUMN size ENUM('small')",
+        );
+        workspace.update(cx, |workspace, cx| {
+            workspace.reload_database("e2e", "other".into(), cx);
+        });
+        settle(cx);
+        assert_eq!(
+            ticket_values(&workspace, cx, Some("other"), "size"),
+            ["'small'"]
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_columns_bar_keeps_its_menu_over_a_value_in_quotes(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let seed = "CREATE TABLE feelings (id INTEGER, mood ENUM('''ok''', '''ok'' then'));";
+        let (workspace, cx) = launch_duckdb_seeded(cx, "", "", seed, "");
+        let id = open_own_table(&workspace, cx, "feelings");
+        click_selector(cx, "add-filter");
+        cx.dispatch_action(crate::actions::SetFilterColumn {
+            row: 0,
+            column: "mood".into(),
+        });
+        settle(cx);
+        type_filter_value(cx, "'ok'");
+        cx.simulate_keystrokes("ctrl-space");
+        settle(cx);
+        assert_eq!(offered_values(&workspace, cx, id), ["'ok'", "'ok' then"]);
         quit(workspace, cx);
     });
 }
