@@ -1510,6 +1510,49 @@ fn an_explained_query_lands_a_plan_that_names_its_engine_and_basis(cx: &mut Test
     });
 }
 
+#[gpui::test]
+fn sqlite_plan_advice_highlights_scans_and_sorts(cx: &mut TestAppContext) {
+    check_sqlite_plan_advice(cx, false);
+}
+
+#[gpui::test]
+fn sqlite_plan_advice_leaves_indexed_searches_alone(cx: &mut TestAppContext) {
+    check_sqlite_plan_advice(cx, true);
+}
+
+fn check_sqlite_plan_advice(cx: &mut TestAppContext, indexed: bool) {
+    store::tests::with_home(|| {
+        let schema = if indexed {
+            "CREATE TABLE sales(region TEXT, revenue INTEGER); CREATE INDEX by_region ON sales(region, revenue DESC)"
+        } else {
+            "CREATE TABLE sales(region TEXT, revenue INTEGER)"
+        };
+        let (workspace, cx) = launch_on_sqlite_holding(cx, schema);
+        cx.simulate_input("SELECT revenue FROM sales WHERE region = 'West' ORDER BY revenue DESC");
+        cx.simulate_keystrokes("secondary-shift-enter");
+        settle(cx);
+        query_tab(&workspace, cx, |tab, _, _| {
+            let plan = tab.plan.as_ref().unwrap();
+            let labels: Vec<_> = plan
+                .analysis
+                .nodes
+                .iter()
+                .filter_map(|node| node.advice.map(|a| a.label))
+                .collect();
+            if indexed {
+                assert!(plan.plan.text.contains("USING COVERING INDEX by_region"));
+                assert!(labels.is_empty());
+            } else {
+                assert_eq!(labels, ["Scan", "Temporary sort"]);
+            }
+        });
+        for selector in ["plan-advice-0", "plan-advice-1"] {
+            assert_eq!(cx.debug_bounds(selector).is_some(), !indexed);
+        }
+        quit(workspace, cx);
+    });
+}
+
 /// A server's answer to an explain: its columns and its rows.
 type Answer = (Vec<String>, Vec<crate::db::Row>);
 
