@@ -395,7 +395,7 @@ impl Workspace {
                 .is_some_and(|profile| profile.session.running(Tab::Query(id)))
         };
         let was_running = running(self);
-        let text = editor.read(cx).value().to_string();
+        let text = editor.read(cx).text().to_string();
         let appended = appended_statement(self.engine(), &text, &statement);
         let line = appended
             .lines()

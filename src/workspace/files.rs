@@ -933,7 +933,7 @@ impl Workspace {
         let Some(tab) = profile.session.query_tab(id) else {
             return Err(gone());
         };
-        let text = tab.editor.read(cx).value().to_string();
+        let text = tab.editor.read(cx).text().to_string();
         let bom = tab.file.as_ref().is_some_and(|file| file.bom);
         let scratch_unread = tab.scratch_unread;
         let from = match &tab.file {

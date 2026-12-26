@@ -566,7 +566,7 @@ impl Workspace {
                 "No open query tab with that tab_id exists on this connection.".to_string(),
             ));
         };
-        let full_sql = tab.editor.read(cx).value().to_string();
+        let full_sql = tab.editor.read(cx).text().to_string();
         let total_chars = full_sql.chars().count();
         // Reserve generous room for JSON escaping and metadata fields inside
         // RESULT_BUDGET.
