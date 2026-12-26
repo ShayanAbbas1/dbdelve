@@ -2702,6 +2702,16 @@ fn render_json_results(
         .into_any_element()
 }
 
+/// What the pane says of a run that left no rows to show. An engine that names
+/// its columns before the first row ends a cancelled read here, not as an error.
+fn empty_outcome(cancelled: bool, rows_affected: Option<u64>) -> String {
+    match rows_affected {
+        _ if cancelled => "Cancelled before any rows arrived.".into(),
+        Some(rows) => format!("Query completed. Server row count: {rows}."),
+        None => "Query completed.".into(),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_result_body(
     engine: Engine,
@@ -2859,11 +2869,12 @@ fn render_result_body(
             messages,
             ..
         } if *rows == 0 && !has_rows => {
-            let line = quiet_line(match rows_affected {
-                Some(rows) => format!("Query completed. Server row count: {rows}."),
-                None => "Query completed.".into(),
-            });
-            let line = match import_invite {
+            let cancelled =
+                results.read(cx).delegate().result().stopped == Some(db::Stopped::Cancelled);
+            let line = quiet_line(empty_outcome(cancelled, *rows_affected));
+            // An empty table asks for rows; a read stopped early never said
+            // the table was empty.
+            let line = match import_invite.filter(|_| !cancelled) {
                 None => line,
                 Some(chord) => div()
                     .flex()
@@ -4391,11 +4402,19 @@ pub(crate) fn render_running(
                     }),
             )
             .child(
-                button("cancel-query", label, Tone::Quiet, Control::Compact, t)
-                    .disabled(cancelling.is_some())
-                    .on_click(cx.listener(|workspace, _, window, cx| {
-                        workspace.cancel_query(&CancelQuery, window, cx);
-                    })),
+                // Its own id: the results pane shows its Cancel at the same
+                // time, and accessibility drops the second of two alike.
+                button(
+                    "cancel-query-status",
+                    label,
+                    Tone::Quiet,
+                    Control::Compact,
+                    t,
+                )
+                .disabled(cancelling.is_some())
+                .on_click(cx.listener(|workspace, _, window, cx| {
+                    workspace.cancel_query(&CancelQuery, window, cx);
+                })),
             )
             .into_any_element(),
     )
@@ -6074,6 +6093,19 @@ mod tests {
     use lsp_types::CompletionItem;
 
     use super::*;
+
+    #[test]
+    fn a_read_cancelled_before_its_first_row_never_says_it_completed() {
+        assert_eq!(
+            empty_outcome(true, None),
+            "Cancelled before any rows arrived."
+        );
+        assert_eq!(empty_outcome(false, None), "Query completed.");
+        assert_eq!(
+            empty_outcome(false, Some(3)),
+            "Query completed. Server row count: 3."
+        );
+    }
 
     #[test]
     fn copy_json_clicks_on_one_result_share_a_write_and_the_latest_click_lands() {
