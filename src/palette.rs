@@ -35,6 +35,7 @@ use gpui_component::{
     menu::{PopupMenu, PopupMenuItem},
     v_virtual_list,
 };
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
     Workspace,
@@ -371,7 +372,7 @@ pub enum Command {
     /// palette up rather than doing something behind it.
     QueryHistory,
     /// Put a statement that has already been run back in the buffer.
-    RecallStatement(String),
+    RecallStatement(SharedString),
     ShowStructure(bool),
     ToggleKeyTree(bool),
     RefreshRelation(u64),
@@ -607,7 +608,7 @@ pub enum Command {
 pub(crate) struct Item {
     /// What the matcher scores, and what the row reads as. One string for both,
     /// so nothing can be found by text that is not on screen.
-    pub(crate) label: String,
+    pub(crate) label: SharedString,
     /// What else the matcher scores, each on its own, for a row also found by
     /// what is drawn beside it: a connection by its host, which its detail
     /// shows. Built once per open.
@@ -775,7 +776,7 @@ enum Group {
 }
 
 impl Item {
-    fn new(label: impl Into<String>, icon: &'static str, command: Command) -> Self {
+    fn new(label: impl Into<SharedString>, icon: &'static str, command: Command) -> Self {
         Self {
             label: label.into(),
             also: Vec::new(),
@@ -1060,7 +1061,7 @@ fn tree(items: &[Item], query: &Query, fuzzy: &mut Fuzzy, collapsed: &HashSet<St
         let members = (0..items.len())
             .filter(|&index| index != head && branch(&items[index]) == Branch::Project(at));
         let (best, beneath): (Option<usize>, Vec<usize>) = if !searching {
-            let open = !collapsed.contains(&item.label);
+            let open = !collapsed.contains(item.label.as_str());
             (Some(head), members.filter(|_| open).collect())
         } else if let Some(hit) = rank[head] {
             let beneath: Vec<usize> = members.collect();
@@ -1128,21 +1129,22 @@ fn tree(items: &[Item], query: &Query, fuzzy: &mut Fuzzy, collapsed: &HashSet<St
 /// The row `delta` rows on from `from`, skipping headers and wrapping: a list
 /// this short is faster to reach the end of from the top than by holding a key.
 fn step(rows: &[Row], from: Option<usize>, delta: isize) -> Option<usize> {
-    let selectable: Vec<usize> = rows
-        .iter()
-        .enumerate()
-        .filter_map(|(at, row)| matches!(row, Row::Item(_)).then_some(at))
-        .collect();
-    if selectable.is_empty() {
-        return None;
+    // The keyboard usually needs only the next row, even in a catalog
+    // with thousands of objects. Walk over headers, wrapping at either end.
+    let from = from.filter(|&at| matches!(rows.get(at), Some(Row::Item(_))));
+    if delta == 0 && from.is_some() {
+        return from;
     }
-    let count = selectable.len() as isize;
-    let next = match from.and_then(|row| selectable.iter().position(|&at| at == row)) {
-        Some(at) => (at as isize + delta).rem_euclid(count),
-        None if delta < 0 => count - 1,
-        None => 0,
-    };
-    Some(selectable[next as usize])
+    let pivot = from.map_or(0, |at| at + usize::from(delta > 0));
+    let order = (pivot..rows.len())
+        .chain(0..pivot)
+        .filter(|&at| matches!(rows[at], Row::Item(_)));
+    let skip = from.map_or(0, |_| delta.unsigned_abs() - 1);
+    if delta < 0 {
+        order.rev().cycle().nth(skip)
+    } else {
+        order.cycle().nth(skip)
+    }
 }
 
 fn first_item(rows: &[Row]) -> Option<usize> {
@@ -1279,6 +1281,11 @@ struct Naming {
     refusal: Option<String>,
 }
 
+struct RowLabel {
+    text: SharedString,
+    ranges: Vec<Range<usize>>,
+}
+
 const HISTORY_CAP: usize = 32;
 
 #[derive(PartialEq)]
@@ -1324,7 +1331,7 @@ struct PaletteOrigin {
 struct ScopeVisit {
     scope: Scope,
     text: SharedString,
-    selected: Option<(SelectionKey, String)>,
+    selected: Option<(SelectionKey, SharedString)>,
 }
 
 pub struct Palette {
@@ -1339,9 +1346,8 @@ pub struct Palette {
     selected: Option<usize>,
     query: Query,
     fuzzy: Fuzzy,
-    /// The matched characters of each item drawn so far under this query, so a
-    /// repaint draws them rather than matching again.
-    highlights: HashMap<usize, Rc<[Range<usize>]>>,
+    /// Only the visible rows, keyed by position until the next rebuild.
+    labels: HashMap<usize, Rc<RowLabel>>,
     recents: Vec<(Scope, String)>,
     /// The projects the Connections scope shows folded, by name, as the
     /// workspace keeps them.
@@ -1495,7 +1501,7 @@ impl Palette {
             selected: None,
             query: Query::new(""),
             fuzzy: Fuzzy::new(),
-            highlights: HashMap::new(),
+            labels: HashMap::new(),
             recents: workspace.palette_recents.clone(),
             collapsed: workspace.collapsed_projects.clone(),
             hint_chords: [
@@ -1730,7 +1736,7 @@ impl Palette {
                 })
                 .collect(),
         );
-        self.highlights.clear();
+        self.labels.clear();
         lead
     }
 
@@ -1778,12 +1784,12 @@ impl Palette {
         cx.notify();
     }
 
-    fn selection_key(&self) -> Option<(SelectionKey, String)> {
+    fn selection_key(&self) -> Option<(SelectionKey, SharedString)> {
         let item = &self.items[self.selected_item()?];
         Some((item.selection_key(), item.label.clone()))
     }
 
-    fn restore_selection(&mut self, selected: Option<(SelectionKey, String)>) {
+    fn restore_selection(&mut self, selected: Option<(SelectionKey, SharedString)>) {
         if let Some((key, label)) = selected
             && let Some(row) = self.rows.iter().position(|row| {
                 matches!(row, Row::Item(index)
@@ -1925,7 +1931,7 @@ impl Palette {
         cx.emit(PaletteEvent::Confirm {
             command: item.command.clone(),
             scope: item.scope,
-            label: item.label.clone(),
+            label: item.label.to_string(),
         });
     }
 
@@ -2047,21 +2053,27 @@ impl Palette {
         }
     }
 
-    fn highlights(&mut self, index: usize) -> Rc<[Range<usize>]> {
-        if let Some(ranges) = self.highlights.get(&index) {
-            return ranges.clone();
-        }
-        // The row echoes the name being typed, and every letter of it would
-        // light up.
-        if self.naming.is_some() {
-            return Rc::from([]);
-        }
-        let ranges: Rc<[Range<usize>]> = self
-            .fuzzy
-            .highlights(&self.query, &self.items[index].label)
-            .into();
-        self.highlights.insert(index, ranges.clone());
-        ranges
+    fn row_label(&mut self, at: usize, index: usize) -> Rc<RowLabel> {
+        self.labels
+            .entry(at)
+            .or_insert_with(|| {
+                let item = &self.items[index];
+                // A naming row echoes the input, so every letter would light up.
+                let ranges = if self.naming.is_some() {
+                    Vec::new()
+                } else {
+                    self.fuzzy.highlights(&self.query, &item.label)
+                };
+                Rc::new(if item.scope == Scope::History {
+                    history_excerpt(&item.label, ranges)
+                } else {
+                    RowLabel {
+                        text: item.label.clone(),
+                        ranges,
+                    }
+                })
+            })
+            .clone()
     }
 
     fn render_row(&mut self, at: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -2082,7 +2094,7 @@ impl Palette {
             }
             &Row::Item(index) => index,
         };
-        let ranges = self.highlights(index);
+        let label = self.row_label(at, index);
         let selected = self.selected == Some(at);
         let acts = self.action_at(at).is_some();
         let menu = self
@@ -2095,7 +2107,7 @@ impl Palette {
         // Only drawn in the Connections scope: under All the same rows are a
         // flat list of the project in front.
         let folded = match item.command {
-            Command::ToggleProject(_) if tree => Some(self.collapsed.contains(&item.label)),
+            Command::ToggleProject(_) if tree => Some(self.collapsed.contains(item.label.as_str())),
             _ => None,
         };
         let nested = tree && folded.is_none() && matches!(item.group, Group::Project(..));
@@ -2162,11 +2174,25 @@ impl Palette {
                             .border_1()
                             .border_color(t.border)
                             .bg(t.element_hover)
-                            .child(row_icon_tinted(
-                                t,
-                                item.icon,
-                                item.tint.or_else(|| kind_color(item.icon)),
-                            )),
+                            .child(match item.ran.outcome {
+                                Some(outcome) => {
+                                    let (path, ink) = match outcome {
+                                        Outcome::Succeeded => (icon::CHECK, t.success),
+                                        Outcome::Failed => (icon::INFO, t.danger),
+                                        Outcome::Cancelled => (icon::CLOSE, t.text_muted),
+                                    };
+                                    icon(path)
+                                        .size(px(layout::chrome(layout::ICON_SIZE)))
+                                        .text_color(ink)
+                                        .into_any_element()
+                                }
+                                None => row_icon_tinted(
+                                    t,
+                                    item.icon,
+                                    item.tint.or_else(|| kind_color(item.icon)),
+                                )
+                                .into_any_element(),
+                            }),
                     )
                     .children(status)
                     .child(
@@ -2195,8 +2221,8 @@ impl Palette {
                                         label.font_weight(FontWeight::MEDIUM)
                                     })
                                     .when(item.mono, |label| label.font_family(mono.clone()))
-                                    .debug_selector(|| format!("palette-label-{}", item.label))
-                                    .child(highlighted(item.label.clone(), &ranges, t)),
+                                    .debug_selector(|| format!("palette-label-{}", label.text))
+                                    .child(highlighted(label.text.clone(), &label.ranges, t)),
                             )
                             // Muted and still, like the hint: it says what is
                             // true, it does not ask for attention.
@@ -2465,8 +2491,12 @@ impl Palette {
                 "They are listed here as soon as they arrive.".to_string(),
             ),
             Mode::Search(Scope::History) if self.history.status != HistoryStatus::All => (
-                format!("No {} runs", self.history.status.title().to_lowercase()),
-                "Show All to see every statement.".to_string(),
+                "No matching runs".to_string(),
+                "Choose All to search across statuses.".to_string(),
+            ),
+            Mode::Search(Scope::History) if self.query.is_empty() => (
+                "No query history available".to_string(),
+                "History lists statements run on the current connection.".to_string(),
             ),
             Mode::Search(Scope::Connections) if self.import_pending => (
                 "Connections are on hold".to_string(),
@@ -2542,8 +2572,12 @@ impl Palette {
                     .flex()
                     .items_center()
                     .gap(px(layout::SPACE_LG))
-                    .child(footer_hint(&[previous, next], "Navigate", t))
-                    .child(footer_hint(&[Some("enter")], self.verb(), t))
+                    .when(!self.rows.is_empty(), |hints| {
+                        hints.child(footer_hint(&[previous, next], "Navigate", t))
+                    })
+                    .when(self.selected.is_some(), |hints| {
+                        hints.child(footer_hint(&[Some("enter")], self.verb(), t))
+                    })
                     .when(
                         self.selected.and_then(|row| self.action_at(row)).is_some(),
                         |hints| hints.child(footer_hint(&[actions], "Actions", t)),
@@ -2589,6 +2623,30 @@ impl Render for Palette {
             - history_bar)
             .clamp(layout::PALETTE_MIN_HEIGHT, layout::PALETTE_MAX_HEIGHT);
 
+        let trailing = if self.naming.is_none() && !self.query.is_empty() {
+            let clear = icon_button(
+                "palette-clear",
+                icon::CLOSE,
+                Tone::Quiet,
+                Control::Compact,
+                t,
+            )
+            .accessibility_label("Clear search")
+            .tab_stop(false)
+            .tooltip("Clear search")
+            .on_click(cx.listener(|palette, _: &ClickEvent, window, cx| {
+                palette.input.update(cx, |input, cx| {
+                    input.clean(window, cx);
+                    input.focus(window, cx);
+                });
+            }));
+            Some(div().debug_selector(|| "palette-clear".into()).child(clear))
+        } else {
+            self.hint_chords[4]
+                .as_deref()
+                .map(|chord| keycaps(chord, t))
+        };
+
         let list = if self.rows.is_empty() {
             self.render_empty(t).into_any_element()
         } else {
@@ -2607,14 +2665,16 @@ impl Render for Palette {
                         |palette, range, _, cx| {
                             // GPUI first requests 0..1 to measure the list. Only the
                             // viewport pass can unmount the menu without a DismissEvent.
-                            if range != (0..1)
-                                && palette
+                            if range != (0..1) {
+                                palette.labels.retain(|row, _| range.contains(row));
+                                if palette
                                     .row_menu
                                     .as_ref()
                                     .is_some_and(|(row, _, _)| !range.contains(row))
-                            {
-                                palette.row_menu = None;
-                                cx.notify();
+                                {
+                                    palette.row_menu = None;
+                                    cx.notify();
+                                }
                             }
                             range
                                 .map(|at| palette.render_row(at, cx))
@@ -2740,11 +2800,7 @@ impl Render for Palette {
                             &self.input,
                             t,
                         )
-                        .children(
-                            self.hint_chords[4]
-                                .as_deref()
-                                .map(|chord| keycaps(chord, t)),
-                        ),
+                        .children(trailing),
                     )
                     .child(self.render_scopes(t, cx))
                     .when(in_history, |card| {
@@ -2937,7 +2993,7 @@ fn object_items(profile: &Profile) -> Vec<Item> {
 fn row_verb(mode: Mode, item: Option<&Item>, collapsed: &HashSet<String>) -> &'static str {
     match item {
         Some(item) if matches!(item.command, Command::ToggleProject(_)) => {
-            if collapsed.contains(&item.label) {
+            if collapsed.contains(item.label.as_str()) {
                 "Expand"
             } else {
                 "Collapse"
@@ -2945,6 +3001,7 @@ fn row_verb(mode: Mode, item: Option<&Item>, collapsed: &HashSet<String>) -> &'s
         }
         Some(item) if matches!(item.command, Command::Confirm(Target::Unavailable(_))) => "Remove",
         Some(item) if matches!(item.command, Command::Disconnect) => "Disconnect",
+        Some(item) if matches!(item.command, Command::RecallStatement(_)) => "Append",
         _ => mode.verb(),
     }
 }
@@ -3587,9 +3644,45 @@ fn column_items(profile: &Profile, cx: &App) -> Vec<Item> {
         .collect()
 }
 
+/// A pasted statement can be thousands of lines. Bound the text sent to
+/// the shaper and let a late match show through even when every statement
+/// starts with the same SELECT. Recall still carries the original statement.
+fn history_excerpt(sql: &str, mut ranges: Vec<Range<usize>>) -> RowLabel {
+    // Leave room for the time and outcome. A longer excerpt lets the
+    // layout do the final ellipsis even at the smallest font size.
+    const LEAD: usize = 24;
+    const CONTEXT: usize = 10;
+    const EXCERPT: usize = 120;
+    let anchor = ranges.last().map_or(0, |range| range.start);
+    let before = sql[..anchor].grapheme_indices(true);
+    let start = if before.clone().nth(LEAD).is_some() {
+        before.rev().nth(CONTEXT - 1).map_or(0, |(at, _)| at)
+    } else {
+        0
+    };
+    let end = sql[start..]
+        .grapheme_indices(true)
+        .nth(EXCERPT)
+        .map_or(sql.len(), |(at, _)| start + at);
+    let prefix = if start == 0 { "" } else { "…" };
+    let suffix = if end == sql.len() { "" } else { "…" };
+    ranges.retain_mut(|range| {
+        if range.start >= end || range.end <= start {
+            return false;
+        }
+        *range = range.start.max(start) - start + prefix.len()
+            ..range.end.min(end) - start + prefix.len();
+        true
+    });
+    RowLabel {
+        text: format!("{prefix}{}{suffix}", &sql[start..end]).into(),
+        ranges,
+    }
+}
+
 /// Every statement this profile has run, newest first, each with when it last
 /// ran and how that went.
-fn history_items(profile: &Profile) -> Vec<Item> {
+fn history_items(profile: &Profile) -> impl Iterator<Item = Item> + '_ {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| since.as_millis() as u64);
@@ -3597,21 +3690,36 @@ fn history_items(profile: &Profile) -> Vec<Item> {
         .session
         .history
         .iter()
-        // The label is what the matcher scores as well as what the row reads
-        // as, so collapsing the whitespace is also what makes `select from
-        // accounts` find a statement whose `FROM` was on its own line.
-        .map(|entry| {
-            Item::new(
-                one_line(&entry.sql),
-                icon::HISTORY,
-                Command::RecallStatement(entry.sql.clone()),
-            )
-            .mono()
-            .scope(Scope::History)
-            .hint(history_hint(entry, now))
-            .ran(Ran::of(entry))
-        })
-        .collect()
+        .map(move |entry| history_item(entry, now))
+}
+
+fn history_item(entry: &HistoryEntry, now: u64) -> Item {
+    Item::new(
+        history_label(&entry.sql),
+        icon::HISTORY,
+        Command::RecallStatement(entry.sql.clone()),
+    )
+    .mono()
+    .scope(Scope::History)
+    .hint(history_hint(entry, now))
+    .ran(Ran::of(entry))
+}
+
+/// Keep `one_line`'s search text without allocating a word list and a
+/// second statement for rows already separated by single spaces.
+fn history_label(sql: &SharedString) -> SharedString {
+    let mut space = true;
+    for ch in sql.chars() {
+        if ch.is_whitespace() && (ch != ' ' || space) {
+            return one_line(sql).into();
+        }
+        space = ch == ' ';
+    }
+    if space {
+        sql.trim_end().into()
+    } else {
+        sql.clone()
+    }
 }
 
 /// A run, at a glance: when, what it came to, and how long it took. Empty for
@@ -5909,7 +6017,7 @@ mod tests {
         rows.iter()
             .map(|row| match row {
                 Row::Header(name) => format!("# {name}"),
-                Row::Item(index) => items[*index].label.clone(),
+                Row::Item(index) => items[*index].label.to_string(),
             })
             .collect()
     }
@@ -6278,6 +6386,58 @@ mod tests {
         assert_eq!(
             arranged(&items, Some(Scope::History), "from accounts", &[]).len(),
             1
+        );
+    }
+
+    #[test]
+    fn history_shares_long_statements_and_only_normalizes_the_label() {
+        let sql = format!("SELECT {}id FROM records", "column, ".repeat(1024));
+        let entry = HistoryEntry::started(sql.as_str());
+        let item = history_item(&entry, 0);
+        assert_eq!(item.label.as_ptr(), entry.sql.as_ptr());
+        let Command::RecallStatement(recalled) = item.command else {
+            panic!()
+        };
+        assert_eq!(recalled.as_ptr(), entry.sql.as_ptr());
+        for sql in [
+            "",
+            " ",
+            " a",
+            "a ",
+            "a b",
+            "a  b",
+            "SELECT\n  'a  b'\tFROM\u{2003}café",
+        ] {
+            let entry = HistoryEntry::started(sql);
+            let item = history_item(&entry, 0);
+            assert_eq!(item.label, one_line(sql));
+            assert!(matches!(item.command, Command::RecallStatement(original) if original == sql));
+        }
+    }
+
+    #[test]
+    fn history_excerpts_show_late_matches_without_shaping_the_whole_statement() {
+        let sql = format!(
+            "select {} from café where {}",
+            "column, ".repeat(300),
+            "x".repeat(500)
+        );
+        let ranges = Fuzzy::new().highlights(&Query::new("select café"), &sql);
+        let label = history_excerpt(&sql, ranges);
+        assert!(label.text.starts_with('…') && label.text.ends_with('…'));
+        assert!(label.text.len() < 150);
+        assert_eq!(label.ranges.len(), 1);
+        assert_eq!(&label.text[label.ranges[0].clone()], "café");
+
+        let sql = format!("{}z", "e\u{301}".repeat(121));
+        let clipped = history_excerpt(&sql, Vec::new());
+        assert_eq!(
+            clipped.text.as_ref(),
+            format!("{}…", "e\u{301}".repeat(120))
+        );
+        assert_eq!(
+            history_excerpt("select 1", Vec::new()).text.as_ref(),
+            "select 1"
         );
     }
 
@@ -6995,7 +7155,7 @@ mod tests {
         let billing = items.iter().find(|item| item.label == "Billing").unwrap();
         assert!(matches!(billing.command, Command::ToggleProject(0)));
         assert!(!billing.in_all);
-        let actions: Vec<String> = project_action_items(0, &project("Billing", &[]), Group::Bare)
+        let actions: Vec<_> = project_action_items(0, &project("Billing", &[]), Group::Bare)
             .into_iter()
             .map(|item| item.label)
             .collect();
