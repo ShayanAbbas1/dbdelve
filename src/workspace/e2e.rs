@@ -2495,6 +2495,43 @@ fn split_screen_refused_switch_stops_sidebar_commands(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn split_screen_refused_panel_text_stays_on_its_connection(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        crate::IGNORE_ENVIRONMENT.set(true);
+        let profiles = sqlite_profile("a", "Birds", "") + &sqlite_profile("b", "Flocks", "");
+        let (workspace, cx) = launch_connections(
+            cx,
+            "create table birds (id integer primary key, name text not null, b blob); insert into birds values (1, 'wren', x'4142'), (2, 'tit', x'4142');",
+            "",
+            &profiles,
+        );
+        cx.simulate_resize(gpui::size(gpui::px(1800.), gpui::px(940.)));
+        click_selector(cx, "split-menu");
+        click_selector(cx, "split-right");
+        activate_by_id(&workspace, cx, "b");
+        let (_, grid) = open_in_row_mode(&workspace, cx);
+        focus_grid(&grid, cx);
+        ring_on(&grid, cx, 0, 1);
+        cx.simulate_keystrokes("secondary-k r");
+        settle(cx);
+        press(cx, "secondary-shift-e");
+        let input = row_panel_input(&workspace, cx, 2);
+        cx.update(|window, cx| input.update(cx, |input, cx| input.set_value("0xZZ", window, cx)));
+        settle(cx);
+        let left = cx.debug_bounds("focus-other-pane").unwrap().center();
+        cx.simulate_click(left, gpui::Modifiers::default());
+        settle(cx);
+        assert_eq!(front_profile(&workspace, cx), "b");
+        let input = row_panel_input(&workspace, cx, 2);
+        assert_eq!(
+            input.read_with(cx, |input, _| input.value().to_string()),
+            "0xZZ"
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn split_screen_focus_keeps_a_parked_batch_paused(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = a_in_front_of_b(cx, "view_mode = \"complex\"");
@@ -2523,6 +2560,28 @@ fn split_screen_focus_keeps_a_parked_batch_paused(cx: &mut TestAppContext) {
         workspace.read_with(cx, |w, _| {
             let a = w.profile().unwrap();
             assert_eq!(a.session.parked, [(tab, a.generation)]);
+        });
+        workspace.update(cx, |w, cx| {
+            let Tab::Query(id) = tab else { unreachable!() };
+            let query = &mut w
+                .profile_mut()
+                .unwrap()
+                .session
+                .query_tab_mut(id)
+                .unwrap()
+                .query;
+            let old = std::mem::replace(
+                query,
+                QueryState::Running {
+                    started: std::time::Instant::now(),
+                    cancelling: None,
+                    cancel: crate::db::CancelToken::default(),
+                },
+            );
+            w.resume_parked(cx);
+            let a = w.profile_mut().unwrap();
+            assert_eq!(a.session.parked, [(tab, a.generation)]);
+            a.session.query_tab_mut(id).unwrap().query = old;
         });
         cx.simulate_input("select 1; select 2;");
         cx.simulate_keystrokes("secondary-a secondary-enter");

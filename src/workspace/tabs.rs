@@ -781,7 +781,7 @@ impl Workspace {
     /// this before it asks whether a tab is clean: the chip's button and the
     /// chords take no focus, so no blur comes to stage a draft before the tab
     /// is gone.
-    fn stage_row_inputs(
+    pub(super) fn stage_row_inputs(
         &mut self,
         cx: &mut Context<Self>,
     ) -> (Vec<Entity<gpui_component::input::TextareaState>>, bool) {
@@ -1318,9 +1318,10 @@ impl Workspace {
         {
             return;
         }
-        if front.session.edit_mode(front.session.active) == EditMode::Row
-            && (self.stage_row_inputs(cx).1
-                || self
+        let row_mode = front.session.edit_mode(front.session.active) == EditMode::Row;
+        if self.stage_row_inputs(cx).1
+            || (row_mode
+                && self
                     .profile()
                     .is_some_and(|p| self.has_unapplied_edits(p.session.active, cx)))
         {

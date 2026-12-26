@@ -3290,6 +3290,12 @@ impl Workspace {
         if !open && !empty_surface {
             return;
         }
+        // The row inspector is shared. Stage while the outgoing grid
+        // still owns it, including text that has never received a blur.
+        if self.active != Some(index) && self.stage_row_inputs(cx).1 {
+            self.refocus_front();
+            return;
+        }
         // Before anything is written: a Row view's edited row is saved and the
         // tab comes forward once it has landed (`AfterEdits::Activate`). A
         // Draft view is not asked, its draft stays with its tab. A tab just

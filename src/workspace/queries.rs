@@ -993,6 +993,15 @@ impl Workspace {
         let generation = profile.generation;
         for (tab, ran_on) in std::mem::take(&mut profile.session.parked) {
             if ran_on == generation {
+                // A server sort can borrow the last grid while its batch
+                // is parked. Its result won't advance the queue. Leave the
+                // continuation for the next explicit activation.
+                if let Some(profile) = self.profile_mut()
+                    && profile.session.running(tab)
+                {
+                    profile.session.parked.push((tab, ran_on));
+                    continue;
+                }
                 self.send_next_statement(tab, cx);
                 continue;
             }
