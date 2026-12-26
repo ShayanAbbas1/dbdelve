@@ -1550,9 +1550,10 @@ pub(super) fn empty_filter(
                     Control::Compact,
                     t,
                 )
+                .debug_selector(|| "sidebar-clear-filter".into())
                 .on_click(move |_, window, cx| {
                     filter.update(cx, |input, cx| {
-                        input.set_value("", window, cx);
+                        input.clean(window, cx);
                         input.focus(window, cx);
                     });
                 }),
