@@ -2496,6 +2496,15 @@ fn split_screen_refused_switch_stops_sidebar_commands(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn split_screen_refused_panel_text_stays_on_its_connection(cx: &mut TestAppContext) {
+    refused_panel_switch(cx, "b");
+}
+
+#[gpui::test]
+fn split_screen_refused_panel_text_stays_in_its_pane(cx: &mut TestAppContext) {
+    refused_panel_switch(cx, "a");
+}
+
+fn refused_panel_switch(cx: &mut TestAppContext, owner: &str) {
     store::tests::with_home(|| {
         crate::IGNORE_ENVIRONMENT.set(true);
         let profiles = sqlite_profile("a", "Birds", "") + &sqlite_profile("b", "Flocks", "");
@@ -2508,7 +2517,7 @@ fn split_screen_refused_panel_text_stays_on_its_connection(cx: &mut TestAppConte
         cx.simulate_resize(gpui::size(gpui::px(1800.), gpui::px(940.)));
         click_selector(cx, "split-menu");
         click_selector(cx, "split-right");
-        activate_by_id(&workspace, cx, "b");
+        activate_by_id(&workspace, cx, owner);
         let (_, grid) = open_in_row_mode(&workspace, cx);
         focus_grid(&grid, cx);
         ring_on(&grid, cx, 0, 1);
@@ -2521,7 +2530,23 @@ fn split_screen_refused_panel_text_stays_on_its_connection(cx: &mut TestAppConte
         let left = cx.debug_bounds("focus-other-pane").unwrap().center();
         cx.simulate_click(left, gpui::Modifiers::default());
         settle(cx);
-        assert_eq!(front_profile(&workspace, cx), "b");
+        assert_eq!(front_profile(&workspace, cx), owner);
+        let dir = store::dbdelve_directory().unwrap();
+        let db = dir.join("other.sqlite");
+        let sql = dir.join("other.sql");
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch("create table other(id integer)")
+            .unwrap();
+        std::fs::write(&sql, "select * from other;").unwrap();
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_files(vec![db, sql.clone()], window, cx)
+        });
+        settle(cx);
+        workspace.read_with(cx, |w, _| {
+            assert_eq!(w.profiles.len(), 2);
+            assert!(w.tab_on_file(&sql).is_none());
+        });
         let input = row_panel_input(&workspace, cx, 2);
         assert_eq!(
             input.read_with(cx, |input, _| input.value().to_string()),
@@ -2561,28 +2586,6 @@ fn split_screen_focus_keeps_a_parked_batch_paused(cx: &mut TestAppContext) {
             let a = w.profile().unwrap();
             assert_eq!(a.session.parked, [(tab, a.generation)]);
         });
-        workspace.update(cx, |w, cx| {
-            let Tab::Query(id) = tab else { unreachable!() };
-            let query = &mut w
-                .profile_mut()
-                .unwrap()
-                .session
-                .query_tab_mut(id)
-                .unwrap()
-                .query;
-            let old = std::mem::replace(
-                query,
-                QueryState::Running {
-                    started: std::time::Instant::now(),
-                    cancelling: None,
-                    cancel: crate::db::CancelToken::default(),
-                },
-            );
-            w.resume_parked(cx);
-            let a = w.profile_mut().unwrap();
-            assert_eq!(a.session.parked, [(tab, a.generation)]);
-            a.session.query_tab_mut(id).unwrap().query = old;
-        });
         cx.simulate_input("select 1; select 2;");
         cx.simulate_keystrokes("secondary-a secondary-enter");
         settle(cx);
@@ -2600,6 +2603,42 @@ fn split_screen_focus_keeps_a_parked_batch_paused(cx: &mut TestAppContext) {
                     .len(),
                 2
             );
+        });
+        // A server sort has the tab's grid when activation tries to
+        // resume. The next activation should send the remaining SQL once.
+        workspace.update_in(cx, |w, window, cx| {
+            let a = w.profile_mut().unwrap();
+            let Tab::Query(id) = tab else { unreachable!() };
+            a.session.parked.push((tab, a.generation));
+            let query = a.session.query_tab_mut(id).unwrap();
+            let queue = query.queue.as_mut().unwrap();
+            let start = queue.sql.len();
+            queue.sql.push_str("select 3;");
+            queue.remaining.push(start..queue.sql.len());
+            queue.spare.push(crate::result_grid::new_grid(window, cx));
+            let old = std::mem::replace(
+                &mut query.query,
+                QueryState::Running {
+                    started: std::time::Instant::now(),
+                    cancelling: None,
+                    cancel: crate::db::CancelToken::default(),
+                },
+            );
+            w.resume_parked(cx);
+            w.profile_mut()
+                .unwrap()
+                .session
+                .query_tab_mut(id)
+                .unwrap()
+                .query = old;
+            w.resume_parked(cx);
+        });
+        settle(cx);
+        query_tab(&workspace, cx, |tab, _, _| {
+            let queue = tab.queue.as_ref().unwrap();
+            assert_eq!(queue.done.len(), 3);
+            assert_eq!(queue.done[2].sql, "select 3;");
+            assert!(queue.remaining.is_empty());
         });
         quit(workspace, cx);
     });

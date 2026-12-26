@@ -120,6 +120,7 @@ impl Workspace {
     ) {
         let front = self.profile().map(|profile| profile.id.clone());
         let saved = self.saved_files();
+        let opening_database = !databases.is_empty();
         let resolved = spawn_blocking(cx.background_executor(), move || {
             launch::resolve(databases, saved)
         });
@@ -130,20 +131,34 @@ impl Workspace {
         });
         cx.spawn_in(window, async move |workspace, cx| {
             let resolved = resolved.await;
-            let Ok((front, mut refused)) = workspace.update_in(cx, |workspace, window, cx| {
-                let (database, refused) = workspace.take_database_files(resolved, window, cx);
-                let front = match database {
-                    Some(index) => {
-                        workspace.activate(index, cx);
-                        workspace
-                            .profiles
-                            .get(index)
-                            .map(|profile| profile.id.clone())
+            let Ok(Some((front, mut refused))) =
+                workspace.update_in(cx, |workspace, window, cx| {
+                    // Check after resolution, before registering even the first
+                    // database. Its scripts belong to this same open request.
+                    if opening_database
+                        && workspace.split.is_some()
+                        && workspace.pane_switch_blocked(cx)
+                    {
+                        workspace.note(
+                            "Finish editing the row, then reopen the files together.".into(),
+                            cx,
+                        );
+                        return None;
                     }
-                    None => front,
-                };
-                (front, refused)
-            }) else {
+                    let (database, refused) = workspace.take_database_files(resolved, window, cx);
+                    let front = match database {
+                        Some(index) => {
+                            workspace.activate(index, cx);
+                            workspace
+                                .profiles
+                                .get(index)
+                                .map(|profile| profile.id.clone())
+                        }
+                        None => front,
+                    };
+                    Some((front, refused))
+                })
+            else {
                 return;
             };
             let read = read.await;

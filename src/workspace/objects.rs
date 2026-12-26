@@ -3292,7 +3292,10 @@ impl Workspace {
         }
         // The row inspector is shared. Stage while the outgoing grid
         // still owns it, including text that has never received a blur.
-        if self.active != Some(index) && self.stage_row_inputs(cx).1 {
+        let changing_view = self.active != Some(index)
+            || self.active_pane != pane
+            || self.profiles[index].session.active != tab;
+        if self.split.is_some() && changing_view && self.stage_row_inputs(cx).1 {
             self.refocus_front();
             return;
         }
