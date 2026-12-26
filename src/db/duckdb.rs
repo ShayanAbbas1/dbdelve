@@ -17,6 +17,9 @@
 //! table, read off the statement and checked against the catalog
 //! ([`edit_target`]).
 
+use super::duckdb_info::is_in_memory;
+#[cfg(test)]
+use super::duckdb_info::{IN_MEMORY, INTERRUPTED, path_from_url};
 use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
@@ -58,14 +61,6 @@ static STATIC_EXTENSION_LOADER: unsafe extern "C" fn() -> std::ffi::c_int = {
     duckdb_register_static_extensions
 };
 
-/// What an empty path means: a database held in memory, gone when the
-/// connection closes. The files it reads stay where they are.
-pub const IN_MEMORY: &str = ":memory:";
-
-/// DuckDB's words for a statement its interrupt stopped, whether a Cancel or
-/// the statement timeout fired it.
-pub const INTERRUPTED: &str = "INTERRUPT Error: Interrupted!";
-
 /// A verified apply whose statement timeout ran out between two of its
 /// statements, or while it waited for the connection.
 fn timed_out() -> DbError {
@@ -74,22 +69,6 @@ fn timed_out() -> DbError {
 
 /// How DuckDB refuses a `ROLLBACK` with no transaction to end.
 const NO_TRANSACTION: &str = "no transaction is active";
-
-/// The path out of a `duckdb:` URL, read as `sqlite.rs` reads its own.
-/// Nothing after the scheme is a database in memory.
-pub fn path_from_url(url: &str) -> Result<String, String> {
-    let path = super::sqlite::url_path(url)?;
-    Ok(match path.is_empty() {
-        true => IN_MEMORY.to_string(),
-        false => path,
-    })
-}
-
-/// Whether `path` opens a database in memory, as [`Connection::open`] reads
-/// it: blank, or [`IN_MEMORY`], either with spaces around it.
-pub fn is_in_memory(path: &str) -> bool {
-    matches!(path.trim(), "" | IN_MEMORY)
-}
 
 /// A statement timeout armed on a connection's interrupt. Dropped, it is
 /// disarmed and waited out: a timer that ran out just as its statement ended
@@ -1465,12 +1444,6 @@ fn rolled_back(connection: &duckdb::Connection, sql: &str, error: DbError) -> Db
         message: format!("{}\n\n{outcome}", error.message),
         position: error.position,
     }
-}
-
-/// Arrow prints a blob as bare hex, which a quoted string would store as the
-/// text of that hex.
-pub(super) fn fetched_literal(value: &str, data_type: &str) -> Option<String> {
-    (data_type == "blob").then(|| format!("unhex({})", Engine::DuckDb.quote_literal(value)))
 }
 
 /// `array` in types Arrow's formatter prints the way DuckDB's shell does,

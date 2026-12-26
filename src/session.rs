@@ -362,6 +362,24 @@ fn explorer_opens_on(
 }
 
 impl Profile {
+    /// Directional navigation must not dismiss an unanswered question
+    /// or replace an action waiting for an edit to finish.
+    pub(crate) fn has_pending_prompt(&self) -> bool {
+        self.session.pending_delete.is_some()
+            || self.session.query_rename.is_some()
+            || self.session.pending_discard.is_some()
+            || self.session.resume_after.is_some()
+            || self.session.pending_overwrite.is_some()
+            || self.session.pending_forget.is_some()
+            || (self.in_transaction
+                && !self.auto_commit
+                && self.session.auto_commit_prompt.is_some())
+            || self.session.pending_run.is_some()
+            || self.session.pending_export.is_some()
+            || self.session.pending_extension.is_some()
+            || self.session.stale_edit.is_some()
+    }
+
     /// The schema the sidebar starts with open (`explorer::root_folds`): the
     /// active one, or where the catalog lists each database as a schema, the
     /// database the connection is on. Gated rather than matched by name
@@ -1371,9 +1389,6 @@ pub(crate) struct Session {
     pub(crate) queries: Vec<QueryTab>,
     pub(crate) objects: Vec<ObjectTab>,
     pub(crate) active: Tab,
-    pub(crate) split: Option<TabSplit>,
-    pub(crate) active_pane: usize,
-    pub(crate) next_pane: usize,
     /// The order the strip was last left in, by a drag or by a tab opening at
     /// its end. Chips it does not mention -- every tab restored at launch,
     /// until either happens -- follow it, in their default order.
@@ -2099,9 +2114,6 @@ impl Session {
             queries,
             objects: Vec::new(),
             active: Tab::Query(active),
-            split: None,
-            active_pane: 0,
-            next_pane: 1,
             tab_order: Vec::new(),
             next_query_id,
             next_object_id: 0,
@@ -2209,7 +2221,6 @@ impl Session {
     /// find both, and a review holds the session's one slot with no tab left
     /// to bring it forward from.
     pub(crate) fn forget(&mut self, tab: Tab) {
-        self.detach(None, tab);
         forget_tab(&mut self.insert_form, &mut self.apply_review, tab);
     }
 
@@ -2336,37 +2347,12 @@ impl Session {
     /// restored at launch are in no order but the default one, and pushing
     /// onto that would put the newest chip ahead of all of them.
     pub(crate) fn place_last(&mut self, key: TabKey) {
-        // A Row save can delay or refuse selection. The chip must still exist,
-        // including for restored objects that open without taking focus.
-        if let Some(tab) = self.tab_of(&key)
-            && let Some(group) = self
-                .split
-                .as_mut()
-                .and_then(|t| t.group_mut(self.active_pane))
-            && !group.tabs.contains(&tab)
-        {
-            group.tabs.push(tab);
-        }
         self.tab_order = placed_last(self.strip_order(), key);
     }
 
     /// Swap the chip in front with its neighbour, as dropping it one slot
     /// over would. Whether it moved: the end of the strip is a wall.
     pub(crate) fn move_active_tab(&mut self, step: isize) -> bool {
-        if let Some(p) = self
-            .split
-            .as_mut()
-            .and_then(|t| t.group_mut(self.active_pane))
-        {
-            let Some(i) = p.tabs.iter().position(|t| *t == p.tab) else {
-                return false;
-            };
-            let Some(j) = i.checked_add_signed(step).filter(|j| *j < p.tabs.len()) else {
-                return false;
-            };
-            p.tabs.swap(i, j);
-            return true;
-        }
         let order = self.strip_order();
         let Some(key) = order
             .iter()
@@ -2408,81 +2394,7 @@ impl Session {
     /// looked at since launch has its snapshot read and its rows refreshed
     /// there and nowhere else.
     pub(crate) fn fallback(&self, closing: Tab) -> Option<Tab> {
-        self.view_fallback(closing)
-            .filter(|tab| *tab != closing)
-            .or_else(|| neighbour(&self.strip_tabs(), closing))
-    }
-
-    pub(crate) fn view_fallback(&self, closing: Tab) -> Option<Tab> {
-        neighbour(&self.pane_tabs(), closing).or_else(|| {
-            self.split
-                .as_ref()?
-                .sibling(self.active_pane)
-                .map(|p| p.tab)
-        })
-    }
-
-    pub(crate) fn pane_tabs(&self) -> Vec<Tab> {
-        self.split
-            .as_ref()
-            .and_then(|tree| tree.get(self.active_pane))
-            .map_or_else(|| self.strip_tabs(), |p| p.tabs.clone())
-    }
-
-    pub(crate) fn destination(&self, tab: Tab) -> usize {
-        self.split
-            .as_ref()
-            .and_then(|tree| {
-                tree.get(self.active_pane)
-                    .filter(|p| p.tabs.contains(&tab))
-                    .or_else(|| tree.find(&|p| p.tabs.contains(&tab)))
-            })
-            .map_or(self.active_pane, |p| p.id)
-    }
-
-    pub(crate) fn shared(&self, tab: Tab) -> bool {
-        self.split.as_ref().is_some_and(|tree| {
-            tree.find(&|p| p.id != self.active_pane && p.tabs.contains(&tab))
-                .is_some()
-                && self.pane_tabs().contains(&tab)
-        })
-    }
-
-    /// A view can leave one group (move or close) or all groups (buffer retired).
-    pub(crate) fn detach(&mut self, from: Option<usize>, tab: Tab) {
-        let Some(mut tree) = self.split.take() else {
-            return;
-        };
-        tree.detach(from, tab);
-        if tree
-            .get(self.active_pane)
-            .is_some_and(|p| p.tabs.is_empty())
-            && let Some(next) = tree.sibling(self.active_pane)
-        {
-            self.active_pane = next.id;
-        }
-        match tree.prune() {
-            Some(TabSplit::Pane(p)) => {
-                let mut keys = self.strip_order();
-                keys.sort_by_key(|key| {
-                    p.tabs
-                        .iter()
-                        .position(|t| self.tab_of(key) == Some(*t))
-                        .unwrap_or(usize::MAX)
-                });
-                self.tab_order = keys;
-                self.active_pane = 0;
-            }
-            Some(tree) => {
-                if tree.get(self.active_pane).is_none()
-                    && let Some(first) = tree.find(&|_| true)
-                {
-                    self.active_pane = first.id;
-                }
-                self.split = Some(tree);
-            }
-            None => self.active_pane = 0,
-        }
+        neighbour(&self.strip_tabs(), closing)
     }
 
     /// The tab a chip opens or shows, where it has one.
@@ -3091,7 +3003,7 @@ pub(crate) enum AfterEdits {
     /// Only while the requested pane still exists when the save lands.
     FocusPane {
         pane: usize,
-        next: Tab,
+        next: PaneTab,
         hide_current: bool,
         handles: (gpui::FocusHandle, gpui::FocusHandle),
     },
@@ -3663,12 +3575,28 @@ pub(crate) enum Tab {
     Object(u64),
 }
 
-/// The layout belongs to a connection. Leaves refer to open tabs, never copies
-/// of their buffers. Moving focus leaves every divider and tab in place.
+/// Tab numbers are local to a connection. The profile ID survives reordering
+/// and identifies the owner even when the workspace focuses another pane.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PaneTab {
+    pub profile: String,
+    pub tab: Tab,
+}
+
+impl PaneTab {
+    pub fn new(profile: &Profile, tab: Tab) -> Self {
+        Self {
+            profile: profile.id.clone(),
+            tab,
+        }
+    }
+}
+
 pub(crate) struct Pane {
     pub id: usize,
-    pub tabs: Vec<Tab>,
-    pub tab: Tab,
+    pub tabs: Vec<PaneTab>,
+    pub selected: PaneTab,
+    pub bounds: Rc<std::cell::Cell<gpui::Bounds<gpui::Pixels>>>,
     pub focus: gpui::FocusHandle,
     pub _subscription: gpui::Subscription,
 }
@@ -3692,6 +3620,30 @@ impl TabSplit {
     pub fn get(&self, id: usize) -> Option<&Pane> {
         self.find(&|p| p.id == id)
     }
+    /// Follow a ray from the middle of the chosen edge. Measured
+    /// bounds include nested resizes and scrolling. At a seam the
+    /// top or left child wins a tie.
+    pub fn neighbour(
+        &self,
+        from: gpui::Bounds<gpui::Pixels>,
+        side: crate::tab_drag::Side,
+    ) -> Option<usize> {
+        use crate::tab_drag::Side;
+        let center = from.center();
+        self.find(&|pane| {
+            let to = pane.bounds.get();
+            let (gap, aim, start, end) = match side {
+                Side::Left => (from.left() - to.right(), center.y, to.top(), to.bottom()),
+                Side::Right => (to.left() - from.right(), center.y, to.top(), to.bottom()),
+                Side::Up => (from.top() - to.bottom(), center.x, to.left(), to.right()),
+                Side::Down => (to.top() - from.bottom(), center.x, to.left(), to.right()),
+            };
+            // Allow for the divider and fractional pixel rounding.
+            gap.abs() <= gpui::px(2.) && start <= aim + gpui::px(1.) && aim <= end + gpui::px(1.)
+        })
+        .map(|p| p.id)
+    }
+
     pub fn handles(
         &self,
         from: usize,
@@ -3738,26 +3690,35 @@ impl TabSplit {
             _ => c.sibling(id),
         })
     }
-    fn detach(&mut self, from: Option<usize>, tab: Tab) {
+    pub fn detach(&mut self, from: Option<usize>, remove: &impl Fn(&PaneTab) -> bool) {
         match self {
             Self::Pane(p) => {
                 if from.is_none_or(|id| id == p.id) {
-                    if p.tab == tab
-                        && let Some(next) = neighbour(&p.tabs, tab)
-                    {
-                        p.tab = next;
+                    let pos = p.tabs.iter().position(|t| t == &p.selected).unwrap_or(0);
+                    p.tabs.retain(|t| !remove(t));
+                    if remove(&p.selected) && !p.tabs.is_empty() {
+                        // Batch closes and save prompts are scoped to the owner.
+                        // Stay on it until its last local view has gone.
+                        let adjacent = pos.saturating_sub(1).min(p.tabs.len() - 1);
+                        p.selected = p
+                            .tabs
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, v)| v.profile == p.selected.profile)
+                            .min_by_key(|(i, _)| i.abs_diff(adjacent))
+                            .map_or(&p.tabs[adjacent], |(_, v)| v)
+                            .clone();
                     }
-                    p.tabs.retain(|t| *t != tab)
                 }
             }
             Self::Pair { children, .. } => {
                 for child in children.iter_mut() {
-                    child.detach(from, tab)
+                    child.detach(from, remove)
                 }
             }
         }
     }
-    fn prune(self) -> Option<Self> {
+    pub fn prune(self) -> Option<Self> {
         match self {
             Self::Pane(ref p) if p.tabs.is_empty() => None,
             Self::Pane(_) => Some(self),
@@ -4021,8 +3982,8 @@ impl FileBinding {
 /// Whether a tab holding `text` has changes its file does not. Compared
 /// against the saved text rather than set by an edit, so an undo back to it
 /// clears the mark.
-pub(crate) fn is_dirty(file: Option<&FileBinding>, text: &str) -> bool {
-    file.is_some_and(|file| file.saved.as_deref() != Some(text))
+pub(crate) fn is_dirty(file: Option<&FileBinding>, text: &(impl PartialEq<str> + ?Sized)) -> bool {
+    file.is_some_and(|file| file.saved.as_deref().is_none_or(|saved| text != saved))
 }
 
 /// When a view's edits are sent. `Classic`, the default, is how editing worked
@@ -4585,11 +4546,7 @@ const QUERY_LABEL_LIMIT: usize = 32;
 /// A statement as a switcher chip reads it: whitespace collapsed, clipped to
 /// what a chip can hold.
 pub(crate) fn query_label(statement: &str) -> String {
-    let flat = statement.split_whitespace().collect::<Vec<_>>().join(" ");
-    match flat.char_indices().nth(QUERY_LABEL_LIMIT) {
-        Some((end, _)) => format!("{}…", &flat[..end]),
-        None => flat,
-    }
+    crate::ui::clipped_line(statement, QUERY_LABEL_LIMIT)
 }
 
 /// What a finished statement leaves a queue to do.
@@ -4912,7 +4869,9 @@ impl QueryTab {
 
     /// Whether [`Self::dirty`] moved, read again off the editor.
     pub(crate) fn refresh_dirty(&mut self, cx: &App) -> bool {
-        let dirty = is_dirty(self.file.as_ref(), &self.editor.read(cx).value());
+        // The rope compares chunks directly and rejects a length mismatch
+        // without flattening the entire document on every edit.
+        let dirty = is_dirty(self.file.as_ref(), self.editor.read(cx).text());
         std::mem::replace(&mut self.dirty, dirty) != dirty
     }
 
@@ -5851,11 +5810,11 @@ pub(crate) fn write_buffer(profile: &Profile, cx: &App) -> Result<(), String> {
         .iter()
         .filter(|tab| !tab.scratch_unread)
     {
-        let sql = tab.editor.read(cx).value().to_string();
+        let sql = tab.editor.read(cx).text();
         // Never the file itself: only Save writes the user's file.
         let written = match &tab.file {
-            Some(file) if !is_dirty(Some(file), &sql) => store::delete_scratch(&profile.id, tab.id),
-            _ => store::write_scratch(&profile.id, tab.id, &sql),
+            Some(file) if !is_dirty(Some(file), sql) => store::delete_scratch(&profile.id, tab.id),
+            _ => store::write_scratch(&profile.id, tab.id, &std::borrow::Cow::from(sql)),
         };
         if let Err(message) = written {
             failure = failure.or(Some(message));
@@ -7797,6 +7756,12 @@ mod tests {
             !is_dirty(None, "anything"),
             "an untitled tab is never dirty"
         );
+        let text = gpui_component::input::Rope::from("SELECT 1");
+        assert!(!is_dirty(Some(&file), &text));
+        assert!(is_dirty(
+            Some(&file),
+            &gpui_component::input::Rope::from("SELECT 2")
+        ));
         assert!(is_dirty(Some(&file), "SELECT 12"));
         assert!(!is_dirty(Some(&file), "SELECT 1"), "an undo back clears it");
     }

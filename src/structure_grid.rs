@@ -11,6 +11,7 @@ use gpui_component::{
     highlighter::HighlightTheme,
     menu::{ContextMenuExt, PopupMenuItem},
     table::{Column, TableDelegate, TableEvent, TableState},
+    tooltip::Tooltip,
 };
 
 use crate::{
@@ -18,7 +19,7 @@ use crate::{
     db::{IndexKind, Structure, Syntax},
     icons::icon,
     theme::{layout, theme},
-    ui::{Code, code_highlights, one_line},
+    ui::{Code, choices_text, code_highlights, one_line},
 };
 
 /// One part of a relation's definition, shown alone in the Structure grid.
@@ -234,6 +235,9 @@ pub(crate) struct StructureGrid {
     section: Section,
     headers: Vec<(&'static str, f32)>,
     rows: Vec<Vec<SharedString>>,
+    /// Each column's enum values by row, for the type's tooltip: a type that
+    /// spells them out outgrows its cell, and a named one does not say them.
+    choices: Vec<Option<SharedString>>,
     widths: Vec<Pixels>,
     /// The library's own selection, kept here because it does not say whether
     /// its cell or its row is the current one: `(row, Some(col))` for a cell,
@@ -299,6 +303,12 @@ pub(crate) fn show(
         grid.section = section;
         grid.headers = section.headers(structure);
         grid.rows = section.rows(structure);
+        grid.choices = match section {
+            Section::Columns => (structure.columns.iter())
+                .map(|column| (!column.choices.is_empty()).then(|| choices_text(&column.choices)))
+                .collect(),
+            _ => Vec::new(),
+        };
         grid.widths = grid.headers.iter().map(|&(_, w)| px(w)).collect();
         grid.selected = None;
         grid.highlights.clear();
@@ -318,6 +328,7 @@ pub(crate) fn new_grid(
         section: Section::Columns,
         headers: Vec::new(),
         rows: Vec::new(),
+        choices: Vec::new(),
         widths: Vec::new(),
         selected: None,
         highlights: HashMap::new(),
@@ -460,9 +471,15 @@ impl TableDelegate for StructureGrid {
         let column_name = (self.section == Section::Columns && col_ix == 0)
             .then(|| value.clone())
             .flatten();
+        let choices = (header == "type")
+            .then(|| self.choices.get(row_ix).cloned().flatten())
+            .flatten();
         let grid = cx.entity().downgrade();
         div()
             .id(("structure-cell", row_ix * self.headers.len() + col_ix))
+            .when_some(choices, |cell, choices| {
+                cell.tooltip(move |window, cx| Tooltip::new(choices.clone()).build(window, cx))
+            })
             .relative()
             .size_full()
             .px(px(layout::SPACE_SM))

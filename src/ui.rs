@@ -1436,9 +1436,13 @@ pub(crate) fn swatch(
 /// The one action a surface exists to take, in the accent: the connection
 /// form's Connect, and the saved queries' Move to Folder…. Everywhere else the
 /// primary button is the neutral control tone (see [`Tone`]).
+///
+/// One that is not `enabled` is disabled here rather than by the caller: the
+/// fill below covers the library's disabled style, so the whole button dims.
 pub(crate) fn accent_button(
     id: impl Into<gpui::ElementId>,
     label: impl Into<SharedString>,
+    enabled: bool,
     size: Control,
     t: Theme,
     cx: &gpui::App,
@@ -1456,6 +1460,8 @@ pub(crate) fn accent_button(
         // unreadable. The caller's style is applied after the variant's, so this
         // fills it; hover and press still layer over it.
         .bg(t.accent)
+        .disabled(!enabled)
+        .when(!enabled, |button| button.opacity(DISABLED_OPACITY))
         .h(px(size.height()))
         .px(px(size.padding()))
         .when(size == Control::Standard, |standard| {
@@ -1669,7 +1675,66 @@ pub(crate) fn compact_count(rows: usize) -> String {
 /// is then laid out over several lines and centred, so the row shows whichever
 /// of them falls in the middle instead of its start.
 pub(crate) fn one_line(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+    let mut line = String::with_capacity(text.len());
+    for word in text.split_whitespace() {
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(word);
+    }
+    line
+}
+
+/// Collapse whitespace like `one_line`, stopping as soon as the label is
+/// full. A result chip can name a multi-megabyte SQL statement.
+pub(crate) fn clipped_line(text: &str, limit: usize) -> String {
+    let mut line = String::with_capacity(text.len().min(limit));
+    let mut remaining = limit;
+    let mut space = false;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            space = !line.is_empty();
+            continue;
+        }
+        if space && remaining > 0 {
+            line.push(' ');
+            remaining -= 1;
+        }
+        if remaining == 0 {
+            line.push('…');
+            break;
+        }
+        line.push(ch);
+        remaining -= 1;
+        space = false;
+    }
+    line
+}
+
+/// How many of an enum's values a tooltip lists, and how much of each: it is
+/// drawn whole, with no scrolling, and MySQL allows 65,535 of them.
+const TOOLTIP_CHOICES: usize = 20;
+const TOOLTIP_CHOICE_CHARS: usize = 60;
+
+/// An enum column's values for a tooltip, one to a line because a value can
+/// hold a comma, and the empty one as `''`, which would be a blank line.
+pub(crate) fn choices_text(choices: &[String]) -> SharedString {
+    let line = |choice: &String| {
+        if choice.is_empty() {
+            return "''".to_string();
+        }
+        let shown = match choice.char_indices().nth(TOOLTIP_CHOICE_CHARS) {
+            Some((end, _)) => format!("{}…", &choice[..end]),
+            None => choice.clone(),
+        };
+        shown.replace(['\n', '\r'], " ")
+    };
+    let mut lines: Vec<String> = choices.iter().take(TOOLTIP_CHOICES).map(line).collect();
+    let more = choices.len().saturating_sub(TOOLTIP_CHOICES);
+    if more > 0 {
+        lines.push(format!("… and {} more", group_thousands(more as u64)));
+    }
+    lines.join("\n").into()
 }
 
 /// One child per line: a single child carrying newlines is one run of text to
@@ -1744,6 +1809,23 @@ pub(crate) fn human_bytes(bytes: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn an_enums_tooltip_keeps_a_line_to_each_value_and_stops() {
+        let text = |choices: &[&str]| {
+            let choices: Vec<_> = choices.iter().map(ToString::to_string).collect();
+            choices_text(&choices)
+        };
+        assert_eq!(text(&["a, b", "", "two\nlines"]), "a, b\n''\ntwo lines");
+
+        let long = "x".repeat(TOOLTIP_CHOICE_CHARS + 1);
+        assert_eq!(text(&[&long]), format!("{}…", &long[1..]));
+
+        let listed = text(&["v"; TOOLTIP_CHOICES]);
+        assert_eq!(listed.lines().count(), TOOLTIP_CHOICES);
+        let cut = text(&["v"; TOOLTIP_CHOICES + 2]);
+        assert_eq!(cut, format!("{listed}\n… and 2 more"));
+    }
 
     #[test]
     fn code_is_highlighted_within_itself_whatever_it_holds() {
@@ -2167,6 +2249,27 @@ mod tests {
         // as something like `1500`.
         for rows in explorer::ROW_LIMITS {
             assert!(compact_count(rows).len() <= 4, "{rows} is a wide label");
+        }
+    }
+
+    #[test]
+    fn short_labels_match_a_clipped_whole_line() {
+        for text in [
+            "",
+            "   ",
+            "α  β  ",
+            "a   b",
+            "SELECT\r\n  '🍎',\t2",
+            "x\u{2003}y",
+        ] {
+            let line = one_line(text);
+            for limit in 0..=line.chars().count() + 1 {
+                let mut expected = line.chars().take(limit).collect::<String>();
+                if expected.len() < line.len() {
+                    expected.push('…');
+                }
+                assert_eq!(clipped_line(text, limit), expected);
+            }
         }
     }
 

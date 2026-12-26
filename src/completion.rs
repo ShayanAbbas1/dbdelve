@@ -668,16 +668,40 @@ impl SchemaCompletions {
         joins
     }
 
-    /// `relations` as the caret wants them written: each with an alias where
-    /// one belongs, led after `JOIN` by the ones a foreign key joins to the
-    /// relations already held, with the condition.
+    fn relation_names<'a>(
+        &'a self,
+        schema: Option<&'a str>,
+    ) -> impl Iterator<Item = CatalogName<'a>> {
+        self.catalog
+            .schemas
+            .iter()
+            .filter(move |entry| schema.is_none_or(|name| entry.name.eq_ignore_ascii_case(name)))
+            .flat_map(|entry| {
+                entry.relations.iter().map(|relation| CatalogName {
+                    label: &relation.name,
+                    schema: &entry.name,
+                    kind: relation_kind(relation.kind),
+                })
+            })
+    }
+
+    /// Only the best ordinary relations need aliases. Declared joins come
+    /// from the full catalog because they outrank even an exact name match.
     fn aliased(
         &self,
         around: &Around,
-        relations: Vec<Candidate>,
+        schema: Option<&str>,
+        qualify: bool,
+        query: &Query,
         scope: Option<&(String, String)>,
         wanted: &mut Wanted,
     ) -> Vec<Candidate> {
+        let relations = catalog_matches(
+            self.relation_names(schema),
+            qualify,
+            query,
+            &mut self.fuzzy.borrow_mut(),
+        );
         // A filter bar's scope is a relation the text never names, so there
         // is nothing an alias there could be used for.
         if !self.alias || scope.is_some() || !around.takes_alias() {
@@ -693,8 +717,9 @@ impl SchemaCompletions {
         let here = sources(&reach(&code(around.head, self.engine)));
         // A relation the statement already reaches into by name keeps it:
         // `SELECT orders.id FROM orders o` no longer has an `orders`.
+        let words = tokens(&rest);
         let alias = |relation: &str| {
-            let named = tokens(&rest).into_iter().any(|token| {
+            let named = words.iter().any(|token| {
                 token
                     .split_once('.')
                     .is_some_and(|(qualifier, _)| qualifier.eq_ignore_ascii_case(relation))
@@ -710,14 +735,13 @@ impl SchemaCompletions {
         let mut candidates = Vec::new();
         if around.takes_condition() {
             for join in self.joins(around.head, wanted) {
-                let Some(relation) = relations.iter().find(|relation| {
-                    relation.label == join.target.1
-                        && relation.detail.as_ref() == Some(&join.target.0)
+                let Some(relation) = self.relation_names(schema).find(|relation| {
+                    relation.label == join.target.1 && relation.schema == join.target.0
                 }) else {
                     continue;
                 };
-                let alias = alias(&relation.label);
-                let name = alias.as_deref().unwrap_or(&relation.label);
+                let alias = alias(relation.label);
+                let name = alias.as_deref().unwrap_or(relation.label);
                 let on = join
                     .columns
                     .iter()
@@ -727,8 +751,7 @@ impl SchemaCompletions {
                 candidates.push(Candidate {
                     alias,
                     on: Some(on),
-                    ..Candidate::new(&relation.label, relation.detail.clone(), relation.kind)
-                        .qualified(relation.qualified)
+                    ..relation.candidate(qualify)
                 });
             }
         }
@@ -737,56 +760,6 @@ impl SchemaCompletions {
             ..relation
         }));
         candidates
-    }
-
-    fn relations_in(&self, schema_name: &str) -> Vec<Candidate> {
-        self.catalog
-            .schemas
-            .iter()
-            .filter(|schema| schema.name.eq_ignore_ascii_case(schema_name))
-            .flat_map(|schema| {
-                schema.relations.iter().map(|rel| {
-                    Candidate::new(
-                        &rel.name,
-                        Some(schema.name.clone()),
-                        relation_kind(rel.kind),
-                    )
-                })
-            })
-            .collect()
-    }
-
-    fn all_relations(&self, qualify: bool) -> Vec<Candidate> {
-        self.catalog
-            .schemas
-            .iter()
-            .flat_map(|schema| {
-                schema.relations.iter().map(move |rel| Candidate {
-                    qualified: qualify,
-                    ..Candidate::new(
-                        &rel.name,
-                        Some(schema.name.clone()),
-                        relation_kind(rel.kind),
-                    )
-                })
-            })
-            .collect()
-    }
-
-    fn all_routines(&self) -> Vec<Candidate> {
-        self.catalog
-            .schemas
-            .iter()
-            .flat_map(|schema| {
-                schema.routines.iter().map(|routine| {
-                    Candidate::new(
-                        &routine.name,
-                        Some(schema.name.clone()),
-                        CompletionItemKind::FUNCTION,
-                    )
-                })
-            })
-            .collect()
     }
 
     fn schema_names(&self) -> Vec<Candidate> {
@@ -806,6 +779,7 @@ impl SchemaCompletions {
         &self,
         around: &Around,
         qualifier: Option<&str>,
+        query: &Query,
         scope: Option<&(String, String)>,
         wanted: &mut Vec<(String, String)>,
     ) -> Vec<Candidate> {
@@ -831,14 +805,14 @@ impl SchemaCompletions {
             // landed. Offering the schema's relations is the right answer when
             // the qualifier is a schema, and harmless when it is not: an
             // unknown name matches nothing.
-            return self.aliased(around, self.relations_in(qualifier), scope, wanted);
+            return self.aliased(around, Some(qualifier), false, query, scope, wanted);
         }
 
         // A qualifier `qualifier_before` cannot read, `"audit".` say, is still
         // one, and qualifying after it would write a second.
         let qualify = self.qualify && !before.ends_with('.');
         if expects_relation(before) {
-            let mut candidates = self.aliased(around, self.all_relations(qualify), scope, wanted);
+            let mut candidates = self.aliased(around, None, qualify, query, scope, wanted);
             candidates.extend(self.schema_names());
             return candidates;
         }
@@ -884,8 +858,25 @@ impl SchemaCompletions {
                 })
                 .map(|keyword| Candidate::new(*keyword, None, CompletionItemKind::KEYWORD)),
         );
-        candidates.extend(self.all_relations(qualify));
-        candidates.extend(self.all_routines());
+        let routines = self.catalog.schemas.iter().flat_map(|schema| {
+            schema.routines.iter().map(|routine| CatalogName {
+                label: &routine.name,
+                schema: &schema.name,
+                kind: CompletionItemKind::FUNCTION,
+            })
+        });
+        candidates.extend(catalog_matches(
+            self.relation_names(None),
+            qualify,
+            query,
+            &mut self.fuzzy.borrow_mut(),
+        ));
+        candidates.extend(catalog_matches(
+            routines,
+            false,
+            query,
+            &mut self.fuzzy.borrow_mut(),
+        ));
         // Last, so on a tie the user's own objects win and a dialect's long
         // list can't push them past the cap. Not after an unreadable
         // qualifier: `"o".date_trunc(` is never a call.
@@ -1096,7 +1087,12 @@ impl SchemaCompletions {
             None => Vec::new(),
             // `db.` already names the database a collection is in.
             Some(Completing::Database) => {
-                let mut candidates = self.all_relations(false);
+                let mut candidates = catalog_matches(
+                    self.relation_names(None),
+                    false,
+                    &Query::new(&text[word]),
+                    &mut self.fuzzy.borrow_mut(),
+                );
                 candidates.extend(methods(mql::DbMethod::ALL.iter().map(|m| m.name())));
                 candidates
             }
@@ -1234,11 +1230,12 @@ impl SchemaCompletions {
             tail: &sql[offset..statement.end.max(offset)],
         };
 
-        let candidates = self.candidates(&around, qualifier, scope, &mut wanted);
+        let query = Query::new(prefix);
+        let candidates = self.candidates(&around, qualifier, &query, scope, &mut wanted);
         let fuzzy = &mut self.fuzzy.borrow_mut();
         // The values lead, matched as they stand like those inside a literal.
         let mut ranked = rank(values, &Query::literal(prefix), fuzzy);
-        ranked.extend(rank(candidates, &Query::new(prefix), fuzzy));
+        ranked.extend(rank(candidates, &query, fuzzy));
         ranked.truncate(MAX_ITEMS);
         let ranked = ranked
             .into_iter()
@@ -1267,12 +1264,14 @@ impl CompletionProvider for SchemaCompletions {
         _: &mut Window,
         cx: &mut App,
     ) -> Task<Result<CompletionResponse>> {
-        // ponytail: the whole buffer is copied out of the rope on every
-        // keystroke, and parsed once more on top of the highlighter's own
-        // parse. A query buffer is a screen or two of text, so this is free at
-        // the size it runs at -- hold the tokens on the provider and invalidate
-        // them from `InputEvent::Change` if a very large buffer ever stutters.
-        let sql = text.to_string();
+        // SQL can only complete an identifier, a dot or a column's value.
+        // Anywhere else an empty response still dismisses the old menu,
+        // without flattening a large rope or scanning for SQL literals.
+        let offset = offset.min(text.len());
+        if self.engine.syntax() == Syntax::Sql && !sql_completion_possible(text, offset) {
+            return self.respond(text, Vec::new(), Vec::new(), cx);
+        }
+        let sql = std::borrow::Cow::from(text);
         let (items, wanted) = self.items_in(&sql, offset, None, context.trigger_kind);
         self.respond(text, items, wanted, cx)
     }
@@ -1447,7 +1446,8 @@ impl CompletionProvider for FilterCompletions {
         _: &mut Window,
         cx: &mut App,
     ) -> Task<Result<CompletionResponse>> {
-        let (items, wanted) = self.items(&text.to_string(), offset, context.trigger_kind);
+        let sql = std::borrow::Cow::from(text);
+        let (items, wanted) = self.items(&sql, offset, context.trigger_kind);
         self.schema.respond(text, items, wanted, cx)
     }
 }
@@ -1875,6 +1875,53 @@ fn relation_kind(kind: RelationKind) -> CompletionItemKind {
     }
 }
 
+/// Borrow names while matching. The catalog may hold tens of thousands
+/// of relations, but the popup will never use more than MAX_ITEMS of them.
+struct CatalogName<'a> {
+    label: &'a str,
+    schema: &'a str,
+    kind: CompletionItemKind,
+}
+
+impl CatalogName<'_> {
+    fn candidate(self, qualify: bool) -> Candidate {
+        Candidate::new(self.label, Some(self.schema.to_owned()), self.kind).qualified(qualify)
+    }
+}
+
+fn catalog_matches<'a>(
+    names: impl Iterator<Item = CatalogName<'a>>,
+    qualify: bool,
+    query: &Query,
+    fuzzy: &mut Fuzzy,
+) -> Vec<Candidate> {
+    if query.is_empty() {
+        return names
+            .take(MAX_ITEMS)
+            .map(|name| name.candidate(qualify))
+            .collect();
+    }
+    let mut best: Vec<(u32, CatalogName)> = Vec::new();
+    for name in names {
+        let Some(score) = fuzzy.score(query, name.label) else {
+            continue;
+        };
+        if best.len() == MAX_ITEMS {
+            if score <= best[MAX_ITEMS - 1].0 {
+                continue;
+            }
+            best.pop();
+        }
+        // Insert after equal scores to preserve catalog order. The final
+        // rank merges these with columns, keywords and declared joins.
+        let at = best.partition_point(|(other, _)| *other >= score);
+        best.insert(at, (score, name));
+    }
+    best.into_iter()
+        .map(|(_, name)| name.candidate(qualify))
+        .collect()
+}
+
 /// Score every candidate against what has been typed, best first.
 ///
 /// The same matcher the palette uses, for the same reason: a fuzzy match is
@@ -1897,6 +1944,22 @@ fn rank(candidates: Vec<Candidate>, query: &Query, fuzzy: &mut Fuzzy) -> Vec<Can
     });
     scored.truncate(MAX_ITEMS);
     scored.into_iter().map(|(_, candidate)| candidate).collect()
+}
+
+/// Whether anything can be offered at `offset`, told from the few bytes before
+/// it: a name or a dot, what a column's value follows, or a quote on the same
+/// line, inside which a value holds any character.
+fn sql_completion_possible(text: &Rope, offset: usize) -> bool {
+    let before = || (0..offset).rev().map(|at| text.byte(at));
+    before()
+        .next()
+        .is_some_and(|last| last == b'.' || is_ident_byte(last))
+        || before()
+            .find(|byte| !byte.is_ascii_whitespace())
+            .is_some_and(|last| b"=>(,".contains(&last))
+        || before()
+            .take_while(|byte| *byte != b'\n')
+            .any(|byte| byte == b'\'')
 }
 
 fn is_ident_byte(byte: u8) -> bool {
@@ -4742,6 +4805,99 @@ mod tests {
             first("SELECT * FROM orders o JOIN public.cust|"),
             "customers c ON c.id = o.customer_id"
         );
+    }
+
+    #[test]
+    fn a_join_outside_the_best_fifty_names_still_leads() {
+        let mut completions = shop();
+        let schema = &mut Arc::make_mut(&mut completions.catalog).schemas[0];
+        schema
+            .relations
+            .splice(0..0, (0..MAX_ITEMS).map(|i| relation(&format!("o{i}"))));
+        let rows = offered(&completions, "SELECT * FROM order_items oi JOIN o|");
+        assert_eq!(rows.len(), MAX_ITEMS);
+        assert_eq!(rows[0], "orders o ON o.id = oi.order_id");
+    }
+
+    #[test]
+    fn sql_fast_path_only_skips_positions_with_no_completions() {
+        let catalog = catalog();
+        for sql in [
+            "SELECT * FROM public.",
+            "SELECT a.id FROM accounts a",
+            "SELECT 'ǽ';\n-- name",
+            "SELECT $a_1, (x)",
+        ] {
+            let text = Rope::from(sql);
+            for at in 0..=text.len() {
+                if !sql_completion_possible(&text, at) {
+                    let (items, wanted) = catalog.items(sql, at);
+                    assert!(items.is_empty() && wanted.is_empty(), "{sql:?} at {at}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sql_fast_path_skips_no_place_an_enum_value_is_offered() {
+        let completions = with_choices(Engine::Postgres);
+        for sql in [
+            "SELECT * FROM accounts WHERE status =\n  'in progress' AND id = 1",
+            "SELECT * FROM accounts WHERE status <> 'draft', id",
+            "SELECT * FROM accounts WHERE status IN ('draft', 'in progress' )",
+            "SELECT * FROM accounts WHERE größe = 'x, y' ",
+            "UPDATE accounts SET status = ",
+        ] {
+            let text = Rope::from(sql);
+            let mut offered = 0;
+            for at in 0..=sql.len() {
+                let (items, wanted) =
+                    completions.items_in(sql, at, None, CompletionTriggerKind::INVOKED);
+                let some = !items.is_empty() || !wanted.is_empty();
+                offered += usize::from(some);
+                assert!(
+                    !some || sql_completion_possible(&text, at),
+                    "{sql:?} at {at}"
+                );
+            }
+            assert!(offered > 0, "{sql:?}");
+        }
+        for sql in ["SELECT id ", "SELECT id\nFROM accounts ", "SELECT 'a'\n + "] {
+            assert!(
+                !sql_completion_possible(&Rope::from(sql), sql.len()),
+                "{sql:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn shortlisting_preserves_the_full_stable_ranking() {
+        let names: Vec<_> = (0..300)
+            .map(|n| format!("audit_{n:03}"))
+            .chain(["audit", "áudit", "au"].map(String::from))
+            .collect();
+        let mut fuzzy = Fuzzy::new();
+        for prefix in ["", "a", "au", "dt1", "zz"] {
+            let catalog = || {
+                names.iter().map(|label| CatalogName {
+                    label,
+                    schema: "public",
+                    kind: CompletionItemKind::FIELD,
+                })
+            };
+            let full = rank(
+                catalog().map(|name| name.candidate(false)).collect(),
+                &Query::new(prefix),
+                &mut fuzzy,
+            );
+            let limited = catalog_matches(catalog(), false, &Query::new(prefix), &mut fuzzy);
+            assert!(
+                limited
+                    .iter()
+                    .map(|item| &item.label)
+                    .eq(full.iter().map(|item| &item.label))
+            );
+        }
     }
 
     #[test]

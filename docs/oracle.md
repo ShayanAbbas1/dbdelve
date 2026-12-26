@@ -6,7 +6,7 @@ before filling in the form.
 
 ## Connecting
 
-Pick **Oracle** in the form's Engine dropdown. Host, port (1521 when blank),
+Choose **Oracle** in New Connection and enter the host, port (1521 when blank),
 the **service name** in the Database field, username, password and TLS. A URL
 works too:
 

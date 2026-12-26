@@ -34,7 +34,7 @@ pub use tokio_postgres_rustls::MakeRustlsConnect;
 
 /// What a connection asks of TLS, in libpq's vocabulary because that is the
 /// vocabulary every connection string is written in.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SslMode {
     Disable,
     /// libpq's default, and so dbdelve's: encrypt when the server offers it, and

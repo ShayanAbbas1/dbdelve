@@ -130,22 +130,51 @@ impl Workspace {
         });
         cx.spawn_in(window, async move |workspace, cx| {
             let resolved = resolved.await;
-            let Ok((front, mut refused)) = workspace.update_in(cx, |workspace, window, cx| {
+            let Ok(target) = workspace.update_in(cx, |workspace, window, cx| {
+                // Check after resolution, before registering even the first
+                // database. Its scripts belong to this same open request.
+                if workspace.split.is_some()
+                    && workspace.would_switch_database_file(&resolved)
+                    && workspace.pane_switch_blocked(cx)
+                {
+                    return None;
+                }
                 let (database, refused) = workspace.take_database_files(resolved, window, cx);
                 let front = match database {
                     Some(index) => {
-                        workspace.activate(index, cx);
-                        workspace.profile().map(|profile| profile.id.clone())
+                        if workspace.active == Some(index) && workspace.form.is_none() {
+                            // Retry a disconnected file without clearing prompts or
+                            // resuming a parked batch on the current connection.
+                            workspace.connect_active(cx);
+                        } else {
+                            workspace.activate(index, cx);
+                        }
+                        workspace
+                            .profiles
+                            .get(index)
+                            .map(|profile| profile.id.clone())
                     }
                     None => front,
                 };
-                (front, refused)
+                Some((front, refused))
             }) else {
                 return;
             };
-            let read = read.await;
+            let scripts = match target {
+                Some((front, refused)) => Some((front, refused, read.await)),
+                None => None,
+            };
             _ = workspace.update_in(cx, |workspace, window, cx| {
-                refused.extend(workspace.open_sql_tabs(front, read, window, cx));
+                let mut refused = match scripts {
+                    Some((front, mut refused, read)) => {
+                        refused.extend(workspace.open_sql_tabs(front, read, window, cx));
+                        refused
+                    }
+                    None => vec![
+                        "Finish editing the row, then reopen the database and its scripts."
+                            .to_string(),
+                    ],
+                };
                 if !data.is_empty() {
                     refused.extend(workspace.open_data_tabs(data, window, cx));
                 }
@@ -299,6 +328,7 @@ impl Workspace {
         let profile = self.profile_mut()?;
         profile.session.queries.push(tab);
         profile.session.place_last(TabKey::File(path.clone()));
+        self.register_pane_tab(Tab::Query(id));
         self.install_completions(&profile_id, cx);
         self.activate_tab(Tab::Query(id), window, cx);
         self.remember_file(&profile_id, &path, cx);
@@ -933,7 +963,7 @@ impl Workspace {
         let Some(tab) = profile.session.query_tab(id) else {
             return Err(gone());
         };
-        let text = tab.editor.read(cx).value().to_string();
+        let text = tab.editor.read(cx).text().to_string();
         let bom = tab.file.as_ref().is_some_and(|file| file.bom);
         let scratch_unread = tab.scratch_unread;
         let from = match &tab.file {
@@ -1031,6 +1061,10 @@ impl Workspace {
             matches!(&profile.config, ConnectionConfig::DuckDb { path, .. } if path == DUCKDB_IN_MEMORY)
         }) {
             Some(index) => index,
+            None if self.split.is_some() && self.pane_switch_blocked(cx) => {
+                refused.push("Finish editing the row, then reopen the data files.".into());
+                return refused;
+            }
             None => self.create_profile(
                 "Files".to_string(),
                 ConnectionConfig::duckdb(DUCKDB_IN_MEMORY.to_string(), 0),
@@ -1045,6 +1079,10 @@ impl Workspace {
         // file ever opened is index 0, in front behind the New connection
         // form, which would cover the tabs this opens.
         self.activate(index, cx);
+        if self.active != Some(index) {
+            refused.push("Could not switch to the Files connection.".into());
+            return refused;
+        }
         let Some(profile_id) = self.profile().map(|profile| profile.id.clone()) else {
             return refused;
         };

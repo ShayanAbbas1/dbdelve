@@ -138,8 +138,8 @@ impl Workspace {
         let Some(index) = self.profiles.iter().position(|found| found.id == profile) else {
             return;
         };
-        if self.active != Some(index) {
-            self.activate(index, cx);
+        if !self.ensure_front(index, cx) {
+            return;
         }
         let found = &self.profiles[index];
         if found.active_database().as_deref() == Some(database.as_str()) {
@@ -326,6 +326,7 @@ impl Workspace {
         // comes through here too, one object at a time and in its stored
         // order, so its objects still follow its queries.
         profile.session.place_last(TabKey::Object(id));
+        self.register_pane_tab(Tab::Object(id));
         Some(id)
     }
 
@@ -1145,10 +1146,15 @@ impl Workspace {
         let Some(index) = self.profiles.iter().position(|found| found.id == id) else {
             return false;
         };
+        self.ensure_front(index, cx)
+    }
+
+    /// A refused Row edit must also stop the command that requested the switch.
+    pub(super) fn ensure_front(&mut self, index: usize, cx: &mut Context<Self>) -> bool {
         if self.active != Some(index) {
             self.activate(index, cx);
         }
-        true
+        self.active == Some(index)
     }
 
     /// `database` as an object's own database says it: `None` for the
@@ -1769,9 +1775,16 @@ impl Workspace {
                         return;
                     };
                     let mut waited = false;
+                    // The grid of a structure not known until now: nothing it
+                    // shows was fitted to what this one marks.
+                    let mut unmarked = None;
                     match &mut tab.body {
-                        ObjectBody::Relation { structure, .. } => {
+                        ObjectBody::Relation {
+                            structure, results, ..
+                        } => {
                             waited = matches!(structure, StructureState::Loading);
+                            unmarked = (!matches!(structure, StructureState::Loaded(_)))
+                                .then(|| results.clone());
                             *structure = loaded(result);
                         }
                         ObjectBody::Structure {
@@ -1789,8 +1802,14 @@ impl Workspace {
                     }
                     let pages_by_key = profile.config.engine().pages_by_key();
                     cx.notify();
-                    // Both act on the profile in front, whose tab ids count
-                    // from zero like every other's: after a switch they would
+                    // The rows and the structure are two requests and either can
+                    // land last, so both sides mark.
+                    workspace.mark_columns(&profile_id, generation, id, cx);
+                    if let Some(results) = unmarked {
+                        results.update(cx, |table, _| table.delegate_mut().refit_enums());
+                    }
+                    // The rest acts on the profile in front, whose tab ids count
+                    // from zero like every other's: after a switch it would
                     // reach another connection's tab of the same id. The page
                     // held back is still `Idle`, which a visit to the tab runs.
                     let in_front = workspace.profile().is_some_and(|profile| {
@@ -1799,9 +1818,6 @@ impl Workspace {
                     if !in_front {
                         return;
                     }
-                    // The rows and the structure are two requests and either can
-                    // land last, so both sides mark.
-                    workspace.mark_columns(id, cx);
                     // The page `requery_relation` held back for this key.
                     if waited && pages_by_key && !workspace.has_unapplied_edits(Tab::Object(id), cx)
                     {
@@ -1892,12 +1908,20 @@ impl Workspace {
     ///
     /// Called from both the structure's arrival and the rows', because they are
     /// two requests and either can land last. A completed run replaces the whole
-    /// delegate, so the marks are not meant to survive a re-query.
-    pub(crate) fn mark_columns(&mut self, id: u64, cx: &mut Context<Self>) {
-        let engine = self.engine();
-        let Some(profile) = self.profile() else {
+    /// delegate, so the marks are not meant to survive a re-query. Either can
+    /// also land with another connection in front, so the tab is looked up on
+    /// the one that asked: nothing marks it on the way back.
+    pub(crate) fn mark_columns(
+        &mut self,
+        profile_id: &str,
+        generation: u64,
+        id: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(profile) = self.issued_to(profile_id, generation) else {
             return;
         };
+        let engine = profile.config.engine();
         let Some(tab) = profile.session.objects.iter().find(|tab| tab.id == id) else {
             return;
         };
@@ -1907,7 +1931,7 @@ impl Workspace {
         else {
             return;
         };
-        let takes_imports = tab.takes_imports(self.target());
+        let takes_imports = tab.takes_imports(profile.config.target());
         results.update(cx, |table, _| {
             table.delegate_mut().mark_takes_imports(takes_imports)
         });
@@ -1944,6 +1968,7 @@ impl Workspace {
             grid.mark_columns(&not_nullable, &has_default);
             grid.mark_generated(&generated);
             grid.mark_choices(&choices);
+            grid.mark_enums(&structure.columns);
             cx.notify();
         });
     }
@@ -3251,41 +3276,68 @@ impl Workspace {
         let Some(profile) = self.profile() else {
             return;
         };
-        self.switch_tab(profile.session.destination(tab), tab, false, window, cx);
+        let view = crate::session::PaneTab::new(profile, tab);
+        self.switch_view(self.destination(&view), view, false, window, cx);
     }
 
-    pub(crate) fn switch_tab(
+    pub(super) fn switch_view(
         &mut self,
         pane: usize,
-        tab: Tab,
+        view: crate::session::PaneTab,
         hide_current: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let tab = view.tab;
+        let Some(index) = self.profiles.iter().position(|p| p.id == view.profile) else {
+            return;
+        };
+        let session = &self.profiles[index].session;
+        let open = session.is_open(tab);
+        // A connection whose last tab was closed can still be chosen in
+        // the picker. Its empty surface takes focus without reviving a tab.
+        let empty_surface = !open
+            && session.active == tab
+            && session.queries.is_empty()
+            && session.objects.is_empty()
+            && self
+                .split
+                .as_ref()
+                .and_then(|t| t.get(pane))
+                .is_some_and(|p| p.selected == view);
+        if !open && !empty_surface {
+            return;
+        }
+        // The row inspector is shared. Stage while the outgoing grid
+        // still owns it, including text that has never received a blur.
+        let changing_view = self.active != Some(index)
+            || self.active_pane != pane
+            || self.profiles[index].session.active != tab;
+        if self.split.is_some() && changing_view && self.stage_row_inputs(cx).1 {
+            self.refocus_front();
+            return;
+        }
         // Before anything is written: a Row view's edited row is saved and the
         // tab comes forward once it has landed (`AfterEdits::Activate`). A
         // Draft view is not asked, its draft stays with its tab. A tab just
         // closed holds no edits and mode, so `front_after_close` passes.
         // A Row save can finish after the requested pane has closed.
-        let Some(profile) = self
-            .profile()
-            .filter(|profile| profile.session.is_open(tab))
-        else {
+        let Some(profile) = self.profile() else {
             return;
         };
         let front = profile.session.active;
-        let current = profile.session.active_pane;
-        if profile
-            .session
+        let current = self.active_pane;
+        if self
             .split
             .as_ref()
             .is_some_and(|tree| tree.get(pane).is_none())
         {
             return;
         }
-        if (front != tab || pane != current) && profile.session.edit_mode(front) == EditMode::Row {
-            let then = if let Some(handles) = profile
-                .session
+        if (front != tab || pane != current || self.active != Some(index))
+            && profile.session.edit_mode(front) == EditMode::Row
+        {
+            let then = if let Some(handles) = self
                 .split
                 .as_ref()
                 .and_then(|tree| tree.handles(current, pane))
@@ -3293,7 +3345,7 @@ impl Workspace {
                 AfterEdits::FocusPane {
                     pane,
                     handles,
-                    next: tab,
+                    next: view.clone(),
                     hide_current,
                 }
             } else {
@@ -3303,26 +3355,27 @@ impl Workspace {
                 return;
             }
         }
-        if let Some(profile) = self.profile_mut() {
-            let session = &mut profile.session;
-            let merging = if hide_current {
-                session.pane_tabs()
-            } else {
-                Vec::new()
-            };
-            if let Some(group) = session.split.as_mut().and_then(|tree| tree.group_mut(pane)) {
-                session.active_pane = pane;
-                for t in merging.iter().copied().chain([tab]) {
-                    if !group.tabs.contains(&t) {
-                        group.tabs.push(t)
-                    }
+        let merging = if hide_current {
+            self.pane().map(|p| p.tabs.clone()).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if let Some(group) = self.split.as_mut().and_then(|tree| tree.group_mut(pane)) {
+            self.active_pane = pane;
+            for t in merging.into_iter().chain(open.then(|| view.clone())) {
+                if !group.tabs.contains(&t) {
+                    group.tabs.push(t)
                 }
-                group.tab = tab;
             }
-            for t in merging {
-                session.detach(Some(current), t)
-            }
-            profile.session.active = tab;
+            group.selected = view;
+        }
+        if hide_current {
+            self.detach_views(Some(current), |_| true);
+        }
+        self.profiles[index].session.active = tab;
+        if self.active != Some(index) {
+            self.activate_profile(index, false, cx);
+        } else if let Some(profile) = self.profile_mut() {
             profile.session.clear_prompts();
             profile.session.editor_needs_focus = true;
         }
@@ -3397,9 +3450,7 @@ impl Workspace {
                 let _ = store::remove_grid(&profile_id, &key);
             }
         }
-        if let Some(fallback) = in_front {
-            self.front_after_close(fallback, window, cx);
-        }
+        self.retire_tab(Tab::Object(id), in_front, window, cx);
         self.remember_profiles(cx);
         cx.notify();
     }

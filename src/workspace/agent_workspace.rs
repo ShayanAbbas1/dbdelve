@@ -566,7 +566,7 @@ impl Workspace {
                 "No open query tab with that tab_id exists on this connection.".to_string(),
             ));
         };
-        let full_sql = tab.editor.read(cx).value().to_string();
+        let full_sql = tab.editor.read(cx).text().to_string();
         let total_chars = full_sql.chars().count();
         // Reserve generous room for JSON escaping and metadata fields inside
         // RESULT_BUDGET.
@@ -633,8 +633,11 @@ impl Workspace {
             };
         }
         let binding = Binding::for_target(target, database, schema);
-        if self.active != Some(index) {
-            self.activate(index, cx);
+        if !self.ensure_front(index, cx) {
+            return Reply {
+                status: Status::Failed,
+                text: "Could not switch to the requested connection.".to_string(),
+            };
         }
         let Some(expected_id) = self.profile().map(|p| p.session.next_query_id) else {
             return Reply {
@@ -719,8 +722,11 @@ impl Workspace {
                 ),
             };
         }
-        if self.active != Some(index) {
-            self.activate(index, cx);
+        if !self.ensure_front(index, cx) {
+            return Reply {
+                status: Status::Failed,
+                text: "Could not switch to the requested connection.".to_string(),
+            };
         }
         let database = self.elsewhere(asked_database);
         let kind = self
@@ -815,8 +821,11 @@ impl Workspace {
             .map(str::trim)
             .filter(|t| !t.is_empty())
             .map(str::to_string);
-        if self.active != Some(index) {
-            self.activate(index, cx);
+        if !self.ensure_front(index, cx) {
+            return Reply {
+                status: Status::Failed,
+                text: "Could not switch to the requested connection.".to_string(),
+            };
         }
         let database = self.elsewhere(asked_database);
         self.open_diagram(

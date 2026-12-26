@@ -14,6 +14,7 @@ use crate::db::{
 pub(crate) use secrets::Pending;
 use secrets::{Secret, SystemKeychain};
 
+pub(crate) mod driver_migrations;
 pub(crate) mod secrets;
 pub(crate) mod stable_import;
 pub(crate) mod window;
@@ -913,6 +914,8 @@ pub struct StoredSettings {
     pub opacity: Option<f32>,
     #[serde(default)]
     pub check_for_updates: Option<bool>,
+    #[serde(default)]
+    pub driver_setup_dismissed: Option<bool>,
     #[serde(default)]
     pub color_titlebar: Option<bool>,
     #[serde(default)]
@@ -2520,9 +2523,17 @@ pub fn write_grid(profile_id: &str, key: &str, grid: &StoredGrid) -> Result<(), 
     } else {
         grid
     };
-    let text = serde_json::to_string(grid)
-        .map_err(|error| format!("Could not encode the grid: {error}"))?;
-    write_file(&path, &text)
+    // Even a capped snapshot can hold large cells. Stream to the staging
+    // file so the grid and its entire JSON encoding never coexist in RAM.
+    write_file_with(
+        &path,
+        |file| {
+            let mut out = io::BufWriter::with_capacity(64 * 1024, file);
+            serde_json::to_writer(&mut out, grid)?;
+            out.flush()
+        },
+        |from, to| fs::rename(from, to),
+    )
 }
 
 /// Every grid snapshot a profile cached, on its way out with the profile.
@@ -2969,12 +2980,16 @@ pub(crate) fn read_file(path: &Path) -> Result<Option<String>, String> {
 }
 
 pub(crate) fn write_file(path: &Path, contents: &str) -> Result<(), String> {
-    write_file_with(path, contents, |from, to| fs::rename(from, to))
+    write_file_with(
+        path,
+        |file| file.write_all(contents.as_bytes()),
+        |from, to| fs::rename(from, to),
+    )
 }
 
 fn write_file_with(
     path: &Path,
-    contents: &str,
+    write: impl FnOnce(&mut fs::File) -> io::Result<()>,
     install: impl FnOnce(&Path, &Path) -> io::Result<()>,
 ) -> Result<(), String> {
     if let Some(parent) = path.parent() {
@@ -3000,8 +3015,7 @@ fn write_file_with(
     let mut file = options
         .open(&temporary)
         .map_err(|error| format!("Could not create {}: {error}", temporary.display()))?;
-    let written = file
-        .write_all(contents.as_bytes())
+    let written = write(&mut file)
         .map_err(|error| format!("Could not write {}: {error}", temporary.display()))
         .and_then(|()| secure(&temporary))
         .and_then(|()| {
@@ -4479,6 +4493,8 @@ user = ""
         #[cfg(target_os = "windows")]
         let previous_appdata = std::env::var_os("APPDATA");
         #[cfg(target_os = "windows")]
+        let previous_local_appdata = std::env::var_os("LOCALAPPDATA");
+        #[cfg(target_os = "windows")]
         let previous_profile = std::env::var_os("USERPROFILE");
         // SAFETY: the lock above is what makes this the only thread reading or
         // writing the environment for as long as `body` runs.
@@ -4489,6 +4505,8 @@ user = ""
             {
                 std::env::set_var("USERPROFILE", &home);
                 std::env::set_var("APPDATA", home.join("AppData").join("Roaming"));
+                // Native drivers live outside the roaming profile.
+                std::env::set_var("LOCALAPPDATA", home.join("AppData").join("Local"));
             }
         }
         let outcome = body();
@@ -4505,6 +4523,10 @@ user = ""
                 match previous_appdata {
                     Some(value) => std::env::set_var("APPDATA", value),
                     None => std::env::remove_var("APPDATA"),
+                }
+                match previous_local_appdata {
+                    Some(value) => std::env::set_var("LOCALAPPDATA", value),
+                    None => std::env::remove_var("LOCALAPPDATA"),
                 }
                 match previous_profile {
                     Some(value) => std::env::set_var("USERPROFILE", value),
@@ -6780,6 +6802,7 @@ open_objects = []
                 preview_rows: Some(500),
                 opacity: Some(0.8),
                 check_for_updates: Some(false),
+                driver_setup_dismissed: Some(true),
                 color_titlebar: Some(false),
                 client_sort: Some(true),
                 qualify_completions: Some(true),
@@ -7735,6 +7758,25 @@ open_objects = []
     }
 
     #[test]
+    fn a_failed_stream_keeps_the_previous_file() {
+        with_home(|| {
+            let path = query_path("dev", "daily").unwrap();
+            write_file(&path, "SELECT 1").unwrap();
+            let result = write_file_with(
+                &path,
+                |file| {
+                    file.write_all(b"partial")?;
+                    Err(io::Error::other("out of space"))
+                },
+                |from, to| fs::rename(from, to),
+            );
+            assert!(result.is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), "SELECT 1");
+            assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+        });
+    }
+
+    #[test]
     fn racing_new_query_writes_install_only_one_complete_buffer() {
         with_home(|| {
             let path = query_path("dev", "daily").unwrap();
@@ -7746,10 +7788,14 @@ open_objects = []
                         let path = &path;
                         let ready = &ready;
                         scope.spawn(move || {
-                            let result = write_file_with(path, sql, |from, to| {
-                                ready.wait();
-                                rename_no_replace(from, to)
-                            });
+                            let result = write_file_with(
+                                path,
+                                |file| file.write_all(sql.as_bytes()),
+                                |from, to| {
+                                    ready.wait();
+                                    rename_no_replace(from, to)
+                                },
+                            );
                             (sql, result)
                         })
                     })

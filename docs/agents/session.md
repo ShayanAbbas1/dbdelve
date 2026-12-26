@@ -251,20 +251,26 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   chip's icon in its ink, and the rail under the front chip in that ink
   instead of the accent (legibility: `a_tab_rail_reads_in_every_theme`). No
   chip has a fill but the one being dragged, so a tab never reads as one more
-  of the pill toggles under the strip. Only the front connection's chips
-  drag, because the strip's bounds and glide are keyed by `TabKey`, which is
-  per connection (`ponytail:` in `render_tab_strip`: key them by connection and
-  tab to lift it); another connection's chip is reordered after a click.
+  of the pill toggles under the strip. In the flat strip, horizontal reordering uses
+  connection-local keys and is limited to the front connection. Any chip
+  can be dragged to an edge because `DragTab` carries its owner.
 - **Split the active pane** with the split button beside New Query or
   Cmd/Ctrl+K followed by an arrow. Each leaf of `TabSplit` owns a tab
-  order, selection and focus handle. `Session.active_pane` identifies the
-  group and `Session.active` identifies its selected tab. Splitting a
+  order, selection and focus handle. `Workspace.active_pane` identifies
+  the group. Each `PaneTab` pairs a profile ID with a connection-local
+  tab. Focus sets the front profile and its `Session.active` for the
+  title bar, sidebar and commands without resuming a parked SQL batch.
+  Choosing a connection brings its unplaced tabs into the focused group. Splitting a
   scratch query copies its SQL, binding and row limit into a fresh query.
   File and object views share a tab, so only the final close retires it.
-  Cycling, reordering and Close Others operate on `pane_tabs()`. The
+  Cycling and reordering use the full group. Close Others only affects
+  the same connection within that group (`pane_tabs`). The
   connection still persists one flat list of documents.
   Drag a tab to an edge to move it into a new group, or to the centre or
   strip to join a group. `tab_drag::landing` drives both preview and drop.
+  Cmd/Ctrl+K then Shift+Arrow focuses the pane across the middle of
+  that edge using the measured layout. Each direction is rebindable.
+  A conflicting saved shortcut or prefix leaves that default unbound.
   Hide Pane moves its tabs into a neighbour. Exit split screen restores
   the connection strip.
 - **The titlebar's All connections button opens the palette on Connections**
@@ -1454,6 +1460,9 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   and is parsed again on restore: a typed `EXPLAIN`'s are the snapshot's own
   rows, the Explain command's are kept beside the grid's, which still hold the
   last real run. Whether the pane was showing it comes back too.
+  `store::write_grid` streams JSON to a buffered staging file. The row cap
+  does not bound the size of a single cell. Flush before installing the file
+  so a failed write leaves the previous snapshot intact.
 - **A diagram tab comes back as it was left, and its arrangement lives
   beside `profiles.toml`.** The tab is a `StoredObject` with `diagram = true`
   and a `diagram_view` table (view, centre, Keys only, zoom and pan); the cards
@@ -1679,6 +1688,14 @@ The query editor also offers common table definition words and column types.
 These suggestions stay out of raw filters and the lexer's list of keywords,
 since a name like `text` can still refer to a relation or alias.
 
+`catalog_matches` scores borrowed names and materializes at most `MAX_ITEMS`
+per group, preserving catalog order on ties. Declared joins still look at the
+full catalog because they can outrank every ordinary suggestion. The final
+ranking merges the groups with columns, keywords and joins. Where the bytes
+before the caret rule out a name and a column's value
+(`sql_completion_possible`), the provider clears the menu without copying the
+editor buffer.
+
 The built-ins are data, one table per dialect under `src/db/builtins/` read
 through `Engine::builtins`, offered wherever keywords are and never where a
 relation belongs; a keyword spelled like one is offered once, as the built-in,
@@ -1752,9 +1769,10 @@ them:
   one that has it, and two that have it may not hold the same values; each of
   those offers nothing. So does a name without its schema where the table meant
   may not be shown: the table filter hides one so called, or the bar is on
-  another database, whose tables the catalog does not list. `sources` skips a comma's second relation, a subquery and
-  a quoted name with a space, which is harmless when it only costs a column and
-  not here, so `spelled_out` puts something in the place of each first.
+  another database, whose tables the catalog does not list. `sources` skips a
+  comma's second relation, a subquery and a quoted name with a space, which is
+  harmless when it only costs a column and not here, so `spelled_out` puts
+  something in the place of each first.
 - **Literals and comments are read by the engine's rules** (`literal_end`,
   `enclosing`, `code`): its backslash, `"…"` where that is a string, and `#`
   where that opens a comment, with a quoted name read whole. Or on MySQL a
@@ -1971,6 +1989,39 @@ comes within five seconds it runs alone, as before. macOS needs none of it:
 AppKit keeps one app per bundle and sends a running one the files.
 `launch::Opener` takes both and holds anything that comes before the window
 exists.
+
+## Optional native drivers
+
+An optional native driver keeps its original engine and profile format.
+`Target::driver_id` only names a download when this build needs it. A plugin
+speaking that dialect still uses its own executable. A missing native driver
+never puts a profile into the unavailable-profile fallback. It stays editable
+and idle, and `begin_connect` stops before reading secrets or opening tunnels.
+The connection form also gates Test and submitting a new connection while an
+installation is missing. Saving an existing profile remains possible.
+
+The in-app updater prepares installed drivers for the new app release.
+After an external upgrade the workspace checks the installed inventory
+against the running release at launch, even for drivers without saved
+profiles. Only working installations participate in this background pass.
+It never opens a connection. A missing or damaged installation is handled
+by saved-profile migration or explicit repair.
+
+On first launch with an extracted engine, capture only its previously
+saved native profiles before environment or file opens. The per-variant
+`driver-migrations.json` records the original profile IDs while setup is
+pending. It also records completed and deliberately removed engines.
+The profile lock protects that small read-modify-write. Downloads run in
+the background under a separate lock. A failed download can retry on the
+next launch for those same profiles. New profiles and imports do not
+become background download requests.
+
+The setup prompt groups missing drivers. Dismissing it is stored as
+`driver_setup_dismissed`. The active profile can still install its own
+driver. Only an explicit Install and connect or the original startup
+connection blocked on migration may resume after setup. Check the profile
+identity, generation and target again at completion. Installing in Settings
+or the connection form alone never starts a session.
 
 ## The connection form
 

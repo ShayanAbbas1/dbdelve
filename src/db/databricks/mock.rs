@@ -55,7 +55,7 @@ impl Drop for Warehouse {
     }
 }
 
-pub(super) fn port(config: &DatabricksConfig) -> Option<u16> {
+pub(in crate::db) fn port(config: &DatabricksConfig) -> Option<u16> {
     if config.token != "synthetic-token" {
         return None;
     }

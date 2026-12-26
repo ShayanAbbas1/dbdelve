@@ -13,7 +13,7 @@ use gpui::SharedString;
 
 use super::{DbError, Engine, QueryResult, nullable_cell, required_cell, unexpected_catalog_value};
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SchemaGraph {
     /// The schemas read, in the order they were asked for, each once
     /// ([`super::Connection::schema_graph_with`] drops a repeat).
@@ -27,7 +27,7 @@ pub struct SchemaGraph {
     pub keys: Vec<GraphKey>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct GraphTable {
     pub schema: SharedString,
     pub name: SharedString,
@@ -37,7 +37,7 @@ pub struct GraphTable {
     pub(crate) composite_unique_keys: Vec<Vec<u32>>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct GraphColumn {
     pub name: SharedString,
     /// An index into [`SchemaGraph::types`].
@@ -54,7 +54,7 @@ pub struct GraphColumn {
 }
 
 /// One foreign key constraint.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct GraphKey {
     pub name: SharedString,
     /// An index into [`SchemaGraph::tables`].
@@ -67,7 +67,7 @@ pub struct GraphKey {
     pub(crate) child_unique: Option<bool>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum KeyTarget {
     /// A table of this graph, in any schema it read. `columns` index into its
     /// columns and pair with [`GraphKey::columns`] by position.
