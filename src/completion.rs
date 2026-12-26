@@ -551,6 +551,15 @@ impl SchemaCompletions {
         None
     }
 
+    /// Whether the catalog's filter hides a relation called `name`.
+    fn hides(&self, name: &str) -> bool {
+        self.catalog
+            .hidden_relations
+            .values()
+            .flatten()
+            .any(|(hidden, _)| hidden.eq_ignore_ascii_case(name))
+    }
+
     /// The catalog's own listing of a relation a foreign key names. A key
     /// that names no schema finds its relation when only one has that name.
     fn listed(&self, schema: &str, relation: &str) -> Option<(String, String)> {
@@ -998,7 +1007,12 @@ impl SchemaCompletions {
                         .or(self.catalog.database.as_ref())
                         .is_none_or(|own| !own.eq_ignore_ascii_case(database))
                 });
-                let keys = match is_cte || elsewhere {
+                // Without its schema a name may be a table the catalog does not
+                // show: one its filter hides, or one only the other database
+                // has.
+                let unseen = source.schema.is_none()
+                    && (self.other.is_some() || self.hides(&source.relation));
+                let keys = match is_cte || elsewhere || unseen {
                     true => Vec::new(),
                     false => self.named(source),
                 };
@@ -2827,7 +2841,7 @@ fn sources(statement: &str) -> Vec<Source> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::{Engine, Relation, Routine, RoutineKind, Schema};
+    use crate::db::{Engine, Relation, RelationKind, Routine, RoutineKind, Schema};
 
     /// A provider whose cache already holds every relation's columns, as it
     /// would once the statement had named them and the fetches had landed.
@@ -3514,6 +3528,31 @@ mod tests {
             let sql = format!("SELECT accounts.status = | FROM accounts {behind}");
             let wanted = ["'draft'", "'in progress'"];
             assert_eq!(values_on(engine, &sql), wanted, "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_name_that_may_be_a_table_not_shown_offers_no_enum_values() {
+        let shown = with_choices(Engine::Postgres);
+        let other = shown.over("other", shown.columns.clone());
+        let mut hiding = with_choices(Engine::Postgres);
+        let mut catalog = (*hiding.catalog).clone();
+        catalog.hidden_relations.insert(
+            "audit".to_string(),
+            vec![("Accounts".to_string(), RelationKind::Table)],
+        );
+        hiding.catalog = Arc::new(catalog);
+        for (completions, relation, wanted) in [
+            (&shown, "accounts", true),
+            (&other, "accounts", false),
+            (&other, "public.accounts", true),
+            (&hiding, "accounts", false),
+            (&hiding, "public.accounts", true),
+        ] {
+            let sql = format!("SELECT * FROM {relation} WHERE status = ");
+            let (items, _) = completions.items(&sql, sql.len());
+            let offered = items.iter().any(|item| item.1.label == "'draft'");
+            assert_eq!(offered, wanted, "{sql}");
         }
     }
 

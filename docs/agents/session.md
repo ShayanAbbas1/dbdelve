@@ -1750,7 +1750,9 @@ them:
   relation. A relation not in the catalog, one written with a database that is
   not the columns' own, a CTE or one whose columns have not landed may be the
   one that has it, and two that have it may not hold the same values; each of
-  those offers nothing. `sources` skips a comma's second relation, a subquery and
+  those offers nothing. So does a name without its schema where the table meant
+  may not be shown: the table filter hides one so called, or the bar is on
+  another database, whose tables the catalog does not list. `sources` skips a comma's second relation, a subquery and
   a quoted name with a space, which is harmless when it only costs a column and
   not here, so `spelled_out` puts something in the place of each first.
 - **Literals and comments are read by the engine's rules** (`literal_end`,
