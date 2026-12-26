@@ -1435,7 +1435,7 @@ fn plan_detail(
 
 /// A statement on one line, for the header strip that says what was explained.
 fn one_line(sql: &str) -> String {
-    clip_label(&crate::ui::one_line(sql))
+    crate::ui::clipped_line(sql, PLAN_LABEL_LIMIT)
 }
 
 /// A count the server reported as a fraction, because it averaged it over the

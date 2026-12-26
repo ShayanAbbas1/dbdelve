@@ -5,7 +5,10 @@
 
 use std::ops::Range;
 
-use gpui_component::table::TableState;
+use gpui_component::{
+    input::{Rope, RopeExt},
+    table::TableState,
+};
 
 use crate::db::{
     ApplyOutcome, ApplyStage, Drift, Feed, Fetch, QueryResult, Row, StepKind, Stopped,
@@ -497,7 +500,7 @@ impl Workspace {
         // server untouched.
         let (text, selection) = {
             let editor = editor.read(cx);
-            (editor.value().to_string(), editor.selected_range())
+            (editor.text().to_string(), editor.selected_range())
         };
         if !selection.is_empty() {
             let engine = self.engine();
@@ -1585,7 +1588,7 @@ impl Workspace {
             return;
         };
         let (id, editor) = (tab.id, tab.editor.clone());
-        let text = editor.read(cx).value().to_string();
+        let text = editor.read(cx).text().to_string();
         let appended = appended_statement(self.engine(), &text, &sql);
         let line = appended.lines().count().saturating_sub(sql.lines().count()) as u32;
         editor.update(cx, |editor, cx| {
@@ -4383,7 +4386,7 @@ impl Workspace {
         let (text, selection, cursor) = {
             let editor = editor.read(cx);
             (
-                editor.value().to_string(),
+                editor.text().to_string(),
                 editor.selected_range(),
                 editor.cursor(),
             )
@@ -4560,7 +4563,7 @@ pub(crate) fn rewrite(
     window: &mut Window,
     cx: &mut Context<EditorState>,
 ) {
-    let old = editor.value().to_string();
+    let old = editor.text().to_string();
     let (changed, with) = changed_span(&old, text);
     if changed.is_empty() && with.is_empty() {
         return;
@@ -4700,9 +4703,6 @@ fn position_at(text: &str, offset: usize) -> Position {
 /// Where a query tab's error points in its buffer: the position to name and
 /// the span to select. `None` unless the buffer still holds the statement that
 /// failed, where it stood when it ran.
-///
-/// ponytail: copies the buffer on every render an error is on screen. Compare
-/// against the rope in place if a buffer ever gets big enough to feel it.
 pub(crate) fn error_in_buffer(tab: &QueryTab, cx: &App) -> Option<(Position, Range<usize>)> {
     let QueryState::Failed(DbError {
         position: Some(position),
@@ -4712,19 +4712,21 @@ pub(crate) fn error_in_buffer(tab: &QueryTab, cx: &App) -> Option<(Position, Ran
         return None;
     };
     let (start, sql) = tab.ran_from.as_ref()?;
-    error_span(&tab.editor.read(cx).value(), *start, sql, *position)
+    error_span(tab.editor.read(cx).text(), *start, sql, *position)
 }
 
 /// `position` is a byte offset into `sql`, which ran from `start` in `buffer`.
 /// The span is the word there, or the one character when it is not in a word,
 /// and empty on whitespace or at the end of the statement.
 fn error_span(
-    buffer: &str,
+    buffer: &Rope,
     start: usize,
     sql: &str,
     position: usize,
 ) -> Option<(Position, Range<usize>)> {
-    if !buffer.get(start..)?.starts_with(sql) {
+    // Ropey checks character boundaries before bounds, even in try_slice.
+    let end = start.checked_add(sql.len())?;
+    if end > buffer.len() || buffer.try_slice(start..end).ok()? != sql {
         return None;
     }
     let rest = sql.get(position..)?;
@@ -4737,8 +4739,11 @@ fn error_span(
         Some(c) if !c.is_whitespace() => position..position + c.len_utf8(),
         _ => position..position,
     };
+    let offset = start + position;
+    let point = buffer.offset_to_point(offset);
+    let column = buffer.slice(offset - point.column..offset).len_chars();
     Some((
-        position_at(buffer, start + position),
+        Position::new(point.row as u32, column as u32),
         start + token.start..start + token.end,
     ))
 }
@@ -6005,36 +6010,48 @@ mod tests {
         let sql = "SELECT 'éé', nme FROM t";
         // Postgres says character 14; `postgres::query_error` hands it over as
         // byte 15, which is past the two two-byte characters.
-        let (at, span) = error_span(buffer, 10, sql, 15).unwrap();
+        let (at, span) = error_span(&Rope::from(buffer), 10, sql, 15).unwrap();
         assert_eq!(at, Position::new(1, 13));
         assert_eq!(&buffer[span], "nme");
         // Inside the word, it is still the whole word.
-        let (_, span) = error_span(buffer, 10, sql, 16).unwrap();
+        let (_, span) = error_span(&Rope::from(buffer), 10, sql, 16).unwrap();
         assert_eq!(&buffer[span], "nme");
+    }
+
+    #[test]
+    fn an_error_in_a_large_buffer_keeps_character_columns() {
+        let head = "SELECT 1;\r\n".repeat(2000);
+        let sql = "SELECT '😀', bad";
+        let text = Rope::from(format!("{head}{sql}").as_str());
+        let offset = sql.find("bad").unwrap();
+        let (at, span) = error_span(&text, head.len(), sql, offset).unwrap();
+        assert_eq!(at, Position::new(2000, 12));
+        assert_eq!(text.slice(span), "bad");
+        assert!(error_span(&text, usize::MAX, sql, 0).is_none());
     }
 
     #[test]
     fn an_error_off_a_word_selects_one_character_or_none() {
         let buffer = "SELECT (1 FROM";
-        let (_, span) = error_span(buffer, 0, buffer, 7).unwrap();
+        let (_, span) = error_span(&Rope::from(buffer), 0, buffer, 7).unwrap();
         assert_eq!(&buffer[span], "(");
-        let (_, span) = error_span(buffer, 0, buffer, 6).unwrap();
+        let (_, span) = error_span(&Rope::from(buffer), 0, buffer, 6).unwrap();
         assert!(span.is_empty());
         // "at end of input": the cursor goes after the statement, and nothing
         // past it is taken for part of it.
-        let (at, span) = error_span("SELECT 1 FROM;", 0, "SELECT 1 FROM", 13).unwrap();
+        let (at, span) = error_span(&Rope::from("SELECT 1 FROM;"), 0, "SELECT 1 FROM", 13).unwrap();
         assert_eq!((at, span), (Position::new(0, 13), 13..13));
     }
 
     #[test]
     fn an_error_is_not_placed_in_a_buffer_that_moved_on() {
         let sql = "SELECT nme FROM t";
-        assert!(error_span(sql, 0, sql, sql.len() + 1).is_none());
+        assert!(error_span(&Rope::from(sql), 0, sql, sql.len() + 1).is_none());
         // Not a character boundary.
-        assert!(error_span("SELECT 'é'", 0, "SELECT 'é'", 9).is_none());
-        assert!(error_span("-- edited\nSELECT nme FROM t", 0, sql, 7).is_none());
-        assert!(error_span("SELECT", 0, sql, 0).is_none());
-        assert!(error_span(sql, 40, sql, 0).is_none());
+        assert!(error_span(&Rope::from("SELECT 'é'"), 0, "SELECT 'é'", 9).is_none());
+        assert!(error_span(&Rope::from("-- edited\nSELECT nme FROM t"), 0, sql, 7).is_none());
+        assert!(error_span(&Rope::from("SELECT"), 0, sql, 0).is_none());
+        assert!(error_span(&Rope::from(sql), 40, sql, 0).is_none());
     }
 
     #[test]

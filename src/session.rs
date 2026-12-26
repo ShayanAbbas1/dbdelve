@@ -4014,8 +4014,8 @@ impl FileBinding {
 /// Whether a tab holding `text` has changes its file does not. Compared
 /// against the saved text rather than set by an edit, so an undo back to it
 /// clears the mark.
-pub(crate) fn is_dirty(file: Option<&FileBinding>, text: &str) -> bool {
-    file.is_some_and(|file| file.saved.as_deref() != Some(text))
+pub(crate) fn is_dirty(file: Option<&FileBinding>, text: &(impl PartialEq<str> + ?Sized)) -> bool {
+    file.is_some_and(|file| file.saved.as_deref().is_none_or(|saved| text != saved))
 }
 
 /// When a view's edits are sent. `Classic`, the default, is how editing worked
@@ -4578,11 +4578,7 @@ const QUERY_LABEL_LIMIT: usize = 32;
 /// A statement as a switcher chip reads it: whitespace collapsed, clipped to
 /// what a chip can hold.
 pub(crate) fn query_label(statement: &str) -> String {
-    let flat = statement.split_whitespace().collect::<Vec<_>>().join(" ");
-    match flat.char_indices().nth(QUERY_LABEL_LIMIT) {
-        Some((end, _)) => format!("{}…", &flat[..end]),
-        None => flat,
-    }
+    crate::ui::clipped_line(statement, QUERY_LABEL_LIMIT)
 }
 
 /// What a finished statement leaves a queue to do.
@@ -4904,7 +4900,9 @@ impl QueryTab {
 
     /// Whether [`Self::dirty`] moved, read again off the editor.
     pub(crate) fn refresh_dirty(&mut self, cx: &App) -> bool {
-        let dirty = is_dirty(self.file.as_ref(), &self.editor.read(cx).value());
+        // The rope compares chunks directly and rejects a length mismatch
+        // without flattening the entire document on every edit.
+        let dirty = is_dirty(self.file.as_ref(), self.editor.read(cx).text());
         std::mem::replace(&mut self.dirty, dirty) != dirty
     }
 
@@ -5843,11 +5841,11 @@ pub(crate) fn write_buffer(profile: &Profile, cx: &App) -> Result<(), String> {
         .iter()
         .filter(|tab| !tab.scratch_unread)
     {
-        let sql = tab.editor.read(cx).value().to_string();
+        let sql = tab.editor.read(cx).text();
         // Never the file itself: only Save writes the user's file.
         let written = match &tab.file {
-            Some(file) if !is_dirty(Some(file), &sql) => store::delete_scratch(&profile.id, tab.id),
-            _ => store::write_scratch(&profile.id, tab.id, &sql),
+            Some(file) if !is_dirty(Some(file), sql) => store::delete_scratch(&profile.id, tab.id),
+            _ => store::write_scratch(&profile.id, tab.id, &std::borrow::Cow::from(sql)),
         };
         if let Err(message) = written {
             failure = failure.or(Some(message));
@@ -7789,6 +7787,12 @@ mod tests {
             !is_dirty(None, "anything"),
             "an untitled tab is never dirty"
         );
+        let text = gpui_component::input::Rope::from("SELECT 1");
+        assert!(!is_dirty(Some(&file), &text));
+        assert!(is_dirty(
+            Some(&file),
+            &gpui_component::input::Rope::from("SELECT 2")
+        ));
         assert!(is_dirty(Some(&file), "SELECT 12"));
         assert!(!is_dirty(Some(&file), "SELECT 1"), "an undo back clears it");
     }

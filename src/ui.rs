@@ -1669,7 +1669,40 @@ pub(crate) fn compact_count(rows: usize) -> String {
 /// is then laid out over several lines and centred, so the row shows whichever
 /// of them falls in the middle instead of its start.
 pub(crate) fn one_line(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+    let mut line = String::with_capacity(text.len());
+    for word in text.split_whitespace() {
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(word);
+    }
+    line
+}
+
+/// Collapse whitespace like `one_line`, stopping as soon as the label is
+/// full. A result chip can name a multi-megabyte SQL statement.
+pub(crate) fn clipped_line(text: &str, limit: usize) -> String {
+    let mut line = String::with_capacity(text.len().min(limit));
+    let mut remaining = limit;
+    let mut space = false;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            space = !line.is_empty();
+            continue;
+        }
+        if space && remaining > 0 {
+            line.push(' ');
+            remaining -= 1;
+        }
+        if remaining == 0 {
+            line.push('…');
+            break;
+        }
+        line.push(ch);
+        remaining -= 1;
+        space = false;
+    }
+    line
 }
 
 /// One child per line: a single child carrying newlines is one run of text to
@@ -2167,6 +2200,27 @@ mod tests {
         // as something like `1500`.
         for rows in explorer::ROW_LIMITS {
             assert!(compact_count(rows).len() <= 4, "{rows} is a wide label");
+        }
+    }
+
+    #[test]
+    fn short_labels_match_a_clipped_whole_line() {
+        for text in [
+            "",
+            "   ",
+            "α  β  ",
+            "a   b",
+            "SELECT\r\n  '🍎',\t2",
+            "x\u{2003}y",
+        ] {
+            let line = one_line(text);
+            for limit in 0..=line.chars().count() + 1 {
+                let mut expected = line.chars().take(limit).collect::<String>();
+                if expected.len() < line.len() {
+                    expected.push('…');
+                }
+                assert_eq!(clipped_line(text, limit), expected);
+            }
         }
     }
 

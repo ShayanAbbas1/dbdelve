@@ -1042,7 +1042,7 @@ impl Workspace {
 
         let (text, cursor) = {
             let editor = editor.read(cx);
-            (editor.value().to_string(), editor.cursor())
+            (editor.text().to_string(), editor.cursor())
         };
         // The grid's own statement, not whatever the cursor is on: that may be
         // another statement entirely, and one that never ran.
@@ -3516,7 +3516,7 @@ impl Workspace {
             return;
         };
 
-        let text = editor.read(cx).value().to_string();
+        let text = editor.read(cx).text().to_string();
         let appended = appended_statement(self.engine(), &text, &batch);
         editor.update(cx, |editor, cx| {
             queries::rewrite(editor, &appended, window, cx)
