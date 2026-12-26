@@ -7644,6 +7644,355 @@ fn palette_mode(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Op
 }
 
 #[gpui::test]
+fn palette_back_distinguishes_a_connection_from_its_project(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = two_connections(cx);
+        workspace.update(cx, |w, _| {
+            w.profiles.iter_mut().find(|p| p.id == "b").unwrap().name = "Zoo".into();
+        });
+        run_command(&workspace, cx, Command::SwitchConnection);
+        cx.simulate_input("zoo");
+        settle(cx);
+        assert_palette_matches(&workspace, cx, &["Zoo", "Zoo"]);
+        cx.simulate_keystrokes("down tab");
+        settle(cx);
+        click_selector(cx, "palette-back");
+        assert_palette_matches(&workspace, cx, &["Zoo", "Zoo"]);
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        assert!(palette_mode(&workspace, cx).is_none());
+        workspace.update(cx, |w, _| assert_eq!(w.profile().unwrap().id, "b"));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn palette_back_drops_a_search_from_a_different_connection(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = two_connections(cx);
+        run_command(&workspace, cx, Command::SwitchConnection);
+        cx.simulate_input("new project");
+        settle(cx);
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        assert!(palette_mode(&workspace, cx) == Some(PaletteMode::NameProject(None)));
+        workspace.update(cx, |w, cx| {
+            let other = w.profiles.iter().position(|p| p.id == "b").unwrap();
+            w.activate(other, cx);
+        });
+        settle(cx);
+        click_selector(cx, "palette-back");
+        assert!(palette_mode(&workspace, cx).is_none());
+        workspace.update(cx, |w, _| assert_eq!(w.profile().unwrap().id, "b"));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn palette_back_refreshes_a_search_after_the_catalog_arrives(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, "create table birds (name text)");
+        run_in_front(&workspace, cx, "select * from birds");
+        let catalog = workspace.update(cx, |w, _| {
+            std::mem::replace(&mut w.profile_mut().unwrap().catalog, CatalogState::Loading)
+        });
+        run_command(&workspace, cx, Command::SwitchConnection);
+        cx.simulate_input("new project");
+        settle(cx);
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        assert!(palette_mode(&workspace, cx) == Some(PaletteMode::NameProject(None)));
+        workspace.update(cx, |w, cx| {
+            w.profile_mut().unwrap().catalog = catalog;
+            w.catalog_landed("e2e", cx);
+        });
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        cx.simulate_keystrokes("secondary-a backspace tab tab tab");
+        settle(cx);
+        assert_palette_matches(&workspace, cx, &["main.birds"]);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn palette_back_restores_the_scope_search_and_selected_row(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        run_command(&workspace, cx, Command::SwitchConnection);
+        cx.simulate_input("new");
+        settle(cx);
+        assert_palette_matches(&workspace, cx, &["New project…", "New connection…"]);
+        cx.simulate_keystrokes("down tab");
+        settle(cx);
+        assert!(palette_mode(&workspace, cx) == Some(PaletteMode::Search(Scope::All)));
+        cx.simulate_keystrokes("secondary-a backspace");
+        settle(cx);
+        assert!(palette_mode(&workspace, cx) == Some(PaletteMode::Search(Scope::All)));
+        click_selector(cx, "palette-back");
+        assert!(palette_mode(&workspace, cx) == Some(PaletteMode::Search(Scope::Connections)));
+        assert_palette_matches(&workspace, cx, &["New project…", "New connection…"]);
+        cx.simulate_keystrokes("up enter");
+        settle(cx);
+        assert!(palette_mode(&workspace, cx) == Some(PaletteMode::NameProject(None)));
+        cx.simulate_input("a");
+        cx.simulate_keystrokes("backspace");
+        settle(cx);
+        assert!(palette_mode(&workspace, cx) == Some(PaletteMode::NameProject(None)));
+        click_selector(cx, "palette-back");
+        assert_palette_matches(&workspace, cx, &["New project…", "New connection…"]);
+        assert!(cx.debug_bounds("palette-back").is_none());
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        assert!(palette_mode(&workspace, cx) == Some(PaletteMode::NameProject(None)));
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        assert!(palette_mode(&workspace, cx) == Some(PaletteMode::Search(Scope::Connections)));
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        assert!(palette_mode(&workspace, cx).is_none());
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn palette_back_leaves_backspace_to_the_input(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        run_command(&workspace, cx, Command::SwitchConnection);
+        cx.simulate_input("new");
+        settle(cx);
+        cx.simulate_keystrokes("tab");
+        settle(cx);
+        assert!(palette_mode(&workspace, cx) == Some(PaletteMode::Search(Scope::All)));
+        cx.simulate_keystrokes("secondary-a backspace");
+        settle(cx);
+        let held_backspace = || gpui::KeyDownEvent {
+            keystroke: gpui::Keystroke::parse("backspace").unwrap(),
+            is_held: true,
+            prefer_character_input: false,
+        };
+        // Neither fresh nor held Backspace on an empty field leaves the scope.
+        cx.simulate_keystrokes("backspace");
+        settle(cx);
+        cx.simulate_event(held_backspace());
+        settle(cx);
+        cx.simulate_keystrokes("alt-backspace");
+        settle(cx);
+        assert!(palette_mode(&workspace, cx) == Some(PaletteMode::Search(Scope::All)));
+        click_selector(cx, "palette-back");
+        assert!(palette_mode(&workspace, cx) == Some(PaletteMode::Search(Scope::Connections)));
+        assert_palette_matches(&workspace, cx, &["New project…", "New connection…"]);
+        // Caret at offset 0 of a non-empty field stays in place.
+        cx.simulate_keystrokes("home backspace");
+        settle(cx);
+        assert!(palette_mode(&workspace, cx) == Some(PaletteMode::Search(Scope::Connections)));
+        assert_palette_matches(&workspace, cx, &["New project…", "New connection…"]);
+        // Neither fresh nor held Backspace in a nested picker leaves it or edits parent text.
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        assert!(palette_mode(&workspace, cx) == Some(PaletteMode::NameProject(None)));
+        cx.simulate_input("a");
+        cx.simulate_keystrokes("backspace");
+        settle(cx);
+        cx.simulate_keystrokes("backspace");
+        settle(cx);
+        cx.simulate_event(held_backspace());
+        settle(cx);
+        assert!(palette_mode(&workspace, cx) == Some(PaletteMode::NameProject(None)));
+        click_selector(cx, "palette-back");
+        assert!(palette_mode(&workspace, cx) == Some(PaletteMode::Search(Scope::Connections)));
+        assert_palette_matches(&workspace, cx, &["New project…", "New connection…"]);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn palette_back_restores_theme_picker_on_escape(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        run_command(&workspace, cx, Command::SelectTheme);
+        assert!(matches!(
+            palette_mode(&workspace, cx),
+            Some(PaletteMode::Theme(_))
+        ));
+        cx.simulate_input("link palette");
+        settle(cx);
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        assert!(palette_mode(&workspace, cx) == Some(PaletteMode::LinkPalette));
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        assert!(matches!(
+            palette_mode(&workspace, cx),
+            Some(PaletteMode::Theme(_))
+        ));
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        assert!(palette_mode(&workspace, cx).is_none());
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn palette_back_drops_stale_non_search_parent_and_import_blocked_parent(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = two_connections(cx);
+        // Open Projects(Rename) -> NameProject(Some(0)), then mutate projects underneath.
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_palette(
+                PaletteMode::Projects(crate::palette::ProjectVerb::Rename),
+                window,
+                cx,
+            );
+        });
+        settle(cx);
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        assert!(palette_mode(&workspace, cx) == Some(PaletteMode::NameProject(Some(0))));
+        workspace.update(cx, |w, _| {
+            w.projects[0].name = "Renamed".into();
+        });
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        assert!(palette_mode(&workspace, cx).is_none());
+
+        // Open Projects(Rename) -> NameProject(Some(0)), then start a pending import.
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_palette(
+                PaletteMode::Projects(crate::palette::ProjectVerb::Rename),
+                window,
+                cx,
+            );
+        });
+        settle(cx);
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        assert!(palette_mode(&workspace, cx) == Some(PaletteMode::NameProject(Some(0))));
+        workspace.update(cx, |w, cx| {
+            w.pending_import = Some(super::PendingImport {
+                source: crate::import::Source::TablePlus,
+                report: crate::import::Report::default(),
+                fresh: 1,
+                project: Some("Imported from TablePlus".into()),
+            });
+            cx.notify();
+        });
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        assert!(palette_mode(&workspace, cx).is_none());
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn palette_back_preserves_opening_chord_across_search_history(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        run_in_front(&workspace, cx, "select 1");
+        cx.simulate_keystrokes("secondary-shift-p");
+        settle(cx);
+        assert!(palette_mode(&workspace, cx) == Some(PaletteMode::Search(Scope::Commands)));
+        cx.simulate_input("query history");
+        settle(cx);
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        assert!(palette_mode(&workspace, cx) == Some(PaletteMode::Search(Scope::History)));
+        click_selector(cx, "palette-back");
+        assert!(palette_mode(&workspace, cx) == Some(PaletteMode::Search(Scope::Commands)));
+        cx.simulate_keystrokes("tab");
+        settle(cx);
+        assert!(palette_mode(&workspace, cx) != Some(PaletteMode::Search(Scope::Commands)));
+        // The chord that originally opened the palette closes it from any scope.
+        cx.simulate_keystrokes("secondary-shift-p");
+        settle(cx);
+        assert!(palette_mode(&workspace, cx).is_none());
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn palette_back_keeps_the_history_filter_and_sort_across_searches(cx: &mut TestAppContext) {
+    use crate::palette::{HistoryOrder, HistoryStatus, HistoryView};
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        run_in_front(&workspace, cx, "select 1");
+        cx.simulate_keystrokes("secondary-p");
+        settle(cx);
+        cx.simulate_keystrokes("tab tab");
+        settle(cx);
+        assert!(palette_mode(&workspace, cx) == Some(PaletteMode::Search(Scope::History)));
+        cx.simulate_keystrokes("secondary-k f secondary-k f secondary-k o");
+        settle(cx);
+        let saved = history_view(&workspace, cx);
+        assert_eq!(
+            saved,
+            HistoryView {
+                status: HistoryStatus::Failed,
+                order: HistoryOrder::Slowest
+            }
+        );
+        let palette = workspace.read_with(cx, |w, _| w.palette.clone().unwrap());
+        palette.update_in(cx, |p, window, cx| p.set_scope(Scope::Commands, window, cx));
+        settle(cx);
+        cx.simulate_input("query history");
+        settle(cx);
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        assert!(palette_mode(&workspace, cx) == Some(PaletteMode::Search(Scope::History)));
+        assert_eq!(history_view(&workspace, cx), saved);
+        assert_palette_matches(&workspace, cx, &[]);
+        click_selector(cx, "palette-back");
+        assert!(palette_mode(&workspace, cx) == Some(PaletteMode::Search(Scope::Commands)));
+        click_selector(cx, "palette-back");
+        assert!(palette_mode(&workspace, cx) == Some(PaletteMode::Search(Scope::History)));
+        assert_eq!(history_view(&workspace, cx), saved);
+        assert_palette_matches(&workspace, cx, &[]);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn cancelling_connection_drops_search_after_unavailable_removal(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        let unavailable = store::decode_profiles(
+            "[[profiles]]\nid = \"u1\"\nname = \"Alpha\"\nengine = \"future\"\n\
+             [[profiles]]\nid = \"u2\"\nname = \"Beta\"\nengine = \"future\"\n",
+            &[],
+        )
+        .unwrap()
+        .unavailable;
+        workspace.update(cx, |w, _| w.unavailable = unavailable);
+        run_command(&workspace, cx, Command::SwitchConnection);
+        cx.simulate_input("new connection");
+        settle(cx);
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        assert!(workspace.read_with(cx, |w, _| w.form.is_some()));
+        // Remove an unavailable profile from a palette opened over the form.
+        run_command(&workspace, cx, Command::SwitchConnection);
+        cx.simulate_input("Alpha");
+        settle(cx);
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        assert!(
+            palette_mode(&workspace, cx)
+                == Some(PaletteMode::Confirm(crate::palette::Target::Unavailable(0)))
+        );
+        cx.simulate_keystrokes("down enter");
+        settle(cx);
+        assert_eq!(workspace.read_with(cx, |w, _| w.unavailable.len()), 1);
+        // Cancelling the form must drop the suspended search whose unavailable indices shifted.
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        assert!(workspace.read_with(cx, |w, _| w.form.is_none()));
+        assert!(palette_mode(&workspace, cx).is_none());
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn tab_walks_the_import_dialog_and_its_buttons_answer_the_keyboard(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite_holding(cx, "create table birds (name text);");

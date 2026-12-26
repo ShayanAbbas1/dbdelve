@@ -1895,7 +1895,7 @@ impl Workspace {
             cx.notify();
             return;
         }
-        if self.close_palette(window, cx) {
+        if self.back_from_picker(window, cx) || self.close_palette(window, cx) {
             return;
         }
         if self.close_agent_popover(cx) {

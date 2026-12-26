@@ -411,14 +411,7 @@ impl Workspace {
         // project it picked be renamed or deleted under it. Its own rows for
         // these are left out meanwhile (`palette::waits_for_import`); this
         // stops the keystrokes and menus that open them directly.
-        let names_projects = matches!(
-            mode,
-            PaletteMode::NameProject(_)
-                | PaletteMode::Projects(_)
-                | PaletteMode::MoveToProject(_)
-                | PaletteMode::Confirm(_)
-        );
-        if names_projects && self.pending_import.is_some() {
+        if mode.blocked_by_import() && self.pending_import.is_some() {
             return;
         }
         let stroke = self
@@ -594,6 +587,10 @@ impl Workspace {
         }
         let searching = matches!(palette.read(cx).mode(), PaletteMode::Search(_));
         let (command, scope) = match event {
+            PaletteEvent::Back => {
+                self.back_from_picker(window, cx);
+                return;
+            }
             PaletteEvent::Dismiss => {
                 self.close_palette(window, cx);
                 return;
@@ -634,9 +631,56 @@ impl Workspace {
             form.return_palette = Some(palette.clone());
         }
         // Kept only for a list the command put up in the palette's place.
-        if self.palette.is_none() {
+        if let Some(child) = &self.palette {
+            child.update(cx, |child, cx| child.opened_from(palette.clone(), cx));
+        } else {
             self.palette_from_settings = false;
         }
+    }
+
+    /// Restore a suspended palette if the workspace state it was built against
+    /// still matches, refreshing its catalog objects if they landed meanwhile.
+    pub(super) fn resume_palette(
+        &mut self,
+        palette: Entity<Palette>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !palette.read(cx).can_resume(self) {
+            return false;
+        }
+        if let Some(profile) = self.profile() {
+            palette.update(cx, |palette, cx| palette.catalog_changed(profile, cx));
+        }
+        self.palette = Some(palette);
+        true
+    }
+
+    pub(super) fn back_from_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(parent) = self
+            .palette
+            .as_ref()
+            .and_then(|child| child.read(cx).parent.clone())
+        else {
+            return false;
+        };
+        if !self.resume_palette(parent.clone(), cx) {
+            return self.close_palette(window, cx);
+        }
+        self.end_theme_preview(window, cx);
+        if matches!(
+            parent.read(cx).mode(),
+            PaletteMode::Theme(_) | PaletteMode::ImportTheme(..)
+        ) {
+            let base = *theme(cx);
+            self.theme_before_preview = Some(base);
+            let system = self.system_colors_preview(base);
+            parent.update(cx, |palette, cx| {
+                palette.set_theme_previews(base, system, window, cx)
+            });
+        }
+        self.refresh_system_color_watch(window, cx);
+        cx.notify();
+        true
     }
 
     /// Take the palette down and hand the keyboard back.
