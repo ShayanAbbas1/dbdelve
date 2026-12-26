@@ -2026,8 +2026,7 @@ impl Session {
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) -> Self {
-        let explorer_filter =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Filter queries and objects…"));
+        let explorer_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter…"));
         cx.subscribe(&explorer_filter, {
             let id = id.clone();
             move |workspace, _, event: &InputEvent, cx| {

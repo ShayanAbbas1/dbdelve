@@ -212,8 +212,14 @@ pub(crate) fn database_row(profile: &str, database: &str) -> String {
 /// lengths keep a `/` in any of them from moving a seam.
 pub(crate) fn scoped_row(profile: &str, database: Option<&str>, row: &str) -> String {
     match database {
-        Some(database) => format!("{}/{row}", database_row(profile, database)),
-        None => format!("{}/{row}", connection_row(profile)),
+        // One format per object, without allocating intermediate connection
+        // and database ids for every table under the same schema.
+        Some(database) => format!(
+            "connection:{}:{profile}/database:{}:{database}/{row}",
+            profile.len(),
+            database.len()
+        ),
+        None => format!("connection:{}:{profile}/{row}", profile.len()),
     }
 }
 
@@ -250,14 +256,17 @@ pub(crate) fn unscoped(id: &str) -> Option<Scoped<'_>> {
             inner: rest,
         },
     };
-    // Read back the way it was written: `+3` parses as a length, and would
-    // otherwise name the same row as `3`.
-    (scoped_row(scoped.profile, scoped.database, scoped.inner) == id).then_some(scoped)
+    Some(scoped)
 }
 
 /// `{length}:{name}` and what follows the name.
 fn length_prefixed(text: &str) -> Option<(&str, &str)> {
     let (length, rest) = text.split_once(':')?;
+    // Only canonical decimal lengths can have come from scoped_row.
+    // Check in place: re-encoding every visible id allocates on every frame.
+    if length.starts_with('+') || (length.starts_with('0') && length.len() > 1) {
+        return None;
+    }
     let name = rest.get(..length.parse().ok()?)?;
     Some((name, rest.get(name.len()..)?))
 }
@@ -266,21 +275,13 @@ fn length_prefixed(text: &str) -> Option<(&str, &str)> {
 /// connection's name or its database's: what a name matches takes its rows
 /// with it, as a schema's name does in simple mode.
 pub(crate) fn keeps_rows_whole(
-    filter: &str,
+    filter: &mut Builder,
     name: &str,
     levels: Levels,
     database: Option<&str>,
 ) -> bool {
-    let mut builder = Builder::new(filter);
-    builder.name_matches("", name)
-        || catalog_database(levels, database)
-            .is_some_and(|database| builder.name_matches("", database))
-}
-
-/// Whether `filter` matches the name of `database`, so the rows of it are
-/// kept whole.
-pub(crate) fn database_kept_whole(filter: &str, database: &str) -> bool {
-    Builder::new(filter).name_matches("", database)
+    filter.matches(name)
+        || catalog_database(levels, database).is_some_and(|database| filter.matches(database))
 }
 
 /// The database the catalog's rows sit under in the tree, if its shape draws
@@ -628,9 +629,9 @@ impl Selection {
     }
 
     /// Forget the rows a rebuild no longer lists.
-    pub(crate) fn retain(&mut self, present: &HashSet<String>) {
-        self.rows.retain(|row| present.contains(row));
-        self.anchor = self.anchor.take().filter(|anchor| present.contains(anchor));
+    pub(crate) fn retain(&mut self, present: impl Fn(&str) -> bool) {
+        self.rows.retain(|row| present(row));
+        self.anchor = self.anchor.take().filter(|anchor| present(anchor));
     }
 }
 
@@ -767,8 +768,8 @@ fn collect_open(item: &TreeItem, rows: &mut Vec<String>) {
 /// is made with: [`crate::explorer::folds`] less the rows the last build
 /// closed because nothing had loaded under them (`unloaded`), which nobody
 /// chose to fold. A row the user opened since is the user's, and stays.
-pub(crate) fn held_folds(items: &[TreeItem], unloaded: &HashSet<String>) -> HashMap<String, bool> {
-    let mut folds = crate::explorer::folds(items);
+pub(crate) fn held_folds(items: &[&TreeItem], unloaded: &HashSet<String>) -> HashMap<String, bool> {
+    let mut folds = crate::explorer::folds(items.iter().copied());
     folds.retain(|row, open| *open || !unloaded.contains(row));
     folds
 }
@@ -1494,13 +1495,8 @@ fn scoped_item(
     mut item: TreeItem,
 ) -> TreeItem {
     let id = scoped_row(rows.profile, database, &item.id);
-    let source_id = item.id.clone();
-    tree.nodes.insert(
-        id.clone(),
-        Node::Row {
-            leaf: rows.leaves.get(item.id.as_str()).copied(),
-        },
-    );
+    let leaf = rows.leaves.get(item.id.as_str()).copied();
+    tree.nodes.insert(id.clone(), Node::Row { leaf });
     if let Some(ranges) = rows.highlights.remove(item.id.as_str()) {
         tree.highlights.insert(id.clone(), ranges);
     }
@@ -1513,14 +1509,12 @@ fn scoped_item(
     let schema = is_schema_row(&item.id);
     // An unread schema holds one row saying so, and a count of nothing.
     let unread = schema && item.children.iter().all(TreeItem::is_disabled) && item.is_folder();
-    let counted = !rows.leaves.contains_key(item.id.as_str())
+    let counted = leaf.is_none()
         && !unread
         && (item.is_folder() || schema || matches!(shortcut, Some(Shortcut::Folder(_))));
     if let Some(shortcut) = shortcut {
         tree.shortcuts.insert(id.clone(), shortcut);
     }
-    let disabled = item.is_disabled();
-    let label = item.label.clone();
     let mut children: Vec<TreeItem> = std::mem::take(&mut item.children)
         .into_iter()
         .map(|child| scoped_item(tree, rows, database, child))
@@ -1539,7 +1533,7 @@ fn scoped_item(
         // Out of every relation the schema holds, the table list's hidden
         // ones too: the count of what is drawn says `N of M` like a hidden
         // database does, and not while searching.
-        let hidden = rows.tables_left_out.get(source_id.as_str()).copied();
+        let hidden = rows.tables_left_out.get(item.id.as_str()).copied();
         if let Some(hidden) = hidden.filter(|_| schema && !rows.filtering) {
             tree.totals.insert(id.clone(), count + hidden);
         }
@@ -1553,10 +1547,11 @@ fn scoped_item(
         true => children,
         false => prune(tree, &id, children),
     };
-    TreeItem::new(id, label)
-        .expanded(open)
-        .disabled(disabled)
-        .children(children)
+    // The source tree is consumed here. Reuse its state and children vector
+    // instead of allocating a second item and re-extending every child list.
+    item.id = id.into();
+    item.children = children;
+    item.expanded(open)
 }
 
 #[cfg(test)]
@@ -1793,6 +1788,9 @@ mod tests {
         assert_eq!(unscoped("schema-main"), None);
         // The same row under a length that is not the one it was written with.
         assert_eq!(unscoped("connection:+1:a/x"), None);
+        assert_eq!(unscoped("connection:01:a/x"), None);
+        assert_eq!(unscoped("connection:1:a/database:01:b/x"), None);
+        assert_eq!(unscoped("connection:1:a/database:00:/x"), None);
         assert_eq!(
             unscoped("connection:1:a/x"),
             Some(Scoped {
@@ -2706,8 +2704,18 @@ mod tests {
         // A name that matches keeps the connection with every row it has,
         // which the caller reads whole.
         let name = "Birdhouse";
-        assert!(keeps_rows_whole("bir", name, Levels::Flat, None));
-        assert!(!keeps_rows_whole("bir", "Pond", Levels::Flat, None));
+        assert!(keeps_rows_whole(
+            &mut Builder::new("bir"),
+            name,
+            Levels::Flat,
+            None
+        ));
+        assert!(!keeps_rows_whole(
+            &mut Builder::new("bir"),
+            "Pond",
+            Levels::Flat,
+            None
+        ));
         let tree = filtered(
             &[],
             vec![
@@ -2826,13 +2834,13 @@ mod tests {
         // The connection's own name did not match, so only its rows do.
         assert!(!tree.highlights.contains_key(&connection_row("a")));
         assert!(keeps_rows_whole(
-            "bird",
+            &mut Builder::new("bird"),
             "a",
             Levels::DatabaseThenSchema,
             Some("birds_db")
         ));
         assert!(!keeps_rows_whole(
-            "bird",
+            &mut Builder::new("bird"),
             "a",
             Levels::Flat,
             Some("birds_db")
@@ -3722,7 +3730,7 @@ mod tests {
         kept.toggle("r2");
         kept.toggle("r3");
         let present: HashSet<String> = ids(&["r2", "r3", "r4"]).into_iter().collect();
-        kept.retain(&present);
+        kept.retain(|row| present.contains(row));
         assert_eq!(
             kept.rows,
             ids(&["r2", "r3"]),

@@ -927,6 +927,53 @@ fn frosts(fill: theme::color::Rgba) -> bool {
     fill.a < 1.0
 }
 
+/// The same filter in both trees, with room for the simple tree's fold buttons.
+pub(crate) fn sidebar_filter(
+    input: &gpui::Entity<InputState>,
+    label: &'static str,
+    t: Theme,
+) -> Div {
+    div()
+        .w_full()
+        .h(px(layout::chrome(layout::TAB_HEIGHT)))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap(px(layout::SPACE_XS))
+        .px(px(layout::SPACE_SM))
+        .border_b_1()
+        .border_color(t.border)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .gap(px(layout::SPACE_XS))
+                .px(px(layout::SPACE_SM))
+                .h(px(layout::chrome(28.)))
+                .rounded(px(layout::RADIUS_CONTROL))
+                .bg(t.element_hover)
+                .border_1()
+                .border_color(t.border)
+                .hover(|style| style.border_color(t.border_strong))
+                .child(row_icon(t, icon::SEARCH))
+                .child(
+                    div().flex_1().min_w_0().overflow_hidden().child(
+                        Input::new(input)
+                            .aria_label(label)
+                            .w_full()
+                            .min_w_0()
+                            .appearance(false)
+                            .cleanable(true)
+                            .p_0()
+                            .text_size(px(layout::chrome(layout::TEXT_SM))),
+                    ),
+                ),
+        )
+}
+
 /// The big field a floating card leads with: the palette's search, and the
 /// welcome surface's connection URL. An icon, a bare input in the large text
 /// size, and a hairline under it; the caller adds whatever sits at its end.

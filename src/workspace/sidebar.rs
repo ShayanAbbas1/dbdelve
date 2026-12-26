@@ -75,6 +75,10 @@ struct RowLook {
     color: Option<ConnectionColor>,
     status: Status,
     host: String,
+    logo: &'static str,
+    syntax: Syntax,
+    levels: Levels,
+    files: ListedFiles,
 }
 
 /// The name a test reads a drawn status by.
@@ -151,7 +155,7 @@ pub(crate) struct ConnectionsSidebar {
 impl ConnectionsSidebar {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Workspace>) -> Self {
         let tree = cx.new(|cx| TreeState::new(cx));
-        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter loaded objects…"));
+        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter objects…"));
         cx.subscribe(&filter, |workspace, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 workspace.rebuild_connections(cx);
@@ -200,17 +204,13 @@ impl Workspace {
         }
         let tree = self.connections.tree.clone();
         let state = tree.read(cx);
-        let roots: Vec<_> = (0..)
-            .map_while(|ix| state.entry(ix))
-            .filter(|entry| entry.depth() == 0)
-            .map(|entry| entry.item().clone())
-            .collect();
+        let roots: Vec<_> = explorer::roots(state).collect();
         let mut folds = model::held_folds(&roots, &self.connections.unloaded);
         // The tree is the user's unless a filter has opened it: the folds it
         // had are kept aside from the first key, and what it holds in between
         // is not theirs to be remembered.
         if self.connections.folds_before_filter.is_none() {
-            self.capture_rows(&roots.iter().collect::<Vec<_>>(), &folds);
+            self.capture_rows(&roots, &folds);
         }
         // While text is in the filter every kept row is open, so the folds
         // the user had are kept aside from its first key and come back when
@@ -247,6 +247,9 @@ impl Workspace {
         }
         let selected = state.selected_item().map(|item| item.id.clone());
 
+        // One matcher across all database names. Highlight only in the
+        // later pass that actually draws those names.
+        let mut names = explorer::Builder::new(filter);
         let listed = self
             .profiles
             .iter()
@@ -256,7 +259,7 @@ impl Workspace {
                 // What the filter matches by name it keeps whole: a connection
                 // or a database named for it lists everything it has.
                 let narrowed = match model::keeps_rows_whole(
-                    filter,
+                    &mut names,
                     &profile.name,
                     levels,
                     database.as_deref(),
@@ -283,6 +286,7 @@ impl Workspace {
                         (ProfileState::Connected(_), CatalogState::Loaded(..))
                             if levels.lists_other_databases() =>
                         {
+                            let whole_connection = names.matches(&profile.name);
                             model::other_databases(&profile.databases.names, database.as_deref())
                                 .into_iter()
                                 .map(|name| {
@@ -291,13 +295,7 @@ impl Workspace {
                                     // so does every database of a connection
                                     // named for it. One named for the filter
                                     // alongside it does not.
-                                    let whole = model::database_kept_whole(filter, name)
-                                        || model::keeps_rows_whole(
-                                            filter,
-                                            &profile.name,
-                                            levels,
-                                            None,
-                                        );
+                                    let whole = whole_connection || names.matches(name);
                                     let narrowed = match whole {
                                         true => "",
                                         false => filter,
@@ -339,8 +337,9 @@ impl Workspace {
         // A row that no longer exists is no longer selected. A filter hides
         // rows without removing them, so it keeps what it hides.
         if filter.is_empty() {
-            let present: HashSet<String> = built.nodes.keys().cloned().collect();
-            self.connections.selection.retain(&present);
+            self.connections
+                .selection
+                .retain(|id| built.nodes.contains_key(id));
         }
         // No selection of the user's yet, and the tree's row only the one it
         // falls to or one of what came back: what was stored comes back as
@@ -456,18 +455,8 @@ impl Workspace {
         }
         let state = self.connections.tree.clone();
         let state = state.read(cx);
-        let roots: Vec<&TreeItem> = (0..)
-            .map_while(|ix| state.entry(ix))
-            .filter(|entry| entry.depth() == 0)
-            .map(|entry| entry.item())
-            .collect();
-        let mut held = HashMap::new();
-        for root in &roots {
-            held.extend(model::held_folds(
-                std::slice::from_ref(*root),
-                &self.connections.unloaded,
-            ));
-        }
+        let roots: Vec<_> = explorer::roots(state).collect();
+        let held = model::held_folds(&roots, &self.connections.unloaded);
         self.capture_rows(&roots, &held);
         self.remember_selection();
     }
@@ -948,22 +937,7 @@ impl Workspace {
         let counts = self.connections.counts.clone();
         let totals = self.connections.totals.clone();
         let category_sizes = self.connections.category_sizes.clone();
-        // What each connection's rows are drawn in, by profile id: its logo
-        // and the dialect its saved queries are written in.
-        let targets: HashMap<String, (&'static str, Syntax, Levels)> = self
-            .profiles
-            .iter()
-            .map(|profile| {
-                (
-                    profile.id.clone(),
-                    (
-                        profile.config.target().logo(),
-                        profile.config.engine().syntax(),
-                        profile.config.target().levels(),
-                    ),
-                )
-            })
-            .collect();
+        let show_host = self.settings.show_host;
         // What a connection's row says about it, read from the profile on
         // every frame rather than baked into the tree, so a colour or a state
         // shows on the next frame without a rebuild.
@@ -976,7 +950,15 @@ impl Workspace {
                     RowLook {
                         color: profile.color,
                         status: Status::from(&profile.state),
-                        host: profile.config.endpoint(),
+                        host: if show_host {
+                            profile.config.endpoint()
+                        } else {
+                            String::new()
+                        },
+                        logo: profile.config.target().logo(),
+                        syntax: profile.config.engine().syntax(),
+                        levels: profile.config.target().levels(),
+                        files: ListedFiles::of(profile),
                     },
                 )
             })
@@ -990,29 +972,24 @@ impl Workspace {
             .flatten()
             .cloned()
             .collect();
-        let files: HashMap<String, ListedFiles> = self
-            .profiles
-            .iter()
-            .map(|profile| (profile.id.clone(), ListedFiles::of(profile)))
-            .collect();
         let menu_workspace = workspace.clone();
         let menu_shortcuts = shortcuts.clone();
         let menu_selected = selected.clone();
-        let (density, show_host, show_sizes, show_counts) = (
+        let (density, show_sizes, show_counts) = (
             self.settings.density,
-            self.settings.show_host,
             self.settings.show_sizes,
             self.settings.show_counts,
         );
-        let tree = render_tree(&self.connections.tree, move |index, entry, _, _, cx| {
+        let state = &self.connections.tree;
+        let tree = render_tree(state, move |index, entry, selected, _, cx| {
             let t = *theme(cx);
             let id = entry.item().id.as_str();
             let node = nodes.get(id);
             let scoped = model::unscoped(id);
             let inner = scoped.as_ref().map(|scoped| scoped.inner);
             let target = match (node, &scoped) {
-                (Some(Node::Connection { profile }), _) => targets.get(profile.as_str()),
-                (_, Some(scoped)) => targets.get(scoped.profile),
+                (Some(Node::Connection { profile }), _) => looks.get(profile.as_str()),
+                (_, Some(scoped)) => looks.get(scoped.profile),
                 _ => None,
             };
             let leaf = match node {
@@ -1025,11 +1002,10 @@ impl Workspace {
             let hidden_relation = shortcut.and_then(Shortcut::hidden_relation).is_some();
             let query = inner
                 .and_then(saved_query)
-                .or_else(|| shortcut.and_then(Shortcut::query))
-                .map(str::to_string);
+                .or_else(|| shortcut.and_then(Shortcut::query));
             let listed = scoped
                 .as_ref()
-                .and_then(|scoped| Some((files.get(scoped.profile)?, scoped.inner)));
+                .and_then(|scoped| Some((&target?.files, scoped.inner)));
             let file = listed.and_then(|(files, row)| files.paths.get(row).cloned());
             let file_missing = listed.is_some_and(|(files, row)| files.missing.contains(row));
             let pinned_group = inner == Some(PINNED_GROUP);
@@ -1083,8 +1059,7 @@ impl Workspace {
                 _ => (
                     StyledText::new(label.to_uppercase()),
                     ListItem::new(index)
-                        .text_color(t.text_faint)
-                        .text_size(px(layout::chrome(layout::TEXT_XS)))
+                        .text_color(t.text_muted)
                         .font_weight(FontWeight::MEDIUM),
                 ),
             };
@@ -1104,26 +1079,26 @@ impl Workspace {
                     }),
                 ) => Some(object_icon(object.kind)),
                 _ if query.is_some() || file.is_some() || missing => {
-                    target.map(|(_, syntax, _)| saved_query_icon(*syntax))
+                    target.map(|look| saved_query_icon(look.syntax))
                 }
                 _ if entry.is_expanded() => Some(icon::CHEVRON_DOWN),
                 _ => Some(icon::CHEVRON_RIGHT),
             };
             let heading = match node {
                 Some(Node::Group) => Some(icon::PROJECT),
-                Some(Node::Connection { .. }) => target.map(|(logo, ..)| *logo),
+                Some(Node::Connection { .. }) => target.map(|look| look.logo),
                 Some(Node::Database { .. }) => Some(icon::DATABASE),
                 Some(Node::Users { .. }) => Some(icon::USERS),
                 Some(Node::RoleGroup { logins: true, .. }) => Some(icon::USER),
                 Some(Node::RoleGroup { logins: false, .. }) => Some(icon::USERS),
                 _ if inner == Some(FILES_GROUP) => {
-                    target.map(|(_, syntax, _)| queries_group_icon(*syntax))
+                    target.map(|look| queries_group_icon(look.syntax))
                 }
                 _ if pinned_group => Some(icon::PIN),
                 // A shape that lists databases as schemas, or whose one
                 // schema is its database, draws that row as a database.
                 _ if schema_row => Some(
-                    match target.is_some_and(|(.., levels)| schema_row_is_a_database(*levels)) {
+                    match target.is_some_and(|look| schema_row_is_a_database(look.levels)) {
                         true => icon::DATABASE,
                         false => icon::SCHEMA,
                     },
@@ -1132,14 +1107,12 @@ impl Workspace {
                 _ => None,
             };
             let connection = match node {
-                Some(Node::Connection { profile }) => looks
-                    .get(profile.as_str())
-                    .map(|look| (profile.as_str(), look)),
+                Some(Node::Connection { profile }) => target.map(|look| (profile.as_str(), look)),
                 _ => None,
             };
             let host = connection
                 .map(|(_, look)| look.host.as_str())
-                .filter(|host| show_host && !host.is_empty());
+                .filter(|host| !host.is_empty());
             let count = counts
                 .get(id)
                 .filter(|_| show_counts)
@@ -1180,11 +1153,18 @@ impl Workspace {
                 ))
                 .child(
                     div()
+                        .relative()
                         .flex()
                         .items_center()
                         .gap(px(layout::SPACE_SM))
                         .min_w_0()
                         .flex_1()
+                        .children(tree_marker(
+                            t,
+                            selected || gathered.contains(id),
+                            entry.depth(),
+                            density.indent(),
+                        ))
                         .when_some(lead, |row, path| {
                             row.child(match missing || file_missing {
                                 true => row_icon_tinted(t, path, None).into_any_element(),
@@ -1222,29 +1202,22 @@ impl Workspace {
                                 .gap(px(layout::SPACE_XS))
                                 .min_w_0()
                                 .when(connection.zip(host).is_none(), |named| named.flex_1())
-                                .map(|named| match pinned_group {
-                                    // The tree gives every row the height of
-                                    // its first: the empty text keeps this one
-                                    // a line tall.
-                                    true if count.is_none() => named.child("\u{200B}"),
-                                    true => named,
-                                    false => {
-                                        let name = div()
-                                            .min_w_0()
-                                            .overflow_hidden()
-                                            .text_ellipsis()
-                                            .whitespace_nowrap()
-                                            .child(label);
-                                        named.child(match connection {
-                                            Some((profile, _)) => {
-                                                let profile = profile.to_string();
-                                                name.debug_selector(move || {
-                                                    format!("connections-name-{profile}")
-                                                })
-                                            }
-                                            None => name,
-                                        })
-                                    }
+                                .map(|named| {
+                                    let name = div()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .text_ellipsis()
+                                        .whitespace_nowrap()
+                                        .child(label);
+                                    named.child(match connection {
+                                        Some((profile, _)) => {
+                                            let profile = profile.to_string();
+                                            name.debug_selector(move || {
+                                                format!("connections-name-{profile}")
+                                            })
+                                        }
+                                        None => name,
+                                    })
                                 })
                                 .when_some(count, |named, count| {
                                     let tag = connection.map(|(profile, _)| profile.to_string());
@@ -1326,6 +1299,9 @@ impl Workspace {
                         ),
                 )
                 .debug_selector(move || format!("connections-row-{index}"))
+                .when_some(leaf.filter(|_| !hidden), |row, leaf| {
+                    leaf_tip(row, entry.item(), leaf)
+                })
                 .when_some(file.clone(), |row, path| {
                     row.tooltip(move |window, cx| {
                         Tooltip::new(path.display().to_string()).build(window, cx)
@@ -1467,30 +1443,12 @@ impl Workspace {
             .size_full()
             .flex()
             .flex_col()
-            // The same quiet filter row simple mode draws over its tree.
-            .child(
-                div()
-                    .w_full()
-                    .h(px(layout::chrome(layout::TAB_HEIGHT)))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(layout::SPACE_XS))
-                    .px(px(layout::SPACE_SM))
-                    .border_b_1()
-                    .border_color(t.border)
-                    .child(row_icon(t, icon::SEARCH))
-                    // Clipped by a box of its own: the input lays its
-                    // placeholder out at its full width.
-                    .child(
-                        div().flex_1().min_w_0().overflow_hidden().child(
-                            Input::new(&self.connections.filter)
-                                .w_full()
-                                .min_w_0()
-                                .appearance(false),
-                        ),
-                    ),
-            )
+            .child(ui::sidebar_filter(
+                &self.connections.filter,
+                "Filter loaded objects",
+                t,
+            ))
+            .children(empty_filter(state, &self.connections.filter, t, cx))
             .child(
                 div()
                     .flex_1()
@@ -1526,6 +1484,80 @@ impl Workspace {
                     .child(div().flex_1().min_w_0().child(line))
             }))
     }
+}
+
+/// Preserve the full name of a clipped row. Wait until hover to format
+/// the label, since most rows of a large schema are only scrolled past.
+pub(super) fn leaf_tip(row: ListItem, item: &TreeItem, leaf: ExplorerLeaf) -> ListItem {
+    let name = item.label.clone();
+    row.tooltip(move |window, cx| {
+        let kind = crate::palette::kind_label(leaf.kind);
+        Tooltip::new(format!("{name}  ·  {kind}")).build(window, cx)
+    })
+}
+
+/// Anchor the selection at the same left edge at every depth. The guide
+/// sits under the parent's chevron, outside the icon and label layout.
+pub(super) fn tree_marker(t: Theme, selected: bool, depth: usize, step: f32) -> Option<gpui::Div> {
+    if !selected && depth == 0 {
+        return None;
+    }
+    let marker = div().absolute().rounded(px(2.));
+    Some(if selected {
+        marker
+            .left(px(3. - layout::SPACE_SM - depth as f32 * step))
+            .w(px(3.))
+            .h(px(layout::chrome(layout::ICON_SIZE)))
+            .bg(t.accent)
+    } else {
+        marker
+            .left(px(layout::chrome(layout::ICON_SIZE) / 2. - step))
+            .w(px(1.))
+            .top_0()
+            .bottom_0()
+            .bg(t.border)
+    })
+}
+
+/// Keep the empty tree mounted so its keyboard context survives filtering.
+pub(super) fn empty_filter(
+    tree: &Entity<TreeState>,
+    filter: &Entity<InputState>,
+    t: Theme,
+    cx: &App,
+) -> Option<gpui::Div> {
+    if tree.read(cx).entry(0).is_some() || filter.read(cx).value().trim().is_empty() {
+        return None;
+    }
+    let filter = filter.clone();
+    Some(
+        div()
+            .debug_selector(|| "sidebar-no-matches".into())
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(layout::SPACE_XS))
+            .mt(px(layout::SPACE_LG))
+            .text_size(px(layout::chrome(layout::TEXT_MD)))
+            .text_color(t.text_muted)
+            .child(row_icon(t, icon::SEARCH))
+            .child("No matches")
+            .child(
+                button(
+                    "sidebar-clear-filter",
+                    "Clear filter",
+                    Tone::Primary,
+                    Control::Compact,
+                    t,
+                )
+                .on_click(move |_, window, cx| {
+                    filter.update(cx, |input, cx| {
+                        input.set_value("", window, cx);
+                        input.focus(window, cx);
+                    });
+                }),
+            ),
+    )
 }
 
 /// What the foot of the filtered tree says about the connections the filter

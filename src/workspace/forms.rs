@@ -6167,7 +6167,7 @@ impl Workspace {
         let tree = explorer_drawn(profile).then(|| {
             render_tree(
                 &profile.session.explorer_tree,
-                move |index, entry, _, _, cx| {
+                move |index, entry, selected, _, cx| {
                     let t = *theme(cx);
                     let id = entry.item().id.as_str();
                     let leaf = leaves.get(id).copied();
@@ -6247,8 +6247,7 @@ impl Workspace {
                         (None, _) => (
                             StyledText::new(label.to_uppercase()),
                             ListItem::new(index)
-                                .text_color(t.text_faint)
-                                .text_size(px(layout::chrome(layout::TEXT_XS)))
+                                .text_color(t.text_muted)
                                 .font_weight(FontWeight::MEDIUM),
                         ),
                     };
@@ -6298,6 +6297,12 @@ impl Workspace {
                                 .gap(px(layout::SPACE_SM))
                                 .min_w_0()
                                 .flex_1()
+                                .children(super::sidebar::tree_marker(
+                                    t,
+                                    selected,
+                                    entry.depth(),
+                                    layout::SPACE_MD,
+                                ))
                                 .child(match missing || file_missing {
                                     true => {
                                         row_icon_tinted(t, row_icon_path, None).into_any_element()
@@ -6308,13 +6313,6 @@ impl Workspace {
                                 .child(match rename {
                                     Some((_, input, error)) => {
                                         rename_field(label, input, error.clone(), t)
-                                    }
-                                    // The tree gives every row the height of its
-                                    // first, which this is once anything is pinned:
-                                    // the empty text keeps it a line tall rather
-                                    // than an icon tall.
-                                    None if pinned_group => {
-                                        div().flex_1().flex().items_center().child("\u{200B}")
                                     }
                                     None => div()
                                         .flex_1()
@@ -6394,6 +6392,9 @@ impl Workspace {
                                 }),
                         )
                         .debug_selector(move || format!("explorer-row-{index}"))
+                        .when_some(leaf.filter(|_| !hidden && rename.is_none()), |row, leaf| {
+                            super::sidebar::leaf_tip(row, entry.item(), leaf)
+                        })
                         .when_some(file.clone(), |row, path| {
                             row.tooltip(move |window, cx| {
                                 Tooltip::new(path.display().to_string()).build(window, cx)
@@ -6543,6 +6544,14 @@ impl Workspace {
             .size_full()
             .flex()
             .flex_col()
+            .when(message.is_none(), |column| {
+                column.children(super::sidebar::empty_filter(
+                    &profile.session.explorer_tree,
+                    &profile.session.explorer_filter,
+                    t,
+                    cx,
+                ))
+            })
             .children(message.map(|(message, color)| {
                 div()
                     .p(px(layout::SPACE_MD))
@@ -6567,35 +6576,15 @@ impl Workspace {
             // No border of its own: the resizable split's handle already
             // paints the one hairline this edge gets.
             .child(
-                // A quiet filter row rather than a boxed field: on chrome, an
-                // outlined input is the loudest thing in the column, and the
-                // filter is the least interesting thing in it.
-                div()
-                    .w_full()
-                    .h(px(layout::chrome(layout::TAB_HEIGHT)))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(layout::SPACE_XS))
-                    .px(px(layout::SPACE_SM))
-                    .border_b_1()
-                    .border_color(t.border)
-                    .child(row_icon(t, icon::SEARCH))
-                    // Clipped by a box of its own: the input lays its placeholder
-                    // out at its full width and ellipsises it against that,
-                    // so without a clip the text runs on past the row.
-                    .child(
-                        div().flex_1().min_w_0().overflow_hidden().child(
-                            Input::new(&profile.session.explorer_filter)
-                                .w_full()
-                                .min_w_0()
-                                .appearance(false),
-                        ),
-                    )
-                    .when(lists_schemas, |row| {
-                        row.child(self.render_fold_schemas(true, t))
-                            .child(self.render_fold_schemas(false, t))
-                    }),
+                ui::sidebar_filter(
+                    &profile.session.explorer_filter,
+                    "Filter queries and objects",
+                    t,
+                )
+                .when(lists_schemas, |row| {
+                    row.child(self.render_fold_schemas(true, t))
+                        .child(self.render_fold_schemas(false, t))
+                }),
             )
             .child(div().flex_1().min_h_0().child(content))
     }
