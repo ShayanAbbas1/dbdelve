@@ -1864,12 +1864,14 @@ fn split_screen_keeps_both_buffers_and_runs_only_the_focused_one(cx: &mut TestAp
             let session = &workspace.read(cx).profile().unwrap().session;
             session
                 .results(
-                    session
+                    workspace
+                        .read(cx)
                         .split
                         .as_ref()
                         .unwrap()
-                        .sibling(session.active_pane)
+                        .sibling(workspace.read(cx).active_pane)
                         .unwrap()
+                        .selected
                         .tab,
                 )
                 .unwrap()
@@ -2083,14 +2085,17 @@ fn split_screen_closes_local_tabs_before_collapsing_the_group(cx: &mut TestAppCo
         new_query_tab(&workspace, cx);
         workspace.read_with(cx, |w, _| {
             let session = &w.profile().unwrap().session;
-            assert_eq!(session.pane_tabs(), vec![Tab::Object(id), session.active]);
             assert_eq!(
-                session
-                    .split
+                w.pane_tabs(w.profile().unwrap()),
+                vec![Tab::Object(id), session.active]
+            );
+            assert_eq!(
+                w.split
                     .as_ref()
                     .unwrap()
-                    .sibling(session.active_pane)
+                    .sibling(w.active_pane)
                     .unwrap()
+                    .selected
                     .tab,
                 Tab::Object(id)
             );
@@ -2099,10 +2104,7 @@ fn split_screen_closes_local_tabs_before_collapsing_the_group(cx: &mut TestAppCo
         settle(cx);
         assert!(cx.debug_bounds("focus-other-pane").is_some());
         workspace.read_with(cx, |w, _| {
-            assert_eq!(
-                w.profile().unwrap().session.pane_tabs(),
-                vec![Tab::Object(id)]
-            )
+            assert_eq!(w.pane_tabs(w.profile().unwrap()), vec![Tab::Object(id)])
         });
         cx.dispatch_action(crate::actions::CloseAllTabs);
         settle(cx);
@@ -2128,7 +2130,7 @@ fn split_screen_keeps_tab_order_navigation_and_close_others_local(cx: &mut TestA
         let local = |cx: &mut VisualTestContext| {
             workspace.read_with(cx, |w, _| {
                 let session = &w.profile().unwrap().session;
-                (session.pane_tabs(), session.active)
+                (w.pane_tabs(w.profile().unwrap()), session.active)
             })
         };
         assert_eq!(local(cx), (vec![all[2].1, all[3].1], all[3].1));
@@ -2166,15 +2168,17 @@ fn split_screen_drag_between_strips_leaves_the_source_group_open(cx: &mut TestAp
         workspace.read_with(cx, |w, _| {
             let session = &w.profile().unwrap().session;
             assert_eq!(session.active, a);
-            assert_eq!(session.pane_tabs(), vec![a, c]);
+            assert_eq!(w.pane_tabs(w.profile().unwrap()), vec![a, c]);
             assert_eq!(
-                session
-                    .split
+                w.split
                     .as_ref()
                     .unwrap()
-                    .sibling(session.active_pane)
+                    .sibling(w.active_pane)
                     .unwrap()
-                    .tabs,
+                    .tabs
+                    .iter()
+                    .map(|v| v.tab)
+                    .collect::<Vec<_>>(),
                 vec![b]
             );
         });
@@ -2237,16 +2241,16 @@ fn split_screen_refused_row_keeps_shared_view_selected_and_new_tabs_visible(
         workspace.read_with(cx, |w, _| {
             let s = &w.profile().unwrap().session;
             assert_eq!(s.active, Tab::Object(id));
-            let group = s.split.as_ref().unwrap().get(s.active_pane).unwrap();
-            assert_eq!(group.tab, s.active);
-            assert!(group.tabs.contains(&s.active));
+            let group = w.split.as_ref().unwrap().get(w.active_pane).unwrap();
+            assert_eq!(group.selected.tab, s.active);
+            assert!(group.tabs.contains(&group.selected));
         });
         workspace.update_in(cx, |w, window, cx| {
             w.new_query(&crate::actions::NewQuery, window, cx);
             let s = &w.profile().unwrap().session;
             assert_eq!(s.active, Tab::Object(id));
             assert!(
-                s.pane_tabs()
+                w.pane_tabs(w.profile().unwrap())
                     .contains(&Tab::Query(s.queries.last().unwrap().id))
             );
         });
@@ -2271,7 +2275,7 @@ fn split_screen_close_all_skips_an_in_flight_shared_row(cx: &mut TestAppContext)
             w.close_all_tabs(&crate::actions::CloseAllTabs, window, cx);
             let session = &w.profile().unwrap().session;
             assert_eq!(session.strip_tabs(), vec![Tab::Object(id)]);
-            assert!(session.shared(Tab::Object(id)));
+            assert!(w.shared(Tab::Object(id)));
         });
         settle(cx);
         assert_eq!(
@@ -2300,13 +2304,13 @@ fn split_screen_close_all_waits_for_the_refused_row_before_other_tabs(cx: &mut T
         settle(cx);
         assert!(discard_holds(&workspace, cx).is_some());
         workspace.read_with(cx, |w, _| {
-            assert_eq!(w.profile().unwrap().session.pane_tabs().len(), 2)
+            assert_eq!(w.pane_tabs(w.profile().unwrap()).len(), 2)
         });
         answer_discard(&workspace, cx, true);
         settle(cx);
         workspace.read_with(cx, |w, _| {
             let session = &w.profile().unwrap().session;
-            assert!(session.split.is_none());
+            assert!(w.split.is_none());
             assert_eq!(session.strip_tabs(), vec![Tab::Object(id)]);
         });
         quit(workspace, cx);
@@ -2328,7 +2332,7 @@ fn split_screen_document_retirement_selects_a_survivor(cx: &mut TestAppContext) 
         workspace.read_with(cx, |w, _| {
             let s = &w.profile().unwrap().session;
             assert_eq!(s.active, survivor);
-            assert!(s.split.is_none());
+            assert!(w.split.is_none());
         });
         quit(workspace, cx);
     });
@@ -2356,7 +2360,7 @@ fn exiting_split_screen_during_a_row_save_keeps_the_current_tab(cx: &mut TestApp
         );
         workspace.read_with(cx, |w, _| {
             let session = &w.profile().unwrap().session;
-            assert!(session.split.is_none());
+            assert!(w.split.is_none());
             assert_eq!(session.active, Tab::Object(id));
         });
         quit(workspace, cx);
@@ -2391,15 +2395,7 @@ fn split_screen_rebuilt_during_a_save_ignores_an_earlier_hide(cx: &mut TestAppCo
             Some("robin")
         );
         workspace.read_with(cx, |w, _| {
-            let session = &w.profile().unwrap().session;
-            assert!(
-                session
-                    .split
-                    .as_ref()
-                    .unwrap()
-                    .sibling(session.active_pane)
-                    .is_some()
-            );
+            assert!(w.split.as_ref().unwrap().sibling(w.active_pane).is_some());
         });
         quit(workspace, cx);
     });
@@ -2446,40 +2442,372 @@ fn split_screen_stale_menu_actions_cannot_target_another_query(cx: &mut TestAppC
 }
 
 #[gpui::test]
-fn split_screen_resizes_and_stays_with_its_connection(cx: &mut TestAppContext) {
+fn split_screen_keyboard_focus_reveals_an_offscreen_pane(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_resize(gpui::size(gpui::px(1440.), gpui::px(900.)));
+        let first = strip_chips(&workspace, cx)[0].1;
+        for _ in 0..3 {
+            cx.simulate_keystrokes("secondary-k right");
+            settle(cx);
+        }
+        let last = strip_chips(&workspace, cx)[3].1;
+        cx.simulate_resize(gpui::size(gpui::px(610.), gpui::px(550.)));
+        settle(cx);
+        for (key, tab) in [
+            ("secondary-k shift-left", first),
+            ("secondary-k shift-right", last),
+        ] {
+            for _ in 0..3 {
+                cx.simulate_keystrokes(key);
+                settle(cx);
+            }
+            workspace.read_with(cx, |w, _| {
+                let bounds = w.pane().unwrap().bounds.get();
+                let viewport = w.tab_strip.panes.bounds();
+                assert_eq!(w.pane().unwrap().selected.tab, tab);
+                assert!(bounds.left() >= viewport.left() - gpui::px(1.));
+                assert!(bounds.right() <= viewport.right() + gpui::px(1.));
+            });
+        }
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn split_screen_focus_shortcuts_follow_nested_panes(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = a_in_front_of_b(cx, "");
+        cx.simulate_resize(gpui::size(gpui::px(1440.), gpui::px(1000.)));
+        cx.simulate_input("select 1");
+        click_selector(cx, "split-menu");
+        click_selector(cx, "split-right");
+        activate_by_id(&workspace, cx, "b");
+        cx.simulate_input("select 2");
+        click_selector(cx, "split-menu");
+        click_selector(cx, "split-down");
+        cx.simulate_keystrokes("secondary-a");
+        cx.simulate_input("select 3");
+        for (keys, owner, sql) in [
+            ("secondary-k shift-up", "b", "select 2"),
+            ("secondary-k shift-down", "b", "select 3"),
+            ("secondary-k shift-left", "a", "select 1"),
+            ("secondary-k shift-left", "a", "select 1"),
+            ("secondary-k shift-right", "b", "select 2"),
+        ] {
+            cx.simulate_keystrokes(keys);
+            settle(cx);
+            assert_eq!(front_profile(&workspace, cx), owner, "{keys}");
+            assert_eq!(buffer(&workspace, cx), sql, "{keys}");
+            assert!(editor_has_keyboard(&workspace, cx));
+        }
+        workspace.update(cx, |w, _| {
+            w.profile_mut().unwrap().session.pending_forget = Some("pending.sql".into())
+        });
+        cx.simulate_keystrokes("secondary-k shift-down");
+        settle(cx);
+        workspace.update(cx, |w, _| {
+            let session = &mut w.profile_mut().unwrap().session;
+            assert!(session.pending_forget.take().is_some());
+            // A completed transaction can leave a hidden Auto prompt behind.
+            session.auto_commit_prompt = Some(crate::session::AutoCommitPrompt {
+                statements_shown: false,
+            });
+        });
+        assert_eq!(buffer(&workspace, cx), "select 2");
+        let overrides = HashMap::from([("focus_pane_left".into(), "secondary-k 7".into())]);
+        cx.update(|_, cx| cx.bind_keys(keybindings::build_bindings(&overrides)));
+        workspace.update(cx, |w, _| w.settings.custom_keybindings = overrides);
+        cx.simulate_keystrokes("secondary-k 7");
+        settle(cx);
+        assert_eq!(front_profile(&workspace, cx), "a");
+        assert_eq!(buffer(&workspace, cx), "select 1");
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn split_screen_drag_another_connection_then_disconnect_it(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = a_in_front_of_b(cx, "view_mode = \"complex\"");
+        cx.simulate_resize(gpui::size(gpui::px(1440.), gpui::px(980.)));
+        cx.simulate_input("select 10");
+        let chips = strip_chips(&workspace, cx);
+        assert_eq!(chips[0].1, chips[1].1);
+        let from = chip_part(cx, "", "b", chips[1].1).unwrap().center();
+        drag(cx, from, gpui::point(gpui::px(1390.), gpui::px(500.)));
+        assert_eq!(front_profile(&workspace, cx), "b");
+        assert!(cx.debug_bounds("focus-other-pane").is_some());
+        assert_eq!(
+            selected_connections_row(&workspace, cx),
+            Some(connection_row("b"))
+        );
+        assert!(buffer(&workspace, cx).is_empty());
+        cx.dispatch_action(crate::actions::Disconnect);
+        settle(cx);
+        assert_eq!(front_profile(&workspace, cx), "a");
+        assert_eq!(
+            selected_connections_row(&workspace, cx),
+            Some(connection_row("a"))
+        );
+        assert_eq!(buffer(&workspace, cx), "select 10");
+        assert!(cx.debug_bounds("focus-other-pane").is_none());
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn split_screen_refused_switch_stops_sidebar_commands(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        crate::IGNORE_ENVIRONMENT.set(true);
+        let profiles = sqlite_profile("a", "Birds", "") + &sqlite_profile("b", "Flocks", "");
+        let (workspace, cx) = launch_connections(cx, THREE_BIRDS, "", &profiles);
+        cx.simulate_resize(gpui::size(gpui::px(1400.), gpui::px(900.)));
+        click_selector(cx, "split-menu");
+        click_selector(cx, "split-right");
+        let (_, grid) = refused_row_view(&workspace, cx);
+        let before = strip_chips(&workspace, cx);
+        workspace.update_in(cx, |w, window, cx| {
+            assert!(!w.make_front("b", cx));
+            w.new_query_here("b", None, None, window, cx);
+            let count = w.profiles.len();
+            w.open_data_files(vec!["birds.csv".into()], window, cx);
+            assert_eq!(w.profiles.len(), count);
+        });
+        settle(cx);
+        assert_eq!(front_profile(&workspace, cx), "a");
+        assert_eq!(strip_chips(&workspace, cx), before);
+        assert!(refused_row(&grid, cx).is_some());
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn split_screen_refused_panel_text_stays_on_its_connection(cx: &mut TestAppContext) {
+    refused_panel_switch(cx, "b");
+}
+
+#[gpui::test]
+fn split_screen_refused_panel_text_stays_in_its_pane(cx: &mut TestAppContext) {
+    refused_panel_switch(cx, "a");
+}
+
+fn refused_panel_switch(cx: &mut TestAppContext, owner: &str) {
+    store::tests::with_home(|| {
+        crate::IGNORE_ENVIRONMENT.set(true);
+        let profiles = sqlite_profile("a", "Birds", "") + &sqlite_profile("b", "Flocks", "");
+        let (workspace, cx) = launch_connections(
+            cx,
+            "create table birds (id integer primary key, name text not null, b blob); insert into birds values (1, 'wren', x'4142'), (2, 'tit', x'4142');",
+            "",
+            &profiles,
+        );
+        cx.simulate_resize(gpui::size(gpui::px(1800.), gpui::px(940.)));
+        click_selector(cx, "split-menu");
+        click_selector(cx, "split-right");
+        activate_by_id(&workspace, cx, owner);
+        let (_, grid) = open_in_row_mode(&workspace, cx);
+        focus_grid(&grid, cx);
+        ring_on(&grid, cx, 0, 1);
+        cx.simulate_keystrokes("secondary-k r");
+        settle(cx);
+        press(cx, "secondary-shift-e");
+        let input = row_panel_input(&workspace, cx, 2);
+        cx.update(|window, cx| input.update(cx, |input, cx| input.set_value("0xZZ", window, cx)));
+        settle(cx);
+        let left = cx.debug_bounds("focus-other-pane").unwrap().center();
+        cx.simulate_click(left, gpui::Modifiers::default());
+        settle(cx);
+        assert_eq!(front_profile(&workspace, cx), owner);
+        let dir = store::dbdelve_directory().unwrap();
+        let db = dir.join("other.sqlite");
+        let sql = dir.join("other.sql");
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch("create table other(id integer)")
+            .unwrap();
+        std::fs::write(&sql, "select * from other;").unwrap();
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_files(vec![db, sql.clone()], window, cx)
+        });
+        settle(cx);
+        workspace.read_with(cx, |w, _| {
+            assert_eq!(w.profiles.len(), 2);
+            assert!(w.tab_on_file(&sql).is_none());
+        });
+        let input = row_panel_input(&workspace, cx, 2);
+        assert_eq!(
+            input.read_with(cx, |input, _| input.value().to_string()),
+            "0xZZ"
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn split_screen_focus_keeps_a_parked_batch_paused(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = a_in_front_of_b(cx, "view_mode = \"complex\"");
+        cx.simulate_resize(gpui::size(gpui::px(1440.), gpui::px(900.)));
+        let tab = strip_chips(&workspace, cx)[0].1;
+        click_selector(cx, "split-menu");
+        click_selector(cx, "split-right");
+        activate_by_id(&workspace, cx, "b");
+        let commands = palette_hints(&workspace, cx);
+        assert!(commands.iter().any(|(label, _)| label == "Move tab left"));
+        assert!(!commands.iter().any(|(label, _)| label == "Move tab right"));
+        let left = chip_part(cx, "", "a", tab).unwrap().center();
+        let right = chip_part(cx, "", "b", tab).unwrap().center();
+        assert!(left.x < right.x);
+        workspace.update(cx, |w, _| {
+            let a = w.profiles.iter_mut().find(|p| p.id == "a").unwrap();
+            a.session.parked.push((tab, a.generation));
+        });
+        cx.simulate_click(left, gpui::Modifiers::default());
+        settle(cx);
+        assert_eq!(front_profile(&workspace, cx), "a");
+        assert_eq!(
+            selected_connections_row(&workspace, cx),
+            Some(connection_row("a"))
+        );
+        workspace.read_with(cx, |w, _| {
+            let a = w.profile().unwrap();
+            assert_eq!(a.session.parked, [(tab, a.generation)]);
+        });
+        cx.executor().allow_parking();
+        cx.simulate_input("select 1; select 2;");
+        cx.simulate_keystrokes("secondary-a secondary-enter");
+        // Concurrent reads reserve their result slots before the worker
+        // threads have answered. Wait for the rows, not just the slots.
+        let wait_for_rows = |cx: &mut VisualTestContext, count: usize| {
+            drive_until(cx, |cx| {
+                query_tab(&workspace, cx, |tab, _, _| {
+                    tab.queue.as_ref().is_some_and(|queue| {
+                        !queue.awaiting
+                            && queue.done.len() == count
+                            && queue.done.iter().all(|result| {
+                                matches!(result.state, QueryState::Complete { rows: 1, .. })
+                            })
+                    })
+                })
+            });
+            workspace.read_with(cx, |w, _| {
+                assert!(w.profile().unwrap().session.parked.is_empty())
+            });
+        };
+        wait_for_rows(cx, 2);
+        // A server sort has the tab's grid when activation tries to
+        // resume. The next activation should send the remaining SQL once.
+        workspace.update_in(cx, |w, window, cx| {
+            let a = w.profile_mut().unwrap();
+            let Tab::Query(id) = tab else { unreachable!() };
+            a.session.parked.push((tab, a.generation));
+            let query = a.session.query_tab_mut(id).unwrap();
+            let queue = query.queue.as_mut().unwrap();
+            let start = queue.sql.len();
+            queue.sql.push_str("select 3;");
+            queue.remaining.push(start..queue.sql.len());
+            queue.spare.push(crate::result_grid::new_grid(window, cx));
+            let old = std::mem::replace(
+                &mut query.query,
+                QueryState::Running {
+                    started: std::time::Instant::now(),
+                    cancelling: None,
+                    cancel: crate::db::CancelToken::default(),
+                },
+            );
+            w.resume_parked(cx);
+            w.profile_mut()
+                .unwrap()
+                .session
+                .query_tab_mut(id)
+                .unwrap()
+                .query = old;
+            w.resume_parked(cx);
+        });
+        wait_for_rows(cx, 3);
+        query_tab(&workspace, cx, |tab, _, _| {
+            let queue = tab.queue.as_ref().unwrap();
+            assert_eq!(queue.done.len(), 3);
+            assert_eq!(queue.done[2].sql, "select 3;");
+            assert!(queue.remaining.is_empty());
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn split_screen_runs_on_two_databases_and_follows_focus(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        crate::IGNORE_ENVIRONMENT.set(true);
+        let dir = store::dbdelve_directory().unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let other = dir.join("second.db");
+        rusqlite::Connection::open(&other)
+            .unwrap()
+            .execute_batch(
+                "create table birds(name text); insert into birds values ('swift'),('owl');",
+            )
+            .unwrap();
+        let profiles = sqlite_profile("a", "Birds", "")
+            + &sqlite_profile("b", "Flocks", "")
+                .replace("DB_PATH", &format!("{:?}", other.display().to_string()));
+        let (workspace, cx) = launch_connections(
+            cx,
+            "create table birds(name text); insert into birds values ('robin');",
+            "",
+            &profiles,
+        );
+        cx.simulate_resize(gpui::size(gpui::px(1450.), gpui::px(900.)));
+        let run = |cx: &mut VisualTestContext| -> &'static str {
+            query_tab(&workspace, cx, |tab, _, _| {
+                format!("run-editor-{:?}", tab.editor.entity_id()).leak()
+            })
+        };
+        let sql = "select * from birds";
+        cx.simulate_input(sql);
+        let a = run(cx);
         click_selector(cx, "split-menu");
         click_selector(cx, "split-right");
         let left = cx.debug_bounds("focus-other-pane").unwrap();
         let edge = gpui::point(left.right(), left.center().y);
         drag(cx, edge, edge + gpui::point(gpui::px(60.), gpui::px(0.)));
-        assert!(cx.debug_bounds("focus-other-pane").unwrap().right() > left.right());
-
         let resized = cx.debug_bounds("focus-other-pane").unwrap();
+        assert!(resized.right() > left.right());
         activate_by_id(&workspace, cx, "b");
-        assert!(cx.debug_bounds("focus-other-pane").is_none());
-        click_selector(cx, "split-menu");
-        click_selector(cx, "split-right");
-        assert!(cx.debug_bounds("focus-other-pane").unwrap().right() < resized.right());
-        activate_by_id(&workspace, cx, "a");
         assert_eq!(cx.debug_bounds("focus-other-pane").unwrap(), resized);
-        workspace.update_in(cx, |w, window, cx| {
-            let session = &w.profile().unwrap().session;
-            let other = session
-                .split
-                .as_ref()
-                .unwrap()
-                .sibling(session.active_pane)
-                .unwrap()
-                .tab;
-            w.close_chip(w.active.unwrap(), other, window, cx);
-            // Even a deferred activation cannot bring a closed peer back.
-            w.activate_tab(other, window, cx);
-        });
+        cx.simulate_input(sql);
+        let b = run(cx);
+        let left = cx.debug_bounds(a).unwrap().center();
+        let right = cx.debug_bounds(b).unwrap().center();
+        assert!(left.x < right.x);
+        for (point, id, count) in [
+            (left, "a", 1),
+            (right, "b", 2),
+            (left, "a", 1),
+            (right, "b", 2),
+        ] {
+            cx.simulate_click(point, gpui::Modifiers::default());
+            settle(cx);
+            assert_eq!(front_profile(&workspace, cx), id);
+            query_tab(&workspace, cx, |tab, _, _| {
+                assert!(matches!(tab.query,QueryState::Complete{rows,..} if rows==count))
+            });
+        }
+        cx.simulate_keystrokes("secondary-t");
         settle(cx);
-        assert!(cx.debug_bounds("focus-other-pane").is_none());
-        assert!(editor_has_keyboard(&workspace, cx));
+        assert_eq!(front_profile(&workspace, cx), "b");
+        assert_eq!(cx.debug_bounds(a).unwrap().center(), left);
+        assert!(buffer(&workspace, cx).is_empty());
+        cx.simulate_keystrokes("secondary-w");
+        settle(cx);
+        assert_eq!(buffer(&workspace, cx), sql);
+        cx.simulate_keystrokes("secondary-w");
+        settle(cx);
+        assert_eq!(front_profile(&workspace, cx), "a");
+        assert_eq!(buffer(&workspace, cx), sql);
+        assert_eq!(cx.debug_bounds(a).unwrap().center(), left);
+        assert_eq!(cx.debug_bounds("focus-other-pane").unwrap(), resized);
         quit(workspace, cx);
     });
 }
@@ -7433,9 +7761,9 @@ fn disconnecting_or_reconnecting_drops_every_session_and_database_catalog(cx: &m
         assert_eq!(held_of_other_databases(&workspace, cx), (1, 1));
 
         // Another profile's removal leaves this one's alone.
-        workspace.update(cx, |workspace, cx| {
+        workspace.update_in(cx, |workspace, window, cx| {
             let z = workspace.profiles.iter().position(|p| p.id == "z");
-            workspace.remove_profile(z.expect("z is listed"), cx);
+            workspace.remove_profile(z.expect("z is listed"), window, cx);
         });
         settle(cx);
         assert_eq!(held_of_other_databases(&workspace, cx), (1, 1));
@@ -17215,7 +17543,9 @@ fn a_dialog_left_open_over_a_removed_profile_grants_nothing(cx: &mut TestAppCont
             surface(&workspace, cx)
         );
 
-        workspace.update(cx, |workspace, cx| workspace.remove_profile(0, cx));
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.remove_profile(0, window, cx)
+        });
         settle(cx);
         assert_eq!(front_dialog(&workspace, cx), None);
 
@@ -22009,7 +22339,9 @@ fn removing_a_profile_rejects_its_pending_calls(cx: &mut TestAppContext) {
         settle(cx);
         assert_eq!(front_approval_id(&workspace, cx), Some(orders));
 
-        workspace.update(cx, |workspace, cx| workspace.remove_profile(0, cx));
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.remove_profile(0, window, cx)
+        });
         settle(cx);
         assert_eq!(orders_answers.try_recv().ok(), Some(swept()));
         assert_eq!(pending_calls(&workspace, cx), [reports]);
@@ -25348,13 +25680,13 @@ fn hiding_or_removing_a_profile_ends_its_reads_and_drops_its_connection(cx: &mut
         // Removal reaches a lane that has its connection, too.
         let (first, first_answers) = inject_read(&workspace, cx, "Billing", "SELECT 4");
         let (second, second_answers) = inject_read(&workspace, cx, "Billing", "SELECT 5");
-        workspace.update(cx, |workspace, cx| {
+        workspace.update_in(cx, |workspace, window, cx| {
             let index = workspace
                 .profiles
                 .iter()
                 .position(|profile| profile.id == "billing")
                 .expect("Billing is in the list");
-            workspace.remove_profile(index, cx)
+            workspace.remove_profile(index, window, cx)
         });
         assert_eq!(first_answers.try_recv().ok(), Some(swept()));
         assert_eq!(second_answers.try_recv().ok(), Some(swept()));
@@ -30432,13 +30764,13 @@ fn adding_renaming_and_removing_a_connection_redraws_the_connections_tree(cx: &m
         settle(cx);
         assert_eq!(listed(&workspace, cx), 4);
 
-        workspace.update(cx, |workspace, cx| {
+        workspace.update_in(cx, |workspace, window, cx| {
             let index = workspace
                 .profiles
                 .iter()
                 .position(|profile| profile.id == id)
                 .expect("the connection is still there");
-            workspace.remove_profile(index, cx);
+            workspace.remove_profile(index, window, cx);
         });
         settle(cx);
         assert_eq!(connections_row(&workspace, cx, &row), None);
@@ -32756,7 +33088,7 @@ fn the_strip_in_simple_mode_is_the_front_connections_alone(cx: &mut TestAppConte
 }
 
 #[gpui::test]
-fn only_the_front_connections_chips_can_be_dragged(cx: &mut TestAppContext) {
+fn only_the_front_connections_chips_reorder_in_the_flat_strip(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = a_in_front_of_b(cx, "view_mode = \"complex\"");
         let dragging = |cx: &mut VisualTestContext| {
@@ -32777,9 +33109,9 @@ fn only_the_front_connections_chips_can_be_dragged(cx: &mut TestAppContext) {
                 cx.update(|window, cx| window.draw(cx).clear(cx));
             }
             let held = dragging(cx);
-            // Let go well below the chip: over it, the press would be a click
-            // and bring its connection forward.
-            let off = from + gpui::point(gpui::px(12.), gpui::px(300.));
+            // Release above the strip. A chip would activate on click,
+            // and a pane edge would accept even another connection's tab.
+            let off = gpui::point(from.x, gpui::px(2.));
             cx.simulate_mouse_move(off, gpui::MouseButton::Left, none);
             cx.simulate_mouse_up(off, gpui::MouseButton::Left, none);
             settle(cx);
@@ -32792,7 +33124,7 @@ fn only_the_front_connections_chips_can_be_dragged(cx: &mut TestAppContext) {
         assert!(pick_up(cx, &a.0, a.1), "the front connection's chip drags");
         assert!(
             !pick_up(cx, &b.0, b.1),
-            "another connection's chip is not dragged"
+            "another connection cannot reorder the front strip"
         );
         assert_eq!(front_profile(&workspace, cx), "a");
 
@@ -34120,13 +34452,13 @@ fn removing_a_connection_takes_its_stored_rows_and_leaves_the_others(cx: &mut Te
         );
         assert_eq!(b_before.1, [table_row("b", "birds")]);
 
-        workspace.update(cx, |workspace, cx| {
+        workspace.update_in(cx, |workspace, window, cx| {
             let at = workspace
                 .profiles
                 .iter()
                 .position(|profile| profile.id == "b")
                 .expect("b is listed");
-            workspace.remove_profile(at, cx);
+            workspace.remove_profile(at, window, cx);
         });
         settle(cx);
         let file = std::fs::read_to_string(
@@ -34573,6 +34905,17 @@ fn a_dropped_database_file_connects_in_its_own_profile_and_a_second_drop_finds_i
             ),
             "dropping either file again brings its profile back rather than making one"
         );
+
+        drive_until(cx, |cx| {
+            workspace.read_with(cx, |w, _| w.profile().unwrap().connection().is_some())
+        });
+        workspace.update(cx, |w, _| {
+            w.profile_mut().unwrap().state = ProfileState::Idle;
+        });
+        drop_files(&workspace, cx, vec![shop.clone()]);
+        drive_until(cx, |cx| {
+            workspace.read_with(cx, |w, _| w.profile().unwrap().connection().is_some())
+        });
 
         let archive = shop.with_file_name("archive.db");
         std::fs::create_dir(&archive).expect("the directory must be creatable");

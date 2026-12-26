@@ -248,20 +248,26 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   chip's icon in its ink, and the rail under the front chip in that ink
   instead of the accent (legibility: `a_tab_rail_reads_in_every_theme`). No
   chip has a fill but the one being dragged, so a tab never reads as one more
-  of the pill toggles under the strip. Only the front connection's chips
-  drag, because the strip's bounds and glide are keyed by `TabKey`, which is
-  per connection (`ponytail:` in `render_tab_strip`: key them by connection and
-  tab to lift it); another connection's chip is reordered after a click.
+  of the pill toggles under the strip. In the flat strip, horizontal reordering uses
+  connection-local keys and is limited to the front connection. Any chip
+  can be dragged to an edge because `DragTab` carries its owner.
 - **Split the active pane** with the split button beside New Query or
   Cmd/Ctrl+K followed by an arrow. Each leaf of `TabSplit` owns a tab
-  order, selection and focus handle. `Session.active_pane` identifies the
-  group and `Session.active` identifies its selected tab. Splitting a
+  order, selection and focus handle. `Workspace.active_pane` identifies
+  the group. Each `PaneTab` pairs a profile ID with a connection-local
+  tab. Focus sets the front profile and its `Session.active` for the
+  title bar, sidebar and commands without resuming a parked SQL batch.
+  Choosing a connection brings its unplaced tabs into the focused group. Splitting a
   scratch query copies its SQL, binding and row limit into a fresh query.
   File and object views share a tab, so only the final close retires it.
-  Cycling, reordering and Close Others operate on `pane_tabs()`. The
+  Cycling and reordering use the full group. Close Others only affects
+  the same connection within that group (`pane_tabs`). The
   connection still persists one flat list of documents.
   Drag a tab to an edge to move it into a new group, or to the centre or
   strip to join a group. `tab_drag::landing` drives both preview and drop.
+  Cmd/Ctrl+K then Shift+Arrow focuses the pane across the middle of
+  that edge using the measured layout. Each direction is rebindable.
+  A conflicting saved shortcut or prefix leaves that default unbound.
   Hide Pane moves its tabs into a neighbour. Exit split screen restores
   the connection strip.
 - **The titlebar's All connections button opens the palette on Connections**

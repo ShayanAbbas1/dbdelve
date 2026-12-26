@@ -7225,8 +7225,9 @@ fn shortcut_menu(
         submenu.item(
             PopupMenuItem::new("New Folder…").on_click(move |_, window, cx| {
                 _ = submenu_workspace.update(cx, |workspace, cx| {
-                    workspace.make_front(&submenu_profile, cx);
-                    workspace.new_folder(Some(submenu_member.clone()), window, cx)
+                    if workspace.make_front(&submenu_profile, cx) {
+                        workspace.new_folder(Some(submenu_member.clone()), window, cx)
+                    }
                 });
             }),
         )
@@ -7416,8 +7417,9 @@ fn on_profile(
     act: impl FnOnce(&mut Workspace, &mut Context<Workspace>),
 ) {
     _ = workspace.update(cx, |workspace, cx| {
-        workspace.make_front(profile, cx);
-        act(workspace, cx)
+        if workspace.make_front(profile, cx) {
+            act(workspace, cx)
+        }
     });
 }
 

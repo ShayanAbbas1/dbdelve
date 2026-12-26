@@ -523,6 +523,7 @@ pub enum Command {
     SplitLeft,
     SplitUp,
     SplitDown,
+    FocusPane(crate::tab_drag::Side),
     HidePane,
     ToggleRowPanel,
     ToggleRowEdit,
@@ -5076,8 +5077,20 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
         );
     }
 
-    let strip = session.strip_tabs();
-    if let Some(at) = strip.iter().position(|tab| *tab == session.active) {
+    let (at, len) = match workspace.pane() {
+        Some(pane) => (
+            pane.tabs.iter().position(|view| view == &pane.selected),
+            pane.tabs.len(),
+        ),
+        None => {
+            let strip = session.strip_tabs();
+            (
+                strip.iter().position(|tab| *tab == session.active),
+                strip.len(),
+            )
+        }
+    };
+    if let Some(at) = at {
         if at > 0 {
             items.push(bound(
                 command(
@@ -5089,7 +5102,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
                 "move_tab_left",
             ));
         }
-        if at + 1 < strip.len() {
+        if at + 1 < len {
             items.push(bound(
                 command(
                     "Move tab right",
@@ -5720,6 +5733,20 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
             "collapse_all_schemas",
         ));
     }
+    if workspace.split.is_some() {
+        use crate::tab_drag::Side;
+        for (label, id, side) in [
+            ("Focus pane left", "focus_pane_left", Side::Left),
+            ("Focus pane right", "focus_pane_right", Side::Right),
+            ("Focus pane up", "focus_pane_up", Side::Up),
+            ("Focus pane down", "focus_pane_down", Side::Down),
+        ] {
+            items.push(bound(
+                command(label, icon::SPLIT, Command::FocusPane(side), WINDOW),
+                id,
+            ));
+        }
+    }
     if session.is_open(session.active) {
         items.push(bound(
             command("Split right", icon::SPLIT, Command::SplitRight, WINDOW),
@@ -5737,7 +5764,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
             command("Split down", icon::SPLIT_DOWN, Command::SplitDown, WINDOW),
             "split_down",
         ));
-        if session.split.is_some() {
+        if workspace.split.is_some() {
             items.push(bound(
                 command("Hide pane", icon::CLOSE, Command::HidePane, WINDOW),
                 "hide_pane",

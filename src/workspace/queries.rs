@@ -555,9 +555,8 @@ impl Workspace {
         // A new run replaces the results it was showing. If this submission
         // returns more than one set, `advance_queue` opens its result picker.
         if let Tab::Query(id) = tab
-            && let Some(query) = self
-                .profile_mut()
-                .and_then(|profile| profile.session.query_tab_mut(id))
+            && let Some(profile) = self.profile_mut()
+            && let Some(query) = profile.session.query_tab_mut(id)
         {
             query.queue = None;
             // With the old queue goes the claim on the snapshots it was
@@ -565,6 +564,7 @@ impl Workspace {
             // never show again and the next relaunch would raise a strip
             // over one result.
             query.queued_results = 0;
+            profile.session.parked.retain(|(owner, _)| *owner != tab);
         }
         self.sent_from(tab, start, &sql);
         self.execute_own(sql, tab, None, cx);
@@ -610,6 +610,9 @@ impl Workspace {
         let Some(profile) = self.profile_mut() else {
             return;
         };
+        // A parked continuation belongs to the old batch. Pane focus can
+        // return here without draining it, even on the same generation.
+        profile.session.parked.retain(|(owner, _)| *owner != tab);
         let engine = profile.config.engine();
         let texts: Vec<&str> = statements
             .iter()
@@ -990,6 +993,15 @@ impl Workspace {
         let generation = profile.generation;
         for (tab, ran_on) in std::mem::take(&mut profile.session.parked) {
             if ran_on == generation {
+                // A server sort can borrow the last grid while its batch
+                // is parked. Its result won't advance the queue. Leave the
+                // continuation for the next explicit activation.
+                if let Some(profile) = self.profile_mut()
+                    && profile.session.running(tab)
+                {
+                    profile.session.parked.push((tab, ran_on));
+                    continue;
+                }
                 self.send_next_statement(tab, cx);
                 continue;
             }
@@ -1027,7 +1039,10 @@ impl Workspace {
         let Some(queue) = &mut query.queue else {
             return;
         };
-        if queue.remaining.is_empty() {
+        if queue.awaiting
+            || matches!(query.query, QueryState::Running { .. })
+            || queue.remaining.is_empty()
+        {
             return;
         }
         let range = queue.remaining.remove(0);
@@ -1241,6 +1256,7 @@ impl Workspace {
         let Some(profile) = self.profile_mut() else {
             return;
         };
+        profile.session.parked.retain(|(owner, _)| *owner != tab);
         if profile.session.queue_failure == Some(tab) {
             profile.session.queue_failure = None;
         }
@@ -1473,6 +1489,7 @@ impl Workspace {
         // default, which groups every untitled buffer ahead of the file tabs
         // and objects regardless of when each was opened.
         profile.session.place_last(TabKey::Unsaved(id));
+        self.register_pane_tab(Tab::Query(id));
         // ponytail: a bound tab completes from the profile's own catalog, not
         // its database's; the upgrade is a provider per (profile, database)
         // catalog.
@@ -1509,9 +1526,7 @@ impl Workspace {
             .is_some_and(|file| !profile.listed_files().contains(&file.path));
         let scratch_unread = closed.scratch_unread;
         let profile_id = profile.id.clone();
-        if let Some(fallback) = in_front {
-            self.front_after_close(fallback, window, cx);
-        }
+        self.retire_tab(Tab::Query(id), in_front, window, cx);
         if unlisted {
             self.refresh_query_library(&profile_id, cx);
         }
