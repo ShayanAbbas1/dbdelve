@@ -1527,13 +1527,7 @@ pub(crate) fn section_label(t: Theme, label: &str) -> impl IntoElement {
         .child(label.to_uppercase())
 }
 
-/// A keycap, drawn the way the platform draws one in a menu. Reads a stroke in
-/// GPUI's binding syntax so the hint and the binding cannot drift apart.
-pub(crate) fn keycap(stroke: &'static str) -> Kbd {
-    Kbd::new(Keystroke::parse(stroke).expect("keycap strokes are compile-time constants"))
-}
-
-/// The same cap as plain text, for the readouts that run as a sentence rather
+/// A keycap as plain text, for the readouts that run as a sentence rather
 /// than carrying a chip of their own. `Kbd`'s own formatter, so a cap written
 /// into a string reads the way the drawn ones do -- `⌘0` on macOS, `Ctrl+0`
 /// where there is no Command key.
@@ -1636,23 +1630,6 @@ pub(crate) fn keycaps(chord: &str, t: Theme) -> Div {
         .items_center()
         .gap(px(layout::KEYCAP_GAP))
         .children(keycap_parts(chord).into_iter().map(|key| key_chip(key, t)))
-}
-
-/// A shortcut hint and what it does, in the app face rather than the editor's
-/// monospace -- these are sentences about the UI, not query output.
-pub(crate) fn key_hint(
-    t: Theme,
-    stroke: &'static str,
-    explanation: &'static str,
-) -> impl IntoElement {
-    div()
-        .flex()
-        .items_center()
-        .gap(px(layout::SPACE_SM))
-        .text_size(px(layout::chrome(layout::TEXT_SM)))
-        .text_color(t.text_faint)
-        .child(keycap(stroke))
-        .child(explanation)
 }
 
 /// A row count as a chip label: `1K` rather than `1,000`, because four of these

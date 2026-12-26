@@ -1988,7 +1988,7 @@ impl Workspace {
     /// which run the same gates themselves. A stopped statement is
     /// held on `pending_run` rather than run: nothing here sets
     /// `QueryState::Running` or appends to history, because a statement that
-    /// did not run is not history and must not leave a spinner behind.
+    /// did not run is not history and must not start the clock.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn execute_gated(
         &mut self,
@@ -2427,8 +2427,7 @@ impl Workspace {
         if let Some(Refresh::Row { row, sent, .. }) = &refresh {
             results.update(cx, |table, _| table.delegate_mut().begin_send(*row, sent));
         }
-        // The spinner beside the clock redraws every frame, but not under
-        // reduce motion, so the clock cannot lean on it to tick.
+        // The clock shows whole seconds, so it needs just one redraw per second.
         cx.spawn({
             let (id, lane) = (id.clone(), lane.clone());
             async move |workspace, cx| {
@@ -2456,7 +2455,7 @@ impl Workspace {
         })
         .detach();
         // Whatever plan is on screen describes the last statement, not this one.
-        // Turning the pane back to the rows is what puts the spinner and Cancel
+        // Turning the pane back to the rows is what puts the clock and Cancel
         // in front of a run that is in flight -- and what stops a plain Run from
         // landing rows behind a plan the user is still looking at. An `EXPLAIN`
         // turns it back when its own answer arrives.
@@ -4261,7 +4260,7 @@ impl Workspace {
     /// A result dropped because its generation was retired -- a reconnect or a
     /// profile switch bumped it while the statement was in flight.
     ///
-    /// The tab it was for is still `Running`, showing a spinner over rows
+    /// The tab it was for is still `Running`, timing a query for rows
     /// nothing is going to replace, and `load_relation` will not re-query a tab
     /// that is not `Idle` or `Failed`. `Idle` rather than `Failed`, because
     /// nothing failed: the run was abandoned, and `Idle` is what makes the next

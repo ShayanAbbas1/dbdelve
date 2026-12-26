@@ -453,15 +453,13 @@ The redraw hazard, the one that costs CPU, is in `AGENTS.md`, "GPUI hazards". Th
 There is no motion system of DBDelve's own: no transitions, no shared easing
 curves, and hover states are instant. These things move:
 
-- **The query-in-flight `Spinner`** (gpui-component's, built in `views.rs`),
-  shown while a query runs beside a live **Cancel** button. It is
-  `Animation::new(speed).repeat()` internally, which makes it exactly the first
-  hazard under "GPUI hazards" in `AGENTS.md`, and **the throttled-clock remedy is not in place**: one spinner
-  per running tab, mounted while `QueryState::Running` and dropped when the
-  result lands. Tolerable because it is transient and few tabs run at once, but
-  an unmeasured ceiling, not a solved problem. One case is not transient: a
-  preview tab in `QueryState::Idle` shows the same spinner, so a preview that
-  never runs spins forever.
+- **Query progress** in the results pane and status bar uses the same elapsed
+  clock and Cancel button (`views::render_running`). The clock updates once a
+  second while the statement runs. An idle preview shows static text, since it
+  can wait indefinitely. Neither asks for animation frames.
+- **Schema refresh and the initial import from DBDelve** use the library's
+  repeating `Spinner` while the operation runs. These still carry the redraw
+  hazard in `AGENTS.md`.
 - **The map** (`map_view.rs`) animates nothing: a frame is drawn when a gesture or
   an arriving tile notifies it.
 - **The row panel's "copied" check** fades in once over 150ms. It does not
