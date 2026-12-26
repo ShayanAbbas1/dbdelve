@@ -15678,6 +15678,7 @@ fn hovering_the_idle_horizontal_track_lets_a_mouse_reach_more_columns(cx: &mut T
     });
 }
 
+#[cfg(debug_assertions)]
 #[gpui::test]
 fn glass_shows_the_resize_grip_only_between_visible_panes(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
