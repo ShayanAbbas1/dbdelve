@@ -48,9 +48,11 @@ impl Choice {
 #[derive(Clone)]
 pub struct Choices {
     entries: Vec<Choice>,
-    /// The first two entries are a boolean column's true and false, which
-    /// `true` and `false` typed name whatever the engine spells them as.
+    /// The first two entries are a boolean column's true and false.
     boolean: bool,
+    /// `true` and `false` typed name those two, whatever the engine spells
+    /// them as.
+    named: bool,
     /// What the input held when the list was opened on it. While it still
     /// holds that, nothing has been typed, and the whole list is shown rather
     /// than the entries matching the current value, which would be that value
@@ -97,6 +99,7 @@ impl Choices {
         let mut choices = Self {
             entries,
             boolean: false,
+            named: false,
             seed: SharedString::default(),
             narrowed_by: SharedString::default(),
             shown: Vec::new(),
@@ -122,7 +125,8 @@ impl Choices {
         let spelled_otherwise = !seed.is_empty() && seed.parse::<i64>().is_err();
         let choices = Self::new(&values.map(Into::into), null, default, seed)?;
         Some(Self {
-            boolean: choices.highlight.is_some() || !spelled_otherwise,
+            boolean: true,
+            named: choices.highlight.is_some() || !spelled_otherwise,
             ..choices
         })
     }
@@ -190,11 +194,12 @@ impl Choices {
             self.shown.retain(|&i| i != exact);
             self.shown.insert(0, exact);
         } else if !query.is_empty() {
-            self.highlight = self
-                .shown
-                .iter()
-                .copied()
-                .find(|&i| starts_a_word(&labels[i], typed));
+            // `n` alone is a false of its own on Postgres, so on a boolean it
+            // is not `NULL` asked for.
+            let is_no = self.boolean && typed.eq_ignore_ascii_case("n");
+            self.highlight = self.shown.iter().copied().find(|&i| {
+                starts_a_word(&labels[i], typed) && !(is_no && self.entries[i] == Choice::Null)
+            });
         }
         self.narrowed_by = SharedString::from(text.to_string());
         self.closed = false;
@@ -212,7 +217,7 @@ impl Choices {
     /// highlights nothing, or Enter on it unchanged would write one.
     fn named_boolean(&self, text: &str) -> Option<usize> {
         let text = text.to_ascii_lowercase();
-        (self.boolean && !text.is_empty())
+        (self.named && !text.is_empty())
             .then(|| {
                 ["true", "false"]
                     .iter()
@@ -654,7 +659,9 @@ mod tests {
                 ("fal", value(no)),
                 ("false", value(no)),
                 (yes, value(yes)),
-                ("n", Some(Choice::Null)),
+                ("n", None),
+                ("N", None),
+                ("nu", Some(Choice::Null)),
                 ("d", Some(Choice::Default)),
                 ("5", None),
                 ("10", None),
@@ -675,8 +682,10 @@ mod tests {
         assert_eq!(choices.picked(), None);
         assert!(choices.is_shown());
         // Nor is another value typed over it turned into an entry.
-        choices.narrow("false");
-        assert_eq!(choices.picked(), None);
+        for typed in ["false", "n"] {
+            choices.narrow(typed);
+            assert_eq!(choices.picked(), None, "{typed}");
+        }
 
         // A number is no spelling of its own: a `tinyint(1)` can hold 2.
         let mut choices = Choices::boolean(["1", "0"], true, false, "2".into()).unwrap();
