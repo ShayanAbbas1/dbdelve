@@ -1110,7 +1110,7 @@ impl ResultGrid {
 
     /// The rows streamed in, for the finished result to be built around.
     pub fn take_rows(&mut self) -> Vec<db::Row> {
-        self.fetched.clear();
+        self.fetched = Vec::new();
         std::mem::take(&mut Arc::make_mut(&mut self.result).rows)
     }
 
@@ -2604,26 +2604,32 @@ impl ResultGrid {
     }
 
     fn reorder_rows(&mut self, keys: &[(usize, bool)]) {
-        let order = self.client_order(keys);
-        if keys.is_empty() {
-            self.fetched = Vec::new();
-        }
+        let mut order = self.client_order(keys);
         if order.iter().copied().eq(0..order.len()) {
+            if keys.is_empty() {
+                self.fetched = Vec::new();
+            }
             return;
-        }
-        let mut moved_to = vec![0; order.len()];
-        for (to, &from) in order.iter().enumerate() {
-            moved_to[from] = to;
-        }
-        if !keys.is_empty() {
-            self.fetched = order.iter().map(|&row| self.fetched_at(row)).collect();
         }
         let result = Arc::make_mut(&mut self.result);
         reorder(&mut result.rows, &order);
-        // All or none, as a snapshot restores them.
         if result.cell_types.len() == order.len() {
             reorder(&mut result.cell_types, &order);
         }
+        // Reorder first, so the old row buffer is gone before we allocate
+        // the inverse and we can reuse order for the next fetched positions.
+        let moved_to = if keys.is_empty() {
+            // Rows streamed since the last sort kept their original indices.
+            std::mem::take(&mut self.fetched)
+        } else {
+            let mut moved_to = vec![0; order.len()];
+            for (to, from) in order.iter_mut().enumerate() {
+                moved_to[*from] = to;
+                *from = self.fetched_at(*from);
+            }
+            self.fetched = order;
+            moved_to
+        };
         // Only a fetched row moves: an added row is past `moved_to`, and
         // stays where it was added.
         let moved = |row: usize| moved_to.get(row).copied().unwrap_or(row);
@@ -7111,6 +7117,10 @@ mod tests {
         assert!(Arc::ptr_eq(&result, &grid.shared_result()));
         assert_eq!(grid.active(), None);
         assert_eq!(grid.sort(), &[(0, true)]);
+        assert!(grid.fetched.is_empty());
+        grid.sort_in_memory(vec![(0, false)]);
+        assert_eq!(result.rows[0].get(0), Some("0"));
+        assert_eq!(grid.cell(0, 0), Some("3"));
     }
 
     #[test]
@@ -11216,6 +11226,28 @@ mod tests {
             "row should be short, not padded"
         );
         assert!(grid.shown(9, 9).is_none());
+    }
+
+    #[test]
+    fn repeated_sorts_remap_rows_and_keep_a_streamed_suffix_on_restore() {
+        let mut grid = grid_of(&[Some("c"), Some("a"), Some("b")]);
+        grid.marked.insert(0);
+        grid.sort_in_memory(vec![(0, true)]);
+        assert_eq!(grid.fetched, [1, 2, 0]);
+        assert!(grid.marked.contains(&2));
+        grid.sort_in_memory(vec![(0, false)]);
+        assert_eq!(grid.fetched, [0, 2, 1]);
+        assert!(grid.marked.contains(&0));
+        grid.append_rows(rows(vec![vec![Some("d".into())]]));
+        grid.marked.insert(3);
+        grid.sort_in_memory(Vec::new());
+        assert_eq!(
+            column_values(&grid, 0),
+            [Some("c"), Some("a"), Some("b"), Some("d")]
+        );
+        assert!(grid.fetched.is_empty());
+        assert!(grid.marked.contains(&0));
+        assert!(grid.marked.contains(&3));
     }
 
     #[test]
