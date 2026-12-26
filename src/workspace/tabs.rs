@@ -1051,6 +1051,41 @@ impl Workspace {
         }
     }
 
+    pub(super) fn focus_direction(
+        &mut self,
+        side: Side,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tree) = &self.split else { return };
+        let Some(current) = self.pane() else { return };
+        let Some(id) = tree.neighbour(current.bounds.get(), side) else {
+            return;
+        };
+        self.focus_pane(id, window, cx);
+        // Never scroll away from an edit that refused the focus change.
+        if let Some(pane) = self.pane().filter(|p| p.id == id) {
+            let bounds = pane.bounds.get();
+            let scroll = &self.tab_strip.panes;
+            let view = scroll.bounds();
+            let reveal =
+                |start: gpui::Pixels, end: gpui::Pixels, low: gpui::Pixels, high: gpui::Pixels| {
+                    if start < low || end - start > high - low {
+                        low - start
+                    } else {
+                        (high - end).min(gpui::px(0.))
+                    }
+                };
+            scroll.set_offset(
+                scroll.offset()
+                    + gpui::point(
+                        reveal(bounds.left(), bounds.right(), view.left(), view.right()),
+                        reveal(bounds.top(), bounds.bottom(), view.top(), view.bottom()),
+                    ),
+            );
+        }
+    }
+
     pub(crate) fn focus_pane(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(p) = self.split.as_ref().and_then(|tree| tree.get(id)) {
             self.switch_view(id, p.selected.clone(), false, window, cx);
@@ -1235,6 +1270,7 @@ impl Workspace {
             id,
             tabs,
             selected,
+            bounds: Default::default(),
             focus,
             _subscription: subscription,
         })

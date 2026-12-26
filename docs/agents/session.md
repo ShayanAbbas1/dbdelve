@@ -265,6 +265,9 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   connection still persists one flat list of documents.
   Drag a tab to an edge to move it into a new group, or to the centre or
   strip to join a group. `tab_drag::landing` drives both preview and drop.
+  Cmd/Ctrl+K then Shift+Arrow focuses the pane across the middle of
+  that edge using the measured layout. Each direction is rebindable.
+  A conflicting saved shortcut or prefix leaves that default unbound.
   Hide Pane moves its tabs into a neighbour. Exit split screen restores
   the connection strip.
 - **The titlebar's All connections button opens the palette on Connections**

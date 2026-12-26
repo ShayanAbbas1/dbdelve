@@ -154,7 +154,8 @@ InterSystems IRIS, Microsoft Access and more. See
   The title bar and sidebar follow the focused pane. Split a scratch
   query to compare two versions, or open the same SQL file in two panes
   with shared edits. Drag a tab to a pane edge to split or to the centre
-  to move it there.
+  to move it there. Press **Cmd/Ctrl+K**, then **Shift+Arrow** to focus a
+  neighbouring pane. Change these bindings in Settings under Shortcuts.
 
   ![Four SQLite queries with their results in a grid](assets/screenshots/split-screen.png)
 

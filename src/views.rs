@@ -325,7 +325,9 @@ pub fn render_main_content(
             } else {
                 body
             };
+            let bounds = group.bounds.clone();
             let content = div()
+                .on_prepaint(move |area, _, _| bounds.set(area))
                 .id(SharedString::from(format!("pane-{}-{id}", profile.id)))
                 .relative()
                 .size_full()
@@ -355,6 +357,7 @@ pub fn render_main_content(
         // Keep Run reachable even when the layout outgrows the window.
         div()
             .id("workspace-panes")
+            .track_scroll(&strip.panes)
             .size_full()
             .overflow_scroll()
             .child(

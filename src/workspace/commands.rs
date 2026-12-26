@@ -1169,6 +1169,7 @@ impl Workspace {
             Command::SplitLeft => self.split_left(&SplitLeft, window, cx),
             Command::SplitUp => self.split_up(&SplitUp, window, cx),
             Command::SplitDown => self.split_down(&SplitDown, window, cx),
+            Command::FocusPane(side) => self.focus_direction(side, window, cx),
             Command::HidePane => self.hide_pane(&HidePane, window, cx),
             Command::ToggleResults => self.toggle_results(&ToggleResults, window, cx),
             Command::ToggleRowPanel => self.toggle_row_panel(&ToggleRowPanel, window, cx),

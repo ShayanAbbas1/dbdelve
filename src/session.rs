@@ -3571,6 +3571,7 @@ pub(crate) struct Pane {
     pub id: usize,
     pub tabs: Vec<PaneTab>,
     pub selected: PaneTab,
+    pub bounds: Rc<std::cell::Cell<gpui::Bounds<gpui::Pixels>>>,
     pub focus: gpui::FocusHandle,
     pub _subscription: gpui::Subscription,
 }
@@ -3594,6 +3595,30 @@ impl TabSplit {
     pub fn get(&self, id: usize) -> Option<&Pane> {
         self.find(&|p| p.id == id)
     }
+    /// Follow a ray from the middle of the chosen edge. Measured
+    /// bounds include nested resizes and scrolling. At a seam the
+    /// top or left child wins a tie.
+    pub fn neighbour(
+        &self,
+        from: gpui::Bounds<gpui::Pixels>,
+        side: crate::tab_drag::Side,
+    ) -> Option<usize> {
+        use crate::tab_drag::Side;
+        let center = from.center();
+        self.find(&|pane| {
+            let to = pane.bounds.get();
+            let (gap, aim, start, end) = match side {
+                Side::Left => (from.left() - to.right(), center.y, to.top(), to.bottom()),
+                Side::Right => (to.left() - from.right(), center.y, to.top(), to.bottom()),
+                Side::Up => (from.top() - to.bottom(), center.x, to.left(), to.right()),
+                Side::Down => (to.top() - from.bottom(), center.x, to.left(), to.right()),
+            };
+            // Allow for the divider and fractional pixel rounding.
+            gap.abs() <= gpui::px(2.) && start <= aim + gpui::px(1.) && aim <= end + gpui::px(1.)
+        })
+        .map(|p| p.id)
+    }
+
     pub fn handles(
         &self,
         from: usize,

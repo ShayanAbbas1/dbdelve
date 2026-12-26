@@ -3408,6 +3408,26 @@ impl Render for Workspace {
                     .on_action(cx.listener(Self::split_left))
                     .on_action(cx.listener(Self::split_up))
                     .on_action(cx.listener(Self::split_down))
+                    .on_action(
+                        cx.listener(|w, _: &crate::actions::FocusPaneLeft, window, cx| {
+                            w.focus_direction(crate::tab_drag::Side::Left, window, cx)
+                        }),
+                    )
+                    .on_action(
+                        cx.listener(|w, _: &crate::actions::FocusPaneRight, window, cx| {
+                            w.focus_direction(crate::tab_drag::Side::Right, window, cx)
+                        }),
+                    )
+                    .on_action(
+                        cx.listener(|w, _: &crate::actions::FocusPaneUp, window, cx| {
+                            w.focus_direction(crate::tab_drag::Side::Up, window, cx)
+                        }),
+                    )
+                    .on_action(
+                        cx.listener(|w, _: &crate::actions::FocusPaneDown, window, cx| {
+                            w.focus_direction(crate::tab_drag::Side::Down, window, cx)
+                        }),
+                    )
                     .on_action(cx.listener(Self::hide_pane))
                     .on_action(cx.listener(Self::toggle_results))
                     .on_action(cx.listener(Self::toggle_row_panel))

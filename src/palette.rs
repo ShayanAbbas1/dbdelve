@@ -523,6 +523,7 @@ pub enum Command {
     SplitLeft,
     SplitUp,
     SplitDown,
+    FocusPane(crate::tab_drag::Side),
     HidePane,
     ToggleRowPanel,
     ToggleRowEdit,
@@ -5752,6 +5753,18 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
             "split_down",
         ));
         if workspace.split.is_some() {
+            use crate::tab_drag::Side;
+            for (label, id, side) in [
+                ("Focus pane left", "focus_pane_left", Side::Left),
+                ("Focus pane right", "focus_pane_right", Side::Right),
+                ("Focus pane up", "focus_pane_up", Side::Up),
+                ("Focus pane down", "focus_pane_down", Side::Down),
+            ] {
+                items.push(bound(
+                    command(label, icon::SPLIT, Command::FocusPane(side), WINDOW),
+                    id,
+                ));
+            }
             items.push(bound(
                 command("Hide pane", icon::CLOSE, Command::HidePane, WINDOW),
                 "hide_pane",

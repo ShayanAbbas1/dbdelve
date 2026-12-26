@@ -2442,6 +2442,77 @@ fn split_screen_stale_menu_actions_cannot_target_another_query(cx: &mut TestAppC
 }
 
 #[gpui::test]
+fn split_screen_keyboard_focus_reveals_an_offscreen_pane(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_resize(gpui::size(gpui::px(1440.), gpui::px(900.)));
+        let first = strip_chips(&workspace, cx)[0].1;
+        for _ in 0..3 {
+            cx.simulate_keystrokes("secondary-k right");
+            settle(cx);
+        }
+        let last = strip_chips(&workspace, cx)[3].1;
+        cx.simulate_resize(gpui::size(gpui::px(610.), gpui::px(550.)));
+        settle(cx);
+        for (key, tab) in [
+            ("secondary-k shift-left", first),
+            ("secondary-k shift-right", last),
+        ] {
+            for _ in 0..3 {
+                cx.simulate_keystrokes(key);
+                settle(cx);
+            }
+            workspace.read_with(cx, |w, _| {
+                let bounds = w.pane().unwrap().bounds.get();
+                let viewport = w.tab_strip.panes.bounds();
+                assert_eq!(w.pane().unwrap().selected.tab, tab);
+                assert!(bounds.left() >= viewport.left() - gpui::px(1.));
+                assert!(bounds.right() <= viewport.right() + gpui::px(1.));
+            });
+        }
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn split_screen_focus_shortcuts_follow_nested_panes(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = a_in_front_of_b(cx, "");
+        cx.simulate_resize(gpui::size(gpui::px(1440.), gpui::px(1000.)));
+        cx.simulate_input("select 1");
+        click_selector(cx, "split-menu");
+        click_selector(cx, "split-right");
+        activate_by_id(&workspace, cx, "b");
+        cx.simulate_input("select 2");
+        click_selector(cx, "split-menu");
+        click_selector(cx, "split-down");
+        cx.simulate_keystrokes("secondary-a");
+        cx.simulate_input("select 3");
+        for (keys, owner, sql) in [
+            ("secondary-k shift-up", "b", "select 2"),
+            ("secondary-k shift-down", "b", "select 3"),
+            ("secondary-k shift-left", "a", "select 1"),
+            ("secondary-k shift-left", "a", "select 1"),
+            ("secondary-k shift-right", "b", "select 2"),
+        ] {
+            cx.simulate_keystrokes(keys);
+            settle(cx);
+            assert_eq!(front_profile(&workspace, cx), owner, "{keys}");
+            assert_eq!(buffer(&workspace, cx), sql, "{keys}");
+            assert!(editor_has_keyboard(&workspace, cx));
+        }
+        let overrides = HashMap::from([("focus_pane_left".into(), "secondary-k 7".into())]);
+        cx.update(|_, cx| cx.bind_keys(keybindings::build_bindings(&overrides)));
+        workspace.update(cx, |w, _| w.settings.custom_keybindings = overrides);
+        cx.simulate_keystrokes("secondary-k 7");
+        settle(cx);
+        assert_eq!(front_profile(&workspace, cx), "a");
+        assert_eq!(buffer(&workspace, cx), "select 1");
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn split_screen_drag_another_connection_then_disconnect_it(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = a_in_front_of_b(cx, "view_mode = \"complex\"");
