@@ -9754,28 +9754,40 @@ fn references_listed_for_one_key_never_open_from_another(cx: &mut TestAppContext
 fn escape_closes_the_reference_arrows_list(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite(cx);
-        workspace.update(cx, |workspace, cx| {
-            workspace.reference_popup = Some(super::ReferencePopup {
-                at: Some(gpui::point(gpui::px(10.), gpui::px(10.))),
-                source: super::ReferenceSource {
-                    profile: String::new(),
-                    tab: 0,
-                    column: String::new(),
-                    value: String::new(),
-                    referenced_by: Vec::new(),
-                },
-                choices: Some(Vec::new()),
-                check: 0,
+        for over_settings in [false, true] {
+            workspace.update(cx, |workspace, cx| {
+                workspace.reference_popup = Some(super::ReferencePopup {
+                    at: Some(gpui::point(gpui::px(10.), gpui::px(10.))),
+                    source: super::ReferenceSource {
+                        profile: String::new(),
+                        tab: 0,
+                        column: String::new(),
+                        value: String::new(),
+                        referenced_by: Vec::new(),
+                    },
+                    choices: Some(Vec::new()),
+                    check: 0,
+                });
+                cx.notify();
             });
-            cx.notify();
-        });
-        settle(cx);
-        cx.simulate_keystrokes("escape");
-        settle(cx);
-        workspace.read_with(cx, |workspace, _| {
-            assert!(workspace.reference_popup.is_none())
-        });
-        assert!(editor_has_keyboard(&workspace, cx));
+            settle(cx);
+            if over_settings {
+                cx.simulate_keystrokes("secondary-,");
+                settle(cx);
+                assert!(workspace.read_with(cx, |w, _| w.reference_popup.is_some()));
+            }
+            cx.simulate_keystrokes("escape");
+            settle(cx);
+            workspace.read_with(cx, |workspace, _| {
+                assert!(workspace.reference_popup.is_none())
+            });
+            if over_settings {
+                assert_eq!(front_dialog(&workspace, cx), Some("settings"));
+                cx.simulate_keystrokes("escape");
+                settle(cx);
+            }
+            assert!(editor_has_keyboard(&workspace, cx));
+        }
 
         quit(workspace, cx);
     });
@@ -9879,6 +9891,70 @@ fn settings_on_home_keeps_its_search_when_the_palette_closes(cx: &mut TestAppCon
         cx.simulate_keystrokes("secondary-,");
         settle(cx);
         assert_eq!(front_dialog(&workspace, cx), None);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn settings_custom_row_limit_accepts_typing_immediately(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_keystrokes("secondary-,");
+        settle(cx);
+        cx.dispatch_action(crate::actions::CustomRowLimit {
+            target: crate::actions::LimitTarget::Default,
+        });
+        settle(cx);
+        cx.simulate_input("173");
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("settings"));
+        assert_eq!(
+            workspace.read_with(cx, |w, _| w.settings.row_limit),
+            Some(173)
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn tab_reaches_the_cleanup_notice_from_settings(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        workspace.update(cx, |w, _| {
+            w.cleanup.add(cleanup_result(
+                crate::db::ssm::cleanup::Outcome::Unconfirmed,
+                Some("tabbed"),
+            ));
+        });
+        cx.simulate_keystrokes("secondary-,");
+        settle(cx);
+        cx.simulate_input("Default sorting");
+        settle(cx);
+        let in_notice = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                workspace
+                    .read(cx)
+                    .cleanup_focus
+                    .contains_focused(window, cx)
+            })
+        };
+        for _ in 0..10 {
+            cx.simulate_keystrokes("tab");
+            settle(cx);
+            if in_notice(cx) {
+                break;
+            }
+        }
+        assert!(in_notice(cx));
+        cx.simulate_keystrokes("shift-tab");
+        settle(cx);
+        assert!(cx.update(|window, cx| {
+            workspace
+                .read(cx)
+                .settings_focus
+                .contains_focused(window, cx)
+        }));
         quit(workspace, cx);
     });
 }

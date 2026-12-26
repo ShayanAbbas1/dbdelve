@@ -2897,18 +2897,23 @@ impl Workspace {
     /// Whether the keyboard is somewhere the dialogs' Tab order reaches: in
     /// the dialogs, or in a cleanup notice shown above them.
     fn dialogs_hold_keyboard(&self, window: &Window, cx: &App) -> bool {
+        if self.cleanup_focus.contains_focused(window, cx) {
+            return true;
+        }
         // A dialog stacked over Settings shares the layer but has its own Tab order.
         if self.settings_open {
             let in_settings = self.settings_focus.contains_focused(window, cx);
             if self.dialog_in_front.get() == Some("settings") {
-                return in_settings;
+                // A newly focused Custom field isn't in the previous frame's focus tree yet.
+                return in_settings
+                    || matches!(&self.custom_limit, Some((LimitTarget::Default, input))
+                        if input.focus_handle(cx).is_focused(window));
             }
             if in_settings {
                 return false;
             }
         }
         self.dialog_focus.contains_focused(window, cx)
-            || self.cleanup_focus.contains_focused(window, cx)
     }
 
     /// `tab` and `shift-tab` through the dialogs, on anything in their Tab order.

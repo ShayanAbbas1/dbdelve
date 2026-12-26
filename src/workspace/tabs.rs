@@ -2202,6 +2202,10 @@ impl Workspace {
         if self.close_agent_popover(cx) {
             return;
         }
+        if self.reference_popup.take().is_some() {
+            cx.notify();
+            return;
+        }
         // Settings covers the workspace, including unfinished edits underneath.
         if self.dialog_in_front.get() == Some("settings") {
             // The default row limit's Custom… field is put away alone, as a
@@ -2213,10 +2217,6 @@ impl Workspace {
             } else if !self.clear_settings_search(window, cx) {
                 self.close_settings(window, cx);
             }
-            return;
-        }
-        if self.reference_popup.take().is_some() {
-            cx.notify();
             return;
         }
         // Ahead of the client import's report, which it is drawn over. Only
