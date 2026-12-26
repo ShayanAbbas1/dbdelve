@@ -7015,6 +7015,47 @@ fn palette_back_preserves_opening_chord_across_search_history(cx: &mut TestAppCo
 }
 
 #[gpui::test]
+fn palette_back_keeps_the_history_filter_and_sort_across_searches(cx: &mut TestAppContext) {
+    use crate::palette::{HistoryOrder, HistoryStatus, HistoryView};
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        run_in_front(&workspace, cx, "select 1");
+        cx.simulate_keystrokes("secondary-p");
+        settle(cx);
+        cx.simulate_keystrokes("tab tab");
+        settle(cx);
+        assert!(palette_mode(&workspace, cx) == Some(PaletteMode::Search(Scope::History)));
+        cx.simulate_keystrokes("secondary-k f secondary-k f secondary-k o");
+        settle(cx);
+        let saved = history_view(&workspace, cx);
+        assert_eq!(
+            saved,
+            HistoryView {
+                status: HistoryStatus::Failed,
+                order: HistoryOrder::Slowest
+            }
+        );
+        let palette = workspace.read_with(cx, |w, _| w.palette.clone().unwrap());
+        palette.update_in(cx, |p, window, cx| p.set_scope(Scope::Commands, window, cx));
+        settle(cx);
+        cx.simulate_input("query history");
+        settle(cx);
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        assert!(palette_mode(&workspace, cx) == Some(PaletteMode::Search(Scope::History)));
+        assert_eq!(history_view(&workspace, cx), saved);
+        assert_palette_matches(&workspace, cx, &[]);
+        click_selector(cx, "palette-back");
+        assert!(palette_mode(&workspace, cx) == Some(PaletteMode::Search(Scope::Commands)));
+        click_selector(cx, "palette-back");
+        assert!(palette_mode(&workspace, cx) == Some(PaletteMode::Search(Scope::History)));
+        assert_eq!(history_view(&workspace, cx), saved);
+        assert_palette_matches(&workspace, cx, &[]);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn cancelling_connection_drops_search_after_unavailable_removal(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite(cx);

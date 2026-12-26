@@ -1608,12 +1608,20 @@ impl Palette {
         // and original opening mode without retaining a second copy of every
         // catalog and query row.
         if let (Mode::Search(_), Mode::Search(scope)) = (self.mode, parent.read(cx).mode) {
-            let (opened, visits) = parent.update(cx, |previous, cx| {
+            let (opened, visits, history) = parent.update(cx, |previous, cx| {
                 previous.remember_scope(scope, cx);
-                (previous.opened, std::mem::take(&mut previous.visits))
+                (
+                    previous.opened,
+                    std::mem::take(&mut previous.visits),
+                    previous.history,
+                )
             });
             self.opened = opened;
             self.visits = visits;
+            // The new search already built its rows with the default filter and sort.
+            if history != self.history {
+                self.set_history(history, cx);
+            }
         } else {
             self.parent = Some(parent);
         }
