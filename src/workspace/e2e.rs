@@ -55483,13 +55483,22 @@ fn a_wide_board_table_pages_through_every_column(cx: &mut TestAppContext) {
 #[gpui::test]
 fn board_range_tracks_labels_and_resets_without_rerunning_sql(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
-        let (workspace, cx) = launch_on_sqlite(cx);
-        resize_to(&workspace, cx, 1180., false);
+        let (workspace, cx) = launch_on_sqlite_holding(
+            cx,
+            "CREATE TABLE traffic (month TEXT, region TEXT, orders INTEGER, visits INTEGER);
+             INSERT INTO traffic VALUES
+                ('Jan','West',5,20), ('Jan','East',5,20),
+                ('Feb','West',5,20), ('Feb','East',5,20),
+                ('Mar','West',5,20), ('Mar','East',5,20),
+                ('Apr','West',5,20), ('Apr','East',5,20),
+                ('May','West',5,20), ('May','East',5,20);",
+        );
         run_in_front(
             &workspace,
             cx,
-            "WITH months(m) AS (VALUES ('Jan'),('Feb'),('Mar'),('Apr'),('May')) SELECT m, name, 5, 20 FROM months CROSS JOIN (SELECT 'West' AS name UNION ALL SELECT 'East')",
+            "SELECT month, region, orders, visits FROM traffic ORDER BY rowid",
         );
+        resize_to(&workspace, cx, 1180., false);
         let history = history_sql(&workspace, cx);
         workspace.update_in(cx, |w, window, cx| {
             w.open_board(
