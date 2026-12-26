@@ -29924,32 +29924,24 @@ fn switching_the_view_mode_moves_no_tab_and_no_connection(cx: &mut TestAppContex
 fn the_every_connection_switch_flips_the_sidebar_and_persists(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = zoo_and_a(cx, "");
-        // Tall enough to draw the General tab's rows, which are drawn only
-        // while in view.
-        cx.simulate_resize(gpui::size(gpui::px(1024.), gpui::px(2000.)));
         workspace.update_in(cx, |workspace, window, cx| {
             workspace.show_settings(window, cx)
         });
         settle(cx);
-        let click = |selector: &'static str, cx: &mut VisualTestContext| {
-            let bounds = cx.debug_bounds(selector).expect("the switch is drawn");
-            cx.simulate_click(bounds.center(), gpui::Modifiers::default());
-            settle(cx);
-        };
         let saved = || {
             store::peek_profiles(&[])
                 .and_then(|list| list.settings)
                 .expect("the settings are saved")
         };
 
-        click("sidebar-every-connection", cx);
+        click_setting(cx, "sidebar-every-connection");
         assert_eq!(view_mode_in_effect(&workspace, cx), ViewMode::Complex);
         assert_eq!(saved().view_mode.as_deref(), Some("complex"));
-        click("sidebar-every-connection", cx);
+        click_setting(cx, "sidebar-every-connection");
         assert_eq!(view_mode_in_effect(&workspace, cx), ViewMode::Simple);
         assert_eq!(saved().view_mode.as_deref(), Some("simple"));
 
-        click("sidebar-current-project", cx);
+        click_setting(cx, "sidebar-current-project");
         assert_eq!(
             workspace.read_with(cx, |workspace, _| workspace.listing_scope()),
             ListingScope::Current
