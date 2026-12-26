@@ -211,6 +211,7 @@ impl Workspace {
                     .border_1()
                     .border_color(t.border)
                     .tooltip("Change engine")
+                    .accessibility_label(format!("Change engine ({})", target.label()))
                     .child(
                         div()
                             .flex()
@@ -238,6 +239,7 @@ impl Workspace {
             .child(
                 icon_button("close-form", icon::CLOSE, Tone::Quiet, Control::Standard, t)
                     .debug_selector(|| "close-connection".into())
+                    .accessibility_label("Close connection form")
                     .tooltip(close)
                     .on_click(cx.listener(|workspace, _, _, cx| workspace.close_form(cx))),
             )
@@ -1536,48 +1538,19 @@ impl Workspace {
         } else {
             "Connect"
         };
-        div()
-            .flex_shrink_0()
+        let actions = div()
             .flex()
             .items_center()
             .gap(px(layout::SPACE_SM))
-            .px(px(layout::FORM_PADDING))
-            .py(px(layout::SPACE_MD))
-            .border_t_1()
-            .border_color(t.border)
             .child(
                 button("test-connection", "Test", Tone::Quiet, Control::Standard, t)
+                    .accessibility_label("Test connection")
+                    .tooltip("Test these details without saving the connection")
                     .border_1()
                     .border_color(t.border)
                     .on_click(cx.listener(Self::test_connection)),
             )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(layout::SPACE_SM))
-                    .children(status.map(|(status, text)| {
-                        div()
-                            .min_w_0()
-                            .flex()
-                            .items_center()
-                            .gap(px(layout::SPACE_SM))
-                            .child(ui::status_dot(t, status))
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .text_size(px(layout::chrome(layout::TEXT_SM)))
-                                    .text_color(if status == Status::Failed {
-                                        t.danger
-                                    } else {
-                                        t.text_muted
-                                    })
-                                    .children(ui::lines(&text)),
-                            )
-                    })),
-            )
+            .child(div().flex_1())
             .child(
                 button("cancel", "Cancel", Tone::Quiet, Control::Standard, t)
                     .debug_selector(|| "cancel-connection".into())
@@ -1585,12 +1558,51 @@ impl Workspace {
             )
             .child(
                 ui::accent_button("connect", commit, Control::Standard, t, cx)
+                    .accessibility_label(commit)
                     .children(
                         ui::chord_for("submit_connection", &self.settings.custom_keybindings)
                             .map(|chord| ui::keycaps_on_accent(&chord, t)),
                     )
                     .on_click(cx.listener(Self::connect)),
-            )
+            );
+        div()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap(px(layout::SPACE_MD))
+            .px(px(layout::FORM_PADDING))
+            .py(px(layout::SPACE_MD))
+            .border_t_1()
+            .border_color(t.border)
+            // A server error can span many lines. Give it the whole width
+            // and keep the actions reachable even on a short display.
+            .children(status.map(|(status, text)| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(layout::SPACE_SM))
+                    .px(px(layout::SPACE_MD))
+                    .py(px(layout::SPACE_SM))
+                    .rounded(px(layout::RADIUS_CONTROL))
+                    .bg(t.element_hover)
+                    .child(ui::status_dot(t, status))
+                    .child(
+                        div()
+                            .id("connection-status")
+                            .flex_1()
+                            .min_w_0()
+                            .max_h(px(layout::chrome(2. * layout::FORM_ROW_HEIGHT)))
+                            .overflow_y_scroll()
+                            .text_size(px(layout::chrome(layout::TEXT_SM)))
+                            .text_color(if status == Status::Failed {
+                                t.danger
+                            } else {
+                                t.text
+                            })
+                            .children(ui::lines(&text)),
+                    )
+            }))
+            .child(actions)
     }
 
     fn sslmode_dropdown(&self, cx: &mut Context<Self>) -> AnyElement {
