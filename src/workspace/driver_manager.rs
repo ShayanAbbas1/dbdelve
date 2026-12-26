@@ -542,7 +542,20 @@ impl Workspace {
         t: Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let busy = self.driver_manager.busy.get(id);
+        // Neutral while it works, as in the picker: the label is the progress,
+        // and a dimmed accent leaves it too faint to read.
+        if let Some(job) = self.driver_manager.busy.get(id) {
+            return button(
+                format!("install-{id}"),
+                job.label(),
+                Tone::Quiet,
+                Control::Compact,
+                t,
+            )
+            .debug_selector(move || format!("install-driver-{id}"))
+            .disabled(true)
+            .into_any_element();
+        }
         let action = if resume.is_some() && self.driver_manager.errors.contains_key(id) {
             "Retry and connect".into()
         } else if resume.is_some()
@@ -559,13 +572,13 @@ impl Workspace {
         };
         ui::accent_button(
             format!("install-{id}"),
-            busy.map_or(action, Job::label),
+            action,
+            true,
             Control::Compact,
             t,
             cx,
         )
         .debug_selector(move || format!("install-driver-{id}"))
-        .disabled(busy.is_some())
         .on_click(cx.listener(move |workspace, _, _, cx| {
             workspace.change_driver(id, Job::Install(Arc::default()), resume.clone(), cx);
         }))
@@ -642,11 +655,17 @@ impl Workspace {
                 cx,
             );
         }
+        // The active connection's own driver, or another's failure would stand
+        // over a tab that does not need it, even while its own installs.
+        let own = current.and_then(|profile| profile.config.target().driver_id());
         let failed = needed.iter().find_map(|(id, name)| {
+            if own.is_some_and(|own| own != *id) {
+                return None;
+            }
             self.driver_manager
                 .errors
                 .get(id)
-                .map(|error| format!("{name} · {error}"))
+                .map(|error| (*id, format!("{name} · {error}")))
         });
         let names = needed
             .iter()
@@ -681,10 +700,10 @@ impl Workspace {
             let id = self.missing_driver(profile.config.target())?;
             Some(self.install_button(id, Some((profile.id.clone(), profile.generation)), t, cx))
         });
-        let bulk = if single.is_some() {
-            button("install-drivers", label, Tone::Quiet, Control::Compact, t)
+        let bulk = if single.is_some() || busy {
+            button("install-drivers", label, Tone::Quiet, Control::Compact, t).disabled(busy)
         } else {
-            ui::accent_button("install-drivers", label, Control::Compact, t, cx)
+            ui::accent_button("install-drivers", label, true, Control::Compact, t, cx)
         };
         Some(
             strip(t)
@@ -694,14 +713,16 @@ impl Workspace {
                         .flex_1()
                         .min_w(px(2. * layout::CONTROL_MIN_WIDTH))
                         .text_color(if failed.is_some() { t.danger } else { t.text })
-                        .child(
-                            failed.unwrap_or_else(|| format!("Saved connections need {names}.")),
-                        ),
+                        .map(|line| match failed {
+                            Some((id, error)) => line
+                                .debug_selector(move || format!("driver-setup-error-{id}"))
+                                .child(error),
+                            None => line.child(format!("Saved connections need {names}.")),
+                        }),
                 )
                 .child(self.dismiss_driver_setup(busy, t, cx))
                 .child(
                     bulk.debug_selector(|| "install-saved-drivers".into())
-                        .disabled(busy)
                         .on_click(cx.listener(|workspace, _, _, cx| {
                             for (id, _) in workspace.driver_manager.needed.clone() {
                                 let resume = workspace

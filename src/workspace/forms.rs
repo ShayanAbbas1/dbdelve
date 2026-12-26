@@ -1533,6 +1533,7 @@ impl Workspace {
             form.test.as_ref(),
         );
         let missing = self.missing_driver(form.target()).is_some();
+        let can_commit = !missing || form.editing.is_some();
         let commit = if form.editing.is_some() {
             "Save"
         } else {
@@ -1587,8 +1588,7 @@ impl Workspace {
                     .on_click(cx.listener(|workspace, _, _, cx| workspace.close_form(cx))),
             )
             .child(
-                ui::accent_button("connect", commit, Control::Standard, t, cx)
-                    .disabled(missing && form.editing.is_none())
+                ui::accent_button("connect", commit, can_commit, Control::Standard, t, cx)
                     .children(
                         ui::chord_for("submit_connection", &self.settings.custom_keybindings)
                             .map(|chord| ui::keycaps_on_accent(&chord, t)),

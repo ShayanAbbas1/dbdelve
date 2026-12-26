@@ -14795,6 +14795,57 @@ engine = "clickhouse"
     });
 }
 
+/// Each connection's own failure, never the first in the list: "Turso could
+/// not be downloaded" over a Redis tab names a driver that tab does not need.
+#[cfg(not(any(feature = "native-redis", feature = "native-clickhouse")))]
+#[gpui::test]
+fn driver_setup_names_the_failed_driver_the_active_connection_needs(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_with_profiles(
+            cx,
+            r#"
+[[profiles]]
+id = "cache"
+name = "Cache"
+host = "cache.example.test"
+database = "0"
+user = "reader"
+engine = "redis"
+
+[[profiles]]
+id = "reports"
+name = "Reports"
+host = "reports.example.test"
+database = "reports"
+user = "reader"
+engine = "clickhouse"
+"#,
+        );
+        workspace.update(cx, |workspace, cx| {
+            let restore = workspace.saved_drivers(false);
+            workspace.migrate_saved_drivers(restore, |_| Err("Offline".into()), cx)
+        });
+        settle(cx);
+        for (id, own, other) in [
+            (
+                "cache",
+                "driver-setup-error-redis",
+                "driver-setup-error-clickhouse",
+            ),
+            (
+                "reports",
+                "driver-setup-error-clickhouse",
+                "driver-setup-error-redis",
+            ),
+        ] {
+            activate_by_id(&workspace, cx, id);
+            assert!(cx.debug_bounds(own).is_some(), "{id} names its own driver");
+            assert!(cx.debug_bounds(other).is_none(), "{id} names another's");
+        }
+        quit(workspace, cx);
+    });
+}
+
 #[cfg(not(feature = "native-redis"))]
 #[gpui::test]
 fn dismissing_driver_setup_preserves_profiles_and_their_install_actions(cx: &mut TestAppContext) {
