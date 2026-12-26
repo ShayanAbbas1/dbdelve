@@ -628,6 +628,12 @@ impl Workspace {
             )
         {
             self.drop_settings(window, cx);
+            // Focus commands run before dialog_layer draws again. Only an
+            // agent approval can sit beneath Settings, and it still owns focus.
+            if self.dialog_in_front.get() == Some("settings") && self.front_approval_id().is_none()
+            {
+                self.dialog_in_front.set(None);
+            }
         }
         self.palette_from_settings = from_settings && self.settings_open;
         let from_search = searching && self.form.is_none();

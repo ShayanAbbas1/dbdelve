@@ -4332,8 +4332,16 @@ impl Workspace {
                                             Control::Compact,
                                             t,
                                         )
+                                        .debug_selector(|| "agent-popover-review".into())
                                         .on_click(
-                                            cx.listener(|workspace, _, _, cx| {
+                                            cx.listener(|workspace, _, window, cx| {
+                                                // Review can reveal a waiting call, but an
+                                                // expired call must not dismiss Settings.
+                                                if workspace.dialog_in_front.get() == Some("settings")
+                                                    && workspace.front_approval_id().is_some()
+                                                {
+                                                    workspace.close_settings(window, cx);
+                                                }
                                                 workspace.close_agent_popover(cx);
                                             }),
                                         ),

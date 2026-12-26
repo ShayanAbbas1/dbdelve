@@ -9814,6 +9814,42 @@ fn click_setting(cx: &mut VisualTestContext, selector: &'static str) {
 }
 
 #[gpui::test]
+fn palette_focus_commands_reach_the_workspace_from_settings(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, "create table birds (name text);");
+        let focus = |command: &str, cx: &mut VisualTestContext| {
+            cx.simulate_keystrokes("secondary-,");
+            settle(cx);
+            assert_eq!(front_dialog(&workspace, cx), Some("settings"));
+            cx.simulate_keystrokes("secondary-shift-p");
+            settle(cx);
+            cx.simulate_input(command);
+            settle(cx);
+            cx.simulate_keystrokes("enter");
+            settle(cx);
+            assert_eq!(front_dialog(&workspace, cx), None);
+        };
+        focus("Focus sidebar", cx);
+        assert!(sidebar_has_keyboard(&workspace, cx));
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        cx.simulate_input("select 1");
+        cx.simulate_keystrokes("secondary-enter");
+        settle(cx);
+        focus("Focus results", cx);
+        assert!(grid_has_keyboard(&workspace, cx));
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        let first = strip_chips(&workspace, cx)[0].1;
+        cx.simulate_keystrokes("secondary-k right");
+        settle(cx);
+        focus("Focus pane left", cx);
+        workspace.read_with(cx, |w, _| assert_eq!(w.pane().unwrap().selected.tab, first));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn settings_centers_over_the_editor_and_returns_focus_on_dismissal(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite(cx);
@@ -23627,6 +23663,35 @@ fn the_agent_popover_turns_access_off(cx: &mut TestAppContext) {
         assert!(workspace.read_with(cx, |workspace, _| workspace.agent.presence.is_empty()));
         assert!(!agent_mark_drawn(cx));
         assert_eq!(saved_agent_access(), Some(false));
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn reviewing_a_pending_call_from_settings_reveals_it_without_answering(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) =
+            launch_with_profiles(cx, &sqlite_profile("orders", "Orders", VISIBLE_RW));
+        cx.executor().allow_parking();
+        workspace.update(cx, |workspace, cx| workspace.activate(0, cx));
+        settle(cx);
+        run_command(&workspace, cx, Command::TurnOnAgentAccess);
+        cx.simulate_keystrokes("secondary-,");
+        settle(cx);
+        let (id, answers) = inject_update(&workspace, cx, Some("Orders"));
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("settings"));
+
+        click_selector(cx, "agent-mark-connected");
+        click_selector(cx, "agent-popover-review");
+        assert!(cx.debug_bounds("agent-popover").is_none());
+        assert_eq!(front_dialog(&workspace, cx), Some("agent-approval"));
+        assert_eq!(pending_calls(&workspace, cx), [id]);
+        assert_eq!(
+            answers.try_recv().err(),
+            Some(std::sync::mpsc::TryRecvError::Empty)
+        );
         quit(workspace, cx);
     });
 }
