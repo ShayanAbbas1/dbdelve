@@ -53,9 +53,25 @@ The interrupt reply reports the driver's cancellation result. The original
 call still has to return its own terminal reply.
 
 Keep the method names, argument order, serialized fields and frame kinds
-compatible across independent releases. For an incompatible change use a
-new protocol directory and release tag. Leave older catalogs available to
-installed applications. Exercise both the linked and remote implementation
+compatible across application releases. For an incompatible change use a
+new protocol directory with an explicit migration path. Exercise both the linked and remote implementation
 when changing connection semantics. The Python smoke test bypasses the UI
 and runs against real worker binaries. The installer tests separately cover
 the signature, digest, staged activation and failed replacement.
+
+
+## Release and activation
+
+The host fetches a signed record and compressed executable from its own
+GitHub release tag. A new release signs the target app version into every
+record, even if the executable is identical. The installer verifies cached
+bytes against the new digest before deciding whether a download is needed.
+
+An in-app upgrade writes the new records to `pending.json` under each
+driver lock. Only a process running the signed target version can select
+that record. The existing `active.json` remains usable if the app installer
+fails. On startup, background reconciliation promotes matching records and
+cleans retired executables when their session locks permit. External upgrades
+can reuse compatible installed drivers while they fetch this release's
+records. Removal clears both slots. Drivers supplied by the OS for ODBC
+remain outside this mechanism.

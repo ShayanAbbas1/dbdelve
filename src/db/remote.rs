@@ -17,7 +17,9 @@ use host::Session;
 const MAX_FRAME: usize = 256 * 1024 * 1024;
 
 fn protocol() -> DbError {
-    plain_error("Incompatible database driver response. Check for driver updates.".into())
+    plain_error(
+        "Incompatible database driver response. Repair the driver in Settings → Drivers.".into(),
+    )
 }
 
 fn encode(value: &impl Serialize) -> Result<Vec<u8>, DbError> {

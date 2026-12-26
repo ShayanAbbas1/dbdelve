@@ -248,24 +248,45 @@ const NO_DRIVER_LIST: &str = "Could not verify the update’s driver list. Retry
 const DRIVER_FAILED: &str =
     "Driver setup failed. Check your connection and disk space, then retry.";
 
-/// The release's signature binds this list to its version and channel. The
-/// same catalog of workers can serve a nightly with some drivers still linked
-/// and a stable release where all of them have become separate downloads.
+// Include optional drivers installed without a saved profile. Keep disk
+// access on the updater thread, outside the UI's profile snapshot.
+fn required_drivers(
+    linked: &[&'static str],
+    installed: impl Fn(&str) -> bool,
+) -> Vec<&'static str> {
+    let mut ids = linked.to_vec();
+    ids.extend(
+        crate::db::Engine::ALL
+            .into_iter()
+            .filter_map(crate::db::Engine::native_driver_id)
+            .filter(|id| installed(id)),
+    );
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
 pub(crate) fn prepare_drivers(
-    linked: &[&str],
+    linked: &[&'static str],
+    release: &str,
     list: Option<&Asset>,
     progress: &Progress,
 ) -> Result<(), &'static str> {
-    if linked.is_empty() {
+    let required = required_drivers(linked, crate::drivers::installed);
+    if required.is_empty() {
         return Ok(());
     }
     progress.preparing_drivers.store(true, Ordering::Relaxed);
-    let result = prepare_saved_drivers(linked, list);
+    let result = prepare_saved_drivers(&required, release, list);
     progress.preparing_drivers.store(false, Ordering::Relaxed);
     result
 }
 
-fn prepare_saved_drivers(linked: &[&str], list: Option<&Asset>) -> Result<(), &'static str> {
+fn prepare_saved_drivers(
+    required: &[&str],
+    release: &str,
+    list: Option<&Asset>,
+) -> Result<(), &'static str> {
     const MAX_LIST: u64 = 4096;
     let asset = list
         .filter(|file| (1..=MAX_LIST).contains(&file.size))
@@ -296,13 +317,13 @@ fn prepare_saved_drivers(linked: &[&str], list: Option<&Asset>) -> Result<(), &'
     download::verify_contents(&bytes[..], &signature, &key, &asset.name)
         .map_err(|_| NO_DRIVER_LIST)?;
     let list = std::str::from_utf8(&bytes).map_err(|_| NO_DRIVER_LIST)?;
-    ensure_extracted(linked, list, |id| {
+    ensure_extracted(required, list, |id| {
         // A nightly can temporarily link a previously extracted engine.
         // Re-extraction must still respect a deliberate removal.
         if crate::store::driver_migrations::removed(id)? {
             return Ok(());
         }
-        crate::drivers::ensure(id)
+        crate::drivers::stage(id, release)
     })
 }
 
@@ -821,7 +842,7 @@ mod tests {
     }
 
     #[test]
-    fn only_linked_drivers_used_by_saved_targets_need_a_preflight() {
+    fn driver_setup_prepares_linked_profiles_and_all_installed_drivers_once() {
         use crate::db::{Engine, Target};
 
         let targets = Engine::ALL.into_iter().map(Target::built_in);
@@ -833,9 +854,13 @@ mod tests {
             }
         }
         let progress = Progress::default();
-        assert!(super::prepare_drivers(&[], None, &progress).is_ok());
+        assert!(super::required_drivers(&[], |_| false).is_empty());
         assert_eq!(
-            super::prepare_drivers(&["redis"], None, &progress),
+            super::required_drivers(&["redis"], |id| matches!(id, "redis" | "mongodb")),
+            ["mongodb", "redis"]
+        );
+        assert_eq!(
+            super::prepare_drivers(&["redis"], "1.0.0", None, &progress),
             Err(super::NO_DRIVER_LIST)
         );
         assert_eq!(progress.label(), "Updating…");

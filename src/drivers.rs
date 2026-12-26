@@ -1,5 +1,5 @@
 //! First-party drivers live outside plugin discovery. The signed manifest is
-//! also the only activation record. Content-addressed executable names let
+//! also the activation record. Content-addressed executable names let
 //! existing sessions keep running when that record is replaced or removed.
 use std::{
     env::consts::{ARCH, EXE_SUFFIX, OS},
@@ -16,12 +16,16 @@ use ring::digest::{Context, SHA256};
 use serde::Deserialize;
 
 use crate::{
+    channel::VERSION,
     store,
     update::{REPOSITORY, download},
 };
 
 const MAX_BINARY: u64 = 256 * 1024 * 1024;
 const MAX_RECORD: u64 = 16 * 1024;
+// An incoming app can use its signed record immediately, even offline.
+// The running app ignores records for other releases until the restart.
+const PENDING: &str = "pending.json";
 const ACTIVE: &str = "active.json";
 const INVALID: &str = "Could not verify the database driver. Try installing it again.";
 
@@ -40,6 +44,9 @@ struct Manifest {
     arch: String,
     protocol: u32,
     version: u64,
+    release: String,
+    #[serde(rename = "inputs")]
+    _inputs: Option<String>,
     size: u64,
     sha256: String,
 }
@@ -63,6 +70,7 @@ fn parse(record: &str, id: &str, key: &PublicKey) -> Result<Manifest, String> {
         || manifest.os != OS
         || manifest.arch != ARCH
         || manifest.version == 0
+        || manifest.release.is_empty()
         || !(1..=MAX_BINARY).contains(&manifest.size)
         || !digest_name(&manifest.sha256)
     {
@@ -147,7 +155,19 @@ fn release_key() -> Result<PublicKey, String> {
 }
 
 fn active(dir: &Path, id: &str, key: &PublicKey) -> Result<Manifest, String> {
-    let path = dir.join(ACTIVE);
+    if let Some((manifest, _)) = pending(dir, id, key, VERSION) {
+        return Ok(manifest);
+    }
+    read_record(&dir.join(ACTIVE), id, key).map(|(manifest, _)| manifest)
+}
+
+fn pending(dir: &Path, id: &str, key: &PublicKey, release: &str) -> Option<(Manifest, String)> {
+    read_record(&dir.join(PENDING), id, key)
+        .ok()
+        .filter(|(m, _)| m.release == release)
+}
+
+fn read_record(path: &Path, id: &str, key: &PublicKey) -> Result<(Manifest, String), String> {
     if !path
         .symlink_metadata()
         .is_ok_and(|meta| meta.is_file() && meta.len() <= MAX_RECORD)
@@ -163,13 +183,26 @@ fn active(dir: &Path, id: &str, key: &PublicKey) -> Result<Manifest, String> {
     if record.len() as u64 > MAX_RECORD {
         return Err(INVALID.into());
     }
-    parse(&record, id, key)
+    Ok((parse(&record, id, key)?, record))
 }
 
 /// A hint for the picker. The connection path always checks both signatures
 /// and bytes itself, even after a successful install in this session.
 pub(crate) fn installed(id: &str) -> bool {
-    directory(id).is_ok_and(|dir| dir.join(ACTIVE).is_file())
+    directory(id).is_ok_and(|dir| {
+        dir.join(ACTIVE).is_file()
+            || (dir.join(PENDING).is_file()
+                && release_key().is_ok_and(|key| pending(&dir, id, &key, VERSION).is_some()))
+    })
+}
+
+/// Check only local records at startup. A normal launch never polls GitHub.
+pub(crate) fn needs_refresh(id: &str) -> bool {
+    let (Ok(dir), Ok(key)) = (directory(id), release_key()) else {
+        return false;
+    };
+    pending(&dir, id, &key, VERSION).is_some()
+        || read_record(&dir.join(ACTIVE), id, &key).is_ok_and(|(m, _)| m.release != VERSION)
 }
 
 pub(crate) fn details(id: &str) -> Option<(u64, u64)> {
@@ -343,7 +376,8 @@ pub(crate) fn ensure(id: &str) -> Result<(), String> {
 }
 
 #[derive(PartialEq)]
-enum Operation {
+enum Operation<'a> {
+    Stage(&'a str),
     Install,
     Update,
     Ensure,
@@ -356,28 +390,57 @@ fn usable(dir: &Path, active: &Manifest) -> bool {
         .is_ok()
 }
 
-fn fetch(id: &str, progress: impl Fn(u64, u64), operation: Operation) -> Result<(), String> {
+/// Prepare an app upgrade without mutating the running release's activation.
+pub(crate) fn stage(id: &str, release: &str) -> Result<(), String> {
+    fetch(id, |_, _| {}, Operation::Stage(release))
+}
+
+fn fetch(id: &str, progress: impl Fn(u64, u64), operation: Operation<'_>) -> Result<(), String> {
     let dir = directory(id)?;
     let _lock = lock(&dir)?;
     let key = release_key()?;
     let previous = active(&dir, id, &key);
-    if operation == Operation::Ensure && previous.as_ref().is_ok_and(|old| usable(&dir, old)) {
+    // A removal in another window takes precedence over queued refreshes.
+    if operation == Operation::Update && previous.is_err() {
         return Ok(());
     }
-    let updating = operation == Operation::Update;
-    // Removal may have won the lock since the background check was queued.
-    if updating && previous.is_err() {
-        return Ok(());
+    if let Some((manifest, record)) = pending(&dir, id, &key, VERSION)
+        && usable(&dir, &manifest)
+    {
+        store::write_file(&dir.join(ACTIVE), &record)?;
+        fs::remove_file(dir.join(PENDING)).map_err(io_error)?;
+        clean(&dir, Some(&manifest.path(&dir)));
+        if !matches!(operation, Operation::Stage(_)) {
+            return Ok(());
+        }
     }
+    let release = match operation {
+        Operation::Stage(release) => {
+            if let Some((staged, _)) = pending(&dir, id, &key, release)
+                && usable(&dir, &staged)
+            {
+                return Ok(());
+            }
+            release
+        }
+        Operation::Ensure | Operation::Update
+            if previous
+                .as_ref()
+                .is_ok_and(|old| old.release == VERSION && usable(&dir, old)) =>
+        {
+            return Ok(());
+        }
+        _ => VERSION,
+    };
     let agent = download::agent();
-    let feed = format!("https://github.com/{REPOSITORY}/releases/download/drivers-v1");
+    let feed = format!("https://github.com/{REPOSITORY}/releases/download");
     // Only the isolated updater harness can use a local signed catalog.
     #[cfg(feature = "update-test-hooks")]
     let feed = std::env::var("DBDELVE_DRIVER_FEED")
         .ok()
         .filter(|value| !value.is_empty())
         .unwrap_or(feed);
-    let base = format!("{feed}/{id}-{OS}-{ARCH}");
+    let base = format!("{feed}/v{release}/{id}-{OS}-{ARCH}");
     let record = agent
         .get(format!("{base}.signed.json"))
         // The updater's long transfer timeout is for binaries. A stalled
@@ -393,27 +456,23 @@ fn fetch(id: &str, progress: impl Fn(u64, u64), operation: Operation) -> Result<
                 .limit(MAX_RECORD)
                 .read_to_string()
         })
-        .map_err(
-            |_| "Could not download the driver information. Check your connection and retry.",
-        )?;
+        .map_err(|error| match error {
+            ureq::Error::StatusCode(404) if release.contains("-nightly.") => {
+                "Driver unavailable for this nightly. Update DBDelve Nightly and try again."
+            }
+            _ => "Could not download the driver information. Check your connection and retry.",
+        })?;
     let manifest = parse(&record, id, &key)?;
-    if let Ok(old) = previous {
-        if manifest.version < old.version
-            || (manifest.version == old.version && manifest.sha256 != old.sha256)
-        {
-            return Err("The installed database driver is newer than the download.".into());
-        }
-        if updating && old.version == manifest.version && old.check_file(&old.path(&dir)).is_ok() {
-            clean(&dir, Some(&old.path(&dir)));
-            return Ok(());
-        }
+    // Signatures bind a record to its app version. A valid record copied
+    // from a different tag must not satisfy this release's preflight.
+    if manifest.release != release {
+        return Err(INVALID.into());
     }
     // Includes repairs after a crash between installing the binary and
     // activating it, or a return to a version still in use on Windows.
     if let Ok(verified) = manifest.verified(&dir) {
         probe(&verified.path, id)?;
-        store::write_file(&dir.join(ACTIVE), &record)?;
-        clean(&dir, Some(&verified.path));
+        publish_record(&dir, &manifest, &record)?;
         progress(manifest.size, manifest.size);
         return Ok(());
     }
@@ -452,8 +511,7 @@ fn activate(
         }
         let target = manifest.path(dir);
         fs::rename(&staged, &target).map_err(io_error)?;
-        store::write_file(&dir.join(ACTIVE), record)?;
-        clean(dir, Some(&target));
+        publish_record(dir, manifest, record)?;
         Ok(())
     };
     let result = install();
@@ -461,6 +519,20 @@ fn activate(
         _ = fs::remove_file(staged);
     }
     result
+}
+
+fn publish_record(dir: &Path, manifest: &Manifest, record: &str) -> Result<(), String> {
+    if manifest.release == VERSION {
+        store::write_file(&dir.join(ACTIVE), record)?;
+        // Another app may already be staged. Its executable must survive a
+        // repair in this instance until the replacement has started.
+        if !dir.join(PENDING).exists() {
+            clean(dir, Some(&manifest.path(dir)));
+        }
+    } else {
+        store::write_file(&dir.join(PENDING), record)?;
+    }
+    Ok(())
 }
 
 fn clean_partials(dir: &Path) {
@@ -472,6 +544,7 @@ fn clean_partials(dir: &Path) {
         let name = name.to_string_lossy();
         let suffix = name
             .strip_prefix("active.tmp-")
+            .or_else(|| name.strip_prefix("pending.tmp-"))
             .or_else(|| name.strip_prefix(".stage-")?.strip_suffix(EXE_SUFFIX));
         if let Some((pid, serial)) = suffix.and_then(|name| name.split_once('-'))
             && pid.parse::<u32>().is_ok()
@@ -514,10 +587,12 @@ fn clean(dir: &Path, keep: Option<&Path>) {
 pub(crate) fn remove(id: &str) -> Result<(), String> {
     let dir = directory(id)?;
     let _lock = lock(&dir)?;
-    match fs::remove_file(dir.join(ACTIVE)) {
-        Ok(()) => {}
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(err) => return Err(io_error(err)),
+    for slot in [PENDING, ACTIVE] {
+        match fs::remove_file(dir.join(slot)) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(io_error(err)),
+        }
     }
     clean(&dir, None);
     Ok(())
@@ -530,12 +605,16 @@ mod tests {
     const DRIVER: &[u8] = b"fake driver";
 
     fn signed(protocol: u32, bytes: &[u8]) -> (PublicKey, String) {
+        signed_for(protocol, bytes, VERSION)
+    }
+
+    fn signed_for(protocol: u32, bytes: &[u8], release: &str) -> (PublicKey, String) {
         let minisign::KeyPair { pk, sk } =
             minisign::KeyPair::generate_unencrypted_keypair().unwrap();
         let comment = format!("timestamp:1700000000\tfile:redis-{OS}-{ARCH}.json\thashed");
         let manifest = serde_json::json!({
             "driver":"redis", "os": OS, "arch": ARCH, "protocol": protocol,
-            "version": 1, "size": bytes.len(),
+            "version": 1, "release": release, "size": bytes.len(), "inputs": "a".repeat(64),
             "sha256": hex::encode(ring::digest::digest(&SHA256, bytes)),
         })
         .to_string();
@@ -566,6 +645,45 @@ mod tests {
         let (key, record) = signed(2, DRIVER);
         assert!(parse(&record, "redis", &key).is_err());
         assert!(directory("../redis").is_err());
+    }
+
+    #[test]
+    fn staged_driver_is_visible_only_to_its_intended_release() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (old_key, old_record) = signed(1, DRIVER);
+        let old = parse(&old_record, "redis", &old_key).unwrap();
+        put(&old.path(dir), DRIVER);
+        publish_record(dir, &old, &old_record).unwrap();
+
+        let future = "9.9.9-nightly.20300101.5";
+        let (key, record) = signed_for(1, b"next", future);
+        let next = parse(&record, "redis", &key).unwrap();
+        put(&next.path(dir), b"next");
+        publish_record(dir, &next, &record).unwrap();
+        assert!(pending(dir, "redis", &key, VERSION).is_none());
+        assert!(pending(dir, "redis", &key, "9.9.9").is_none());
+        let (staged, _) = pending(dir, "redis", &key, future).unwrap();
+        assert_eq!(staged.verified(dir).unwrap().path, next.path(dir));
+        assert_eq!(active(dir, "redis", &old_key).unwrap().sha256, old.sha256);
+        assert_eq!(fs::read_to_string(dir.join(ACTIVE)).unwrap(), old_record);
+        // Even if the app installer fails and the user repairs the old
+        // release, neither executable may be deleted before a retry.
+        publish_record(dir, &old, &old_record).unwrap();
+        assert!(old.verified(dir).is_ok());
+        assert!(next.verified(dir).is_ok());
+    }
+
+    #[test]
+    fn first_launch_finds_the_matching_staged_record_before_background_promotion() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (key, record) = signed(1, DRIVER);
+        let dir = tmp.path();
+        store::write_file(&dir.join(PENDING), &record).unwrap();
+        let loaded = active(dir, "redis", &key).unwrap();
+        assert_eq!(loaded.release, VERSION);
+        assert!(active(dir, "turso", &key).is_err());
+        assert!(!dir.join(ACTIVE).exists());
     }
 
     #[test]

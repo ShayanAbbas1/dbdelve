@@ -220,7 +220,7 @@ the build needs.
 
 ## Database drivers
 
-During the nightly rollout, a driver may already be built in. If you see
+During the rollout, a driver may already be built in. If you see
 no **Install** action beside it, you can connect immediately.
 
 Release packages include Postgres, MySQL, MariaDB, SQLite, DuckDB, SQL Server
@@ -231,27 +231,31 @@ from the welcome screen or **Settings → Drivers**. The first installation need
 DBDelve downloads the signed metadata for your platform, verifies the executable
 and checks that it starts before making it available. No restart is needed.
 
+GitHub retains the latest 14 nightly releases. If your nightly is older,
+update it before installing or repairing a driver. Installed drivers keep
+working offline.
+
 ### Keeping existing connections on upgrade
 
-If a driver you use moves out of the app, DBDelve prepares it for you.
-The in-app updater checks the signed list for the next version and gets the
-drivers needed by your saved connections before replacing the app. If that
-step fails, the current version stays in place and you can retry.
+**Update and restart** updates DBDelve and your installed native drivers
+together, including drivers you have installed without saving a connection.
+If a saved connection uses a driver that moves out of the app, DBDelve
+prepares it for you too. The updater verifies the required drivers before
+replacing the app. If that step fails, the current version stays in place
+and you can retry.
 
 Older versions and external installers can skip this check. In that case
-DBDelve prepares missing drivers in the background on first launch. Open
-the upgraded app while online before traveling. Without a network connection,
-a driver that was only inside the previous app cannot run until its first
-download completes. Your profiles and passwords stay in place. Setup never
-opens a database connection or sends the profile to the download service.
+DBDelve prepares drivers in the background on first launch. Open the
+upgraded app while online before traveling. A driver that was only inside
+the previous app needs its first download before you can connect.
+Your profiles and passwords stay in place. Driver downloads never send
+your connection details to GitHub.
 
 Once installed, a driver works offline. If setup fails you can retry from
-the saved connection or **Settings → Drivers**.
-
-In **Settings → Drivers**, use **Manage** to check for updates, repair a
-damaged installation or remove a driver after disconnecting. Automatic checks
-for driver updates are optional. A failed download leaves the current version
-active. Open sessions keep their current driver until you reconnect.
+the saved connection or **Settings → Drivers**. Under **Manage**, you can
+repair a damaged installation or remove a driver after disconnecting.
+Removing a driver keeps your saved connections. Open sessions keep their
+current driver until you reconnect.
 
 Source builds with Cargo's default features include all native drivers.
 Use `cargo build --release --no-default-features --features desktop` for the release selection.

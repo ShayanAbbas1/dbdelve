@@ -1,5 +1,5 @@
-import json
 import re
+import shutil
 from pathlib import Path
 import subprocess
 import tempfile
@@ -10,61 +10,95 @@ import driver_catalog as catalog
 
 
 class Catalog(unittest.TestCase):
-    def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.directory = Path(tmp.name)
-        self.assets = set()
-        for driver in catalog.DRIVERS:
-            for target in catalog.TARGETS:
-                name = f"{driver}-{target}"
-                os, arch = target.split("-")
-                suffix = ".exe" if os == "windows" else ""
-                self.assets.add(f"{name}-1{suffix}.gz")
-                data = dict(protocol=1, driver=driver, os=os, arch=arch, version=1,
-                            size=1024, sha256="a" * 64)
-                sig = f"comment\nRUQ=\ntrusted comment: timestamp:1\tfile:{name}.json\nend\n"
-                record = dict(manifest=json.dumps(data), signature=sig)
-                (self.directory / f"{name}.signed.json").write_text(json.dumps(record))
-
-    def features(self, channel, error=None):
-        with patch("builtins.print"), patch.object(catalog, "catalog", return_value=self.assets, side_effect=error), \
-                patch.object(subprocess, "run") as verify:
-            result = catalog.features(channel, self.directory, "key")
-            if not result:
-                self.assertEqual(verify.call_count, 4 * len(catalog.DRIVERS))
-            return result
-
     def test_every_feature_can_be_published_and_selected(self):
         root = Path(__file__).resolve().parents[2]
         features = re.findall(r"^native-([a-z0-9]+) =", (root / "Cargo.toml").read_text(), re.M)
         self.assertEqual(set(features), catalog.DRIVERS)
-        workflow = (root / ".github/workflows/drivers.yml").read_text()
-        loops = re.findall(r"for id in (.+?); do", workflow)
-        self.assertEqual(len(loops), 2)
-        for choices in loops:
-            self.assertEqual(set(choices.split()), catalog.DRIVERS)
+        self.assertEqual(catalog.separate(""), catalog.DRIVERS)
+        self.assertEqual(catalog.separate("native-databricks,native-snowflake"),
+                         catalog.DRIVERS - catalog.CLOUD)
+        with self.assertRaises(ValueError):
+            catalog.separate("native-unknown")
 
-    def test_all_published(self):
-        for channel in ("stable", "nightly"):
-            self.assertEqual(self.features(channel), "")
+    def test_missing_cloud_fixtures_keep_unverified_engines_linked(self):
+        local = catalog.DRIVERS - catalog.CLOUD
+        self.assertEqual(catalog.selection(set(), set()), (local, catalog.CLOUD))
+        self.assertEqual(catalog.selection(set(), catalog.CLOUD), (catalog.DRIVERS, set()))
+        self.assertEqual(catalog.selection({"snowflake"}, set()), (local, {"databricks"}))
+        self.assertEqual(catalog.selection(catalog.DRIVERS, set()), (set(), set()))
 
-    def test_absent_catalog_only_bundles_on_nightly(self):
-        error = subprocess.CalledProcessError(1, "gh")
-        self.assertEqual(self.features("nightly", error).split(","),
-                         sorted(f"native-{driver}" for driver in catalog.DRIVERS))
-        with self.assertRaises(subprocess.CalledProcessError):
-            self.features("stable", error)
+    def test_rebuild_when_inputs_change(self):
+        def hashes(path):
+            tree = f"100644 blob abc\tCargo.lock\0{path}\0".encode()
+            with patch.object(subprocess, "check_output", return_value=tree):
+                return catalog.fingerprints()
 
-    def test_one_platform_missing_and_misnamed_manifest(self):
-        self.assets.remove("oracle-windows-x86_64-1.exe.gz")
-        record = self.directory / "redis-macos-aarch64.signed.json"
-        record.write_text(record.read_text().replace("redis", "turso"))
-        self.assertEqual(self.features("nightly"), "native-oracle,native-redis")
-        with self.assertRaises(RuntimeError):
-            self.features("stable")
+        for path, affected in [
+            ("src/db/mongo/native.rs", {"mongodb"}),
+            ("src/db/oracle/native.rs", {"oracle"}),
+            ("src/db/mongo.rs", catalog.DRIVERS),
+            ("src/db/remote.rs", catalog.DRIVERS),
+            ("dev/check-driver-parity.py", catalog.DRIVERS),
+            ("Cargo.lock", catalog.DRIVERS),
+            ("unknown", catalog.DRIVERS),
+            ("docs/README.md", set()),
+            ("src/workspace/toolbar.rs", set()),
+        ]:
+            before, after = hashes("100644 blob def\t" + path), hashes("100644 blob ghi\t" + path)
+            self.assertEqual({d for d in before if before[d] != after[d]}, affected, path)
 
-    def test_invalid_signature_cannot_enable_extraction(self):
-        with patch.object(subprocess, "run", side_effect=subprocess.CalledProcessError(1, "minisign")):
-            with self.assertRaises(subprocess.CalledProcessError):
-                catalog.verified("oracle", "linux-x86_64", self.directory, self.assets, "key")
+    def test_incomplete_worker_set_cannot_ship(self):
+        with tempfile.TemporaryDirectory() as tmp, self.assertRaises(ValueError):
+            catalog.sign(Path(tmp), Path(tmp), "1.2.3", 1, {"redis"}, {}, "", "")
+
+    def test_first_release_and_missing_platform_are_cache_misses(self):
+        self.assertFalse(catalog.reuse("", None, {}, ""))
+        assets = "redis-linux-x86_64.signed.json"
+        with patch.object(subprocess, "check_output", return_value=assets), \
+                patch.object(catalog, "download"):
+            self.assertFalse(catalog.reuse("v1.2.3", None, {}, ""))
+
+    @unittest.skipUnless(shutil.which("minisign"), "requires minisign")
+    def test_sign_verify_and_reuse_exact_inputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            secret, public = root / "secret", root / "public"
+            subprocess.run(["minisign", "-G", "-W", "-p", public, "-s", secret],
+                           check=True, stdout=subprocess.DEVNULL)
+            key = public.read_text().splitlines()[-1]
+            workers, dist, reused = root / "workers", root / "dist", root / "reused"
+            for directory in workers, dist, reused:
+                directory.mkdir()
+            for target in catalog.TARGETS:
+                (workers / catalog.filename("oracle", target)).write_bytes(target.encode())
+            inputs = {"oracle": "a" * 64}
+            release = "1.2.3-nightly.20261220.54"
+            catalog.sign(workers, dist, release, 54, {"oracle"}, inputs, secret, key)
+            self.assertTrue((dist / "oracle-windows-x86_64-54.exe.gz").is_file())
+            self.assertTrue((dist / "oracle-linux-aarch64-54.gz").is_file())
+
+            def download(previous, directory, names):
+                for name in names:
+                    shutil.copy(dist / name, directory / name)
+
+            assets = "\n".join(p.name for p in dist.iterdir())
+            with patch.object(catalog, "download", download), \
+                    patch.object(subprocess, "check_output", return_value=assets):
+                tag = "v" + release
+                self.assertFalse(catalog.reuse(tag, reused, {"oracle": "b" * 64}, key))
+                self.assertEqual(catalog.reuse(tag, reused, inputs, key), {"oracle"})
+                for worker in workers.iterdir():
+                    self.assertEqual(worker.read_bytes(), (reused / worker.name).read_bytes())
+                with self.assertRaises(ValueError):
+                    catalog.reuse("v1.2.3", reused, inputs, key)
+                (dist / "oracle-linux-aarch64-54.gz").write_bytes(catalog.gzip.compress(b"other"))
+                with self.assertRaises(ValueError):
+                    catalog.reuse(tag, reused, inputs, key)
+                record = dist / "oracle-macos-aarch64.signed.json"
+                record.write_text(record.read_text().replace(release, "1.2.3"))
+                with self.assertRaises(subprocess.CalledProcessError):
+                    catalog.reuse(tag, reused, inputs, key)
+
+
+if __name__ == "__main__":
+    unittest.main()

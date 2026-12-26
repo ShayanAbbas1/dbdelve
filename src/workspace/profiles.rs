@@ -345,7 +345,6 @@ impl Workspace {
             preview_rows: Some(self.settings.row_limit.unwrap_or(0)),
             opacity: Some(self.settings.opacity),
             check_for_updates: Some(self.settings.check_for_updates),
-            update_drivers: self.settings.update_drivers.then_some(true),
             driver_setup_dismissed: self.settings.driver_setup_dismissed.then_some(true),
             color_titlebar: Some(self.settings.color_titlebar),
             client_sort: Some(self.settings.client_sort),

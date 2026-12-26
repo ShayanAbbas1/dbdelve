@@ -46,7 +46,7 @@ pub(super) struct DriverManager {
 enum Job {
     Install(Arc<AtomicU8>),
     Migrate(fn(&str) -> Result<(), String>),
-    Update,
+    Reconcile,
     Remove,
 }
 
@@ -59,7 +59,7 @@ impl Job {
                 n => format!("{n}%"),
             },
             Self::Migrate(_) => "Installing…".into(),
-            Self::Update => "Checking…".into(),
+            Self::Reconcile => "Updating…".into(),
             Self::Remove => "Removing…".into(),
         }
     }
@@ -107,14 +107,21 @@ impl DriverManager {
         })
     }
 
+    fn ready_drivers(&self) -> Vec<(&'static str, (u64, u64))> {
+        self.installed
+            .iter()
+            .filter_map(|(&id, &details)| details.map(|details| (id, details)))
+            .collect()
+    }
+
     fn description(&self, id: &str) -> String {
         let error = self.errors.get(id);
         match self.installed.get(id) {
-            Some(Some((version, size))) => {
-                let build = format!("Build {version} · {}", human_bytes(*size));
+            Some(Some((_, size))) => {
+                let installed = format!("Installed · {}", human_bytes(*size));
                 match error {
-                    Some(message) => format!("{build} · {message}"),
-                    None => build,
+                    Some(message) => format!("{installed} · {message}"),
+                    None => installed,
                 }
             }
             Some(None) => error
@@ -258,12 +265,30 @@ impl Workspace {
         }
     }
 
-    pub(super) fn update_installed_drivers(&mut self, cx: &mut Context<Self>) {
-        for id in Engine::ALL.into_iter().filter_map(Engine::driver_id) {
-            if matches!(self.driver_manager.installed.get(id), Some(Some(_))) {
-                self.change_driver(id, Job::Update, None, cx);
-            }
+    // External installers can skip the updater. Check the installed inventory
+    // against this app release even when no saved profile uses a driver.
+    // Missing drivers belong to saved-profile migration or an explicit install.
+    pub(super) fn reconcile_installed_drivers(&self, cx: &mut Context<Self>) {
+        let mut installed = self.driver_manager.ready_drivers();
+        if installed.is_empty() {
+            return;
         }
+        let scan = spawn_blocking(cx.background_executor(), move || {
+            installed.retain(|(id, _)| drivers::needs_refresh(id));
+            installed
+        });
+        cx.spawn(async move |workspace, cx| {
+            let pending = scan.await;
+            _ = workspace.update(cx, |workspace, cx| {
+                for (id, details) in pending {
+                    // The user may have removed or replaced it during the scan.
+                    if workspace.driver_manager.installed.get(id) == Some(&Some(details)) {
+                        workspace.change_driver(id, Job::Reconcile, None, cx);
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     pub(super) fn can_resume_driver(&self, id: &str, profile_id: &str, generation: u64) -> bool {
@@ -329,7 +354,7 @@ impl Workspace {
                     }
                 }),
                 Job::Migrate(ensure) => driver_migrations::ensure_pending(id, ensure),
-                Job::Update => drivers::update(id),
+                Job::Reconcile => drivers::update(id),
                 Job::Remove => drivers::remove(id),
             };
             if result.is_ok()
@@ -359,7 +384,7 @@ impl Workspace {
                     manager.errors.insert(id, message);
                 } else if matches!(finished, Some(Job::Remove)) {
                     manager.removed.insert(id);
-                } else {
+                } else if state.is_some() {
                     manager.removed.remove(id);
                 }
                 if !manager.errors.contains_key(id)
@@ -419,15 +444,15 @@ impl Workspace {
         )
         .disabled(busy.is_some())
         .dropdown_menu(move |menu, _, _| {
-            let update = weak.clone();
+            let repair = weak.clone();
             let remove = weak.clone();
-            menu.item(PopupMenuItem::new("Check for updates and repair").on_click(
-                move |_, _, cx| {
-                    _ = update.update(cx, |workspace, cx| {
+            menu.item(
+                PopupMenuItem::new("Repair driver").on_click(move |_, _, cx| {
+                    _ = repair.update(cx, |workspace, cx| {
                         workspace.change_driver(id, Job::Install(Arc::default()), None, cx)
                     });
-                },
-            ))
+                }),
+            )
             .separator()
             .item(
                 PopupMenuItem::new(if in_use {
@@ -748,11 +773,22 @@ mod tests {
     }
 
     #[test]
-    fn driver_setup_keeps_the_installed_build_visible_after_a_failed_update() {
+    fn driver_setup_reconciles_installed_drivers_without_saved_profiles() {
+        let mut manager = DriverManager::default();
+        manager.installed.insert("redis", Some((34, 2_500_000)));
+        manager.installed.insert("turso", None);
+        manager.needed.push(("oracle", "Oracle"));
+        assert_eq!(manager.ready_drivers(), vec![("redis", (34, 2_500_000))]);
+        manager.installed.remove("redis");
+        assert!(manager.ready_drivers().is_empty());
+    }
+
+    #[test]
+    fn driver_setup_shows_installed_size_and_failure_without_build_numbers() {
         let mut manager = DriverManager::default();
         manager.installed.insert("redis", Some((34, 2_500_000)));
         manager.errors.insert("redis", "Offline".into());
-        assert_eq!(manager.description("redis"), "Build 34 · 2.5 MB · Offline");
+        assert_eq!(manager.description("redis"), "Installed · 2.5 MB · Offline");
         manager.installed.remove("redis");
         assert_eq!(manager.description("redis"), "Offline");
     }

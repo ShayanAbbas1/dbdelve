@@ -915,8 +915,6 @@ pub struct StoredSettings {
     #[serde(default)]
     pub check_for_updates: Option<bool>,
     #[serde(default)]
-    pub update_drivers: Option<bool>,
-    #[serde(default)]
     pub driver_setup_dismissed: Option<bool>,
     #[serde(default)]
     pub color_titlebar: Option<bool>,
@@ -6793,7 +6791,6 @@ open_objects = []
                 preview_rows: Some(500),
                 opacity: Some(0.8),
                 check_for_updates: Some(false),
-                update_drivers: Some(true),
                 driver_setup_dismissed: Some(true),
                 color_titlebar: Some(false),
                 client_sort: Some(true),

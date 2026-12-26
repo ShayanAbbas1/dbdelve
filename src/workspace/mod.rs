@@ -108,10 +108,9 @@ pub(crate) struct Settings {
     pub(crate) match_system_appearance: bool,
     pub(crate) light_theme: String,
     pub(crate) dark_theme: String,
-    /// The application update check and driver downloads have independent
-    /// permission. An existing update preference never authorizes a download.
+    /// Whether to look for new app releases. Installed drivers follow the
+    /// current release even when the app was upgraded outside DBDelve.
     pub(crate) check_for_updates: bool,
-    pub(crate) update_drivers: bool,
     pub(crate) driver_setup_dismissed: bool,
     /// Some people want the connection colour on the switcher only, not a
     /// painted band across the window.
@@ -196,7 +195,6 @@ impl Default for Settings {
                 .name
                 .to_string(),
             check_for_updates: true,
-            update_drivers: false,
             driver_setup_dismissed: false,
             color_titlebar: true,
             client_sort: false,
@@ -882,6 +880,7 @@ impl Workspace {
 
         let mut load_failure = None;
         let imported_secrets = store::stable_import::take_secrets_to_copy();
+        let manage_drivers = !cfg!(test) && (!cfg!(debug_assertions) || !store::is_shipped_build());
         let mut driver_restore = None;
         // Read once, here, to decide whether to listen. The window keeps no
         // copy: a saved one is what would write `true` back over another
@@ -970,7 +969,6 @@ impl Workspace {
                 workspace.settings.row_limit = stored_settings.row_limit();
                 workspace.settings.check_for_updates =
                     stored_settings.check_for_updates.unwrap_or(true);
-                workspace.settings.update_drivers = stored_settings.update_drivers.unwrap_or(false);
                 workspace.settings.driver_setup_dismissed =
                     stored_settings.driver_setup_dismissed.unwrap_or(false);
                 workspace.settings.color_titlebar = stored_settings.color_titlebar.unwrap_or(true);
@@ -1043,7 +1041,7 @@ impl Workspace {
                 workspace.projects = projects::normalized_projects(projects, &live);
                 // Snapshot only restored profiles, before environment connections,
                 // file opens or imports can add anything to the workspace.
-                if !cfg!(test) && (!cfg!(debug_assertions) || !store::is_shipped_build()) {
+                if manage_drivers {
                     driver_restore = Some(workspace.saved_drivers(imported_secrets.is_some()));
                 }
                 // Only a restore that hid a profile read as Postgres leaves a
@@ -1137,8 +1135,8 @@ impl Workspace {
             workspace.update_checks = Some(Self::check_for_updates(cx));
         }
         workspace.refresh_driver_setup();
-        if workspace.settings.update_drivers {
-            workspace.update_installed_drivers(cx);
+        if manage_drivers {
+            workspace.reconcile_installed_drivers(cx);
         }
         workspace.theme_reloads = Some(Self::reload_themes(window, cx));
         workspace.refresh_system_color_watch(window, cx);
@@ -1682,6 +1680,7 @@ impl Workspace {
             return;
         };
         let driver_list = update.driver_list.clone();
+        let release = update.release.version.clone();
         let linked =
             update::linked_drivers(self.profiles.iter().map(|profile| profile.config.target()));
         cx.notify();
@@ -1716,7 +1715,7 @@ impl Workspace {
         let install = spawn_blocking(cx.background_executor(), {
             let installer = installer.clone();
             move || {
-                update::prepare_drivers(&linked, driver_list.as_ref(), &progress)?;
+                update::prepare_drivers(&linked, &release, driver_list.as_ref(), &progress)?;
                 update::install(&installer, &progress)
             }
         });

@@ -179,14 +179,18 @@ it.
 The download button beside a welcome tile opens the form and starts the
 install. In the engine picker, the download button starts installation in
 place and keeps the search field focused. The row itself, a welcome tile
-and a pasted URL only open or retarget the form. The form keeps its fields and offers Install in the fixed
-header. Settings > Drivers lists the native tiles, offers Install for each
-optional one and Manage once it is available. Manage can update or repair the
-driver, or remove it while its connections are closed. The separate driver
-update setting is opt-in. App update checks do not install anything.
-Installing an app update prepares any linked driver a saved connection
-needs that the new version delivers separately. First-launch migration can
-recover skipped upgrades without connecting or moving keyboard focus.
+and a pasted URL only open or retarget the form. The form keeps its fields
+and offers Install in the fixed header. Settings > Drivers lists the native
+tiles, offers Install for each optional one and Manage once it is available.
+Manage offers Repair and Remove. Removal requires closing the driver's
+connections and leaves the saved profiles in place.
+
+The app's Update and restart action prepares installed drivers and any
+previously bundled drivers needed by saved connections. Driver versions
+follow the app release. There is no separate driver update preference or
+notification. After an external upgrade, a background check reconciles
+installed drivers even when the app update check is off. Saved-profile
+migration handles missing drivers separately.
 
 A job belongs to the workspace (`workspace/driver_manager.rs`). Closing a
 form leaves the job running, so reopening it or looking in Settings shows the

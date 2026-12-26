@@ -272,7 +272,7 @@ succeed.
   app over which copy is current.
 - **`update-test-hooks` is the only way to point an app elsewhere.** Off by
   default. With it the app reads `DBDELVE_UPDATE_FEED`,
-  `DBDELVE_DRIVER_FEED` (the base URL for a test driver catalog),
+  `DBDELVE_DRIVER_FEED` (the test feed URL before /v<version>/),
   `DBDELVE_UPDATE_PUBLIC_KEY`, `DBDELVE_UPDATE_AUTO` (install a found
   update without the click) and, on Windows, `DBDELVE_UPDATE_SETUP_LOG`
   (copy the installer's log there), and a variant build may update itself.
@@ -281,36 +281,40 @@ succeed.
 
 ## First-party driver releases
 
-The scheduled nightly keeps each native driver linked until the catalog
-contains signed manifests and corresponding binaries for all four targets.
-A missing catalog leaves all seven linked. An incomplete entry keeps just
-that driver linked. The resulting Cargo feature list is identical on every
-platform. A published stable build requires the complete catalog. Dry app
-builds exercise the desktop with all seven extracted.
+Use the **release** workflow for the app and all first-party drivers. Leave
+**publish** off to rehearse building, testing and signing without creating
+a tag. Both channels publish one GitHub release at `v<version>` with every
+asset that app needs. Even a change confined to a single driver ships with
+an app version. The daily schedule still skips an unchanged main branch.
+The reusable workflow `.github/workflows/drivers.yml` has no publish step.
 
-The release workflow signs and publishes `<channel slug>-<version>-drivers-v1.txt`
-with the app assets. It lists one separately delivered driver ID per line,
-or `none` on its own line when all drivers are bundled.
+The version job checks the previous release on the same channel. It reuses
+a driver only if all four targets have signed manifests matching the previous
+version and the current input fingerprint. It verifies the unpacked size and
+digest of each worker before reuse. The fingerprint includes shared code,
+toolchain files, Cargo manifests and lockfile, release jobs and test inputs.
+A change to an isolated engine's `native.rs` invalidates just that engine.
+Known presentation and documentation changes can reuse every worker. Unknown
+paths invalidate all of them. A Cargo version bump also triggers a rebuild.
 
-When a saved profile uses a currently linked optional driver, **Update and
-restart** verifies that list against the app release key. It prepares only
-the listed drivers needed by those profiles. A missing list, bad signature
-or failed driver setup stops the update before any app files change. The
-previous app stays usable and **Try again** rechecks the installed drivers.
-Only driver IDs leave the profile selection step. Existing remote drivers
-and ODBC are unaffected. An older app that predates this check, or an
-upgrade outside the app, relies on automatic setup at first launch.
-The first build with this updater can still include every engine. Launching
-that build before extraction enables the preflight on the next in-app update.
+The run summary lists rebuilt, reused and linked engines. When disposable
+cloud credentials are unavailable, Snowflake and Databricks each stay linked
+on every platform unless a verified, compatible set is available. This
+applies to both stable and nightly builds. Only main receives cloud fixture
+credentials. Failed tests, invalid signatures and corrupt payloads block
+the release. Every reused worker receives a fresh signed record for this
+version, so pruning an old nightly cannot break the new one.
 
-To release one driver or the whole set, run **native drivers**
-(`.github/workflows/drivers.yml`) from main. Leave **publish** off for a
-rehearsal. Inspect the worker tests and timings before repeating with
-**publish** on. A merge alone never publishes a driver. When a catalog
-changes without a new commit on main, the schedule still skips a nightly
-built from the same commit. The next app build picks up the new selection.
+The app release includes a signed `<channel slug>-<version>-drivers-v1.txt`.
+It lists one separately delivered driver ID per line or `none` on its own.
+**Update and restart** verifies this list and stages the new release's
+drivers for existing installations and saved connections that need them.
+A failed preflight leaves the current app and active drivers usable.
+Matching local bytes need no second download. Older builds without preflight
+and external upgrades rely on automatic setup after launch. The ODBC bridge
+ships in the app and OS-managed ODBC drivers are outside this process.
 
-The workflow builds the selected
+The workflow builds changed
 workers for Linux x86_64 and aarch64, macOS aarch64 and Windows x86_64.
 Each must identify itself with `--driver-check`. On Linux the workflow also
 drives the packaged executables over stdio and exercises the x86_64 candidates
@@ -334,7 +338,7 @@ run the same live cases serially against the same disposable fixtures. The
 script checks the case names and execution counts, then compares the actual
 results, capabilities and costs of matched reads. Inspect the
 `driver-parity` artifact, including the worker digests and raw measurements,
-before shipping. A rehearsal and a publish run each perform the comparison.
+before shipping. Rehearsals and publish runs use the same gates for rebuilt workers.
 
 Oracle, Redis, MongoDB and ClickHouse use the development Compose services, SSH
 bastions and proxy. Turso uses a fresh copy of the SQLite development seed.
@@ -345,8 +349,7 @@ Configure GitHub Actions secrets `DBDELVE_SNOWFLAKE_ACCOUNT`,
 `DBDELVE_SNOWFLAKE_USER`, `DBDELVE_SNOWFLAKE_DATABASE` and
 `DBDELVE_SNOWFLAKE_PRIVATE_KEY` (the PEM contents). Warehouse and role are
 optional via `DBDELVE_SNOWFLAKE_WAREHOUSE` and `DBDELVE_SNOWFLAKE_ROLE`.
-Missing credentials block an all-driver or Snowflake run. Locally the
-private key variable takes an absolute file path.
+Locally the private key variable takes an absolute file path.
 
 For Databricks configure `DATABRICKS_HOST`, `DATABRICKS_TOKEN`,
 `DATABRICKS_WAREHOUSE_ID`, `DATABRICKS_CATALOG` and `DATABRICKS_TEST_SCHEMA`.
@@ -367,31 +370,22 @@ bypass installation and signature checks. RSS sampling includes the child,
 may count shared pages twice and can miss a brief spike. The timing gate
 runs on Linux x86_64. Other platforms still need native packaging checks.
 
-The GitHub prerelease `drivers-v1` must allow asset updates and must never
-be marked latest. The workflow run number gives each driver a monotonically
-increasing build number. Each target gets a versioned gzip executable and
-a small `<driver>-<os>-<arch>.signed.json` containing the original JSON and
-its minisign signature. The app checks the same key as its self-updater.
-The signed data binds the driver, target, protocol, build number, unpacked
-length and SHA-256. The worker must be compatible with every released client
-on that protocol. For a breaking change publish a new protocol and tag,
-keeping the old one available to installed apps.
-
-Payloads upload first. An incomplete upload leaves clients on their previous
-verified install. After a partial publication, dispatch a fresh run so its
-number is new. To undo a bad driver release, revert its change on main and
-publish that driver again with a higher number. Never overwrite a numbered
-binary or reset the workflow counter. The client refuses lower build numbers
-while a newer driver is installed.
+Each target gets `<driver>-<os>-<arch>-<build>[.exe].gz` and
+`<driver>-<os>-<arch>.signed.json` containing the original JSON and its
+minisign signature. The app checks the same key as its self-updater.
+The signed data binds the app version without the leading `v` (`release`),
+driver, target, protocol, workflow run number (`version`), unpacked length,
+SHA-256 and input fingerprint (`inputs`). The release job checks the
+presence of all pairs and signed app assets before publishing. Seven drivers
+on four platforms give 72 assets including the app, driver list and
+signatures. To fix a faulty driver, publish a corrected app version.
 
 Installed workers live in the variant's `drivers/v1-<os>-<arch>/<driver>`
 under the app data directory (LocalAppData on Windows). An install checks
-the signature and unpacked bytes and probes the new worker before replacing
-`active.json` in one rename. Launch repeats the signature and digest checks
-offline. Running sessions retain their executable for SSH helpers. A later
-update check or install can clear retired executables once sessions close.
-Removing the activation record leaves profiles, credentials and database
-files alone.
+the signature and unpacked bytes and probes the new worker. App updates stage
+a `pending.json` visible only to the intended release. See
+[release and activation](native-drivers.md#release-and-activation) for
+promotion to `active.json` and cleanup.
 
 ## The ODBC bridge in each artifact
 

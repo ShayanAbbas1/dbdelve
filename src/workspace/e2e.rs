@@ -14684,7 +14684,6 @@ engine = "redis"
         settle(cx);
         assert!(cx.debug_bounds("install-driver-redis").is_some());
         workspace.read_with(cx, |workspace, _| {
-            assert!(!workspace.settings.update_drivers);
             assert!(matches!(
                 workspace.profile().unwrap().state,
                 ProfileState::Idle
@@ -14839,15 +14838,11 @@ engine = "redis"
             workspace.set_settings_tab(super::SettingsTab::Drivers, window, cx);
         });
         settle(cx);
-        let update = cx
-            .debug_bounds("driver-updates")
-            .expect("optional update switch");
-        cx.simulate_click(update.center(), gpui::Modifiers::default());
-        settle(cx);
+        assert!(cx.debug_bounds("driver-updates").is_none());
+        assert!(cx.debug_bounds("install-driver-redis").is_some());
         let saved = store::peek_profiles(&[]).expect("settings saved");
         let settings = saved.settings.unwrap();
         assert_eq!(settings.driver_setup_dismissed, Some(true));
-        assert_eq!(settings.update_drivers, Some(true));
         assert_eq!(settings.check_for_updates, Some(false));
         assert_eq!(saved.profiles.len(), 2);
         quit(workspace, cx);

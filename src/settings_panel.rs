@@ -118,7 +118,7 @@ impl SettingsTab {
                  time DBDelve starts."
             }
             Self::Drivers => {
-                "Install signed drivers from GitHub to use them offline. Removing a driver keeps your connections and passwords."
+                "Installed drivers update with DBDelve. Removing a driver keeps your connections and passwords."
             }
             Self::AiFeatures => {
                 "Let an agent such as Claude Code read your databases over MCP. Off by \
@@ -146,7 +146,6 @@ enum SettingId {
     AliasCompletions,
     RunUnreadable,
     CheckForUpdates,
-    DriverUpdates,
     Driver(crate::db::Engine),
     /// This build's, with a check run now.
     Version,
@@ -584,20 +583,10 @@ fn setting_rows() -> Vec<SettingRow> {
             ],
         ),
     ]);
-    let drivers = || crate::db::Target::tiles(&[]).map(|target| target.engine);
-    if drivers().any(|engine| engine.driver_id().is_some()) {
-        rows.push(row(
-            SettingId::DriverUpdates,
-            SettingsTab::Drivers,
-            "Updates",
-            "Automatically update drivers",
-            "At launch, check GitHub for compatible updates to installed drivers and download them. Open sessions keep their current driver.",
-            &["drivers", "automatic", "github"],
-        ));
-    }
     for bundled in [false, true] {
         rows.extend(
-            drivers()
+            crate::db::Target::tiles(&[])
+                .map(|target| target.engine)
                 .filter(|engine| engine.driver_id().is_none() == bundled)
                 .map(|engine| SettingRow {
                     id: SettingId::Driver(engine),
@@ -1124,14 +1113,6 @@ fn render_control(
 ) -> AnyElement {
     let settings = &workspace.settings;
     match id {
-        SettingId::DriverUpdates => switch("update-drivers", settings.update_drivers, t)
-            .debug_selector(|| "driver-updates".into())
-            .on_click(cx.listener(|workspace, _: &ClickEvent, _, cx| {
-                workspace.settings.update_drivers = !workspace.settings.update_drivers;
-                workspace.remember_profiles(cx);
-                cx.notify();
-            }))
-            .into_any_element(),
         SettingId::Driver(engine) => match engine.driver_id() {
             Some(id) => workspace.driver_control(id, t, cx),
             None => icon(icon::CHECK)

@@ -1909,6 +1909,13 @@ and idle, and `begin_connect` stops before reading secrets or opening tunnels.
 The connection form also gates Test and submitting a new connection while an
 installation is missing. Saving an existing profile remains possible.
 
+The in-app updater prepares installed drivers for the new app release.
+After an external upgrade the workspace checks the installed inventory
+against the running release at launch, even for drivers without saved
+profiles. Only working installations participate in this background pass.
+It never opens a connection. A missing or damaged installation is handled
+by saved-profile migration or explicit repair.
+
 On first launch with an extracted engine, capture only its previously
 saved native profiles before environment or file opens. The per-variant
 `driver-migrations.json` records the original profile IDs while setup is

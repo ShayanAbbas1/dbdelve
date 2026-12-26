@@ -51,6 +51,7 @@ jobs:
       build: ${{ steps.version.outputs.build }}
       previous: ${{ steps.version.outputs.previous }}
       bundled: ${{ steps.catalog.outputs.bundled }}
+      rebuild: ${{ steps.catalog.outputs.rebuild }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -88,6 +89,9 @@ jobs:
             fi
           else
             VERSION="$CARGO_VERSION"
+            PREVIOUS="$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=30" --jq \
+              '.[] | select(.draft == false and .prerelease == false) | .tag_name' |
+              { grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true; } | sort -V | tail -n 1)"
             PRERELEASE=false
             [[ "$VERSION" == *-* ]] && PRERELEASE=true
           fi
@@ -123,19 +127,54 @@ jobs:
           PUBLISH: ${{ inputs.publish }}
           RUN_NUMBER: ${{ github.run_number }}
           GH_TOKEN: ${{ github.token }}
-      # A nightly can roll out one verified driver at a time. Stable
-      # publication requires the complete signed catalog. Dry builds always
-      # exercise the fully extracted configuration.
-      - name: Verify the published native driver catalog
+      # Previous workers are a cache only. The new release carries every
+      # extracted driver itself, even when the previous nightly is pruned.
+      - name: Select native drivers and verify reusable workers
         id: catalog
-        if: steps.version.outputs.publish == 'true' && steps.version.outputs.build == 'true'
+        if: steps.version.outputs.build == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          CHANNEL: ${{ steps.version.outputs.channel }}
+          PREVIOUS: ${{ steps.version.outputs.previous }}
+          HAS_DATABRICKS: >-
+            ${{ github.ref == 'refs/heads/main' &&
+            secrets.DATABRICKS_HOST != '' && secrets.DATABRICKS_TOKEN != '' &&
+            secrets.DATABRICKS_WAREHOUSE_ID != '' && secrets.DATABRICKS_CATALOG != '' &&
+            secrets.DATABRICKS_TEST_SCHEMA != '' }}
+          HAS_SNOWFLAKE: >-
+            ${{ github.ref == 'refs/heads/main' &&
+            secrets.DBDELVE_SNOWFLAKE_ACCOUNT != '' && secrets.DBDELVE_SNOWFLAKE_USER != '' &&
+            secrets.DBDELVE_SNOWFLAKE_DATABASE != '' && secrets.DBDELVE_SNOWFLAKE_PRIVATE_KEY != '' }}
         run: |
           sudo apt-get update
           sudo apt-get install -y minisign
-          python3 -B .github/ci/driver_catalog.py "$CHANNEL"
+          python3 -B .github/ci/driver_catalog.py plan
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.catalog.outputs.reuse != ''
+        with:
+          name: workers-reused
+          path: reused/
+          if-no-files-found: error
+
+  drivers:
+    needs: version
+    if: needs.version.outputs.build == 'true' && needs.version.outputs.rebuild != ''
+    permissions:
+      contents: read
+    uses: $/.github/workflows/drivers.yml
+    with:
+      rebuild: ${{ needs.version.outputs.rebuild }}
+    secrets:
+      DATABRICKS_HOST: ${{ github.ref == 'refs/heads/main' && contains(needs.version.outputs.rebuild, 'databricks') && secrets.DATABRICKS_HOST || '' }}
+      DATABRICKS_TOKEN: ${{ github.ref == 'refs/heads/main' && contains(needs.version.outputs.rebuild, 'databricks') && secrets.DATABRICKS_TOKEN || '' }}
+      DATABRICKS_WAREHOUSE_ID: ${{ github.ref == 'refs/heads/main' && contains(needs.version.outputs.rebuild, 'databricks') && secrets.DATABRICKS_WAREHOUSE_ID || '' }}
+      DATABRICKS_CATALOG: ${{ github.ref == 'refs/heads/main' && contains(needs.version.outputs.rebuild, 'databricks') && secrets.DATABRICKS_CATALOG || '' }}
+      DATABRICKS_TEST_SCHEMA: ${{ github.ref == 'refs/heads/main' && contains(needs.version.outputs.rebuild, 'databricks') && secrets.DATABRICKS_TEST_SCHEMA || '' }}
+      DBDELVE_SNOWFLAKE_ACCOUNT: ${{ github.ref == 'refs/heads/main' && contains(needs.version.outputs.rebuild, 'snowflake') && secrets.DBDELVE_SNOWFLAKE_ACCOUNT || '' }}
+      DBDELVE_SNOWFLAKE_USER: ${{ github.ref == 'refs/heads/main' && contains(needs.version.outputs.rebuild, 'snowflake') && secrets.DBDELVE_SNOWFLAKE_USER || '' }}
+      DBDELVE_SNOWFLAKE_DATABASE: ${{ github.ref == 'refs/heads/main' && contains(needs.version.outputs.rebuild, 'snowflake') && secrets.DBDELVE_SNOWFLAKE_DATABASE || '' }}
+      DBDELVE_SNOWFLAKE_PRIVATE_KEY: ${{ github.ref == 'refs/heads/main' && contains(needs.version.outputs.rebuild, 'snowflake') && secrets.DBDELVE_SNOWFLAKE_PRIVATE_KEY || '' }}
+      DBDELVE_SNOWFLAKE_WAREHOUSE: ${{ github.ref == 'refs/heads/main' && contains(needs.version.outputs.rebuild, 'snowflake') && secrets.DBDELVE_SNOWFLAKE_WAREHOUSE || '' }}
+      DBDELVE_SNOWFLAKE_ROLE: ${{ github.ref == 'refs/heads/main' && contains(needs.version.outputs.rebuild, 'snowflake') && secrets.DBDELVE_SNOWFLAKE_ROLE || '' }}
 
   linux:
     needs: version
@@ -186,7 +225,7 @@ jobs:
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: linux-${{ matrix.runner }}
+          name: app-linux-${{ matrix.runner }}
           path: |
             target/linux/dbdelve-*.tar.gz
             target/linux/dbdelve-*.AppImage
@@ -247,7 +286,7 @@ jobs:
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: macos
+          name: app-macos
           path: target/DBDelve-*.dmg
           if-no-files-found: error
 
@@ -280,7 +319,7 @@ jobs:
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: windows
+          name: app-windows
           path: |
             target/windows/dbdelve-*.zip
             target/windows/dbdelve-*-setup.exe
@@ -289,7 +328,15 @@ jobs:
   # Its own job, and not gated on publishing, so an unticked run proves the
   # secret signs what the app will accept before a release depends on it.
   sign:
-    needs: [version, linux, macos, windows]
+    permissions:
+      contents: read
+    needs: [version, linux, macos, windows, drivers]
+    # An entirely reused set legitimately skips the driver workflow.
+    if: >-
+      ${{ !cancelled() && needs.version.result == 'success' && needs.version.outputs.build == 'true'
+      && needs.linux.result == 'success' && needs.macos.result == 'success' && needs.windows.result == 'success'
+      && (needs.drivers.result == 'success' ||
+      (needs.drivers.result == 'skipped' && needs.version.outputs.rebuild == '')) }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -297,7 +344,14 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          pattern: app-*
           path: dist
+          merge-multiple: true
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: workers-*
+          path: workers
           merge-multiple: true
 
       # The updater uses this signed, version-specific list to prepare saved
@@ -312,15 +366,11 @@ jobs:
           import os, sys
           from pathlib import Path
           sys.path.insert(0, ".github/ci")
-          from plan import DRIVERS
-          features = os.environ["BUNDLED"]
-          linked = set(features.split(",")) if features else set()
-          if not linked <= {f"native-{driver}" for driver in DRIVERS}:
-              sys.exit("Unexpected native driver feature in the release build")
-          separate = sorted(driver for driver in DRIVERS if f"native-{driver}" not in linked)
+          from driver_catalog import separate
+          drivers = sorted(separate(os.environ["BUNDLED"]))
           slug = "dbdelve-nightly" if os.environ["CHANNEL"] == "nightly" else "dbdelve"
           path = Path("dist") / f"{slug}-{os.environ['VERSION']}-drivers-v1.txt"
-          path.write_text("\n".join(separate or ["none"]) + "\n", encoding="ascii")
+          path.write_text("\n".join(drivers or ["none"]) + "\n", encoding="ascii")
           PY
 
       # Every asset gets a minisign signature beside it, `<asset>.minisig`,
@@ -342,6 +392,7 @@ jobs:
             echo "install.sh does not check downloads against the app's release key" >&2
             exit 1
           fi
+          umask 077
           KEY="$RUNNER_TEMP/update.key"
           trap 'rm -f "$KEY"' EXIT
           printf '%s\n' "$UPDATE_SIGNING_KEY" > "$KEY"
@@ -362,19 +413,29 @@ jobs:
             fi
             minisign -V -q -P "$PUBLIC_KEY" -m "$ASSET" -x "$ASSET.minisig"
           done
+          # Sign each worker's digest, platform, input fingerprint and this
+          # exact app version. Never publish the raw CI or parity artifacts.
+          python3 -B .github/ci/driver_catalog.py sign "$KEY"
         env:
+          VERSION: ${{ needs.version.outputs.version }}
+          BUNDLED: ${{ needs.version.outputs.bundled }}
           UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: signatures
+          name: app-signatures
           path: |
             dist/*.minisig
             dist/*-drivers-v1.txt
+            dist/*.signed.json
+            dist/*-*-*-*.gz
+            !dist/*.tar.gz
           if-no-files-found: error
 
   release:
     needs: [version, sign]
-    if: needs.version.outputs.publish == 'true'
+    if: >-
+      ${{ !cancelled() && needs.sign.result == 'success' &&
+      needs.version.outputs.build == 'true' && needs.version.outputs.publish == 'true' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -384,6 +445,7 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          pattern: app-*
           path: dist
           merge-multiple: true
 
@@ -414,6 +476,17 @@ jobs:
               fi
             done
           done
+          # All four signed manifest/payload pairs must accompany every
+          # separately delivered engine (72 assets at seven drivers).
+          while read -r id; do
+            [[ "$id" == none ]] && continue
+            for target in linux-x86_64 linux-aarch64 macos-aarch64 windows-x86_64; do
+              suffix=
+              if [[ "$target" == windows-* ]]; then suffix=.exe; fi
+              test -s "dist/$id-$target.signed.json"
+              test -s "dist/$id-$target-$GITHUB_RUN_NUMBER$suffix.gz"
+            done
+          done < "dist/$SLUG-$VERSION-drivers-v1.txt"
           FLAGS=()
           [[ "$PRERELEASE" == true ]] && FLAGS+=(--prerelease)
           # A nightly's notes cover what changed since the last nightly, not
@@ -435,12 +508,14 @@ jobs:
     needs: [version, release]
     # A stable pre-release is for testing the pipeline, and Homebrew users
     # would get it as an ordinary update. A nightly has a cask of its own.
-    if: needs.version.outputs.channel == 'nightly' || needs.version.outputs.prerelease == 'false'
+    if: >-
+      ${{ !cancelled() && needs.release.result == 'success' &&
+      (needs.version.outputs.channel == 'nightly' || needs.version.outputs.prerelease == 'false') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: macos
+          name: app-macos
 
       # TAP_TOKEN is a fine-grained PAT with contents: write on the tap alone.
       # github.token cannot push to another repository.
@@ -500,7 +575,7 @@ jobs:
 
       # Stable's cask with Nightly's app, DMG and directories. The @ name is
       # Homebrew's for another channel of the same app, and installs beside it.
-      - if: needs.version.outputs.channel == 'nightly'
+      - if: ${{ !cancelled() && needs.release.result == 'success' && needs.version.outputs.channel == 'nightly' }}
         run: |
           SHA="$(sha256sum "DBDelve-Nightly-$VERSION.dmg" | cut -d' ' -f1)"
           mkdir -p tap/Casks
@@ -543,7 +618,7 @@ jobs:
   # tags. Only nightly tags are matched, so a stable release is never touched.
   prune:
     needs: [version, release]
-    if: needs.version.outputs.channel == 'nightly'
+    if: ${{ !cancelled() && needs.release.result == 'success' && needs.version.outputs.channel == 'nightly' }}
     runs-on: ubuntu-latest
     # Deletes releases and their tags.
     permissions:
