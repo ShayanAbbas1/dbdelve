@@ -1451,6 +1451,9 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   and is parsed again on restore: a typed `EXPLAIN`'s are the snapshot's own
   rows, the Explain command's are kept beside the grid's, which still hold the
   last real run. Whether the pane was showing it comes back too.
+  `store::write_grid` streams JSON to a buffered staging file. The row cap
+  does not bound the size of a single cell. Flush before installing the file
+  so a failed write leaves the previous snapshot intact.
 - **A diagram tab comes back as it was left, and its arrangement lives
   beside `profiles.toml`.** The tab is a `StoredObject` with `diagram = true`
   and a `diagram_view` table (view, centre, Keys only, zoom and pan); the cards
