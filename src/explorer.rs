@@ -4,7 +4,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use gpui_component::tree::TreeItem;
+use gpui_component::tree::{TreeItem, TreeState};
 
 use crate::db::{
     Catalog, Engine, EngineSpec, ForeignTable, MaterializedViewDrop, RelationKind, Routine,
@@ -104,16 +104,23 @@ pub fn root_folds(
         .collect()
 }
 
+/// Borrow roots for a rebuild. Cloning a TreeItem would copy its entire
+/// subtree just to read the expansion state of a few folders.
+pub(crate) fn roots(state: &TreeState) -> impl Iterator<Item = &TreeItem> {
+    (0..)
+        .map_while(|ix| state.entry(ix))
+        .filter(|entry| entry.is_root())
+        .map(|entry| entry.item())
+}
+
 /// Whether each folder in `items` is open, by row id, to put back on a
 /// rebuild with [`with_folds`].
-pub fn folds(items: &[TreeItem]) -> HashMap<String, bool> {
+pub fn folds<'a>(items: impl IntoIterator<Item = &'a TreeItem>) -> HashMap<String, bool> {
     let mut folds = HashMap::new();
-    let mut stack: Vec<&TreeItem> = items.iter().collect();
+    let mut stack: Vec<_> = items.into_iter().filter(|item| item.is_folder()).collect();
     while let Some(item) = stack.pop() {
-        if item.is_folder() {
-            folds.insert(item.id.to_string(), item.is_expanded());
-        }
-        stack.extend(&item.children);
+        folds.insert(item.id.to_string(), item.is_expanded());
+        stack.extend(item.children.iter().filter(|child| child.is_folder()));
     }
     folds
 }
@@ -317,7 +324,7 @@ impl ExplorerTree {
 /// it keeps record as they are built.
 pub(crate) struct Builder {
     query: Query,
-    fuzzy: Fuzzy,
+    fuzzy: Option<Fuzzy>,
     lowercase: String,
     leaves: HashMap<String, ExplorerLeaf>,
     highlights: HashMap<String, Vec<Range<usize>>>,
@@ -327,26 +334,40 @@ impl Builder {
     pub(crate) fn new(filter: &str) -> Self {
         Self {
             query: Query::new(filter),
-            fuzzy: Fuzzy::new(),
+            // A matcher owns a large scratch buffer. Empty searches and
+            // trees without candidates never need it.
+            fuzzy: None,
             lowercase: filter.trim().to_lowercase(),
             leaves: HashMap::new(),
             highlights: HashMap::new(),
         }
     }
 
+    pub(crate) fn matches(&mut self, name: &str) -> bool {
+        self.query.is_empty()
+            || self
+                .fuzzy
+                .get_or_insert_with(Fuzzy::new)
+                .matches(&self.query, name)
+    }
+
     /// Whether the row `id`'s own name matches, noting which characters did.
     pub(crate) fn name_matches(&mut self, id: &str, name: &str) -> bool {
-        if self.query.is_empty() {
-            return true;
-        }
-        if !self.fuzzy.matches(&self.query, name) {
+        if !self.matches(name) {
             return false;
         }
-        let ranges = self.fuzzy.highlights(&self.query, name);
+        self.mark(id, name);
+        true
+    }
+
+    fn mark(&mut self, id: &str, name: &str) {
+        let Some(fuzzy) = &mut self.fuzzy else {
+            return;
+        };
+        let ranges = fuzzy.highlights(&self.query, name);
         if !ranges.is_empty() {
             self.highlights.insert(id.to_string(), ranges);
         }
-        true
     }
 
     /// The characters each matched name had matched, by the row id given.
@@ -427,10 +448,13 @@ pub fn tree(catalog: &Catalog, filter: &str) -> ExplorerTree {
                     .enumerate()
                     .filter(|(_, routine)| routine.kind == kind)
                     .filter_map(|(routine_index, routine)| {
-                        let id = routine_row(&schema.name, routine);
-                        let name_matches = builder.name_matches(&id, &routine.name);
+                        let name_matches = builder.matches(&routine.name);
                         if !(schema_matches || name_matches || builder.signature_matches(routine)) {
                             return None;
+                        }
+                        let id = routine_row(&schema.name, routine);
+                        if name_matches {
+                            builder.mark(&id, &routine.name);
                         }
                         builder.leaves.insert(
                             id.clone(),
@@ -460,9 +484,13 @@ pub fn tree(catalog: &Catalog, filter: &str) -> ExplorerTree {
                 .iter()
                 .enumerate()
                 .filter_map(|(sequence_index, name)| {
-                    let id = sequence_row(&schema.name, name);
-                    if !(builder.name_matches(&id, name) || schema_matches) {
+                    let name_matches = builder.matches(name);
+                    if !(name_matches || schema_matches) {
                         return None;
+                    }
+                    let id = sequence_row(&schema.name, name);
+                    if name_matches {
+                        builder.mark(&id, name);
                     }
                     builder.leaves.insert(
                         id.clone(),
@@ -1340,6 +1368,13 @@ impl ShortcutBuilder<'_> {
 /// Built once per schema rather than searched per relation: a table split a
 /// thousand ways is the case this whole feature exists for.
 fn partitions_by_parent(schema: &Schema) -> HashMap<&str, Vec<usize>> {
+    if !schema
+        .relations
+        .iter()
+        .any(|relation| relation.partition_of.is_some())
+    {
+        return HashMap::new();
+    }
     let names: HashSet<&str> = schema
         .relations
         .iter()
@@ -1378,8 +1413,10 @@ fn relation_item(
     inherited: bool,
 ) -> Option<TreeItem> {
     let relation = &schema.relations[relation_index];
-    let id = relation_row(&schema.name, &relation.name);
-    let matched = builder.name_matches(&id, &relation.name) || inherited;
+    // Most rows in a large schema miss a typed filter. Build an id only
+    // after the row (or one of its partitions) earns a place in the tree.
+    let name_matches = builder.matches(&relation.name);
+    let matched = name_matches || inherited;
 
     let children: Vec<TreeItem> = partitions
         .get(relation.name.as_str())
@@ -1394,6 +1431,10 @@ fn relation_item(
         return None;
     }
 
+    let id = relation_row(&schema.name, &relation.name);
+    if name_matches {
+        builder.mark(&id, &relation.name);
+    }
     builder.leaves.insert(
         id.clone(),
         ExplorerLeaf {

@@ -7519,8 +7519,12 @@ fn typing_in_the_connections_filter_never_connects_or_loads_anything(cx: &mut Te
         assert_eq!(profile_state(&workspace, cx, "b"), "idle");
         assert_eq!(state(cx), untouched);
 
+        type_in("zzzzzz", cx);
+        assert!(cx.debug_bounds("sidebar-no-matches").is_some());
+
         // Cleared, the tree is the user's again: every fold as it was.
         type_in("", cx);
+        assert!(cx.debug_bounds("sidebar-no-matches").is_none());
         assert_eq!(shown(cx), before);
         assert_eq!(profile_state(&workspace, cx, "b"), "idle");
         assert_eq!(state(cx), untouched);

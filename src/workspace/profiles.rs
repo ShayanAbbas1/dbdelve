@@ -4282,13 +4282,8 @@ impl Workspace {
         let (mut folds, selected) = match keep {
             true => {
                 let state = tree.read(cx);
-                let roots: Vec<_> = (0..)
-                    .map_while(|ix| state.entry(ix))
-                    .filter(|entry| entry.depth() == 0)
-                    .map(|entry| entry.item().clone())
-                    .collect();
                 let selected = state.selected_item().map(|item| item.id.clone());
-                (explorer::folds(&roots), selected)
+                (explorer::folds(explorer::roots(state)), selected)
             }
             false => (HashMap::new(), None),
         };
