@@ -400,8 +400,7 @@ pub(crate) struct Workspace {
     /// What the settings search finds, worked out as it is typed into rather
     /// than every frame. `None` while it is empty.
     pub(crate) settings_matches: Option<Vec<SettingMatch>>,
-    /// The panel's own focus, so zoom can tell the panel being read from the
-    /// pane beside it.
+    /// Shortcut capture is active only while focus stays inside Settings.
     pub(crate) settings_focus: FocusHandle,
     pub(crate) settings_search_needs_focus: bool,
     /// Whether the palette was opened from inside the settings panel -- a
@@ -1476,12 +1475,7 @@ impl Workspace {
     /// one holds focus, a cell being edited included, and the chrome
     /// everywhere else.
     fn zoom_target(&self, window: &Window, cx: &App) -> FontSlot {
-        // The palette floats over the panes, and what is being read then is
-        // it, whichever pane kept focus underneath. The settings panel sits
-        // beside them, and counts only while it holds the keyboard.
-        if self.palette.is_some()
-            || (self.settings_open && self.settings_focus.contains_focused(window, cx))
-        {
+        if self.palette.is_some() || self.settings_open {
             return FontSlot::Chrome;
         }
         let Some(session) = self.profile().map(|profile| &profile.session) else {
@@ -1966,31 +1960,6 @@ impl Workspace {
         });
     }
 
-    /// The surface under the titlebar, with the settings panel docked beside
-    /// it while open. Beside rather than over: the surface narrows, so a
-    /// setting is changed with what it changes still in view. The sidebar
-    /// keeps its width through that: its panel is `flex_none`, so the content
-    /// beside it is what gives way, and `settle_sidebar` puts it back at
-    /// `sidebar_width` if a squeeze ever moved it, and on a window too narrow
-    /// for both what does not fit is cut off rather than drawn under the
-    /// panel's frost.
-    fn beside_settings(&self, surface: AnyElement, cx: &mut Context<Self>) -> AnyElement {
-        div()
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .overflow_hidden()
-                    .child(surface),
-            )
-            .children(self.settings_open.then(|| render_settings_panel(self, cx)))
-            .into_any_element()
-    }
-
     /// The agent mark for a titlebar, or nothing while AI Features is off or no
     /// bridge runs. Hover shows a compact status preview; click toggles the
     /// full MCP popover.
@@ -2090,14 +2059,7 @@ impl Render for Workspace {
             } else {
                 gpui::px(0.)
             },
-            // Settings sits beside the content, so the content's right edge is
-            // internal while it is open; the window corner belongs to the
-            // surface behind the panel.
-            bottom_right: if self.settings_open {
-                gpui::px(0.)
-            } else {
-                window_radii.bottom_right
-            },
+            bottom_right: window_radii.bottom_right,
         };
         let imports_rows = self.importable_object(cx).is_some();
         if imports_rows != self.menu_imports_rows {
@@ -2480,13 +2442,23 @@ impl Render for Workspace {
                 ))
                 .children(self.render_cleanup_notice(t, cx))
                 .children(self.render_queries_notice(t, cx))
-                .child(self.beside_settings(self.render_welcome(window, cx).into_any_element(), cx))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_hidden()
+                        .child(self.render_welcome(window, cx)),
+                )
                 .children(self.dialog_layer(
                     [
                         // Home lists the connections, so an agent's call on a
                         // visible one and the visibility dialog its row opens
                         // both arrive here as well as in front of a profile.
                         ("agent-approval", self.render_agent_approval(cx)),
+                        (
+                            "settings",
+                            self.settings_open.then(|| render_settings_panel(self, cx)),
+                        ),
                         ("agent-audit", self.render_agent_audit(cx)),
                         // App-wide options, set with no connection open too;
                         // stacked as in front of a profile.
@@ -3293,6 +3265,7 @@ impl Render for Workspace {
                 .into_any_element()
         };
 
+        let tab_exposed = profile.session.import_rows.is_none() && !self.settings_open;
         div()
             .id("workspace")
             .key_context("Workspace")
@@ -3317,14 +3290,23 @@ impl Render for Workspace {
             )
             .on_action(cx.listener(Self::show_editor))
             .on_action(cx.listener(Self::select_theme))
-            .on_action(cx.listener(Self::select_database))
-            .on_action(cx.listener(Self::new_query))
-            .on_action(cx.listener(Self::next_profile))
-            .on_action(cx.listener(Self::previous_profile))
-            .on_action(cx.listener(Self::next_tab))
-            .on_action(cx.listener(Self::previous_tab))
-            .on_action(cx.listener(Self::move_tab_left))
-            .on_action(cx.listener(Self::move_tab_right))
+            .when(!self.settings_open, |root| {
+                root.on_action(cx.listener(Self::select_database))
+                    .on_action(cx.listener(Self::new_query))
+                    .on_action(cx.listener(Self::next_profile))
+                    .on_action(cx.listener(Self::previous_profile))
+                    .on_action(cx.listener(Self::next_tab))
+                    .on_action(cx.listener(Self::previous_tab))
+                    .on_action(cx.listener(Self::move_tab_left))
+                    .on_action(cx.listener(Self::move_tab_right))
+                    .on_action(cx.listener(Self::cycle_mode))
+                    .on_action(cx.listener(Self::toggle_auto_commit))
+                    .on_action(cx.listener(Self::commit_transaction))
+                    .on_action(cx.listener(Self::rollback_transaction))
+                    .on_action(cx.listener(Self::switch_connection))
+                    .on_action(cx.listener(Self::disconnect))
+                    .on_action(cx.listener(Self::toggle_sidebar))
+            })
             .on_action(cx.listener(Self::open_connection_form))
             .on_action(cx.listener(Self::new_project))
             .on_action(cx.listener(Self::import_from))
@@ -3334,14 +3316,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::fuzzy_open))
             .on_action(cx.listener(Self::command_palette))
             .on_action(cx.listener(Self::search_everything))
-            .on_action(cx.listener(Self::cycle_mode))
-            .on_action(cx.listener(Self::toggle_auto_commit))
             .on_action(cx.listener(Self::quit))
-            .on_action(cx.listener(Self::commit_transaction))
-            .on_action(cx.listener(Self::rollback_transaction))
-            .on_action(cx.listener(Self::switch_connection))
-            .on_action(cx.listener(Self::disconnect))
-            .on_action(cx.listener(Self::toggle_sidebar))
             .on_action(cx.listener(Self::disconnect_agents_action))
             .on_action(cx.listener(Self::show_agent_activity_action))
             .on_action(cx.listener(Self::focus_sidebar))
@@ -3353,10 +3328,13 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::check_now))
             .on_action(cx.listener(Self::show_about))
             .on_action(cx.listener(Self::open_sql_files_action))
-            // Unregistered under the import dialog, which stops only the
-            // mouse: these act on the tab it covers, out of sight, and their
-            // menu items grey out with them.
+            // Settings uses this same action for the default row limit.
             .when(profile.session.import_rows.is_none(), |root| {
+                root.on_action(cx.listener(Self::custom_row_limit))
+            })
+            // An unscoped shortcut still reaches the workspace under a modal.
+            // Disable actions on the covered tab and grey their menu items.
+            .when(tab_exposed, |root| {
                 root.on_action(cx.listener(Self::run_query))
                     .on_action(cx.listener(Self::explain_query))
                     .on_action(cx.listener(Self::format_query))
@@ -3376,7 +3354,6 @@ impl Render for Workspace {
                     .on_action(cx.listener(Self::query_menu))
                     .on_action(cx.listener(Self::set_query_limit))
                     .on_action(cx.listener(Self::pick_edit_mode))
-                    .on_action(cx.listener(Self::custom_row_limit))
                     .on_action(cx.listener(Self::refresh_active_relation))
                     .on_action(cx.listener(Self::next_page))
                     .on_action(cx.listener(Self::previous_page))
@@ -3529,13 +3506,17 @@ impl Render for Workspace {
                     .min_h_0()
                     .flex()
                     .flex_col()
-                    .child(self.beside_settings(main_pane, cx))
+                    .child(div().flex_1().min_h_0().overflow_hidden().child(main_pane))
                     .children(self.dialog_layer(
                         [
                             // First, so it is drawn behind every other dialog: an
                             // agent's unsolicited approval never covers one the user is
                             // already answering, and `escape` reaches it last.
                             ("agent-approval", self.render_agent_approval(cx)),
+                            (
+                                "settings",
+                                self.settings_open.then(|| render_settings_panel(self, cx)),
+                            ),
                             ("agent-audit", self.render_agent_audit(cx)),
                             ("show-ddl", self.render_show_ddl(cx)),
                             ("filter-picker", self.render_filter_picker(window, cx)),
