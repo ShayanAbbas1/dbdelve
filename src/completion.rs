@@ -1759,13 +1759,8 @@ fn relation_named<'a>(
 /// caret and edits nothing, so the input asks no provider and leaves the menu
 /// standing: the next Enter would replace the finished literal instead of
 /// breaking the line or applying the filter.
-pub fn close_past_literal(
-    editor: &Entity<EditorState>,
-    engine: Engine,
-    cx: &mut Context<Workspace>,
-) {
-    let escapes = engine.backslash_escapes();
-    cx.observe(editor, move |_, editor, cx| {
+pub fn close_past_literal(editor: &Entity<EditorState>, cx: &mut Context<Workspace>) {
+    cx.observe(editor, |workspace, editor, cx| {
         let state = editor.read(cx);
         let menu = state.completion_menu_state();
         let Some(CompletionTextEdit::Edit(edit)) = menu
@@ -1778,6 +1773,9 @@ pub fn close_past_literal(
         };
         let text = state.text();
         let (start, caret) = (text.position_to_offset(&edit.range.start), state.cursor());
+        // Asked each time, since editing a connection can change its engine
+        // under an open editor.
+        let escapes = workspace.engine().backslash_escapes();
         // Read to its end, since the quote before the caret may be the first
         // half of a doubled one.
         let past = caret > start

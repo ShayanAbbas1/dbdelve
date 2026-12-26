@@ -5004,6 +5004,22 @@ fn a_raw_filter_offers_its_own_databases_enum_values(cx: &mut TestAppContext) {
             ticket_values(&workspace, cx, Some("other"), "size"),
             ["'small'"]
         );
+
+        // A structure read from before a refresh is no answer for after it.
+        workspace.update(cx, |workspace, cx| {
+            let Tab::Object(id) = workspace.profile().unwrap().session.active else {
+                panic!("the table's tab is in front");
+            };
+            workspace.load_structure(id, "main".into(), "tickets".into(), cx);
+            let session = &workspace.profile().unwrap().session;
+            session.completion_columns.forget("other");
+        });
+        settle(cx);
+        let held = workspace.read_with(cx, |workspace, _| {
+            let session = &workspace.profile().unwrap().session;
+            session.completion_columns.of(Some("other")).borrow().len()
+        });
+        assert_eq!(held, 0);
         quit(workspace, cx);
     });
 }

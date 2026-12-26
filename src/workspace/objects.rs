@@ -1722,6 +1722,11 @@ impl Workspace {
         let request = profile.session.last_structure_request;
         profile.session.structure_requests.insert(id, request);
         let key = (schema.clone(), relation.clone());
+        // Taken before the read, so an answer from before a refresh lands in
+        // the cache that refresh left behind.
+        let tab = profile.session.objects.iter().find(|tab| tab.id == id);
+        let database = tab.and_then(|tab| tab.database.as_deref());
+        let columns = profile.session.completion_columns.of(database);
         let structure_task = self.run_routed(
             &profile_id,
             generation,
@@ -1752,12 +1757,8 @@ impl Workspace {
                     }
                     // The same call completion makes, so completion should not
                     // make it again for this relation.
-                    let tab = profile.session.objects.iter().find(|tab| tab.id == id);
-                    if let (Some(tab), Ok(structure)) = (tab, &result) {
-                        profile
-                            .session
-                            .completion_columns
-                            .of(tab.database.as_deref())
+                    if let Ok(structure) = &result {
+                        columns
                             .borrow_mut()
                             .insert(key, completion::ColumnState::Loaded(structure.into()));
                     }
