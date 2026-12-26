@@ -1676,6 +1676,13 @@ The query editor also offers common table definition words and column types.
 These suggestions stay out of raw filters and the lexer's list of keywords,
 since a name like `text` can still refer to a relation or alias.
 
+`catalog_matches` scores borrowed names and materializes at most `MAX_ITEMS`
+per group, preserving catalog order on ties. Declared joins still look at the
+full catalog because they can outrank every ordinary suggestion. The final
+ranking merges the groups with columns, keywords and joins. When the byte
+before the caret is neither an identifier byte nor a dot, the provider clears
+the menu without copying the editor buffer.
+
 The built-ins are data, one table per dialect under `src/db/builtins/` read
 through `Engine::builtins`, offered wherever keywords are and never where a
 relation belongs; a keyword spelled like one is offered once, as the built-in,
