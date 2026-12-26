@@ -54,15 +54,17 @@ pub(crate) enum SettingsTab {
     Fonts,
     Keyboard,
     AiFeatures,
+    Drivers,
 }
 
 impl SettingsTab {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::General,
         Self::Appearance,
         Self::Fonts,
         Self::Keyboard,
         Self::AiFeatures,
+        Self::Drivers,
     ];
 
     fn name(self) -> &'static str {
@@ -72,6 +74,7 @@ impl SettingsTab {
             Self::Fonts => "Fonts",
             Self::Keyboard => "Keyboard",
             Self::AiFeatures => "AI Features",
+            Self::Drivers => "Drivers",
         }
     }
 
@@ -82,6 +85,7 @@ impl SettingsTab {
             Self::Fonts => icon::FONT,
             Self::Keyboard => icon::KEYBOARD,
             Self::AiFeatures => icon::AGENT_VISIBLE,
+            Self::Drivers => icon::DATABASE,
         }
     }
 
@@ -90,6 +94,9 @@ impl SettingsTab {
             Self::Keyboard => Some("Restart DBDelve to apply shortcut changes."),
             Self::AiFeatures => Some(
                 "AI access is off by default. Agents can only see connections you share over MCP.",
+            ),
+            Self::Drivers => Some(
+                "Installed drivers update with DBDelve. Removing a driver keeps your connections and passwords.",
             ),
             _ => None,
         }
@@ -114,6 +121,7 @@ enum SettingId {
     AliasCompletions,
     RunUnreadable,
     CheckForUpdates,
+    Driver(crate::db::Engine),
     /// This build's, with a check run now.
     Version,
     VerboseLogging,
@@ -545,6 +553,25 @@ fn build_rows() -> Vec<SettingRow> {
             ],
         ),
     ]);
+    for bundled in [false, true] {
+        rows.extend(
+            crate::db::Target::tiles(&[])
+                .map(|target| target.engine)
+                .filter(|engine| engine.driver_id().is_none() == bundled)
+                .map(|engine| SettingRow {
+                    id: SettingId::Driver(engine),
+                    tab: SettingsTab::Drivers,
+                    group: if bundled {
+                        "Included with DBDelve"
+                    } else {
+                        "Optional"
+                    },
+                    title: engine.label(),
+                    description: None,
+                    keywords: &["database", "drivers", "install"],
+                }),
+        );
+    }
     rows
 }
 
@@ -1002,6 +1029,9 @@ fn render_row(
     let nothing_to_import =
         row.id == SettingId::ImportFromStable && workspace.stable_connections == 0;
     let description = match row.id {
+        SettingId::Driver(engine) => engine
+            .driver_id()
+            .map(|id| workspace.driver_description(id).into()),
         SettingId::Version => Some(SharedString::from(format!(
             "{} {}",
             Channel::current().display_name(),
@@ -1031,7 +1061,20 @@ fn render_row(
     };
     let title = highlighted(row.title, matched, t);
     let control = render_control(workspace, row.id, t, cx);
-    if matches!(row.id, SettingId::Font(_)) {
+    if let SettingId::Driver(engine) = row.id {
+        let brand = crate::theme::engine_brand(engine, t, &t.logo_planes());
+        let title = div()
+            .flex()
+            .items_center()
+            .gap(px(layout::SPACE_SM))
+            .child(
+                icon(engine.logo())
+                    .size(px(layout::chrome(layout::ICON_SIZE)))
+                    .text_color(brand),
+            )
+            .child(title);
+        option_row(title, description, control, t).into_any_element()
+    } else if matches!(row.id, SettingId::Font(_)) {
         stacked_option_row(title, description, control, t).into_any_element()
     } else {
         option_row(title, description, control, t).into_any_element()
@@ -1046,6 +1089,13 @@ fn render_control(
 ) -> AnyElement {
     let settings = &workspace.settings;
     match id {
+        SettingId::Driver(engine) => match engine.driver_id() {
+            Some(id) => workspace.driver_control(id, t, cx),
+            None => icon(icon::CHECK)
+                .size(px(layout::chrome(layout::ICON_SIZE)))
+                .text_color(t.text_muted)
+                .into_any_element(),
+        },
         SettingId::RowLimit => row_limit_menu(
             LimitTarget::Default,
             settings.row_limit,
@@ -1939,7 +1989,12 @@ mod tests {
                 SettingId::Keybinding("sort_active_column"),
             ]
         );
-        assert_eq!(found("!keyboard").len(), 32);
+        let non_keyboard = setting_rows()
+            .into_iter()
+            .filter(|row| row.tab != SettingsTab::Keyboard)
+            .map(|row| row.id)
+            .collect::<Vec<_>>();
+        assert_eq!(found("!keyboard"), non_keyboard);
     }
 
     #[test]
@@ -1967,6 +2022,15 @@ mod tests {
         assert_eq!(found, rows.iter().map(|row| row.id).collect::<Vec<_>>());
         let tabs: Vec<SettingsTab> = rows.iter().map(|row| row.tab).collect();
         assert!(tabs.is_sorted_by_key(|tab| *tab as usize));
+    }
+
+    #[test]
+    fn drivers_are_searchable_once_per_native_tile() {
+        let found = found("drivers");
+        for target in crate::db::Target::tiles(&[]) {
+            let id = SettingId::Driver(target.engine);
+            assert_eq!(found.iter().filter(|&&row| row == id).count(), 1);
+        }
     }
 
     #[test]

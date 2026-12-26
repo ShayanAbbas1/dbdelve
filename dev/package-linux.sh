@@ -25,7 +25,7 @@ NAME="$SLUG-$VERSION-linux-$ARCH"
 STAGE="$TARGET_DIR/linux/$NAME"
 TARBALL="$TARGET_DIR/linux/$NAME.tar.gz"
 
-cargo build --release
+cargo build --release --no-default-features --features "desktop${DBDELVE_FEATURES:+,$DBDELVE_FEATURES}"
 # The ODBC bridge links the system's libodbc.so.2, which is never bundled: a
 # user needs the unixodbc package to connect through it, and the app itself
 # does not link ODBC.

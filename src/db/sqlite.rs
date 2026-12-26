@@ -29,10 +29,10 @@ use sqlparser::parser::Parser;
 
 use super::{
     ApplyOutcome, ApplyStage, Catalog, Column, ColumnDefinition, DbError, EditTarget, Engine,
-    Fetch, ForeignKey, IncomingKey, Index, IndexKind, KeyTarget, NamedDefinition, QueryResult, Row,
+    Fetch, ForeignKey, IncomingKey, Index, IndexKind, KeyTarget, NamedDefinition, QueryResult,
     RowBuilder, RowMatch, SchemaGraph, Sending, Stopped, Structure, VerifiedStep, assemble_catalog,
-    assemble_references, assemble_schema_graph, assemble_structure, named, non_utf8_error,
-    optional_cell, percent_decoded, plain_error, required_cell,
+    assemble_references, assemble_schema_graph, assemble_structure, non_utf8_error, optional_cell,
+    percent_decoded, plain_error, required_cell,
 };
 
 /// The path out of a `sqlite:` or `file:` URL.
@@ -566,6 +566,7 @@ impl<F: Fn(&str) -> Result<QueryResult, DbError>> Schema<F> {
         assemble_references(&result)
     }
 
+    #[cfg(feature = "native-turso")]
     pub(super) fn schema_graph(&self, schemas: &[String]) -> Result<SchemaGraph, DbError> {
         let [columns, unique_keys, foreign_keys] = self.graph_results(schemas)?;
         assemble_schema_graph(schemas, &columns, &unique_keys, &foreign_keys)
@@ -585,10 +586,7 @@ impl<F: Fn(&str) -> Result<QueryResult, DbError>> Schema<F> {
     fn graph_results(&self, schemas: &[String]) -> Result<[QueryResult; 3], DbError> {
         let mut read: [QueryResult; 3] = Default::default();
         for schema in schemas {
-            let rows = match self.pragma_functions_take_a_schema() {
-                true => self.graph_rows(schema)?,
-                false => self.graph_rows_by_table(schema)?,
-            };
+            let rows = self.graph_rows(schema)?;
             for (all, more) in read.iter_mut().zip(rows) {
                 all.columns = more.columns;
                 all.rows.extend(more.rows);
@@ -598,6 +596,10 @@ impl<F: Fn(&str) -> Result<QueryResult, DbError>> Schema<F> {
     }
 
     fn graph_rows(&self, schema: &str) -> Result<[QueryResult; 3], DbError> {
+        #[cfg(feature = "native-turso")]
+        if !self.pragma_functions_take_a_schema() {
+            return self.graph_rows_by_table(schema);
+        }
         let master = self.engine.quote_identifier(schema);
         let schema_literal = self.engine.quote_literal(schema);
         let filter = self.graph_tables();
@@ -754,7 +756,10 @@ impl<F: Fn(&str) -> Result<QueryResult, DbError>> Schema<F> {
     /// view shares a name with would be read as that one. The statement form
     /// does take the schema but cannot be joined, so each table is read on
     /// its own, into the rows the joined statements give.
+    #[cfg(feature = "native-turso")]
     fn graph_rows_by_table(&self, schema: &str) -> Result<[QueryResult; 3], DbError> {
+        use super::{Row, named};
+
         let master = self.engine.quote_identifier(schema);
         let pragma = |name: &str, argument: &str| {
             (self.run)(&format!(

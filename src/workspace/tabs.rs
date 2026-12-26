@@ -12,7 +12,7 @@ use crate::actions::{
 use crate::explorer::Shortcut;
 use crate::map::{self, Crs, Layer};
 use crate::map_view::{MapView, Mount};
-use crate::session::{AfterEdits, PendingDiscard, ResultView, TabSplit};
+use crate::session::{AfterEdits, Pane, PaneTab, PendingDiscard, ResultView, TabSplit};
 use crate::sidebar::{ViewMode, connection_row};
 use crate::tab_drag::{self, Drag, DragTab, Side, Slot};
 
@@ -135,11 +135,36 @@ impl Workspace {
         let Some(profile) = self.profile() else {
             return;
         };
+        if self.split.is_some() && self.view_mode() == ViewMode::Complex {
+            self.select_pane_connection(cx);
+        }
         let front = profile.front_row();
         let shortcuts = profile.session.explorer_shortcuts.clone();
         profile.session.explorer_tree.update(cx, |tree, cx| {
             let row = front_index(tree, front.as_deref(), &shortcuts);
             tree.set_selected_index(row, cx);
+        });
+    }
+
+    /// Follow the pane without expanding folded groups, stealing keyboard
+    /// focus from the editor, or replacing a deliberate multi-selection.
+    pub(super) fn select_pane_connection(&self, cx: &mut Context<Self>) {
+        let Some(profile) = self.profile() else {
+            return;
+        };
+        if self.connections.selection.rows.len() > 1 {
+            return;
+        }
+        let front = front_row_id(profile);
+        let owner = connection_row(&profile.id);
+        self.connections.tree.update(cx, |tree, cx| {
+            let row = front
+                .and_then(|id| tree.index_of(&id.into()))
+                .or_else(|| tree.index_of(&owner.into()));
+            tree.set_selected_index(row, cx);
+            if let Some(row) = row {
+                tree.scroll_to_item(row, gpui::ScrollStrategy::Center);
+            }
         });
     }
 
@@ -756,7 +781,7 @@ impl Workspace {
     /// this before it asks whether a tab is clean: the chip's button and the
     /// chords take no focus, so no blur comes to stage a draft before the tab
     /// is gone.
-    fn stage_row_inputs(
+    pub(super) fn stage_row_inputs(
         &mut self,
         cx: &mut Context<Self>,
     ) -> (Vec<Entity<gpui_component::input::TextareaState>>, bool) {
@@ -836,18 +861,257 @@ impl Workspace {
             .collect()
     }
 
+    pub(crate) fn pane(&self) -> Option<&Pane> {
+        self.split.as_ref()?.get(self.active_pane)
+    }
+
+    /// Close operations retain the connection boundary used by the complex strip.
+    pub(crate) fn pane_tabs(&self, profile: &Profile) -> Vec<Tab> {
+        self.pane().map_or_else(
+            || profile.session.strip_tabs(),
+            |pane| {
+                pane.tabs
+                    .iter()
+                    .filter(|v| v.profile == profile.id)
+                    .map(|v| v.tab)
+                    .collect()
+            },
+        )
+    }
+
+    pub(crate) fn shared(&self, tab: Tab) -> bool {
+        let Some(profile) = self.profile() else {
+            return false;
+        };
+        let view = PaneTab::new(profile, tab);
+        self.pane().is_some_and(|p| p.tabs.contains(&view))
+            && self.split.as_ref().is_some_and(|tree| {
+                tree.find(&|p| p.id != self.active_pane && p.tabs.contains(&view))
+                    .is_some()
+            })
+    }
+
+    pub(super) fn destination(&self, view: &PaneTab) -> usize {
+        self.split
+            .as_ref()
+            .and_then(|tree| {
+                self.pane()
+                    .filter(|p| p.tabs.contains(view))
+                    .or_else(|| tree.find(&|p| p.tabs.contains(view)))
+            })
+            .map_or(self.active_pane, |p| p.id)
+    }
+
+    /// Register before activation, which a row save can defer or refuse.
+    pub(super) fn register_pane_tab(&mut self, tab: Tab) {
+        let Some(index) = self.active else { return };
+        if let Some(p) = self
+            .split
+            .as_mut()
+            .and_then(|tree| tree.group_mut(self.active_pane))
+        {
+            let view = PaneTab::new(&self.profiles[index], tab);
+            if !p.tabs.contains(&view) {
+                p.tabs.push(view)
+            }
+        }
+    }
+
+    /// An explicit connection switch brings that connection's unplaced tabs
+    /// into the focused group. A pane click never imports unrelated tabs.
+    pub(super) fn show_connection(&mut self, index: usize) {
+        let Some(tree) = &mut self.split else { return };
+        let profile = &self.profiles[index];
+        let selected = PaneTab::new(profile, profile.session.active);
+        // A visible document already has a home. A hidden chip in a
+        // different group can move here without displacing its neighbour.
+        let id = tree
+            .find(&|p| p.selected == selected)
+            .map_or(self.active_pane, |p| p.id);
+        if id == self.active_pane
+            && !tree.get(id).is_some_and(|p| p.tabs.contains(&selected))
+            && let Some(source) = tree.find(&|p| p.tabs.contains(&selected)).map(|p| p.id)
+        {
+            tree.detach(Some(source), &|v| v == &selected);
+        }
+        let missing: Vec<_> = profile
+            .session
+            .strip_tabs()
+            .into_iter()
+            .map(|t| PaneTab::new(profile, t))
+            .filter(|v| tree.find(&|p| p.tabs.contains(v)).is_none())
+            .collect();
+        if let Some(group) = tree.group_mut(id) {
+            self.active_pane = id;
+            group.tabs.extend(missing);
+            group.selected = selected;
+        }
+    }
+
+    pub(super) fn pane_switch_blocked(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.stage_row_inputs(cx).1 {
+            return true;
+        }
+        if self.profile().is_some_and(|p| {
+            p.session.edit_mode(p.session.active) == EditMode::Row
+                && self.has_unapplied_edits(p.session.active, cx)
+        }) {
+            self.note(
+                "Finish editing the row before switching connections.".into(),
+                cx,
+            );
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn leave_connection(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(view) = self.detach_views(None, |t| t.profile == id)
+            && let Some(index) = self.profiles.iter().position(|p| p.id == view.profile)
+        {
+            self.active = Some(index);
+            self.profiles[index].session.active = view.tab;
+            self.hydrate_tab(view.tab, window, cx);
+            if let Tab::Object(object) = view.tab {
+                self.load_relation(object, cx);
+            }
+            self.refocus_front();
+            cx.notify();
+        }
+    }
+
+    /// Remove a view, a retired document, or a whole connection. Return the
+    /// surviving selection even when the last divider disappears.
+    pub(super) fn detach_views(
+        &mut self,
+        from: Option<usize>,
+        remove: impl Fn(&PaneTab) -> bool,
+    ) -> Option<PaneTab> {
+        let mut tree = self.split.take()?;
+        tree.detach(from, &remove);
+        let adjacent = tree.sibling(self.active_pane).map(|p| p.id);
+        let tree = tree.prune();
+        let next = tree.as_ref().and_then(|t| {
+            t.get(self.active_pane)
+                .or_else(|| adjacent.and_then(|id| t.get(id)))
+                .or_else(|| t.find(&|_| true))
+        });
+        let selected = next.map(|p| p.selected.clone());
+        self.active_pane = next.map_or(0, |p| p.id);
+        match tree {
+            Some(TabSplit::Pane(p)) => {
+                self.active_pane = 0;
+                for profile in &mut self.profiles {
+                    let mut keys = profile.session.strip_order();
+                    keys.sort_by_key(|k| {
+                        p.tabs
+                            .iter()
+                            .position(|v| {
+                                v.profile == profile.id && Some(v.tab) == profile.session.tab_of(k)
+                            })
+                            .unwrap_or(usize::MAX)
+                    });
+                    profile.session.tab_order = keys;
+                }
+            }
+            other => self.split = other,
+        }
+        selected
+    }
+
+    pub(super) fn retire_tab(
+        &mut self,
+        tab: Tab,
+        in_front: Option<Option<Tab>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(profile) = self.profile() else {
+            return;
+        };
+        let view = PaneTab::new(profile, tab);
+        let next = self.detach_views(None, |t| t == &view);
+        if let Some(fallback) = in_front {
+            if let Some(next) = next {
+                if next.profile != view.profile
+                    && let Some(other) = fallback
+                    && let Some(profile) = self.profile_mut()
+                {
+                    profile.session.active = other;
+                }
+                self.switch_view(self.active_pane, next, false, window, cx);
+            } else {
+                self.front_after_close(fallback, window, cx)
+            }
+        }
+    }
+
+    pub(super) fn focus_direction(
+        &mut self,
+        side: Side,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.dialog_in_front.get().is_some()
+            || self.form.is_some()
+            || self.palette.is_some()
+            || self.profile().is_some_and(|p| p.has_pending_prompt())
+        {
+            return;
+        }
+        let Some(tree) = &self.split else { return };
+        let Some(current) = self.pane() else { return };
+        let Some(id) = tree.neighbour(current.bounds.get(), side) else {
+            return;
+        };
+        self.focus_pane(id, window, cx);
+        self.reveal_pane(id);
+    }
+
+    fn reveal_pane(&self, id: usize) {
+        // Never scroll away from an edit that refused the focus change.
+        if let Some(pane) = self.pane().filter(|p| p.id == id) {
+            let bounds = pane.bounds.get();
+            let scroll = &self.tab_strip.panes;
+            let view = scroll.bounds();
+            let reveal =
+                |start: gpui::Pixels, end: gpui::Pixels, low: gpui::Pixels, high: gpui::Pixels| {
+                    if start < low || end - start > high - low {
+                        low - start
+                    } else {
+                        (high - end).min(gpui::px(0.))
+                    }
+                };
+            scroll.set_offset(
+                scroll.offset()
+                    + gpui::point(
+                        reveal(bounds.left(), bounds.right(), view.left(), view.right()),
+                        reveal(bounds.top(), bounds.bottom(), view.top(), view.bottom()),
+                    ),
+            );
+        }
+    }
+
+    pub(crate) fn focus_pane(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(p) = self.split.as_ref().and_then(|tree| tree.get(id)) {
+            self.switch_view(id, p.selected.clone(), false, window, cx);
+        }
+    }
+
     /// Where the tab in front sits in the strip as it is drawn: in complex
     /// mode that is after every chip of the connections listed before its
     /// own, which the strip's one scroller counts too.
     pub(crate) fn front_chip(&self) -> Option<(String, usize)> {
         let profile = self.profile()?;
         let session = &profile.session;
-        if session.split.is_some() {
-            let index = session
-                .pane_tabs()
-                .iter()
-                .position(|tab| *tab == session.active)?;
-            return Some((format!("{}-{}", profile.id, session.active_pane), index));
+        if let Some(p) = self.pane() {
+            let index = p.tabs.iter().position(|v| v == &p.selected)?;
+            return Some((format!("pane-{}", p.id), index));
         }
         let front = (self.active?, session.active);
         self.strip_chips()
@@ -861,8 +1125,26 @@ impl Workspace {
     /// the gate, the mode and the engine of whatever runs next are that
     /// connection's, and so that a tab id, which two connections can share,
     /// means the tab on the connection in front.
-    fn bring_forward(&mut self, index: usize, cx: &mut Context<Self>) {
+    fn bring_forward(
+        &mut self,
+        index: usize,
+        tab: Tab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.active != Some(index) {
+            if self.split.is_some() {
+                if let Some(profile) = self.profiles.get(index) {
+                    self.switch_view(
+                        self.active_pane,
+                        PaneTab::new(profile, tab),
+                        false,
+                        window,
+                        cx,
+                    );
+                }
+                return;
+            }
             self.activate(index, cx);
         }
     }
@@ -876,7 +1158,14 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.bring_forward(index, cx);
+        if self.split.is_some()
+            && let Some(profile) = self.profiles.get(index)
+        {
+            let view = PaneTab::new(profile, tab);
+            self.switch_view(self.destination(&view), view, false, window, cx);
+            return;
+        }
+        self.bring_forward(index, tab, window, cx);
         // `activate` leaves the connection in front on its own tab; a click
         // on a chip of the one already in front lands here with nothing to
         // bring forward.
@@ -894,7 +1183,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.bring_forward(index, cx);
+        self.bring_forward(index, tab, window, cx);
         if self.active == Some(index) {
             self.ask_before_close(tab, window, cx);
         }
@@ -906,12 +1195,8 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(profile) = self.profile_mut() else {
-            return;
-        };
-        let session = &mut profile.session;
-        if session.split.take().is_some() {
-            session.active_pane = 0;
+        if self.split.take().is_some() {
+            self.active_pane = 0;
             self.refocus_front();
             cx.notify();
             return;
@@ -951,44 +1236,39 @@ impl Workspace {
     }
 
     pub(crate) fn hide_pane(&mut self, _: &HidePane, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(session) = self.profile().map(|profile| &profile.session) else {
-            return;
-        };
-        let Some(next) = session
+        let Some(next) = self
             .split
             .as_ref()
-            .and_then(|tree| tree.sibling(session.active_pane))
+            .and_then(|tree| tree.sibling(self.active_pane))
         else {
             return;
         };
-        self.switch_tab(next.id, next.tab, true, window, cx);
+        self.switch_view(next.id, next.selected.clone(), true, window, cx);
     }
 
     fn tab_pane(
         id: usize,
-        tabs: Vec<Tab>,
-        tab: Tab,
+        tabs: Vec<PaneTab>,
+        selected: PaneTab,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> TabSplit {
         let focus = cx.focus_handle();
         let handle = focus.clone();
         let subscription = cx.on_focus_in(&focus, window, move |workspace, window, cx| {
-            let Some(profile) = workspace.profile() else {
-                return;
-            };
-            let session = &profile.session;
-            let Some(group) = session.split.as_ref().and_then(|t| t.get(id)) else {
-                return;
-            };
-            if group.focus == handle
-                && session.active_pane != id
+            if workspace.active_pane != id
                 && handle.contains_focused(window, cx)
+                && workspace
+                    .split
+                    .as_ref()
+                    .and_then(|t| t.get(id))
+                    .is_some_and(|p| p.focus == handle)
             {
-                workspace.switch_tab(id, group.tab, false, window, cx);
+                workspace.focus_pane(id, window, cx);
+                let landed = workspace.active_pane == id;
                 if let Some(profile) = workspace.profile_mut() {
                     let session = &mut profile.session;
-                    session.editor_needs_focus = !(session.active_pane == id
+                    session.editor_needs_focus = !(landed
                         && session.shows_table(cx)
                         && session
                             .active_results()
@@ -997,10 +1277,11 @@ impl Workspace {
                 cx.notify();
             }
         });
-        TabSplit::Pane(crate::session::Pane {
+        TabSplit::Pane(Pane {
             id,
             tabs,
-            tab,
+            selected,
+            bounds: Default::default(),
             focus,
             _subscription: subscription,
         })
@@ -1015,7 +1296,7 @@ impl Workspace {
         if !session.is_open(active) {
             return;
         }
-        let target = session.active_pane;
+        let target = self.active_pane;
         // Scratch queries are comparisons. Copy only the SQL and routing,
         // never a running statement, transaction or staged grid edit.
         let other = if let Tab::Query(id) = active
@@ -1035,13 +1316,15 @@ impl Workspace {
         } else {
             active
         };
-        if let Some(id) = self.place_beside(target, other, side, window, cx) {
-            if other != active
-                && let Some(p) = self.profile_mut()
-            {
-                p.session.detach(Some(target), other)
+        let Some(profile) = self.profile() else {
+            return;
+        };
+        let view = PaneTab::new(profile, other);
+        if let Some(id) = self.place_beside(target, view.clone(), side, window, cx) {
+            if other != active {
+                self.detach_views(Some(target), |t| t == &view);
             }
-            self.switch_tab(id, other, false, window, cx);
+            self.switch_view(id, view, false, window, cx);
             cx.notify();
         }
     }
@@ -1051,40 +1334,41 @@ impl Workspace {
         drag: &DragTab,
         target: usize,
         side: Option<Side>,
-        before: Option<Tab>,
+        before: Option<PaneTab>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(profile) = self.profile() else {
+        let Some(front) = self.profile() else { return };
+        let Some(profile) = self.profiles.iter().find(|p| p.id == drag.profile) else {
             return;
         };
-        let session = &profile.session;
-        let tab = drag.tab;
-        if drag.workspace != cx.entity_id() || drag.profile != profile.id || !session.is_open(tab) {
+        if drag.workspace != cx.entity_id() || !profile.session.is_open(drag.tab) {
             return;
         }
-        let source_len = if let Some(tree) = &session.split {
+        let view = PaneTab::new(profile, drag.tab);
+        let len = if let Some(tree) = &self.split {
+            let Some(source) = tree.get(drag.pane).filter(|p| p.tabs.contains(&view)) else {
+                return;
+            };
             if tree.get(target).is_none() {
                 return;
             }
-            let Some(p) = tree.get(drag.pane).filter(|p| p.tabs.contains(&tab)) else {
-                return;
-            };
-            p.tabs.len()
+            source.tabs.len()
         } else if target == 0 && drag.pane == 0 {
-            session.strip_tabs().len()
+            self.strip_chips().len()
         } else {
             return;
         };
         if target == drag.pane
-            && (side.is_some() && source_len == 1
-                || side.is_none() && (before == Some(tab) || session.split.is_none()))
+            && (side.is_some() && len == 1
+                || side.is_none() && (before.as_ref() == Some(&view) || self.split.is_none()))
         {
             return;
         }
-        if session.edit_mode(session.active) == EditMode::Row
-            && (self.stage_row_inputs(cx).1
-                || self
+        let row_mode = front.session.edit_mode(front.session.active) == EditMode::Row;
+        if self.stage_row_inputs(cx).1
+            || (row_mode
+                && self
                     .profile()
                     .is_some_and(|p| self.has_unapplied_edits(p.session.active, cx)))
         {
@@ -1092,55 +1376,61 @@ impl Workspace {
             return;
         }
         let dest = if let Some(side) = side {
-            let Some(id) = self.place_beside(target, tab, side, window, cx) else {
+            let Some(id) = self.place_beside(target, view.clone(), side, window, cx) else {
                 return;
             };
             id
         } else {
             target
         };
-        let Some(profile) = self.profile_mut() else {
-            return;
-        };
-        let session = &mut profile.session;
-        if let Some(p) = session.split.as_mut().and_then(|t| t.group_mut(dest)) {
-            p.tabs.retain(|t| *t != tab);
+        if let Some(p) = self.split.as_mut().and_then(|t| t.group_mut(dest)) {
+            p.tabs.retain(|t| t != &view);
             let at = p
                 .tabs
                 .iter()
-                .position(|t| Some(*t) == before)
+                .position(|t| Some(t) == before.as_ref())
                 .unwrap_or(p.tabs.len());
-            p.tabs.insert(at, tab);
+            p.tabs.insert(at, view.clone());
         }
         if dest != drag.pane {
-            session.detach(Some(drag.pane), tab)
+            self.detach_views(Some(drag.pane), |t| t == &view);
         }
-        let id = if session.split.is_some() { dest } else { 0 };
-        self.switch_tab(id, tab, false, window, cx);
+        self.switch_view(
+            if self.split.is_some() { dest } else { 0 },
+            view,
+            false,
+            window,
+            cx,
+        );
     }
 
     fn place_beside(
         &mut self,
         target: usize,
-        other: Tab,
+        other: PaneTab,
         side: Side,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<usize> {
-        let session = &mut self.profile_mut()?.session;
-        let id = session.next_pane;
-        session.next_pane += 1;
+        let id = self.next_pane;
+        self.next_pane += 1;
         let axis = match side {
             Side::Left | Side::Right => gpui::Axis::Horizontal,
             Side::Up | Side::Down => gpui::Axis::Vertical,
         };
-        if session.split.is_none() {
-            let tabs = session.strip_tabs();
-            session.split = Some(Self::tab_pane(target, tabs, session.active, window, cx));
+        if self.split.is_none() {
+            let profile = self.profile()?;
+            let selected = PaneTab::new(profile, profile.session.active);
+            let tabs = self
+                .strip_chips()
+                .into_iter()
+                .map(|(index, t)| PaneTab::new(&self.profiles[index], t))
+                .collect();
+            self.split = Some(Self::tab_pane(target, tabs, selected, window, cx));
         }
-        let tree = session.split.take()?;
-        session.split = Some(tree.split_at(target, |old| {
-            let new = Self::tab_pane(id, vec![other], other, window, cx);
+        let tree = self.split.take()?;
+        self.split = Some(tree.split_at(target, |old| {
+            let new = Self::tab_pane(id, vec![other.clone()], other, window, cx);
             let mut children = Box::new([old, new]);
             if matches!(side, Side::Left | Side::Up) {
                 children.swap(0, 1)
@@ -1161,15 +1451,14 @@ impl Workspace {
         // Cycling walks the strip left to right, wherever the chips were
         // dragged to, and in complex mode across connections: stepping onto
         // another connection's chip brings that connection forward.
-        let chips = if let Some(p) = self.profile().filter(|p| p.session.split.is_some()) {
-            p.session
-                .pane_tabs()
-                .into_iter()
-                .map(|tab| (front, tab))
-                .collect()
-        } else {
-            self.strip_chips()
-        };
+        if let Some(p) = self.pane() {
+            if let Some(at) = p.tabs.iter().position(|t| t == &p.selected) {
+                let next = (at as isize + step).rem_euclid(p.tabs.len() as isize) as usize;
+                self.switch_view(p.id, p.tabs[next].clone(), false, window, cx);
+            }
+            return;
+        }
+        let chips = self.strip_chips();
         if chips.len() < 2 {
             return;
         }
@@ -1306,10 +1595,22 @@ impl Workspace {
     /// The keyboard's drag: the chip in front trades places with its
     /// neighbour, and the strip keeps the order as a drop does.
     pub(crate) fn move_tab(&mut self, step: isize, cx: &mut Context<Self>) {
-        let Some(session) = self.profile_mut().map(|profile| &mut profile.session) else {
-            return;
-        };
-        if !session.move_active_tab(step) {
+        if let Some(p) = self
+            .split
+            .as_mut()
+            .and_then(|t| t.group_mut(self.active_pane))
+        {
+            let Some(i) = p.tabs.iter().position(|t| t == &p.selected) else {
+                return;
+            };
+            let Some(j) = i.checked_add_signed(step).filter(|j| *j < p.tabs.len()) else {
+                return;
+            };
+            p.tabs.swap(i, j);
+        } else if !self
+            .profile_mut()
+            .is_some_and(|p| p.session.move_active_tab(step))
+        {
             return;
         }
         if let Some((scope, index)) = self.front_chip() {
@@ -1895,7 +2196,7 @@ impl Workspace {
             cx.notify();
             return;
         }
-        if self.close_palette(window, cx) {
+        if self.back_from_picker(window, cx) || self.close_palette(window, cx) {
             return;
         }
         if self.close_agent_popover(cx) {
@@ -2279,7 +2580,7 @@ impl Workspace {
         let Some(profile) = self.profile() else {
             return;
         };
-        let tabs = profile.session.pane_tabs();
+        let tabs = self.pane_tabs(profile);
         if let Some(at) = tabs.iter().position(|t| *t == profile.session.active) {
             let group = action.targets(&tabs, at);
             if !group.is_empty() {
@@ -2304,8 +2605,8 @@ impl Workspace {
         let Some(profile) = current.profiles.iter().find(|p| p.id == owner) else {
             return menu;
         };
-        let pane = profile.session.active_pane;
-        let tabs = profile.session.pane_tabs();
+        let pane = current.active_pane;
+        let tabs = current.pane_tabs(profile);
         let Some(at) = tabs.iter().position(|t| *t == tab) else {
             return menu;
         };
@@ -2342,8 +2643,8 @@ impl Workspace {
                     // stale menu if its owner or strip has changed.
                     let Some(index) = workspace.profiles.iter().position(|p| {
                         p.id == owner
-                            && p.session.active_pane == pane
-                            && p.session.pane_tabs() == *tabs
+                            && workspace.active_pane == pane
+                            && workspace.pane_tabs(p) == *tabs
                     }) else {
                         return;
                     };
@@ -2369,7 +2670,7 @@ impl Workspace {
                         return;
                     };
                     if !group.is_empty() {
-                        workspace.bring_forward(index, cx);
+                        workspace.bring_forward(index, tab, window, cx);
                         if workspace.active == Some(index) {
                             workspace.close_tabs(group.clone(), window, cx);
                         }
@@ -2411,7 +2712,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if let Some(profile) = self.profile() {
-            self.close_tabs(profile.session.pane_tabs(), window, cx);
+            self.close_tabs(self.pane_tabs(profile), window, cx);
         }
     }
 
@@ -2423,17 +2724,10 @@ impl Workspace {
         };
         let session = &profile.session;
         let tab = session.active;
-        if !targets.contains(&tab)
-            || session.edit_mode(tab) != EditMode::Row
-            || !session.shared(tab)
-        {
+        if !targets.contains(&tab) || session.edit_mode(tab) != EditMode::Row || !self.shared(tab) {
             return false;
         }
-        let Some(group) = session
-            .split
-            .as_ref()
-            .and_then(|tree| tree.get(session.active_pane))
-        else {
+        let Some(group) = self.pane() else {
             return false;
         };
         self.held_for_edits(
@@ -2448,15 +2742,14 @@ impl Workspace {
 
     /// Only the final view goes through the document close and save prompts.
     fn close_shared_view(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(profile) = self.profile_mut().filter(|p| p.session.shared(tab)) else {
+        let Some(profile) = self.profile().filter(|_| self.shared(tab)) else {
             return false;
         };
-        let session = &mut profile.session;
-        let active = session.active == tab;
-        let next = session.view_fallback(tab);
-        session.detach(Some(session.active_pane), tab);
-        if active {
-            self.front_after_close(next, window, cx)
+        let view = PaneTab::new(profile, tab);
+        let active = profile.session.active == tab;
+        let next = self.detach_views(Some(self.active_pane), |t| t == &view);
+        if active && let Some(next) = next {
+            self.switch_view(self.active_pane, next, false, window, cx);
         }
         cx.notify();
         true
@@ -3013,19 +3306,16 @@ impl Workspace {
                 let Some(profile) = self.profile() else {
                     return;
                 };
-                let session = &profile.session;
-                let Some(group) = session
-                    .split
-                    .as_ref()
-                    .and_then(|tree| tree.get(session.active_pane))
-                    .filter(|group| group.focus == focus && group.tab == tab)
+                let Some(group) = self
+                    .pane()
+                    .filter(|p| p.focus == focus && p.selected == PaneTab::new(profile, tab))
                 else {
                     return;
                 };
-                // A move while the save was pending must neither follow the
-                // moved tab nor cancel the other closes. Never turn the
-                // original view close into a final document close.
-                targets.retain(|t| group.tabs.contains(t) && (*t != tab || session.shared(tab)));
+                targets.retain(|t| {
+                    group.tabs.contains(&PaneTab::new(profile, *t))
+                        && (*t != tab || self.shared(tab))
+                });
                 if !targets.is_empty() {
                     self.close_tabs(targets, window, cx);
                 }
@@ -3038,15 +3328,15 @@ impl Workspace {
             } => {
                 if self.profile().is_some_and(|profile| {
                     profile.session.active == tab
-                        && profile
-                            .session
+                        && self
                             .split
                             .as_ref()
-                            .and_then(|tree| tree.handles(profile.session.active_pane, pane))
+                            .and_then(|tree| tree.handles(self.active_pane, pane))
                             .as_ref()
                             == Some(&handles)
                 }) {
-                    self.switch_tab(pane, next, hide_current, window, cx);
+                    self.switch_view(pane, next, hide_current, window, cx);
+                    self.reveal_pane(pane);
                 }
             }
             AfterEdits::EditMode(mode) => self.set_edit_mode(mode, cx),

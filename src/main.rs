@@ -1,5 +1,14 @@
 // Release builds are a GUI app; debug keeps the console for `cargo run` output.
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(
+    all(not(debug_assertions), not(driver_worker)),
+    windows_subsystem = "windows"
+)]
+// A worker shares the app's engine modules. The GUI entry point is absent
+// and its transitive dependencies are stripped from the executable.
+#![cfg_attr(
+    driver_worker,
+    allow(dead_code, unused_imports, unfulfilled_lint_expectations)
+)]
 
 mod actions;
 mod agent;
@@ -10,6 +19,7 @@ mod connection_form;
 mod db;
 mod diagram;
 mod diagram_view;
+mod drivers;
 mod explain;
 mod explorer;
 mod export;
@@ -73,21 +83,22 @@ use actions::{
     About, AddFilter, ApplyEdits, CancelQuery, CheckForUpdates, ClearFilter, CloseAllTabs,
     CloseTab, CollapseAllSchemas, CommandPalette, CommitTransaction, CopyCell, CopyDiagnostics,
     CopyPlan, CopyResults, CopyRow, CopyRows, CopySelection, CustomRowLimit, CycleMode, DeleteRow,
-    DiscardEdits, Disconnect, EditCell, ExpandAllSchemas, ExplainQuery, FollowForeignKey,
-    FormatQuery, FuzzyOpen, GoToColumn, Hide, HideColumn, HideOthers, HidePane, ImportConnections,
-    ImportRows, ImportRowsFromClipboard, LimitTarget, MenuImportRowsFromClipboard, Minimize,
-    MoveTabLeft, MoveTabRight, NewConnection, NewProject, NewQuery, NewRow, NextEdit, NextPage,
-    NextProfile, NextResult, NextTab, OpenLogsFolder, OpenReference, OpenSettings, OpenSqlFiles,
-    PreviousEdit, PreviousPage, PreviousProfile, PreviousResult, PreviousTab, Quit,
-    RefreshConnection, RefreshRelation, RefuseEdit, RemoveFilter, RequestWriteMode,
-    ResetConfirmations, ResetEditorZoom, RevertCell, RollbackTransaction, RunQuery, SaveQuery,
-    SaveQueryAs, SearchEverything, SelectDatabase, SelectTheme, SetDefault, SetDefaultRowLimit,
-    SetEmpty, SetFilterColumn, SetFilterOperator, SetFilterRaw, SetMode, SetNull, SetQueryLimit,
-    SetRowLimit, ShowAll, ShowAllColumns, ShowEditor, ShowMessages, ShowReferences,
-    SortActiveColumn, SortColumn, SplitDown, SplitLeft, SplitRight, SplitUp, SubmitConnection,
-    SwitchConnection, ToggleAutoCommit, ToggleComment, ToggleFilterJoin, ToggleJsonResults,
-    ToggleMapResults, ToggleNextJoin, TogglePinColumn, ToggleResults, ToggleRowEdit,
-    ToggleRowPanel, ToggleSidebar, ToggleSplit, ToggleStructure, ZoomEditorIn, ZoomEditorOut,
+    DiscardEdits, Disconnect, EditCell, ExpandAllSchemas, ExplainQuery, FocusPaneDown,
+    FocusPaneLeft, FocusPaneRight, FocusPaneUp, FollowForeignKey, FormatQuery, FuzzyOpen,
+    GoToColumn, Hide, HideColumn, HideOthers, HidePane, ImportConnections, ImportRows,
+    ImportRowsFromClipboard, LimitTarget, MenuImportRowsFromClipboard, Minimize, MoveTabLeft,
+    MoveTabRight, NewConnection, NewProject, NewQuery, NewRow, NextEdit, NextPage, NextProfile,
+    NextResult, NextTab, OpenLogsFolder, OpenReference, OpenSettings, OpenSqlFiles, PreviousEdit,
+    PreviousPage, PreviousProfile, PreviousResult, PreviousTab, Quit, RefreshConnection,
+    RefreshRelation, RefuseEdit, RemoveFilter, RequestWriteMode, ResetConfirmations,
+    ResetEditorZoom, RevertCell, RollbackTransaction, RunQuery, SaveQuery, SaveQueryAs,
+    SearchEverything, SelectDatabase, SelectTheme, SetDefault, SetDefaultRowLimit, SetEmpty,
+    SetFilterColumn, SetFilterOperator, SetFilterRaw, SetMode, SetNull, SetQueryLimit, SetRowLimit,
+    ShowAll, ShowAllColumns, ShowEditor, ShowMessages, ShowReferences, SortActiveColumn,
+    SortColumn, SplitDown, SplitLeft, SplitRight, SplitUp, SubmitConnection, SwitchConnection,
+    ToggleAutoCommit, ToggleComment, ToggleFilterJoin, ToggleJsonResults, ToggleMapResults,
+    ToggleNextJoin, TogglePinColumn, ToggleResults, ToggleRowEdit, ToggleRowPanel, ToggleSidebar,
+    ToggleSplit, ToggleStructure, ZoomEditorIn, ZoomEditorOut,
 };
 use completion::SchemaCompletions;
 use connection_form::{ConnectionForm, default_profile_name};
@@ -226,6 +237,18 @@ fn connection_config_from(
     })))
 }
 
+#[cfg(driver_worker)]
+fn main() {
+    if let Some(code) = db::ssm_helper() {
+        std::process::exit(code);
+    }
+    if let Some(status) = db::askpass(std::env::args_os().nth(1).as_deref()) {
+        std::process::exit(status);
+    }
+    db::remote::serve();
+}
+
+#[cfg(not(driver_worker))]
 fn main() {
     if let Some(code) = db::ssm_helper() {
         std::process::exit(code);
@@ -530,6 +553,10 @@ pub(crate) fn app_menus(imports_rows: bool) -> Vec<Menu> {
                 MenuItem::action("Split Left", SplitLeft),
                 MenuItem::action("Split Up", SplitUp),
                 MenuItem::action("Split Down", SplitDown),
+                MenuItem::action("Focus Pane Left", FocusPaneLeft),
+                MenuItem::action("Focus Pane Right", FocusPaneRight),
+                MenuItem::action("Focus Pane Up", FocusPaneUp),
+                MenuItem::action("Focus Pane Down", FocusPaneDown),
                 MenuItem::action("Hide Pane", HidePane),
                 MenuItem::action("Toggle Split Screen", ToggleSplit),
                 MenuItem::action("Toggle Results", ToggleResults),

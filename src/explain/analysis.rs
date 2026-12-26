@@ -486,10 +486,10 @@ mod tests {
 
     /// What the driver hands back for a MongoDB `explain`.
     fn explain_reply(json: &str) -> Plan {
-        let reply: mongodb::bson::Document = serde_json::from_str(json).unwrap();
+        let reply: bson::Document = serde_json::from_str(json).unwrap();
         let columns: Vec<String> = reply.keys().cloned().collect();
         let row = Row::new(reply.values().map(|value| match value {
-            mongodb::bson::Bson::String(text) => Some(text.clone()),
+            bson::Bson::String(text) => Some(text.clone()),
             other => serde_json::to_string(other).ok(),
         }))
         .unwrap();
