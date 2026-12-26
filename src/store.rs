@@ -2271,7 +2271,9 @@ const HISTORY_ERROR_CHARS: usize = 500;
 /// whose answer never came back (the app quit under it) has only its start.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoryEntry {
-    pub sql: String,
+    /// The start, outcome, palette and its recall command can keep the same
+    /// statement alive at once. A shared string still serializes as plain text.
+    pub sql: gpui::SharedString,
     /// When the run was sent, in milliseconds since the epoch. With `sql`, what
     /// names the run: its outcome is written under the same pair.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2299,14 +2301,14 @@ pub struct HistoryEntry {
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum HistoryLine {
-    Bare(String),
+    Bare(gpui::SharedString),
     Entry(HistoryEntry),
 }
 
 impl HistoryEntry {
     /// A run about to be sent, stamped with the wall clock: it is read back
     /// across launches, which an `Instant` cannot be.
-    pub fn started(sql: impl Into<String>) -> Self {
+    pub fn started(sql: impl Into<gpui::SharedString>) -> Self {
         let at = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |since| since.as_millis() as u64);
@@ -2434,7 +2436,7 @@ pub fn history(profile_id: &str) -> Vec<HistoryEntry> {
 /// run's line is, newest first, which is the order
 /// [`crate::sql::remember_statement`] keeps them in as they are run.
 fn decode_history(text: &str) -> Vec<HistoryEntry> {
-    let mut latest: HashMap<String, (usize, HistoryEntry)> = HashMap::new();
+    let mut latest: HashMap<gpui::SharedString, (usize, HistoryEntry)> = HashMap::new();
     let lines = text.lines().enumerate().filter_map(|(at_line, line)| {
         let entry = match serde_json::from_str(line).ok()? {
             HistoryLine::Bare(sql) => HistoryEntry {
