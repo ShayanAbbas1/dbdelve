@@ -173,8 +173,6 @@ pub mod layout {
     pub const PALETTE_TILE_SIZE: f32 = 26.0;
     pub const PALETTE_ACCENT_BAR_WIDTH: f32 = 3.0;
     pub const PALETTE_ACCENT_BAR_HEIGHT: f32 = 16.0;
-    /// The settings panel, docked at the window's right edge. Not scaled with
-    /// the chrome: a row too narrow for its control puts it under the text.
     /// The welcome surface. Its card is narrower than the palette's: it holds
     /// a grid of short engine names, not long labels.
     pub const WELCOME_WIDTH: f32 = 520.0;
@@ -228,14 +226,10 @@ pub mod layout {
     /// A keycap on the accent: its ink, faint.
     pub const KEYCAP_ON_ACCENT: f32 = 0.16;
 
-    pub const SETTINGS_PANEL_WIDTH: f32 = 440.0;
-    /// The most of a narrow window's width the panel takes, so the window's
-    /// own edge never cuts it off.
-    pub const SETTINGS_PANEL_MAX_SHARE: f32 = 0.6;
-    pub const SETTINGS_HEADER_HEIGHT: f32 = 52.0;
+    pub const SETTINGS_PANEL_WIDTH: f32 = 540.0;
+    pub const SETTINGS_PANEL_HEIGHT: f32 = 520.0;
+    pub const SETTINGS_HEADER_HEIGHT: f32 = 46.0;
     pub const SETTINGS_TAB_SIZE: f32 = 32.0;
-    pub const SETTINGS_TAB_UNDERLINE_WIDTH: f32 = 16.0;
-    pub const SETTINGS_TAB_UNDERLINE_HEIGHT: f32 = 2.0;
     pub const SETTINGS_ROW_HEIGHT: f32 = 56.0;
     /// Between a settings row's title and the description under it.
     pub const SETTINGS_DESCRIPTION_GAP: f32 = 2.0;

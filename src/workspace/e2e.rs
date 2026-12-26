@@ -8364,7 +8364,7 @@ fn the_street_map_answer_is_saved_once_given_from_the_map_or_settings(cx: &mut T
             workspace.show_settings(window, cx)
         });
         settle(cx);
-        click_selector(cx, "street-map");
+        click_setting(cx, "street-map");
         assert_eq!(saved().as_deref(), Some("allowed"));
 
         quit(workspace, cx);
@@ -9003,6 +9003,108 @@ fn escape_closes_the_reference_arrows_list(cx: &mut TestAppContext) {
         });
         assert!(editor_has_keyboard(&workspace, cx));
 
+        quit(workspace, cx);
+    });
+}
+
+/// The scrollable body can lay out controls below the modal's bottom edge.
+fn click_setting(cx: &mut VisualTestContext, selector: &'static str) {
+    let body = cx.debug_bounds("settings-body").expect("settings list");
+    let control = cx.debug_bounds(selector).expect("setting");
+    if !body.contains(&control.center()) {
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position: body.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(
+                gpui::px(0.),
+                body.center().y - control.center().y,
+            )),
+            modifiers: gpui::Modifiers::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+        });
+        settle(cx);
+    }
+    assert!(body.contains(&cx.debug_bounds(selector).unwrap().center()));
+    click_selector(cx, selector);
+}
+
+#[gpui::test]
+fn settings_centers_over_the_editor_and_returns_focus_on_dismissal(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_input("select 1");
+        cx.simulate_keystrokes("secondary-k s");
+        settle(cx);
+        let sibling = cx.debug_bounds("focus-other-pane").expect("split pane");
+        assert!(editor_has_keyboard(&workspace, cx));
+        cx.simulate_keystrokes("secondary-,");
+        settle(cx);
+        let scrim = cx.debug_bounds("settings-scrim").expect("modal backdrop");
+        let panel = cx.debug_bounds("settings-panel").expect("settings card");
+        assert!(panel.size.width <= gpui::px(540.));
+        assert!(panel.size.height <= gpui::px(520.));
+        assert!((panel.center().x - scrim.center().x).abs() <= gpui::px(1.));
+        assert!((panel.center().y - scrim.center().y).abs() <= gpui::px(1.));
+
+        // Unscoped shortcuts must not run a covered query or hide its sibling.
+        cx.simulate_keystrokes("secondary-enter secondary-k s");
+        settle(cx);
+        assert_eq!(cx.debug_bounds("focus-other-pane"), Some(sibling));
+        query_tab(&workspace, cx, |tab, _, _| {
+            assert!(matches!(tab.query, QueryState::Idle));
+        });
+
+        cx.simulate_input("sorting");
+        settle(cx);
+        assert!(workspace.read_with(cx, |w, _| w.settings_matches.is_some()));
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("settings"));
+        assert!(workspace.read_with(cx, |w, _| w.settings_matches.is_none()));
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        assert!(editor_has_keyboard(&workspace, cx));
+
+        cx.simulate_keystrokes("secondary-,");
+        settle(cx);
+        cx.simulate_click(
+            gpui::point(scrim.origin.x + gpui::px(2.), scrim.center().y),
+            gpui::Modifiers::default(),
+        );
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), None);
+        assert!(editor_has_keyboard(&workspace, cx));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn settings_on_home_keeps_its_search_when_the_palette_closes(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        workspace.update(cx, |workspace, cx| {
+            workspace.active = None;
+            workspace.welcome_needs_focus = true;
+            cx.notify();
+        });
+        settle(cx);
+        cx.simulate_keystrokes("secondary-,");
+        settle(cx);
+        cx.simulate_input("font");
+        settle(cx);
+        cx.simulate_keystrokes("secondary-shift-p");
+        settle(cx);
+        assert!(workspace.read_with(cx, |w, _| w.palette.is_some()));
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("settings"));
+        cx.update(|window, cx| {
+            let search = &workspace.read(cx).settings_search;
+            assert!(search.focus_handle(cx).is_focused(window));
+            assert_eq!(search.read(cx).value().as_ref(), "font");
+        });
+        cx.simulate_keystrokes("secondary-,");
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), None);
         quit(workspace, cx);
     });
 }
@@ -51657,11 +51759,7 @@ fn the_ai_settings_tab_sets_what_agents_may_do(cx: &mut TestAppContext) {
                 assert!(cx.debug_bounds(selector).is_some(), "{selector}");
             }
         }
-        let deny = cx
-            .debug_bounds("settings-policy-open_tabs-deny")
-            .expect("the Open tabs row offers Deny");
-        cx.simulate_click(deny.center(), gpui::Modifiers::default());
-        settle(cx);
+        click_setting(cx, "settings-policy-open_tabs-deny");
         workspace.read_with(cx, |workspace, _| {
             assert_eq!(
                 workspace.settings.agent_policy.get(PolicyRow::OpenTabs),

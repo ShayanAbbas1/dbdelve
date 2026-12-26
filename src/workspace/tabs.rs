@@ -1901,6 +1901,19 @@ impl Workspace {
         if self.close_agent_popover(cx) {
             return;
         }
+        // Settings covers the workspace, including unfinished edits underneath.
+        if self.dialog_in_front.get() == Some("settings") {
+            // The default row limit's Custom… field is put away alone, as a
+            // click elsewhere would.
+            if matches!(self.custom_limit, Some((LimitTarget::Default, _))) {
+                self.custom_limit = None;
+                self.settings_focus.focus(window, cx);
+                cx.notify();
+            } else if !self.clear_settings_search(window, cx) {
+                self.close_settings(window, cx);
+            }
+            return;
+        }
         if self.reference_popup.take().is_some() {
             cx.notify();
             return;
@@ -1966,8 +1979,8 @@ impl Workspace {
         // auto-commit prompt, which paints over the schema export, which
         // paints over the discard-close confirmation, which paints over the
         // delete confirmation, which paints over the import dialog, which
-        // paints over the apply review, which paints over the surface and the
-        // settings panel beside it -- so `escape` backs out of them in that
+        // paints over the apply review, which paints over Settings and the
+        // workspace -- so `escape` backs out of them in that
         // order, one at a time. The palette stays first so that picking a
         // font from inside settings closes the font list and leaves the panel
         // it was opened from standing. An agent's approval is drawn behind every
@@ -2067,22 +2080,6 @@ impl Workspace {
             return;
         }
         if self.deny_front_approval(cx) {
-            return;
-        }
-        // Only from inside the panel: it sits beside the workspace rather than
-        // over it, and an `escape` in the editor is for the editor's
-        // completions, or for the new-row form beside the grid. The search is
-        // emptied before the panel closes.
-        if self.settings_open && self.settings_focus.contains_focused(window, cx) {
-            // The default row limit's Custom… field is put away alone, as a
-            // click elsewhere would.
-            if matches!(self.custom_limit, Some((LimitTarget::Default, _))) {
-                self.custom_limit = None;
-                self.settings_focus.focus(window, cx);
-                cx.notify();
-            } else if !self.clear_settings_search(window, cx) {
-                self.close_settings(window, cx);
-            }
             return;
         }
         // Confirming a row clears the form in the same step that opens the

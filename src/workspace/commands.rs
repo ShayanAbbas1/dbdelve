@@ -621,7 +621,18 @@ impl Workspace {
             self.note("Choose where the imported connections go first.".into(), cx);
             return;
         }
-        self.palette_from_settings = from_settings;
+        // A workspace command must reveal its target. Theme and font pickers
+        // stay over Settings and hand focus back to its search.
+        if from_settings
+            && searching
+            && !matches!(
+                command,
+                Command::OpenSettings | Command::SelectTheme | Command::PickFont(_)
+            )
+        {
+            self.drop_settings(window, cx);
+        }
+        self.palette_from_settings = from_settings && self.settings_open;
         let from_search = searching && self.form.is_none();
         if let Command::DuplicateConnection(index) = command {
             // The form is created only after the background Keychain read.
@@ -726,19 +737,15 @@ impl Workspace {
             self.opacity_input
                 .update(cx, |input, cx| input.set_value(percent, window, cx));
             self.settings_open = true;
+        } else {
+            self.settings_search_needs_focus = true;
         }
-        self.settings_search_needs_focus = true;
         cx.notify();
     }
 
     pub(crate) fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if !self.settings_open {
             return false;
-        }
-        // Left alone when the panel never had it: `cmd+,` from the explorer's
-        // filter puts the panel away without moving the caret out of it.
-        if self.settings_focus.contains_focused(window, cx) {
-            self.refocus_front();
         }
         self.drop_settings(window, cx);
         cx.notify();

@@ -2770,7 +2770,11 @@ impl Workspace {
         // a dialog another has just gone up over, or come down off with the
         // focused button in it.
         if self.palette.is_none() && (raised || !self.dialogs_hold_keyboard(window, cx)) {
-            self.dialog_focus.focus(window, cx);
+            if front == Some("settings") {
+                self.settings_search.focus_handle(cx).focus(window, cx);
+            } else {
+                self.dialog_focus.focus(window, cx);
+            }
         }
         Some(
             Self::dialog_steps(div(), cx)
@@ -2848,7 +2852,8 @@ impl Workspace {
             // keyboard through and whose buttons act through their own handlers.
             // The role form's Tab reaches its buttons (`step_role_form`).
             Some(
-                "import-rows" | "schema-export" | "csv-options" | "filter-picker" | "role-form",
+                "import-rows" | "schema-export" | "csv-options" | "filter-picker" | "role-form"
+                | "settings",
             )
             | None => 0,
             Some("show-grants") => 1,
@@ -2894,6 +2899,16 @@ impl Workspace {
     /// Whether the keyboard is somewhere the dialogs' Tab order reaches: in
     /// the dialogs, or in a cleanup notice shown above them.
     fn dialogs_hold_keyboard(&self, window: &Window, cx: &App) -> bool {
+        // A dialog stacked over Settings shares the layer but has its own Tab order.
+        if self.settings_open {
+            let in_settings = self.settings_focus.contains_focused(window, cx);
+            if self.dialog_in_front.get() == Some("settings") {
+                return in_settings;
+            }
+            if in_settings {
+                return false;
+            }
+        }
         self.dialog_focus.contains_focused(window, cx)
             || self.cleanup_focus.contains_focused(window, cx)
     }
