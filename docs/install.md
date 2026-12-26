@@ -218,6 +218,49 @@ A Nix install doesn't update itself. Update it with Nix:
 `nix develop` opens a shell with the pinned Rust toolchain and the libraries
 the build needs.
 
+## Database drivers
+
+During the rollout, a driver may already be built in. If you see
+no **Install** action beside it, you can connect immediately.
+
+Release packages include Postgres, MySQL, MariaDB, SQLite, DuckDB, SQL Server
+and the ODBC bridge. ClickHouse, Databricks, MongoDB, Oracle, Redis, Snowflake and Turso have
+separate DBDelve drivers. Choose **Install** beside an engine in the connection
+picker to download it without leaving the list. You can also install drivers
+from the welcome screen or **Settings → Drivers**. The first installation needs access to GitHub Releases.
+DBDelve downloads the signed metadata for your platform, verifies the executable
+and checks that it starts before making it available. No restart is needed.
+
+GitHub retains the latest 14 nightly releases. If your nightly is older,
+update it before installing or repairing a driver. Installed drivers keep
+working offline.
+
+### Keeping existing connections on upgrade
+
+**Update and restart** updates DBDelve and your installed native drivers
+together, including drivers you have installed without saving a connection.
+If a saved connection uses a driver that moves out of the app, DBDelve
+prepares it for you too. The updater verifies the required drivers before
+replacing the app. If that step fails, the current version stays in place
+and you can retry.
+
+Older versions and external installers can skip this check. In that case
+DBDelve prepares drivers in the background on first launch. Open the
+upgraded app while online before traveling. A driver that was only inside
+the previous app needs its first download before you can connect.
+Your profiles and passwords stay in place. Driver downloads never send
+your connection details to GitHub.
+
+Once installed, a driver works offline. If setup fails you can retry from
+the saved connection or **Settings → Drivers**. Under **Manage**, you can
+repair a damaged installation or remove a driver after disconnecting.
+Removing a driver keeps your saved connections. Open sessions keep their
+current driver until you reconnect.
+
+Source builds with Cargo's default features include all native drivers.
+Use `cargo build --release --no-default-features --features desktop` for the release selection.
+The Nix build keeps the native drivers linked so Nix manages their updates.
+
 ## Other databases through ODBC
 
 Databases without a built-in engine, such as IBM Db2, connect through the ODBC

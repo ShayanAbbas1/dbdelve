@@ -33,18 +33,19 @@ use crate::{
         CopySelection, CycleMode, DeleteRow, DiagramFindNext, DiagramFindPick, DiagramFindPrevious,
         DiagramFocusDown, DiagramFocusLeft, DiagramFocusRight, DiagramFocusUp, DiscardEdits,
         Disconnect, DisconnectAgents, EditCell, ExpandAllSchemas, ExplainQuery, FindInDiagram,
-        FocusSidebar, FollowForeignKey, FormatQuery, FuzzyOpen, GoToColumn, Hide, HideColumn,
-        HideOthers, HidePane, ImportConnections, ImportRows, ImportRowsFromClipboard, Minimize,
-        MoveTabLeft, MoveTabRight, NewConnection, NewProject, NewQuery, NewRow, NextDialogButton,
-        NextEdit, NextPage, NextProfile, NextResult, NextTab, OpenDiagramStructure,
-        OpenDiagramTable, OpenLogsFolder, OpenSettings, OpenSidebarItem, OpenSqlFiles,
-        PaletteHistoryFilter, PaletteHistorySort, PaletteNext, PaletteNextScope, PalettePrevious,
-        PalettePreviousScope, PaletteRowActions, PaletteScopeLeft, PaletteScopeRight,
-        PreviousDialogButton, PreviousEdit, PreviousPage, PreviousProfile, PreviousResult,
-        PreviousTab, Quit, RefreshConnection, RefreshRelation, ResetConfirmations, ResetEditorZoom,
-        RollbackTransaction, RunQuery, SaveQuery, SaveQueryAs, SearchEverything, SelectDatabase,
-        SelectTheme, SetDefault, SetEmpty, SetMode, SetNull, ShowAll, ShowAllColumns, ShowEditor,
-        ShowMessages, ShowReferences, SortActiveColumn, SplitDown, SplitLeft, SplitRight, SplitUp,
+        FocusPaneDown, FocusPaneLeft, FocusPaneRight, FocusPaneUp, FocusSidebar, FollowForeignKey,
+        FormatQuery, FuzzyOpen, GoToColumn, Hide, HideColumn, HideOthers, HidePane,
+        ImportConnections, ImportRows, ImportRowsFromClipboard, Minimize, MoveTabLeft,
+        MoveTabRight, NewConnection, NewProject, NewQuery, NewRow, NextDialogButton, NextEdit,
+        NextPage, NextProfile, NextResult, NextTab, OpenDiagramStructure, OpenDiagramTable,
+        OpenLogsFolder, OpenSettings, OpenSidebarItem, OpenSqlFiles, PaletteHistoryFilter,
+        PaletteHistorySort, PaletteNext, PaletteNextScope, PalettePrevious, PalettePreviousScope,
+        PaletteRowActions, PaletteScopeLeft, PaletteScopeRight, PreviousDialogButton, PreviousEdit,
+        PreviousPage, PreviousProfile, PreviousResult, PreviousTab, Quit, RefreshConnection,
+        RefreshRelation, ResetConfirmations, ResetEditorZoom, RollbackTransaction, RunQuery,
+        SaveQuery, SaveQueryAs, SearchEverything, SelectDatabase, SelectTheme, SetDefault,
+        SetEmpty, SetMode, SetNull, ShowAll, ShowAllColumns, ShowEditor, ShowMessages,
+        ShowReferences, SortActiveColumn, SplitDown, SplitLeft, SplitRight, SplitUp,
         SubmitConnection, SwitchConnection, TickDialogBox, ToggleAutoCommit, ToggleComment,
         ToggleJsonResults, ToggleMapResults, ToggleNextJoin, TogglePinColumn, ToggleResults,
         ToggleResultsFocus, ToggleRowEdit, ToggleRowPanel, ToggleSidebar, ToggleSplit,
@@ -271,6 +272,10 @@ registry! {
     ("split_left", "Split Left", None, ["secondary-k left"], SplitLeft),
     ("split_up", "Split Up", None, ["secondary-k up"], SplitUp),
     ("split_down", "Split Down", None, ["secondary-k down"], SplitDown),
+    ("focus_pane_left", "Focus Pane Left", None, ["secondary-k shift-left"], FocusPaneLeft),
+    ("focus_pane_right", "Focus Pane Right", None, ["secondary-k shift-right"], FocusPaneRight),
+    ("focus_pane_up", "Focus Pane Up", None, ["secondary-k shift-up"], FocusPaneUp),
+    ("focus_pane_down", "Focus Pane Down", None, ["secondary-k shift-down"], FocusPaneDown),
     ("hide_pane", "Hide Pane", None, [], HidePane),
     ("toggle_split", "Toggle Split Screen", None, ["secondary-k s"], ToggleSplit),
     // The chord VS Code folds its bottom panel with.
@@ -434,6 +439,25 @@ pub(crate) fn chords_for<'a>(
 ) -> Vec<&'a str> {
     match overrides.get(spec.id) {
         Some(chord) if is_parseable(chord) => vec![chord.as_str()],
+        // An existing binding owns the chord even if one sequence is
+        // a prefix of the other. Sharing just the leader is fine.
+        _ if spec.id.starts_with("focus_pane_")
+            && available_registry().any(|other| {
+                other.id != spec.id
+                    && overrides.get(other.id).is_some_and(|chord| {
+                        is_parseable(chord)
+                            && !chord.trim().is_empty()
+                            && spec.defaults.iter().any(|default| {
+                                chord
+                                    .split_whitespace()
+                                    .zip(default.split_whitespace())
+                                    .all(|(a, b)| same_chord(a, b))
+                            })
+                    })
+            }) =>
+        {
+            Vec::new()
+        }
         // Preserve shortcuts assigned before this default was introduced.
         _ if (spec.macos_only || (cfg!(target_os = "linux") && spec.id == "previous_profile"))
             && available_registry().any(|other| {
@@ -508,6 +532,35 @@ mod tests {
             .find(|spec| spec.id == "previous_profile")
             .unwrap();
         assert!(chords_for(previous, &overrides).is_empty());
+    }
+
+    #[test]
+    fn pane_navigation_yields_to_custom_chords_and_their_prefixes() {
+        let left = available_registry()
+            .find(|s| s.id == "focus_pane_left")
+            .unwrap();
+        let leader = if cfg!(target_os = "macos") {
+            "cmd-k"
+        } else {
+            "ctrl-k"
+        };
+        for suffix in ["", " shift-left", " shift-left x"] {
+            let overrides = HashMap::from([("run_query".into(), format!("{leader}{suffix}"))]);
+            assert!(chords_for(left, &overrides).is_empty());
+            assert_eq!(
+                conflict(
+                    &format!("{leader} shift-left"),
+                    None,
+                    "run_query",
+                    &overrides
+                ),
+                None
+            );
+        }
+        let mut overrides = HashMap::from([("run_query".into(), format!("{leader} shift-right"))]);
+        assert_eq!(chords_for(left, &overrides), left.defaults);
+        overrides.insert(left.id.into(), "alt-j".into());
+        assert_eq!(chords_for(left, &overrides), ["alt-j"]);
     }
 
     #[test]

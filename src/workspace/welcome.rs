@@ -404,6 +404,7 @@ impl Workspace {
                     .map(|card| raised_card(card, card_theme))
                     .overflow_hidden()
                     .child(self.render_welcome_field(width, card_theme, cx))
+                    .children(self.driver_setup(card_theme, cx))
                     .map(|card| {
                         let engines = self.render_engine_grid(width, card_theme, &at, cx);
                         if picks_first {
@@ -486,13 +487,22 @@ impl Workspace {
                         row.child(hint(engine.label()))
                     })
                     .child(
-                        ui::accent_button("review-connection", "Review", Control::Standard, t, cx)
-                            .accessibility_label("Review connection details")
-                            .tooltip("Review details before connecting")
-                            .child(ui::keycaps_on_accent("enter", t))
-                            .on_click(cx.listener(|workspace, _, window, cx| {
+                        ui::accent_button(
+                            "review-connection",
+                            "Review",
+                            true,
+                            Control::Standard,
+                            t,
+                            cx,
+                        )
+                        .accessibility_label("Review connection details")
+                        .tooltip("Review details before connecting")
+                        .child(ui::keycaps_on_accent("enter", t))
+                        .on_click(cx.listener(
+                            |workspace, _, window, cx| {
                                 workspace.submit_welcome_url(window, cx);
-                            })),
+                            },
+                        )),
                     )
                     .into_any_element(),
             ),
@@ -527,7 +537,7 @@ impl Workspace {
                         let brand = theme::engine_brand(target.engine, t, &planes);
                         let label = gpui::SharedString::from(target.label());
                         let tile = item(("welcome-engine", index))
-                            .w_full()
+                            .flex_1()
                             .accessibility_label(label.clone())
                             .child(
                                 item_content(t)
@@ -543,7 +553,11 @@ impl Workspace {
                             .on_click(cx.listener(move |workspace, _, window, cx| {
                                 workspace.new_connection_on(target, window, cx);
                             }));
-                        posed(div().relative().min_w_0(), at(Part::Tile(index))).child(tile)
+                        posed(div().relative().min_w_0(), at(Part::Tile(index)))
+                            .flex()
+                            .items_center()
+                            .child(tile)
+                            .children(self.welcome_driver_button(target, t, cx))
                     }),
             )
     }

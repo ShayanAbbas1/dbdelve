@@ -1649,6 +1649,7 @@ mod tests {
 
     /// The picker's own blocking read, off the window, against a server whose
     /// `system.databases` lists more than the tree draws.
+    #[cfg(feature = "native-clickhouse")]
     #[test]
     fn the_picker_lists_the_databases_the_clickhouse_tree_draws_not_the_servers_list() {
         use crate::db::Engine;

@@ -139,6 +139,7 @@ impl Workspace {
                                         scope,
                                         cx,
                                     ))
+                                    .children(self.driver_prompt(form.target(), None, t, cx))
                                     .child(self.render_form_sections(t, window, cx)),
                             )
                             .child(self.render_form_footer(compact, t, cx)),
@@ -1549,6 +1550,8 @@ impl Workspace {
             form.error.as_ref(),
             form.test.as_ref(),
         );
+        let missing = self.missing_driver(form.target()).is_some();
+        let can_commit = !missing || form.editing.is_some();
         let commit = if form.editing.is_some() {
             "Save"
         } else {
@@ -1565,6 +1568,7 @@ impl Workspace {
                     .tooltip("Test these details without saving the connection")
                     .border_1()
                     .border_color(t.border)
+                    .disabled(missing)
                     .on_click(cx.listener(Self::test_connection)),
             )
             .child(div().flex_1())
@@ -1574,7 +1578,7 @@ impl Workspace {
                     .on_click(cx.listener(|workspace, _, _, cx| workspace.close_form(cx))),
             )
             .child(
-                ui::accent_button("connect", commit, Control::Standard, t, cx)
+                ui::accent_button("connect", commit, can_commit, Control::Standard, t, cx)
                     .accessibility_label(commit)
                     .children(
                         ui::chord_for("submit_connection", &self.settings.custom_keybindings)
@@ -2668,18 +2672,12 @@ impl Workspace {
 
     /// Closes the form without saving, from its ×, Cancel or Escape.
     pub(crate) fn close_form(&mut self, cx: &mut Context<Self>) {
-        if let Some(list) = self
+        if !self
             .form
             .take()
             .and_then(|form| form.return_palette)
-            .filter(|list| list.read(cx).can_resume(self))
+            .is_some_and(|list| self.resume_palette(list, cx))
         {
-            // A catalog may have finished loading while the search was suspended.
-            if let Some(profile) = self.profile() {
-                list.update(cx, |palette, cx| palette.catalog_changed(profile, cx));
-            }
-            self.palette = Some(list);
-        } else {
             self.refocus_front();
         }
         cx.notify();
@@ -7260,8 +7258,9 @@ fn shortcut_menu(
         submenu.item(
             PopupMenuItem::new("New Folder…").on_click(move |_, window, cx| {
                 _ = submenu_workspace.update(cx, |workspace, cx| {
-                    workspace.make_front(&submenu_profile, cx);
-                    workspace.new_folder(Some(submenu_member.clone()), window, cx)
+                    if workspace.make_front(&submenu_profile, cx) {
+                        workspace.new_folder(Some(submenu_member.clone()), window, cx)
+                    }
                 });
             }),
         )
@@ -7451,8 +7450,9 @@ fn on_profile(
     act: impl FnOnce(&mut Workspace, &mut Context<Workspace>),
 ) {
     _ = workspace.update(cx, |workspace, cx| {
-        workspace.make_front(profile, cx);
-        act(workspace, cx)
+        if workspace.make_front(profile, cx) {
+            act(workspace, cx)
+        }
     });
 }
 
