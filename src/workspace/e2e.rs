@@ -2628,6 +2628,15 @@ fn clearing_a_palette_search_keeps_the_field_ready_for_typing(cx: &mut TestAppCo
         cx.simulate_input("zzzzzzzz");
         settle(cx);
         assert_palette_matches(&workspace, cx, &[]);
+        for key in ["up", "down", "enter"] {
+            cx.simulate_keystrokes(key);
+            settle(cx);
+            workspace.read_with(cx, |workspace, cx| {
+                let palette = workspace.palette.as_ref().expect("the palette stays open");
+                assert_eq!(palette.read(cx).selected_row(), None, "after {key}");
+            });
+        }
+        assert_palette_matches(&workspace, cx, &[]);
 
         click_selector(cx, "palette-clear");
         assert!(cx.debug_bounds("palette-clear").is_none());

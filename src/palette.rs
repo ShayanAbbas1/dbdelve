@@ -1857,6 +1857,11 @@ impl Palette {
     }
 
     #[cfg(test)]
+    pub fn selected_row(&self) -> Option<usize> {
+        self.selected
+    }
+
+    #[cfg(test)]
     pub fn matched_labels(&self) -> Vec<&str> {
         self.rows
             .iter()
