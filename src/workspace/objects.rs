@@ -1770,9 +1770,16 @@ impl Workspace {
                         return;
                     };
                     let mut waited = false;
+                    // The grid of a structure not known until now: nothing it
+                    // shows was fitted to what this one marks.
+                    let mut unmarked = None;
                     match &mut tab.body {
-                        ObjectBody::Relation { structure, .. } => {
+                        ObjectBody::Relation {
+                            structure, results, ..
+                        } => {
                             waited = matches!(structure, StructureState::Loading);
+                            unmarked = (!matches!(structure, StructureState::Loaded(_)))
+                                .then(|| results.clone());
                             *structure = loaded(result);
                         }
                         ObjectBody::Structure {
@@ -1790,8 +1797,14 @@ impl Workspace {
                     }
                     let pages_by_key = profile.config.engine().pages_by_key();
                     cx.notify();
-                    // Both act on the profile in front, whose tab ids count
-                    // from zero like every other's: after a switch they would
+                    // The rows and the structure are two requests and either can
+                    // land last, so both sides mark.
+                    workspace.mark_columns(&profile_id, generation, id, cx);
+                    if let Some(results) = unmarked {
+                        results.update(cx, |table, _| table.delegate_mut().refit_enums());
+                    }
+                    // The rest acts on the profile in front, whose tab ids count
+                    // from zero like every other's: after a switch it would
                     // reach another connection's tab of the same id. The page
                     // held back is still `Idle`, which a visit to the tab runs.
                     let in_front = workspace.profile().is_some_and(|profile| {
@@ -1800,9 +1813,6 @@ impl Workspace {
                     if !in_front {
                         return;
                     }
-                    // The rows and the structure are two requests and either can
-                    // land last, so both sides mark.
-                    workspace.mark_columns(id, cx);
                     // The page `requery_relation` held back for this key.
                     if waited && pages_by_key && !workspace.has_unapplied_edits(Tab::Object(id), cx)
                     {
@@ -1893,12 +1903,20 @@ impl Workspace {
     ///
     /// Called from both the structure's arrival and the rows', because they are
     /// two requests and either can land last. A completed run replaces the whole
-    /// delegate, so the marks are not meant to survive a re-query.
-    pub(crate) fn mark_columns(&mut self, id: u64, cx: &mut Context<Self>) {
-        let engine = self.engine();
-        let Some(profile) = self.profile() else {
+    /// delegate, so the marks are not meant to survive a re-query. Either can
+    /// also land with another connection in front, so the tab is looked up on
+    /// the one that asked: nothing marks it on the way back.
+    pub(crate) fn mark_columns(
+        &mut self,
+        profile_id: &str,
+        generation: u64,
+        id: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(profile) = self.issued_to(profile_id, generation) else {
             return;
         };
+        let engine = profile.config.engine();
         let Some(tab) = profile.session.objects.iter().find(|tab| tab.id == id) else {
             return;
         };
@@ -1908,7 +1926,7 @@ impl Workspace {
         else {
             return;
         };
-        let takes_imports = tab.takes_imports(self.target());
+        let takes_imports = tab.takes_imports(profile.config.target());
         results.update(cx, |table, _| {
             table.delegate_mut().mark_takes_imports(takes_imports)
         });
@@ -1945,6 +1963,7 @@ impl Workspace {
             grid.mark_columns(&not_nullable, &has_default);
             grid.mark_generated(&generated);
             grid.mark_choices(&choices);
+            grid.mark_enums(&structure.columns);
             cx.notify();
         });
     }

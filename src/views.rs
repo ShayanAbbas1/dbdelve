@@ -3907,9 +3907,16 @@ fn render_row_inspector(
                                             .gap(px(layout::SPACE_XS))
                                             .children(field.data_type.map(|data_type| {
                                                 div()
+                                                    .id(("field-type", ix))
                                                     .text_size(px(layout::chrome(layout::TEXT_XS)))
                                                     .text_color(t.text_faint)
                                                     .child(data_type)
+                                                    .when_some(field.choices, |label, choices| {
+                                                        label.tooltip(move |window, cx| {
+                                                            Tooltip::new(choices.clone())
+                                                                .build(window, cx)
+                                                        })
+                                                    })
                                             }))
                                             .children(copy),
                                     ),

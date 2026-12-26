@@ -30,7 +30,7 @@ use crate::{
         color::{Rgba, Srgb},
         fonts, layout, theme,
     },
-    ui::{Control, Tone, icon_button},
+    ui::{Control, Tone, choices_text, icon_button},
 };
 
 pub use crate::export::COPIED_ROWS_TEXT_LIMIT;
@@ -551,6 +551,10 @@ pub struct ResultGrid {
     /// for (`Engine::generates`), by index into `columns`, marked where the
     /// structure arrives. An added row takes no value in them.
     generated: Vec<usize>,
+    /// The enum columns, marked where the structure arrives, and `None` until
+    /// it does. For showing only: `result.columns` keeps the type the driver
+    /// gave, which filtering, editing and export read.
+    enums: Option<Vec<(usize, EnumColumn)>>,
     /// The hover group each key column's cells share, one per key column and
     /// built where the keys are marked. `render_td` runs for every visible cell
     /// every frame, and a group named there would be a `format!` per cell per
@@ -814,6 +818,7 @@ impl ResultGrid {
             added: self.added.clone(),
             marked: self.marked.clone(),
             primary_key: self.primary_key.clone(),
+            enums: self.enums.clone(),
             engine: self.engine,
             binary_forms: self.binary_forms.clone(),
             ..Self::empty()
@@ -885,6 +890,7 @@ impl ResultGrid {
             added: Vec::new(),
             marked: std::collections::BTreeSet::new(),
             generated: Vec::new(),
+            enums: None,
             follow_groups: Vec::new(),
             reference_menus: Vec::new(),
             primary_key: Vec::new(),
@@ -1288,10 +1294,7 @@ impl ResultGrid {
             false => 0.,
         };
         let data_type = self
-            .result
-            .columns
-            .get(col)
-            .and_then(|column| column.data_type.as_deref())
+            .type_label(col)
             .filter(|_| self.show_types)
             .map_or(0., |data_type| {
                 layout::SPACE_XS + self.data_type_width(&data_type.to_uppercase())
@@ -2224,6 +2227,67 @@ impl ResultGrid {
         )
     }
 
+    /// Record which columns are enums and what they hold, by name for the
+    /// reason [`ResultGrid::mark_foreign_keys`] is.
+    pub fn mark_enums(&mut self, columns: &[db::ColumnDefinition]) {
+        let enums = self
+            .result
+            .columns
+            .iter()
+            .enumerate()
+            .filter_map(|(col, column)| {
+                let defined = columns
+                    .iter()
+                    .find(|defined| defined.name == column.name && !defined.choices.is_empty())?;
+                let shown = EnumColumn {
+                    label: defined.enum_label(),
+                    choices: choices_text(&defined.choices),
+                };
+                Some((col, shown))
+            })
+            .collect();
+        self.enums = Some(enums);
+        self.refit();
+    }
+
+    /// Whether the structure has marked this grid, and so whether its widths
+    /// were fitted to an enum column's label.
+    pub(crate) fn enums_marked(&self) -> bool {
+        self.enums.is_some()
+    }
+
+    /// A width from before the structure was known was fitted to the type the
+    /// driver spells out, values and all, and as a floor it would keep that
+    /// room under the label. Called where the structure first arrives, and
+    /// where a run lands that began over a grid it had not marked. Nowhere
+    /// else: a grid marked from its start carries widths fitted to the label,
+    /// which a rerun must not narrow.
+    pub(crate) fn refit_enums(&mut self) {
+        for (col, shown) in self.enums.iter().flatten() {
+            if shown.label.is_some()
+                && let Sizing::Fitted { floor } = &mut self.sizing[*col]
+            {
+                *floor = 0.;
+            }
+        }
+        self.refit();
+    }
+
+    fn enum_column(&self, col: usize) -> Option<&EnumColumn> {
+        self.enums
+            .iter()
+            .flatten()
+            .find(|(column, _)| *column == col)
+            .map(|(_, shown)| shown)
+    }
+
+    /// The type to show for a column, never one to act on: see `enums`.
+    pub(crate) fn type_label(&self, col: usize) -> Option<&str> {
+        self.enum_column(col)
+            .and_then(|shown| shown.label)
+            .or_else(|| self.column_type(col))
+    }
+
     fn columns_named(&self, names: &[String]) -> Vec<usize> {
         self.result
             .columns
@@ -2460,7 +2524,11 @@ impl ResultGrid {
                         .get(row_ix)
                         .and_then(|types| types.get(col_ix))
                         .map(|alias| SharedString::new_static(alias))
-                        .or_else(|| column.data_type.clone().map(SharedString::from)),
+                        .or_else(|| {
+                            self.type_label(col_ix)
+                                .map(|label| label.to_string().into())
+                        }),
+                    choices: self.enum_column(col_ix).map(|shown| shown.choices.clone()),
                     // Staging anything on an absent field writes it.
                     missing: edit.is_none() && self.missing(row_ix, col_ix),
                     // Reformatted before it is clipped, never after: a document cut
@@ -4878,12 +4946,22 @@ impl ResultGrid {
     }
 }
 
+/// What an enum column shows of its type.
+#[derive(Clone)]
+struct EnumColumn {
+    /// In place of the result's own type; `None` keeps that one.
+    label: Option<&'static str>,
+    choices: SharedString,
+}
+
 /// One column of one row, for the inspector panel.
 pub struct Field {
     pub name: SharedString,
     /// The server's own name for the column's type, when dbdelve could learn it
-    /// without running the statement twice.
+    /// without running the statement twice, or an enum column's label.
     pub data_type: Option<SharedString>,
+    /// An enum column's values, for the type's tooltip.
+    pub choices: Option<SharedString>,
     pub value: Option<SharedString>,
     /// `value` is a JSON object or array, reformatted, so it can be highlighted.
     pub json: bool,
@@ -5936,6 +6014,7 @@ impl ResultGrid {
             .position(|(column, _)| *column == col_ix)
             .map(|position| (position, self.sort[position].1));
         let numeric = self.is_numeric_column(col_ix);
+        let choices = self.enum_column(col_ix).map(|shown| shown.choices.clone());
 
         let base = div()
             .id(("column-header", col_ix))
@@ -5966,6 +6045,11 @@ impl ResultGrid {
             .text_color(text)
             .when(self.selected_cols.contains(&col_ix), |header| {
                 header.bg(selection)
+            })
+            // On the whole header, since the type can be hidden, or squeezed
+            // out by the name.
+            .when_some(choices, |header, choices| {
+                header.tooltip(move |window, cx| Tooltip::new(choices.clone()).build(window, cx))
             });
 
         base.children(self.key_icon(col_ix, ConnectionColor::Yellow.swatch()))
@@ -5977,10 +6061,7 @@ impl ResultGrid {
                     .child(self.columns[col_ix].name.clone()),
             )
             .children(
-                self.result
-                    .columns
-                    .get(col_ix)
-                    .and_then(|column| column.data_type.clone())
+                self.type_label(col_ix)
                     .filter(|_| self.show_types)
                     .map(|data_type| {
                         let label = data_type.to_uppercase();
@@ -10213,6 +10294,37 @@ mod tests {
         assert_eq!(grid.widest[3], NULL_LABEL.len());
         // Narrow, but still something to grab.
         assert_eq!(grid.columns[3].width, px(MIN_COLUMN_WIDTH));
+    }
+
+    #[test]
+    fn an_enum_columns_header_is_fitted_to_its_label() {
+        let spelled = "Enum8('sad' = 1, 'ok' = 2)";
+        let mut grid = measured(vec![typed("mood", spelled)], Vec::new());
+        assert_eq!(grid.columns[0].width, px(25. + 40. + 4. + 260. + 16.));
+        let mood = || db::ColumnDefinition {
+            name: "mood".into(),
+            data_type: spelled.into(),
+            nullable: false,
+            default: None,
+            comment: None,
+            choices: vec!["sad".into(), "ok".into()],
+        };
+        grid.mark_enums(&[mood()]);
+        let labelled = px(25. + 40. + 4. + 40. + 16.);
+        assert_eq!(grid.columns[0].width, labelled);
+
+        // Rows that landed before the structure carry the spelled-out width.
+        let (names, widths) = measured(vec![typed("mood", spelled)], Vec::new()).layout();
+        let mut landed =
+            measured(vec![typed("mood", spelled)], Vec::new()).with_layout(&names, &widths);
+        assert!(!landed.enums_marked());
+        landed.mark_enums(&[mood()]);
+        assert!(landed.enums_marked());
+        assert_ne!(landed.columns[0].width, labelled);
+        landed.refit_enums();
+        assert_eq!(landed.columns[0].width, labelled);
+        // The same tab in an unfocused pane.
+        assert_eq!(landed.preview().type_label(0), Some("enum"));
     }
 
     #[test]
