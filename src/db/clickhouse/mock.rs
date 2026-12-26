@@ -17,7 +17,62 @@ use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::db::{ServerConfig, SslMode};
+use super::{Connection, VALIDATION_SQL};
+use crate::db::{DbError, ServerConfig, SslMode};
+
+pub(super) const FACTS_COLUMNS: [(&str, &str); 4] = [
+    ("version", "String"),
+    ("name", "String"),
+    ("value", "String"),
+    ("readonly", "UInt8"),
+];
+
+/// `system.settings` as the connect reads it: name, value (in TSV's
+/// spelling) and whether this user may not change it.
+pub(super) fn settings(rows: &[[&str; 3]]) -> Response {
+    let rows: Vec<Vec<&str>> = rows
+        .iter()
+        .map(|[name, value, readonly]| vec!["26.8.1.1", name, value, readonly])
+        .collect();
+    let rows: Vec<&[&str]> = rows.iter().map(Vec::as_slice).collect();
+    Response::rows(&FACTS_COLUMNS, &rows)
+}
+
+/// A user who may change everything, with the server's defaults.
+pub(super) fn writer() -> Response {
+    settings(&[
+        ["readonly", "0", "0"],
+        ["max_execution_time", "0", "0"],
+        ["format_tsv_null_representation", "\\\\N", "0"],
+        ["enable_http_compression", "0", "0"],
+    ])
+}
+
+pub(super) fn profile(mock: &Mock) -> ServerConfig {
+    ServerConfig {
+        user: "me@example.com".into(),
+        database: "dbdelve_dev".into(),
+        ..mock.server()
+    }
+}
+
+pub(super) fn open_with(
+    mock: &Mock,
+    facts: Response,
+    server: &ServerConfig,
+) -> Result<Connection, DbError> {
+    mock.on_statement("system.settings", [facts]);
+    mock.on_statement(
+        VALIDATION_SQL,
+        [Response::rows(&[("1", "UInt8")], &[&["1"]])],
+    );
+    mock.on_statement("USE `", [Response::empty()]);
+    Connection::open(server)
+}
+
+pub(super) fn open(mock: &Mock) -> Connection {
+    open_with(mock, writer(), &profile(mock)).unwrap()
+}
 
 /// What the mock says it is, in the version suffix of its errors.
 const VERSION: &str = "26.8.1.1";
@@ -343,7 +398,7 @@ impl Mock {
     /// for a test above `src/db/` that drives code asking a
     /// `crate::db::Connection`, so no driver type is named there.
     pub fn connection(&self) -> crate::db::Connection {
-        crate::db::Connection::ClickHouse(super::tests::open(self))
+        crate::db::Connection::ClickHouse(open(self))
     }
 
     /// A profile pointed at this mock.
@@ -849,7 +904,7 @@ fn end_killed(
     }
 }
 
-#[cfg(test)]
+#[cfg(feature = "native-clickhouse")]
 mod tests {
     use super::*;
     use crate::db::clickhouse::http::{Bounds, Scheme, agent};

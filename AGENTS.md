@@ -117,6 +117,9 @@ require it, stop and raise it instead.
    One arm, `Connection::External`, drives an out-of-process plugin over its
    stdin and stdout (`docs/agents/plugins.md`), and its SQL is spelled by a
    built-in `EngineSpec`, the dialect the profile speaks, never by the plugin.
+   The first-party drivers in release packages retain their native enum arms
+   and capabilities. Seven can run in signed child processes. Their private
+   transport is documented in `docs/agents/native-drivers.md`.
    A UI that knows which engine it is talking to grows an engine-shaped special
    case in every view, and those are the special cases nobody ever removes. An
    enum rather than a trait for the same reason in miniature: an arm per engine

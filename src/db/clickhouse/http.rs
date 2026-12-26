@@ -23,9 +23,8 @@ use crate::db::tunnel::Tunnel;
 use crate::db::{DbError, ServerConfig, plain_error};
 use crate::tls::{self, SslMode};
 
-/// The HTTP interface's plaintext port and its TLS one.
-const PLAIN_PORT: u16 = super::DEFAULT_PORT;
-const TLS_PORT: u16 = 8443;
+#[cfg(test)]
+use super::port;
 
 /// Cloud services wake on their first query.
 const CONNECT_WITHIN: Duration = Duration::from_secs(30);
@@ -42,15 +41,6 @@ const SLACK: Duration = match cfg!(test) {
     true => Duration::from_millis(500),
     false => Duration::from_secs(30),
 };
-
-/// The HTTP interface's own split: 8123 in the clear, 8443 under TLS. Prefer
-/// is the first, as the server answers the plain port to it first.
-pub fn port(server: &ServerConfig) -> u16 {
-    server.port.unwrap_or(match server.sslmode {
-        SslMode::Disable | SslMode::Prefer => PLAIN_PORT,
-        SslMode::Require | SslMode::VerifyCa | SslMode::VerifyFull => TLS_PORT,
-    })
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scheme {

@@ -1,7 +1,7 @@
 //! One set of scenarios every engine's live tests run unchanged, against the
 //! small `conformance` fixture each dev database is seeded with.
 //!
-//! An engine's `tests` module builds a [`Subject`] (an open connection plus
+//! Each engine builds a [`Subject`] (an open connection plus
 //! the per-engine data a scenario cannot derive) and lists the scenarios it
 //! takes in [`suite!`]. Engines are asked only through `Engine` and
 //! `db::Connection`, so a scenario that fails is a finding about the engine,
@@ -27,6 +27,23 @@ use crate::explorer;
 use crate::filter::{self, Operator};
 use crate::result_grid::{BinaryForm, NewValue, PendingRow, ResultGrid};
 use crate::sql::{self, SortKey};
+
+// These fixtures must be available in both desktop builds. Keeping them out
+// of the feature-gated driver modules also keeps scenario selection identical.
+pub(super) mod clickhouse;
+pub(super) mod databricks;
+pub(super) mod mongo;
+pub(super) mod oracle;
+pub(super) mod redis;
+pub(super) mod snowflake;
+pub(super) mod turso;
+
+use super::driver_capabilities::{agent_and_recovery, browse_and_export};
+use clickhouse::guard_refuses_ambiguous_edits;
+use databricks::delta_grid_edits;
+use oracle::pending_writes_roll_back;
+use redis::redis_key_edits_round_trip;
+use snowflake::schema_selection_on_stateless_requests;
 
 pub(super) struct Subject {
     pub connection: Connection,
@@ -181,6 +198,59 @@ macro_rules! suite {
 }
 pub(super) use suite;
 
+// Every first-party download runs these through the same Connection API.
+// Engine-specific cases cover the transaction model and write dialect.
+macro_rules! driver_suite {
+    ($why:literal, $($scenario:ident),+ $(,)?) => {
+        crate::db::conformance::suite!(
+            live_conformance,
+            $why,
+            conformance_subject:
+            connects,
+            browse_and_export,
+            agent_and_recovery,
+            catalog_round_trip,
+            structure_round_trip,
+            cancel_stops_a_long_query,
+            $($scenario),+
+        );
+    };
+}
+use driver_suite;
+
+#[test]
+fn downloadable_drivers_cover_their_apply_models() {
+    // A new transactional target must join generated_draft_round_trip.
+    // An engine gaining verification needs its drift and write count tests.
+    for engine in [
+        Engine::ClickHouse,
+        Engine::Databricks,
+        Engine::Redis,
+        Engine::MongoDb,
+        Engine::Oracle,
+        Engine::Turso,
+        Engine::Snowflake,
+    ] {
+        let target = Target::built_in(engine);
+        assert!(!target.row_edits(), "{engine:?}");
+        assert_eq!(
+            target.verifies_applies(),
+            engine == Engine::MongoDb,
+            "{engine:?}"
+        );
+        assert_eq!(
+            target.ordered_edits(),
+            engine == Engine::MongoDb,
+            "{engine:?}"
+        );
+        assert_eq!(
+            target.edits_relations(),
+            !matches!(engine, Engine::Snowflake | Engine::Turso | Engine::Oracle),
+            "{engine:?}"
+        );
+    }
+}
+
 impl Subject {
     fn run(&self, scenario: &str, sql: &str, fetch: Fetch) -> QueryResult {
         self.connection
@@ -285,7 +355,13 @@ pub(super) fn structure_round_trip(subject: &Subject) {
         .find(|column| column.name == subject.key)
         .unwrap_or_else(|| panic!("{at}: no key column"));
     assert!(!key.nullable, "{at}: the key column is nullable");
-    assert_eq!(structure.primary_key(), [subject.key], "{at}");
+    if subject.target.engine == Engine::Databricks {
+        // Unity Catalog keys describe relationships and cannot establish
+        // uniqueness. The edit target must still match the entire Delta row.
+        assert!(structure.primary_key().is_empty(), "{at}");
+    } else {
+        assert_eq!(structure.primary_key(), [subject.key], "{at}");
+    }
 }
 
 pub(super) fn types_render_as_expected(subject: &Subject) {
@@ -339,7 +415,13 @@ pub(super) fn cancel_stops_a_long_query(subject: &Subject) {
     let error = outcome.expect_err(&format!("{at}: the run should have been cancelled"));
     assert!(is_cancel(subject.target, &error), "{at}: {}", error.message);
     assert!(started.elapsed() < WITHIN, "{at}");
-    subject.read("cancel_stops_a_long_query");
+    // Oracle closes a session if the server did not acknowledge the break.
+    // A recovered connection must still read the same fixture.
+    if subject.target.engine == Engine::Oracle && subject.connection.lost_after_query(true, false) {
+        oracle::conformance_subject().read("cancel_stops_a_long_query");
+    } else {
+        subject.read("cancel_stops_a_long_query");
+    }
 }
 
 pub(super) fn row_limit_stops_an_eligible_read(subject: &Subject) {
@@ -1967,6 +2049,9 @@ pub(super) fn verified_draft_round_trip(subject: &Subject) {
     let engine = subject.target.engine;
     if !subject.target.verifies_applies() {
         return;
+    }
+    if subject.target.ordered_edits() {
+        return mongo::ordered_draft_round_trip(subject);
     }
     let (schema, relation, key) = (subject.schema, subject.relation, subject.key);
     let label = subject.columns[1];

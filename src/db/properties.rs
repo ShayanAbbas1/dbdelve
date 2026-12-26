@@ -35,7 +35,7 @@ const APPLICATION_NAME_CAP: usize = 63;
 /// What a profile's driver properties say, typed. Part of the connection: a
 /// change reconnects, and every session opened from it carries them as it
 /// carries the host.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Properties {
     pub application_name: Option<String>,
     /// Whole seconds, 1 to 600.

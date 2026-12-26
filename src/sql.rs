@@ -1692,6 +1692,7 @@ pub fn draft_deletes_match(
 /// is a conjunction of one-row terms. `None` for anything else, and for a count
 /// [`is_generated_select`] does not admit: a caller that gets no guard runs
 /// nothing.
+#[cfg(any(test, feature = "native-clickhouse"))]
 pub fn row_guard(engine: Engine, statement: &str) -> Option<String> {
     if engine.syntax() != Syntax::Sql {
         return None;

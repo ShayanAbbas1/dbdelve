@@ -27,7 +27,13 @@ mod clickhouse;
 #[cfg(test)]
 mod conformance;
 mod databricks;
+#[cfg(all(test, target_os = "linux"))]
+mod driver_benchmark;
+#[cfg(test)]
+mod driver_capabilities;
+#[cfg(feature = "desktop")]
 mod duckdb;
+mod duckdb_info;
 mod external;
 mod graph;
 use graph::{assemble_schema_graph, schema_literals};
@@ -46,6 +52,8 @@ mod postgres;
 mod properties;
 pub(crate) mod proxy;
 mod redis;
+#[cfg(remote_drivers)]
+pub(crate) mod remote;
 mod rewrites;
 pub mod roles;
 mod snowflake;
@@ -62,14 +70,15 @@ pub use ssm::{ConnectAttempt, ConnectGuard, SsmTunnel};
 pub(crate) use tunnel::ONE_WAY_IN;
 mod target;
 mod turso;
+#[cfg(feature = "desktop")]
 mod xlsx;
 
 pub use builtins::{Builtin, BuiltinKind};
-#[cfg(test)]
+#[cfg(all(test, feature = "native-clickhouse"))]
 pub(crate) use clickhouse::mock as clickhouse_mock;
-#[cfg(test)]
+#[cfg(all(test, feature = "native-databricks"))]
 pub(crate) use databricks::mock as databricks_mock;
-pub use duckdb::{IN_MEMORY as DUCKDB_IN_MEMORY, is_in_memory as duckdb_in_memory};
+pub use duckdb_info::{IN_MEMORY as DUCKDB_IN_MEMORY, is_in_memory as duckdb_in_memory};
 pub use external::ExternalConfig;
 #[cfg(test)]
 pub(crate) use external::echo;
@@ -81,7 +90,7 @@ pub use include::{Include, Shown, TableFilter};
 pub use password_command::{PasswordCommand, loggable_error};
 pub use plugin::Plugin;
 pub use properties::{Properties, Property};
-#[cfg(test)]
+#[cfg(all(test, feature = "native-snowflake"))]
 pub(crate) use snowflake::mock as snowflake_mock;
 #[cfg(test)]
 pub(crate) use sqlite::tests::COMMIT_ANSWER_LOST as SQLITE_COMMIT_ANSWER_LOST;
@@ -136,13 +145,16 @@ struct Cancelling {
     sending: Arc<Mutex<()>>,
     /// Requests out under this run that registered no handle, which a cancel
     /// cannot stop on the server and so must not report stopped.
+    #[cfg(any(test, feature = "native-mongodb"))]
     untracked: usize,
 }
 
 /// A request out under a run with no handle a cancel can reach:
 /// [`CancelToken::untracked`].
+#[cfg(any(test, feature = "native-mongodb"))]
 pub(super) struct Untracked(CancelToken);
 
+#[cfg(any(test, feature = "native-mongodb"))]
 impl Drop for Untracked {
     fn drop(&mut self) {
         if let Ok(mut running) = self.0.0.lock() {
@@ -184,6 +196,7 @@ impl CancelToken {
 
     /// Counts requests the engine sends with no handle a cancel can reach,
     /// for as long as the returned guard is held.
+    #[cfg(any(test, feature = "native-mongodb"))]
     pub(super) fn untracked(&self) -> Untracked {
         if let Ok(mut running) = self.0.lock() {
             running.untracked += 1;
@@ -192,6 +205,7 @@ impl CancelToken {
     }
 
     /// Whether a request with no handle is out under this run.
+    #[cfg(any(test, feature = "native-mongodb"))]
     pub(super) fn has_untracked(&self) -> bool {
         self.0.lock().is_ok_and(|running| running.untracked > 0)
     }
@@ -538,6 +552,30 @@ pub(crate) fn no_driver_refusal(engine: Engine) -> String {
 }
 
 impl Engine {
+    // The package ID survives a change in how the current build ships
+    // this engine. The updater needs it before replacing a linked driver.
+    fn native_package(self) -> Option<(&'static str, bool)> {
+        Some(match self {
+            Self::Turso => ("turso", cfg!(feature = "native-turso")),
+            Self::MongoDb => ("mongodb", cfg!(feature = "native-mongodb")),
+            Self::ClickHouse => ("clickhouse", cfg!(feature = "native-clickhouse")),
+            Self::Oracle => ("oracle", cfg!(feature = "native-oracle")),
+            Self::Databricks => ("databricks", cfg!(feature = "native-databricks")),
+            Self::Snowflake => ("snowflake", cfg!(feature = "native-snowflake")),
+            Self::Redis => ("redis", cfg!(feature = "native-redis")),
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn native_driver_id(self) -> Option<&'static str> {
+        self.native_package().map(|(id, _)| id)
+    }
+
+    pub fn driver_id(self) -> Option<&'static str> {
+        let (id, linked) = self.native_package()?;
+        (!linked).then_some(id)
+    }
+
     /// Everything that sets this engine apart, as data.
     pub fn spec(self) -> &'static EngineSpec {
         match self {
@@ -1651,7 +1689,7 @@ impl SshTunnel {
 }
 
 /// What an engine needs to reach a server. SQLite has none of it.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ServerConfig {
     pub host: String,
     pub port: Option<u16>,
@@ -2245,7 +2283,7 @@ impl ConnectionConfig {
                 path,
                 statement_timeout: 0,
             }),
-            Engine::DuckDb => duckdb::path_from_url(url).map(|path| Self::duckdb(path, 0)),
+            Engine::DuckDb => duckdb_info::path_from_url(url).map(|path| Self::duckdb(path, 0)),
             Engine::Databricks => Err(
                 "Enter the Databricks workspace host and warehouse ID in the connection form."
                     .into(),
@@ -2556,7 +2594,7 @@ impl ConnectionConfig {
     /// a DuckDB in memory does: closing the connection for being idle would
     /// throw away every table in it.
     pub fn lives_with_its_connection(&self) -> bool {
-        matches!(self, Self::DuckDb { path, .. } if duckdb::is_in_memory(path))
+        matches!(self, Self::DuckDb { path, .. } if duckdb_info::is_in_memory(path))
     }
 
     /// The database file the profile opens, as its driver reads what is
@@ -2565,7 +2603,7 @@ impl ConnectionConfig {
         match self {
             Self::Sqlite { path, .. } | Self::Turso { path, .. } => Some(path),
             // DuckDB trims what it opens; SQLite opens a name with spaces.
-            Self::DuckDb { path, .. } if !duckdb::is_in_memory(path) => Some(path.trim()),
+            Self::DuckDb { path, .. } if !duckdb_info::is_in_memory(path) => Some(path.trim()),
             _ => None,
         }
     }
@@ -2725,6 +2763,7 @@ pub enum Connection {
     Oracle(oracle::Connection),
     Sqlite(sqlite::Connection),
     Turso(turso::Connection),
+    #[cfg(feature = "desktop")]
     DuckDb(duckdb::Connection),
     Snowflake(snowflake::Connection),
     Databricks(databricks::Connection),
@@ -2766,12 +2805,18 @@ impl Connection {
                 path,
                 statement_timeout,
             } => turso::Connection::open(&path, statement_timeout).map(Self::Turso),
+            #[cfg(not(feature = "desktop"))]
+            ConnectionConfig::DuckDb { .. } => Err(plain_error(
+                "DuckDB requires the desktop application.".into(),
+            )),
+            #[cfg(feature = "desktop")]
             ConnectionConfig::DuckDb {
                 path,
                 statement_timeout,
                 database,
                 schema,
             } => duckdb::Connection::open(&path, statement_timeout).map(|connection| {
+                #[cfg(feature = "desktop")]
                 Self::DuckDb(
                     connection.opened_on(Some(database).filter(|name| !name.is_empty()), schema),
                 )
@@ -2823,12 +2868,18 @@ impl Connection {
                 path,
                 statement_timeout,
             } => turso::Connection::open_query_only(&path, statement_timeout).map(Self::Turso),
+            #[cfg(not(feature = "desktop"))]
+            ConnectionConfig::DuckDb { .. } => Err(plain_error(
+                "DuckDB requires the desktop application.".into(),
+            )),
+            #[cfg(feature = "desktop")]
             ConnectionConfig::DuckDb {
                 path,
                 statement_timeout,
                 database,
                 schema,
             } => duckdb::Connection::open_read_only(&path, statement_timeout).map(|connection| {
+                #[cfg(feature = "desktop")]
                 Self::DuckDb(
                     connection.opened_on(Some(database).filter(|name| !name.is_empty()), schema),
                 )
@@ -2917,6 +2968,7 @@ impl Connection {
             Self::Oracle(connection) => connection.query_with(sql, cancel, fetch),
             Self::Sqlite(connection) => connection.query(sql, fetch),
             Self::Turso(connection) => connection.query(sql, fetch),
+            #[cfg(feature = "desktop")]
             Self::DuckDb(connection) => connection.query(sql, fetch),
             Self::Snowflake(connection) => connection.query_with(sql, cancel, fetch),
             Self::Databricks(connection) => connection.query_with(sql, cancel, fetch),
@@ -2962,6 +3014,7 @@ impl Connection {
             match self {
                 Self::Postgres(connection) => connection.query_bound(schema, sql, fetch),
                 Self::MySql(connection) => connection.query_bound(sql, fetch),
+                #[cfg(feature = "desktop")]
                 Self::DuckDb(connection) => connection.query_bound(schema, sql, fetch),
                 Self::Redis(connection) => connection.query_bound(sql, fetch),
                 Self::Snowflake(connection) => connection.query_bound(schema, sql, cancel, fetch),
@@ -3032,7 +3085,18 @@ impl Connection {
                     },
                 )
             }),
-            Self::MySql(_) | Self::DuckDb(_) => self.query_bound(
+            #[cfg(feature = "desktop")]
+            Self::DuckDb(_) => self.query_bound(
+                schema,
+                sql,
+                cancel,
+                Fetch {
+                    feed,
+                    limit,
+                    ..Fetch::default()
+                },
+            ),
+            Self::MySql(_) => self.query_bound(
                 schema,
                 sql,
                 cancel,
@@ -3135,6 +3199,7 @@ impl Connection {
             };
             match self {
                 Self::Sqlite(connection) => connection.apply_verified(steps, &proceed),
+                #[cfg(feature = "desktop")]
                 Self::DuckDb(connection) => connection.apply_verified(steps, &proceed, bound),
                 Self::Postgres(connection) => connection.apply_verified(steps, &proceed),
                 Self::MySql(connection) => {
@@ -3187,6 +3252,7 @@ impl Connection {
             Self::Oracle(connection) => connection.alongside().map(Self::Oracle),
             Self::Sqlite(connection) => connection.alongside().map(Self::Sqlite),
             Self::Turso(connection) => connection.alongside().map(Self::Turso),
+            #[cfg(feature = "desktop")]
             Self::DuckDb(connection) => connection.alongside().map(Self::DuckDb),
             Self::Redis(connection) => connection.alongside().map(Self::Redis),
         };
@@ -3225,6 +3291,9 @@ impl Connection {
     pub fn apart(&self) -> Result<Self, DbError> {
         match self {
             Self::Databricks(_) | Self::Snowflake(_) | Self::MongoDb(_) => Ok(self.clone()),
+            #[cfg(not(feature = "native-clickhouse"))]
+            Self::ClickHouse(connection) => connection.apart().map(Self::ClickHouse),
+            #[cfg(feature = "native-clickhouse")]
             Self::ClickHouse(connection) => Ok(Self::ClickHouse(connection.apart())),
             Self::Postgres(connection) => connection.alongside().map(Self::Postgres),
             Self::MySql(connection) => connection.alongside().map(Self::MySql),
@@ -3232,6 +3301,7 @@ impl Connection {
             Self::Oracle(connection) => connection.alongside().map(Self::Oracle),
             Self::Sqlite(connection) => connection.alongside().map(Self::Sqlite),
             Self::Turso(connection) => connection.alongside().map(Self::Turso),
+            #[cfg(feature = "desktop")]
             Self::DuckDb(connection) => connection.alongside().map(Self::DuckDb),
             Self::Redis(connection) => connection.alongside().map(Self::Redis),
             Self::External(connection) => connection.apart().map(Self::External),
@@ -3296,10 +3366,17 @@ impl Connection {
             Self::Databricks(_) => Err(plain_error(
                 "A Databricks profile is bound to one catalog.".into(),
             )),
+            #[cfg(feature = "desktop")]
             Self::DuckDb(connection) => connection.on_database(database).map(Self::DuckDb),
             Self::MySql(connection) => connection.on_database(database).map(Self::MySql),
             Self::Redis(connection) => connection.on_database(database).map(Self::Redis),
+            #[cfg(not(feature = "native-snowflake"))]
+            Self::Snowflake(connection) => connection.on_database(database).map(Self::Snowflake),
+            #[cfg(feature = "native-snowflake")]
             Self::Snowflake(connection) => Ok(Self::Snowflake(connection.on_database(database))),
+            #[cfg(not(feature = "native-mongodb"))]
+            Self::MongoDb(connection) => connection.on_database(database).map(Self::MongoDb),
+            #[cfg(feature = "native-mongodb")]
             Self::MongoDb(connection) => Ok(Self::MongoDb(connection.on_database(database))),
             Self::Postgres(connection) => connection.on_database(database).map(Self::Postgres),
             Self::SqlServer(connection) => connection.on_database(database).map(Self::SqlServer),
@@ -3324,6 +3401,7 @@ impl Connection {
             Self::MySql(connection) => connection.with_startup(statements).map(Self::MySql),
             Self::SqlServer(connection) => connection.with_startup(statements).map(Self::SqlServer),
             Self::Turso(connection) => connection.with_startup(statements).map(Self::Turso),
+            #[cfg(feature = "desktop")]
             Self::DuckDb(connection) => connection.with_startup(statements).map(Self::DuckDb),
             other if statements.is_empty() => Ok(other),
             _ => Err(plain_error(
@@ -3417,12 +3495,21 @@ impl Connection {
                     ..Fetch::default()
                 },
             ),
+            #[cfg(feature = "desktop")]
+            Self::DuckDb(_) => self.query(
+                sql,
+                cancel,
+                Fetch {
+                    feed,
+                    limit,
+                    ..Fetch::default()
+                },
+            ),
             Self::Postgres(_)
             | Self::MySql(_)
             | Self::Oracle(_)
             | Self::Sqlite(_)
             | Self::Turso(_)
-            | Self::DuckDb(_)
             | Self::MongoDb(_) => self.query(
                 sql,
                 cancel,
@@ -3454,6 +3541,7 @@ impl Connection {
             Self::Oracle(connection) => connection.catalog(&CancelToken::default()),
             Self::Sqlite(connection) => connection.catalog(),
             Self::Turso(connection) => connection.catalog(),
+            #[cfg(feature = "desktop")]
             Self::DuckDb(connection) => connection.catalog(),
             Self::Snowflake(connection) => connection.catalog(),
             Self::Databricks(connection) => connection.catalog_cancellable(&CancelToken::default()),
@@ -3481,6 +3569,7 @@ impl Connection {
             Self::SqlServer(connection) => connection.catalog_cancellable(cancel),
             Self::Sqlite(connection) => connection.catalog(),
             Self::Turso(connection) => connection.catalog(),
+            #[cfg(feature = "desktop")]
             Self::DuckDb(connection) => connection.catalog(),
             Self::Snowflake(connection) => connection.catalog_cancellable(cancel),
             Self::Databricks(connection) => connection.catalog_cancellable(cancel),
@@ -3505,11 +3594,12 @@ impl Connection {
         }
         let catalog = match self {
             Self::MySql(connection) => connection.schema_relations_cancellable(schema, cancel),
+            #[cfg(feature = "desktop")]
+            Self::DuckDb(_) => Ok(Catalog::default()),
             Self::Postgres(_)
             | Self::SqlServer(_)
             | Self::Sqlite(_)
             | Self::Turso(_)
-            | Self::DuckDb(_)
             | Self::Databricks(_)
             | Self::Snowflake(_)
             | Self::ClickHouse(_)
@@ -3551,6 +3641,7 @@ impl Connection {
             ),
             Self::Sqlite(connection) => connection.routines(),
             Self::Turso(connection) => connection.routines(),
+            #[cfg(feature = "desktop")]
             Self::DuckDb(connection) => {
                 with_sequences(Engine::DuckDb, connection.routines(), || {
                     if cancel.is_asked() {
@@ -3588,10 +3679,11 @@ impl Connection {
                 connection.sizes_of_cancellable(&[schema.to_string()], cancel)
             }
             Self::MongoDb(connection) => connection.sizes_cancellable(cancel),
+            #[cfg(feature = "desktop")]
+            Self::DuckDb(_) => Ok(Sizes::new()),
             Self::SqlServer(_)
             | Self::Sqlite(_)
             | Self::Turso(_)
-            | Self::DuckDb(_)
             | Self::Databricks(_)
             | Self::Snowflake(_)
             | Self::ClickHouse(_)
@@ -3621,6 +3713,7 @@ impl Connection {
             }
             Self::Sqlite(connection) => connection.structure(schema, relation),
             Self::Turso(connection) => connection.structure(schema, relation),
+            #[cfg(feature = "desktop")]
             Self::DuckDb(connection) => connection.structure(schema, relation),
             Self::Databricks(connection) => {
                 connection.structure_cancellable(schema, relation, cancel)
@@ -3663,6 +3756,7 @@ impl Connection {
             Self::Oracle(connection) => connection.routines(&CancelToken::default()),
             Self::Sqlite(connection) => connection.routines(),
             Self::Turso(connection) => connection.routines(),
+            #[cfg(feature = "desktop")]
             Self::DuckDb(connection) => {
                 with_sequences(Engine::DuckDb, connection.routines(), || {
                     connection.sequences()
@@ -3698,11 +3792,12 @@ impl Connection {
             Self::Postgres(connection) => connection.sizes(),
             Self::MySql(connection) => connection.sizes(shown),
             Self::MongoDb(connection) => connection.sizes(),
+            #[cfg(feature = "desktop")]
+            Self::DuckDb(_) => Ok(Sizes::new()),
             Self::SqlServer(_)
             | Self::Oracle(_)
             | Self::Sqlite(_)
             | Self::Turso(_)
-            | Self::DuckDb(_)
             | Self::Databricks(_)
             | Self::Snowflake(_)
             | Self::ClickHouse(_)
@@ -3719,11 +3814,12 @@ impl Connection {
     pub fn schema_relations(&self, schema: &str, shown: &Shown) -> Result<Catalog, DbError> {
         let catalog = match self {
             Self::MySql(connection) => connection.schema_relations(schema),
+            #[cfg(feature = "desktop")]
+            Self::DuckDb(_) => Ok(Catalog::default()),
             Self::Postgres(_)
             | Self::SqlServer(_)
             | Self::Sqlite(_)
             | Self::Turso(_)
-            | Self::DuckDb(_)
             | Self::Databricks(_)
             | Self::Snowflake(_)
             | Self::ClickHouse(_)
@@ -3742,11 +3838,12 @@ impl Connection {
     pub fn sizes_of(&self, schemas: &[String]) -> Result<Sizes, DbError> {
         match self {
             Self::MySql(connection) => connection.sizes_of(schemas),
+            #[cfg(feature = "desktop")]
+            Self::DuckDb(_) => Ok(Sizes::new()),
             Self::Postgres(_)
             | Self::SqlServer(_)
             | Self::Sqlite(_)
             | Self::Turso(_)
-            | Self::DuckDb(_)
             | Self::Databricks(_)
             | Self::Snowflake(_)
             | Self::ClickHouse(_)
@@ -3780,6 +3877,7 @@ impl Connection {
             Self::SqlServer(connection) => connection.references(schema, relation),
             Self::Sqlite(connection) => connection.references(schema, relation),
             Self::Turso(connection) => connection.references(schema, relation),
+            #[cfg(feature = "desktop")]
             Self::DuckDb(connection) => connection.references(schema, relation),
             Self::External(connection) => connection.references(schema, relation),
             // Nothing declares one document's field a reference to another's.
@@ -3804,6 +3902,7 @@ impl Connection {
             Self::Redis(connection) => connection.databases(),
             Self::Snowflake(connection) => connection.databases(),
             Self::ClickHouse(connection) => connection.databases(),
+            #[cfg(feature = "desktop")]
             Self::DuckDb(connection) => connection.databases(),
             Self::Databricks(_) | Self::Sqlite(_) | Self::Turso(_) | Self::External(_) => {
                 Ok(Databases::default())
@@ -3829,11 +3928,12 @@ impl Connection {
         match self {
             Self::MySql(connection) => connection.catalog_databases(),
             Self::ClickHouse(connection) => connection.catalog_databases(),
+            #[cfg(feature = "desktop")]
+            Self::DuckDb(_) => self.databases(engine, &Shown::everything()),
             Self::Postgres(_)
             | Self::SqlServer(_)
             | Self::Sqlite(_)
             | Self::Turso(_)
-            | Self::DuckDb(_)
             | Self::Databricks(_)
             | Self::Snowflake(_)
             | Self::MongoDb(_)
@@ -3853,6 +3953,7 @@ impl Connection {
             Self::Postgres(connection) => connection.set_schema(schema),
             Self::Snowflake(connection) => connection.set_schema(schema),
             Self::Databricks(connection) => connection.set_schema(schema),
+            #[cfg(feature = "desktop")]
             Self::DuckDb(connection) => connection.set_schema(schema),
             _ => {}
         }
@@ -3863,6 +3964,9 @@ impl Connection {
     /// the database left behind goes with it. A no-op elsewhere, where a
     /// database is moved onto by connecting again.
     pub fn set_database(&self, database: Option<&str>) {
+        #[cfg(not(feature = "desktop"))]
+        let _ = database;
+        #[cfg(feature = "desktop")]
         if let Self::DuckDb(connection) = self {
             connection.set_database(database);
         }
@@ -3875,6 +3979,7 @@ impl Connection {
     pub fn apply_schema(&self) -> Result<(), DbError> {
         match self {
             Self::Postgres(connection) => connection.apply_schema(),
+            #[cfg(feature = "desktop")]
             Self::DuckDb(connection) => connection.apply_pick(),
             _ => Ok(()),
         }
@@ -3885,6 +3990,7 @@ impl Connection {
     pub fn current_schema(&self) -> Option<&str> {
         match self {
             Self::Postgres(connection) => connection.current_schema(),
+            #[cfg(feature = "desktop")]
             Self::DuckDb(connection) => Some(connection.current_schema()),
             Self::SqlServer(connection) => connection.current_schema(),
             _ => None,
@@ -3905,6 +4011,7 @@ impl Connection {
     /// where the profile's own config says.
     pub fn current_database(&self) -> Option<&str> {
         match self {
+            #[cfg(feature = "desktop")]
             Self::DuckDb(connection) => Some(connection.current_database()),
             _ => None,
         }
@@ -3926,6 +4033,7 @@ impl Connection {
     /// when it opened, because it is no longer there.
     pub fn unpicked(&self) -> Option<&Unpicked> {
         match self {
+            #[cfg(feature = "desktop")]
             Self::DuckDb(connection) => connection.unpicked(),
             _ => None,
         }
@@ -3948,6 +4056,7 @@ impl Connection {
             }
             Self::Sqlite(connection) => connection.structure(schema, relation),
             Self::Turso(connection) => connection.structure(schema, relation),
+            #[cfg(feature = "desktop")]
             Self::DuckDb(connection) => connection.structure(schema, relation),
             Self::Snowflake(connection) => connection.structure(schema, relation),
             Self::Databricks(connection) => {
@@ -4001,6 +4110,7 @@ impl Connection {
             Self::SqlServer(connection) => connection.schema_graph(schemas),
             Self::Sqlite(connection) => connection.schema_graph(schemas),
             Self::Turso(connection) => connection.schema_graph(schemas),
+            #[cfg(feature = "desktop")]
             Self::DuckDb(connection) => connection.schema_graph(schemas),
             Self::Snowflake(connection) => connection.schema_graph(schemas),
             Self::Oracle(connection) => connection.schema_graph(schemas, cancel),
@@ -4098,6 +4208,7 @@ impl Connection {
             }
             Self::Sqlite(connection) => connection.ddl(schema, relation),
             Self::Turso(connection) => connection.ddl(schema, relation),
+            #[cfg(feature = "desktop")]
             Self::DuckDb(connection) => connection.ddl(schema, relation),
             Self::Snowflake(connection) => connection.ddl(schema, relation, kind),
             Self::ClickHouse(connection) => connection.ddl(schema, relation, kind),
@@ -4129,6 +4240,7 @@ impl Connection {
             }
             Self::Sqlite(connection) => connection.references(schema, relation),
             Self::Turso(connection) => connection.references(schema, relation),
+            #[cfg(feature = "desktop")]
             Self::DuckDb(connection) => connection.references(schema, relation),
             Self::External(connection) => connection.references(schema, relation),
             Self::Snowflake(_)
@@ -4158,6 +4270,7 @@ impl Connection {
             Self::Redis(connection) => connection.databases(),
             Self::Snowflake(connection) => connection.databases_cancellable(cancel),
             Self::ClickHouse(connection) => connection.databases_cancellable(cancel),
+            #[cfg(feature = "desktop")]
             Self::DuckDb(connection) => connection.databases(),
             Self::Databricks(_) | Self::Sqlite(_) | Self::Turso(_) | Self::External(_) => {
                 Ok(Databases::default())
@@ -4186,6 +4299,7 @@ impl Connection {
             }
             Self::Sqlite(connection) => connection.ddl(schema, relation),
             Self::Turso(connection) => connection.ddl(schema, relation),
+            #[cfg(feature = "desktop")]
             Self::DuckDb(connection) => connection.ddl(schema, relation),
             Self::Snowflake(connection) => {
                 connection.ddl_cancellable(schema, relation, kind, cancel)
@@ -4211,6 +4325,7 @@ impl Connection {
             Self::Postgres(connection) => connection.sequence_ddl(schema, name),
             Self::MySql(connection) => connection.sequence_ddl(schema, name),
             Self::SqlServer(connection) => connection.sequence_ddl(schema, name),
+            #[cfg(feature = "desktop")]
             Self::DuckDb(connection) => connection.sequence_ddl(schema, name),
             Self::Snowflake(connection) => connection.sequence_ddl(schema, name),
             Self::Sqlite(_)
@@ -4328,6 +4443,7 @@ impl Connection {
             Self::Oracle(connection) => connection.cancel(cancel),
             Self::Sqlite(connection) => connection.cancel(),
             Self::Turso(connection) => connection.cancel(),
+            #[cfg(feature = "desktop")]
             Self::DuckDb(connection) => connection.cancel(),
             Self::Snowflake(connection) => connection.cancel(cancel),
             Self::Databricks(connection) => connection.cancel(cancel),
@@ -4361,15 +4477,19 @@ impl Connection {
             Self::MySql(connection) => connection.is_lost(),
             Self::Oracle(connection) => connection.is_lost(),
             Self::External(connection) => connection.is_lost(),
-            Self::SqlServer(_)
-            | Self::Sqlite(_)
-            | Self::Turso(_)
-            | Self::DuckDb(_)
-            | Self::Databricks(_)
-            | Self::Snowflake(_)
-            | Self::ClickHouse(_)
-            | Self::MongoDb(_)
-            | Self::Redis(_) => false,
+            #[cfg(not(feature = "native-databricks"))]
+            Self::Databricks(driver) => driver.is_lost(),
+            #[cfg(not(feature = "native-mongodb"))]
+            Self::MongoDb(driver) => driver.is_lost(),
+            #[cfg(not(feature = "native-redis"))]
+            Self::Redis(driver) => driver.is_lost(),
+            #[cfg(not(feature = "native-turso"))]
+            Self::Turso(driver) => driver.is_lost(),
+            #[cfg(not(feature = "native-snowflake"))]
+            Self::Snowflake(driver) => driver.is_lost(),
+            #[cfg(not(feature = "native-clickhouse"))]
+            Self::ClickHouse(driver) => driver.is_lost(),
+            _ => false,
         }
     }
 
@@ -4388,9 +4508,10 @@ impl Connection {
             Self::MySql(connection) => connection.ping(),
             Self::SqlServer(connection) => connection.ping(idle),
             Self::Redis(connection) => connection.ping(),
+            #[cfg(feature = "desktop")]
+            Self::DuckDb(_) => Ok(()),
             Self::Sqlite(_)
             | Self::Turso(_)
-            | Self::DuckDb(_)
             | Self::Databricks(_)
             | Self::Snowflake(_)
             | Self::ClickHouse(_)
@@ -4421,6 +4542,7 @@ impl Connection {
             Self::Oracle(_) => Engine::Oracle,
             Self::Sqlite(_) => Engine::Sqlite,
             Self::Turso(_) => Engine::Turso,
+            #[cfg(feature = "desktop")]
             Self::DuckDb(_) => Engine::DuckDb,
             Self::Snowflake(_) => Engine::Snowflake,
             Self::Databricks(_) => Engine::Databricks,
@@ -4491,7 +4613,7 @@ impl Connection {
 }
 
 /// One column of a result set.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Column {
     pub name: String,
     /// The server's own name for the column's type — `int4`, `jsonb`,
@@ -4576,6 +4698,21 @@ pub fn is_spatial_type(data_type: &str) -> bool {
 /// The cell type of a field its document does not have: no value at all,
 /// where a null is a value.
 pub const MISSING: &str = "missing";
+
+fn decode_cell_types<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Vec<Vec<&'static str>>, D::Error> {
+    Vec::<Vec<String>>::deserialize(d)?
+        .into_iter()
+        .map(|row| {
+            row.into_iter()
+                .map(|tag| {
+                    cell_type(&tag).ok_or_else(|| serde::de::Error::custom("unknown cell type"))
+                })
+                .collect()
+        })
+        .collect()
+}
 
 /// The tag [`QueryResult::cell_types`] holds for `name`, for a snapshot read
 /// back from disk; `None` for a name no engine gives.
@@ -4807,7 +4944,7 @@ pub enum RelationKind {
     Dictionary,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Relation {
     pub name: String,
     pub kind: RelationKind,
@@ -4828,13 +4965,13 @@ pub struct Relation {
     pub rows: Option<u64>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum RoutineKind {
     Function,
     Procedure,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Routine {
     pub name: String,
     pub kind: RoutineKind,
@@ -4844,7 +4981,7 @@ pub struct Routine {
     pub definition: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Schema {
     pub name: String,
     pub relations: Vec<Relation>,
@@ -4866,7 +5003,7 @@ pub struct Unpicked {
 }
 
 /// On-disk bytes and row estimates by schema, then relation name.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Databases {
     pub names: Vec<String>,
     /// The one this connection is in. MySQL can be in none.
@@ -4889,13 +5026,13 @@ pub type Sizes = std::collections::HashMap<String, std::collections::HashMap<Str
 
 /// What the engine's statistics say about one relation. Either half can be
 /// missing on its own: a never-analyzed table can still be measured.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Statistics {
     pub size: Option<u64>,
     pub rows: Option<u64>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Catalog {
     pub schemas: Vec<Schema>,
     /// The database this was read from, where a statement of the user's can
@@ -5128,7 +5265,7 @@ impl Catalog {
 /// One relation's definition. Loaded when the relation is opened rather than at
 /// connect: a database with thousands of relations would pay for every one of
 /// them to show the columns of the one that was clicked.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Structure {
     pub columns: Vec<ColumnDefinition>,
     pub indexes: Vec<Index>,
@@ -5180,7 +5317,7 @@ impl Structure {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ColumnDefinition {
     pub name: String,
     pub data_type: String,
@@ -5199,7 +5336,7 @@ pub struct ColumnDefinition {
 /// A constraint, as the name plus the server's own rendering of it. Postgres
 /// already prints one as readable DDL, so parsing it into fields would only
 /// lose information.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct NamedDefinition {
     pub name: String,
     pub definition: String,
@@ -5207,7 +5344,7 @@ pub struct NamedDefinition {
 
 /// An index as fields read from the catalog it was rendered from, beside the
 /// server's own rendering, which is what DDL is written from.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Index {
     pub name: String,
     pub kind: IndexKind,
@@ -5220,7 +5357,7 @@ pub struct Index {
     pub definition: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum IndexKind {
     Primary,
     Unique,
@@ -5242,7 +5379,7 @@ pub enum IndexKind {
 /// Engine-agnostic by rule, not by accident: hard rule 4. No oid, no attribute
 /// number, no `information_schema` row and no driver value reaches these four
 /// owned strings, and nothing here says which engine answered.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ForeignKey {
     pub column: String,
     pub referenced_schema: String,
@@ -5253,7 +5390,7 @@ pub struct ForeignKey {
 /// A foreign key seen from the relation it points at, every column of it:
 /// `columns` of `schema.table` hold values of this relation's
 /// `referenced_columns`, position by position.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct IncomingKey {
     pub schema: String,
     pub table: String,
@@ -5282,7 +5419,7 @@ impl IncomingKey {
 /// holds values of this relation's `referenced_column`. Single-column keys only,
 /// because a filter on one column of a composite key matches rows that do not
 /// reference the row it was asked from.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Reference {
     pub schema: String,
     pub table: String,
@@ -5293,7 +5430,7 @@ pub struct Reference {
 /// The most result grids shown for one submission, including its first set.
 pub(crate) const RESULT_GRID_LIMIT: usize = 16;
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct QueryResult {
     pub columns: Vec<Column>,
     pub rows: Vec<Row>,
@@ -5330,6 +5467,7 @@ pub struct QueryResult {
     /// server's `$type` names (`int`, `objectId`, …), and [`MISSING`] for a
     /// field the document does not have. Empty on every SQL engine, whose
     /// columns are typed whole ([`Column::data_type`]).
+    #[serde(deserialize_with = "decode_cell_types")]
     pub cell_types: Vec<Vec<&'static str>>,
     /// Where these rows can be written back to, when they can be at all.
     /// `None` is the answer for every result set dbdelve cannot address a single
@@ -5451,6 +5589,8 @@ pub struct Feed(Arc<Shared>);
 
 #[derive(Default)]
 struct Shared {
+    #[cfg(driver_worker)]
+    stream: Option<remote::Stream>,
     fed: Mutex<Fed>,
     /// Signalled whenever rows leave, for a push waiting under `bound`.
     room: Condvar,
@@ -5501,6 +5641,10 @@ impl Feed {
     }
 
     pub(crate) fn begin(&self, columns: Vec<Column>) {
+        #[cfg(driver_worker)]
+        if let Some(stream) = &self.0.stream {
+            return stream.begin(columns);
+        }
         let mut fed = self.lock();
         fed.set += 1;
         fed.columns = columns;
@@ -5510,6 +5654,10 @@ impl Feed {
     }
 
     pub(crate) fn push(&self, row: Row) {
+        #[cfg(driver_worker)]
+        if let Some(stream) = &self.0.stream {
+            return stream.push(row);
+        }
         let mut fed = self.lock();
         if let Some(bound) = self.0.bound {
             // The wait lets go of the lock, so a describe or a take is never
@@ -5521,6 +5669,27 @@ impl Feed {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
         fed.rows.push(row);
+    }
+
+    /// Keep the consumer's bound even when a worker delivers many rows
+    /// together. Take the lock once per batch or available slice of room.
+    #[cfg(remote_drivers)]
+    fn append_batch(&self, rows: Vec<Row>) {
+        let mut fed = self.lock();
+        let Some(bound) = self.0.bound else {
+            fed.rows.extend(rows);
+            return;
+        };
+        let mut rows = rows.into_iter();
+        while rows.len() != 0 {
+            fed = self
+                .0
+                .room
+                .wait_while(fed, |fed| fed.rows.len() >= bound)
+                .unwrap_or_else(PoisonError::into_inner);
+            let room = bound - fed.rows.len();
+            fed.rows.extend(rows.by_ref().take(room));
+        }
     }
 
     /// The rows since the last take, under the set's columns, typed once the
@@ -5560,6 +5729,10 @@ impl Feed {
     }
 
     pub(crate) fn fill(&self) {
+        #[cfg(driver_worker)]
+        if let Some(stream) = &self.0.stream {
+            return stream.fill();
+        }
         self.lock().filled = Some(std::time::Instant::now());
     }
 
@@ -5763,7 +5936,7 @@ pub enum ApartOutcome {
     Unknown(DbError),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DbError {
     pub message: String,
     /// Byte offset into the submitted statement, when the server reports one.
@@ -5825,7 +5998,7 @@ pub(super) fn assemble_sequences(result: QueryResult) -> Result<Catalog, DbError
 }
 
 /// What one statement of a verified apply writes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum StepKind {
     Insert,
     Update,
@@ -5846,7 +6019,7 @@ impl StepKind {
 /// One column of a row as it was fetched: the text the grid held, by the real
 /// column's name and not by position, copied by value when the review was
 /// written, since an in-memory sort can move rows while a review is open.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct FetchedCell {
     pub column: String,
     /// `None` for a NULL.
@@ -5861,7 +6034,7 @@ pub(crate) struct FetchedCell {
 
 /// One statement of a verified apply, with what proves the row it writes is
 /// still the row the user read.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct VerifiedStep {
     /// One statement [`crate::sql::generated_writes`] cut out of the gated
     /// text, without its bracket.
@@ -5883,7 +6056,7 @@ pub(crate) struct VerifiedStep {
 }
 
 /// Where a verified apply stopped.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum ApplyStage {
     Begin,
     Reread(usize),
@@ -5901,7 +6074,7 @@ pub(crate) enum ApplyStage {
 }
 
 /// How a row differs from the row as it was fetched.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum Drift {
     /// It is there, and a column differs or is missing.
     Changed,
@@ -5933,7 +6106,7 @@ pub(crate) enum Sending {
 }
 
 /// What a verified apply came to.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum ApplyOutcome {
     /// Every statement counted the one row it was written for, and the
     /// transaction committed. `affected` is the rows written, all together.
@@ -6913,6 +7086,13 @@ pub(super) fn in_a_transaction() -> DbError {
 const STOPPED_WAITING: &str = "Stopped after the statement timeout of";
 
 /// The error of a statement DBDelve's own timer stopped waiting for.
+#[cfg(any(
+    test,
+    feature = "native-mongodb",
+    feature = "native-redis",
+    feature = "native-oracle",
+    feature = "native-databricks"
+))]
 pub(super) fn stopped_waiting(seconds: u32) -> String {
     format!("{STOPPED_WAITING} {seconds} seconds.")
 }
@@ -7308,6 +7488,12 @@ pub(crate) fn every_shape() -> Vec<ConnectionConfig> {
 /// One pass over the template, not a replace per placeholder: a schema that is
 /// itself named `{relation}` would otherwise have the relation spliced into
 /// the quotes the schema was just given. Any other brace word is left as written.
+#[cfg(any(
+    test,
+    feature = "native-snowflake",
+    feature = "native-oracle",
+    feature = "native-databricks"
+))]
 pub(super) fn fill_placeholders(template: &str, schema: &str, relation: &str) -> String {
     let mut sql = String::with_capacity(template.len());
     let mut rest = template;

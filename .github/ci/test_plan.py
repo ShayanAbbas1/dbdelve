@@ -2,11 +2,14 @@ import subprocess
 import unittest
 from unittest.mock import patch
 
-from plan import APP, DESKTOP, FULL, HOST, LIVE, plan
+from plan import APP, DESKTOP, DRIVERS, EVERYTHING, FULL, HOST, LIVE, plan
 
 
 class Selection(unittest.TestCase):
-    def choose(self, *paths, versions=(b"", b""), **options):
+    def choose(self, *paths, **options):
+        return self.selection(*paths, **options).suites
+
+    def selection(self, *paths, versions=(b"", b""), **options):
         names = b"".join(path.encode() + b"\0" for path in paths)
         with patch("subprocess.check_output", side_effect=[b"base\n", names, *versions]):
             return plan(options.pop("event", "pull_request"), "base", **options)
@@ -79,10 +82,40 @@ class Selection(unittest.TestCase):
     def test_full_runs_and_missing_history(self):
         self.assertEqual(self.choose("src/map.rs", event="push"), FULL)
         self.assertEqual(self.choose("README.md", event="push"), set())
-        self.assertEqual(plan("workflow_dispatch", ""), FULL)
-        self.assertEqual(plan("pull_request", "base", force=True), FULL)
+        self.assertEqual(plan("workflow_dispatch", ""), EVERYTHING)
+        self.assertEqual(plan("pull_request", "base", force=True), EVERYTHING)
         self.assertEqual(self.choose(), FULL)
         with patch("subprocess.check_output", return_value=b"other"):
-            self.assertEqual(plan("pull_request", "base"), FULL)
+            self.assertEqual(plan("pull_request", "base"), EVERYTHING)
         with patch("subprocess.check_output", side_effect=subprocess.CalledProcessError(1, "git")):
-            self.assertEqual(plan("pull_request", "base"), FULL)
+            self.assertEqual(plan("pull_request", "base"), EVERYTHING)
+
+    def test_worker_selection(self):
+        self.assertEqual(self.selection("README.md").workers, set())
+        self.assertEqual(self.selection("src/views.rs").workers, set())
+        self.assertFalse(self.selection("src/views.rs").packaged)
+        self.assertTrue(self.selection("src/workspace/driver_manager.rs").packaged)
+        self.assertEqual(self.selection("src/workspace/driver_manager.rs").workers, set())
+        for driver in DRIVERS:
+            module = "mongo" if driver == "mongodb" else driver
+            for path in (f"src/db/{module}.rs", f"src/db/{module}/native.rs"):
+                plan = self.selection(path)
+                self.assertTrue(plan.packaged)
+                self.assertEqual(plan.suites, APP)
+                self.assertEqual(plan.workers, {driver})
+        self.assertEqual(self.selection("vendor/oracledb/src/oci.rs").workers, {"oracle"})
+        self.assertEqual(self.selection("src/db/remote/oracle_dispatch.rs",
+                                        "src/db/databricks.rs").workers, {"oracle", "databricks"})
+        mixed = self.selection("src/mql.rs", "src/redis_cmd.rs", versions=(b"",) * 4)
+        self.assertEqual(mixed.workers, {"mongodb", "redis"})
+        self.assertFalse(self.selection("src/db/postgres.rs").workers)
+        self.assertFalse(self.selection("src/db/builtins.rs").workers)
+        parity = self.selection("src/db/conformance/oracle.rs")
+        self.assertFalse(parity.workers)
+        self.assertTrue(parity.packaged)
+        for path in ("src/db/remote.rs", "src/db/remote/worker.rs", "Cargo.toml",
+                     ".github/workflows/drivers.yml", "build.rs", "src/sql.rs"):
+            self.assertEqual(self.selection(path).workers, DRIVERS)
+        self.assertEqual(self.selection("src/db/turso.rs", event="push").workers, {"turso"})
+        self.assertEqual(self.selection("src/db/turso.rs", force=True), EVERYTHING)
+        self.assertEqual(self.selection(), EVERYTHING)

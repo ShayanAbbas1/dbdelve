@@ -3,6 +3,7 @@
 import os
 import re
 import subprocess
+from typing import NamedTuple
 
 LIVE = {"linux", "live"}
 DESKTOP = {"linux", "macos", "windows"}
@@ -19,7 +20,8 @@ PORTABLE = {
 # Db2 uses the Generic dialect on the ODBC plugin. Changing a native driver
 # alone does not exercise it. Shared specs, gates and driver dispatch still do.
 NATIVE = {
-    "src/db/clickhouse.rs", "src/db/duckdb.rs", "src/db/mongo.rs", "src/db/mssql.rs",
+    "src/db/clickhouse.rs", "src/db/databricks.rs", "src/db/duckdb.rs", "src/db/mongo.rs",
+    "src/db/mssql.rs",
     "src/db/mysql.rs", "src/db/oracle.rs", "src/db/postgres.rs", "src/db/redis.rs",
     "src/db/snowflake.rs", "src/db/sqlite.rs", "src/db/turso.rs",
 }
@@ -30,6 +32,52 @@ PRESENTATION = {
 }
 
 
+# The package feature name is also the artifact ID. Keep these fixed strings
+# as the only values sent to cargo, regardless of the paths in a PR.
+DRIVERS = {"clickhouse", "databricks", "mongodb", "oracle", "redis", "snowflake", "turso"}
+MODULES = {"mongo" if driver == "mongodb" else driver: driver for driver in DRIVERS}
+
+
+class Plan(NamedTuple):
+    suites: set
+    workers: set
+    packaged: bool
+
+
+EVERYTHING = Plan(FULL, DRIVERS, True)
+
+
+def workers(path):
+    if path.startswith("vendor/oracledb/"):
+        return {"oracle"}
+    if path.startswith(("src/mql/", "src/db/aws/")) or path in {"src/mql.rs", "src/db/aws.rs"}:
+        return {"mongodb"}
+    if path.startswith("src/redis_cmd/") or path == "src/redis_cmd.rs":
+        return {"redis"}
+    for module, driver in MODULES.items():
+        if path == f"src/db/{module}.rs" or path.startswith(f"src/db/{module}/"):
+            return {driver}
+        if path in {f"src/db/remote/{module}_{kind}.rs" for kind in ("methods", "dispatch")}:
+            return {driver}
+    # Files exclusive to a bundled driver or test fixtures do not build
+    # worker dispatch code. Their own suites still run.
+    if path in NATIVE | PORTABLE or path.startswith((
+        "src/db/builtins/", "src/db/external/", "src/db/postgres/", "src/db/conformance/",
+    )) or path in {
+        "src/db/conformance.rs", "src/db/driver_benchmark.rs", "src/db/driver_capabilities.rs",
+        "src/db/mysql_roles.rs", "src/db/remote/release.rs", "src/db/xlsx.rs",
+    }:
+        return set()
+    if path.startswith(("src/db/", "src/sql/", ".cargo/", ".github/ci/")) or path in {
+        "src/sql.rs", "src/tls.rs", "src/main.rs", "src/drivers.rs",
+        "Cargo.toml", "Cargo.lock", "build.rs", "rust-toolchain.toml",
+        ".github/workflows/ci.yml", ".github/workflows/drivers.yml",
+        "dev/test-native-drivers.py", "dev/check-driver-parity.py", "dev/driver-benchmark.py",
+    }:
+        return DRIVERS
+    return set()
+
+
 def suites(path):
     if path.startswith(("docs/", "assets/screenshots/")) or (
         "/" not in path and path.endswith(".md")
@@ -38,7 +86,7 @@ def suites(path):
     # The Nix derivation is built outside this workflow.
     if path.startswith("nix/") or path in {"flake.nix", "flake.lock"}:
         return set()
-    if path == ".github/workflows/ci.yml" or path.startswith(".github/ci/"):
+    if path in {".github/workflows/ci.yml", ".github/workflows/drivers.yml"} or path.startswith(".github/ci/"):
         return FULL
     if path.startswith("dev/db2/"):
         return {"db2"}
@@ -89,9 +137,9 @@ def suites(path):
         "assets/icon/", "assets/themes/", "assets/welcome/", "src/theme/",
     )):
         return DESKTOP
-    if path in NATIVE or path.startswith((
-        "src/db/clickhouse/", "src/db/postgres/", "src/db/snowflake/",
-    )):
+    if path in NATIVE or path.startswith("src/db/postgres/") or any(
+        path.startswith(f"src/db/{module}/") for module in MODULES
+    ):
         return APP
     # The workspace includes live and OS-specific tests. Db2's bridge and
     # conformance subjects run below the workspace, without a window.
@@ -135,24 +183,36 @@ def portable(path, live):
 
 def plan(event, base, force=False, draft=False):
     if force or event not in {"pull_request", "push"} or not base:
-        return FULL
+        return EVERYTHING
     try:
         # Depth two includes both parents of a PR merge. A multi-commit
         # push, changed base or unexpected checkout gets full CI.
         parent = subprocess.check_output(["git", "rev-parse", "HEAD^1"]).decode().strip()
         if parent != base:
-            return FULL
+            return EVERYTHING
         names = subprocess.check_output(
             ["git", "diff", "--name-only", "--no-renames", "-z", "HEAD^1", "HEAD", "--"]
         )
         if not names:
-            return FULL
+            return EVERYTHING
         # NUL framing preserves spaces and newlines. With rename detection off,
         # moving code into a docs directory still tests its deletion.
         selected = set()
+        drivers = set()
+        packaged = False
         for name in names.rstrip(b"\0").split(b"\0"):
             path = os.fsdecode(name)
             jobs = suites(path)
+            drivers.update(workers(path))
+            if path.startswith(("src/db/conformance/", "src/palette/")) or path in {
+                "src/db/conformance.rs", "src/db/driver_benchmark.rs", "src/db/driver_capabilities.rs",
+                "src/db/remote/release.rs", "src/palette.rs", "src/connection_form.rs",
+                "src/settings_panel.rs", "src/session.rs", "src/store.rs", "src/update.rs",
+                "src/update/download.rs", "src/workspace/driver_manager.rs", "src/workspace/e2e.rs",
+                "src/workspace/forms.rs", "src/workspace/mod.rs", "src/workspace/profiles.rs",
+                "src/workspace/sidebar.rs", "src/workspace/welcome.rs",
+            }:
+                packaged = True
             if jobs is None:
                 jobs = HOST
                 draft = False
@@ -160,8 +220,6 @@ def plan(event, base, force=False, draft=False):
             # Keep its runner even when other paths add Linux to the plan.
             if jobs and "linux" not in jobs:
                 draft = False
-            if jobs and event == "push":
-                return FULL
             if path.endswith(".rs") and "linux" in jobs and "macos" not in jobs:
                 if not portable(path, "live" in jobs):
                     jobs = HOST
@@ -171,10 +229,14 @@ def plan(event, base, force=False, draft=False):
         # Vendor tests and infrastructure changes need their real runners.
         if draft and "linux" in selected and "vendor" not in selected:
             selected.difference_update({"macos", "windows", "db2"})
-        return selected
+        if event == "push" and selected:
+            # Keep main's platform caches warm. Only check workers affected
+            # by this merge, unless the diff was missing or explicitly forced.
+            selected = FULL
+        return Plan(selected, drivers, packaged or bool(drivers))
     except (OSError, subprocess.CalledProcessError):
         print("Missing base diff, running all suites.")
-        return FULL
+        return EVERYTHING
 
 
 if __name__ == "__main__":
@@ -184,10 +246,14 @@ if __name__ == "__main__":
         force=os.getenv("FORCE_FULL") == "true", draft=draft,
     )
     with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+        print("workers=" + " ".join(sorted(selected.workers)), file=output)
+        print(f"packaged={str(selected.packaged).lower()}", file=output)
         for suite in sorted(FULL):
-            print(f"{suite}={str(suite in selected).lower()}", file=output)
+            print(f"{suite}={str(suite in selected.suites).lower()}", file=output)
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
         print("### CI suites", file=summary)
-        print(", ".join(sorted(selected)) or "No Rust suites needed", file=summary)
+        print(", ".join(sorted(selected.suites)) or "No Rust suites needed", file=summary)
+        if selected.workers:
+            print("\nDriver workers: " + ", ".join(sorted(selected.workers)), file=summary)
         if draft:
             print("\nMarking this PR ready rechecks all affected suites.", file=summary)

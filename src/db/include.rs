@@ -30,7 +30,7 @@ pub const ENTRIES_CAP: usize = 500;
 /// `DatabaseHoldsObjects`). It is `None` where there is no database level
 /// (`Levels::Flat`) or where the catalog's schemas are the databases
 /// (`Levels::DatabaseIsSchema`): there `schema` is the database's name.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TableFilter {
     pub database: Option<String>,
     pub schema: String,
@@ -231,7 +231,7 @@ impl Include {
 
 /// The lists resolved for one target, owned so it moves into the closure that
 /// reads on a background thread.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Shown {
     /// The entries a database must match, or none for every database.
     databases: Option<Vec<String>>,

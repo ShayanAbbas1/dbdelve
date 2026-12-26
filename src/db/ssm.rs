@@ -61,6 +61,24 @@ impl SsmTunnel {
     }
 }
 
+/// The workspace owns the attempt's cancellation guard and cleanup
+/// subscription. Keep the tunnel there too, even for a remote driver.
+#[cfg(remote_drivers)]
+pub(super) fn forward(
+    server: &super::ServerConfig,
+    default_port: u16,
+) -> Result<Option<(Tunnel, SocketAddr)>, DbError> {
+    if server.ssm.is_none() {
+        return Ok(None);
+    }
+    let Some(super::tunnel::TunnelConfig::Ssm(config)) = super::tunnel::for_server(server)? else {
+        return Err(plain_error("Missing SSM configuration.".into()));
+    };
+    let tunnel = Tunnel::open(config, &server.host, server.port.unwrap_or(default_port))?;
+    let address = tunnel.dial()?;
+    Ok(Some((tunnel, address)))
+}
+
 pub(super) struct Tunnel(ssm_tunnel::Tunnel);
 impl Tunnel {
     pub fn open(config: &SsmTunnel, host: &str, port: u16) -> Result<Self, DbError> {

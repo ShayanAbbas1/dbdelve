@@ -359,6 +359,14 @@ also interrupts a database handshake after tunnel readiness if cancelled.
 Remote termination is best effort with its own three-second budget; local
 teardown never waits for AWS.
 
+For a Redis or ClickHouse worker, the app opens and keeps the SSM tunnel
+with that same attempt. Its loopback address crosses the private pipe beside
+the original server config. Only an SSM profile may use that address, and
+a missing forward fails the open. Each worker dial checks liveness with
+the app. ClickHouse still verifies the original server name. Redis checks
+the address it dials and therefore refuses `verify-full` through a forward
+before opening it, as it does locally.
+
 SSM cleanup reports a bounded one-time termination result through the runtime
 connection attempt when its tunnel is finally dropped. The workspace subscribes
 for each SSM connect and form test, independently of the form and profile

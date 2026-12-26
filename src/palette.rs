@@ -1382,6 +1382,7 @@ pub struct Palette {
     theme_opacity: HashMap<String, f32>,
     fallback_opacity: f32,
     _input_events: Subscription,
+    _driver_changes: Option<Subscription>,
 }
 
 impl EventEmitter<PaletteEvent> for Palette {}
@@ -1485,6 +1486,12 @@ impl Palette {
             input
         });
         let input_events = cx.subscribe_in(&input, window, Self::on_input_event);
+        // Driver progress and completion change the trailing action only.
+        // Keep the current filter, selection and scroll position intact.
+        let driver_changes = (mode == Mode::Engine)
+            .then(|| handle.upgrade())
+            .flatten()
+            .map(|workspace| cx.observe(&workspace, |_, _, cx| cx.notify()));
         let mut palette = Self {
             parent: None,
             visits: Vec::new(),
@@ -1533,6 +1540,7 @@ impl Palette {
             theme_opacity: workspace.settings.theme_opacity.clone(),
             fallback_opacity: workspace.settings.opacity,
             _input_events: input_events,
+            _driver_changes: driver_changes,
         };
         let typed = palette.input.read(cx).value();
         palette.name_row(&typed);
@@ -2104,6 +2112,21 @@ impl Palette {
             let state = &workspace.read(cx).profiles.get(profile)?.state;
             Some(status_dot(t, state))
         });
+        let install = match item.command {
+            Command::SetTarget(target) => self.workspace.upgrade().and_then(|workspace| {
+                let button = workspace.read(cx).picker_driver_button(target, t)?;
+                Some(
+                    button.on_click(cx.listener(move |palette, _: &ClickEvent, window, cx| {
+                        cx.stop_propagation();
+                        palette.input.focus_handle(cx).focus(window, cx);
+                        _ = palette.workspace.update(cx, |workspace, cx| {
+                            workspace.install_from_picker(target, cx);
+                        });
+                    })),
+                )
+            }),
+            _ => None,
+        };
         let mono = fonts(cx).family(FontSlot::Editor).clone();
         let row_height = layout::chrome(layout::PALETTE_ROW_HEIGHT);
         let tile = layout::chrome(layout::PALETTE_TILE_SIZE);
@@ -2234,6 +2257,7 @@ impl Palette {
                                 .child(item.hint.clone()),
                         )
                     })
+                    .children(install)
                     .children(item.keys.as_deref().map(|chord| keycaps(chord, t)))
                     .children(folded.map(|folded| {
                         icon(if folded {
@@ -3969,9 +3993,8 @@ fn engine_items(workspace: &Workspace) -> Vec<Item> {
 /// Where [`engine_items`] lists the form's current engine, for the palette to
 /// open on.
 pub(crate) fn active_engine_row(workspace: &Workspace) -> Option<usize> {
-    engine_items(workspace)
-        .iter()
-        .position(|item| item.hint.as_ref() == "current")
+    let current = workspace.form.as_ref()?.target();
+    crate::db::Target::tiles(&workspace.plugins).position(|target| target.is_tile_of(current))
 }
 
 fn k8s_empty_status<T>(
@@ -5916,6 +5939,7 @@ mod tests {
 
     fn update_in(state: update::State) -> update::Update {
         update::Update {
+            driver_list: None,
             release: update::Release {
                 version: "9.9.9".into(),
                 url: "https://example.test/v9.9.9".into(),

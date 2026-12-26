@@ -1927,6 +1927,39 @@ AppKit keeps one app per bundle and sends a running one the files.
 `launch::Opener` takes both and holds anything that comes before the window
 exists.
 
+## Optional native drivers
+
+An optional native driver keeps its original engine and profile format.
+`Target::driver_id` only names a download when this build needs it. A plugin
+speaking that dialect still uses its own executable. A missing native driver
+never puts a profile into the unavailable-profile fallback. It stays editable
+and idle, and `begin_connect` stops before reading secrets or opening tunnels.
+The connection form also gates Test and submitting a new connection while an
+installation is missing. Saving an existing profile remains possible.
+
+The in-app updater prepares installed drivers for the new app release.
+After an external upgrade the workspace checks the installed inventory
+against the running release at launch, even for drivers without saved
+profiles. Only working installations participate in this background pass.
+It never opens a connection. A missing or damaged installation is handled
+by saved-profile migration or explicit repair.
+
+On first launch with an extracted engine, capture only its previously
+saved native profiles before environment or file opens. The per-variant
+`driver-migrations.json` records the original profile IDs while setup is
+pending. It also records completed and deliberately removed engines.
+The profile lock protects that small read-modify-write. Downloads run in
+the background under a separate lock. A failed download can retry on the
+next launch for those same profiles. New profiles and imports do not
+become background download requests.
+
+The setup prompt groups missing drivers. Dismissing it is stored as
+`driver_setup_dismissed`. The active profile can still install its own
+driver. Only an explicit Install and connect or the original startup
+connection blocked on migration may resume after setup. Check the profile
+identity, generation and target again at completion. Installing in Settings
+or the connection form alone never starts a session.
+
 ## The connection form
 
 Pick the engine first, from the searchable picker the engine pill in the form's header opens; it decides which fields exist.

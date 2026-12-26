@@ -45,7 +45,7 @@ pub(super) static ALREADY_RUNNING: LazyLock<String> = LazyLock::new(|| {
 
 /// Only a test build takes its key from the environment, so a shipped one
 /// trusts nothing but the release key.
-pub(super) fn release_key() -> Option<PublicKey> {
+pub(crate) fn release_key() -> Option<PublicKey> {
     #[cfg(feature = "update-test-hooks")]
     if let Some(key) = std::env::var("DBDELVE_UPDATE_PUBLIC_KEY")
         .ok()
@@ -145,7 +145,7 @@ fn lock_name(folder: &Path) -> String {
     format!("dbdelve-update-{hash:016x}.lock")
 }
 
-pub(super) fn unique() -> String {
+pub(crate) fn unique() -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_nanos());
@@ -220,7 +220,7 @@ fn scratch_root() -> Result<PathBuf, String> {
 /// through, so what ran or was unpacked is what verified. Running it or
 /// reading it again still works: both only read.
 #[cfg(windows)]
-pub(super) fn hold(path: &Path) -> Result<File, String> {
+pub(crate) fn hold(path: &Path) -> Result<File, String> {
     use std::os::windows::fs::OpenOptionsExt as _;
 
     use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
@@ -238,7 +238,7 @@ impl Drop for Scratch {
     }
 }
 
-pub(super) fn agent() -> ureq::Agent {
+pub(crate) fn agent() -> ureq::Agent {
     // No global timeout: a slow line takes as long as it takes, and only a
     // stalled one is cut off.
     ureq::Agent::config_builder()
@@ -331,7 +331,7 @@ pub(super) fn verify(
 }
 
 /// [`verify`], reading what to check from `file`.
-pub(super) fn verify_contents(
+pub(crate) fn verify_contents(
     mut file: impl Read,
     signature: &str,
     key: &PublicKey,

@@ -179,6 +179,32 @@ an active window (`Window::draw` empties the paths of a `WindowFocusEvent`
 otherwise), and the test platform's window is not one until a test activates
 it.
 
+## Database drivers
+
+The download button beside a welcome tile opens the form and starts the
+install. In the engine picker, the download button starts installation in
+place and keeps the search field focused. The row itself, a welcome tile
+and a pasted URL only open or retarget the form. The form keeps its fields
+and offers Install in the fixed header. Settings > Drivers lists the native
+tiles, offers Install for each optional one and Manage once it is available.
+Manage offers Repair and Remove. Removal requires closing the driver's
+connections and leaves the saved profiles in place.
+
+The app's Update and restart action prepares installed drivers and any
+previously bundled drivers needed by saved connections. Driver versions
+follow the app release. There is no separate driver update preference or
+notification. After an external upgrade, a background check reconciles
+installed drivers even when the app update check is off. Saved-profile
+migration handles missing drivers separately.
+
+A job belongs to the workspace (`workspace/driver_manager.rs`). Closing a
+form leaves the job running, so reopening it or looking in Settings shows the
+same progress. Downloads run on the blocking pool. The percentage is sampled
+four times a second and requests a redraw only when changed. No spinner or
+filesystem polling is needed. A control that disappears on success hands off
+focus as soon as it starts work, so a later background completion never steals
+the keyboard from a different field.
+
 ## The Users and roles tab
 
 `users_view.rs` draws it and only asks: what a row or a button wants goes back as a `UsersEvent`, and `workspace/users.rs` does it through the review and `sql::is_generated_role_change`. The list has its own key context, `UsersList` (the list's focus handle, taken when the tab comes to the front and by a click on a row), so a form's field or a dialog keeps its arrows. `users_list_previous`, `_next`, `_first` and `_last` (Up, Down, Home, End, rebindable in Settings) move the pick as a click does, with a fresh `Select` so the reach is read, and scroll the row into view. Up and Down wrap, as the palette's do. No list in the app binds PageUp or PageDown, so these do not.

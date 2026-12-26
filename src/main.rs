@@ -1,5 +1,14 @@
 // Release builds are a GUI app; debug keeps the console for `cargo run` output.
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(
+    all(not(debug_assertions), not(driver_worker)),
+    windows_subsystem = "windows"
+)]
+// A worker shares the app's engine modules. The GUI entry point is absent
+// and its transitive dependencies are stripped from the executable.
+#![cfg_attr(
+    driver_worker,
+    allow(dead_code, unused_imports, unfulfilled_lint_expectations)
+)]
 
 mod actions;
 mod agent;
@@ -10,6 +19,7 @@ mod connection_form;
 mod db;
 mod diagram;
 mod diagram_view;
+mod drivers;
 mod explain;
 mod explorer;
 mod export;
@@ -226,6 +236,18 @@ fn connection_config_from(
     })))
 }
 
+#[cfg(driver_worker)]
+fn main() {
+    if let Some(code) = db::ssm_helper() {
+        std::process::exit(code);
+    }
+    if let Some(status) = db::askpass(std::env::args_os().nth(1).as_deref()) {
+        std::process::exit(status);
+    }
+    db::remote::serve();
+}
+
+#[cfg(not(driver_worker))]
 fn main() {
     if let Some(code) = db::ssm_helper() {
         std::process::exit(code);

@@ -30,6 +30,26 @@ INSERT INTO orders (account_id, placed_on, note) VALUES (1, DATE '2024-02-03', N
 
 CREATE VIEW rich_accounts AS SELECT id, name FROM accounts WHERE balance > 100;
 
+-- Quoted lowercase identifiers match the cross-driver conformance fixture.
+CREATE TABLE "conformance" (
+    "id"       NUMBER(10) PRIMARY KEY,
+    "label"    VARCHAR2(120) NOT NULL,
+    "whole"    NUMBER(20),
+    "fraction" NUMBER(10,2),
+    "ratio"    BINARY_DOUBLE,
+    "flag"     NUMBER(1),
+    "day"      DATE,
+    "moment"   TIMESTAMP(3),
+    "bytes"    RAW(8)
+);
+INSERT INTO "conformance" VALUES (
+    1, 'alpha', 9007199254740993, 12.50, 0.5, 1, DATE '2024-02-29',
+    TIMESTAMP '2024-02-29 12:34:56', HEXTORAW('00FF'));
+INSERT INTO "conformance" VALUES (
+    2, UNISTR('Zo\00EB \674E \D83D\DC09 ''quoted'''), -42, -0.01, -1.25, 0, DATE '1999-12-31',
+    TIMESTAMP '1999-12-31 23:59:59', HEXTORAW('DEADBEEF'));
+INSERT INTO "conformance" ("id", "label") VALUES (3, 'nulls');
+
 -- One column of each type the grid has to render, last, so the healthcheck's
 -- row count proves the seed finished.
 CREATE TABLE type_gallery (

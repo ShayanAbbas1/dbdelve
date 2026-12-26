@@ -258,6 +258,7 @@ impl Workspace {
         let _held = store::lock_profiles()?;
         self.adopt_saved_visibility(cx);
         change(self)?;
+        self.refresh_driver_setup();
         self.write_profiles(cx)?;
         self.profiles_unsaved = false;
         Ok(())
@@ -344,6 +345,7 @@ impl Workspace {
             preview_rows: Some(self.settings.row_limit.unwrap_or(0)),
             opacity: Some(self.settings.opacity),
             check_for_updates: Some(self.settings.check_for_updates),
+            driver_setup_dismissed: self.settings.driver_setup_dismissed.then_some(true),
             color_titlebar: Some(self.settings.color_titlebar),
             client_sort: Some(self.settings.client_sort),
             qualify_completions: Some(self.settings.qualify_completions),
@@ -1198,6 +1200,9 @@ impl Workspace {
         let Some(form) = &self.form else {
             return;
         };
+        if form.editing.is_none() && self.missing_driver(form.target()).is_some() {
+            return;
+        }
         let color = form.color;
         let mode = form.mode;
         let shortcuts = form.shortcuts.clone();
@@ -1424,6 +1429,9 @@ impl Workspace {
         let Some(form) = &mut self.form else {
             return;
         };
+        if self.driver_manager.missing(form.target()).is_some() {
+            return;
+        }
         let mut config = match form.config(cx) {
             Ok((_, config)) => config,
             Err(error) => {
@@ -1570,6 +1578,18 @@ impl Workspace {
         let ssh_password = ssh_password_to_persist(&config).cloned();
         let proxy_password = proxy_password_to_persist(&config).map(str::to_string);
         let profile = &mut self.profiles[index];
+        // An idle profile will not reconnect below. Retire any previous
+        // Install and connect action before saving its new destination,
+        // credentials or startup script under the same id and driver.
+        if matches!(profile.state, ProfileState::Idle)
+            && self
+                .driver_manager
+                .missing(profile.config.target())
+                .is_some()
+        {
+            self.next_generation += 1;
+            profile.generation = self.next_generation;
+        }
         let target_changed = profile.config.needs_reconnect(&config);
         let former_workspace = profile.config.databricks_workspace().map(str::to_owned);
         let orphaned_proxy_password = drops_saved_proxy_password(&profile.config, &config);
@@ -2893,6 +2913,20 @@ impl Workspace {
         profile.roles = RolesState::default();
 
         let id = profile.id.clone();
+        // A saved profile stays editable while the user decides whether to
+        // install. Do not touch the keychain or start a tunnel beforehand.
+        if self
+            .driver_manager
+            .missing(profile.config.target())
+            .is_some()
+        {
+            profile.state = ProfileState::Idle;
+            profile.held = false;
+            profile.catalog = CatalogState::Failed("Driver required".into());
+            self.refresh_explorer(&id, cx);
+            cx.notify();
+            return;
+        }
         let mut config = profile.config.clone();
         config.set_connect_attempt(attempt.clone());
         let mode = profile.mode;

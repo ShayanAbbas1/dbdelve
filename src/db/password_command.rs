@@ -18,7 +18,7 @@ use super::{DbError, Engine, ServerConfig, plain_error};
 
 /// A command whose standard output is the password, `%HOSTNAME%`, `%PORT%`
 /// and `%USERNAME%` standing for the profile's own.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PasswordCommand {
     pub command: String,
     /// Seconds its output is reused for; 0 runs it for every login.

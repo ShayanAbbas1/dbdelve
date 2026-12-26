@@ -5,6 +5,38 @@
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rustc-check-cfg=cfg(remote_drivers)");
+    println!("cargo:rustc-check-cfg=cfg(driver_worker)");
+    let drivers = [
+        "ORACLE",
+        "DATABRICKS",
+        "REDIS",
+        "MONGODB",
+        "TURSO",
+        "CLICKHOUSE",
+        "SNOWFLAKE",
+    ];
+    let linked = drivers
+        .iter()
+        .filter(|name| std::env::var_os(format!("CARGO_FEATURE_NATIVE_{name}")).is_some())
+        .count();
+    let worker = std::env::var_os("CARGO_FEATURE_DRIVER_WORKER").is_some();
+    let desktop = std::env::var_os("CARGO_FEATURE_DESKTOP").is_some();
+    assert!(
+        desktop || worker,
+        "Use --no-default-features --features desktop for a packaged app"
+    );
+    if linked < drivers.len() {
+        println!("cargo:rustc-cfg=remote_drivers");
+        if worker {
+            assert!(!desktop, "Workers must omit the desktop feature");
+            assert_eq!(
+                linked, 1,
+                "A driver worker requires exactly one native driver feature"
+            );
+            println!("cargo:rustc-cfg=driver_worker");
+        }
+    }
     println!("cargo:rerun-if-env-changed=DBDELVE_CHANNEL");
     println!("cargo:rerun-if-env-changed=DBDELVE_VERSION");
 
