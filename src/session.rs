@@ -2855,6 +2855,22 @@ impl Session {
         Some((&mut finished.state, finished.grid.clone()))
     }
 
+    /// Directional navigation must not dismiss an unanswered question
+    /// or replace an action waiting for an edit to finish.
+    pub(crate) fn has_pending_prompt(&self) -> bool {
+        self.pending_delete.is_some()
+            || self.query_rename.is_some()
+            || self.pending_discard.is_some()
+            || self.resume_after.is_some()
+            || self.pending_overwrite.is_some()
+            || self.pending_forget.is_some()
+            || self.auto_commit_prompt.is_some()
+            || self.pending_run.is_some()
+            || self.pending_export.is_some()
+            || self.pending_extension.is_some()
+            || self.stale_edit.is_some()
+    }
+
     /// Drop every confirmation and half-finished prompt this session is holding.
     ///
     /// All four name the buffer or tab they were raised over, so leaving one

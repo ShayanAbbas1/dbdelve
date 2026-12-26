@@ -1057,12 +1057,25 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.dialog_in_front.get().is_some()
+            || self.form.is_some()
+            || self.palette.is_some()
+            || self
+                .profile()
+                .is_some_and(|p| p.session.has_pending_prompt())
+        {
+            return;
+        }
         let Some(tree) = &self.split else { return };
         let Some(current) = self.pane() else { return };
         let Some(id) = tree.neighbour(current.bounds.get(), side) else {
             return;
         };
         self.focus_pane(id, window, cx);
+        self.reveal_pane(id);
+    }
+
+    fn reveal_pane(&self, id: usize) {
         // Never scroll away from an edit that refused the focus change.
         if let Some(pane) = self.pane().filter(|p| p.id == id) {
             let bounds = pane.bounds.get();
@@ -3328,6 +3341,7 @@ impl Workspace {
                             == Some(&handles)
                 }) {
                     self.switch_view(pane, next, hide_current, window, cx);
+                    self.reveal_pane(pane);
                 }
             }
             AfterEdits::EditMode(mode) => self.set_edit_mode(mode, cx),

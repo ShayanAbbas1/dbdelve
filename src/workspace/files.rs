@@ -120,7 +120,6 @@ impl Workspace {
     ) {
         let front = self.profile().map(|profile| profile.id.clone());
         let saved = self.saved_files();
-        let opening_database = !databases.is_empty();
         let resolved = spawn_blocking(cx.background_executor(), move || {
             launch::resolve(databases, saved)
         });
@@ -131,39 +130,42 @@ impl Workspace {
         });
         cx.spawn_in(window, async move |workspace, cx| {
             let resolved = resolved.await;
-            let Ok(Some((front, mut refused))) =
-                workspace.update_in(cx, |workspace, window, cx| {
-                    // Check after resolution, before registering even the first
-                    // database. Its scripts belong to this same open request.
-                    if opening_database
-                        && workspace.split.is_some()
-                        && workspace.pane_switch_blocked(cx)
-                    {
-                        workspace.note(
-                            "Finish editing the row, then reopen the files together.".into(),
-                            cx,
-                        );
-                        return None;
+            let Ok(target) = workspace.update_in(cx, |workspace, window, cx| {
+                // Check after resolution, before registering even the first
+                // database. Its scripts belong to this same open request.
+                if workspace.split.is_some()
+                    && workspace.would_switch_database_file(&resolved)
+                    && workspace.pane_switch_blocked(cx)
+                {
+                    return None;
+                }
+                let (database, refused) = workspace.take_database_files(resolved, window, cx);
+                let front = match database {
+                    Some(index) => {
+                        workspace.activate(index, cx);
+                        workspace
+                            .profiles
+                            .get(index)
+                            .map(|profile| profile.id.clone())
                     }
-                    let (database, refused) = workspace.take_database_files(resolved, window, cx);
-                    let front = match database {
-                        Some(index) => {
-                            workspace.activate(index, cx);
-                            workspace
-                                .profiles
-                                .get(index)
-                                .map(|profile| profile.id.clone())
-                        }
-                        None => front,
-                    };
-                    Some((front, refused))
-                })
-            else {
+                    None => front,
+                };
+                Some((front, refused))
+            }) else {
                 return;
             };
             let read = read.await;
             _ = workspace.update_in(cx, |workspace, window, cx| {
-                refused.extend(workspace.open_sql_tabs(front, read, window, cx));
+                let mut refused = match target {
+                    Some((front, mut refused)) => {
+                        refused.extend(workspace.open_sql_tabs(front, read, window, cx));
+                        refused
+                    }
+                    None => vec![
+                        "Finish editing the row, then reopen the database and its scripts."
+                            .to_string(),
+                    ],
+                };
                 if !data.is_empty() {
                     refused.extend(workspace.open_data_tabs(data, window, cx));
                 }

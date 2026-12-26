@@ -2501,6 +2501,16 @@ fn split_screen_focus_shortcuts_follow_nested_panes(cx: &mut TestAppContext) {
             assert_eq!(buffer(&workspace, cx), sql, "{keys}");
             assert!(editor_has_keyboard(&workspace, cx));
         }
+        workspace.update(cx, |w, _| {
+            w.profile_mut().unwrap().session.pending_forget = Some("pending.sql".into())
+        });
+        cx.simulate_keystrokes("secondary-k shift-down");
+        settle(cx);
+        workspace.update(cx, |w, _| {
+            let session = &mut w.profile_mut().unwrap().session;
+            assert!(session.pending_forget.take().is_some());
+        });
+        assert_eq!(buffer(&workspace, cx), "select 2");
         let overrides = HashMap::from([("focus_pane_left".into(), "secondary-k 7".into())]);
         cx.update(|_, cx| cx.bind_keys(keybindings::build_bindings(&overrides)));
         workspace.update(cx, |w, _| w.settings.custom_keybindings = overrides);
@@ -2660,22 +2670,25 @@ fn split_screen_focus_keeps_a_parked_batch_paused(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
         cx.simulate_input("select 1; select 2;");
         cx.simulate_keystrokes("secondary-a secondary-enter");
-        settle(cx);
-        workspace.read_with(cx, |w, _| {
-            let session = &w.profile().unwrap().session;
-            assert!(session.parked.is_empty());
-            assert_eq!(
-                session
-                    .active_query_tab()
-                    .unwrap()
-                    .queue
-                    .as_ref()
-                    .unwrap()
-                    .done
-                    .len(),
-                2
-            );
-        });
+        // Concurrent reads reserve their result slots before the worker
+        // threads have answered. Wait for the rows, not just the slots.
+        let wait_for_rows = |cx: &mut VisualTestContext, count: usize| {
+            drive_until(cx, |cx| {
+                query_tab(&workspace, cx, |tab, _, _| {
+                    tab.queue.as_ref().is_some_and(|queue| {
+                        !queue.awaiting
+                            && queue.done.len() == count
+                            && queue.done.iter().all(|result| {
+                                matches!(result.state, QueryState::Complete { rows: 1, .. })
+                            })
+                    })
+                })
+            });
+            workspace.read_with(cx, |w, _| {
+                assert!(w.profile().unwrap().session.parked.is_empty())
+            });
+        };
+        wait_for_rows(cx, 2);
         // A server sort has the tab's grid when activation tries to
         // resume. The next activation should send the remaining SQL once.
         workspace.update_in(cx, |w, window, cx| {
@@ -2705,7 +2718,7 @@ fn split_screen_focus_keeps_a_parked_batch_paused(cx: &mut TestAppContext) {
                 .query = old;
             w.resume_parked(cx);
         });
-        settle(cx);
+        wait_for_rows(cx, 3);
         query_tab(&workspace, cx, |tab, _, _| {
             let queue = tab.queue.as_ref().unwrap();
             assert_eq!(queue.done.len(), 3);
