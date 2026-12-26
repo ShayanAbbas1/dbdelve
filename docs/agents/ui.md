@@ -471,13 +471,14 @@ The redraw hazard, the one that costs CPU, is in `AGENTS.md`, "GPUI hazards". Th
   fade plus translate.
 - **`translateY` is a relative-position inset** applied after layout, so siblings
   do not shift.
-- **`.hover()` snaps with no transition**, so hover states are instant
-  everywhere. A colour fade would have to be hand-driven from a wall clock.
+- **`.hover()` snaps with no transition.** Components can animate their
+  own pointer feedback separately. The dashboard range slider uses
+  gpui-component's `ThumbRing` spring on hover and press, independently
+  of the board's `animate` setting.
 
 ## Animation
 
-There is no motion system of DBDelve's own: no transitions, no shared easing
-curves, and hover states are instant. These things move:
+DBDelve has no shared throttled clock for repeating animations.
 
 - **The query-in-flight `Spinner`** (gpui-component's, built in `views.rs`),
   shown while a query runs beside a live **Cancel** button. It is
@@ -492,6 +493,15 @@ curves, and hover states are instant. These things move:
   an arriving tile notifies it.
 - **The row panel's "copied" check** fades in once over 150ms. It does not
   repeat, so it is not the redraw hazard in `AGENTS.md`.
+- **Dashboard KPIs** (`workspace/boards/motion.rs`) change instantly by
+  default. A board can opt in with `"animate": true` in JSON or
+  `animate = true` in Luau. When a filter changes a numeric KPI,
+  `gpui_base::transition_with_status` interpolates the displayed value
+  for up to 250 ms. Each card keeps its key across redraws, so a drag
+  retargets from the visible value. The first value, a missing value and
+  the first value after a gap appear immediately. Counts stay integral.
+  At rest or with `reduce_motion`, the card shows the exact formatted
+  result. The transition never repeats or runs SQL or Luau per frame.
 - **The welcome surface's entrance** (`workspace/welcome.rs`), approved for
   that screen alone. The mark, the title, the card and the engine tiles fade
   and rise a few pixels into place (opacity and a relative `top`, never
