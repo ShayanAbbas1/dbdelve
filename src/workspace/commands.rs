@@ -1056,7 +1056,7 @@ impl Workspace {
                 self.move_to_project(index, project.as_deref(), cx)
             }
             Command::Confirm(target) => self.open_palette(PaletteMode::Confirm(target), window, cx),
-            Command::RemoveConnection(index) => self.remove_profile(index, cx),
+            Command::RemoveConnection(index) => self.remove_profile(index, window, cx),
             Command::RemoveUnavailable(at) => self.remove_unavailable(at, cx),
             Command::NewConnectionIn(project) => self.new_connection_in(project, window, cx),
             Command::PickProject(verb) => {

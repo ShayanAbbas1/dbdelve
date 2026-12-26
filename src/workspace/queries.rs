@@ -555,9 +555,8 @@ impl Workspace {
         // A new run replaces the results it was showing. If this submission
         // returns more than one set, `advance_queue` opens its result picker.
         if let Tab::Query(id) = tab
-            && let Some(query) = self
-                .profile_mut()
-                .and_then(|profile| profile.session.query_tab_mut(id))
+            && let Some(profile) = self.profile_mut()
+            && let Some(query) = profile.session.query_tab_mut(id)
         {
             query.queue = None;
             // With the old queue goes the claim on the snapshots it was
@@ -565,6 +564,7 @@ impl Workspace {
             // never show again and the next relaunch would raise a strip
             // over one result.
             query.queued_results = 0;
+            profile.session.parked.retain(|(owner, _)| *owner != tab);
         }
         self.sent_from(tab, start, &sql);
         self.execute_own(sql, tab, None, cx);
@@ -610,6 +610,9 @@ impl Workspace {
         let Some(profile) = self.profile_mut() else {
             return;
         };
+        // A parked continuation belongs to the old batch. Pane focus can
+        // return here without draining it, even on the same generation.
+        profile.session.parked.retain(|(owner, _)| *owner != tab);
         let engine = profile.config.engine();
         let texts: Vec<&str> = statements
             .iter()
@@ -1027,7 +1030,10 @@ impl Workspace {
         let Some(queue) = &mut query.queue else {
             return;
         };
-        if queue.remaining.is_empty() {
+        if queue.awaiting
+            || matches!(query.query, QueryState::Running { .. })
+            || queue.remaining.is_empty()
+        {
             return;
         }
         let range = queue.remaining.remove(0);
@@ -1241,6 +1247,7 @@ impl Workspace {
         let Some(profile) = self.profile_mut() else {
             return;
         };
+        profile.session.parked.retain(|(owner, _)| *owner != tab);
         if profile.session.queue_failure == Some(tab) {
             profile.session.queue_failure = None;
         }

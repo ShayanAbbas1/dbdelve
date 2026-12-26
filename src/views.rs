@@ -5048,7 +5048,7 @@ fn render_tab_strip(
         let is_front = profile.id == front.id;
         let target = drag_layout
             .as_ref()
-            .filter(|_| is_front)
+            .filter(|_| is_front && !split)
             .and_then(|(drag, layout)| {
                 let at = drag.slots.iter().position(|slot| slot.key == key)?;
                 Some((layout.offsets[at], drag.key == key))
@@ -5062,7 +5062,8 @@ fn render_tab_strip(
                 offset
             }
             Some((offset, false)) => strip.shift.glide(&key, offset),
-            None => strip.shift.glide(&key, 0.),
+            None if is_front && !split => strip.shift.glide(&key, 0.),
+            None => 0.,
         };
         let begin = owner.clone();
         let before = crate::session::PaneTab::new(profile, tab);

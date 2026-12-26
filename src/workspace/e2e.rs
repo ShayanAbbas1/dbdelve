@@ -2472,6 +2472,29 @@ fn split_screen_drag_another_connection_then_disconnect_it(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+fn split_screen_refused_switch_stops_sidebar_commands(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        crate::IGNORE_ENVIRONMENT.set(true);
+        let profiles = sqlite_profile("a", "Birds", "") + &sqlite_profile("b", "Flocks", "");
+        let (workspace, cx) = launch_connections(cx, THREE_BIRDS, "", &profiles);
+        cx.simulate_resize(gpui::size(gpui::px(1400.), gpui::px(900.)));
+        click_selector(cx, "split-menu");
+        click_selector(cx, "split-right");
+        let (_, grid) = refused_row_view(&workspace, cx);
+        let before = strip_chips(&workspace, cx);
+        workspace.update_in(cx, |w, window, cx| {
+            assert!(!w.make_front("b", cx));
+            w.new_query_here("b", None, None, window, cx);
+        });
+        settle(cx);
+        assert_eq!(front_profile(&workspace, cx), "a");
+        assert_eq!(strip_chips(&workspace, cx), before);
+        assert!(refused_row(&grid, cx).is_some());
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn split_screen_focus_keeps_a_parked_batch_paused(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = a_in_front_of_b(cx, "view_mode = \"complex\"");
@@ -2480,6 +2503,9 @@ fn split_screen_focus_keeps_a_parked_batch_paused(cx: &mut TestAppContext) {
         click_selector(cx, "split-menu");
         click_selector(cx, "split-right");
         activate_by_id(&workspace, cx, "b");
+        let commands = palette_hints(&workspace, cx);
+        assert!(commands.iter().any(|(label, _)| label == "Move tab left"));
+        assert!(!commands.iter().any(|(label, _)| label == "Move tab right"));
         let left = chip_part(cx, "", "a", tab).unwrap().center();
         let right = chip_part(cx, "", "b", tab).unwrap().center();
         assert!(left.x < right.x);
@@ -2497,6 +2523,24 @@ fn split_screen_focus_keeps_a_parked_batch_paused(cx: &mut TestAppContext) {
         workspace.read_with(cx, |w, _| {
             let a = w.profile().unwrap();
             assert_eq!(a.session.parked, [(tab, a.generation)]);
+        });
+        cx.simulate_input("select 1; select 2;");
+        cx.simulate_keystrokes("secondary-a secondary-enter");
+        settle(cx);
+        workspace.read_with(cx, |w, _| {
+            let session = &w.profile().unwrap().session;
+            assert!(session.parked.is_empty());
+            assert_eq!(
+                session
+                    .active_query_tab()
+                    .unwrap()
+                    .queue
+                    .as_ref()
+                    .unwrap()
+                    .done
+                    .len(),
+                2
+            );
         });
         quit(workspace, cx);
     });
@@ -7430,9 +7474,9 @@ fn disconnecting_or_reconnecting_drops_every_session_and_database_catalog(cx: &m
         assert_eq!(held_of_other_databases(&workspace, cx), (1, 1));
 
         // Another profile's removal leaves this one's alone.
-        workspace.update(cx, |workspace, cx| {
+        workspace.update_in(cx, |workspace, window, cx| {
             let z = workspace.profiles.iter().position(|p| p.id == "z");
-            workspace.remove_profile(z.expect("z is listed"), cx);
+            workspace.remove_profile(z.expect("z is listed"), window, cx);
         });
         settle(cx);
         assert_eq!(held_of_other_databases(&workspace, cx), (1, 1));
@@ -17212,7 +17256,9 @@ fn a_dialog_left_open_over_a_removed_profile_grants_nothing(cx: &mut TestAppCont
             surface(&workspace, cx)
         );
 
-        workspace.update(cx, |workspace, cx| workspace.remove_profile(0, cx));
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.remove_profile(0, window, cx)
+        });
         settle(cx);
         assert_eq!(front_dialog(&workspace, cx), None);
 
@@ -22006,7 +22052,9 @@ fn removing_a_profile_rejects_its_pending_calls(cx: &mut TestAppContext) {
         settle(cx);
         assert_eq!(front_approval_id(&workspace, cx), Some(orders));
 
-        workspace.update(cx, |workspace, cx| workspace.remove_profile(0, cx));
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.remove_profile(0, window, cx)
+        });
         settle(cx);
         assert_eq!(orders_answers.try_recv().ok(), Some(swept()));
         assert_eq!(pending_calls(&workspace, cx), [reports]);
@@ -25345,13 +25393,13 @@ fn hiding_or_removing_a_profile_ends_its_reads_and_drops_its_connection(cx: &mut
         // Removal reaches a lane that has its connection, too.
         let (first, first_answers) = inject_read(&workspace, cx, "Billing", "SELECT 4");
         let (second, second_answers) = inject_read(&workspace, cx, "Billing", "SELECT 5");
-        workspace.update(cx, |workspace, cx| {
+        workspace.update_in(cx, |workspace, window, cx| {
             let index = workspace
                 .profiles
                 .iter()
                 .position(|profile| profile.id == "billing")
                 .expect("Billing is in the list");
-            workspace.remove_profile(index, cx)
+            workspace.remove_profile(index, window, cx)
         });
         assert_eq!(first_answers.try_recv().ok(), Some(swept()));
         assert_eq!(second_answers.try_recv().ok(), Some(swept()));
@@ -30429,13 +30477,13 @@ fn adding_renaming_and_removing_a_connection_redraws_the_connections_tree(cx: &m
         settle(cx);
         assert_eq!(listed(&workspace, cx), 4);
 
-        workspace.update(cx, |workspace, cx| {
+        workspace.update_in(cx, |workspace, window, cx| {
             let index = workspace
                 .profiles
                 .iter()
                 .position(|profile| profile.id == id)
                 .expect("the connection is still there");
-            workspace.remove_profile(index, cx);
+            workspace.remove_profile(index, window, cx);
         });
         settle(cx);
         assert_eq!(connections_row(&workspace, cx, &row), None);
@@ -34117,13 +34165,13 @@ fn removing_a_connection_takes_its_stored_rows_and_leaves_the_others(cx: &mut Te
         );
         assert_eq!(b_before.1, [table_row("b", "birds")]);
 
-        workspace.update(cx, |workspace, cx| {
+        workspace.update_in(cx, |workspace, window, cx| {
             let at = workspace
                 .profiles
                 .iter()
                 .position(|profile| profile.id == "b")
                 .expect("b is listed");
-            workspace.remove_profile(at, cx);
+            workspace.remove_profile(at, window, cx);
         });
         settle(cx);
         let file = std::fs::read_to_string(

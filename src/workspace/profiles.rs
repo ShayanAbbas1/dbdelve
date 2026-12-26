@@ -2174,7 +2174,12 @@ impl Workspace {
     /// Closes the connection in front and leads to the welcome surface. Its
     /// tabs and buffers stay for the next time it is picked, the rows on them
     /// stale; what goes is the session, and with it an open transaction.
-    pub(crate) fn disconnect(&mut self, _: &Disconnect, _: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn disconnect(
+        &mut self,
+        _: &Disconnect,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.clear_notice();
         let Some(id) = self.profile().map(|profile| profile.id.clone()) else {
             return;
@@ -2244,7 +2249,7 @@ impl Workspace {
         let departing = profile.id.clone();
         let was_split = self.split.is_some();
         self.active = None;
-        self.leave_connection(&departing, cx);
+        self.leave_connection(&departing, window, cx);
         self.remember_profiles(cx);
         self.rebuild_connections(cx);
         if was_split && self.view_mode() == crate::sidebar::ViewMode::Complex {
@@ -4423,7 +4428,12 @@ impl Workspace {
     }
 
     /// Asked about first, in the palette's confirmation (`Mode::Confirm`).
-    pub(crate) fn remove_profile(&mut self, index: usize, cx: &mut Context<Self>) {
+    pub(crate) fn remove_profile(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(profile) = self.profiles.get(index) else {
             return;
         };
@@ -4483,7 +4493,7 @@ impl Workspace {
             removed_queries
         };
         self.active = active_after_removal(self.active, index, self.profiles.len());
-        self.leave_connection(&id, cx);
+        self.leave_connection(&id, window, cx);
         self.remember_profiles(cx);
         self.rebuild_connections(cx);
         if self.profile().is_none() {

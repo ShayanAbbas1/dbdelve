@@ -965,12 +965,21 @@ impl Workspace {
         false
     }
 
-    pub(super) fn leave_connection(&mut self, id: &str, cx: &mut Context<Self>) {
+    pub(super) fn leave_connection(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(view) = self.detach_views(None, |t| t.profile == id)
             && let Some(index) = self.profiles.iter().position(|p| p.id == view.profile)
         {
             self.active = Some(index);
             self.profiles[index].session.active = view.tab;
+            self.hydrate_tab(view.tab, window, cx);
+            if let Tab::Object(object) = view.tab {
+                self.load_relation(object, cx);
+            }
             self.refocus_front();
             cx.notify();
         }
