@@ -9845,6 +9845,7 @@ fn palette_focus_commands_reach_the_workspace_from_settings(cx: &mut TestAppCont
         settle(cx);
         focus("Focus pane left", cx);
         workspace.read_with(cx, |w, _| assert_eq!(w.pane().unwrap().selected.tab, first));
+        assert!(editor_has_keyboard(&workspace, cx));
         quit(workspace, cx);
     });
 }
