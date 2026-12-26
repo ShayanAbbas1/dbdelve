@@ -13,6 +13,7 @@ use std::{
 };
 
 pub(super) const MAX_SOURCE: usize = 16 * 1024;
+pub(super) const MAX_DATASETS: usize = 3;
 const MAX_CARDS: usize = 12;
 const MAX_TITLE: usize = 100;
 
@@ -34,6 +35,8 @@ pub(super) struct Board {
     pub filter: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub range: Option<usize>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub animate: bool,
     pub cards: Vec<Card>,
 }
 
@@ -42,6 +45,8 @@ pub(super) struct Board {
 pub(super) struct Card {
     pub title: String,
     pub kind: Kind,
+    #[serde(default, skip_serializing_if = "is_primary")]
+    pub dataset: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub x: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -151,6 +156,10 @@ impl Format {
     }
 }
 
+fn is_primary(dataset: &usize) -> bool {
+    *dataset == 0
+}
+
 fn title_ok(title: &str) -> bool {
     !title.is_empty()
         && title.trim() == title
@@ -219,6 +228,13 @@ impl Card {
 }
 
 pub(super) fn parse(source: &str, columns: usize) -> Result<Board, String> {
+    parse_multi(source, &[columns])
+}
+
+pub(super) fn parse_multi(source: &str, widths: &[usize]) -> Result<Board, String> {
+    if !(1..=MAX_DATASETS).contains(&widths.len()) {
+        return Err(format!("A dashboard needs 1–{MAX_DATASETS} datasets."));
+    }
     if source.len() > MAX_SOURCE {
         return Err("Use a dashboard source of at most 16 KiB.".into());
     }
@@ -249,6 +265,7 @@ pub(super) fn parse(source: &str, columns: usize) -> Result<Board, String> {
     if !(1..=MAX_CARDS).contains(&board.cards.len()) {
         return Err(format!("Include 1–{MAX_CARDS} cards."));
     }
+    let columns = widths[0];
     if board.filter.is_some_and(|i| i >= columns) {
         return Err("Choose a filter column in this result.".into());
     }
@@ -256,8 +273,15 @@ pub(super) fn parse(source: &str, columns: usize) -> Result<Board, String> {
         return Err("Choose a range column in this result.".into());
     }
     for (index, card) in board.cards.iter().enumerate() {
-        card.validate(columns)
-            .map_err(|e| format!("Card {} · {e}", index + 1))?;
+        let Some(&width) = widths.get(card.dataset) else {
+            return Err(format!(
+                "Card {} · Choose a dataset from 0 to {}.",
+                index + 1,
+                widths.len() - 1
+            ));
+        };
+        card.validate(width)
+            .map_err(|e| format!("Card {} · Dataset {} · {e}", index + 1, card.dataset))?;
     }
     Ok(board)
 }
@@ -378,11 +402,56 @@ mod tests {
         let luau = parse(example("```lua"), 4).unwrap();
         assert_eq!(json, luau);
         assert_eq!(json.range, Some(0));
+        assert!(json.animate);
         assert!(
             json.cards
                 .iter()
                 .any(|card| card.aggregate == Aggregate::Ratio && card.denominator == Some(3))
         );
+    }
+
+    #[test]
+    fn animation_is_an_opt_in_boolean_in_both_languages() {
+        let default = parse(LUA_EXAMPLE, 1).unwrap();
+        assert!(!default.animate);
+        assert!(!serde_json::to_string(&default).unwrap().contains("animate"));
+        let lua = LUA_EXAMPLE.replace("filter = 0", "filter = 0, animate = true");
+        let enabled = parse(&lua, 1).unwrap();
+        assert!(enabled.animate);
+        let json = serde_json::to_string(&enabled).unwrap();
+        assert_eq!(parse(&json, 1).unwrap(), enabled);
+        assert!(parse(&lua.replace("animate = true", "animate = 1"), 1).is_err());
+        assert!(parse(&json.replace("true", r#""yes""#), 1).is_err());
+    }
+
+    #[test]
+    fn cards_use_only_columns_in_their_own_dataset() {
+        let source = r#"return dashboard { title="Sales", filter=0, range=0, cards={
+            data_table {title="Regions"},
+            ranking {title="Sales", dataset=1, x=1, y=0, aggregate="sum"},
+            kpi {title="Rate", dataset=2, y=1, denominator=2, aggregate="ratio"}
+        }}"#;
+        let widths = [1, 2, 3];
+        let board = parse_multi(source, &widths).unwrap();
+        assert_eq!(board.cards[0].dataset, 0);
+        let json = serde_json::to_string(&board).unwrap();
+        assert!(!json.contains(r#""dataset":0"#));
+        assert_eq!(parse_multi(&json, &widths).unwrap(), board);
+        assert!(parse(&json, 3).is_err());
+        for wrong in [&[][..], &[1, 2], &[1, 2, 3, 4], &[1, 1, 3], &[1, 2, 2]] {
+            assert!(parse_multi(source, wrong).is_err());
+        }
+        for bad in [
+            source.replace("filter=0", "filter=1"),
+            source.replace("range=0", "range=1"),
+            source.replace("dataset=1", "dataset=3"),
+            source.replace("dataset=1", "dataset=0"),
+            source.replace("dataset=1", "dataset=-1"),
+            source.replace("dataset=1", "dataset=1.5"),
+            json.replace(r#""dataset":1"#, r#""dataset":null"#),
+        ] {
+            assert!(parse_multi(&bad, &widths).is_err(), "{bad}");
+        }
     }
 
     #[test]

@@ -55265,6 +55265,17 @@ fn chat_proposes_luau_without_opening_a_board_until_clicked(cx: &mut TestAppCont
 fn an_mcp_read_opens_a_board_without_a_grid_and_refreshes_only_on_confirmation(
     cx: &mut TestAppContext,
 ) {
+    exercise_mcp_board(cx, false)
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn approved_mcp_results_filter_and_refresh_together(cx: &mut TestAppContext) {
+    exercise_mcp_board(cx, true)
+}
+
+#[cfg(unix)]
+fn exercise_mcp_board(cx: &mut TestAppContext, multi: bool) {
     use super::acp::{Connection, Event};
     use crate::agent::policy::{PolicyLevel, PolicyRow};
     use tokio::sync::mpsc;
@@ -55303,7 +55314,7 @@ fn an_mcp_read_opens_a_board_without_a_grid_and_refreshes_only_on_confirmation(
         assert!(prompt.contains("execute_sql") && prompt.contains("dbdelve-dashboard"));
         let session = workspace.read_with(cx, |w, _| w.chat_read_session().unwrap().to_owned());
         let sql = "SELECT name, id FROM birds ORDER BY id";
-        let read = |cx: &mut VisualTestContext, session: String| {
+        let read = |cx: &mut VisualTestContext, session: String, sql: &str| {
             let call = crate::agent::shim::testing::call_through_chat_shim(
                 crate::agent::socket_path().unwrap(),
                 "execute_sql",
@@ -55324,15 +55335,25 @@ fn an_mcp_read_opens_a_board_without_a_grid_and_refreshes_only_on_confirmation(
         };
         // An independent shim can request the very same approved read,
         // but is not allowed to attach its result to this conversation.
-        let unrelated = read(cx, super::acp::session_key().unwrap());
+        let unrelated = read(cx, super::acp::session_key().unwrap(), sql);
         assert!(!unrelated.contains("result_id:"));
-        let text = read(cx, session);
-        let id = text
-            .lines()
-            .last()
-            .unwrap()
-            .strip_prefix("DBDelve result_id: ")
-            .expect("read receipt");
+        let receipt = |sql: &str, cx: &mut VisualTestContext| {
+            read(cx, session.clone(), sql)
+                .lines()
+                .last()
+                .unwrap()
+                .strip_prefix("DBDelve result_id: ")
+                .expect("read receipt")
+                .to_owned()
+        };
+        let mut id = receipt(sql, cx);
+        if multi {
+            id.push(' ');
+            id.push_str(&receipt(
+                "SELECT id * 10 AS score, name FROM birds ORDER BY id DESC",
+                cx,
+            ));
+        }
         settle(cx);
 
         // A third row appears before the board even exists. Opening and
@@ -55346,6 +55367,14 @@ fn an_mcp_read_opens_a_board_without_a_grid_and_refreshes_only_on_confirmation(
             {"kind":"ranking","title":"By name","x":0,"aggregate":"count"},
             {"kind":"heatmap","title":"Sightings","x":0,"group":1,"aggregate":"count"}
         ]}"#;
+        let source = if multi {
+            source.replace(
+                r#""x":0,"aggregate":"count""#,
+                r#""dataset":1,"x":1,"y":0,"aggregate":"sum""#,
+            )
+        } else {
+            source.to_owned()
+        };
         adapter
             .try_send(Event::Text(format!(
                 "```dbdelve-dashboard\nresult_id: {id}\n{source}\n```"
@@ -55355,19 +55384,40 @@ fn an_mcp_read_opens_a_board_without_a_grid_and_refreshes_only_on_confirmation(
         settle(cx);
         assert_eq!(front_dialog(&workspace, cx), None);
         assert!(cx.debug_bounds("chat-dashboard-sql").is_some());
+        if multi {
+            assert!(cx.debug_bounds("chat-dashboard-sql-1").is_some());
+        }
         click_selector(cx, "open-chat-dashboard");
         assert_eq!(front_dialog(&workspace, cx), Some("board"));
         let rows = |cx: &mut VisualTestContext| {
-            workspace.read_with(cx, |w, _| w.board.as_ref().unwrap().visible_rows())
+            workspace.read_with(cx, |w, _| {
+                let board = w.board.as_ref().unwrap();
+                let n = board.visible_rows();
+                if multi {
+                    assert_eq!(board.visible_in(1), n);
+                }
+                n
+            })
         };
         assert_eq!(rows(cx), 2);
+        if multi {
+            assert!(cx.debug_bounds("board-card-0-dataset-1").is_some());
+            assert!(cx.debug_bounds("board-card-1-dataset-0").is_some());
+        }
         click_selector(cx, "board-rank-0-0");
         assert_eq!(rows(cx), 1);
         click_selector(cx, "board-clear");
         assert!(cx.debug_bounds("board-heat-1-0-1").is_none());
         click_selector(cx, "board-heat-1-1-1");
         assert_eq!(rows(cx), 1);
-        click_selector(cx, "board-selection-1");
+        click_selector(
+            cx,
+            if multi {
+                "board-selection-0-1"
+            } else {
+                "board-selection-1"
+            },
+        );
         assert_eq!(rows(cx), 1, "the name filter remains");
         click_selector(cx, "board-filter-1");
         assert_eq!(rows(cx), 2);
@@ -55375,6 +55425,9 @@ fn an_mcp_read_opens_a_board_without_a_grid_and_refreshes_only_on_confirmation(
         press(cx, "escape");
         assert_eq!(rows(cx), 2);
         click_selector(cx, "board-refresh");
+        if multi {
+            assert!(cx.debug_bounds("board-sql-1").is_some());
+        }
         click_selector(cx, "board-refresh-confirm");
         settle(cx);
         assert_eq!(rows(cx), 3);
@@ -55386,6 +55439,14 @@ fn an_mcp_read_opens_a_board_without_a_grid_and_refreshes_only_on_confirmation(
         });
         assert_eq!(saved.boards[0].data.rows.len(), 3);
         assert!(saved.boards[0].refresh.is_none());
+        if multi {
+            assert_eq!(saved.boards[0].extra[0].data.rows.len(), 3);
+            assert!(saved.boards[0].extra[0].refresh.is_none());
+            click_selector(cx, "board-library");
+            click_selector(cx, "board-load-0");
+            click_selector(cx, "board-filter-1");
+            assert_eq!(rows(cx), 1);
+        }
         click_selector(cx, "board-close");
         assert!(!workspace.read_with(cx, |w, cx| {
             w.profile().unwrap().session.offers_result_views(cx)

@@ -149,8 +149,8 @@ pub(super) struct Heatmap {
 pub(super) fn heatmap(data: &db::QueryResult, card: &Card, rows: &[usize]) -> View {
     let column = card.x.expect("validated heatmap x");
     let group = card.group.expect("validated heatmap group");
-    let (mut x, xs) = categories(data, rows, column, true);
-    let (mut groups, ys) = categories(data, rows, group, true);
+    let (mut x, xs) = categories(data, rows, card.dataset, column, true);
+    let (mut groups, ys) = categories(data, rows, card.dataset, group, true);
     let (width, height) = (x.len(), groups.len());
     // Bound the matrix *before* allocating. Two high-cardinality dimensions
     // can otherwise turn a small result into millions of empty cells.
@@ -305,7 +305,7 @@ mod tests {
     use super::*;
 
     fn sample(rows: &[&[Option<&str>]]) -> Canvas {
-        Canvas::new(Board {
+        Canvas::new(Board {extra:vec![],
             name: "Test".into(),
             source: r#"{"title":"Test","cards":[
                 {"kind":"heatmap","title":"Totals","x":0,"group":1,"y":2,"aggregate":"sum","format":"usd"},
@@ -346,9 +346,9 @@ mod tests {
         assert_eq!(ranks.entries[1].2, "-150%");
         assert_eq!(ranks.zero, 1.);
         canvas.select_keys(&keys);
-        assert_eq!(canvas.rows, [0, 2]);
-        canvas.clear_column(1);
-        assert_eq!(canvas.rows, [0, 2, 3]);
+        assert_eq!(canvas.sets[0].rows, [0, 2]);
+        canvas.clear_column(0, 1);
+        assert_eq!(canvas.sets[0].rows, [0, 2, 3]);
     }
 
     #[test]

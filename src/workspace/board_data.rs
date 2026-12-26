@@ -1,6 +1,6 @@
-//! A board is a local copy of fetched cells. Its optional read is separate
+//! A board is a local copy of fetched cells. Its optional reads are separate
 //! from the visual definition. Only the original grid submission or a read
-//! DBDelve itself served over MCP can supply it, never a script or chat text.
+//! DBDelve itself served over MCP can supply them, never a script or chat text.
 //! Opening, drawing and saving a board do not touch the database.
 
 use super::*;
@@ -14,12 +14,11 @@ const MAX_DATA: usize = 4 * 1024 * 1024;
 const MAX_LIBRARY: usize = 16 * 1024 * 1024;
 const MAX_COLUMNS: usize = 512;
 const INVALID: &str = "The saved boards could not be read. The file was left unchanged.";
-const LARGE: &str =
-    "Select fewer columns or rows. A board holds up to 512 columns and 4 MiB of data.";
+const LARGE: &str = "Select fewer columns or rows. A board holds up to 2,000 rows, 512 columns and 4 MiB across all results.";
 const CHANGED: &str =
     "The connection, database or schema changed. Reopen the original connection to refresh.";
 const REFUSED: &str =
-    "Only a single verified read can refresh a board. Run the query in the editor instead.";
+    "Each result needs a single verified read to refresh. Run the query in the editor instead.";
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -29,6 +28,71 @@ pub(super) struct Board {
     #[serde(with = "dataset")]
     pub(super) data: Arc<db::QueryResult>,
     pub(super) refresh: Option<Source>,
+    // Keep the original wire format for single-result boards.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) extra: Vec<Dataset>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Dataset {
+    #[serde(with = "dataset")]
+    pub(super) data: Arc<db::QueryResult>,
+    pub(super) refresh: Option<Source>,
+}
+
+impl Board {
+    fn parts(&self) -> impl Iterator<Item = (&Arc<db::QueryResult>, Option<&Source>)> {
+        std::iter::once((&self.data, self.refresh.as_ref()))
+            .chain(self.extra.iter().map(|d| (&d.data, d.refresh.as_ref())))
+    }
+
+    pub(super) fn datasets(&self) -> impl Iterator<Item = &Arc<db::QueryResult>> {
+        self.parts().map(|(data, _)| data)
+    }
+
+    pub(super) fn sources(&self) -> Option<Vec<Source>> {
+        let primary = self.refresh.as_ref()?;
+        self.parts()
+            .map(|(data, source)| {
+                let source = source?;
+                (source.same_scope(primary) && source.same_columns(data)).then(|| source.clone())
+            })
+            .collect()
+    }
+
+    pub(super) fn validate_size(&self) -> Result<(), String> {
+        if self.extra.len() >= visual::MAX_DATASETS {
+            return Err(format!(
+                "A board holds up to {} results.",
+                visual::MAX_DATASETS
+            ));
+        }
+        let mut budget = Budget::default();
+        self.datasets().try_for_each(|data| budget.include(data))
+    }
+}
+
+#[derive(Default)]
+struct Budget {
+    rows: usize,
+    columns: usize,
+    bytes: usize,
+}
+
+impl Budget {
+    fn include(&mut self, data: &db::QueryResult) -> Result<(), String> {
+        self.rows += data.rows.len();
+        self.columns += data.columns.len();
+        if self.rows > LIMIT || self.columns > MAX_COLUMNS {
+            return Err(LARGE.into());
+        }
+        self.bytes += dataset::size(data)?;
+        if self.bytes > MAX_DATA {
+            return Err(LARGE.into());
+        }
+        Ok(())
+    }
 }
 
 // Persist labels, type tags, visible data and coverage only. In particular,
@@ -65,19 +129,13 @@ mod dataset {
         sample(data).serialize(serializer)
     }
 
-    pub(super) fn validate(data: &db::QueryResult) -> Result<(), String> {
-        if data.columns.is_empty()
-            || data.columns.len() > MAX_COLUMNS
-            || data.rows.len() > LIMIT
-            || data.rows.iter().any(|row| row.len() != data.columns.len())
-            || serde_json::to_vec(&sample(data))
-                .map_err(|_| INVALID)?
-                .len()
-                > MAX_DATA
-        {
+    pub(super) fn size(data: &db::QueryResult) -> Result<usize, String> {
+        if data.columns.is_empty() || data.rows.iter().any(|row| row.len() != data.columns.len()) {
             return Err(LARGE.into());
         }
-        Ok(())
+        Ok(serde_json::to_vec(&sample(data))
+            .map_err(|_| INVALID)?
+            .len())
     }
 
     pub(super) fn deserialize<'de, D: Deserializer<'de>>(
@@ -108,6 +166,13 @@ mod dataset {
 }
 
 pub(super) fn bounded(result: &db::QueryResult) -> Result<Arc<db::QueryResult>, String> {
+    sample_into(result, &mut Budget::default())
+}
+
+fn sample_into(
+    result: &db::QueryResult,
+    budget: &mut Budget,
+) -> Result<Arc<db::QueryResult>, String> {
     let rows = &result.rows[..result.rows.len().min(LIMIT)];
     let bytes = rows.iter().map(db::Row::text_len).sum::<usize>();
     if result.columns.len() > MAX_COLUMNS
@@ -131,7 +196,7 @@ pub(super) fn bounded(result: &db::QueryResult) -> Result<Arc<db::QueryResult>, 
         stopped: result.stopped,
         ..Default::default()
     };
-    dataset::validate(&data)?;
+    budget.include(&data)?;
     Ok(Arc::new(data))
 }
 
@@ -254,6 +319,12 @@ impl Source {
             && !profile.session_changed
     }
 
+    fn same_scope(&self, other: &Self) -> bool {
+        self.target == other.target
+            && self.database == other.database
+            && self.schema == other.schema
+    }
+
     fn same_columns(&self, data: &db::QueryResult) -> bool {
         self.columns
             .iter()
@@ -264,6 +335,7 @@ impl Source {
         &self,
         config: &ConnectionConfig,
         connection: &Connection,
+        budget: &mut Budget,
     ) -> Result<Arc<db::QueryResult>, String> {
         // The file is user-editable. Revalidate on the new session just before
         // dispatch, including the server's version-dependent function list.
@@ -295,28 +367,37 @@ impl Source {
                 "The result columns changed. Create a new board from the updated result.".into(),
             );
         }
-        bounded(&result)
+        sample_into(&result, budget)
     }
 }
 
 impl Workspace {
     /// Called only after a person confirms the displayed SQL. The read runs
     /// on its own connection with the same holds and timeout as agent reads.
-    pub(super) fn refresh_board(&mut self, source: Source, revision: u64, cx: &mut Context<Self>) {
-        let Some(profile) = self.profile().filter(|p| source.matches(p)) else {
+    pub(super) fn refresh_board(
+        &mut self,
+        sources: Vec<Source>,
+        revision: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if !(1..=visual::MAX_DATASETS).contains(&sources.len()) {
+            self.board_refreshed(revision, Err(REFUSED.into()), cx);
+            return;
+        }
+        let Some(profile) = self
+            .profile()
+            .filter(|p| sources.iter().all(|s| s.matches(p)))
+        else {
             self.board_refreshed(revision, Err(CHANGED.into()), cx);
             return;
         };
         let mut config = profile.config.clone();
-        if !allowed(
-            &config,
-            &source.sql,
-            profile.connection().and_then(|c| c.server_version()),
-        ) {
+        let version = profile.connection().and_then(|c| c.server_version());
+        if !sources.iter().all(|s| allowed(&config, &s.sql, version)) {
             self.board_refreshed(revision, Err(REFUSED.into()), cx);
             return;
         }
-        config.set_schema(source.schema.clone());
+        config.set_schema(sources[0].schema.clone());
         let generation = profile.generation;
         let opening =
             agent_read::open_agent(cx.background_executor(), config.clone(), profile.id.clone());
@@ -324,21 +405,36 @@ impl Workspace {
             let current = |w: &Workspace| {
                 w.board.as_ref().is_some_and(|b| b.refreshing(revision))
                     && w.profile()
-                        .is_some_and(|p| p.generation == generation && source.matches(p))
+                        .is_some_and(|p| p.generation == generation && sources[0].matches(p))
             };
-            let data = match opening.await {
-                Ok((connection, _))
-                    if workspace.read_with(cx, |w, _| current(w)).unwrap_or(false) =>
-                {
-                    let request = source.clone();
-                    spawn_blocking(cx.background_executor(), move || {
-                        request.read(&config, &connection)
-                    })
+            // Recheck between reads in case the board closed or the user
+            // switched connections. Never publish an intermediate result.
+            let data = async {
+                let (connection, _) = opening
                     .await
+                    .map_err(|_| "Could not open a separate read connection for this board.")?;
+                let mut lane = Some((connection, config, Budget::default()));
+                let mut results = Vec::with_capacity(sources.len());
+                for (index, source) in sources.iter().enumerate() {
+                    let active = workspace.read_with(cx, |w, _| current(w)).unwrap_or(false);
+                    let request = source.clone();
+                    let more = index + 1 < sources.len();
+                    let result;
+                    (lane, result) = spawn_blocking(cx.background_executor(), move || {
+                        // Release the driver on this worker, even on error or close.
+                        let (connection, config, mut budget) = lane.ok_or(CHANGED)?;
+                        if !active {
+                            return Err(CHANGED.to_string());
+                        }
+                        let result = request.read(&config, &connection, &mut budget)?;
+                        Ok((more.then_some((connection, config, budget)), result))
+                    })
+                    .await?;
+                    results.push(result);
                 }
-                Ok(_) => Err(CHANGED.into()),
-                Err(_) => Err("Could not open a separate read connection for this board.".into()),
-            };
+                Ok(results)
+            }
+            .await;
             _ = workspace.update(cx, |w, cx| {
                 let result = if current(w) {
                     data
@@ -409,12 +505,19 @@ impl Library {
             && !board.name.chars().any(char::is_control)
             && !board.source.trim().is_empty()
             && board.source.len() <= visual::MAX_SOURCE
-            && dataset::validate(&board.data).is_ok()
-            && board.refresh.as_ref().is_none_or(|r| {
-                r.target == self.target
-                    && r.sql.len() <= MAX_SQL_BYTES
-                    && r.same_columns(&board.data)
-            })
+            && board.validate_size().is_ok()
+            && board
+                .parts()
+                .all(|(data, source)| match (board.refresh.as_ref(), source) {
+                    (None, None) => true,
+                    (Some(primary), Some(r)) => {
+                        r.target == self.target
+                            && r.same_scope(primary)
+                            && r.sql.len() <= MAX_SQL_BYTES
+                            && r.same_columns(data)
+                    }
+                    _ => false,
+                })
     }
 
     pub(super) fn save(&mut self, board: Board) -> Result<(), String> {
@@ -473,6 +576,7 @@ mod tests {
 
     fn board(config: &ConnectionConfig) -> Board {
         Board {
+            extra: vec![],
             name: "Regional sales".into(),
             source: "return { title = 'Regional sales' }".into(),
             data: bounded(&db::result(&["region", "amount"], &[&[Some("West"), None]])).unwrap(),
@@ -501,20 +605,28 @@ mod tests {
         let reader = Connection::open_for_agent(config.clone()).unwrap();
         let mut source = board(&config).refresh.unwrap();
         assert_eq!(
-            source.read(&config, &reader).unwrap().rows[0].get(1),
+            source
+                .read(&config, &reader, &mut Budget::default())
+                .unwrap()
+                .rows[0]
+                .get(1),
             Some("41")
         );
         writer
             .execute_batch("UPDATE sales SET amount = 42")
             .unwrap();
         assert_eq!(
-            source.read(&config, &reader).unwrap().rows[0].get(1),
+            source
+                .read(&config, &reader, &mut Budget::default())
+                .unwrap()
+                .rows[0]
+                .get(1),
             Some("42")
         );
         source.sql = "SELECT amount, region FROM sales".into();
         assert!(
             source
-                .read(&config, &reader)
+                .read(&config, &reader, &mut Budget::default())
                 .unwrap_err()
                 .contains("columns changed")
         );
@@ -528,14 +640,20 @@ mod tests {
         ] {
             source.sql = statement.into();
             assert_eq!(
-                source.read(&config, &reader).unwrap_err(),
+                source
+                    .read(&config, &reader, &mut Budget::default())
+                    .unwrap_err(),
                 REFUSED,
                 "{statement}"
             );
         }
         source.sql = "SELECT * FROM sales LIMIT 50".into();
         assert_eq!(
-            source.read(&config, &reader).unwrap().rows[0].get(1),
+            source
+                .read(&config, &reader, &mut Budget::default())
+                .unwrap()
+                .rows[0]
+                .get(1),
             Some("42")
         );
     }
@@ -561,6 +679,81 @@ mod tests {
             ))
             .is_err()
         );
+    }
+
+    #[test]
+    fn linked_results_round_trip_in_order_or_reject_the_whole_change() {
+        store::tests::with_home(|| {
+            let config = sqlite("sales.sqlite");
+            let mut library = Library::open("shop", &config).unwrap();
+            let mut saved = board(&config);
+            library.save(saved.clone()).unwrap();
+            let old = store::read_file(&library.path).unwrap().unwrap();
+            assert!(!old.contains(r#""extra""#));
+            assert!(
+                Library::open("shop", &config).unwrap().boards[0]
+                    .extra
+                    .is_empty()
+            );
+
+            let mut source = saved.refresh.clone().unwrap();
+            source.sql = "SELECT count(*) AS orders FROM sales".into();
+            source.columns = vec!["orders".into()];
+            saved.extra.push(Dataset {
+                data: bounded(&db::result(&["orders"], &[&[Some("8")]])).unwrap(),
+                refresh: Some(source),
+            });
+            library.save(saved.clone()).unwrap();
+            let copy = Library::open("shop", &config).unwrap();
+            let loaded = &copy.boards[0];
+            assert!(loaded.datasets().eq(saved.datasets()));
+            let reads = loaded.sources().unwrap();
+            assert_eq!(reads.len(), 2);
+            assert!(reads[0].sql.starts_with("SELECT region"));
+            assert!(reads[1].sql.starts_with("SELECT count"));
+            for field in ["missing", "target", "schema", "database", "columns"] {
+                let mut invalid = saved.clone();
+                let extra = &mut invalid.extra[0];
+                let source = extra.refresh.as_mut().unwrap();
+                match field {
+                    "target" => source.target = target("other", &config),
+                    "schema" => source.schema = Some("other".into()),
+                    "database" => source.database = Some("other".into()),
+                    "columns" => source.columns.clear(),
+                    _ => extra.refresh = None,
+                }
+                assert!(invalid.sources().is_none());
+                assert!(library.save(invalid).is_err());
+            }
+            assert!(
+                Library::open("shop", &config).unwrap().boards[0]
+                    .datasets()
+                    .eq(saved.datasets())
+            );
+        });
+    }
+
+    #[test]
+    fn the_board_limits_apply_to_the_combined_results() {
+        let mut b = board(&sqlite("sample"));
+        b.refresh = None;
+        let sample = Dataset {
+            data: b.data.clone(),
+            refresh: None,
+        };
+        b.extra = vec![sample.clone(); visual::MAX_DATASETS - 1];
+        assert!(b.validate_size().is_ok());
+        b.extra.push(sample);
+        assert!(b.validate_size().is_err());
+        b.extra.truncate(1);
+        b.extra[0].data = bounded(&db::result(&["n"], &vec![&[Some("0")][..]; LIMIT])).unwrap();
+        assert_eq!(b.validate_size().unwrap_err(), LARGE);
+        b.extra[0].data = bounded(&db::result(&["n"; MAX_COLUMNS], &[])).unwrap();
+        assert_eq!(b.validate_size().unwrap_err(), LARGE);
+        let large = "x".repeat(MAX_DATA / 2);
+        b.data = bounded(&db::result(&["n"], &[&[Some(&large)]])).unwrap();
+        b.extra[0].data = b.data.clone();
+        assert_eq!(b.validate_size().unwrap_err(), LARGE);
     }
 
     #[test]

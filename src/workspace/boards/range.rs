@@ -5,18 +5,18 @@ use super::*;
 use gpui_component::slider::{Slider, SliderEvent, SliderState, SliderValue};
 
 pub(super) struct OrderedRange {
-    column: usize,
+    pub(super) column: usize,
     labels: Arc<Vec<Category>>,
     slots: Vec<usize>,
     label_width: f32,
     first: usize,
-    last: usize,
+    pub(super) last: usize,
     slider: Option<Entity<SliderState>>,
 }
 
 impl OrderedRange {
     pub(super) fn new(data: &db::QueryResult, rows: &[usize], column: usize) -> Option<Self> {
-        let (labels, slots) = categories(data, rows, column, true);
+        let (labels, slots) = categories(data, rows, 0, column, true);
         // A single value offers no choice and no usable slider domain.
         (labels.len() > 1).then(|| Self {
             column,
@@ -233,7 +233,7 @@ mod tests {
     use super::*;
 
     fn canvas(rows: &[&[Option<&str>]]) -> Canvas {
-        Canvas::new(Board {
+        Canvas::new(Board {extra:vec![],
             name: "Orders".into(),
             source: r#"{"title":"Orders","filter":1,"range":0,"cards":[
                 {"kind":"kpi","title":"Rate","aggregate":"ratio","y":2,"denominator":3,"format":"percent"},
@@ -245,7 +245,7 @@ mod tests {
     }
 
     fn rate(canvas: &Canvas) -> &str {
-        let Content::Kpi(value) = &canvas.views[0].content else {
+        let Content::Kpi(value, _) = &canvas.views[0].content else {
             panic!()
         };
         value
@@ -261,17 +261,21 @@ mod tests {
         ]);
         c.range.as_mut().unwrap().last = 1;
         c.recompute();
-        assert_eq!(c.rows, [0, 1, 3]);
+        assert_eq!(c.sets[0].rows, [0, 1, 3]);
         assert_eq!(rate(&c), "40%");
         c.select(Some(c.filters[0].key));
-        assert_eq!(c.rows, [0, 1]);
+        assert_eq!(c.sets[0].rows, [0, 1]);
         assert_eq!(rate(&c), "20%");
-        c.select(Some(Selection { column: 0, row: 1 }));
-        assert_eq!(c.rows, [1]);
-        c.clear_column(0);
-        assert_eq!(c.rows, [0, 1]);
+        c.select(Some(Selection {
+            dataset: 0,
+            column: 0,
+            row: 1,
+        }));
+        assert_eq!(c.sets[0].rows, [1]);
+        c.clear_column(0, 0);
+        assert_eq!(c.sets[0].rows, [0, 1]);
         c.select(None);
-        assert_eq!(c.rows, [0, 1, 2, 3]);
+        assert_eq!(c.sets[0].rows, [0, 1, 2, 3]);
         assert!(!c.range.as_ref().unwrap().active());
     }
 
@@ -294,7 +298,7 @@ mod tests {
         assert_eq!(rate(&c), "—");
         assert!(c.views[0].caption.contains("Zero denominator"));
         c.select(Some(c.filters[1].key));
-        assert!(c.rows.is_empty());
+        assert!(c.sets[0].rows.is_empty());
         assert_eq!(rate(&c), "—");
         assert!(canvas(&[]).range.is_none());
         assert!(canvas(&[&[None, None, None, None]]).range.is_none());
