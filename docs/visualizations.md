@@ -8,17 +8,19 @@ and drilling into December shows only December rows for Europe. A new choice
 on the same column replaces the previous one. Click a selected value marked
 **×** to remove just that filter, or **All** to clear every filter.
 
-For example, suppose the result has columns `month`, `revenue` and `region`,
-in that order. Paste this JSON into the editor to compare monthly sales and
-filter by region.
+For example, suppose the result has columns `month`, `revenue`, `region`
+and `orders`, in that order, with months in chronological order. Paste this
+JSON into the editor to compare monthly sales and revenue per order. Pick
+a region and a range of months to recalculate the whole board.
 
 ```json
 {
   "title": "Sales overview",
   "filter": 2,
+  "range": 0,
   "cards": [
     {"kind": "kpi", "title": "Revenue", "aggregate": "sum", "y": 1},
-    {"kind": "kpi", "title": "Rows", "aggregate": "count"},
+    {"kind": "kpi", "title": "Revenue per order", "aggregate": "ratio", "y": 1, "denominator": 3, "format": "usd"},
     {"kind": "area", "title": "Revenue by month", "x": 0, "y": 1, "aggregate": "sum", "wide": true},
     {"kind": "ranking", "title": "Top regions", "x": 2, "y": 1, "aggregate": "sum", "format": "usd"},
     {"kind": "heatmap", "title": "Regional sales", "x": 0, "group": 2, "y": 1, "aggregate": "sum", "format": "compact", "wide": true},
@@ -34,12 +36,23 @@ filter by region.
 - Column numbers start at 0. The optional board field `filter` chooses the
   column for the filter buttons. Set `wide` to `true` on a card to request a
   full row.
+- Set the optional board field `range` to the column for an inclusive
+  interval. The control follows the order in which distinct values first
+  appear. Use `ORDER BY` in your query for ISO dates, month labels or fiscal
+  periods. Drag either handle or choose exact endpoints from **Start of
+  range** and **End of range**. **Reset this range** keeps category and
+  drill-down filters. The slider appears when the column has at least two
+  distinct values.
 - `bar`, `line` and `area` require `x`. Supply a numeric `y` for each row,
   or group by `x` with `aggregate` set to `sum`, `avg`, `min` or `max`. The
   default `none` keeps the original row order. Order your query for time
   series. Check the caption for skipped values or omitted points.
 - A `kpi` needs an aggregate and has no `x`. On charts and KPIs,
   `"aggregate": "count"` counts rows, including nulls. Omit `y` for counts.
+- A ratio KPI divides the sum of `y` by the sum of `denominator` for the
+  current selection. Both fields are column numbers. DBDelve skips a row
+  if either value is missing or nonnumeric. A zero denominator total or
+  no usable pairs gives a dash. Only ratio KPIs accept `denominator`.
 - A `ranking` takes the same fields as a bar chart. It sorts the measures
   from highest to lowest and shows up to six entries. Click a bar to filter
   the board by that category.
@@ -59,6 +72,16 @@ filter by region.
   board rows in the current selection. For whole-table totals, aggregate in
   SQL before creating the board.
 
+### Conversion rates
+
+If one month has 2 orders from 10 visits and the next has 8 orders from
+90 visits, selecting both months gives 10 orders from 100 visits, or 10%.
+With orders in column 1 and visits in column 2, add this card to `cards`.
+
+```json
+{"kind": "kpi", "title": "Conversion", "aggregate": "ratio", "y": 1, "denominator": 2, "format": "percent"}
+```
+
 ## Luau layouts
 
 Choose **Copy Luau example** in the editor or paste this equivalent layout.
@@ -69,9 +92,10 @@ creates a card of kind `table`.
 return dashboard {
     title = "Sales overview",
     filter = 2,
+    range = 0,
     cards = {
         kpi {title = "Revenue", aggregate = "sum", y = 1},
-        kpi {title = "Rows", aggregate = "count"},
+        kpi {title = "Revenue per order", aggregate = "ratio", y = 1, denominator = 3, format = "usd"},
         area {title = "Revenue by month", x = 0, y = 1, aggregate = "sum", wide = true},
         ranking {title = "Top regions", x = 2, y = 1, aggregate = "sum", format = "usd"},
         heatmap {title = "Regional sales", x = 0, group = 2, y = 1, aggregate = "sum", format = "compact", wide = true},

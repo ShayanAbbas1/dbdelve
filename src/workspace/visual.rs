@@ -32,6 +32,8 @@ pub(super) struct Board {
     pub title: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub filter: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub range: Option<usize>,
     pub cards: Vec<Card>,
 }
 
@@ -44,6 +46,8 @@ pub(super) struct Card {
     pub x: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub y: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub denominator: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub group: Option<usize>,
     #[serde(default, skip_serializing_if = "Format::is_default")]
@@ -74,6 +78,7 @@ pub(super) enum Aggregate {
     Count,
     Min,
     Max,
+    Ratio,
     #[default]
     None,
 }
@@ -158,12 +163,19 @@ impl Card {
         if !title_ok(&self.title) {
             return Err("Use a single-line title of 1–100 characters.");
         }
-        if [self.x, self.y, self.group]
+        if [self.x, self.y, self.group, self.denominator]
             .into_iter()
             .flatten()
             .any(|i| i >= columns)
         {
             return Err("Column index outside this result. The first column is 0.");
+        }
+        if self.aggregate == Aggregate::Ratio {
+            if self.kind != Kind::Kpi || self.y.is_none() || self.denominator.is_none() {
+                return Err("A ratio needs a KPI with y and denominator columns.");
+            }
+        } else if self.denominator.is_some() {
+            return Err("Only a ratio KPI uses a denominator column.");
         }
         if self.kind != Kind::Heatmap && self.group.is_some() {
             return Err("Only a heatmap uses a group column.");
@@ -239,6 +251,9 @@ pub(super) fn parse(source: &str, columns: usize) -> Result<Board, String> {
     }
     if board.filter.is_some_and(|i| i >= columns) {
         return Err("Choose a filter column in this result.".into());
+    }
+    if board.range.is_some_and(|i| i >= columns) {
+        return Err("Choose a range column in this result.".into());
     }
     for (index, card) in board.cards.iter().enumerate() {
         card.validate(columns)
@@ -359,9 +374,53 @@ mod tests {
                 .unwrap()
                 .0
         };
-        let json = parse(example("```json"), 3).unwrap();
-        let luau = parse(example("```lua"), 3).unwrap();
+        let json = parse(example("```json"), 4).unwrap();
+        let luau = parse(example("```lua"), 4).unwrap();
         assert_eq!(json, luau);
+        assert_eq!(json.range, Some(0));
+        assert!(
+            json.cards
+                .iter()
+                .any(|card| card.aggregate == Aggregate::Ratio && card.denominator == Some(3))
+        );
+    }
+
+    #[test]
+    fn ordered_ranges_and_ratio_operands_bind_only_to_result_columns() {
+        let source = r#"return dashboard { title="Funnel", filter=0, range=0, cards={
+            kpi {title="Conversion", aggregate="ratio", y=1, denominator=2, format="percent"}
+        }}"#;
+        let board = parse(source, 3).unwrap();
+        assert_eq!(board.range, board.filter);
+        assert_eq!(board.cards[0].format, Format::Percent);
+        let json = serde_json::to_string(&board).unwrap();
+        assert_eq!(parse(&json, 3).unwrap(), board);
+        for invalid in [
+            source.replace("range=0", "range=3"),
+            source.replace("range=0", "range=-1"),
+            source.replace("range=0", "range=1.5"),
+            source.replace("denominator=2", "denominator=3"),
+            source.replace("denominator=2,", ""),
+            source.replace("y=1,", ""),
+            source.replace("y=1", "y=3"),
+            source.replace("y=1", "x=0, y=1"),
+            source.replace("ratio", "sum"),
+            source.replace("kpi {", "ranking {x=0,"),
+            source.replace("kpi {", "heatmap {x=0, group=1,"),
+            json.replace("\"range\":0", "\"range\":true"),
+            json.replace("\"denominator\":2", "\"denominator\":null"),
+        ] {
+            assert!(parse(&invalid, 3).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn legacy_sources_omit_range_and_denominator_after_a_round_trip() {
+        let board = parse(LUA_EXAMPLE, 1).unwrap();
+        assert!(board.range.is_none());
+        let saved = serde_json::to_string(&board).unwrap();
+        assert!(!saved.contains("range") && !saved.contains("denominator"));
+        assert_eq!(parse(&saved, 1).unwrap(), board);
     }
 
     #[test]

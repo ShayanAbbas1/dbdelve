@@ -13,7 +13,9 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
+mod range;
 mod rich;
+use range::OrderedRange;
 
 const PAGE: usize = 6;
 const TABLE_COLUMNS: usize = 12;
@@ -32,6 +34,7 @@ fn starter(data: &db::QueryResult) -> String {
     let name = |i: usize| short(&data.columns[i].name);
     let mut cards = vec![Card {
         group: None,
+        denominator: None,
         format: Default::default(),
         title: "Rows".into(),
         kind: Kind::Kpi,
@@ -44,6 +47,7 @@ fn starter(data: &db::QueryResult) -> String {
         for (title, aggregate) in [("Total", Aggregate::Sum), ("Average", Aggregate::Avg)] {
             cards.push(Card {
                 group: None,
+                denominator: None,
                 format: Default::default(),
                 title: format!("{title} {}", name(i)),
                 kind: Kind::Kpi,
@@ -63,6 +67,7 @@ fn starter(data: &db::QueryResult) -> String {
     };
     cards.push(Card {
         group: None,
+        denominator: None,
         format: Default::default(),
         title: title(y),
         kind: Kind::Bar,
@@ -78,6 +83,7 @@ fn starter(data: &db::QueryResult) -> String {
     if let Some(i) = y {
         cards.push(Card {
             group: None,
+            denominator: None,
             format: Default::default(),
             title: second
                 .map(|j| title(Some(j)))
@@ -95,6 +101,7 @@ fn starter(data: &db::QueryResult) -> String {
     }
     cards.push(Card {
         group: None,
+        denominator: None,
         format: Default::default(),
         title: "Records".into(),
         kind: Kind::Table,
@@ -106,6 +113,7 @@ fn starter(data: &db::QueryResult) -> String {
     serde_json::to_string_pretty(&visual::Board {
         title: format!("{} overview", y.map(name).unwrap_or_else(|| name(x))),
         filter: Some(x),
+        range: None,
         cards,
     })
     .expect("board fields are JSON values")
@@ -212,6 +220,7 @@ fn amount(data: &db::QueryResult, row: usize, card: &Card) -> Option<f64> {
 fn caption(data: &db::QueryResult, card: &Card, skipped: usize) -> String {
     let mut caption = match card.aggregate {
         Aggregate::Count => "Row count",
+        Aggregate::Ratio => "Ratio",
         Aggregate::Sum => "Sum",
         Aggregate::Avg => "Average",
         Aggregate::Min => "Minimum",
@@ -222,10 +231,45 @@ fn caption(data: &db::QueryResult, card: &Card, skipped: usize) -> String {
     if let Some(y) = card.y {
         caption.push_str(&format!(" · {}", short(&data.columns[y].name)));
     }
+    if let Some(column) = card.denominator {
+        caption.push_str(&format!(" / {}", short(&data.columns[column].name)));
+    }
     if skipped > 0 {
         caption.push_str(&format!(" · {skipped} skipped"));
     }
     caption
+}
+
+// Only complete numeric pairs contribute. A conversion rate is total
+// conversions divided by total opportunities, not an average of row rates.
+fn ratio(data: &db::QueryResult, card: &Card, rows: &[usize]) -> View {
+    let denominator = card.denominator.expect("validated ratio denominator");
+    let (mut top, mut bottom, mut skipped) = (0., 0., 0);
+    for &row in rows {
+        match (
+            amount(data, row, card),
+            number(data.rows[row].get(denominator)),
+        ) {
+            (Some(n), Some(d)) => {
+                top += n;
+                bottom += d;
+            }
+            _ => skipped += 1,
+        }
+    }
+    let mut caption = caption(data, card, skipped);
+    let value = if bottom == 0. {
+        if rows.len() != skipped {
+            caption.push_str(" · Zero denominator");
+        }
+        "—".to_owned()
+    } else {
+        card.format.display(top / bottom)
+    };
+    View {
+        content: Content::Kpi(value),
+        caption,
+    }
 }
 
 fn project(data: &db::QueryResult, card: &Card, rows: &[usize]) -> View {
@@ -234,6 +278,9 @@ fn project(data: &db::QueryResult, card: &Card, rows: &[usize]) -> View {
             content: Content::Table,
             caption: String::new(),
         };
+    }
+    if card.aggregate == Aggregate::Ratio {
+        return ratio(data, card, rows);
     }
     if card.kind == Kind::Heatmap {
         return rich::heatmap(data, card, rows);
@@ -302,6 +349,7 @@ struct Canvas {
     spec: visual::Board,
     filters: Arc<Vec<Category>>,
     selections: Vec<Selection>,
+    range: Option<OrderedRange>,
     rows: Vec<usize>,
     views: Vec<View>,
     page: usize,
@@ -317,7 +365,11 @@ impl Canvas {
                 .map(|x| categories(&board.data, &all, x, true).0)
                 .unwrap_or_default(),
         );
+        let range = spec
+            .range
+            .and_then(|column| OrderedRange::new(&board.data, &all, column));
         let mut canvas = Self {
+            range,
             board,
             spec,
             filters,
@@ -344,6 +396,9 @@ impl Canvas {
     fn select_keys(&mut self, keys: &[Selection]) {
         if keys.is_empty() {
             self.selections.clear();
+            if let Some(range) = self.range.as_mut() {
+                range.reset();
+            }
         }
         for &key in keys {
             self.selections.retain(|s| s.column != key.column);
@@ -361,9 +416,11 @@ impl Canvas {
         let data = &self.board.data;
         self.rows = (0..data.rows.len())
             .filter(|&i| {
-                self.selections
-                    .iter()
-                    .all(|s| data.rows[i].get(s.column) == data.rows[s.row].get(s.column))
+                self.range.as_ref().is_none_or(|r| r.contains(i))
+                    && self
+                        .selections
+                        .iter()
+                        .all(|s| data.rows[i].get(s.column) == data.rows[s.row].get(s.column))
             })
             .collect();
         self.views = self
@@ -533,7 +590,8 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         match board {
-            Ok(board) => {
+            Ok(mut board) => {
+                board.mount_range(cx);
                 self.close_settings(window, cx);
                 self.board = Some(board);
                 cx.notify();
@@ -585,6 +643,7 @@ impl Workspace {
                 Ok("Updated rows · Save to keep this refresh".into())
             }));
         }
+        studio.mount_range(cx);
         cx.notify();
     }
     fn board_select(&mut self, choice: Option<Selection>, cx: &mut Context<Self>) {
@@ -598,6 +657,7 @@ impl Workspace {
             })
         {
             canvas.select_keys(keys);
+            studio.mount_range(cx);
             studio.feedback = None;
             cx.notify();
         }
@@ -688,6 +748,7 @@ impl Workspace {
         if let Err(error) = result {
             studio.feedback = Some(Err(error));
         }
+        studio.mount_range(cx);
         cx.notify();
     }
     fn start_board_refresh(&mut self, cx: &mut Context<Self>) {
@@ -789,11 +850,18 @@ impl Canvas {
             row =
                 row.child(line(short(&data.columns[column].name)).font_weight(FontWeight::MEDIUM));
         }
+        let limited = self.range.as_ref().is_some_and(OrderedRange::active);
         if self.spec.filter.is_some() || !self.selections.is_empty() {
             row = row.child(
-                choice_button("board-clear", "All", self.selections.is_empty(), t, cx)
-                    .debug_selector(|| "board-clear".into())
-                    .on_click(cx.listener(|w, _, _, cx| w.board_select(None, cx))),
+                choice_button(
+                    "board-clear",
+                    "All",
+                    self.selections.is_empty() && !limited,
+                    t,
+                    cx,
+                )
+                .debug_selector(|| "board-clear".into())
+                .on_click(cx.listener(|w, _, _, cx| w.board_select(None, cx))),
             );
         }
         let mut shown = false;
@@ -854,6 +922,9 @@ impl Canvas {
                 .debug_selector(move || format!("board-selection-{}", s.column))
                 .on_click(cx.listener(move |w, _, _, cx| w.clear_board_column(s.column, cx))),
             );
+        }
+        if let Some(range) = &self.range {
+            row = row.child(range.render(data, t, cx));
         }
         let partial = if data.capped_from.is_some() || data.stopped.is_some() {
             " · Partial result"
@@ -1097,7 +1168,7 @@ impl Studio {
             .as_ref()
             .map_or(0, |canvas| canvas.board.data.rows.len())
     }
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     pub(super) fn visible_rows(&self) -> usize {
         self.canvas.as_ref().unwrap().rows.len()
     }
@@ -1186,9 +1257,9 @@ impl Studio {
                 .child(action("board-apply","Apply changes",Tone::Primary,Action::Apply,t,cx)))
                 .child(div().debug_selector(||"board-editor".into()).min_h_0().flex_1().child(Textarea::new(input).h(gpui::relative(1.)).appearance(false).aria_label("Board source"))))
             .child(panel(t).w(px(290.)).child(title("Columns")).child(columns)
-                .child("Use column numbers for x, y and filter. A heatmap also needs a group column. Change the title to save a separate board.")
+                .child("Use column numbers for x, y, filter and range. A range follows result order. A heatmap needs group. Change the title to save a separate board.")
                 .child("Cards · kpi, bar, line, area, ranking, heatmap, table")
-                .child("Aggregates · sum, avg, count, min, max, none")
+                .child("Aggregates · sum, avg, count, min, max, none. A ratio KPI divides the sum of y by the sum of denominator.")
                 .child("KPI, ranking and heatmap formats · number, usd, eur, gbp, compact, percent")
                 .child(action("board-example","Copy Luau example",Tone::Quiet,Action::Sample,t,cx))).into_any_element()
     }

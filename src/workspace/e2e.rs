@@ -55418,3 +55418,50 @@ fn a_wide_board_table_pages_through_every_column(cx: &mut TestAppContext) {
         quit(workspace, cx);
     });
 }
+
+#[gpui::test]
+fn board_range_tracks_labels_and_resets_without_rerunning_sql(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        resize_to(&workspace, cx, 1180., false);
+        run_in_front(
+            &workspace,
+            cx,
+            "WITH months(m) AS (VALUES ('Jan'),('Feb'),('Mar'),('Apr'),('May')) SELECT m, name, 5, 20 FROM months CROSS JOIN (SELECT 'West' AS name UNION ALL SELECT 'East')",
+        );
+        let history = history_sql(&workspace, cx);
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_board(
+                r#"{"title":"Rates","filter":1,"range":0,"cards":[
+                    {"kind":"kpi","title":"Rate","aggregate":"ratio","y":2,"denominator":3,"format":"percent"},
+                    {"kind":"table","title":"Records"}
+                ]}"#.into(), window, cx)
+        });
+        settle(cx);
+        let rows = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |w, _| w.board.as_ref().unwrap().visible_rows())
+        };
+        assert_eq!(rows(cx), 10);
+        click_selector(cx, "board-range-end");
+        click_selector(cx, "board-range-end-2");
+        assert_eq!(rows(cx), 6);
+        click_selector(cx, "board-filter-0");
+        assert_eq!(rows(cx), 3);
+        click_selector(cx, "board-range-start");
+        click_selector(cx, "board-range-start-1");
+        assert_eq!(rows(cx), 2);
+        click_selector(cx, "board-range-reset");
+        assert_eq!(rows(cx), 5, "reset keeps the selected region");
+        let track = cx.debug_bounds("board-range-track").unwrap();
+        let mut point = track.center();
+        point.x = track.left() + track.size.width * 0.75;
+        cx.simulate_click(point, gpui::Modifiers::default());
+        settle(cx);
+        assert_eq!(rows(cx), 4);
+        click_selector(cx, "board-clear");
+        assert_eq!(rows(cx), 10);
+        click_selector(cx, "board-close");
+        assert_eq!(history_sql(&workspace, cx), history);
+        quit(workspace, cx);
+    });
+}
