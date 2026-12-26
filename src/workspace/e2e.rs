@@ -2586,6 +2586,7 @@ fn split_screen_focus_keeps_a_parked_batch_paused(cx: &mut TestAppContext) {
             let a = w.profile().unwrap();
             assert_eq!(a.session.parked, [(tab, a.generation)]);
         });
+        cx.executor().allow_parking();
         cx.simulate_input("select 1; select 2;");
         cx.simulate_keystrokes("secondary-a secondary-enter");
         settle(cx);
