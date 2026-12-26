@@ -69,8 +69,17 @@ impl Workspace {
         let width = layout::FORM_WIDTH
             .min(viewport.width.as_f32() - 2. * layout::SPACE_LG)
             .max(0.);
-        let tallest =
-            (viewport.height.as_f32() - layout::TITLEBAR_HEIGHT - 2. * layout::FORM_TOP).max(0.);
+        // On short windows reclaim the outer margins before a long error
+        // can crowd out the fields or push the action row below the card.
+        let available = viewport.height.as_f32() - layout::TITLEBAR_HEIGHT;
+        let compact =
+            available - 2. * layout::FORM_TOP < layout::chrome(6. * layout::FORM_ROW_HEIGHT);
+        let top = if compact {
+            layout::SPACE_SM
+        } else {
+            layout::FORM_TOP
+        };
+        let tallest = (available - 2. * top).max(0.);
         let elapsed = if cx.reduce_motion() {
             f32::INFINITY
         } else {
@@ -99,10 +108,11 @@ impl Workspace {
                     .flex()
                     .flex_col()
                     .items_center()
-                    .pt(px(layout::FORM_TOP))
+                    .pt(px(top))
                     .child(
                         welcome::posed(div().relative(), welcome::pose(Part::Form, false, elapsed))
                             .flex_shrink_0()
+                            .debug_selector(|| "connection-card".into())
                             .w(px(width))
                             .max_h(px(tallest))
                             .flex()
@@ -131,7 +141,7 @@ impl Workspace {
                                     ))
                                     .child(self.render_form_sections(t, window, cx)),
                             )
-                            .child(self.render_form_footer(t, cx)),
+                            .child(self.render_form_footer(compact, t, cx)),
                     ),
             )
     }
@@ -1526,8 +1536,14 @@ impl Workspace {
     }
 
     /// Test and what it last said, then the way out and the way in.
-    fn render_form_footer(&self, t: Theme, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_form_footer(
+        &self,
+        compact: bool,
+        t: Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let form = self.form.as_ref().expect("drawn only on the form");
+        let status_rows = if compact { 1. } else { 2. };
         let status = footer_status(
             form.notice.as_ref(),
             form.error.as_ref(),
@@ -1539,6 +1555,7 @@ impl Workspace {
             "Connect"
         };
         let actions = div()
+            .flex_shrink_0()
             .flex()
             .items_center()
             .gap(px(layout::SPACE_SM))
@@ -1591,7 +1608,7 @@ impl Workspace {
                             .id("connection-status")
                             .flex_1()
                             .min_w_0()
-                            .max_h(px(layout::chrome(2. * layout::FORM_ROW_HEIGHT)))
+                            .max_h(px(layout::chrome(status_rows * layout::FORM_ROW_HEIGHT)))
                             .overflow_y_scroll()
                             .text_size(px(layout::chrome(layout::TEXT_SM)))
                             .text_color(if status == Status::Failed {

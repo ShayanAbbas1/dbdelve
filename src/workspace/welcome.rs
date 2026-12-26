@@ -932,11 +932,10 @@ impl Workspace {
         let Some(form) = &self.form else {
             return;
         };
-        if !matches!(engine.fields(), Fields::Account | Fields::Warehouse) {
-            let url = form.url.clone();
-            url.update(cx, |input, cx| input.set_value(text, window, cx));
-            self.fill_from_url(window, cx);
-        }
+        // Even forms without a URL row need the parser's manual entry guidance.
+        form.url
+            .update(cx, |input, cx| input.set_value(text, window, cx));
+        self.fill_from_url(window, cx);
         self.welcome_url
             .update(cx, |input, cx| input.set_value("", window, cx));
         cx.notify();
