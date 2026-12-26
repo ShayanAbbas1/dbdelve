@@ -9826,8 +9826,9 @@ fn settings_centers_over_the_editor_and_returns_focus_on_dismissal(cx: &mut Test
         settle(cx);
         let scrim = cx.debug_bounds("settings-scrim").expect("modal backdrop");
         let panel = cx.debug_bounds("settings-panel").expect("settings card");
-        assert!(panel.size.width <= gpui::px(540.));
-        assert!(panel.size.height <= gpui::px(520.));
+        assert!(panel.size.width <= gpui::px(840.));
+        assert!(panel.size.height >= scrim.size.height * 0.8);
+        assert!(panel.size.height < scrim.size.height);
         assert!((panel.center().x - scrim.center().x).abs() <= gpui::px(1.));
         assert!((panel.center().y - scrim.center().y).abs() <= gpui::px(1.));
 
@@ -9859,6 +9860,32 @@ fn settings_centers_over_the_editor_and_returns_focus_on_dismissal(cx: &mut Test
         settle(cx);
         assert_eq!(front_dialog(&workspace, cx), None);
         assert!(editor_has_keyboard(&workspace, cx));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn settings_moves_navigation_above_the_content_on_narrow_windows(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_resize(gpui::size(gpui::px(1500.), gpui::px(960.)));
+        cx.simulate_keystrokes("secondary-,");
+        settle(cx);
+        let nav = cx.debug_bounds("settings-navigation").expect("sidebar");
+        let body = cx.debug_bounds("settings-body").unwrap();
+        assert!(nav.right() <= body.left());
+        assert!(body.size.height > gpui::px(650.));
+        cx.simulate_input("sorting");
+        settle(cx);
+
+        cx.simulate_resize(gpui::size(gpui::px(620.), gpui::px(520.)));
+        settle(cx);
+        assert!(cx.debug_bounds("settings-navigation").is_none());
+        let panel = cx.debug_bounds("settings-panel").unwrap();
+        let body = cx.debug_bounds("settings-body").unwrap();
+        assert!(panel.size.width < gpui::px(620.));
+        assert!(body.size.height > gpui::px(200.));
+        assert!(workspace.read_with(cx, |w, _| w.settings_matches.is_some()));
         quit(workspace, cx);
     });
 }

@@ -703,9 +703,15 @@ struct Shown<'a> {
 
 pub(crate) fn render_settings_panel(
     workspace: &Workspace,
+    window: &gpui::Window,
     cx: &mut Context<Workspace>,
-) -> AnyElement {
+) -> Option<AnyElement> {
+    if !workspace.settings_open {
+        return None;
+    }
     let t = popup_theme(cx);
+    // Keep enough room for the longest segmented controls beside their labels.
+    let wide = window.viewport_size().width >= px(800.);
     let searching = workspace.settings_matches.is_some();
     let shown: Vec<Shown> = match &workspace.settings_matches {
         Some(found) => found
@@ -738,7 +744,72 @@ pub(crate) fn render_settings_panel(
             .into_any_element()
     };
 
-    div()
+    let matches = searching.then_some(shown.len());
+    let navigation = div()
+        .flex()
+        .flex_col()
+        .flex_shrink_0()
+        .when(wide, |nav| {
+            nav.debug_selector(|| "settings-navigation".into())
+                .w(px(layout::SETTINGS_NAV_WIDTH))
+                .border_r_1()
+                .border_color(t.border)
+                .bg(t.element_hover)
+                .child(settings_title(t))
+        })
+        .when(!wide, |nav| {
+            nav.child(render_header(workspace, wide, matches, t, cx))
+        })
+        .child(
+            div()
+                .flex_shrink_0()
+                .px(px(layout::SPACE_MD))
+                .pb(px(layout::SPACE_MD))
+                .child(
+                    Input::new(&workspace.settings_search)
+                        .cleanable(true)
+                        .prefix(
+                            icon(icon::SEARCH)
+                                .size(px(layout::chrome(layout::ICON_SIZE)))
+                                .text_color(t.text_muted),
+                        ),
+                ),
+        )
+        .child(render_tabs(workspace, wide, searching, t, cx));
+
+    let inset = if wide {
+        layout::SPACE_LG * 1.5
+    } else {
+        layout::SPACE_LG
+    };
+    let content = div()
+        .flex_1()
+        .min_h_0()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .when(wide, |pane| {
+            pane.child(render_header(workspace, wide, matches, t, cx))
+        })
+        .child(
+            div()
+                .id("settings-body")
+                .debug_selector(|| "settings-body".into())
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .smooth_scroll(&smooth("settings-body", cx))
+                .px(px(inset))
+                // Keep padding inside the scrolled child so scroll_to lands at zero.
+                .child(
+                    div()
+                        .pt(px(layout::SPACE_MD))
+                        .pb(px(layout::SPACE_LG * 2.))
+                        .child(body),
+                ),
+        );
+
+    let panel = div()
         .debug_selector(|| "settings-scrim".into())
         .absolute()
         .inset_0()
@@ -771,10 +842,9 @@ pub(crate) fn render_settings_panel(
                 }))
                 .w(px(layout::SETTINGS_PANEL_WIDTH))
                 .max_w(relative(0.94))
-                .h(px(layout::SETTINGS_PANEL_HEIGHT))
-                .max_h(relative(0.9))
+                .h(relative(if wide { 0.84 } else { 0.92 }))
                 .flex()
-                .flex_col()
+                .when(!wide, |card| card.flex_col())
                 .overflow_hidden()
                 .text_size(px(layout::chrome(layout::TEXT_MD)))
                 .text_color(t.text)
@@ -782,71 +852,24 @@ pub(crate) fn render_settings_panel(
                 .border_color(t.border_strong)
                 .rounded(px(layout::RADIUS_CARD))
                 .map(|card| raised_card(card, t))
-                .child(render_header(
-                    workspace,
-                    searching.then_some(shown.len()),
-                    t,
-                    cx,
-                ))
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .px(px(layout::SPACE_LG))
-                        .pb(px(layout::SPACE_MD))
-                        .child(
-                            Input::new(&workspace.settings_search)
-                                .cleanable(true)
-                                .prefix(
-                                    icon(icon::SEARCH)
-                                        .size(px(layout::chrome(layout::ICON_SIZE)))
-                                        .text_color(t.text_muted),
-                                ),
-                        ),
-                )
-                .child(render_tabs(workspace, searching, t, cx))
-                .child(
-                    div()
-                        .id("settings-body")
-                        .debug_selector(|| "settings-body".into())
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .smooth_scroll(&smooth("settings-body", cx))
-                        .px(px(layout::SPACE_LG))
-                        // On the one child rather than here, so scrolling it
-                        // to the top (`scroll_to`) lands at offset zero.
-                        .child(
-                            div()
-                                .pt(px(layout::SPACE_MD))
-                                .pb(px(layout::SPACE_LG * 2.))
-                                .child(body),
-                        ),
-                ),
+                .child(navigation)
+                .child(content),
         )
-        .into_any_element()
+        .into_any_element();
+    Some(panel)
 }
 
-fn render_header(
-    workspace: &Workspace,
-    matches: Option<usize>,
-    t: Theme,
-    cx: &mut Context<Workspace>,
-) -> impl IntoElement {
+fn settings_title(t: Theme) -> gpui::Div {
     let tile = layout::chrome(layout::PALETTE_TILE_SIZE);
-    let close = match chord_hint("show_editor", &workspace.settings.custom_keybindings) {
-        hint if hint.is_empty() => "Close".to_string(),
-        hint => format!("Close ({hint})"),
-    };
     div()
-        .flex_shrink_0()
         .flex()
+        .flex_shrink_0()
         .items_center()
-        .gap(px(layout::SPACE_MD))
-        .min_h(px(layout::chrome(layout::SETTINGS_HEADER_HEIGHT)))
+        .gap(px(layout::SPACE_SM))
         .px(px(layout::SPACE_LG))
+        .min_h(px(layout::chrome(layout::SETTINGS_HEADER_HEIGHT)))
         .child(
             div()
-                .flex_shrink_0()
                 .size(px(tile))
                 .flex()
                 .items_center()
@@ -859,13 +882,41 @@ fn render_header(
                         .text_color(t.on_accent),
                 ),
         )
-        .child(
-            div()
-                .flex_1()
-                .text_size(px(layout::chrome(layout::TEXT_LG)))
-                .font_weight(FontWeight::MEDIUM)
-                .child("Settings"),
-        )
+        .text_size(px(layout::chrome(layout::TEXT_LG)))
+        .font_weight(FontWeight::MEDIUM)
+        .child("Settings")
+}
+
+fn render_header(
+    workspace: &Workspace,
+    wide: bool,
+    matches: Option<usize>,
+    t: Theme,
+    cx: &mut Context<Workspace>,
+) -> impl IntoElement {
+    let close = match chord_hint("show_editor", &workspace.settings.custom_keybindings) {
+        hint if hint.is_empty() => "Close".to_string(),
+        hint => format!("Close ({hint})"),
+    };
+    div()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap(px(layout::SPACE_MD))
+        .min_h(px(layout::chrome(layout::SETTINGS_HEADER_HEIGHT)))
+        .pr(px(layout::SPACE_LG))
+        .when(!wide, |bar| bar.child(settings_title(t)))
+        .child(div().flex_1().when(wide, |title| {
+            title
+                .pl(px(layout::SPACE_LG * 1.5))
+                .text_size(px(layout::chrome(layout::TEXT_LG + 2.)))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(if matches.is_some() {
+                    "Search results"
+                } else {
+                    workspace.settings_tab.name()
+                })
+        }))
         .child(
             div()
                 .text_size(px(layout::chrome(layout::TEXT_SM)))
@@ -885,6 +936,7 @@ fn render_header(
                 t,
             )
             .accessibility_label("Close settings")
+            .tab_stop(!wide || matches.is_none())
             .tooltip(close)
             .on_click(cx.listener(|workspace, _: &ClickEvent, window, cx| {
                 workspace.close_settings(window, cx);
@@ -895,6 +947,7 @@ fn render_header(
 /// Search spans categories, so no single tab is active during a search.
 fn render_tabs(
     workspace: &Workspace,
+    wide: bool,
     searching: bool,
     t: Theme,
     cx: &mut Context<Workspace>,
@@ -902,14 +955,35 @@ fn render_tabs(
     let size = layout::chrome(layout::SETTINGS_TAB_SIZE);
     let tabs = SettingsTab::ALL.into_iter().map(|tab| {
         let active = !searching && tab == workspace.settings_tab;
-        segmented_icon_choice(
-            ("settings-tab", tab as usize),
-            tab.icon(),
-            tab.name(),
-            active,
-            true,
-            t,
-        )
+        let id = ("settings-tab", tab as usize);
+        if wide {
+            crate::ui::control(id, Tone::Quiet, Control::Compact)
+                .p_0()
+                .w_full()
+                .child(
+                    div()
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .gap(px(layout::SPACE_SM))
+                        .px(px(layout::SPACE_MD))
+                        .rounded(px(layout::RADIUS_CONTROL))
+                        .text_size(px(layout::chrome(layout::TEXT_MD)))
+                        .text_color(if active { t.text } else { t.text_muted })
+                        .when(active, |row| {
+                            row.bg(t.element_active).font_weight(FontWeight::MEDIUM)
+                        })
+                        .child(
+                            icon(tab.icon())
+                                .size(px(layout::chrome(layout::ICON_SIZE)))
+                                .text_color(if active { t.accent } else { t.text_muted }),
+                        )
+                        .child(tab.name()),
+                )
+        } else {
+            segmented_icon_choice(id, tab.icon(), tab.name(), active, true, t)
+        }
+        .flex_shrink_0()
         .accessibility_label(tab.name())
         .h(px(size))
         // A search spans all categories. Tab goes straight to its first result.
@@ -919,14 +993,18 @@ fn render_tabs(
         }))
     });
     div()
-        .flex_shrink_0()
+        .id("settings-categories")
         .flex()
-        .flex_wrap()
         .gap(px(layout::SPACE_XS))
-        .px(px(layout::SPACE_LG))
+        .px(px(layout::SPACE_MD))
         .pb(px(layout::SPACE_SM))
-        .border_b_1()
-        .border_color(t.border)
+        .when(wide, |tabs| tabs.flex_col().min_h_0().overflow_y_scroll())
+        .when(!wide, |tabs| {
+            tabs.flex_shrink_0()
+                .flex_wrap()
+                .border_b_1()
+                .border_color(t.border)
+        })
         .children(tabs)
 }
 

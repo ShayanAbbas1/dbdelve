@@ -2491,10 +2491,7 @@ impl Render for Workspace {
                         // visible one and the visibility dialog its row opens
                         // both arrive here as well as in front of a profile.
                         ("agent-approval", self.render_agent_approval(cx)),
-                        (
-                            "settings",
-                            self.settings_open.then(|| render_settings_panel(self, cx)),
-                        ),
+                        ("settings", render_settings_panel(self, window, cx)),
                         ("agent-audit", self.render_agent_audit(cx)),
                         // App-wide options, set with no connection open too;
                         // stacked as in front of a profile.
@@ -3575,10 +3572,7 @@ impl Render for Workspace {
                             // agent's unsolicited approval never covers one the user is
                             // already answering, and `escape` reaches it last.
                             ("agent-approval", self.render_agent_approval(cx)),
-                            (
-                                "settings",
-                                self.settings_open.then(|| render_settings_panel(self, cx)),
-                            ),
+                            ("settings", render_settings_panel(self, window, cx)),
                             ("agent-audit", self.render_agent_audit(cx)),
                             ("show-ddl", self.render_show_ddl(cx)),
                             ("filter-picker", self.render_filter_picker(window, cx)),

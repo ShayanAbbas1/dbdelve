@@ -226,8 +226,8 @@ pub mod layout {
     /// A keycap on the accent: its ink, faint.
     pub const KEYCAP_ON_ACCENT: f32 = 0.16;
 
-    pub const SETTINGS_PANEL_WIDTH: f32 = 540.0;
-    pub const SETTINGS_PANEL_HEIGHT: f32 = 520.0;
+    pub const SETTINGS_PANEL_WIDTH: f32 = 840.0;
+    pub const SETTINGS_NAV_WIDTH: f32 = 202.0;
     pub const SETTINGS_HEADER_HEIGHT: f32 = 46.0;
     pub const SETTINGS_TAB_SIZE: f32 = 32.0;
     pub const SETTINGS_ROW_HEIGHT: f32 = 56.0;
