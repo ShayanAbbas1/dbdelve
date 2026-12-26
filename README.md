@@ -1,5 +1,19 @@
 # DBDelve desktop demos
 
+**[Watch the 30-second portrait demo on a phone](https://raw.githubusercontent.com/ShayanAbbas1/dbdelve/codex/dashboard-demos/phone.mp4)**
+
+A cropped view of the real Codex session with a scripted local model. Europe is the middle heatmap row.
+
+## Month ranges and revenue per order
+
+[Watch both handles move and combine with a ranking selection](https://raw.githubusercontent.com/ShayanAbbas1/dbdelve/codex/dashboard-demos/range.mp4) · [Luau source](range.luau)
+
+![Sales overview with range handles](range.png)
+
+Dragging to July through September and choosing Europe leaves $28,920 and 346 orders. Dividing these totals yields $83.58 per order.
+
+![Europe for July through September](quarter.png)
+
 All recordings use synthetic sales data. Click a video link to play or download the MP4. Each screenshot opens separately.
 
 ## Agent dashboards
