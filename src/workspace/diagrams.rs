@@ -175,6 +175,7 @@ impl Workspace {
             },
         });
         profile.session.place_last(session::TabKey::Object(id));
+        self.register_pane_tab(Tab::Object(id));
         Some(id)
     }
 

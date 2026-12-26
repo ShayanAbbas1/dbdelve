@@ -610,6 +610,7 @@ impl Workspace {
                     },
                 });
                 profile.session.place_last(session::TabKey::Object(tab));
+                self.register_pane_tab(Tab::Object(tab));
                 tab
             }
         };

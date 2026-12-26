@@ -67,6 +67,11 @@ once the caret sits bare at the end or the start of the field, an empty one
 included (`palette::arrow`). Anywhere else, and in every picker, the arrows
 are the field's own: the palette's handler propagates, and GPUI hands the
 keystroke to the next binding in line, the input's caret movement.
+Back restores the previous scope, search text and selected row. A held
+arrow can cycle through scopes repeatedly, so the palette keeps the last
+32 visits. A picker opened directly by a palette row retains its parent
+until dismissed or confirmed. Escape backs out of that picker and closes
+the palette at the root.
 A palette open while the catalog loads says so on Objects, and takes the
 objects in when they land (`Workspace::catalog_landed`). One opened from the
 settings panel, or put up by a row confirmed there, hands the keyboard back to
@@ -173,6 +178,32 @@ The form and the panel read which field has the keyboard once a frame, as
 an active window (`Window::draw` empties the paths of a `WindowFocusEvent`
 otherwise), and the test platform's window is not one until a test activates
 it.
+
+## Database drivers
+
+The download button beside a welcome tile opens the form and starts the
+install. In the engine picker, the download button starts installation in
+place and keeps the search field focused. The row itself, a welcome tile
+and a pasted URL only open or retarget the form. The form keeps its fields
+and offers Install in the fixed header. Settings > Drivers lists the native
+tiles, offers Install for each optional one and Manage once it is available.
+Manage offers Repair and Remove. Removal requires closing the driver's
+connections and leaves the saved profiles in place.
+
+The app's Update and restart action prepares installed drivers and any
+previously bundled drivers needed by saved connections. Driver versions
+follow the app release. There is no separate driver update preference or
+notification. After an external upgrade, a background check reconciles
+installed drivers even when the app update check is off. Saved-profile
+migration handles missing drivers separately.
+
+A job belongs to the workspace (`workspace/driver_manager.rs`). Closing a
+form leaves the job running, so reopening it or looking in Settings shows the
+same progress. Downloads run on the blocking pool. The percentage is sampled
+four times a second and requests a redraw only when changed. No spinner or
+filesystem polling is needed. A control that disappears on success hands off
+focus as soon as it starts work, so a later background completion never steals
+the keyboard from a different field.
 
 ## The Users and roles tab
 

@@ -65,11 +65,13 @@ from source and where your data lives are all in [docs/install.md](docs/install.
 
 ## Supported databases
 
-Postgres, MySQL, MariaDB, SQLite, Turso, DuckDB, Snowflake, Databricks,
-SQL Server, Oracle, MongoDB, Redis (and Valkey, KeyDB, Dragonfly) and ClickHouse.
+DBDelve natively supports Postgres, MySQL, MariaDB, SQLite, Turso, DuckDB,
+SQL Server, Oracle, MongoDB, Redis (including Valkey, KeyDB and Dragonfly),
+ClickHouse, Snowflake and Databricks. It also opens CSV, Excel, JSON and
+Parquet files.
 
-Any other database with an ODBC driver is reachable through the bundled ODBC
-bridge, with that driver installed: IBM Db2, SAP HANA, SAP ASE
+Any other database with an ODBC driver is reachable through ODBC, with that
+driver installed: IBM Db2, SAP HANA, SAP ASE
 (Sybase), Informix, Teradata, Vertica, Exasol, Firebird, Amazon Redshift,
 Google BigQuery, Apache Hive, Trino and Presto, Dremio,
 InterSystems IRIS, Microsoft Access and more. See
@@ -149,10 +151,13 @@ InterSystems IRIS, Microsoft Access and more. See
 
   ![Completing accounts. to its columns in a join](assets/screenshots/completion.png)
 
-- **Split screen.** Each pane has its own tabs and **Run** button. Split a scratch
+- **Split screen.** Each pane has its own tabs and **Run** button. Split a pane
+  and choose another connection to query two databases side by side.
+  The title bar and sidebar follow the focused pane. Split a scratch
   query to compare two versions, or open the same SQL file in two panes
   with shared edits. Drag a tab to a pane edge to split or to the centre
-  to move it there.
+  to move it there. Press **Cmd/Ctrl+K**, then **Shift+Arrow** to focus a
+  neighbouring pane. Change these bindings in Settings under Shortcuts.
 
   ![Four SQLite queries with their results in a grid](assets/screenshots/split-screen.png)
 

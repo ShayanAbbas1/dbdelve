@@ -949,6 +949,9 @@ impl UsersView {
                         }
                         RoleAction::ResetPassword => ("users-password", t.text),
                         RoleAction::ShowGrants => ("users-grants", t.text),
+                        RoleAction::CopyDropRole | RoleAction::CopyDropUser => {
+                            ("users-copy-drop", t.text)
+                        }
                         _ => ("users-edit", t.text),
                     };
                     outline_button(id, action.label(), t, ink)

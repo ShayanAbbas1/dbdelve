@@ -31,7 +31,7 @@ ARCH="$(uname -m)"
 APPDIR="$TARGET_DIR/linux/$SLUG-$VERSION-$ARCH.AppDir"
 APPIMAGE="$TARGET_DIR/linux/$SLUG-$VERSION-$ARCH.AppImage"
 
-cargo build --release
+cargo build --release --no-default-features --features "desktop${DBDELVE_FEATURES:+,$DBDELVE_FEATURES}"
 # The bridge links the system's libodbc.so.2. It is deliberately not bundled:
 # the loop below only reads the app binary's dependencies, and a user needs the
 # unixodbc package (apt install unixodbc) to connect through ODBC. Without it

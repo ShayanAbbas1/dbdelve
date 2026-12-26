@@ -290,6 +290,24 @@ impl Workspace {
             .collect()
     }
 
+    /// Only the last usable database becomes the destination for scripts.
+    /// Resolve that choice before registration so a refused switch is atomic.
+    pub(super) fn would_switch_database_file(&self, resolved: &Resolved) -> bool {
+        resolved
+            .handed
+            .iter()
+            .rev()
+            .find_map(|handed| {
+                let configs = self.profiles.iter().map(|profile| &profile.config);
+                match opening(handed, configs, &resolved.saved) {
+                    Opening::Reuse(index) => Some(self.active != Some(index)),
+                    Opening::Create(_) => Some(true),
+                    Opening::Refuse(_) => None,
+                }
+            })
+            .unwrap_or(false)
+    }
+
     /// Finds or makes each path's profile. Returns the last one found or made,
     /// for the caller to bring to the front, and what was refused.
     pub(super) fn take_database_files(

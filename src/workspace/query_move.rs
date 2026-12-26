@@ -297,6 +297,7 @@ impl Workspace {
                         ui::accent_button(
                             "queries-notice-move",
                             "Move to Folder…",
+                            true,
                             Control::Compact,
                             t,
                             cx,

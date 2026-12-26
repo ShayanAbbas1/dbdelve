@@ -258,6 +258,7 @@ impl Workspace {
         let _held = store::lock_profiles()?;
         self.adopt_saved_visibility(cx);
         change(self)?;
+        self.refresh_driver_setup();
         self.write_profiles(cx)?;
         self.profiles_unsaved = false;
         Ok(())
@@ -344,6 +345,7 @@ impl Workspace {
             preview_rows: Some(self.settings.row_limit.unwrap_or(0)),
             opacity: Some(self.settings.opacity),
             check_for_updates: Some(self.settings.check_for_updates),
+            driver_setup_dismissed: self.settings.driver_setup_dismissed.then_some(true),
             color_titlebar: Some(self.settings.color_titlebar),
             client_sort: Some(self.settings.client_sort),
             qualify_completions: Some(self.settings.qualify_completions),
@@ -1198,6 +1200,9 @@ impl Workspace {
         let Some(form) = &self.form else {
             return;
         };
+        if form.editing.is_none() && self.missing_driver(form.target()).is_some() {
+            return;
+        }
         let color = form.color;
         let mode = form.mode;
         let shortcuts = form.shortcuts.clone();
@@ -1424,6 +1429,9 @@ impl Workspace {
         let Some(form) = &mut self.form else {
             return;
         };
+        if self.driver_manager.missing(form.target()).is_some() {
+            return;
+        }
         let mut config = match form.config(cx) {
             Ok((_, config)) => config,
             Err(error) => {
@@ -1570,6 +1578,18 @@ impl Workspace {
         let ssh_password = ssh_password_to_persist(&config).cloned();
         let proxy_password = proxy_password_to_persist(&config).map(str::to_string);
         let profile = &mut self.profiles[index];
+        // An idle profile will not reconnect below. Retire any previous
+        // Install and connect action before saving its new destination,
+        // credentials or startup script under the same id and driver.
+        if matches!(profile.state, ProfileState::Idle)
+            && self
+                .driver_manager
+                .missing(profile.config.target())
+                .is_some()
+        {
+            self.next_generation += 1;
+            profile.generation = self.next_generation;
+        }
         let target_changed = profile.config.needs_reconnect(&config);
         let former_workspace = profile.config.databricks_workspace().map(str::to_owned);
         let orphaned_proxy_password = drops_saved_proxy_password(&profile.config, &config);
@@ -2174,7 +2194,12 @@ impl Workspace {
     /// Closes the connection in front and leads to the welcome surface. Its
     /// tabs and buffers stay for the next time it is picked, the rows on them
     /// stale; what goes is the session, and with it an open transaction.
-    pub(crate) fn disconnect(&mut self, _: &Disconnect, _: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn disconnect(
+        &mut self,
+        _: &Disconnect,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.clear_notice();
         let Some(id) = self.profile().map(|profile| profile.id.clone()) else {
             return;
@@ -2241,9 +2266,15 @@ impl Workspace {
             return;
         };
         let name = profile.name.clone();
+        let departing = profile.id.clone();
+        let was_split = self.split.is_some();
         self.active = None;
+        self.leave_connection(&departing, window, cx);
         self.remember_profiles(cx);
         self.rebuild_connections(cx);
+        if was_split && self.view_mode() == crate::sidebar::ViewMode::Complex {
+            self.select_pane_connection(cx);
+        }
         self.refocus_front();
         if let Err(message) = persisted {
             self.note(message, cx);
@@ -2893,6 +2924,20 @@ impl Workspace {
         profile.roles = RolesState::default();
 
         let id = profile.id.clone();
+        // A saved profile stays editable while the user decides whether to
+        // install. Do not touch the keychain or start a tunnel beforehand.
+        if self
+            .driver_manager
+            .missing(profile.config.target())
+            .is_some()
+        {
+            profile.state = ProfileState::Idle;
+            profile.held = false;
+            profile.catalog = CatalogState::Failed("Driver required".into());
+            self.refresh_explorer(&id, cx);
+            cx.notify();
+            return;
+        }
         let mut config = profile.config.clone();
         config.set_connect_attempt(attempt.clone());
         let mode = profile.mode;
@@ -4332,6 +4377,28 @@ impl Workspace {
         if index >= self.profiles.len() {
             return;
         }
+        if self.active != Some(index) && self.split.is_some() {
+            if self.pane_switch_blocked(cx) {
+                return;
+            }
+            self.show_connection(index);
+        }
+        self.activate_profile(index, true, cx);
+        if self.split.is_some() {
+            self.select_front_row(cx);
+        }
+    }
+
+    /// Merely focusing another surface must never send a parked batch.
+    pub(super) fn activate_profile(
+        &mut self,
+        index: usize,
+        explicit: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if index >= self.profiles.len() {
+            return;
+        }
         if let Err(message) = self.persist_buffer(cx) {
             self.note(message, cx);
         }
@@ -4354,11 +4421,15 @@ impl Workspace {
             profile.session.pending_extension = warning;
         }
         self.connect_active(cx);
-        self.resume_parked(cx);
+        if explicit {
+            self.resume_parked(cx);
+        }
         // A connect that landed while this profile was behind another one ran
         // nothing on its tab in front, which may still be a restored snapshot
         // waiting for its first run.
-        if let Some(Tab::Object(object)) = self.profile().map(|profile| profile.session.active) {
+        if explicit
+            && let Some(Tab::Object(object)) = self.profile().map(|profile| profile.session.active)
+        {
             self.load_relation(object, cx);
         }
         cx.notify();
@@ -4391,7 +4462,12 @@ impl Workspace {
     }
 
     /// Asked about first, in the palette's confirmation (`Mode::Confirm`).
-    pub(crate) fn remove_profile(&mut self, index: usize, cx: &mut Context<Self>) {
+    pub(crate) fn remove_profile(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(profile) = self.profiles.get(index) else {
             return;
         };
@@ -4451,6 +4527,7 @@ impl Workspace {
             removed_queries
         };
         self.active = active_after_removal(self.active, index, self.profiles.len());
+        self.leave_connection(&id, window, cx);
         self.remember_profiles(cx);
         self.rebuild_connections(cx);
         if self.profile().is_none() {
