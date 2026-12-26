@@ -1990,7 +1990,7 @@ mod tests {
             ]
         );
         let non_keyboard = setting_rows()
-            .into_iter()
+            .iter()
             .filter(|row| row.tab != SettingsTab::Keyboard)
             .map(|row| row.id)
             .collect::<Vec<_>>();
