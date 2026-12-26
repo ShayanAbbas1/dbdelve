@@ -2945,14 +2945,16 @@ impl Render for Workspace {
                         .children(transaction)
                         .children(view_sorting)
                         .children(hidden_columns)
+                        .children(count_control)
                         .children(left_stats.map(|stats| {
                             div()
-                                .flex_shrink_0()
+                                .min_w_0()
+                                .overflow_hidden()
                                 .whitespace_nowrap()
+                                .text_ellipsis()
                                 .text_color(t.text_faint)
                                 .child(stats)
-                        }))
-                        .children(count_control),
+                        })),
                 )
                 // Between two sides that share the free space equally, so
                 // it sits at the middle of the bar whatever either holds.
@@ -2973,6 +2975,19 @@ impl Render for Workspace {
                         .gap(px(layout::SPACE_SM))
                         .children(query_status.map(|query_status| {
                             div()
+                                .id("query-stats")
+                                .debug_selector(|| "query-stats".into())
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .tooltip({
+                                    let full = query_status.clone();
+                                    move |window, cx| {
+                                        gpui_component::tooltip::Tooltip::new(full.clone())
+                                            .build(window, cx)
+                                    }
+                                })
                                 .text_color(match stale_buffer {
                                     true => t.text_muted,
                                     false => t.text_faint,
@@ -3029,17 +3044,12 @@ impl Render for Workspace {
                                 .child(
                                     button(
                                         "export-format",
-                                        format!(
-                                            "Export as: {}",
-                                            export_label(
-                                                export_shown_as,
-                                                &self.settings.csv_export
-                                            )
-                                        ),
+                                        export_label(export_shown_as, &self.settings.csv_export),
                                         Tone::Quiet,
                                         Control::Compact,
                                         t,
                                     )
+                                    .tooltip("Export format")
                                     .debug_selector(|| "export-format".into())
                                     .child(
                                         icon(icon::CHEVRON_DOWN)

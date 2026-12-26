@@ -1384,6 +1384,21 @@ fn a_query_typed_and_run_from_the_keyboard_lands_its_rows(cx: &mut TestAppContex
 }
 
 #[gpui::test]
+fn idle_results_open_history_and_return_to_the_editor(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        settle(cx);
+        click_selector(cx, "idle-history");
+        settle(cx);
+        assert!(palette_mode(&workspace, cx) == Some(PaletteMode::Search(Scope::History)));
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        assert!(editor_has_keyboard(&workspace, cx));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn hidden_results_come_back_from_the_keyboard_and_for_a_refused_run(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite(cx);
@@ -18422,7 +18437,7 @@ fn csv_options_are_set_from_the_keyboard_and_escape_keeps_the_ones_in_force(
             ..Delimited::default()
         };
         assert_eq!(in_force(cx), applied);
-        // What the selector's button reads, `Export as: …`; the label is read
+        // The selector's format label is read
         // off the workspace because the test platform draws no text to read.
         assert!(cx.debug_bounds("export-format").is_some());
         assert_eq!(label(cx), "CSV ; •");

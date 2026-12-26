@@ -30,7 +30,7 @@ use gpui_base::{
     },
 };
 use gpui_component::{
-    ActiveTheme, Disableable, ElementExt, FocusableExt, IconName, RopeExt, Sizable, ThemeStyled,
+    ActiveTheme, Disableable, ElementExt, FocusableExt, RopeExt, Sizable, ThemeStyled,
     button::Button,
     highlighter::{HighlightTheme, SyntaxHighlighter},
     input::{
@@ -40,7 +40,6 @@ use gpui_component::{
     menu::{DropdownMenu, PopupMenuItem},
     resizable::{ResizableState, h_resizable, resizable_panel, v_resizable},
     scroll::Scrollbar,
-    spinner::Spinner,
     table::{DataTable, TableDelegate, TableState},
     tooltip::Tooltip,
 };
@@ -82,9 +81,9 @@ use crate::{
     tab_drag::{DragTab, TabStrip},
     theme::{ConnectionColor, Theme, fonts, layout, theme},
     ui::{
-        Code, Control, Tone, button, choice_button, chord_hint, code_highlights, compact_count,
-        group_thousands, icon_button, icon_label_button, key_hint, keycap_text, kind_color,
-        object_icon, reconnect_button, row_icon, section_label,
+        Code, Control, Tone, button, choice_button, chord_for, chord_hint, code_highlights,
+        compact_count, group_thousands, icon_button, icon_label_button, keycap_text, keycaps,
+        kind_color, object_icon, reconnect_button, row_icon, section_label,
     },
     workspace::{DdlText, error_in_buffer},
 };
@@ -262,6 +261,7 @@ pub fn render_main_content(
                 row_panel,
                 plan_copied,
                 custom_limit,
+                keybindings,
                 bottom_corners,
                 window,
                 cx,
@@ -726,6 +726,7 @@ fn render_query_surface(
     row_panel: Option<&RowPanel>,
     plan_copied: bool,
     custom_limit: Option<&(LimitTarget, Entity<InputState>)>,
+    keybindings: &HashMap<String, String>,
     bottom_corners: gpui::Corners<gpui::Pixels>,
     window: &mut Window,
     cx: &mut Context<Workspace>,
@@ -777,6 +778,7 @@ fn render_query_surface(
             shown_state,
             shown_grid,
             Some(tab),
+            matches!(shown_state, QueryState::Idle).then(|| idle_results(keybindings, cx)),
             &profile.session,
             tab.row_panel_folded,
             tab.row_panel_editing,
@@ -1587,6 +1589,7 @@ fn render_object(
             query,
             results,
             None,
+            None,
             &profile.session,
             *row_panel_folded,
             *row_panel_editing,
@@ -2228,6 +2231,7 @@ fn render_results(
     query: &QueryState,
     results: &Entity<TableState<ResultGrid>>,
     query_tab: Option<&QueryTab>,
+    idle: Option<AnyElement>,
     session: &Session,
     folded: bool,
     editing: bool,
@@ -2330,6 +2334,7 @@ fn render_results(
             query,
             results,
             query_tab,
+            idle,
             folded,
             editing,
             split,
@@ -2794,6 +2799,48 @@ fn render_json_results(
         .into_any_element()
 }
 
+/// Keep the shortcut in sync with remapped and unbound Run commands.
+fn idle_results(bindings: &HashMap<String, String>, cx: &mut Context<Workspace>) -> AnyElement {
+    let t = *theme(cx);
+    div()
+        .flex()
+        .flex_wrap()
+        .justify_center()
+        .items_center()
+        .gap(px(layout::SPACE_MD))
+        .text_size(px(layout::chrome(layout::TEXT_SM)))
+        .text_color(t.text_muted)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(layout::SPACE_SM))
+                .when_some(chord_for("run_query", bindings), |row, chord| {
+                    row.child(keycaps(&chord, t))
+                })
+                .child("Run the selection or current statement"),
+        )
+        .child(
+            icon_label_button(
+                "idle-history",
+                icon::HISTORY,
+                "Query history",
+                Tone::Quiet,
+                Control::Compact,
+                t,
+            )
+            .debug_selector(|| "idle-history".into())
+            .on_click(cx.listener(|workspace, _, window, cx| {
+                workspace.open_palette(
+                    crate::PaletteMode::Search(crate::Scope::History),
+                    window,
+                    cx,
+                );
+            })),
+        )
+        .into_any_element()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_result_body(
     engine: Engine,
@@ -2801,6 +2848,7 @@ fn render_result_body(
     query: &QueryState,
     results: &Entity<TableState<ResultGrid>>,
     query_tab: Option<&QueryTab>,
+    idle: Option<AnyElement>,
     folded: bool,
     editing: bool,
     split: &Entity<ResizableState>,
@@ -2833,56 +2881,8 @@ fn render_result_body(
             .child(line)
             .into_any_element()
     };
-    // The default `Loader` icon names a file dbdelve's asset source does not
-    // serve, so the spinner has to be pointed at the one it does.
-    let spinner = || {
-        Spinner::new()
-            .icon(IconName::LoaderCircle)
-            .color(t.text_muted.into())
-            .small()
-            .into_any_element()
-    };
-
-    let (started, cancelling) = match query {
-        QueryState::Running {
-            started,
-            cancelling,
-            ..
-        } => (Some(*started), *cancelling),
-        _ => (None, None),
-    };
-    let cancel = move |cx: &mut Context<Workspace>| {
-        // A word rather than an icon: a square or a cross beside a status line
-        // reads as "close this", and the quiet tone is what keeps it from
-        // competing with rows that are still coming.
-        //
-        // Once the request is out the label is the only acknowledgement the
-        // click gets, and the statement is still running, so the button goes
-        // inert rather than away.
-        let label = match cancelling {
-            Some(sent) if sent.elapsed() >= CANCEL_PATIENCE => "Still waiting on server…",
-            Some(_) => "Cancelling…",
-            None => "Cancel",
-        };
-        let timer = started.map(|started| quiet_line(clock(started.elapsed())));
-        div()
-            .flex()
-            .items_center()
-            .gap(px(layout::SPACE_SM))
-            .children(timer)
-            .child(
-                button("cancel-query", label, Tone::Quiet, Control::Compact, t)
-                    .disabled(cancelling.is_some())
-                    .on_click(cx.listener(|workspace, _, window, cx| {
-                        workspace.cancel_query(&CancelQuery, window, cx);
-                    })),
-            )
-    };
-    // A refresh keeps the rows it is replacing (`execute_and_then`'s
-    // `keep_rows`), and a centred spinner over rows the user is still reading
-    // hides the data this pane is for. So every state that has rows behind it
-    // falls through to the grid, and the status bar says the run is going.
-    // The spinner is only for the wait before the first row.
+    // A refresh leaves the old rows readable. Only the status bar shows
+    // progress once there are rows on screen.
     let has_rows = results.read(cx).delegate().rows_count(cx) > 0;
 
     // The two loading states, overlaid on the grid rather than replacing it
@@ -2891,20 +2891,10 @@ fn render_result_body(
     // handle names -- the window is left with a focused handle no element
     // tracks, and no dispatch path for anything, `secondary-w` included.
     let loading = match query {
-        // A preview runs the moment its tab is shown, so an idle one is a
-        // tab that is about to run rather than one waiting to be asked. It has
-        // nothing to cancel yet, though, which is the whole difference here.
-        QueryState::Idle if query_tab.is_none() && !has_rows => Some(centered(spinner())),
-        QueryState::Running { .. } if !has_rows => Some(centered(
-            div()
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap(px(layout::SPACE_MD))
-                .child(spinner())
-                .child(cancel(cx))
-                .into_any_element(),
-        )),
+        QueryState::Idle if query_tab.is_none() && !has_rows => {
+            Some(centered(quiet_line("Waiting for preview…".into())))
+        }
+        QueryState::Running { .. } if !has_rows => render_running(query, None, cx).map(centered),
         _ => None,
     };
 
@@ -2916,14 +2906,7 @@ fn render_result_body(
     });
     let message = match query {
         _ if run_messages.is_some() => run_messages,
-        QueryState::Idle if query_tab.is_some() => Some(centered(
-            key_hint(
-                t,
-                "secondary-enter",
-                "runs the selection or statement under the cursor",
-            )
-            .into_any_element(),
-        )),
+        QueryState::Idle => idle.map(centered),
         QueryState::Failed(error) => {
             let at = query_tab
                 .and_then(|tab| error_in_buffer(tab, cx))
@@ -2938,6 +2921,7 @@ fn render_result_body(
                 &error.message,
                 &position,
                 jump,
+                scope,
                 disconnected,
                 cx,
             ))
@@ -3393,37 +3377,61 @@ fn render_query_error(
     message: &str,
     position: &str,
     jump: Option<String>,
+    scope: &str,
     disconnected: bool,
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
     let t = *theme(cx);
     let code = fonts(cx).editor.clone();
     let copied = message.to_string();
+    let danger: Hsla = t.danger.into();
+    // Keep recovery actions in reach even for a long server diagnostic.
     selectable_text_floor(div(), cx)
         .size_full()
-        .p(px(layout::SPACE_LG))
+        .min_h_0()
         .flex()
         .flex_col()
-        .gap(px(layout::SPACE_MD))
         .child(
             div()
-                .font_family(code)
-                .text_color(t.danger)
-                .child(SelectableText::new(
-                    "query-error",
-                    format!("{message}{position}"),
-                )),
-        )
-        .child(
-            div()
+                .flex_shrink_0()
                 .flex()
+                .flex_wrap()
+                .items_center()
+                .bg(danger.opacity(0.075))
+                .border_b_1()
+                .border_color(danger.opacity(0.20))
+                .px(px(layout::SPACE_MD))
+                .py(px(layout::SPACE_XS))
                 .gap(px(layout::SPACE_SM))
                 .child(
-                    button("copy-error", "Copy error", Tone::Quiet, Control::Compact, t)
-                        .debug_selector(|| "copy-error".into())
-                        .on_click(move |_, _, cx| {
-                            copy_to_clipboard(ClipboardItem::new_string(copied.clone()), cx)
+                    icon(icon::INFO)
+                        .size(px(layout::chrome(layout::ICON_SIZE)))
+                        .text_color(t.danger),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.danger)
+                        .child(if disconnected {
+                            "Connection failed"
+                        } else {
+                            "Query failed"
                         }),
+                )
+                .child(
+                    icon_label_button(
+                        "copy-error",
+                        icon::COPY,
+                        "Copy error",
+                        Tone::Quiet,
+                        Control::Compact,
+                        t,
+                    )
+                    .debug_selector(|| "copy-error".into())
+                    .on_click(move |_, _, cx| {
+                        copy_to_clipboard(ClipboardItem::new_string(copied.clone()), cx)
+                    }),
                 )
                 .when_some(jump, |row, label| {
                     row.child(
@@ -3437,6 +3445,21 @@ fn render_query_error(
                 .when(disconnected, |row| {
                     row.child(reconnect_button("reconnect-from-error", t))
                 }),
+        )
+        .child(
+            div()
+                .id("query-error-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .smooth_scroll(&smooth_scoped("query-error-scroll", scope, cx))
+                .p(px(layout::SPACE_MD))
+                .font_family(code)
+                .text_color(t.text)
+                .child(SelectableText::new(
+                    "query-error",
+                    format!("{message}{position}"),
+                )),
         )
         .into_any_element()
 }
@@ -4417,8 +4440,9 @@ fn relation_preview(session: &Session) -> Option<(Option<usize>, usize, bool)> {
     })
 }
 
-/// A run in flight, in the status bar in place of the pager: how long
-/// it has taken, the rows that have streamed in so far, and the way to stop it.
+/// The status bar and the empty grid share the elapsed clock and Cancel.
+/// The clock ticks once a second. A repeating spinner here would redraw the
+/// whole window at display speed for the duration of a query.
 pub(crate) fn render_running(
     query: &QueryState,
     results: Option<&Entity<TableState<ResultGrid>>>,
