@@ -2509,6 +2509,10 @@ fn split_screen_focus_shortcuts_follow_nested_panes(cx: &mut TestAppContext) {
         workspace.update(cx, |w, _| {
             let session = &mut w.profile_mut().unwrap().session;
             assert!(session.pending_forget.take().is_some());
+            // A completed transaction can leave a hidden Auto prompt behind.
+            session.auto_commit_prompt = Some(crate::session::AutoCommitPrompt {
+                statements_shown: false,
+            });
         });
         assert_eq!(buffer(&workspace, cx), "select 2");
         let overrides = HashMap::from([("focus_pane_left".into(), "secondary-k 7".into())]);

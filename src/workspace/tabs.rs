@@ -1060,9 +1060,7 @@ impl Workspace {
         if self.dialog_in_front.get().is_some()
             || self.form.is_some()
             || self.palette.is_some()
-            || self
-                .profile()
-                .is_some_and(|p| p.session.has_pending_prompt())
+            || self.profile().is_some_and(|p| p.has_pending_prompt())
         {
             return;
         }

@@ -362,6 +362,24 @@ fn explorer_opens_on(
 }
 
 impl Profile {
+    /// Directional navigation must not dismiss an unanswered question
+    /// or replace an action waiting for an edit to finish.
+    pub(crate) fn has_pending_prompt(&self) -> bool {
+        self.session.pending_delete.is_some()
+            || self.session.query_rename.is_some()
+            || self.session.pending_discard.is_some()
+            || self.session.resume_after.is_some()
+            || self.session.pending_overwrite.is_some()
+            || self.session.pending_forget.is_some()
+            || (self.in_transaction
+                && !self.auto_commit
+                && self.session.auto_commit_prompt.is_some())
+            || self.session.pending_run.is_some()
+            || self.session.pending_export.is_some()
+            || self.session.pending_extension.is_some()
+            || self.session.stale_edit.is_some()
+    }
+
     /// The schema the sidebar starts with open (`explorer::root_folds`): the
     /// active one, or where the catalog lists each database as a schema, the
     /// database the connection is on. Gated rather than matched by name
@@ -2853,22 +2871,6 @@ impl Session {
         let at = queue.lane(lane.start)?;
         let finished = &mut queue.done[at];
         Some((&mut finished.state, finished.grid.clone()))
-    }
-
-    /// Directional navigation must not dismiss an unanswered question
-    /// or replace an action waiting for an edit to finish.
-    pub(crate) fn has_pending_prompt(&self) -> bool {
-        self.pending_delete.is_some()
-            || self.query_rename.is_some()
-            || self.pending_discard.is_some()
-            || self.resume_after.is_some()
-            || self.pending_overwrite.is_some()
-            || self.pending_forget.is_some()
-            || self.auto_commit_prompt.is_some()
-            || self.pending_run.is_some()
-            || self.pending_export.is_some()
-            || self.pending_extension.is_some()
-            || self.stale_edit.is_some()
     }
 
     /// Drop every confirmation and half-finished prompt this session is holding.

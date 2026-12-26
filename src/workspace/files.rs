@@ -142,7 +142,9 @@ impl Workspace {
                 let (database, refused) = workspace.take_database_files(resolved, window, cx);
                 let front = match database {
                     Some(index) => {
-                        workspace.activate(index, cx);
+                        if workspace.active != Some(index) {
+                            workspace.activate(index, cx);
+                        }
                         workspace
                             .profiles
                             .get(index)
@@ -154,10 +156,13 @@ impl Workspace {
             }) else {
                 return;
             };
-            let read = read.await;
+            let scripts = match target {
+                Some((front, refused)) => Some((front, refused, read.await)),
+                None => None,
+            };
             _ = workspace.update_in(cx, |workspace, window, cx| {
-                let mut refused = match target {
-                    Some((front, mut refused)) => {
+                let mut refused = match scripts {
+                    Some((front, mut refused, read)) => {
                         refused.extend(workspace.open_sql_tabs(front, read, window, cx));
                         refused
                     }
