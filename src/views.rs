@@ -1629,12 +1629,7 @@ fn render_object(
         .flex()
         .flex_col()
         .child(render_filter_bar(
-            filters,
-            results.read(cx).delegate().columns(),
-            engine,
-            *next_join,
-            controls,
-            t,
+            filters, results, engine, *next_join, controls, t,
         ))
         .child(div().flex_1().min_h_0().child(render_results(
             pane,
@@ -1668,7 +1663,7 @@ fn render_object(
 /// or the user's own SQL where the column dropdown says so (spec §2.4).
 fn render_filter_bar(
     filters: &[FilterRow],
-    columns: &[db::Column],
+    results: &Entity<TableState<ResultGrid>>,
     engine: Engine,
     next_join: Conjunction,
     controls: AnyElement,
@@ -1683,7 +1678,7 @@ fn render_filter_bar(
         .border_b_1()
         .border_color(t.border)
         .when(!filters.is_empty(), |bar| {
-            bar.child(filter_conditions(filters, columns, engine, t))
+            bar.child(filter_conditions(filters, results, engine, t))
         })
         .child(
             control_row()
@@ -1722,15 +1717,10 @@ const FILTER_JOIN_WIDTH: f32 = 44.;
 
 fn filter_conditions(
     filters: &[FilterRow],
-    columns: &[db::Column],
+    results: &Entity<TableState<ResultGrid>>,
     engine: Engine,
     t: Theme,
 ) -> Div {
-    let names: Rc<[SharedString]> = columns
-        .iter()
-        .filter(|column| crate::filter::filters_on(engine, &column.name))
-        .map(|column| SharedString::from(column.name.clone()))
-        .collect();
     div()
         .flex_shrink_0()
         .flex()
@@ -1791,21 +1781,26 @@ fn filter_conditions(
                     // dbdelve's `SELECT *` and a header is the server's word for
                     // the column rather than an alias.
                     .dropdown_menu({
-                        let names = names.clone();
+                        let results = results.clone();
                         let chosen = filter.column.clone();
                         let raw = filter.raw;
-                        move |menu, _, _| {
-                            names
+                        move |menu, _, cx| {
+                            results
+                                .read(cx)
+                                .delegate()
+                                .columns()
                                 .iter()
+                                .filter(|column| crate::filter::filters_on(engine, &column.name))
+                                .map(|column| &column.name)
                                 .fold(
                                     menu.scrollable(true).max_h(px(layout::MENU_MAX_HEIGHT)),
                                     |menu, name| {
                                         menu.menu_with_check(
                                             name.clone(),
-                                            !raw && chosen.as_deref() == Some(name.as_ref()),
+                                            !raw && chosen.as_ref() == Some(name),
                                             Box::new(SetFilterColumn {
                                                 row,
-                                                column: name.to_string(),
+                                                column: name.clone(),
                                             }),
                                         )
                                     },
