@@ -4553,6 +4553,45 @@ fn a_tables_enum_column_reads_enum_with_its_values_and_a_querys_does_not(cx: &mu
     });
 }
 
+/// Both answers mark the tab they were asked for, not one of the connection in
+/// front, and a finished tab does not run again on the way back.
+#[gpui::test]
+fn a_table_that_loads_behind_another_connection_has_its_enum_marked(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_duckdb_seeded(
+            cx,
+            "",
+            &sqlite_profile("b", "B", "").replace("DB_PATH", "\":memory:\""),
+            "CREATE TABLE feelings (id INTEGER PRIMARY KEY, mood ENUM('sad', 'ok')); \
+             INSERT INTO feelings VALUES (1, 'ok');",
+            "",
+        );
+        let id = workspace.update_in(cx, |workspace, window, cx| {
+            let opened = crate::session::OpenedObject::Relation {
+                schema: "main".into(),
+                name: "feelings".into(),
+                kind: Default::default(),
+                filter: String::new(),
+                filters: Vec::new(),
+            };
+            let id = workspace.open_object(opened, None, window, cx);
+            let id = id.expect("the relation opens");
+            workspace.activate_tab(Tab::Object(id), window, cx);
+            workspace.activate(1, cx);
+            id
+        });
+        settle(cx);
+        workspace.update(cx, |workspace, cx| workspace.activate(0, cx));
+        settle(cx);
+        relation_grid(&workspace, cx, id).read_with(cx, |table, _| {
+            let grid = table.delegate();
+            assert_eq!(grid.result().rows.len(), 1, "the rows landed");
+            assert_eq!(grid.type_label(1), Some("enum"));
+        });
+        quit(workspace, cx);
+    });
+}
+
 #[gpui::test]
 fn a_schema_filter_hides_a_schema_of_the_own_database_and_its_sequence_does_not_bring_it_back(
     cx: &mut TestAppContext,
@@ -39615,7 +39654,11 @@ fn an_open_inputs_list_appears_when_its_values_land_late(cx: &mut TestAppContext
             settle(cx);
         };
         let land = |cx: &mut VisualTestContext| {
-            workspace.update(cx, |workspace, cx| workspace.mark_columns(id, cx));
+            workspace.update(cx, |workspace, cx| {
+                let profile = workspace.profile().expect("a profile is in front");
+                let (profile_id, generation) = (profile.id.clone(), profile.generation);
+                workspace.mark_columns(&profile_id, generation, id, cx);
+            });
             settle(cx);
         };
         let type_ha = |cx: &mut VisualTestContext| {

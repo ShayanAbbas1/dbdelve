@@ -2490,7 +2490,7 @@ impl Workspace {
         // The widths in `shown` hold a spelled-out enum type's room when the
         // structure had not marked the grid. It can arrive while this run has
         // the grid empty, with nothing there to refit, so the run does it.
-        let mut unmarked = !results.read(cx).delegate().enums_marked();
+        let unmarked = !results.read(cx).delegate().enums_marked();
         // What the batch carries, read now: on a query tab only these cells
         // are cleared on success, so an edit staged while it is out stays; a
         // relation tab's reviewed draft clears whole (see the landing). A lent
@@ -2832,7 +2832,7 @@ impl Workspace {
                         if let Tab::Object(object) = tab
                             && results.read(cx).delegate().streamed_set() != began
                         {
-                            workspace.mark_columns(object, cx);
+                            workspace.mark_columns(&id, generation, object, cx);
                             if unmarked {
                                 results.update(cx, |table, _| table.delegate_mut().refit_enums());
                             }
@@ -3678,10 +3678,6 @@ impl Workspace {
                                 // they came, so the grid stays where the user
                                 // took it rather than where the last run left it.
                                 let streamed = results.read(cx).delegate().streamed_set().is_some();
-                                // Its rows began while another connection was in
-                                // front, which is the one `mark_columns` acts on.
-                                unmarked |=
-                                    streamed && !results.read(cx).delegate().enums_marked();
                                 if let Some(feed) = &feed {
                                     let (names, widths, column_view) =
                                         (&shown.0, &shown.1, &shown.4);
@@ -4095,7 +4091,7 @@ impl Workspace {
                     // replaces the whole delegate, so a fresh grid has to be
                     // marked again from the structure the tab already holds.
                     if succeeded && let Tab::Object(object) = tab {
-                        workspace.mark_columns(object, cx);
+                        workspace.mark_columns(&id, generation, object, cx);
                         if unmarked {
                             results.update(cx, |table, _| table.delegate_mut().refit_enums());
                         }
