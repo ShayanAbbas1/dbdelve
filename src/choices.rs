@@ -116,9 +116,13 @@ impl Choices {
         default: bool,
         seed: SharedString,
     ) -> Option<Self> {
+        // A cell holding other text, as a SQLite column of `true` and `false`
+        // stored as text does, keeps what is typed: an entry in its place
+        // would put a second spelling in the column.
+        let spelled_otherwise = !seed.is_empty() && seed.parse::<i64>().is_err();
         let choices = Self::new(&values.map(Into::into), null, default, seed)?;
         Some(Self {
-            boolean: true,
+            boolean: choices.highlight.is_some() || !spelled_otherwise,
             ..choices
         })
     }
@@ -670,6 +674,15 @@ mod tests {
         choices.narrow("true");
         assert_eq!(choices.picked(), None);
         assert!(choices.is_shown());
+        // Nor is another value typed over it turned into an entry.
+        choices.narrow("false");
+        assert_eq!(choices.picked(), None);
+
+        // A number is no spelling of its own: a `tinyint(1)` can hold 2.
+        let mut choices = Choices::boolean(["1", "0"], true, false, "2".into()).unwrap();
+        assert_eq!(choices.picked(), None);
+        choices.narrow("true");
+        assert_eq!(choices.picked(), Some(&Choice::Value("1".into())));
     }
 
     #[test]

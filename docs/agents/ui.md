@@ -171,7 +171,8 @@ any other `tinyint`: there an object tab has the list and a query tab does not.
 `true` and `false`, or the start of either, highlight their entry whatever its
 spelling, once typed. A cell opened on a spelling not listed highlights
 nothing, or Enter would write over it unasked: `true` stored as text in SQLite,
-or psqlODBC's `1`. The generic dialect lists none, since each ODBC driver shows
+or psqlODBC's `1`. Over text like the former a typed `false` stays `false` too,
+or the column would hold two spellings. The generic dialect lists none, since each ODBC driver shows
 a boolean its own way.
 
 It is our own card rather than the library's `Combobox` or `Select`, whose open
