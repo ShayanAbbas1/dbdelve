@@ -5836,13 +5836,12 @@ fn query_actions(
     // if the target changed between pointer down and release.
     let owns_buffer = move |workspace: &Workspace| workspace.owns_query_editor(editor);
     let run = if t.is_glass {
-        crate::ui::accent_button("run-query", "Run", Control::Compact, t, cx)
-            .child(
-                icon(icon::RUN)
-                    .size(px(layout::chrome(layout::TEXT_SM)))
-                    .text_color(t.on_accent),
-            )
-            .disabled(split && matches!(tab.query, QueryState::Running { .. }))
+        let enabled = !split || !matches!(tab.query, QueryState::Running { .. });
+        crate::ui::accent_button("run-query", "Run", enabled, Control::Compact, t, cx).child(
+            icon(icon::RUN)
+                .size(px(layout::chrome(layout::TEXT_SM)))
+                .text_color(t.on_accent),
+        )
     } else if split {
         icon_label_button(
             "run-query",
