@@ -1969,6 +1969,7 @@ impl Workspace {
             grid.mark_columns(&not_nullable, &has_default);
             grid.mark_generated(&generated);
             grid.mark_choices(&choices);
+            grid.mark_booleans(&structure.columns);
             grid.mark_enums(&structure.columns);
             cx.notify();
         });

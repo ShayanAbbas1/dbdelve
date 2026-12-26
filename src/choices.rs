@@ -48,6 +48,9 @@ impl Choice {
 #[derive(Clone)]
 pub struct Choices {
     entries: Vec<Choice>,
+    /// The first two entries are a boolean column's true and false, which
+    /// `true` and `false` typed name whatever the engine spells them as.
+    boolean: bool,
     /// What the input held when the list was opened on it. While it still
     /// holds that, nothing has been typed, and the whole list is shown rather
     /// than the entries matching the current value, which would be that value
@@ -93,6 +96,7 @@ impl Choices {
         entries.extend(default.then_some(Choice::Default));
         let mut choices = Self {
             entries,
+            boolean: false,
             seed: SharedString::default(),
             narrowed_by: SharedString::default(),
             shown: Vec::new(),
@@ -102,6 +106,21 @@ impl Choices {
         };
         choices.open(seed);
         Some(choices)
+    }
+
+    /// The list of a boolean column: `values` are its true and its false, in
+    /// that order ([`Engine::boolean_values`](crate::db::Engine::boolean_values)).
+    pub fn boolean(
+        values: [&'static str; 2],
+        null: bool,
+        default: bool,
+        seed: SharedString,
+    ) -> Option<Self> {
+        let choices = Self::new(&values.map(Into::into), null, default, seed)?;
+        Some(Self {
+            boolean: true,
+            ..choices
+        })
     }
 
     /// Show the whole list again, for an input that now holds `text`.
@@ -162,7 +181,7 @@ impl Choices {
                 self.shown.push(i);
             }
         }
-        self.highlight = self.exact(text);
+        self.highlight = self.exact(text).or_else(|| self.named_boolean(text));
         if let Some(exact) = self.highlight {
             self.shown.retain(|&i| i != exact);
             self.shown.insert(0, exact);
@@ -182,6 +201,20 @@ impl Choices {
         self.entries
             .iter()
             .position(|entry| matches!(entry, Choice::Value(value) if **value == *text))
+    }
+
+    /// The entry of a boolean's list that `text` starts the name of. Asked only
+    /// of text typed: a cell opened on another spelling than the listed ones
+    /// highlights nothing, or Enter on it unchanged would write one.
+    fn named_boolean(&self, text: &str) -> Option<usize> {
+        let text = text.to_ascii_lowercase();
+        (self.boolean && !text.is_empty())
+            .then(|| {
+                ["true", "false"]
+                    .iter()
+                    .position(|name| name.starts_with(&text))
+            })
+            .flatten()
     }
 
     /// The entries to draw, in order, each with whether it is highlighted.
@@ -603,6 +636,40 @@ mod tests {
         let values = ["a\nb", "c\rd", "ab"].map(SharedString::from);
         let choices = Choices::new(&values, false, false, "".into()).unwrap();
         assert_eq!(labels(&choices), ["ab"]);
+    }
+
+    #[test]
+    fn a_booleans_name_highlights_its_entry_however_it_is_spelled() {
+        for [yes, no] in [["t", "f"], ["true", "false"], ["1", "0"]] {
+            let mut choices = Choices::boolean([yes, no], true, true, no.into()).unwrap();
+            let value = |value: &'static str| Some(Choice::Value(value.into()));
+            assert_eq!(choices.picked().cloned(), value(no));
+            for (typed, picked) in [
+                ("t", value(yes)),
+                ("TRUE", value(yes)),
+                ("fal", value(no)),
+                ("false", value(no)),
+                (yes, value(yes)),
+                ("n", Some(Choice::Null)),
+                ("d", Some(Choice::Default)),
+                ("5", None),
+                ("10", None),
+                ("truest", None),
+                ("", None),
+            ] {
+                choices.narrow(typed);
+                assert_eq!(choices.picked().cloned(), picked, "{typed} of {yes}");
+            }
+        }
+    }
+
+    /// Enter on it unchanged would write the entry over the stored text.
+    #[test]
+    fn a_boolean_cell_opened_on_another_spelling_highlights_nothing() {
+        let mut choices = Choices::boolean(["1", "0"], true, false, "true".into()).unwrap();
+        choices.narrow("true");
+        assert_eq!(choices.picked(), None);
+        assert!(choices.is_shown());
     }
 
     #[test]

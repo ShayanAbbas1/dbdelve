@@ -32,6 +32,8 @@ use crate::{
     theme::{self, Fonts},
 };
 
+mod boolean;
+
 /// What `main` sets up before the window opens, minus the menu bar and the
 /// panic log, which the test platform has no use for.
 fn launch(cx: &mut TestAppContext) -> (Entity<Workspace>, &mut VisualTestContext) {

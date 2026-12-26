@@ -1478,6 +1478,12 @@ impl Engine {
         self.spec().is_numeric_type(data_type)
     }
 
+    /// True and false as a column of `data_type` shows them and takes them
+    /// back, or `None` where that is no boolean type.
+    pub fn boolean_values(self, data_type: &str) -> Option<[&'static str; 2]> {
+        self.spec().boolean_values(data_type)
+    }
+
     /// Whether a cell whose type is known as each of `types` -- none, where
     /// no driver named one -- holds what an edit of it would write back as
     /// text: not bytes ([`Engine::is_binary_type`]), and on Redis only text that is the
@@ -8776,6 +8782,44 @@ mod tests {
         let spec = Engine::ClickHouse.spec();
         assert_eq!(spec.sql.transaction_opening(), None);
         assert!(spec.abilities.chunk_refusal.is_some());
+    }
+
+    #[test]
+    fn a_boolean_column_is_told_by_its_type_and_spelled_as_its_cells_are() {
+        use Engine::*;
+        for (engine, data_type, values) in [
+            (Postgres, "bool", Some(["t", "f"])),
+            (Postgres, "boolean", Some(["t", "f"])),
+            (MySql, "tinyint(1)", Some(["1", "0"])),
+            (MariaDb, "tinyint(1)", Some(["1", "0"])),
+            (Sqlite, "BOOLEAN", Some(["1", "0"])),
+            (Turso, "BOOLEAN", Some(["1", "0"])),
+            (SqlServer, "bit", Some(["1", "0"])),
+            (DuckDb, "boolean", Some(["true", "false"])),
+            (Snowflake, "boolean", Some(["true", "false"])),
+            (Databricks, "BOOLEAN", Some(["true", "false"])),
+            (Oracle, "BOOLEAN", Some(["true", "false"])),
+            (ClickHouse, "Bool", Some(["true", "false"])),
+            (ClickHouse, "Nullable(Bool)", Some(["true", "false"])),
+            // A result's name for every width, and strings of bits.
+            (MySql, "tinyint", None),
+            (MySql, "tinyint(4)", None),
+            (MySql, "bit", None),
+            (Postgres, "bit", None),
+            (Postgres, "bool[]", None),
+            (DuckDb, "boolean[]", None),
+            (ClickHouse, "Array(Bool)", None),
+            (ClickHouse, "UInt8", None),
+            (MongoDb, "bool", None),
+            (Redis, "boolean", None),
+            (Generic, "BOOLEAN", None),
+        ] {
+            assert_eq!(
+                engine.boolean_values(data_type),
+                values,
+                "{engine:?} {data_type}"
+            );
+        }
     }
 
     #[test]

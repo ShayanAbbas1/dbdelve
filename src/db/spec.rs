@@ -218,6 +218,13 @@ impl EngineSpec {
         super::is_numeric_type(&name) || self.numeric_types.contains(&base)
     }
 
+    /// [`Engine::boolean_values`](super::Engine::boolean_values).
+    pub fn boolean_values(&self, data_type: &str) -> Option<[&'static str; 2]> {
+        let name = self.unwrapped_type(data_type);
+        (self.syntax == Syntax::Sql && self.sql.boolean_types.contains(&name.as_str()))
+            .then_some(self.sql.boolean_cells)
+    }
+
     pub(super) fn unwrapped_type(&self, data_type: &str) -> String {
         let mut name = data_type.to_ascii_lowercase();
         while let Some(inner) = self
@@ -469,6 +476,13 @@ pub struct SqlSpec {
     /// into a `tinyint` as an error in strict mode, and SQL Server's `bit` and
     /// SQLite's integers take `1` and `0` only.
     pub boolean_literal: BooleanLiteral,
+    /// The types a boolean column is declared as, in lower case and
+    /// without their wrappers.
+    pub boolean_types: &'static [&'static str],
+    /// True and false as a cell of those types shows them, which an edit
+    /// writes back as they are. Not `boolean_literal`: Postgres takes `true`
+    /// and shows `t`.
+    pub boolean_cells: [&'static str; 2],
     pub params: Params,
     pub paging: Paging,
     pub select_top: SelectTop,
@@ -600,6 +614,8 @@ impl SqlSpec {
         national_strings: false,
         literal_offsets: true,
         boolean_literal: BooleanLiteral::TrueFalse,
+        boolean_types: &["bool", "boolean"],
+        boolean_cells: ["true", "false"],
         params: Params::Question,
         paging: Paging::LimitOffset,
         select_top: SelectTop::Limit,
@@ -1167,6 +1183,7 @@ pub(crate) const POSTGRES: EngineSpec = EngineSpec {
     sql: SqlSpec {
         null_terms: true,
         drafts: true,
+        boolean_cells: ["t", "f"],
         params: Params::Dollar,
         // One simple-query submission is already one implicit transaction.
         implicit_transaction: true,
@@ -1466,6 +1483,10 @@ pub(crate) const MYSQL: EngineSpec = EngineSpec {
         // or to set.
         backslash_escapes: true,
         boolean_literal: BooleanLiteral::OneZero,
+        // What `BOOLEAN` declares, as the structure names it. A result says
+        // `tinyint` for every width, so it is no boolean there.
+        boolean_types: &["tinyint(1)"],
+        boolean_cells: ["1", "0"],
         skip_duplicates: SkipDuplicates::OnDuplicateKey,
         generated_defaults: &[
             DefaultMarker::Exact("AUTO_INCREMENT"),
@@ -1580,6 +1601,10 @@ pub(crate) const MARIADB: EngineSpec = EngineSpec {
         // session's zone.
         literal_offsets: false,
         boolean_literal: BooleanLiteral::OneZero,
+        // What `BOOLEAN` declares, as the structure names it. A result says
+        // `tinyint` for every width, so it is no boolean there.
+        boolean_types: &["tinyint(1)"],
+        boolean_cells: ["1", "0"],
         skip_duplicates: SkipDuplicates::OnDuplicateKey,
         generated_defaults: &[
             DefaultMarker::Exact("AUTO_INCREMENT"),
@@ -1698,6 +1723,7 @@ pub(crate) const SQLITE: EngineSpec = EngineSpec {
         drafts: true,
         break_text: BreakText::PipedChar,
         boolean_literal: BooleanLiteral::OneZero,
+        boolean_cells: ["1", "0"],
         truncate: Truncate::DeleteFrom,
         skip_duplicates: SkipDuplicates::OnConflictDoNothing {
             needs_unique_key: false,
@@ -1767,6 +1793,7 @@ pub(crate) const TURSO: EngineSpec = EngineSpec {
     sql: SqlSpec {
         break_text: BreakText::PipedChar,
         boolean_literal: BooleanLiteral::OneZero,
+        boolean_cells: ["1", "0"],
         truncate: Truncate::DeleteFrom,
         skip_duplicates: SkipDuplicates::OnConflictDoNothing {
             needs_unique_key: false,
@@ -2173,6 +2200,8 @@ pub(crate) const SQL_SERVER: EngineSpec = EngineSpec {
         break_text: BreakText::AddedNchar,
         national_strings: true,
         boolean_literal: BooleanLiteral::OneZero,
+        boolean_types: &["bit"],
+        boolean_cells: ["1", "0"],
         params: Params::AtP,
         paging: Paging::OffsetFetch,
         select_top: SelectTop::Top,
@@ -2707,6 +2736,8 @@ pub(crate) const GENERIC: EngineSpec = EngineSpec {
     type_wrappers: &[],
     hints: Hints::DEFAULT,
     sql: SqlSpec {
+        // Each ODBC driver shows a boolean its own way.
+        boolean_types: &[],
         // Db2's `TRUNCATE TABLE` alone is a syntax error; `DELETE FROM` is the
         // one spelling every SQL database accepts.
         truncate: Truncate::DeleteFrom,
