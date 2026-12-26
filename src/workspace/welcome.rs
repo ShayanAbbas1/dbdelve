@@ -943,13 +943,18 @@ impl Workspace {
             return;
         };
         self.new_connection_on(Target::built_in(engine), window, cx);
-        let Some(form) = &self.form else {
+        let Some(form) = &mut self.form else {
             return;
         };
-        // Even forms without a URL row need the parser's manual entry guidance.
-        form.url
-            .update(cx, |input, cx| input.set_value(text, window, cx));
-        self.fill_from_url(window, cx);
+        if matches!(engine.fields(), Fields::Account | Fields::Warehouse) {
+            // A later switch to a server engine would reveal the rejected
+            // credentials in the shared URL field. Keep only the guidance.
+            form.error = ConnectionConfig::from_url(&text).err();
+        } else {
+            form.url
+                .update(cx, |input, cx| input.set_value(text, window, cx));
+            self.fill_from_url(window, cx);
+        }
         self.welcome_url
             .update(cx, |input, cx| input.set_value("", window, cx));
         cx.notify();

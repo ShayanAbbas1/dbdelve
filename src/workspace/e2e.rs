@@ -16013,7 +16013,10 @@ fn welcome_urls_for_manual_connections_explain_what_to_enter(cx: &mut TestAppCon
     crate::IGNORE_ENVIRONMENT.set(true);
     store::tests::with_home(|| {
         let (workspace, cx) = launch(cx);
-        for url in ["snowflake://account", "databricks://workspace"] {
+        for url in [
+            "snowflake://user:dummy-secret@account",
+            "databricks://user:dummy-secret@workspace",
+        ] {
             workspace.update_in(cx, |w, window, cx| {
                 w.welcome_url
                     .update(cx, |input, cx| input.set_value(url, window, cx));
@@ -16022,11 +16025,15 @@ fn welcome_urls_for_manual_connections_explain_what_to_enter(cx: &mut TestAppCon
             settle(cx);
             workspace.update(cx, |w, cx| {
                 assert!(w.welcome_url.read(cx).value().is_empty());
-                let form = w.form.as_ref().unwrap();
-                assert_eq!(
-                    form.error,
-                    Some(ConnectionConfig::from_url(url).unwrap_err())
-                );
+                let form = w.form.as_mut().unwrap();
+                let guidance = form.error.as_ref().unwrap();
+                assert_eq!(guidance, &ConnectionConfig::from_url(url).unwrap_err());
+                assert!(!guidance.contains("dummy-secret"));
+                assert!(form.url.read(cx).value().is_empty());
+                assert!(form.last_url.is_empty());
+                form.set_target(crate::db::Target::built_in(Engine::Postgres));
+                assert!(form.url.read(cx).value().is_empty());
+                assert!(form.last_url.is_empty());
                 w.close_form(cx);
             });
         }
