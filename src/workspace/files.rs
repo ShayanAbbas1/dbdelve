@@ -142,7 +142,11 @@ impl Workspace {
                 let (database, refused) = workspace.take_database_files(resolved, window, cx);
                 let front = match database {
                     Some(index) => {
-                        if workspace.active != Some(index) {
+                        if workspace.active == Some(index) && workspace.form.is_none() {
+                            // Retry a disconnected file without clearing prompts or
+                            // resuming a parked batch on the current connection.
+                            workspace.connect_active(cx);
+                        } else {
                             workspace.activate(index, cx);
                         }
                         workspace
@@ -1057,6 +1061,10 @@ impl Workspace {
             matches!(&profile.config, ConnectionConfig::DuckDb { path, .. } if path == DUCKDB_IN_MEMORY)
         }) {
             Some(index) => index,
+            None if self.split.is_some() && self.pane_switch_blocked(cx) => {
+                refused.push("Finish editing the row, then reopen the data files.".into());
+                return refused;
+            }
             None => self.create_profile(
                 "Files".to_string(),
                 ConnectionConfig::duckdb(DUCKDB_IN_MEMORY.to_string(), 0),

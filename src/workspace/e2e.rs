@@ -2570,6 +2570,9 @@ fn split_screen_refused_switch_stops_sidebar_commands(cx: &mut TestAppContext) {
         workspace.update_in(cx, |w, window, cx| {
             assert!(!w.make_front("b", cx));
             w.new_query_here("b", None, None, window, cx);
+            let count = w.profiles.len();
+            w.open_data_files(vec!["birds.csv".into()], window, cx);
+            assert_eq!(w.profiles.len(), count);
         });
         settle(cx);
         assert_eq!(front_profile(&workspace, cx), "a");
@@ -34805,6 +34808,17 @@ fn a_dropped_database_file_connects_in_its_own_profile_and_a_second_drop_finds_i
             ),
             "dropping either file again brings its profile back rather than making one"
         );
+
+        drive_until(cx, |cx| {
+            workspace.read_with(cx, |w, _| w.profile().unwrap().connection().is_some())
+        });
+        workspace.update(cx, |w, _| {
+            w.profile_mut().unwrap().state = ProfileState::Idle;
+        });
+        drop_files(&workspace, cx, vec![shop.clone()]);
+        drive_until(cx, |cx| {
+            workspace.read_with(cx, |w, _| w.profile().unwrap().connection().is_some())
+        });
 
         let archive = shop.with_file_name("archive.db");
         std::fs::create_dir(&archive).expect("the directory must be creatable");
