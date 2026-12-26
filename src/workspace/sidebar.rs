@@ -268,6 +268,16 @@ impl Workspace {
                     id: &profile.id,
                     name: &profile.name,
                     content: match (&profile.state, &profile.catalog) {
+                        // An unloaded row promises a read on expand. A missing
+                        // driver would leave that row showing Loading forever.
+                        (ProfileState::Idle, _)
+                            if self
+                                .driver_manager
+                                .missing(profile.config.target())
+                                .is_some() =>
+                        {
+                            Content::Failed("Install in Settings → Drivers".into())
+                        }
                         (ProfileState::Idle, _) => Content::Unloaded,
                         (ProfileState::Connecting { .. }, _) | (_, CatalogState::Loading) => {
                             Content::Loading
@@ -760,8 +770,8 @@ impl Workspace {
         let Some(index) = self.profiles.iter().position(|p| p.id == profile) else {
             return;
         };
-        if self.active != Some(index) {
-            self.activate(index, cx);
+        if !self.ensure_front(index, cx) {
+            return;
         }
         // The connection's own database row is its own session, as an object
         // of it is; a schema of it is still bound, which a tab needs to run in
@@ -797,6 +807,12 @@ impl Workspace {
                     self.profiles[index].state,
                     ProfileState::Idle | ProfileState::Failed(_)
                 ) {
+                    if self
+                        .missing_driver(self.profiles[index].config.target())
+                        .is_some()
+                    {
+                        return;
+                    }
                     self.begin_connect(index, cx);
                     return;
                 }
@@ -918,8 +934,8 @@ impl Workspace {
         if leaf.is_none() && query.is_none() && file.is_none() && hidden.is_none() {
             return false;
         }
-        if self.active != Some(index) {
-            self.activate(index, cx);
+        if !self.ensure_front(index, cx) {
+            return true;
         }
         if let Some(path) = file {
             self.open_listed_file(path, window, cx);

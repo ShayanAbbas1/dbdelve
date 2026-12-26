@@ -11,6 +11,7 @@ use std::sync::Arc;
 use memchr::{memchr, memchr_iter, memmem};
 
 use super::http::server_error;
+use super::peel;
 use crate::db::{Column, DbError, RowBuilder, plain_error};
 
 /// What `Reader` and `Framed` say when the body ended before the server meant
@@ -78,52 +79,6 @@ impl Decoder {
             binary: name == "AggregateFunction",
         }
     }
-}
-
-/// The type under `Nullable`, `LowCardinality` (in either order) and
-/// `SimpleAggregateFunction`, and whether a `Nullable` was among them.
-pub(super) fn peel(data_type: &str) -> (&str, bool) {
-    let mut current = data_type.trim();
-    let mut nullable = false;
-    loop {
-        let inner = |prefix: &str| {
-            current
-                .strip_prefix(prefix)
-                .and_then(|rest| rest.strip_suffix(')'))
-        };
-        if let Some(rest) = inner("Nullable(") {
-            nullable = true;
-            current = rest.trim();
-        } else if let Some(rest) = inner("LowCardinality(") {
-            current = rest.trim();
-        } else if let Some(rest) = inner("SimpleAggregateFunction(") {
-            match first_top_level_comma(rest) {
-                Some(at) => current = rest[at + 1..].trim(),
-                None => return (current, nullable),
-            }
-        } else {
-            return (current, nullable);
-        }
-    }
-}
-
-fn first_top_level_comma(text: &str) -> Option<usize> {
-    let mut depth = 0usize;
-    let mut quoted = false;
-    let mut escaped = false;
-    for (at, byte) in text.bytes().enumerate() {
-        match byte {
-            _ if escaped => escaped = false,
-            b'\\' if quoted => escaped = true,
-            b'\'' => quoted = !quoted,
-            _ if quoted => {}
-            b'(' => depth += 1,
-            b')' => depth = depth.saturating_sub(1),
-            b',' if depth == 0 => return Some(at),
-            _ => {}
-        }
-    }
-    None
 }
 
 /// The names and types lines as columns. Both are escaped like any field.

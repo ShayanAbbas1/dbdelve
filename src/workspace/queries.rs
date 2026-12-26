@@ -555,9 +555,8 @@ impl Workspace {
         // A new run replaces the results it was showing. If this submission
         // returns more than one set, `advance_queue` opens its result picker.
         if let Tab::Query(id) = tab
-            && let Some(query) = self
-                .profile_mut()
-                .and_then(|profile| profile.session.query_tab_mut(id))
+            && let Some(profile) = self.profile_mut()
+            && let Some(query) = profile.session.query_tab_mut(id)
         {
             query.queue = None;
             // With the old queue goes the claim on the snapshots it was
@@ -565,6 +564,7 @@ impl Workspace {
             // never show again and the next relaunch would raise a strip
             // over one result.
             query.queued_results = 0;
+            profile.session.parked.retain(|(owner, _)| *owner != tab);
         }
         self.sent_from(tab, start, &sql);
         self.execute_own(sql, tab, None, cx);
@@ -610,6 +610,9 @@ impl Workspace {
         let Some(profile) = self.profile_mut() else {
             return;
         };
+        // A parked continuation belongs to the old batch. Pane focus can
+        // return here without draining it, even on the same generation.
+        profile.session.parked.retain(|(owner, _)| *owner != tab);
         let engine = profile.config.engine();
         let texts: Vec<&str> = statements
             .iter()
@@ -990,6 +993,15 @@ impl Workspace {
         let generation = profile.generation;
         for (tab, ran_on) in std::mem::take(&mut profile.session.parked) {
             if ran_on == generation {
+                // A server sort can borrow the last grid while its batch
+                // is parked. Its result won't advance the queue. Leave the
+                // continuation for the next explicit activation.
+                if let Some(profile) = self.profile_mut()
+                    && profile.session.running(tab)
+                {
+                    profile.session.parked.push((tab, ran_on));
+                    continue;
+                }
                 self.send_next_statement(tab, cx);
                 continue;
             }
@@ -1027,7 +1039,10 @@ impl Workspace {
         let Some(queue) = &mut query.queue else {
             return;
         };
-        if queue.remaining.is_empty() {
+        if queue.awaiting
+            || matches!(query.query, QueryState::Running { .. })
+            || queue.remaining.is_empty()
+        {
             return;
         }
         let range = queue.remaining.remove(0);
@@ -1241,6 +1256,7 @@ impl Workspace {
         let Some(profile) = self.profile_mut() else {
             return;
         };
+        profile.session.parked.retain(|(owner, _)| *owner != tab);
         if profile.session.queue_failure == Some(tab) {
             profile.session.queue_failure = None;
         }
@@ -1473,6 +1489,7 @@ impl Workspace {
         // default, which groups every untitled buffer ahead of the file tabs
         // and objects regardless of when each was opened.
         profile.session.place_last(TabKey::Unsaved(id));
+        self.register_pane_tab(Tab::Query(id));
         // ponytail: a bound tab completes from the profile's own catalog, not
         // its database's; the upgrade is a provider per (profile, database)
         // catalog.
@@ -1509,9 +1526,7 @@ impl Workspace {
             .is_some_and(|file| !profile.listed_files().contains(&file.path));
         let scratch_unread = closed.scratch_unread;
         let profile_id = profile.id.clone();
-        if let Some(fallback) = in_front {
-            self.front_after_close(fallback, window, cx);
-        }
+        self.retire_tab(Tab::Query(id), in_front, window, cx);
         if unlisted {
             self.refresh_query_library(&profile_id, cx);
         }
@@ -2486,6 +2501,10 @@ impl Workspace {
                 table.delegate().column_view(),
             )
         };
+        // The widths in `shown` hold a spelled-out enum type's room when the
+        // structure had not marked the grid. It can arrive while this run has
+        // the grid empty, with nothing there to refit, so the run does it.
+        let unmarked = !results.read(cx).delegate().enums_marked();
         // What the batch carries, read now: on a query tab only these cells
         // are cleared on success, so an edit staged while it is out stays; a
         // relation tab's reviewed draft clears whole (see the landing). A lent
@@ -2827,7 +2846,10 @@ impl Workspace {
                         if let Tab::Object(object) = tab
                             && results.read(cx).delegate().streamed_set() != began
                         {
-                            workspace.mark_columns(object, cx);
+                            workspace.mark_columns(&id, generation, object, cx);
+                            if unmarked {
+                                results.update(cx, |table, _| table.delegate_mut().refit_enums());
+                            }
                         }
                         running
                     });
@@ -3783,8 +3805,9 @@ impl Workspace {
                                     let sort = sort_columns(engine, &keys, &result.columns);
                                     let (names, widths, vertical, horizontal, column_view) = &shown;
                                     let column_view = carried_view(table.delegate(), column_view);
+                                    let drawn = feed.is_none() || streamed;
                                     let (carried_names, carried_widths) =
-                                        carried_layout(table.delegate(), names, widths);
+                                        carried_layout(table.delegate(), drawn, names, widths);
                                     *table.delegate_mut() = ResultGrid::new(result, mode)
                                         .with_target(target)
                                         .with_sort(sort, sortable)
@@ -4082,7 +4105,10 @@ impl Workspace {
                     // replaces the whole delegate, so a fresh grid has to be
                     // marked again from the structure the tab already holds.
                     if succeeded && let Tab::Object(object) = tab {
-                        workspace.mark_columns(object, cx);
+                        workspace.mark_columns(&id, generation, object, cx);
+                        if unmarked {
+                            results.update(cx, |table, _| table.delegate_mut().refit_enums());
+                        }
                     }
                     // Every result a relation lands replaces its grid, so the
                     // folder tree is rebuilt here rather than only on the
@@ -4775,15 +4801,18 @@ fn carried_view(grid: &ResultGrid, at_start: &ColumnView) -> ColumnView {
 
 /// The widths the finished grid starts from: the streamed grid's, which hold
 /// any column dragged while the rows were arriving, over the ones taken when
-/// the run began.
+/// the run began. A grid never `drawn` was dragged by nobody, and its widths
+/// were fitted before the structure marked it: carried as floors, they would
+/// keep an enum column as wide as its whole list of values.
 fn carried_layout(
     grid: &ResultGrid,
+    drawn: bool,
     names: &[String],
     widths: &[ColumnWidth],
 ) -> (Vec<String>, Vec<ColumnWidth>) {
-    match grid.columns().is_empty() {
-        true => (names.to_vec(), widths.to_vec()),
-        false => grid.layout(),
+    match drawn && !grid.columns().is_empty() {
+        true => grid.layout(),
+        false => (names.to_vec(), widths.to_vec()),
     }
 }
 
@@ -5261,6 +5290,41 @@ pub(super) fn answered(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_run_that_lands_before_its_grid_is_drawn_leaves_an_enum_column_fitted_to_its_label() {
+        let spelled = "Enum8('sad' = 1, 'content' = 2, 'delighted' = 3)";
+        let grid = || {
+            let columns = vec![crate::db::Column {
+                name: "mood".into(),
+                data_type: Some(spelled.into()),
+            }];
+            ResultGrid::new(
+                QueryResult {
+                    columns,
+                    ..QueryResult::default()
+                },
+                Mode::default(),
+            )
+        };
+        let marked = |mut grid: ResultGrid| {
+            grid.mark_enums(&[crate::db::ColumnDefinition {
+                name: "mood".into(),
+                data_type: spelled.into(),
+                nullable: false,
+                default: None,
+                comment: None,
+                choices: vec!["sad".into(), "content".into(), "delighted".into()],
+            }]);
+            grid.layout().1[0].width
+        };
+
+        let (names, widths) = carried_layout(&grid().streaming(1), false, &[], &[]);
+        assert_eq!(marked(grid().with_layout(&names, &widths)), marked(grid()));
+        // One on screen keeps the widths it was seen at.
+        let (names, widths) = carried_layout(&grid().streaming(1), true, &[], &[]);
+        assert_ne!(marked(grid().with_layout(&names, &widths)), marked(grid()));
+    }
 
     /// Several rows are deleted at once only where a draft's marks are
     /// written: a target that writes one guarded statement at a time deletes

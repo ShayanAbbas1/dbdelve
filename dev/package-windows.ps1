@@ -61,7 +61,7 @@ $Stage = Join-Path $OutDir $Name
 $Zip = Join-Path $OutDir "$Name.zip"
 
 $Features = if ($env:DBDELVE_FEATURES) { @("--features", $env:DBDELVE_FEATURES) } else { @() }
-cargo build --release @Features
+cargo build --release --no-default-features --features desktop @Features
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 # The ODBC bridge: built here, never run -- the Windows build of it is untested.
 # It uses the system's odbc32, so nothing else travels with it.

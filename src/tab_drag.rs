@@ -84,6 +84,8 @@ pub(crate) type ChipBounds = Rc<RefCell<Vec<(TabKey, Bounds<Pixels>)>>>;
 /// the drag over them if there is one.
 #[derive(Default)]
 pub(crate) struct TabStrip {
+    /// The viewport shared by the pane strips when a layout outgrows the window.
+    pub(crate) panes: gpui::ScrollHandle,
     pub(crate) drag: Option<Drag>,
     /// GPUI holds the label only for the duration of the drag, including
     /// cancellation. Other drags (files, dividers) must never light up panes.
