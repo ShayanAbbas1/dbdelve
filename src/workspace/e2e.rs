@@ -4495,6 +4495,103 @@ fn own_catalog(
     })
 }
 
+/// The label is for reading: the type the driver gave, which filters, edits
+/// and exports go by, stays, and a query's rows have no structure to say more.
+#[gpui::test]
+fn a_tables_enum_column_reads_enum_with_its_values_and_a_querys_does_not(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_duckdb_seeded(
+            cx,
+            "",
+            "",
+            "CREATE TABLE feelings (id INTEGER PRIMARY KEY, mood ENUM('Sad', 'ok'), \
+             moods ENUM('Sad', 'ok')[]); \
+             INSERT INTO feelings VALUES (1, 'ok', ['ok']);",
+            "",
+        );
+        let shown = |grid: &crate::result_grid::ResultGrid| -> Vec<_> {
+            let fields = grid.fields(0).into_iter();
+            fields
+                .map(|field| {
+                    let label = field.data_type.expect("the driver types every column");
+                    (label.to_string(), field.choices.map(|it| it.to_string()))
+                })
+                .collect()
+        };
+        let plain = |label: &str| (label.to_string(), None);
+
+        let id = open_own_table(&workspace, cx, "feelings");
+        relation_grid(&workspace, cx, id).read_with(cx, |table, _| {
+            let grid = table.delegate();
+            assert_eq!(
+                shown(grid),
+                [
+                    plain("integer"),
+                    ("enum".to_string(), Some("Sad\nok".to_string())),
+                    plain("varchar[]"),
+                ]
+            );
+            assert_eq!(grid.type_label(1), Some("enum"));
+            assert_eq!(grid.columns()[1].data_type.as_deref(), Some("varchar"));
+        });
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.new_query(&crate::NewQuery, window, cx)
+        });
+        settle(cx);
+        cx.simulate_input("select * from feelings");
+        cx.simulate_keystrokes("secondary-enter");
+        settle(cx);
+        let results = query_tab(&workspace, cx, |tab, _, _| tab.results.clone());
+        results.read_with(cx, |table, _| {
+            assert_eq!(
+                shown(table.delegate()),
+                [plain("integer"), plain("varchar"), plain("varchar[]")]
+            );
+        });
+        quit(workspace, cx);
+    });
+}
+
+/// Both answers mark the tab they were asked for, not one of the connection in
+/// front, and a finished tab does not run again on the way back.
+#[gpui::test]
+fn a_table_that_loads_behind_another_connection_has_its_enum_marked(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_duckdb_seeded(
+            cx,
+            "",
+            &sqlite_profile("b", "B", "").replace("DB_PATH", "\":memory:\""),
+            "CREATE TABLE feelings (id INTEGER PRIMARY KEY, mood ENUM('sad', 'ok')); \
+             INSERT INTO feelings VALUES (1, 'ok');",
+            "",
+        );
+        let id = workspace.update_in(cx, |workspace, window, cx| {
+            let opened = crate::session::OpenedObject::Relation {
+                schema: "main".into(),
+                name: "feelings".into(),
+                kind: Default::default(),
+                filter: String::new(),
+                filters: Vec::new(),
+            };
+            let id = workspace.open_object(opened, None, window, cx);
+            let id = id.expect("the relation opens");
+            workspace.activate_tab(Tab::Object(id), window, cx);
+            workspace.activate(1, cx);
+            id
+        });
+        settle(cx);
+        workspace.update(cx, |workspace, cx| workspace.activate(0, cx));
+        settle(cx);
+        relation_grid(&workspace, cx, id).read_with(cx, |table, _| {
+            let grid = table.delegate();
+            assert_eq!(grid.result().rows.len(), 1, "the rows landed");
+            assert_eq!(grid.type_label(1), Some("enum"));
+        });
+        quit(workspace, cx);
+    });
+}
+
 #[gpui::test]
 fn a_schema_filter_hides_a_schema_of_the_own_database_and_its_sequence_does_not_bring_it_back(
     cx: &mut TestAppContext,
@@ -39557,7 +39654,11 @@ fn an_open_inputs_list_appears_when_its_values_land_late(cx: &mut TestAppContext
             settle(cx);
         };
         let land = |cx: &mut VisualTestContext| {
-            workspace.update(cx, |workspace, cx| workspace.mark_columns(id, cx));
+            workspace.update(cx, |workspace, cx| {
+                let profile = workspace.profile().expect("a profile is in front");
+                let (profile_id, generation) = (profile.id.clone(), profile.generation);
+                workspace.mark_columns(&profile_id, generation, id, cx);
+            });
             settle(cx);
         };
         let type_ha = |cx: &mut VisualTestContext| {

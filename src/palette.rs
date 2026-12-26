@@ -3397,10 +3397,8 @@ fn column_items(profile: &Profile, cx: &App) -> Vec<Item> {
     let Some(results) = profile.session.active_results() else {
         return Vec::new();
     };
-    results
-        .read(cx)
-        .delegate()
-        .columns()
+    let grid = results.read(cx).delegate();
+    grid.columns()
         .iter()
         .enumerate()
         .map(|(index, column)| {
@@ -3409,7 +3407,7 @@ fn column_items(profile: &Profile, cx: &App) -> Vec<Item> {
                 icon::STRUCTURE,
                 Command::RevealColumn(index),
             )
-            .hint(column.data_type.clone().unwrap_or_default())
+            .hint(grid.type_label(index).unwrap_or_default().to_string())
         })
         .collect()
 }

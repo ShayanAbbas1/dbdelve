@@ -719,6 +719,16 @@ Decided, and not to be re-litigated:
   type is read beside it; ClickHouse numbers each value, escapes with
   backslashes, wraps a nullable one in `Nullable(…)` and lists by number.
   An array of enums and a MySQL `SET` hold several values, and offer none.
+  A relation tab shows them as the tooltip of the column's header and of its
+  type in the row panel (`ResultGrid::mark_enums`). The label there, and in
+  the palette's column list, is `enum` where the type spells its values out
+  (`ColumnDefinition::enum_label`): the driver says `char` on MySQL and
+  MariaDB and `varchar` on DuckDB, and ClickHouse the whole list. A Postgres
+  type has a name, which the result already shows, and an enum whose values
+  could not be read keeps the driver's word. The Structure tab keeps the full
+  type and has the same tooltip on it. `enum` is a label only:
+  `Column::data_type` keeps the driver's word, which filtering, editing and
+  export go by, and a query's result, with no structure behind it, shows it.
 - **A SQLite generated column's expression is parsed out of the `CREATE
   TABLE`**, the only place SQLite keeps it. `pragma_table_xinfo` says which
   columns are generated (`table_info` leaves them out); one whose `CREATE`
