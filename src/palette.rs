@@ -315,6 +315,15 @@ impl Mode {
             _ => "Select",
         }
     }
+
+    /// Modes that rename, move, or remove projects or connections and cannot
+    /// run while an import is asking where its connections go.
+    pub(crate) fn blocked_by_import(self) -> bool {
+        matches!(
+            self,
+            Mode::NameProject(_) | Mode::Projects(_) | Mode::MoveToProject(_) | Mode::Confirm(_)
+        )
+    }
 }
 
 /// What a row does when it is confirmed.
@@ -630,6 +639,10 @@ pub(crate) struct Item {
     group: Group,
     /// What History filters and sorts a row by.
     ran: Ran,
+    /// Stable `(is_routine, schema, name)` identity for catalog objects, so
+    /// colliding qualified labels (e.g. `a` + `b.c` vs `a.b` + `c`) stay distinct
+    /// across catalog reloads without relying on catalog indices.
+    object_identity: Option<(bool, String, String)>,
     command: Command,
 }
 
@@ -779,8 +792,14 @@ impl Item {
             in_all: true,
             group: Group::Bare,
             ran: Ran::default(),
+            object_identity: None,
             command,
         }
+    }
+
+    fn object_identity(mut self, routine: bool, schema: &str, name: &str) -> Self {
+        self.object_identity = Some((routine, schema.to_string(), name.to_string()));
+        self
     }
 
     fn hint(mut self, hint: impl Into<SharedString>) -> Self {
@@ -1248,6 +1267,7 @@ pub enum PaletteEvent {
         command: Command,
         scope: Scope,
     },
+    Back,
     Dismiss,
 }
 
@@ -1259,7 +1279,57 @@ struct Naming {
     refusal: Option<String>,
 }
 
+const HISTORY_CAP: usize = 32;
+
+#[derive(PartialEq)]
+enum SelectionKey {
+    Profile(usize),
+    Project(usize),
+    Unavailable(usize),
+    File(std::path::PathBuf),
+    Object {
+        routine: bool,
+        schema: String,
+        name: String,
+    },
+    Action(Scope, std::mem::Discriminant<Command>),
+}
+
+impl Item {
+    fn selection_key(&self) -> SelectionKey {
+        if let Some((routine, schema, name)) = &self.object_identity {
+            return SelectionKey::Object {
+                routine: *routine,
+                schema: schema.clone(),
+                name: name.clone(),
+            };
+        }
+        match &self.command {
+            Command::SwitchProfile(index) => SelectionKey::Profile(*index),
+            Command::ToggleProject(index) => SelectionKey::Project(*index),
+            Command::Confirm(Target::Unavailable(at)) => SelectionKey::Unavailable(*at),
+            Command::OpenFile(path) => SelectionKey::File(path.clone()),
+            _ => SelectionKey::Action(self.scope, std::mem::discriminant(&self.command)),
+        }
+    }
+}
+
+struct PaletteOrigin {
+    active: Option<usize>,
+    profiles: Vec<String>,
+    projects: Vec<String>,
+    unavailable: Vec<String>,
+}
+
+struct ScopeVisit {
+    scope: Scope,
+    text: SharedString,
+    selected: Option<(SelectionKey, String)>,
+}
+
 pub struct Palette {
+    pub(crate) parent: Option<Entity<Palette>>,
+    visits: Vec<ScopeVisit>,
     mode: Mode,
     items: Vec<Item>,
     rows: Vec<Row>,
@@ -1290,9 +1360,10 @@ pub struct Palette {
     opened: Mode,
     /// Where each connection row reads its state from as it is drawn.
     workspace: WeakEntity<Workspace>,
-    // Query and history rows belong to the active profile, while connection
-    // and project commands address their whole list by index.
-    search_origin: Option<(Option<usize>, Vec<String>, Vec<String>)>,
+    // Every mode can be retained as a parent while a child picker is open, and
+    // index-addressed modes go stale if the active profile, profile list,
+    // project list, or unavailable list changes underneath them.
+    origin: PaletteOrigin,
     /// Whether the catalog was still on its way the last time it was read, so
     /// an empty Objects scope can say it is coming rather than that there is
     /// nothing.
@@ -1415,6 +1486,8 @@ impl Palette {
         });
         let input_events = cx.subscribe_in(&input, window, Self::on_input_event);
         let mut palette = Self {
+            parent: None,
+            visits: Vec::new(),
             mode,
             items,
             rows: Vec::new(),
@@ -1442,13 +1515,12 @@ impl Palette {
             row_menu: None,
             opened: mode,
             workspace: handle,
-            search_origin: matches!(mode, Mode::Search(_)).then(|| {
-                (
-                    workspace.active,
-                    workspace.profiles.iter().map(|p| p.id.clone()).collect(),
-                    workspace.projects.iter().map(|p| p.name.clone()).collect(),
-                )
-            }),
+            origin: PaletteOrigin {
+                active: workspace.active,
+                profiles: workspace.profiles.iter().map(|p| p.id.clone()).collect(),
+                projects: workspace.projects.iter().map(|p| p.name.clone()).collect(),
+                unavailable: workspace.unavailable.iter().map(|p| p.id.clone()).collect(),
+            },
             catalog_loading: workspace
                 .profile()
                 .is_some_and(|profile| matches!(profile.catalog, CatalogState::Loading)),
@@ -1485,15 +1557,25 @@ impl Palette {
     }
 
     pub(crate) fn can_resume(&self, workspace: &Workspace) -> bool {
-        self.search_origin
-            .as_ref()
-            .is_none_or(|(active, ids, projects)| {
-                *active == workspace.active
-                    && ids.iter().eq(workspace.profiles.iter().map(|p| &p.id))
-                    && projects
-                        .iter()
-                        .eq(workspace.projects.iter().map(|p| &p.name))
-            })
+        if workspace.pending_import.is_some() && self.mode.blocked_by_import() {
+            return false;
+        }
+        self.origin.active == workspace.active
+            && self
+                .origin
+                .profiles
+                .iter()
+                .eq(workspace.profiles.iter().map(|p| &p.id))
+            && self
+                .origin
+                .projects
+                .iter()
+                .eq(workspace.projects.iter().map(|p| &p.name))
+            && self
+                .origin
+                .unavailable
+                .iter()
+                .eq(workspace.unavailable.iter().map(|p| &p.id))
     }
 
     pub fn mode(&self) -> Mode {
@@ -1506,15 +1588,74 @@ impl Palette {
 
     /// Narrow to another scope, keeping what has been typed.
     pub fn set_scope(&mut self, scope: Scope, window: &mut Window, cx: &mut Context<Self>) {
-        if !matches!(self.mode, Mode::Search(_)) || self.mode == Mode::Search(scope) {
+        let Mode::Search(current) = self.mode else {
+            return;
+        };
+        if current == scope {
             return;
         }
+        self.remember_scope(current, cx);
+        self.show_scope(scope, window, cx);
+    }
+
+    fn remember_scope(&mut self, current: Scope, cx: &App) {
+        // Holding an arrow at the edge of the field repeats scope changes.
+        if self.visits.len() == HISTORY_CAP {
+            self.visits.remove(0);
+        }
+        self.visits.push(ScopeVisit {
+            scope: current,
+            text: self.input.read(cx).value(),
+            selected: self.selection_key(),
+        });
+    }
+
+    pub(crate) fn opened_from(&mut self, parent: Entity<Palette>, cx: &mut Context<Self>) {
+        // Commands like Query History open another search. Keep its history
+        // and original opening mode without retaining a second copy of every
+        // catalog and query row.
+        if let (Mode::Search(_), Mode::Search(scope)) = (self.mode, parent.read(cx).mode) {
+            let (opened, visits, history) = parent.update(cx, |previous, cx| {
+                previous.remember_scope(scope, cx);
+                (
+                    previous.opened,
+                    std::mem::take(&mut previous.visits),
+                    previous.history,
+                )
+            });
+            self.opened = opened;
+            self.visits = visits;
+            // The new search already built its rows with the default filter and sort.
+            if history != self.history {
+                self.set_history(history, cx);
+            }
+        } else {
+            self.parent = Some(parent);
+        }
+    }
+
+    fn show_scope(&mut self, scope: Scope, window: &mut Window, cx: &mut Context<Self>) {
         self.mode = Mode::Search(scope);
         self.input.update(cx, |input, cx| {
             input.set_placeholder(scope.placeholder(), window, cx)
         });
         self.rearrange();
         cx.notify();
+    }
+
+    fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(visit) = self.visits.pop() {
+            if self.input.read(cx).value() != visit.text {
+                // set_value suppresses the Change event that normally rebuilds the query.
+                self.query = Query::new(&visit.text);
+                self.input
+                    .update(cx, |input, cx| input.set_value(visit.text, window, cx));
+            }
+            self.show_scope(visit.scope, window, cx);
+            self.restore_selection(visit.selected);
+        } else if self.parent.is_some() {
+            cx.emit(PaletteEvent::Back);
+        }
     }
 
     pub fn k8s_changed(&mut self, workspace: &Workspace, cx: &mut Context<Self>) {
@@ -1622,13 +1763,7 @@ impl Palette {
         if !matches!(self.mode, Mode::Search(_)) {
             return;
         }
-        let selected = self
-            .selected
-            .and_then(|row| match self.rows.get(row) {
-                Some(&Row::Item(index)) => Some(&self.items[index]),
-                _ => None,
-            })
-            .map(|item| (item.scope, item.label.clone()));
+        let selected = self.selection_key();
         self.items.retain(|item| item.scope != Scope::Objects);
         // Where `search_items` puts them: after the queries.
         let at = self
@@ -1639,16 +1774,25 @@ impl Palette {
         self.items.splice(at..at, object_items(profile));
         self.catalog_loading = matches!(profile.catalog, CatalogState::Loading);
         self.rearrange();
-        if let Some((scope, label)) = selected
+        self.restore_selection(selected);
+        cx.notify();
+    }
+
+    fn selection_key(&self) -> Option<(SelectionKey, String)> {
+        let item = &self.items[self.selected_item()?];
+        Some((item.selection_key(), item.label.clone()))
+    }
+
+    fn restore_selection(&mut self, selected: Option<(SelectionKey, String)>) {
+        if let Some((key, label)) = selected
             && let Some(row) = self.rows.iter().position(|row| {
                 matches!(row, Row::Item(index)
-                    if self.items[*index].scope == scope && self.items[*index].label == label)
+                    if self.items[*index].selection_key() == key && self.items[*index].label == label)
             })
         {
             self.selected = Some(row);
             self.scroll.scroll_to_item(row, ScrollStrategy::Nearest);
         }
-        cx.notify();
     }
 
     fn on_input_event(
@@ -2413,7 +2557,15 @@ impl Palette {
                             .child(footer_hint(&[history_sort], "Sort", t))
                     }),
             )
-            .child(footer_hint(&[close], "Close", t))
+            .child(footer_hint(
+                &[close],
+                if self.parent.is_some() {
+                    "Back"
+                } else {
+                    "Close"
+                },
+                t,
+            ))
     }
 }
 
@@ -2564,9 +2716,27 @@ impl Render for Palette {
                     }))
                     .child(
                         search_field(
-                            icon(icon::SEARCH)
-                                .size(px(layout::chrome(layout::ICON_SIZE)))
-                                .text_color(t.text_muted),
+                            if self.parent.is_some() || !self.visits.is_empty() {
+                                icon_button(
+                                    "palette-back",
+                                    icon::CHEVRON_LEFT,
+                                    Tone::Quiet,
+                                    Control::Compact,
+                                    t,
+                                )
+                                .debug_selector(|| "palette-back".into())
+                                .accessibility_label("Back")
+                                .tooltip("Back")
+                                .on_click(
+                                    cx.listener(|palette, _, window, cx| palette.back(window, cx)),
+                                )
+                                .into_any_element()
+                            } else {
+                                icon(icon::SEARCH)
+                                    .size(px(layout::chrome(layout::ICON_SIZE)))
+                                    .text_color(t.text_muted)
+                                    .into_any_element()
+                            },
                             &self.input,
                             t,
                         )
@@ -2733,6 +2903,7 @@ fn object_items(profile: &Profile) -> Vec<Item> {
                             relation_index,
                         }),
                     )
+                    .object_identity(false, &schema.name, &relation.name)
                     .hint(kind_label(kind))
                     .scope(Scope::Objects)
                 }),
@@ -2744,14 +2915,16 @@ fn object_items(profile: &Profile) -> Vec<Item> {
                 .enumerate()
                 .map(|(routine_index, routine)| {
                     let kind = ObjectKind::Routine(routine.kind);
+                    let name = routine_name(routine);
                     Item::new(
-                        format!("{}.{}", schema.name, routine_name(routine)),
+                        format!("{}.{}", schema.name, name),
                         object_icon(kind),
                         Command::OpenObject(ExplorerTarget::Routine {
                             schema_index,
                             routine_index,
                         }),
                     )
+                    .object_identity(true, &schema.name, &name)
                     .hint(kind_label(kind))
                     .scope(Scope::Objects)
                 }),
@@ -6332,6 +6505,62 @@ mod tests {
         });
         projects[0].connections.push("ch".into());
         (rows, projects)
+    }
+
+    #[test]
+    fn object_selection_survives_reindexing_and_colliding_labels_stay_distinct() {
+        let relation = |schema: &str, name: &str, relation_index| {
+            Item::new(
+                format!("{schema}.{name}"),
+                icon::TABLE,
+                Command::OpenObject(ExplorerTarget::Relation {
+                    schema_index: 0,
+                    relation_index,
+                }),
+            )
+            .object_identity(false, schema, name)
+            .scope(Scope::Objects)
+        };
+        let routine = |schema: &str, name: &str| {
+            Item::new(
+                format!("{schema}.{name}"),
+                icon::FUNCTION,
+                Command::OpenObject(ExplorerTarget::Routine {
+                    schema_index: 0,
+                    routine_index: 0,
+                }),
+            )
+            .object_identity(true, schema, name)
+            .scope(Scope::Objects)
+        };
+        let unavailable = |index| {
+            Item::new(
+                "Offline",
+                icon::DATABASE,
+                Command::Confirm(Target::Unavailable(index)),
+            )
+        };
+        let file = |path: &str| {
+            Item::new(
+                "q.sql — reports",
+                QUERY,
+                Command::OpenFile(std::path::PathBuf::from(path)),
+            )
+            .scope(Scope::Queries)
+        };
+        assert!(
+            relation("main", "birds", 1).selection_key()
+                == relation("main", "birds", 0).selection_key()
+        );
+        assert!(relation("a", "b.c", 0).selection_key() != relation("a.b", "c", 0).selection_key());
+        assert!(
+            relation("main", "birds", 0).selection_key()
+                != routine("main", "birds").selection_key()
+        );
+        assert!(
+            file("/a/reports/q.sql").selection_key() != file("/b/reports/q.sql").selection_key()
+        );
+        assert!(unavailable(1).selection_key() != unavailable(0).selection_key());
     }
 
     #[test]

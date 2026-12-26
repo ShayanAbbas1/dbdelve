@@ -67,6 +67,11 @@ once the caret sits bare at the end or the start of the field, an empty one
 included (`palette::arrow`). Anywhere else, and in every picker, the arrows
 are the field's own: the palette's handler propagates, and GPUI hands the
 keystroke to the next binding in line, the input's caret movement.
+Back restores the previous scope, search text and selected row. A held
+arrow can cycle through scopes repeatedly, so the palette keeps the last
+32 visits. A picker opened directly by a palette row retains its parent
+until dismissed or confirmed. Escape backs out of that picker and closes
+the palette at the root.
 A palette open while the catalog loads says so on Objects, and takes the
 objects in when they land (`Workspace::catalog_landed`). One opened from the
 settings panel, or put up by a row confirmed there, hands the keyboard back to
