@@ -1388,10 +1388,11 @@ pub(crate) struct Session {
     /// relation at connect is unbounded work for a database nobody has asked a
     /// question about yet. A relation lands here the first time a statement
     /// names it, so what is held is bounded by what was written.
-    pub(crate) completion_columns: completion::ColumnCache,
+    pub(crate) completion_columns: completion::ColumnCaches,
     /// What every editor on this connection completes from, as
     /// `Workspace::install_completions` last built it. Kept for a filter bar
-    /// turned raw after that, which completes from the same one.
+    /// turned raw after that, which completes from the same one, over its own
+    /// database's columns.
     pub(crate) completions: Option<Rc<completion::SchemaCompletions>>,
     pub(crate) explorer_filter: Entity<InputState>,
     pub(crate) explorer_tree: Entity<TreeState>,
@@ -1997,18 +1998,24 @@ pub(crate) enum StaleResume {
 }
 
 impl Session {
-    /// What a raw filter bar on `schema`'s `relation` completes from: nothing until the
-    /// catalog has loaded, and nothing on an engine whose raw filter is not
-    /// one the schema can complete.
+    /// What a raw filter bar on `schema`'s `relation` completes from, `database`
+    /// being the one its tab is on: nothing until the catalog has loaded, and
+    /// nothing on an engine whose raw filter is not one the schema can complete.
     pub(crate) fn filter_completions(
         &self,
         engine: Engine,
+        database: Option<&str>,
         schema: &str,
         relation: &str,
     ) -> Option<Rc<dyn CompletionProvider>> {
+        let own = self.completions.clone()?;
+        let completions = match database {
+            Some(_) => Rc::new(own.over(self.completion_columns.of(database))),
+            None => own,
+        };
         let provider = completion::FilterCompletions::new(
             engine.syntax(),
-            self.completions.clone()?,
+            completions,
             (schema.to_string(), relation.to_string()),
         )?;
         Some(Rc::new(provider))
@@ -2099,7 +2106,7 @@ impl Session {
             next_query_id,
             next_object_id: 0,
             pending_objects,
-            completion_columns: completion::ColumnCache::default(),
+            completion_columns: completion::ColumnCaches::default(),
             completions: None,
             explorer_filter,
             explorer_tree,
@@ -4868,6 +4875,7 @@ impl QueryTab {
             }
         })
         .detach();
+        completion::close_past_literal(&editor, cx);
         Self {
             id,
             editor,

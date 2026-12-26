@@ -1355,7 +1355,6 @@ impl Engine {
 
     /// Whether a backslash in a single-quoted literal escapes the character
     /// after it.
-    #[cfg(test)]
     pub fn backslash_escapes(self) -> bool {
         self.spec().sql.backslash_escapes
     }

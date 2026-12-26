@@ -189,7 +189,10 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   run reads at once (`ponytail:` upgrade: a session of the tab's own, which
   would also give a tab its own transaction and queue). A bound tab completes
   from the profile's own catalog (`ponytail:` upgrade: a provider per
-  (profile, database) catalog). Exporting every row of a bound tab's result is
+  (profile, database) catalog). A raw filter bar takes its names from there too,
+  but its columns and enum values from its tab's database
+  (`completion::ColumnCaches`), so a relation only that database
+  has gets none. Exporting every row of a bound tab's result is
   refused with a sentence (`Workspace::refetch`): that re-read runs on the
   profile's own session, which is another database's.
 - **An object tab carries its database** (`ObjectTab::database`, stored as
@@ -1688,7 +1691,8 @@ connection and duplicated into the provider's snapshot, all paid before anyone
 has asked a question. A relation's columns are fetched when a statement first
 names it, through `Connection::structure`, which the Structure tab already
 runs; so completion adds no SQL of its own to any engine. `Session::completion_columns`
-is the cache, cleared whenever the catalog reloads, and a miss is marked
+holds the cache, one per database, dropped whenever that database's catalog
+reloads (all of them with the connection's own), and a miss is marked
 `Loading` before the request so a relation is asked about once rather than once
 per keystroke. A name the catalog does not list is never fetched at all,
 otherwise a typo puts a describe on the wire for as long as it is on screen.
@@ -1722,7 +1726,42 @@ parse error by definition, and `SELECT * FROM ` is both the text a user most
 wants completed and the text the grammar returns an `ERROR` node for. And **it
 must offer nothing inside a string literal or a comment**, which a token scan
 cannot do by itself and is the one place accepting a row rewrites data rather
-than a query.
+than a query. The one literal it does complete is an enum column's value.
+
+An enum column's values (`ColumnDefinition::choices`, carried in `Described`, so
+they cost no query) are offered after `<col> =`, `<>` or `!=`, a `SET`'s
+included, and in an `IN` list. They are offered before a quote is typed, and
+there alone nothing typed is a question, because the list is short and the user
+would otherwise have to know the column is an enum to ask for it. They lead the
+columns and keywords, which stay. Before a quote the edit ends at the caret, so
+they are offered only where nothing follows it directly. Straight behind a
+list's parenthesis or comma typing opens nothing until the next keystroke:
+Enter breaks the line there, and an open menu would take it. Show Completions
+(`ctrl-space`) asks outright and is offered them there too. The decisions behind
+them:
+
+- **The edit covers the whole literal**, quotes included, spelled by
+  `Engine::quote_literal`. So its end has to be right, and the next quote may be
+  the one that opens another literal (`status = 'dr AND name = 'x'`).
+  `literal_extent` says which it is, and where it cannot tell, nothing is
+  offered: a wrong end takes part of the statement with it.
+- **The column is found as the server finds it** (`scopes`): in the innermost
+  query around the caret that has one, and for a raw filter last in the tab's
+  relation. A relation not in the catalog, a CTE or one whose columns have not
+  landed may be the one that has it, and two that have it may not hold the same
+  values; each of those offers nothing. `sources` skips a comma's second
+  relation, a subquery and a quoted name with a space, which is harmless when it
+  only costs a column and not here, so `spelled_out` puts something in the place
+  of each first.
+- **Literals are read with the engine's backslash** (`literal_end`), or on MySQL
+  a `'it\'s'` earlier in the statement turns the rest of it inside out.
+- **What is typed inside a literal is matched as it stands** (`Query::literal`).
+  The palette's `$`, `!`, `^` and `'` are characters of a value there, and read
+  as operators they hide the value being typed.
+- **The menu is closed by hand once the caret is past the literal**
+  (`close_past_literal`). Typing over the quote the editor closed by itself
+  edits nothing, so the input asks no provider, and the next Enter would replace
+  the finished literal instead of breaking the line or applying the filter.
 
 A Redis buffer offers command names only, in the first word of a line, from
 `redis_cmd::names` (the classify tables, less the refused commands), tagged
@@ -1741,8 +1780,9 @@ The provider is a snapshot, replaced whole when the catalog reloads
 the visible one.
 
 A raw filter bar completes too, through `FilterCompletions`: a `WHERE` names no
-relation, so the tab's schema and relation are handed to the same provider as
-its scope, whose columns lead the list. The name is never written into the text
+relation, so the tab's schema and relation are handed to the same provider (on
+another database's tab, a copy over that database's columns) as its
+scope, whose columns lead the list. The name is never written into the text
 the scan reads, where a `'`, a `--` or a space in it would read as a literal, a
 comment or two names. On MongoDB the text is read inside `db.c.find(`, since a
 document is only one inside a call, and the ranges are shifted back. A Redis
