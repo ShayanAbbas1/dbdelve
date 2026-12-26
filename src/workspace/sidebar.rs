@@ -268,6 +268,16 @@ impl Workspace {
                     id: &profile.id,
                     name: &profile.name,
                     content: match (&profile.state, &profile.catalog) {
+                        // An unloaded row promises a read on expand. A missing
+                        // driver would leave that row showing Loading forever.
+                        (ProfileState::Idle, _)
+                            if self
+                                .driver_manager
+                                .missing(profile.config.target())
+                                .is_some() =>
+                        {
+                            Content::Failed("Install in Settings → Drivers".into())
+                        }
                         (ProfileState::Idle, _) => Content::Unloaded,
                         (ProfileState::Connecting { .. }, _) | (_, CatalogState::Loading) => {
                             Content::Loading
@@ -797,6 +807,12 @@ impl Workspace {
                     self.profiles[index].state,
                     ProfileState::Idle | ProfileState::Failed(_)
                 ) {
+                    if self
+                        .missing_driver(self.profiles[index].config.target())
+                        .is_some()
+                    {
+                        return;
+                    }
                     self.begin_connect(index, cx);
                     return;
                 }

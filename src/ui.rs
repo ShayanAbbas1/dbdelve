@@ -1436,9 +1436,13 @@ pub(crate) fn swatch(
 /// The one action a surface exists to take, in the accent: the connection
 /// form's Connect, and the saved queries' Move to Folder…. Everywhere else the
 /// primary button is the neutral control tone (see [`Tone`]).
+///
+/// One that is not `enabled` is disabled here rather than by the caller: the
+/// fill below covers the library's disabled style, so the whole button dims.
 pub(crate) fn accent_button(
     id: impl Into<gpui::ElementId>,
     label: impl Into<SharedString>,
+    enabled: bool,
     size: Control,
     t: Theme,
     cx: &gpui::App,
@@ -1456,6 +1460,8 @@ pub(crate) fn accent_button(
         // unreadable. The caller's style is applied after the variant's, so this
         // fills it; hover and press still layer over it.
         .bg(t.accent)
+        .disabled(!enabled)
+        .when(!enabled, |button| button.opacity(DISABLED_OPACITY))
         .h(px(size.height()))
         .px(px(size.padding()))
         .when(size == Control::Standard, |standard| {

@@ -58,6 +58,8 @@ jobs:
       live: ${{ steps.select.outputs.live }}
       vendor: ${{ steps.select.outputs.vendor }}
       plugins: ${{ steps.select.outputs.plugins }}
+      workers: ${{ steps.select.outputs.workers }}
+      packaged: ${{ steps.select.outputs.packaged }}
     steps:
       - &checkout
         name: checkout
@@ -145,10 +147,19 @@ jobs:
         run: |
           cargo clippy -p dbdelve-plugin-protocol -p dbdelve-plugin-echo -p dbdelve-plugin-odbc --all-targets -- -D warnings
           cargo test -p dbdelve-plugin-protocol -p dbdelve-plugin-echo -p dbdelve-plugin-odbc
+      - name: driver performance gate tests
+        run: python3 -B dev/driver-benchmark-test.py
+      - name: packaged app driver tests
+        if: needs.plan.outputs.packaged == 'true'
+        run: >-
+          cargo nextest run --locked --no-default-features --features desktop
+          -E 'test(db::remote::) | test(drivers::) | test(driver_setup)
+          | test(a_missing_driver) | test(downloadable_drivers_cover_their_apply_models)'
       - name: seed databases
         if: needs.plan.outputs.live == 'true'
         run: |
           sqlite3 dev/dbdelve_dev.db < dev/sqlite/001-dbdelve-demo.sql
+          cp dev/dbdelve_dev.db dev/dbdelve_turso.db
           dev/ssh/setup.sh
           docker compose up -d --wait
       # No PG* variables here. Non-ignored tests also detect them and
@@ -183,9 +194,9 @@ jobs:
           # compose's http-proxy, for the live_proxy_ tests.
           dbdelve_HTTP_PROXY_URL: http://dbdelve:dbdelve@127.0.0.1:58888
         run: >-
-          cargo nextest run --run-ignored all -E 'not (test(snowflake::tests::live_)
-          | test(databricks::tests::live_) | test(turso::tests::live_) | test(live_ssm_)
-          | test(reads_run_at_once) | test(conformance)
+          cargo nextest run --run-ignored all -E 'not (test(snowflake::native::tests::live_)
+          | test(live_databricks_) | test(turso::native::tests::live_) | test(live_ssm_)
+          | test(reads_run_at_once) | test(live_conformance) | test(driver_benchmark::)
           | test(external::db2::) | test(external::psqlodbc::))'
       # These time two reads run at once against the same two in turn. With
       # the rest of the suite sharing the runner's cores, a CPU-bound engine
@@ -195,7 +206,7 @@ jobs:
         env: *database-env
         run: >-
           cargo nextest run --run-ignored all --test-threads 1 -E 'test(reads_run_at_once)
-          - test(snowflake::tests::live_) - test(turso::tests::live_)'
+          - test(snowflake::native::tests::live_) - test(turso::native::tests::live_)'
       # Own step: each DuckDB subject seeds a 1M-row table, which would add
       # contention to the timing assertions above.
       - name: conformance
@@ -203,7 +214,17 @@ jobs:
         env: *database-env
         run: >-
           cargo nextest run --run-ignored all --test-threads 4
-          -E 'test(live_conformance) - test(turso::tests::live_) - test(external::)'
+          -E 'test(live_conformance) - test(db::conformance::turso::)
+          - test(db::conformance::snowflake::) - test(db::conformance::databricks::)
+          - test(external::)'
+      # Each nextest process must hold the file alone. No external account needed.
+      - name: Turso conformance
+        if: needs.plan.outputs.live == 'true'
+        env:
+          dbdelve_TURSO_PATH: ${{ github.workspace }}/dev/dbdelve_turso.db
+        run: >-
+          cargo nextest run --run-ignored only --test-threads 1
+          -E 'test(db::conformance::turso::live_conformance::) | test(turso::native::tests::live_)'
       # Postgres through psqlODBC and the ODBC bridge, which the test builds
       # itself. The driver is named by path: the package registers it in
       # /etc/odbcinst.ini, but the path is what a bridge with its own unixODBC
@@ -227,7 +248,7 @@ jobs:
         env: *database-env
         run: >-
           cargo nextest run --run-ignored only
-          -E 'test(snowflake::tests::live_an_account_that_does_not_exist)'
+          -E 'test(snowflake::native::tests::live_an_account_that_does_not_exist)'
       # The backdrop blur's pixel tests live in the vendored wgpu renderer,
       # which isn't a default workspace member, so `cargo test` alone never
       # runs them. Mesa's lavapipe (Vulkan) and llvmpipe (GL) give the runner a
@@ -235,6 +256,27 @@ jobs:
       - name: pixel tests
         if: needs.plan.outputs.vendor == 'true'
         run: cargo test -p gpui-pre-wgpu --features test-support -- --test-threads=1
+
+  # Check affected dispatch implementations together on a separate runner.
+  # This keeps intermediate builds off the Linux desktop job's Docker disk.
+  workers:
+    needs: plan
+    if: needs.plan.outputs.workers != ''
+    runs-on: ubuntu-24.04
+    steps:
+      - *checkout
+      - *dependencies-unoptimized
+      - name: check worker builds
+        env:
+          DRIVERS: ${{ needs.plan.outputs.workers }}
+        run: |
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install -y build-essential pkg-config cmake \
+            libfontconfig-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libdbus-1-dev
+          for id in $DRIVERS; do
+            cargo check --locked --no-default-features --features "driver-worker,native-$id" --bin dbdelve
+          done
 
   # The bridge's live tests against Db2 through IBM's ODBC driver. Not blocking
   # (`continue-on-error`) until it has proven stable: the image is 7 GB and its
@@ -299,15 +341,19 @@ jobs:
     needs: plan
     if: needs.plan.outputs.macos == 'true'
     runs-on: macos-latest
+    env:
+      DRIVER_FLAGS: ${{ github.event_name == 'pull_request' && needs.plan.outputs.workers == '' && '--no-default-features --features desktop' || '' }}
     steps:
       - *checkout
       - *rust-cache
       - *duckdb-sources
       - *dependencies-unoptimized
       - name: clippy
-        run: cargo clippy --all-targets -- -D warnings
+        shell: bash
+        run: cargo clippy $DRIVER_FLAGS --all-targets -- -D warnings
       - name: test
-        run: cargo test
+        shell: bash
+        run: cargo test $DRIVER_FLAGS
       - *plugins
       # The patched adapter has a main-thread AppKit test harness outside
       # the default workspace members.
@@ -319,16 +365,20 @@ jobs:
     needs: plan
     if: needs.plan.outputs.windows == 'true'
     runs-on: windows-latest
+    env:
+      DRIVER_FLAGS: ${{ github.event_name == 'pull_request' && needs.plan.outputs.workers == '' && '--no-default-features --features desktop' || '' }}
     steps:
       - *checkout
       - *rust-cache
       - *duckdb-sources
       - *dependencies-unoptimized
       - name: clippy
-        run: cargo clippy --all-targets -- -D warnings
+        shell: bash
+        run: cargo clippy $DRIVER_FLAGS --all-targets -- -D warnings
       # The storage tests are what exercise the APPDATA paths.
       - name: test
-        run: cargo test
+        shell: bash
+        run: cargo test $DRIVER_FLAGS
       - *plugins
       # The backdrop blur's Direct3D WARP pixel tests live in the vendored
       # DirectX renderer, which isn't a workspace member, so `cargo test` alone

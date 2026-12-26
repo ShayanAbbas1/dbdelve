@@ -115,6 +115,7 @@ impl Workspace {
                             .map(|card| ui::raised_card(card, t))
                             .overflow_hidden()
                             .child(self.render_form_header(t, cx))
+                            .children(self.driver_prompt(form.target(), None, t, cx))
                             // The header and the footer stay put; only the
                             // sections scroll, once the window is too short for
                             // them.
@@ -1531,6 +1532,8 @@ impl Workspace {
             form.error.as_ref(),
             form.test.as_ref(),
         );
+        let missing = self.missing_driver(form.target()).is_some();
+        let can_commit = !missing || form.editing.is_some();
         let commit = if form.editing.is_some() {
             "Save"
         } else {
@@ -1549,6 +1552,7 @@ impl Workspace {
                 button("test-connection", "Test", Tone::Quiet, Control::Standard, t)
                     .border_1()
                     .border_color(t.border)
+                    .disabled(missing)
                     .on_click(cx.listener(Self::test_connection)),
             )
             .child(
@@ -1584,7 +1588,7 @@ impl Workspace {
                     .on_click(cx.listener(|workspace, _, _, cx| workspace.close_form(cx))),
             )
             .child(
-                ui::accent_button("connect", commit, Control::Standard, t, cx)
+                ui::accent_button("connect", commit, can_commit, Control::Standard, t, cx)
                     .children(
                         ui::chord_for("submit_connection", &self.settings.custom_keybindings)
                             .map(|chord| ui::keycaps_on_accent(&chord, t)),
