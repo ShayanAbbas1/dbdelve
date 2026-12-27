@@ -3151,10 +3151,7 @@ impl ResultGrid {
         if rows.is_empty() || cols.is_empty() {
             return None;
         }
-        let pick = |row: &db::Row| {
-            let cells: Vec<Option<&str>> = row.iter().collect();
-            db::Row::new(cols.iter().map(|&col| cells.get(col).copied().flatten())).ok()
-        };
+        let pick = |row: &db::Row| db::Row::new(cols.iter().map(|&col| row.get(col))).ok();
         Some(QueryResult {
             columns: cols
                 .iter()
@@ -11021,6 +11018,23 @@ mod tests {
         assert_eq!(grid.row_selection_anchor, Some(1));
         grid.click_row(3, true, false);
         assert_eq!(grid.selected_row_indices(), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn picked_columns_keep_nulls_and_pad_short_rows_in_display_order() {
+        let mut grid = filled(&["a", "b", "c"]);
+        Arc::make_mut(&mut grid.result).rows = rows(vec![
+            vec![None, Some("b".into()), Some("c".into())],
+            vec![Some("a".into())],
+        ]);
+        let picked = grid.cells_of(&[1, 0], &[2, 0]).unwrap();
+        assert_eq!(
+            picked.rows,
+            rows(vec![
+                vec![None, Some("a".into())],
+                vec![Some("c".into()), None]
+            ])
+        );
     }
 
     #[test]
