@@ -38,7 +38,8 @@ use crate::{
     },
     explain::{self, Plan, analysis::Analysis},
     explorer::{
-        ExplorerLeaf, Member, ObjectKind, ObjectRef, Pin, Shortcut, ShortcutDatabase, Shortcuts,
+        ExplorerLeaf, Folder, Member, ObjectKind, ObjectRef, Pin, Shortcut, ShortcutDatabase,
+        Shortcuts,
     },
     filter::{
         Conjunction, FilterBar, FilterRow, applied_filters, filter_bars, restored_filter,
@@ -1338,30 +1339,40 @@ pub(crate) fn restored_shortcuts(
     pins: &[store::StoredShortcut],
 ) -> Shortcuts {
     let mut shortcuts = Shortcuts::default();
+    // Folder names are unique ignoring case, but a pin must name the
+    // folder exactly. Keep the first spelling for both checks.
+    let mut names = HashSet::new();
+    let mut spellings = HashSet::new();
     for folder in folders {
-        if shortcuts.add_folder(folder.name.trim()).is_err() {
+        let name = folder.name.trim();
+        if name.is_empty() || !names.insert(name.to_lowercase()) {
             continue;
         }
-        let name = folder.name.trim();
-        for member in folder.members.iter().filter_map(restored_member) {
-            if !shortcuts.holds(name, &member) {
-                shortcuts.toggle(name, member);
-            }
-        }
+        spellings.insert(name);
+        let mut seen = HashSet::new();
+        let members = folder
+            .members
+            .iter()
+            .filter_map(restored_member)
+            .filter(|member| seen.insert(member.clone()))
+            .collect();
+        shortcuts.folders.push(Folder {
+            name: name.to_string(),
+            members,
+        });
     }
+    let mut seen = HashSet::new();
     for stored in pins {
         let pin = match &stored.folder {
-            Some(name) if shortcuts.folder(name.trim()).is_some() => {
-                Pin::Folder(name.trim().to_string())
-            }
+            Some(name) if spellings.contains(name.trim()) => Pin::Folder(name.trim().to_string()),
             Some(_) => continue,
             None => match restored_member(stored) {
                 Some(member) => Pin::Member(member),
                 None => continue,
             },
         };
-        if !shortcuts.pinned(&pin) {
-            shortcuts.toggle_pin(pin);
+        if seen.insert(pin.clone()) {
+            shortcuts.pins.push(pin);
         }
     }
     shortcuts
@@ -6461,6 +6472,7 @@ mod tests {
                 members: vec![
                     entry(None, None, Some("table")),
                     entry(None, None, Some("view")),
+                    entry(None, None, Some("table")),
                     entry(None, None, Some("trigger")),
                     entry(Some("daily"), None, None),
                 ],
@@ -6471,7 +6483,8 @@ mod tests {
             },
         ];
         let pins = [
-            entry(None, Some("Hot"), None),
+            entry(None, Some("hot"), None),
+            entry(None, Some(" Hot "), None),
             entry(None, Some("Gone"), None),
             entry(Some("daily"), None, None),
             entry(Some("daily"), None, None),

@@ -4964,7 +4964,7 @@ impl RowBuilder {
 /// Serialized because a restored tab has to know which kind it is before the
 /// catalog that would say so has loaded -- and a table is what a profile
 /// written before the kind was stored gets read back as.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RelationKind {
     #[default]
@@ -4998,7 +4998,7 @@ pub struct Relation {
     pub rows: Option<u64>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum RoutineKind {
     Function,
     Procedure,

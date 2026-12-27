@@ -239,7 +239,7 @@ pub enum ExplorerTarget {
 /// What kind of object a row stands for. The sidebar draws an icon from this;
 /// the kind lives here rather than an `IconName` so the tree stays comparable
 /// in tests and free of the widget library's types.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ObjectKind {
     Relation(RelationKind),
     Routine(RoutineKind),
@@ -680,7 +680,7 @@ fn nested_row(parent: &str, row: &str) -> String {
 
 /// What a folder or the Pinned group lists: a shortcut, so the row it
 /// repeats stays where it is.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Member {
     /// A saved query, by name alone: queries are the profile's, not a
     /// database's.
@@ -710,7 +710,7 @@ impl Member {
 
 /// A database object by name, as a restored tab is, so a shortcut outlives
 /// the catalog it was made from.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ObjectRef {
     /// Where the catalog is one database's (`Target::catalog_is_per_database`),
     /// the database it is in: `public.users` is in every Postgres database.
@@ -797,7 +797,7 @@ impl ObjectRef {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Pin {
     Member(Member),
     /// A folder, by name. Pinned, it is listed in the Pinned group instead of
