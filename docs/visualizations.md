@@ -212,7 +212,9 @@ Use one-based Luau positions inside it. For example, `rows(0)[1][2]` reads
 the second column of the first visible row. `row.sensor` and
 `row["sensor"]` use the exact unique name. Values are strings or `nil` for
 SQL NULL. `num(v)` accepts a finite number or up to 256 bytes of numeric
-text and otherwise returns `nil`.
+text and otherwise returns `nil`. A nonzero decimal too small to
+represent as a number also returns `nil`, so it cannot count as a zero
+in an average.
 
 ```lua
 local values = {}
@@ -241,11 +243,11 @@ its unique column name and exact value match a source cell.
 
 | Function | Result |
 | --- | --- |
-| `group_by(rows(0), "sensor", "temperature_c", "avg")` | Two columns named `key` and `value`, in first-seen order. Accepts `sum`, `avg`, `count`, `min` or `max`. Omit the measure for counts. |
+| `group_by(rows(0), "sensor", "temperature_c", "avg")` | Two columns named `key` and `value`, in first-seen order. Accepts `sum`, `avg`, `count`, `min` or `max`. SQL NULL keys form their own group. Omit the measure to count all rows in each group. |
 | `running_total(s)` | First column and cumulative sum of the second. |
 | `moving_average(s, n)` | Average over the last n positions, skipping missing numbers. |
 | `period_change(s)` | Fractional change from the previous value. Missing or zero baselines give a null. |
-| `top_n(s, n)` | Largest n values in descending order, then an Other row summing the remainder. |
+| `top_n(s, n)` | Largest n values in descending order, then an Other row summing the remainder. If an input already uses that name, the remainder uses the first available label starting at Other (2). |
 
 ### Draw a card
 

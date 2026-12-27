@@ -157,6 +157,10 @@ pub(super) fn operand(value: Option<&str>) -> Option<f64> {
     if value.len() > 128 {
         return None;
     }
+    finite_decimal(value)
+}
+
+pub(super) fn finite_decimal(value: &str) -> Option<f64> {
     let text = value.trim();
     let value = text.parse::<f64>().ok()?;
     // An underflowed nonzero decimal isn't a measured zero.

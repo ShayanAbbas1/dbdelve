@@ -70,16 +70,18 @@ local function group_by(input, key, value, op)
     if op ~= "sum" and op ~= "count" and op ~= "avg" and op ~= "min" and op ~= "max" then
         return {}
     end
-    local groups, counts, out = {}, {}, {}
+    -- A nil key can't index a table. Keep SQL NULL distinct from "NULL".
+    local groups, counts, out, null = {}, {}, {}, {}
     for i = 1, #input do
         local row = input[i]
         local label = row[key]
         local n = op == "count" and 1 or num(row[value])
-        if label ~= nil and n ~= nil then
-            local at = groups[label]
+        if n ~= nil then
+            local group = label == nil and null or label
+            local at = groups[group]
             if not at then
                 at = #out + 1
-                groups[label] = at
+                groups[group] = at
                 out[at] = {label, n}
                 counts[at] = 1
             else
@@ -100,21 +102,43 @@ local function group_by(input, key, value, op)
     end
     return series({"key", "value"}, out)
 end
+-- TwoSum tracks what rounding lost in each addition and subtraction.
+-- A small observation must survive a larger one leaving the window.
+local function accumulate(total, correction, n)
+    local sum = total + n
+    local part = sum - total
+    local lost = (total - (sum - part)) + (n - part)
+    return sum, correction + lost
+end
 local function transform(input, op, window)
     local values, out, total, count, previous = input.rows, {}, 0, 0, nil
+    local correction = 0
     if op == "avg" and (not window or window < 1 or window % 1 ~= 0) then return {} end
     for i = 1, #values do
         local n, result = num(values[i][2]), nil
         if op == "change" then
             if n and previous and previous ~= 0 then result = (n - previous) / previous end
             previous = n
+        elseif op == "avg" then
+            if i > window then
+                local old = num(values[i - window][2])
+                if old then
+                    count -= 1
+                    if count == 0 then
+                        total, correction = 0, 0
+                    else
+                        total, correction = accumulate(total, correction, -old)
+                    end
+                end
+            end
+            if n then
+                total, correction = accumulate(total, correction, n)
+                count += 1
+            end
+            if count > 0 then result = (total + correction) / count end
         else
             if n then total += n count += 1 end
-            if op == "avg" and i > window then
-                local old = num(values[i - window][2])
-                if old then total -= old count -= 1 end
-            end
-            if count > 0 then result = op == "avg" and total / count or total end
+            if count > 0 then result = total end
         end
         out[i] = {values[i][1], result}
     end
@@ -122,10 +146,13 @@ local function transform(input, op, window)
 end
 local function top_n(input, n)
     if not n or n < 1 or n % 1 ~= 0 then return {} end
-    local sorted, work = {}, {}
+    local sorted, work, labels = {}, {}, {}
     for i = 1, #input.rows do
+        local label = input.rows[i][1]
+        -- nil and NaN are invalid table keys and can't match the tail name.
+        if label ~= nil and label == label then labels[label] = true end
         local value = num(input.rows[i][2])
-        if value then sorted[#sorted + 1] = {input.rows[i][1], value} end
+        if value then sorted[#sorted + 1] = {label, value} end
     end
     -- Stable merge sort. No library or user-supplied comparison function.
     local width, size = 1, #sorted
@@ -151,7 +178,13 @@ local function top_n(input, n)
     if n < size then
         local rest = 0
         for i = n + 1, size do rest += sorted[i][2] sorted[i] = nil end
-        sorted[n + 1] = {"Other", rest}
+        -- A real category with this name would absorb the tail on aggregation.
+        local label, suffix = "Other", 2
+        while labels[label] do
+            label = "Other (" .. suffix .. ")"
+            suffix += 1
+        end
+        sorted[n + 1] = {label, rest}
     end
     return series({input.columns[1], input.columns[2]}, sorted)
 end
@@ -175,9 +208,10 @@ fn number(_: &Lua, value: Value) -> LuaResult<Option<f64>> {
         Value::Integer(i) => Some(i as f64),
         Value::Number(n) => Some(n),
         // Avoid repeatedly parsing multi-MiB strings in a tight loop.
-        Value::String(s) if s.as_bytes().len() <= 256 => {
-            s.to_str().ok().and_then(|s| s.trim().parse().ok())
-        }
+        Value::String(s) if s.as_bytes().len() <= 256 => s
+            .to_str()
+            .ok()
+            .and_then(|s| crate::workspace::result_chart::finite_decimal(&s)),
         _ => None,
     };
     Ok(n.filter(|v| v.is_finite()))
@@ -794,6 +828,70 @@ mod tests {
         assert_eq!(values(&data[3], 1), [Some("20"), Some("20"), Some("15")]);
         assert_eq!(values(&data[4], 1), [Some("15")]);
         assert_eq!(values(&data[5], 1), [Some("2"), Some("1")]);
+    }
+
+    #[test]
+    fn moving_average_keeps_small_values_when_large_ones_leave_the_window() {
+        let source = r#"local s = series({"day","sales"}, {
+            {"a",1e16},{"b",1},{"c",2},{"d",nil},{"e",nil},{"f",-3}
+        })
+        return dashboard {title="Sales", cards={
+            data_table {title="Current", data=moving_average(s, 1)},
+            data_table {title="Two days", data=moving_average(s, 2)}
+        }}"#;
+        let result = run(source, &[sales()]).unwrap();
+        assert!(result.errors.is_empty());
+        let data = &result.computed;
+        assert_eq!(
+            values(&data[0], 1)[1..],
+            [Some("1"), Some("2"), None, None, Some("-3")]
+        );
+        assert_eq!(
+            values(&data[1], 1)[2..],
+            [Some("1.5"), Some("2"), None, Some("-3")]
+        );
+    }
+
+    #[test]
+    fn grouping_preserves_null_keys_and_skips_underflowed_measures() {
+        let input = Input {
+            data: Arc::new(db::result(
+                &["region", "sales"],
+                &[
+                    &[None, Some("6")],
+                    &[Some("NULL"), Some("0e-400")],
+                    &[None, Some("-1e-400")],
+                    &[None, None],
+                ],
+            )),
+            rows: vec![0, 1, 2, 3],
+        };
+        let source = r#"return dashboard {title="Sales", cards={
+            data_table {title="Rows", data=group_by(rows(0), "region")},
+            data_table {title="Mean", data=group_by(rows(0), "region", "sales", "avg")}
+        }}"#;
+        let result = run(source, &[input]).unwrap();
+        assert!(result.errors.is_empty());
+        let data = &result.computed;
+        assert_eq!(values(&data[0], 0), [None, Some("NULL")]);
+        assert_eq!(values(&data[0], 1), [Some("3"), Some("1")]);
+        assert_eq!(values(&data[1], 0), [None, Some("NULL")]);
+        assert_eq!(values(&data[1], 1), [Some("6"), Some("0")]);
+    }
+
+    #[test]
+    fn top_n_keeps_the_remainder_distinct_from_real_categories() {
+        let source = r#"local s = series({"region","sales"}, {
+            {"Other",10},{"East",3},{"Other (2)",1},{nil,2}
+        })
+        return dashboard {title="Sales", cards={
+            data_table {title="Top", data=top_n(s, 1)}
+        }}"#;
+        let result = run(source, &[sales()]).unwrap();
+        assert!(result.errors.is_empty());
+        let data = &result.computed[0];
+        assert_eq!(values(data, 0), [Some("Other"), Some("Other (3)")]);
+        assert_eq!(values(data, 1), [Some("10"), Some("6")]);
     }
 
     #[test]
