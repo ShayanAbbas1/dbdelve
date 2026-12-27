@@ -664,11 +664,39 @@ fn same_entries(a: &[String], b: &[String]) -> bool {
 /// The saved entries as rows: an entry that names a listed name, with no
 /// wildcard, is that row ticked; every other entry is kept as typed.
 fn split(saved: &[String], names: &[String]) -> (Vec<String>, Vec<String>) {
+    // Match same_name per character, including a final sigma. Index only
+    // saved literals so the temporary map stays small even on a huge catalog.
+    let key = |name: &str| {
+        name.chars()
+            .flat_map(char::to_lowercase)
+            .collect::<String>()
+    };
+    let literals = saved.iter().filter(|entry| !entry.contains(['*', '?']));
+    let mut matches = HashMap::new();
+    if literals.clone().nth(8).is_some() {
+        for entry in literals {
+            matches.insert(key(entry), None);
+        }
+        let mut remaining = matches.len();
+        for name in names {
+            if let Some(found @ None) = matches.get_mut(&key(name)) {
+                *found = Some(name);
+                remaining -= 1;
+                if remaining == 0 {
+                    break;
+                }
+            }
+        }
+    }
     let (mut ticked, mut patterns) = (Vec::new(), Vec::new());
     for entry in saved {
-        let listed = (!entry.contains(['*', '?']))
-            .then(|| names.iter().find(|name| same_name(name, entry)))
-            .flatten();
+        let listed = if entry.contains(['*', '?']) {
+            None
+        } else if matches.is_empty() {
+            names.iter().find(|name| same_name(name, entry))
+        } else {
+            matches[&key(entry)]
+        };
         match listed {
             Some(name) if ticked.contains(name) => {}
             Some(name) => ticked.push(name.clone()),
@@ -1779,6 +1807,15 @@ mod tests {
             split(&["Billing".into()], &["billing".into()]),
             (vec!["billing".to_string()], vec![])
         );
+    }
+
+    #[test]
+    fn split_keeps_the_first_listing_in_saved_order_and_leaves_patterns_alone() {
+        let saved = ["B", "b", "A", "ΑΣ", "İ", "x", "X", "y", "z", "?", "a*"].map(String::from);
+        let names = ["a", "b", "B", "ας", "i\u{307}", "?", "a*"].map(String::from);
+        let (ticked, patterns) = split(&saved, &names);
+        assert_eq!(ticked, ["b", "a", "i\u{307}"]);
+        assert_eq!(patterns, ["ΑΣ", "x", "X", "y", "z", "?", "a*"]);
     }
 
     #[test]
