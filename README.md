@@ -5,6 +5,7 @@ with GPUI, no Electron and no JVM: instant startup, friendly on your memory,
 and smooth scrolling through large tables where other clients crash or
 introduce limits.
 
+[![dbdelve on The Terminal Index](https://cli.masoko.net/badge/dbdelve.svg)](https://cli.masoko.net/tools/dbdelve/)
 
 ## Community
 
