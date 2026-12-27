@@ -56191,6 +56191,59 @@ fn a_board_never_refreshes_retained_rows_under_a_new_schema(cx: &mut TestAppCont
 }
 
 #[gpui::test]
+fn dashboard_refresh_requires_a_confirmed_schema_throughout_the_read(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_duckdb_holding(cx, "CREATE SCHEMA other");
+        let refreshable = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |w, cx| {
+                super::board_data::Source::capture(w.profile().unwrap(), cx).is_some()
+            })
+        };
+        let sql = "SELECT 42 AS amount";
+        run_in_front(&workspace, cx, sql);
+        assert!(refreshable(cx));
+
+        // Submit before the switch can report back to the foreground. Either
+        // worker may get the session lock first, but the read must still run.
+        workspace.update_in(cx, |w, window, cx| {
+            assert!(w.set_schema("other".into(), cx));
+            w.run_query(&crate::actions::RunQuery, window, cx);
+        });
+        settle(cx);
+        assert_eq!(first_cell(&workspace, cx).as_deref(), Some("42"));
+        assert!(!refreshable(cx));
+        run_in_front(&workspace, cx, sql);
+        assert!(refreshable(cx));
+
+        // Returning to the same name does not reauthorize an earlier grid.
+        workspace.update(cx, |w, cx| {
+            assert!(w.set_schema("main".into(), cx));
+            let old = w.profile().unwrap().scope_revision;
+            assert!(w.set_schema("other".into(), cx));
+            let profile = w.profile_mut().unwrap();
+            profile.confirm_scope(old);
+            assert!(profile.confirmed_scope().is_none());
+        });
+        settle(cx);
+        assert!(!refreshable(cx));
+        run_in_front(&workspace, cx, sql);
+        assert!(refreshable(cx));
+
+        // A failed USE can restore the requested name without proving where
+        // the session landed. A new connection establishes its own scope.
+        workspace.update(cx, |w, cx| assert!(w.set_schema("missing".into(), cx)));
+        settle(cx);
+        run_in_front(&workspace, cx, sql);
+        assert!(!refreshable(cx));
+        workspace.update(cx, |w, cx| w.reconnect(w.active.unwrap(), cx));
+        settle(cx);
+        run_in_front(&workspace, cx, sql);
+        assert!(refreshable(cx));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn a_live_board_opens_saved_rows_and_refreshes_only_after_review(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);

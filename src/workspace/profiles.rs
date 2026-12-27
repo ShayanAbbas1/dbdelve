@@ -605,6 +605,8 @@ impl Workspace {
             listings: 0,
             auto_commit: true,
             session_changed: false,
+            scope_revision: 0,
+            unconfirmed_scope: None,
             catalog: CatalogState::Loading,
             catalog_include: Include::default(),
             schema_refresh: None,
@@ -711,6 +713,8 @@ impl Workspace {
             listings: 0,
             auto_commit: true,
             session_changed: false,
+            scope_revision: 0,
+            unconfirmed_scope: None,
             catalog: CatalogState::Loading,
             catalog_include: Include::default(),
             schema_refresh: None,
@@ -2417,6 +2421,7 @@ impl Workspace {
         // other tab's transaction control would wait on it until a reconnect.
         profile.transaction_in_flight = None;
         let id = profile.id.clone();
+        let revision = profile.invalidate_scope();
         connection.set_database(profile.config.database_name().as_deref());
         let applying = connection.clone();
         let set = spawn_blocking(cx.background_executor(), move || applying.apply_schema());
@@ -2430,12 +2435,15 @@ impl Workspace {
                 };
                 if let Err(error) = result {
                     let (database, schema) = left;
+                    profile.invalidate_scope();
                     profile.config.set_database(database);
                     profile.config.set_schema(schema);
                     connection.set_database(profile.config.database_name().as_deref());
                     connection.set_schema(profile.config.schema());
                     profile.session.notice = Some(error.message);
                     workspace.remember_profiles(cx);
+                } else {
+                    profile.confirm_scope(revision);
                 }
                 workspace.load_catalog(&id, generation, cx);
                 cx.notify();
@@ -2538,6 +2546,7 @@ impl Workspace {
         profile.config.set_schema(Some(name.clone()));
         let (id, generation) = (profile.id.clone(), profile.generation);
         let connection = profile.connection();
+        let revision = profile.invalidate_scope();
         self.remember_profiles(cx);
         self.rebuild_explorer_opening(&id, true, Some(picked), cx);
         cx.notify();
@@ -2550,16 +2559,20 @@ impl Workspace {
         let applying = connection.clone();
         let set = spawn_blocking(cx.background_executor(), move || applying.apply_schema());
         cx.spawn(async move |workspace, cx| {
-            let Err(error) = set.await else {
-                return;
-            };
+            let result = set.await;
             _ = workspace.update(cx, |workspace, cx| {
                 let Some(profile) = workspace.issued_to(&id, generation) else {
+                    return;
+                };
+                let Err(error) = result else {
+                    profile.confirm_scope(revision);
+                    cx.notify();
                     return;
                 };
                 // A later switch already holds the config, and is its own to
                 // report.
                 if profile.config.schema() == Some(name.as_str()) {
+                    profile.invalidate_scope();
                     profile.config.set_schema(previous.clone());
                     connection.set_schema(previous.as_deref());
                 }

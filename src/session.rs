@@ -101,6 +101,10 @@ pub(crate) struct Profile {
     /// `confirmed`'s slugs, which a build without it drops as unknown.
     pub(crate) confirmed_stale: bool,
     pub(crate) generation: u64,
+    /// Dashboard refresh cannot infer where a read ran while a database
+    /// or schema switch was in flight. The revision also catches A → B → A.
+    pub(crate) scope_revision: u64,
+    pub(crate) unconfirmed_scope: Option<u64>,
     pub(crate) state: ProfileState,
     /// Whether the server is known to hold this connection as `mode` says
     /// (`Connection::set_read_only`): set when a connect lands, which fails
@@ -587,6 +591,25 @@ impl Profile {
         } else {
             None
         }
+    }
+
+    /// Invalidate before dispatch and on rollback. Restoring the requested
+    /// name after a failure does not prove which switch the driver applied.
+    pub(crate) fn invalidate_scope(&mut self) -> u64 {
+        self.scope_revision += 1;
+        self.unconfirmed_scope = Some(self.generation);
+        self.scope_revision
+    }
+
+    pub(crate) fn confirm_scope(&mut self, revision: u64) {
+        if self.scope_revision == revision {
+            self.unconfirmed_scope = None;
+        }
+    }
+
+    /// A fresh connection is independent of a previous session's switches.
+    pub(crate) fn confirmed_scope(&self) -> Option<u64> {
+        (self.unconfirmed_scope != Some(self.generation)).then_some(self.scope_revision)
     }
 
     /// The schema unqualified names resolve in first, where the engine has

@@ -239,6 +239,7 @@ pub(super) fn grid_scope(profile: &Profile) -> Option<ResultScope> {
     }
     Some(ResultScope {
         generation: profile.generation,
+        revision: profile.confirmed_scope()?,
         database: profile.active_database(),
         schema,
     })
@@ -354,7 +355,8 @@ impl Source {
     }
 
     fn matches(&self, profile: &Profile) -> bool {
-        self.target == target(&profile.id, &profile.config)
+        profile.confirmed_scope().is_some()
+            && self.target == target(&profile.id, &profile.config)
             && self.database == profile.active_database()
             && self.schema.as_deref() == profile.active_schema()
             && matches!(profile.state, ProfileState::Connected(_))

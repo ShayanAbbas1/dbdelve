@@ -268,6 +268,10 @@ If a startup script ran when you connected, boards created from your grid
 save snapshots only. A separate refresh connection would omit that script
 and could resolve the same SQL differently.
 
+After switching databases or schemas, wait for the switch to finish and
+rerun the query before creating a refreshable board. If the switch failed,
+reconnect or complete a new switch first.
+
 To update a linked board, choose **Refresh**, review the SQL and choose
 **Run query** or **Run all queries**. DBDelve checks the connection and
 runs the reads separately from your editor. A changed column list requires

@@ -408,6 +408,7 @@ pub enum Picked {
 #[derive(PartialEq, Eq)]
 pub(crate) struct ResultScope {
     pub(crate) generation: u64,
+    pub(crate) revision: u64,
     pub(crate) database: Option<String>,
     pub(crate) schema: Option<String>,
 }
