@@ -199,7 +199,9 @@ pub fn object_row(catalog: &Catalog, schema: &str, name: &str, kind: ObjectKind)
         ObjectKind::Routine(kind) => schema
             .routines
             .iter()
-            .find(|routine| routine.kind == kind && crate::session::routine_name(routine) == name)
+            .find(|routine| {
+                routine.kind == kind && crate::session::matches_routine_name(routine, name)
+            })
             .map(|routine| routine_row(&schema.name, routine)),
         ObjectKind::Sequence => schema
             .sequences
@@ -771,7 +773,8 @@ impl ObjectRef {
                 .routines
                 .iter()
                 .position(|routine| {
-                    routine.kind == kind && crate::session::routine_name(routine) == self.name
+                    routine.kind == kind
+                        && crate::session::matches_routine_name(routine, &self.name)
                 })
                 .map(|routine_index| ExplorerLeaf {
                     target: ExplorerTarget::Routine {
