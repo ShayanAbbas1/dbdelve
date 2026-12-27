@@ -55587,7 +55587,7 @@ fn grouped_ratios_rank_weighted_totals_and_filter_local_rows(cx: &mut TestAppCon
             w.open_board(
                 r#"return dashboard { title="Refund per item", cards={
                     ranking {title="Regions", x=1, y=2, denominator=3, aggregate="ratio"},
-                    heatmap {title="Months", x=0, group=1, y=2, denominator=3, aggregate="ratio"}
+                    heatmap {title="Months", x=0, group=1, y=2, denominator=3, aggregate="ratio", relative=true}
                 } }"#
                     .into(),
                 window,
@@ -55599,6 +55599,11 @@ fn grouped_ratios_rank_weighted_totals_and_filter_local_rows(cx: &mut TestAppCon
             workspace.read_with(cx, |w, _| w.board.as_ref().unwrap().visible_rows())
         };
         assert_eq!(rows(cx), 5);
+        let card = cx.debug_bounds("board-card-1").unwrap();
+        let legend = cx.debug_bounds("board-heat-legend-1").unwrap();
+        assert!(legend.size.width > gpui::px(0.) && legend.size.height > gpui::px(0.));
+        assert!(legend.left() >= card.left() && legend.right() <= card.right());
+        assert!(legend.bottom() <= cx.debug_bounds("board-heat-1-0-0").unwrap().top());
         // North has no defined rate and cannot be clicked.
         assert!(cx.debug_bounds("board-rank-0-2").is_none());
         assert!(cx.debug_bounds("board-heat-1-2-1").is_none());

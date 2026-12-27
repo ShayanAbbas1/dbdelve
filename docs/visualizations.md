@@ -79,6 +79,13 @@ a region and a range of months to recalculate the whole board.
   without `y`. The matrix shows the first 12 columns and eight groups in
   result order. Click a cell to apply both filters. A dash marks an empty
   cell. A zero is a measured value.
+- Heatmap shading starts at zero by default. To see differences between
+  similar values, set `"relative": true` in JSON or `relative = true` in Luau
+  on the heatmap. The faintest and strongest tints then correspond to the
+  smallest and largest visible absolute values. Positive and negative cells
+  share one scale and use different colors. Filtering recalculates the scale,
+  so compare the numbers across views. If the smallest and largest
+  magnitudes display the same value after formatting, shading starts at zero.
 - KPIs, rankings and heatmaps support an optional `format`. The default
   `number` uses grouped digits. Use `usd`, `eur` or `gbp` for currency symbols,
   `compact` for values like 1.25M, or `percent` to display 0.42 as 42%.

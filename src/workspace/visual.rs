@@ -59,6 +59,8 @@ pub(super) struct Card {
     pub format: Format,
     #[serde(default)]
     pub aggregate: Aggregate,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub relative: bool,
     #[serde(default)]
     pub wide: bool,
 }
@@ -192,6 +194,9 @@ impl Card {
         }
         if self.kind != Kind::Heatmap && self.group.is_some() {
             return Err("Only a heatmap uses a group column.");
+        }
+        if self.kind != Kind::Heatmap && self.relative {
+            return Err("Only a heatmap supports relative shading.");
         }
         if !measure && self.format != Format::Number {
             return Err("Use a number format on a KPI, ranking or heatmap.");
@@ -343,8 +348,8 @@ fn run_luau(source: &str) -> mlua::Result<Json> {
 // would expand aliases or loop on a cyclic table before checking its shape.
 fn object(table: Table, board: bool) -> mlua::Result<Json> {
     // Bound extraction before serde checks the field names. Card constructors
-    // also add kind, so a fully specified ratio heatmap has ten fields.
-    let max_fields = if board { 5 } else { 10 };
+    // also add kind, so a fully specified ratio heatmap has eleven fields.
+    let max_fields = if board { 5 } else { 11 };
     let mut map = Map::new();
     for pair in table.pairs::<Value, Value>() {
         let (key, value) = pair?;
@@ -495,16 +500,16 @@ mod tests {
     fn wide_formatted_ratio_heatmaps_accept_every_card_field_and_no_extras() {
         let lua = r#"return dashboard {title="Sales", filter=0, range=0, animate=true, cards={
             heatmap {title="Revenue per order", dataset=1, x=0, group=4, y=1,
-                     denominator=2, aggregate="ratio", format="usd", wide=true}
+                     denominator=2, aggregate="ratio", format="usd", wide=true, relative=true}
         }}"#;
         let json = r#"{"title":"Sales","filter":0,"range":0,"animate":true,"cards":[
             {"kind":"heatmap","title":"Revenue per order","dataset":1,"x":0,"group":4,
-             "y":1,"denominator":2,"aggregate":"ratio","format":"usd","wide":true}
+             "y":1,"denominator":2,"aggregate":"ratio","format":"usd","wide":true,"relative":true}
         ]}"#;
         let widths = [1, 5];
         let board = parse_multi(lua, &widths).unwrap();
         assert_eq!(board, parse_multi(json, &widths).unwrap());
-        assert!(board.cards[0].wide);
+        assert!(board.cards[0].wide && board.cards[0].relative);
         let primary = lua.replace("dataset=1,", "");
         assert_eq!(parse(&primary, 5).unwrap().cards[0].dataset, 0);
         for invalid in [
@@ -513,6 +518,28 @@ mod tests {
             json.replace(r#""wide":true"#, r#""wide":true,"extra":true"#),
         ] {
             assert!(parse_multi(&invalid, &[5, 5]).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn relative_shading_is_opt_in_and_only_for_heatmaps() {
+        let source = r#"return dashboard {title="Sales", cards={
+            heatmap {title="Orders", x=0, group=1, aggregate="count"}
+        }}"#;
+        let board = parse(source, 2).unwrap();
+        assert!(!board.cards[0].relative);
+        let json = serde_json::to_string(&board).unwrap();
+        assert!(!json.contains("relative"));
+        for invalid in [
+            source
+                .replace("group=1", "relative=true")
+                .replace("heatmap", "ranking"),
+            source.replace("group=1", "group=1, relative=1"),
+            json.replace(r#""group":1"#, r#""relative":true"#)
+                .replace("heatmap", "bar"),
+            json.replace(r#""group":1"#, r#""group":1,"relative":"true""#),
+        ] {
+            assert!(parse(&invalid, 2).is_err(), "{invalid}");
         }
     }
 

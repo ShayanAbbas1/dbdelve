@@ -57,6 +57,7 @@ fn starter(data: &db::QueryResult) -> String {
         x: None,
         y: None,
         aggregate: Aggregate::Count,
+        relative: false,
         wide: false,
     }];
     if let Some(i) = y {
@@ -71,6 +72,7 @@ fn starter(data: &db::QueryResult) -> String {
                 x: None,
                 y: Some(i),
                 aggregate,
+                relative: false,
                 wide: false,
             });
         }
@@ -96,6 +98,7 @@ fn starter(data: &db::QueryResult) -> String {
         } else {
             Aggregate::Count
         },
+        relative: false,
         wide: y.is_none(),
     });
     if let Some(i) = y {
@@ -115,6 +118,7 @@ fn starter(data: &db::QueryResult) -> String {
             } else {
                 Aggregate::Avg
             },
+            relative: false,
             wide: false,
         });
     }
@@ -128,6 +132,7 @@ fn starter(data: &db::QueryResult) -> String {
         x: None,
         y: None,
         aggregate: Aggregate::None,
+        relative: false,
         wide: true,
     });
     serde_json::to_string_pretty(&visual::Board {
@@ -1060,6 +1065,7 @@ impl Canvas {
                     item = item.child(head).child(ranking.render(i, color, t, cx));
                 }
                 Content::Heatmap(matrix) => {
+                    head = head.children(matrix.legend(i, t));
                     item = item.child(head).child(matrix.render(i, t, cx));
                 }
                 Content::Table => {

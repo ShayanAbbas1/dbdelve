@@ -261,8 +261,17 @@ pub(super) struct Heatmap {
     x: Vec<Category>,
     groups: Vec<Category>,
     cells: Vec<Option<(f64, String)>>,
+    floor: f64,
     peak: f64,
+    legend: Option<Legend>,
     axis: String,
+}
+
+struct Legend {
+    low: Option<SharedString>,
+    high: SharedString,
+    negative: bool,
+    nonnegative: bool,
 }
 
 pub(super) fn heatmap(data: &db::QueryResult, card: &Card, rows: &[usize]) -> View {
@@ -287,7 +296,10 @@ pub(super) fn heatmap(data: &db::QueryResult, card: &Card, rows: &[usize]) -> Vi
     }
     let mut caption = caption(data, card, skipped);
     note_undefined(&mut caption, &totals, card);
+    let mut floor = f64::INFINITY;
     let mut peak = 0_f64;
+    let mut negative = false;
+    let mut nonnegative = false;
     let cells = totals
         .into_iter()
         .map(|total| {
@@ -296,7 +308,10 @@ pub(super) fn heatmap(data: &db::QueryResult, card: &Card, rows: &[usize]) -> Vi
                 return None;
             }
             let value = total.result(card).filter(|v| v.is_finite())?;
+            floor = floor.min(value.abs());
             peak = peak.max(value.abs());
+            negative |= value < 0.;
+            nonnegative |= value >= 0.;
             Some((value, card.format.display(value)))
         })
         .collect();
@@ -315,11 +330,33 @@ pub(super) fn heatmap(data: &db::QueryResult, card: &Card, rows: &[usize]) -> Vi
             ),
         );
     }
+    let legend = (card.relative && floor.is_finite()).then(|| {
+        let low = card.format.display(floor);
+        let high = card.format.display(peak);
+        let distinct = low != high;
+        Legend {
+            low: distinct.then(|| low.into()),
+            high: if !distinct && floor < peak {
+                format!("≈{high}").into()
+            } else {
+                high.into()
+            },
+            negative,
+            nonnegative,
+        }
+    });
     let matrix = Heatmap {
         x,
         groups,
         cells,
+        // Don't amplify differences too small to see at the chosen precision.
+        floor: if legend.as_ref().is_some_and(|key| key.low.is_some()) {
+            floor
+        } else {
+            0.
+        },
         peak,
+        legend,
         axis: short(&data.columns[group].name),
     };
     View {
@@ -338,7 +375,59 @@ fn ink(t: Theme, bg: Srgb) -> Srgb {
     }
 }
 
+fn shade(t: Theme, tint: Srgb, strength: f32) -> Srgb {
+    tint.over(t.bg, 0.08 + 0.87 * strength)
+}
+
 impl Heatmap {
+    fn strength(&self, value: f64) -> f32 {
+        if self.peak == 0. {
+            return 0.;
+        }
+        ((value.abs() - self.floor) / (self.peak - self.floor)) as f32
+    }
+
+    pub(super) fn legend(&self, id: usize, t: Theme) -> Option<gpui::Div> {
+        let key = self.legend.as_ref()?;
+        let mut label = strip()
+            .debug_selector(move || format!("board-heat-legend-{id}"))
+            .max_w(relative(1.))
+            .text_color(t.text_muted);
+        label = label.child(line("Magnitude"));
+        if let Some(low) = &key.low {
+            label = label.child(line(low.clone()));
+        }
+        // Stack the two signs to show that both use the same endpoints.
+        let mut ramp = div().flex().flex_col().gap(px(1.)).flex_shrink_0();
+        let height = if key.negative && key.nonnegative {
+            5.
+        } else {
+            10.
+        };
+        for tint in [
+            key.nonnegative.then_some(t.accent),
+            key.negative.then_some(t.danger),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let swatch = |strength| {
+                div()
+                    .w(px(12.))
+                    .h(px(height))
+                    .rounded(px(2.))
+                    .bg(shade(t, tint, strength))
+            };
+            let band = strip().gap(px(2.));
+            ramp = ramp.child(if key.low.is_some() {
+                band.children((0..=4).map(|step| swatch(step as f32 / 4.)))
+            } else {
+                band.child(swatch(self.strength(self.peak)))
+            });
+        }
+        Some(label.child(ramp).child(line(key.high.clone())))
+    }
+
     pub(super) fn render(&self, id: usize, t: Theme, cx: &Context<Workspace>) -> gpui::Div {
         if self.x.is_empty() {
             return line("No rows to display").text_color(t.text_muted);
@@ -385,12 +474,7 @@ impl Heatmap {
                     continue;
                 };
                 let tint = if *value < 0. { t.danger } else { t.accent };
-                let strength = if self.peak == 0. {
-                    0.
-                } else {
-                    (value.abs() / self.peak) as f32
-                };
-                let bg = tint.over(t.bg, 0.08 + 0.87 * strength);
+                let bg = shade(t, tint, self.strength(*value));
                 let keys = [x.key, group.key];
                 let tip = format!(
                     "{}  ·  {}  ·  {text}  ·  Filter board",
@@ -528,6 +612,50 @@ mod tests {
         assert_eq!(canvas.sets[0].rows, [0, 2]);
         canvas.clear_column(0, 1);
         assert_eq!(canvas.sets[0].rows, [0, 2, 3]);
+    }
+
+    #[test]
+    fn relative_heatmaps_share_magnitudes_across_signs_and_rescale_after_filtering() {
+        let canvas = sample(&[
+            &[Some("Jan"), Some("A"), Some("-90")],
+            &[Some("Feb"), Some("B"), Some("95")],
+            &[Some("Mar"), Some("B"), Some("100")],
+            &[Some("Apr"), Some("B"), None],
+            &[Some("May"), Some("A"), Some("90")],
+            &[Some("Jun"), Some("A"), Some("0")],
+            &[Some("Jul"), Some("A"), Some("90.001")],
+        ]);
+        let mut card = canvas.spec.cards[0].clone();
+        let build = |card: &Card, rows: &[usize]| {
+            let Content::Heatmap(matrix) = heatmap(&canvas.sets[0].data, card, rows).content else {
+                panic!()
+            };
+            matrix
+        };
+        let original = build(&card, &[0, 1, 2, 3]);
+        assert!(original.legend.is_none());
+        assert_eq!(original.strength(-90.), 0.9);
+        card.relative = true;
+        let matrix = build(&card, &[0, 1, 2, 3]);
+        assert_eq!(original.cells, matrix.cells);
+        assert_eq!(matrix.strength(-90.), 0.);
+        assert_eq!(matrix.strength(95.), 0.5);
+        assert_eq!(matrix.strength(100.), 1.);
+        let key = matrix.legend.as_ref().unwrap();
+        assert!(key.negative && key.nonnegative);
+        assert_eq!(key.low.as_deref(), Some("$90.00"));
+        assert_eq!(key.high.as_str(), "$100.00");
+        let filtered = build(&card, &[1, 2]);
+        assert_eq!(filtered.strength(95.), 0.);
+        assert!(!filtered.legend.unwrap().negative);
+        let constant = build(&card, &[0, 4]);
+        assert_eq!(constant.strength(-90.), 1.);
+        assert!(constant.legend.unwrap().low.is_none());
+        let rounded = build(&card, &[4, 6]);
+        assert_eq!(rounded.floor, 0.);
+        assert_eq!(rounded.legend.unwrap().high.as_str(), "≈$90.00");
+        assert_eq!(build(&card, &[5]).strength(0.), 0.);
+        assert!(build(&card, &[3]).legend.is_none());
     }
 
     #[test]
