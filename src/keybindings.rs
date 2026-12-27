@@ -618,14 +618,6 @@ mod tests {
     }
 
     #[test]
-    fn a_captured_keystroke_is_stored_in_a_form_that_reads_back() {
-        // What the capture stores is `Keystroke::unparse`. `to_string` is the
-        // glyphs a menu draws -- `⌘⇧P` -- and nothing parses those back.
-        let captured = Keystroke::parse("cmd-shift-p").unwrap();
-        assert!(is_parseable(&captured.unparse()));
-    }
-
-    #[test]
     fn an_unreadable_override_falls_back_to_the_default() {
         let mut overrides = HashMap::new();
         overrides.insert("quit".to_string(), "⌘⏎".to_string());

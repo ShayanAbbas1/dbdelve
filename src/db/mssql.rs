@@ -6449,6 +6449,11 @@ mod tests {
         assert!(results.iter().all(|result| result.rest.is_empty()));
     }
 
+    // SQL Server can end WAITFOR early under worker pressure. Check the
+    // server clock before letting the statement finish or the probe run.
+    const THREE_SECOND_DELAY: &str = "DECLARE @end datetime2 = DATEADD(s, 3, SYSUTCDATETIME()); \
+        WHILE SYSUTCDATETIME() < @end WAITFOR DELAY '00:00:00.100';";
+
     #[test]
     #[ignore = "requires the repository development database configured through dbdelve_MSSQL_URL"]
     fn live_a_cancel_stops_the_statement_on_the_server_and_reconnects() {
@@ -6471,7 +6476,7 @@ mod tests {
         let started = Instant::now();
         let error = connection
             .query(
-                "WAITFOR DELAY '00:00:03'; INSERT INTO ##dbdelve_cancel_probe VALUES (1)",
+                &format!("{THREE_SECOND_DELAY} INSERT INTO ##dbdelve_cancel_probe VALUES (1)"),
                 Fetch::default(),
             )
             .expect_err("the statement should be cancelled");
@@ -6677,7 +6682,7 @@ mod tests {
         })
         .expect("connection should open");
         let error = connection
-            .with_startup(vec!["WAITFOR DELAY '00:00:03'".into()])
+            .with_startup(vec![THREE_SECOND_DELAY.into()])
             .err()
             .expect("the timeout stops it");
         assert!(
