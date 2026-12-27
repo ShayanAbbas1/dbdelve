@@ -86,8 +86,6 @@ It also does **not** ship the icons its `IconName` names: those are Lucide file
 paths with no files behind them. `src/icons.rs` is DBDelve's `AssetSource`: it
 serves Lucide paths from `icondata_lu` in memory, including those used by
 the library's own widgets. Add a row to `ICONS` for a new Lucide path.
-The provider picker and MCP setup use product SVGs from `assets/agents`,
-embedded through `HARNESSES`. Keep their source and license in `NOTICES.md`.
 An unlisted path draws nothing.
 
 Its `Button` is worth using for the mechanism (tooltip, focus ring, disabled
@@ -472,6 +470,16 @@ composer or returns to the active tab. A confirmed palette row normally
 requests editor focus, so opening the panel cancels that request. The
 composer consumes Run, Explain, Format and Apply Edits to keep its shortcuts
 from operating on the query beside it.
+
+The first opening checks installed agents concurrently. Prefer a signed-in
+Codex or Claude Code account, then native ACP commands, then separately
+installed connectors. Break ties in catalog order. The picker indicates
+installation alone for OpenCode, Cursor and Antigravity.
+Use the standard agent icon and the provider name. Subsequent checks are
+for the selected provider alone. Replacing a probe cancels its delivery
+so a slow reply cannot overwrite a provider choice. Account checks keep
+the draft, clear permissions if the account changes and never start a
+conversation. Native CLI API key billing requires an explicit choice.
 
 Database tools start off for each conversation. A provider change, retry or
 new chat clears the grant together with its session. Hiding the panel keeps

@@ -3,7 +3,8 @@
 
 mod setup;
 
-use self::setup::Availability;
+use self::setup::{Availability, Probe};
+use super::acp::discovery::Login;
 use super::acp::{self, Adapter, Event};
 use super::chat_result::ResultSet;
 use super::result_chart::{LIMIT, Snapshot, Spec};
@@ -38,6 +39,8 @@ struct Live {
 pub(super) struct Chat {
     input: Entity<TextareaState>,
     adapter: Adapter,
+    login: Option<Login>,
+    provider_status: [&'static str; Adapter::ALL.len()],
     setup: bool,
     availability: Availability,
     probe: Option<gpui::Task<()>>,
@@ -218,6 +221,7 @@ impl Workspace {
             if let Some(profile) = self.profile_mut() {
                 profile.session.editor_needs_focus = false;
             }
+            let first_open = self.chat.is_none();
             let chat = self.chat.get_or_insert_with(|| {
                 let input = cx.new(|cx| {
                     TextareaState::new(window, cx)
@@ -246,6 +250,8 @@ impl Workspace {
                 Chat {
                     input,
                     adapter: Adapter::default(),
+                    login: None,
+                    provider_status: ["Check installation"; Adapter::ALL.len()],
                     setup: false,
                     availability: Availability::Unknown,
                     probe: None,
@@ -261,8 +267,10 @@ impl Workspace {
                     error: None,
                 }
             });
-            if chat.turns.is_empty() && chat.error.is_none() {
-                chat.check_installation(cx);
+            if first_open {
+                chat.probe_agent(Probe::FirstOpen, cx);
+            } else if chat.turns.is_empty() && chat.error.is_none() && chat.probe.is_none() {
+                chat.probe_agent(Probe::Selected, cx);
             }
             chat.input.focus_handle(cx).focus(window, cx);
         } else {
@@ -378,7 +386,16 @@ Use bar, line or area. Use distinct zero-based column indexes for x and y, or y:
             let Availability::Ready(source) = chat.availability else {
                 return;
             };
-            let connection = match acp::connect(chat.adapter, source, chat.mcp_session.clone()) {
+            let expected_email = match &chat.login {
+                Some(Login::SignedIn { email, .. }) => email.clone(),
+                _ => None,
+            };
+            let connection = match acp::connect(
+                chat.adapter,
+                source,
+                chat.mcp_session.clone(),
+                expected_email,
+            ) {
                 Ok(connection) => connection,
                 Err(error) => {
                     chat.mcp_session = None;
@@ -662,7 +679,7 @@ Use bar, line or area. Use distinct zero-based column indexes for x and y, or y:
                     div()
                         .pt(px(layout::SPACE_LG))
                         .text_color(t.text_muted)
-                        .child(format!("Looking for {}…", chat.adapter.label())),
+                        .child("Checking installed agents…"),
                 );
             }
         }
@@ -674,8 +691,8 @@ Use bar, line or area. Use distinct zero-based column indexes for x and y, or y:
             history =
                 history.child(chat.turns[index].render(index, current, chat.adapter, self, t, cx));
         }
-        if chat.availability.missing() {
-            history = history.child(chat.installation(t, cx));
+        if chat.availability.missing() || chat.availability == Availability::SignIn {
+            history = history.child(chat.sign_in(t, cx));
         }
         let mut panel = div()
             .id("agent-panel")
@@ -822,41 +839,25 @@ impl Chat {
         self.scroll = gpui::ScrollHandle::new();
     }
 
-    fn provider_mark(adapter: Adapter, t: Theme, size: f32) -> gpui::Div {
-        use crate::theme::color::{Srgb, contrast_ratio};
-
-        // Keep the light and dark variants legible on custom themes too.
-        let brand = match adapter.icon {
-            icon::HARNESS_CODEX => Srgb::from_hex(0x3984ef),
-            icon::HARNESS_CLAUDE => Srgb::from_hex(0xd97757),
-            icon::HARNESS_ANTIGRAVITY => Srgb::from_hex(0x8676eb),
-            _ => t.text,
-        };
-        let ink = if t
-            .logo_planes()
-            .iter()
-            .all(|&bg| contrast_ratio(brand, bg) >= 3.)
-        {
-            brand
-        } else {
-            t.text
-        };
+    fn provider_mark(t: Theme, size: f32) -> gpui::Div {
         let side = px(layout::chrome(size));
-        div()
-            .size(side)
-            .flex_shrink_0()
-            .child(icon(adapter.icon).size(side).text_color(ink))
+        div().size(side).flex_shrink_0().child(
+            icon(icon::AGENT_VISIBLE)
+                .size(side)
+                .text_color(t.text_muted),
+        )
     }
 
     fn adapter_picker(&self, t: Theme, cx: &Context<Workspace>) -> AnyElement {
         let current = self.adapter;
+        let status = self.provider_status;
         let row = div()
             .flex()
             .min_w_0()
             .items_center()
             .gap(px(layout::SPACE_SM))
             .child(
-                Self::provider_mark(current, t, layout::ICON_SIZE)
+                Self::provider_mark(t, layout::ICON_SIZE)
                     .debug_selector(|| "chat-provider-mark".into()),
             )
             .child(
@@ -880,7 +881,7 @@ impl Chat {
             .px(px(layout::SPACE_SM))
             .child(row.child(ui::row_icon(t, icon::CHEVRON_DOWN)))
             .dropdown_menu(move |mut menu, _, _| {
-                // Leave room for the command even when the selected name is short.
+                // Leave room for the installation status even for short names.
                 let width = px(layout::AGENT_PANEL_WIDTH - 2. * layout::SPACE_LG);
                 menu = menu.min_w(width).max_w(width);
                 for (index, adapter) in Adapter::ALL.into_iter().enumerate() {
@@ -899,7 +900,10 @@ impl Chat {
                                         .whitespace_normal()
                                         .text_color(t.text_muted)
                                         .text_size(px(layout::chrome(layout::TEXT_SM)))
-                                        .child(adapter.command_label()),
+                                        .debug_selector(move || {
+                                            format!("chat-status-{index}-{}", status[index])
+                                        })
+                                        .child(status[index]),
                                 );
                             div()
                                 .debug_selector(move || format!("chat-option-{index}"))
@@ -910,10 +914,9 @@ impl Chat {
                                 .gap(px(layout::SPACE_MD))
                                 .py(px(layout::SPACE_XS))
                                 .child(
-                                    Self::provider_mark(adapter, t, layout::ICON_SIZE)
-                                        .debug_selector(move || {
-                                            format!("chat-option-mark-{index}")
-                                        }),
+                                    Self::provider_mark(t, layout::ICON_SIZE).debug_selector(
+                                        move || format!("chat-option-mark-{index}"),
+                                    ),
                                 )
                                 .child(details)
                         })
@@ -924,15 +927,19 @@ impl Chat {
                                 if w.chat_open
                                     && w.settings.ai_features
                                     && let Some(chat) = w.chat.as_mut()
-                                    && chat.adapter == current
                                     && chat.turns.is_empty()
                                     && !chat.busy
                                 {
-                                    if adapter != current {
+                                    if adapter != chat.adapter {
                                         chat.clear_session();
                                         chat.adapter = adapter;
+                                        chat.login = None;
                                         chat.availability = Availability::Unknown;
-                                        chat.check_installation(cx);
+                                        chat.probe_agent(Probe::Selected, cx);
+                                    } else if chat.probe.is_some() {
+                                        // Selecting the displayed default while discovery runs
+                                        // counts as an explicit choice too.
+                                        chat.probe_agent(Probe::Selected, cx);
                                     }
                                     chat.input.focus_handle(cx).focus(window, cx);
                                     cx.notify();
@@ -1002,7 +1009,7 @@ impl Chat {
                                         chat.error = Some("Stopped. Start a new chat to continue.");
                                     } else {
                                         chat.clear_session();
-                                        chat.check_installation(cx);
+                                        chat.probe_agent(Probe::Selected, cx);
                                         chat.input.update(cx, |input, cx| {
                                             input.set_value("", window, cx)
                                         });
@@ -1020,6 +1027,7 @@ impl Chat {
                             .on_click(cx.listener(|w, _, window, cx| w.toggle_chat(&ToggleAgentPanel, window, cx))),
                     ),
             )
+            .children(self.account_row(t, cx))
             .when(self.setup, |header| {
                 header.child(
                     div()
@@ -1032,14 +1040,12 @@ impl Chat {
                         .text_size(px(layout::chrome(layout::TEXT_SM)))
                         .whitespace_normal()
                         .when(self.installed(), |details| {
-                            let instructions = if self.availability == Availability::Ready(acp::Source::Managed) {
-                                let terminal = if cfg!(windows) { "PowerShell" } else { "a terminal" };
-                                format!("Installed for DBDelve. If you need to sign in, run the copied command in {terminal}.")
+                            if self.login.is_some() {
+                                details.child(format!("Uses your installed {} CLI. Manage sign-in and billing in that tool.", self.adapter.label()))
                             } else {
-                                format!("Run “{}” in a terminal to sign in. DBDelve starts {} on your first message.",
-                                    self.adapter.sign_in_command, self.adapter.label())
-                            };
-                            details.child(instructions).child(self.command(t))
+                                details.child(format!("Run “{}” in a terminal to sign in. DBDelve starts {} on your first message.",
+                                    self.adapter.sign_in_command, self.adapter.label())).child(self.command(t))
+                            }
                         })
                         .child(div().text_color(t.text_muted).child(
                             "The agent’s own tools can send prompts and results to its provider. DBDelve permissions apply only to DBDelve tools.",
@@ -1050,25 +1056,6 @@ impl Chat {
 
     fn command(&self, t: Theme) -> gpui::Div {
         let adapter = self.adapter;
-        if self.availability == Availability::Ready(acp::Source::Managed) {
-            let mut commands = div().flex().flex_wrap().gap(px(layout::SPACE_SM));
-            for (id, label, login) in [
-                ("copy-sign-in", "Copy sign-in command", true),
-                ("copy-agent-command", "Copy launch command", false),
-            ] {
-                if let Some(command) = adapter.managed_label(login) {
-                    commands = commands.child(
-                        button(id, label, Tone::Quiet, Control::Compact, t)
-                            .debug_selector(move || id.into())
-                            .tooltip(command.clone())
-                            .on_click(move |_, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(command.clone()))
-                            }),
-                    );
-                }
-            }
-            return commands;
-        }
         div()
             .flex()
             .items_center()
@@ -1112,9 +1099,10 @@ impl Chat {
             .border_t_1()
             .border_color(t.border)
             .child(div().text_color(t.danger).child(error))
-            .when(!self.adapter.is_missing(error) && !self.setup, |d| {
-                d.child(self.command(t))
-            })
+            .when(
+                self.login.is_none() && !self.adapter.is_missing(error) && !self.setup,
+                |d| d.child(self.command(t)),
+            )
             .when(!self.turns.is_empty(), |panel| {
                 panel.child(
                     div()
@@ -1157,7 +1145,7 @@ impl Chat {
                                             chat.turns.last().map(|turn| turn.question.clone())
                                     {
                                         chat.clear_session();
-                                        chat.check_installation(cx);
+                                        chat.probe_agent(Probe::Selected, cx);
                                         chat.input.update(cx, |input, cx| {
                                             input.set_value(question, window, cx)
                                         });
@@ -1258,7 +1246,7 @@ impl Chat {
             .min_w_0()
             .gap(px(layout::SPACE_LG))
             .child(
-                Self::provider_mark(self.adapter, t, layout::TITLEBAR_HEIGHT)
+                Self::provider_mark(t, layout::TITLEBAR_HEIGHT)
                     .debug_selector(|| "chat-welcome-mark".into()),
             )
             .child(
@@ -1558,7 +1546,7 @@ impl Turn {
                             .items_center()
                             .gap(px(layout::SPACE_SM))
                             .mt(px(layout::SPACE_XS))
-                            .child(Chat::provider_mark(adapter, t, layout::ICON_SIZE))
+                            .child(Chat::provider_mark(t, layout::ICON_SIZE))
                             .child(
                                 div()
                                     .font_weight(FontWeight::SEMIBOLD)

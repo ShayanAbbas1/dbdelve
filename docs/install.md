@@ -349,63 +349,68 @@ titlebar or with **Cmd+I** on macOS and **Ctrl+I** elsewhere. To change
 the shortcut, look for **Toggle Agent Panel** in Settings. Drag the left
 edge of the panel to resize it. Choose an agent at the top of the panel.
 
-### Connect Codex or Claude Code
+### Use an installed agent
 
-These agents use a connector for the Agent Client Protocol (ACP). If
-DBDelve already finds your connector, you can start a chat right away.
-Otherwise, you can install it from the panel.
+Open the panel to find Codex, Claude Code, OpenCode, Antigravity and Cursor.
+The picker shows which tools are installed. If you're signed in to Codex
+or Claude Code, DBDelve selects your tool and shows the account email when
+available. When both are signed in, Codex is the default. Otherwise DBDelve
+looks for OpenCode, Antigravity and Cursor before considering a separate
+connector. Choose a different agent
+from the picker any time before sending. The panel remembers your choice
+in this workspace, including when you start a new chat.
 
-1. Make sure you have [Node.js LTS](https://nodejs.org/) (22 or newer)
-   with npm. If you just installed Node.js, reopen DBDelve.
-2. Review the npm package and version shown for your agent. Choose
-   **Install for DBDelve** to download that package and its dependencies
-   from your configured npm registry. DBDelve disables npm install scripts.
-   It keeps the connector in a versioned folder under `connectors` in
-   DBDelve’s data directory. No global install or change to your `PATH`
-   is needed.
-3. Already signed in to your CLI? Send a message. Otherwise, open **Agent
-   setup and privacy**, choose **Copy sign-in command** and run it in a
-   terminal (PowerShell on Windows). Follow the prompts for your account.
-   For Codex, choose **Sign in with ChatGPT** to use your subscription.
+DBDelve asks the installed Codex CLI for its account status with
+`account/read` over its local app server. For Claude Code it runs
+`claude auth status --json`. OpenCode, Antigravity and Cursor support the
+Agent Client Protocol (ACP) directly. The picker checks whether those
+commands are installed and leaves account selection to the CLI.
+Checking for agents never sends your draft, downloads software or grants
+database access. DBDelve doesn't read your credentials or store account
+details on disk. Sign-in and billing stay with your tool. Your provider’s
+terms, usage limits and account settings apply. Confirm that your account
+allows this use before sending.
 
-Opening the panel and choosing **Check again** only look for installed
-commands. Installation never sends a draft or signs you in. DBDelve runs
-a managed connector directly with Node.js on your first message. Future
-chats can reuse it without npm. If a new version is required, the panel
-offers installation again. To remove a managed connector, quit DBDelve
-and delete its versioned folder under `connectors`.
+If an agent is missing, choose **Installation guide** to open its official
+instructions. If you need to sign in, run the command for your tool in a
+terminal, then choose **Check again**. Use the refresh button beside an
+account to check for changes before sending. If Codex or Claude Code
+reports an API key, the panel requires a separate **Use API key billing**
+confirmation before you can send. Other tools may use credentials already
+configured in their CLI. Check those settings before sending.
 
 ### Provider commands
 
-DBDelve prefers existing commands in absolute directories on its `PATH`.
-It also checks common desktop install locations, including Homebrew on
-macOS and `~/.local/bin`, Volta and nvm on macOS and Linux. On Windows,
-it can launch a native `.exe` or run the two npm connectors directly with
-`node.exe`. It never runs a `.cmd` file. The commands below are for
-separately installed providers. If DBDelve manages your connector, use
-the copy buttons in **Agent setup and privacy** instead.
+Use a current version of the CLI. The native integrations were tested with
+Codex 0.180.0 and Claude Code 2.1.358. DBDelve checks absolute directories on
+its `PATH` and common desktop install locations, including Homebrew on
+macOS and `~/.local/bin`, Volta and nvm on macOS and Linux. On Windows it
+looks for native executables and known package entry points. It never
+runs a shell to load aliases or execute a `.cmd` file.
 
-| Agent | Installation or ACP reference | Command DBDelve runs | Sign in from a terminal |
+| Agent | Installation guide | Interface DBDelve uses | Sign in from a terminal |
 | --- | --- | --- | --- |
-| Codex | [@agentclientprotocol/codex-acp](https://www.npmjs.com/package/@agentclientprotocol/codex-acp) | `codex-acp` | `codex-acp cli login` |
-| Claude Code | [@agentclientprotocol/claude-agent-acp](https://www.npmjs.com/package/@agentclientprotocol/claude-agent-acp) | `claude-agent-acp` | `claude-agent-acp --cli auth login` |
-| OpenCode | [OpenCode CLI](https://opencode.ai/docs/acp/) | `opencode acp` | `opencode auth login` |
-| Antigravity | [Google Antigravity CLI](https://github.com/google-antigravity/antigravity-cli) | `agy acp --process-per-session` | `agy acp --login` |
-| Cursor | [Cursor CLI](https://cursor.com/docs/cli/acp) | `cursor-agent acp` | `cursor-agent login` |
+| Codex | [Codex CLI](https://developers.openai.com/codex/cli/) | `codex app-server` | `codex login` |
+| Claude Code | [Claude Code](https://code.claude.com/docs/en/setup) | `claude` in streaming mode | `claude auth login` |
+| OpenCode | [OpenCode CLI](https://opencode.ai/docs/) | `opencode acp` | `opencode auth login` |
+| Antigravity | [Antigravity CLI](https://antigravity.google/docs/cli/overview) | `agy acp --process-per-session` | `agy acp --login` |
+| Cursor | [Cursor CLI](https://cursor.com/docs/cli/installation) | `cursor-agent acp` | `cursor-agent login` |
 
-OpenCode, Antigravity and Cursor include ACP in their CLIs. Use the
-installation guide for the agent you selected, then choose **Check again**.
-DBDelve never runs a login command or switches agents automatically.
+If the Codex or Claude Code CLI is absent, DBDelve can also use an
+existing `codex-acp` or `claude-agent-acp` connector. The picker shows
+**Connector installed** in this case. The label **ACP connector · Billing
+unverified** reminds you to check that connector’s credentials and charges.
+DBDelve never installs a connector or runs a login command.
 
 ### Start a conversation
 
-The adapter starts on your first message and keeps the conversation across
+The conversation starts with your first message and continues across
 turns. Your harness controls sign-in, model availability, usage limits and
 billing. Check which credentials and tools it uses before sending data.
 Prompts, attachments and tool results can reach its provider.
 
-- Open **Agent setup and privacy** with the info icon to review the
-  selected agent’s launch command and copy it.
+- Open **Agent setup and privacy** with the info icon to review how the
+  selected agent connects and copy ACP launch commands.
 - Choose a starter to draft a dashboard, data exploration or SQL question.
   Suggestions adapt to available tools and attached columns. They only fill
   an empty draft. Edit it, then press **Enter** to send or **Shift+Enter**
@@ -442,10 +447,9 @@ Prompts, attachments and tool results can reach its provider.
 
 ### If a conversation stops
 
-- **Adapter missing or blocked.** Check that the [provider command](#provider-commands)
-  names a file you can run. Shell aliases only work in your shell. For
-  [Codex or Claude Code](#connect-codex-or-claude-code), follow the
-  connector checks above.
+- **Agent missing or blocked.** Check that the [provider command](#provider-commands)
+  names a file you can run. Shell aliases only work in your shell. After
+  installing the CLI, choose **Check again** or restart DBDelve.
 - **Sign-in or session setup failed.** Check the agent’s account from the
   terminal. Try a new chat with the database icon off to isolate MCP
   configuration issues.
@@ -497,7 +501,7 @@ claude mcp add --scope user dbdelve-dev -e DBDELVE_VARIANT=dev -- '/path/to/DBDe
 
 The path has to be absolute and the scope `user`, so that every project sees
 the server. Copying a registration line only puts it on the clipboard.
-The in-app conversation panel starts its own ACP adapter separately.
+The in-app conversation panel runs its own agent session separately.
 
 Claude Code sees only the connections you show to agents, and on each it has
 these tools:

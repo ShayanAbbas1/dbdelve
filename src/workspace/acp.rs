@@ -1,9 +1,10 @@
-//! ACP over stdio. The installed adapter owns authentication, context and
+//! Native CLI and ACP sessions over stdio. Installed agents own sign-in and
 //! tool execution. Dropping the UI receiver stops even a stalled handshake.
 
-mod connector;
+mod claude;
+pub(super) mod codex;
+pub(super) mod discovery;
 
-use connector::Connector;
 use serde_json::{Value, json};
 use std::{
     env,
@@ -22,12 +23,10 @@ use tokio::{
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Adapter {
     label: &'static str,
-    pub(super) icon: &'static str,
     program: &'static str,
     args: &'static [&'static str],
     missing: &'static str,
     pub(super) guide: &'static str,
-    connector: Option<Connector>,
     pub(super) sign_in_command: &'static str,
     sign_in: &'static str,
 }
@@ -44,35 +43,26 @@ impl Adapter {
     pub(super) const ALL: [Self; 5] = [
         Self {
             label: "Codex",
-            icon: crate::icons::icon::HARNESS_CODEX,
             program: "codex-acp",
-            guide: "https://github.com/agentclientprotocol/codex-acp#installation",
-            connector: Some(Connector::new("@agentclientprotocol/codex-acp", "2.18.0")),
+            guide: "https://developers.openai.com/codex/cli/",
             args: &[],
-            missing: "DBDelve couldn’t find the Codex connector. Follow the setup steps and check again.",
+            missing: "DBDelve couldn’t find Codex. Follow the setup steps and check again.",
             sign_in_command: "codex-acp cli login",
-            sign_in: "Sign in to Codex in a terminal using the command in Agent setup and privacy, then start a new chat.",
+            sign_in: "Sign in to Codex with “codex-acp cli login” in a terminal, then start a new chat.",
         },
         Self {
             label: "Claude Code",
-            icon: crate::icons::icon::HARNESS_CLAUDE,
             program: "claude-agent-acp",
-            guide: "https://github.com/agentclientprotocol/claude-agent-acp",
-            connector: Some(Connector::new(
-                "@agentclientprotocol/claude-agent-acp",
-                "0.120.1",
-            )),
+            guide: "https://code.claude.com/docs/en/setup",
             args: &[],
-            missing: "DBDelve couldn’t find the Claude Code connector. Follow the setup steps and check again.",
+            missing: "DBDelve couldn’t find Claude Code. Follow the setup steps and check again.",
             sign_in_command: "claude-agent-acp --cli auth login",
-            sign_in: "Sign in to Claude Code in a terminal using the command in Agent setup and privacy, then start a new chat.",
+            sign_in: "Sign in to Claude Code with “claude-agent-acp --cli auth login” in a terminal, then start a new chat.",
         },
         Self {
             label: "OpenCode",
-            icon: crate::icons::icon::HARNESS_OPENCODE,
             program: "opencode",
             guide: "https://opencode.ai/docs/",
-            connector: None,
             args: &["acp"],
             missing: "DBDelve couldn’t find OpenCode. Follow the setup steps and check again.",
             sign_in_command: "opencode auth login",
@@ -80,10 +70,8 @@ impl Adapter {
         },
         Self {
             label: "Antigravity",
-            icon: crate::icons::icon::HARNESS_ANTIGRAVITY,
             program: "agy",
             guide: "https://antigravity.google/docs/cli/overview",
-            connector: None,
             args: &["acp", "--process-per-session"],
             missing: "DBDelve couldn’t find the Antigravity CLI. Follow the setup steps and check again.",
             sign_in_command: "agy acp --login",
@@ -91,10 +79,8 @@ impl Adapter {
         },
         Self {
             label: "Cursor",
-            icon: crate::icons::icon::HARNESS_CURSOR,
             program: "cursor-agent",
             guide: "https://cursor.com/docs/cli/installation",
-            connector: None,
             args: &["acp"],
             missing: "DBDelve couldn’t find the Cursor CLI. Follow the setup steps and check again.",
             sign_in_command: "cursor-agent login",
@@ -111,15 +97,11 @@ impl Adapter {
         label
     }
 
-    // Probing never starts the adapter or the package manager. Resolve the
-    // same source again at send time, even if PATH changed in the meantime.
+    // ACP discovery only checks installed binaries. Never run an agent here.
     pub(super) fn available(self) -> Option<Source> {
-        let dirs = search_dirs();
-        if self.command_in(&dirs).is_ok() {
-            Some(Source::External)
-        } else {
-            self.managed_command(&dirs).ok().map(|_| Source::Managed)
-        }
+        self.command_in(&search_dirs())
+            .ok()
+            .map(|_| Source::External)
     }
 
     pub(super) fn is_missing(self, message: &str) -> bool {
@@ -127,45 +109,9 @@ impl Adapter {
     }
 
     fn command_in(self, dirs: &[PathBuf]) -> Reply<Command> {
-        let name = format!("{}{}", self.program, env::consts::EXE_SUFFIX);
-        let mut command = dirs
-            .iter()
-            .find_map(|dir| {
-                let program = dir.join(&name);
-                if executable(&program) {
-                    return Some(Command::new(program));
-                }
-                #[cfg(windows)]
-                return self.npm_command(dir, dirs);
-                #[cfg(not(windows))]
-                None
-            })
-            .ok_or(self.missing)?;
-        command
-            .args(self.args)
-            .env("PATH", env::join_paths(dirs).map_err(|_| self.missing)?);
+        let mut command = self.native_command(self.program, dirs)?;
+        command.args(self.args);
         Ok(command)
-    }
-
-    // npm creates .cmd wrappers on Windows. Never invoke a shell to run
-    // one. Both published connectors declare dist/index.js as their bin.
-    #[cfg(any(windows, test))]
-    fn npm_command(self, dir: &Path, dirs: &[PathBuf]) -> Option<Command> {
-        let package = self.connector?;
-        let script = dir
-            .join("node_modules")
-            .join(package.name)
-            .join("dist/index.js");
-        if !dir.join(self.program).with_extension("cmd").is_file() || !script.is_file() {
-            return None;
-        }
-        let node = dirs
-            .iter()
-            .map(|dir| dir.join("node.exe"))
-            .find(|path| executable(path))?;
-        let mut command = Command::new(node);
-        command.arg(script);
-        Some(command)
     }
 
     pub(super) fn label(self) -> &'static str {
@@ -185,8 +131,11 @@ impl Adapter {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Source {
+    Codex,
+    CodexApiKey,
+    Claude,
+    ClaudeApiKey,
     External,
-    Managed,
 }
 
 fn search_dirs() -> Vec<PathBuf> {
@@ -225,6 +174,15 @@ fn search_dirs() -> Vec<PathBuf> {
         }
     }
     if cfg!(windows) {
+        if let Ok(home) = crate::store::home() {
+            extra.push(home.join(".local/bin"));
+            extra.push(home.join(".opencode/bin"));
+        }
+        if let Some(home) = env::var_os("LOCALAPPDATA") {
+            let home = PathBuf::from(home);
+            extra.push(home.join("agy/bin"));
+            extra.push(home.join("cursor-agent"));
+        }
         if let Some(home) = env::var_os("APPDATA") {
             extra.push(PathBuf::from(home).join("npm"));
         }
@@ -289,6 +247,7 @@ pub(super) fn connect(
     adapter: Adapter,
     source: Source,
     mcp: Option<String>,
+    expected_email: Option<String>,
 ) -> Result<Connection, &'static str> {
     let (prompts, requests) = mpsc::channel(1);
     let (events, rx) = mpsc::channel(32);
@@ -306,7 +265,7 @@ pub(super) fn connect(
                 tokio::select! {
                     biased;
                     _ = events.closed() => {},
-                    result = run(adapter, source, mcp, requests, &events) => {
+                    result = run(adapter, source, mcp, expected_email, requests, &events) => {
                         if let Err(reason) = result {
                             _ = events.send(Event::Failed(reason)).await;
                         }
@@ -322,9 +281,9 @@ pub(super) fn connect(
 }
 
 const ENDED: &str = "Adapter stopped. Check its installation and sign-in, then start a new chat.";
-const INVALID: &str = "Invalid or oversized ACP message.";
+const INVALID: &str = "Invalid or oversized agent message.";
 const IO_LIMIT: Duration = Duration::from_secs(5 * 60);
-const STALLED_READ: &str = "No complete ACP message arrived for five minutes. Start a new chat.";
+const STALLED_READ: &str = "No complete agent message arrived for five minutes. Start a new chat.";
 const STALLED_WRITE: &str =
     "The adapter stopped accepting messages for five minutes. Start a new chat.";
 type Reply<T> = Result<T, &'static str>;
@@ -374,6 +333,7 @@ async fn run(
     adapter: Adapter,
     source: Source,
     mcp: Option<String>,
+    expected_email: Option<String>,
     requests: mpsc::Receiver<String>,
     events: &mpsc::Sender<Event>,
 ) -> Reply<()> {
@@ -381,13 +341,14 @@ async fn run(
     let cwd = dir.path().canonicalize().map_err(|_| ENDED)?;
     let dirs = search_dirs();
     let mut command = match source {
+        Source::Codex | Source::CodexApiKey => adapter.codex_command(&dirs)?,
+        Source::Claude | Source::ClaudeApiKey => {
+            claude::configure(adapter.claude_command(&dirs)?, mcp.is_some())
+        }
         Source::External => adapter.command_in(&dirs)?,
-        Source::Managed => adapter.managed_command(&dirs)?,
     };
     #[cfg(unix)]
     command.process_group(0);
-    #[cfg(windows)]
-    command.creation_flags(0x08000000); // CREATE_NO_WINDOW
     let mut child = command
         .current_dir(&cwd)
         .stdin(Stdio::piped())
@@ -412,7 +373,29 @@ async fn run(
         BufReader::new(child.stdout.take().ok_or(ENDED)?),
         events,
     );
-    peer.converse(&cwd, mcp.as_deref(), requests).await
+    match source {
+        Source::Codex | Source::CodexApiKey => {
+            peer.codex(
+                &cwd,
+                mcp.as_deref(),
+                source,
+                expected_email.as_deref(),
+                requests,
+            )
+            .await
+        }
+        Source::Claude | Source::ClaudeApiKey => {
+            peer.claude(
+                &cwd,
+                mcp.as_deref(),
+                source,
+                expected_email.as_deref(),
+                requests,
+            )
+            .await
+        }
+        Source::External => peer.converse(&cwd, mcp.as_deref(), requests).await,
+    }
 }
 
 fn session_params(cwd: &std::path::Path, mcp: Option<&str>) -> Reply<Value> {
@@ -587,7 +570,7 @@ impl<'a, W: AsyncWrite + Unpin, R: AsyncBufRead + Unpin> Peer<'a, W, R> {
         .map_err(|_| ENDED)
     }
 
-    async fn read(&mut self, budget: &mut usize) -> Reply<Value> {
+    async fn read_frame(&mut self, budget: &mut usize) -> Reply<Value> {
         let mut line = Vec::new();
         // Each completed frame earns a new interval. Time spent reviewing
         // a permission or composing the next prompt is outside this budget.
@@ -607,7 +590,11 @@ impl<'a, W: AsyncWrite + Unpin, R: AsyncBufRead + Unpin> Peer<'a, W, R> {
             return Err(INVALID);
         }
         *budget = budget.checked_sub(line.len()).ok_or(INVALID)?;
-        let msg: Value = serde_json::from_slice(&line).map_err(|_| INVALID)?;
+        serde_json::from_slice(&line).map_err(|_| INVALID)
+    }
+
+    async fn read(&mut self, budget: &mut usize) -> Reply<Value> {
+        let msg = self.read_frame(budget).await?;
         if msg["jsonrpc"] != "2.0" {
             return Err(INVALID);
         }
@@ -808,34 +795,6 @@ mod tests {
                 lookup().unwrap().as_std().get_program(),
                 fallback.as_os_str()
             );
-        }
-    }
-
-    #[test]
-    fn windows_npm_launch_uses_only_the_known_entry_point_without_a_shell() {
-        let dir = tempfile::tempdir().unwrap();
-        let node = dir.path().join("node.exe");
-        std::fs::rename(install_stub(dir.path(), "runtime"), &node).unwrap();
-        let dirs = [dir.path().to_owned()];
-        for adapter in Adapter::ALL {
-            let launch = || adapter.npm_command(dir.path(), &dirs);
-            let marker = dir.path().join(adapter.program).with_extension("cmd");
-            std::fs::write(marker, "never run this").unwrap();
-            assert!(launch().is_none());
-            let Some(package) = adapter.connector else {
-                continue;
-            };
-            let script = dir
-                .path()
-                .join("node_modules")
-                .join(package.name)
-                .join("dist/index.js");
-            std::fs::create_dir_all(script.parent().unwrap()).unwrap();
-            std::fs::write(&script, "").unwrap();
-            assert!(adapter.npm_command(dir.path(), &[]).is_none());
-            let command = launch().unwrap();
-            assert_eq!(command.as_std().get_program(), node.as_os_str());
-            assert!(command.as_std().get_args().eq([script.as_os_str()]));
         }
     }
 
@@ -1123,11 +1082,7 @@ mod tests {
                     Err(adapter.sign_in)
                 );
                 assert!(adapter.sign_in.contains(adapter.label()));
-                if adapter.connector.is_none() {
-                    assert!(adapter.sign_in.contains(adapter.sign_in_command));
-                } else {
-                    assert!(adapter.sign_in.contains("Agent setup and privacy"));
-                }
+                assert!(adapter.sign_in.contains(adapter.sign_in_command));
             }
         }
     }

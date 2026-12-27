@@ -147,7 +147,9 @@ InterSystems IRIS, Microsoft Access and more. See
 - **Ask your own agent to build a dashboard.** With AI Features enabled,
   press **Cmd+I** on macOS or **Ctrl+I** elsewhere to open the
   [agent panel](docs/install.md#agent-conversations). Drag its left edge to
-  resize it. Choose Codex, Claude Code, OpenCode, Antigravity or Cursor.
+  resize it. DBDelve detects installed Codex, Claude Code, OpenCode,
+  Antigravity and Cursor CLIs. It can show your Codex or Claude Code
+  account before you send a message.
   Attach a result’s column names and types, describe the charts you want and
   review the proposed layout. DBDelve draws it locally from the fetched rows.
   Your installed agent handles sign-in, model choice and billing.
