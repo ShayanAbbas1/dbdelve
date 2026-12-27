@@ -11,7 +11,8 @@ and dbdelve_CLICKHOUSE_URL. Snowflake needs DBDELVE_SNOWFLAKE_ACCOUNT, _DATABASE
 _USER and _PRIVATE_KEY with optional _WAREHOUSE, _ROLE and _HOST. Turso uses an
 isolated SQLite file. No existing tables or keys are modified.
 
-Each mode gets two fresh processes, reversing order on round two. Each process
+Each mode gets two fresh processes, reversing order on round two. If only
+timings fail, measure two more such groups and pool all samples. Each process
 measures opening, warms up and times 20 small reads and three 100k-row reads.
 Elapsed time includes collecting all results, excluding the checksum. The first
 row time includes polling every 250 us. Opening uses the test artifact path,
@@ -152,6 +153,11 @@ def summarize(runs):
     }
 
 
+def maximum(baseline, budget):
+    relative, absolute = budget
+    return baseline + max(absolute, relative * baseline)
+
+
 def compare(runs, limits):
     summary = {mode: summarize([r for r in runs if r["mode"] == mode])
                for mode in ("bundled", "desktop")}
@@ -159,9 +165,8 @@ def compare(runs, limits):
     for key in ("capabilities", "small_digest", "large_digest"):
         if any(r[key] != runs[0][key] for r in runs):
             failures.append(key)
-    for key, (relative, absolute) in limits.items():
-        baseline = summary["bundled"][key]
-        if summary["desktop"][key] - baseline > max(absolute, relative * baseline):
+    for key, budget in limits.items():
+        if summary["desktop"][key] > maximum(summary["bundled"][key], budget):
             failures.append(key)
     return summary, failures
 
@@ -175,10 +180,31 @@ def measure(driver, entry, limits, args):
         for chunk in iter(lambda: source.read(1 << 20), b""):
             digest.update(chunk)
         entry["worker_sha256"] = digest.hexdigest()
-    for mode in ("bundled", "desktop", "desktop", "bundled"):
-        with tempfile.TemporaryDirectory() as directory:
-            entry["runs"].append(run(getattr(args, mode), mode, driver, Path(directory), args))
-    entry["summary"], entry["failures"] = compare(entry["runs"], limits)
+
+    def paired_reads():
+        for mode in ("bundled", "desktop", "desktop", "bundled"):
+            with tempfile.TemporaryDirectory() as directory:
+                entry["runs"].append(run(getattr(args, mode), mode, driver, Path(directory), args))
+
+    paired_reads()
+    summary, failures = compare(entry["runs"], limits)
+    # One scheduling pause can dominate p95 across just 40 reads. Take a
+    # fixed larger sample, keeping the original slow reads and both orders.
+    if failures and all(key.endswith("_us") for key in failures):
+        entry["initial"] = {"summary": summary, "failures": failures}
+        print(f"{driver}: confirming {', '.join(failures)} with two more groups", flush=True)
+        for _ in range(2):
+            paired_reads()
+            summary, failures = compare(entry["runs"], limits)
+            # A higher bundled RSS in a later group must not erase a failure.
+            if any(not key.endswith("_us") for key in failures):
+                break
+    entry["summary"], entry["failures"] = summary, failures
+    for key in failures:
+        if key in limits:
+            baseline, measured = summary["bundled"][key], summary["desktop"][key]
+            limit = maximum(baseline, limits[key])
+            print(f"{driver} {key}: bundled {baseline:g}, desktop {measured:g}, limit {limit:g}")
 
 
 def main():

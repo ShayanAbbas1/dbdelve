@@ -4913,11 +4913,19 @@ impl RowBuilder {
 
     /// The row pushed since the last finish, and a fresh start either way.
     pub fn finish(&mut self) -> Result<Row, DbError> {
+        self.finish_with(Self::owned)
+    }
+
+    fn owned(text: &str, ends: &[u32]) -> Row {
+        Row {
+            text: text.into(),
+            ends: ends.into(),
+        }
+    }
+
+    fn finish_with<T>(&mut self, take: impl FnOnce(&str, &[u32]) -> T) -> Result<T, DbError> {
         let row = match std::mem::take(&mut self.overflowed) {
-            false => Ok(Row {
-                text: self.text.as_str().into(),
-                ends: self.ends.as_slice().into(),
-            }),
+            false => Ok(take(&self.text, &self.ends)),
             true => Err(plain_error(
                 "A row holds more than 2 GB of text, more than DBDelve can show.".into(),
             )),
@@ -4925,6 +4933,31 @@ impl RowBuilder {
         self.text.clear();
         self.ends.clear();
         row
+    }
+
+    #[cfg(feature = "native-clickhouse")]
+    fn finish_into(
+        &mut self,
+        feed: Option<&Feed>,
+        result: &mut QueryResult,
+        filled: bool,
+    ) -> Result<(), DbError> {
+        self.finish_with(|text, ends| {
+            result.bytes += text.len();
+            let Some(feed) = feed else {
+                return result.rows.push(Self::owned(text, ends));
+            };
+            if filled {
+                feed.fill();
+            }
+            // The outgoing batch copies both buffers before the builder
+            // resets. Owning them first would cost two allocations per row.
+            #[cfg(driver_worker)]
+            if let Some(stream) = &feed.0.stream {
+                return stream.push(text, ends);
+            }
+            feed.push(Self::owned(text, ends));
+        })
     }
 }
 
@@ -5667,7 +5700,7 @@ impl Feed {
     pub(crate) fn push(&self, row: Row) {
         #[cfg(driver_worker)]
         if let Some(stream) = &self.0.stream {
-            return stream.push(row);
+            return stream.push(&row.text, &row.ends);
         }
         let mut fed = self.lock();
         if let Some(bound) = self.0.bound {
