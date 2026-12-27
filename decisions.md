@@ -150,3 +150,13 @@ The first pass established the five agent commands and the second pass looked at
 | Keep up to 32 changes on the current dashboard | Restoring local selections and range endpoints avoids copying result rows or repeating queries. A fresh result starts a new history. | Save a history in the database, store whole result snapshots, or rerun SQL |
 | Clear the forward path after a new choice | The next step always belongs to the current path. | Retain a branching history or clear everything after going back |
 | Use the theme's main text color for available arrows and a dimmer icon for unavailable ones | The standard quiet icon button looked identical in both states during desktop testing. Tinting the icon keeps availability visible without moving the controls. | Disable clicks alone, add a filled background, or remove unavailable arrows |
+
+# Relative heatmaps
+
+| Decision | Why | Alternatives considered |
+|---|---|---|
+| Make relative shading optional per heatmap | A tight range benefits from more contrast. A zero baseline still works well when absolute size matters and keeps existing boards familiar. | Change every heatmap or switch automatically based on the spread |
+| Use one scale across visible rows and columns | Equal magnitudes get equal intensity across regions and months. Two colors distinguish the signs. | Normalize each row or give positive and negative values separate scales |
+| Put formatted endpoints and five color samples beside the title | The scale stays visible when filtering. The samples illustrate the continuous gradient without taking a row from the data. | Show the key only on hover, below the matrix, or in a sidebar |
+| Recalculate the key when filters change | Differences within a quarter stay visible. Compare the printed numbers when moving between views. | Lock the scale to the annual range |
+| Use a single sample when the endpoint labels match | A tiny rounding difference should not turn two matching dollar amounts into opposite shades. An approximation sign distinguishes rounded endpoints from an exact tie. | Show extra decimal places or stretch every nonzero difference |

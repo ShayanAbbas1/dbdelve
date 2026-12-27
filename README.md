@@ -1,5 +1,17 @@
 # DBDelve desktop demos
 
+## Relative heatmaps
+
+[Watch the portrait walkthrough](https://raw.githubusercontent.com/ShayanAbbas1/dbdelve/codex/dashboard-demos/scale.mp4) · [Dark](scale-dark.png) · [Tokyo Night Glass](scale-glass.png) · [Luau source](scale.luau) · [Design choices](decisions.md#relative-heatmaps)
+
+The annual revenue per order ranges from $77.23 to $102.07. Narrow the range to Q4 and the heatmap key changes to $88.24 through $90.15. Compare the printed numbers across views because the colors rescale.
+
+| DBDelve Dark | Tokyo Night Glass |
+| --- | --- |
+| ![Dark heatmap](scale-dark.png) | ![Glass heatmap](scale-glass.png) |
+
+These desktop runs used synthetic SQLite data, DBDelve MCP and scripted local model responses.
+
 ## Dashboard filter history
 
 [Watch the portrait walkthrough](https://raw.githubusercontent.com/ShayanAbbas1/dbdelve/codex/dashboard-demos/history.mp4) · [Dark](history-dark.png) · [Tokyo Night Glass](history-glass.png) · [Luau source](ratios.luau) · [Design choices](decisions.md#dashboard-filter-history)
