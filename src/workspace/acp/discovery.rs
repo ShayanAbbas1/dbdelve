@@ -101,7 +101,13 @@ fn windows_launcher(program: &str, dir: &Path, dirs: &[&PathBuf]) -> Option<Comm
     }
     let package = match program {
         "claude" => "@anthropic-ai/claude-code/bin/claude.exe",
-        "codex" => return windows_codex(dir, env::consts::ARCH),
+        "codex" => {
+            // An emulated x64 build can share a native ARM64 npm install.
+            let host = env::var("PROCESSOR_ARCHITEW6432")
+                .or_else(|_| env::var("PROCESSOR_ARCHITECTURE"))
+                .ok();
+            return windows_codex(dir, env::consts::ARCH, host.as_deref());
+        }
         "opencode" => {
             // The v2 and v1 npm packages publish the same command.
             return ["@opencode/cli", "opencode-ai"]
@@ -134,15 +140,16 @@ fn windows_launcher(program: &str, dir: &Path, dirs: &[&PathBuf]) -> Option<Comm
 // Node leaves that process listening for a callback, while killing its
 // entire job could close the user's browser. Own the native CLI directly.
 #[cfg(any(windows, test))]
-fn windows_codex(dir: &Path, arch: &str) -> Option<Command> {
+fn windows_codex(dir: &Path, arch: &str, host: Option<&str>) -> Option<Command> {
     let root = dir.join("node_modules/@openai/codex");
     if !root.join("bin/codex.js").is_file() {
         return None;
     }
-    let targets: &[(&str, &str)] = match arch {
+    let arm_host = host.is_some_and(|name| name.eq_ignore_ascii_case("ARM64"));
+    let targets: &[(&str, &str)] = match (arch, arm_host) {
         // Windows on Arm can also have an x64 Node installation.
-        "aarch64" => &[("arm64", "aarch64"), ("x64", "x86_64")],
-        "x86_64" => &[("x64", "x86_64")],
+        ("aarch64", _) | ("x86_64", true) => &[("arm64", "aarch64"), ("x64", "x86_64")],
+        ("x86_64", false) => &[("x64", "x86_64")],
         _ => return None,
     };
     for (package, triple) in targets {
@@ -528,7 +535,7 @@ exec /bin/sleep 30
             root.with_file_name("codex-win32-x64")
                 .join("vendor/x86_64-pc-windows-msvc/bin/codex.exe"),
         );
-        let launch = |arch| windows_codex(dir.path(), arch).unwrap();
+        let launch = |arch| windows_codex(dir.path(), arch, None).unwrap();
         assert_eq!(launch("x86_64").as_std().get_program(), x64);
         assert_eq!(launch("aarch64").as_std().get_program(), x64);
         let arm = install(root.join(
@@ -536,6 +543,24 @@ exec /bin/sleep 30
         ));
         assert_eq!(launch("aarch64").as_std().get_program(), arm);
         assert_eq!(launch("x86_64").as_std().get_program(), x64);
+    }
+
+    #[test]
+    fn emulated_x64_discovers_an_arm_only_codex_install() {
+        let dir = tempfile::tempdir().unwrap();
+        let packages = dir.path().join("node_modules/@openai");
+        let wrapper = packages.join("codex/bin");
+        let native = packages.join("codex-win32-arm64/vendor/aarch64-pc-windows-msvc/bin");
+        std::fs::create_dir_all(&wrapper).unwrap();
+        std::fs::create_dir_all(&native).unwrap();
+        std::fs::write(wrapper.join("codex.js"), "never run this").unwrap();
+        let exe = native.join("codex.exe");
+        std::fs::rename(install_stub(dir.path(), "cli"), &exe).unwrap();
+
+        let launch = |host| windows_codex(dir.path(), "x86_64", host);
+        assert!(launch(None).is_none());
+        assert!(launch(Some("AMD64")).is_none());
+        assert_eq!(launch(Some("ARM64")).unwrap().as_std().get_program(), exe);
     }
 
     #[test]
