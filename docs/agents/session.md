@@ -1767,17 +1767,21 @@ them:
   relation. A relation not in the catalog, one written with a database that is
   not the columns' own, a CTE or one whose columns have not landed may be the
   one that has it, and two that have it may not hold the same values; each of
-  those offers nothing. So does a name without its schema where the table meant
-  may not be shown: the table filter hides one so called, or the bar is on
+  those offers nothing. So does a source whose alias renames its columns, and a
+  name an outer query has too where the two differ in case or quotes: the
+  engines fold differently. So does a name without its schema where the table
+  meant may not be shown: the table filter hides one so called, or the bar is on
   another database, whose tables the catalog does not list. `sources` skips a
   comma's second relation, a subquery and a quoted name with a space, which is
   harmless when it only costs a column and not here, so `spelled_out` puts
   something in the place of each first.
 - **Literals and comments are read by the engine's rules** (`literal_end`,
-  `enclosing`, `code`): its backslash, `"…"` where that is a string, and `#`
-  where that opens a comment, with a quoted name read whole. Or on MySQL a
-  `'it\'s'` or a `"it's"` earlier in the statement turns the rest of it inside
-  out.
+  `enclosing`, `code`): its backslash, a prefix that moves a literal's end
+  (`E'…'`, `r'…'`, `q'[…]'`), `"…"` where that is a string, `#` where that opens
+  a comment, and nested block comments, with a quoted name read whole. Or on
+  MySQL a `'it\'s'` or a `"it's"` earlier in the statement turns the rest of it
+  inside out. A quote inside a `$$…$$` body still does: the text in one is
+  completed as SQL.
 - **What is typed inside a literal is matched as it stands** (`Query::literal`).
   The palette's `$`, `!`, `^` and `'` are characters of a value there, and read
   as operators they hide the value being typed.
