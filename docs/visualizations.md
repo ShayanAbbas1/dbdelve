@@ -143,9 +143,10 @@ result and ask again.
 
 ### Let the agent query a shared connection
 
-On macOS or Linux, [enable DBDelve MCP](install.md#agent-conversations)
-and select the shared connection you want to use. Start a new chat with
-**DBDelve MCP** enabled and leave **Attach columns** off. Try “On the sales
+On macOS or Linux, [set up database tools](install.md#agent-conversations)
+and select the shared connection you want to use. Start a new chat, check
+that the database icon (**Use shared connections**) is on and leave
+**Attach columns** off. Try “On the sales
 connection, query revenue by month and region. Build a dashboard with a
 total, a ranking and a regional heatmap.” Review database approval prompts
 as usual. Query results can reach the agent’s provider.

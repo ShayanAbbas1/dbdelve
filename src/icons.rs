@@ -1,9 +1,8 @@
 //! dbdelve's icon set.
 //!
 //! GPUI renders an SVG by asking the application's [`AssetSource`] for a file,
-//! and gpui-component names Lucide files without shipping any. Rather than
-//! vendoring another project's artwork into the repository, dbdelve depends on
-//! `icondata_lu` — Lucide as Rust data — and serves the documents from memory
+//! and gpui-component names Lucide files without shipping any. DBDelve serves
+//! Lucide through `icondata_lu` and embeds the agent marks as SVGs in memory
 //! at the paths GPUI asks for. Nothing is read from disk, so this works the
 //! same from `cargo run` and from a bundled `.app`.
 //!
@@ -143,9 +142,31 @@ const ICONS: &[(&str, &IconData)] = &[
     ("icons/plugin.svg", icondata_lu::LuPlug),
     ("icons/mcp.svg", &MCP),
     ("icons/unplug.svg", icondata_lu::LuUnplug),
-    ("icons/harness-claude.svg", icondata_si::SiClaude),
-    ("icons/harness-codex.svg", icondata_si::SiOpenai),
-    ("icons/harness-antigravity.svg", icondata_si::SiGooglegemini),
+];
+
+// Product marks from Lobe Icons (MIT, see NOTICES.md). Both the MCP setup
+// dialog and the chat picker use the same local, theme-tinted artwork.
+const HARNESSES: &[(&str, &[u8])] = &[
+    (
+        icon::HARNESS_CODEX,
+        include_bytes!("../assets/agents/codex.svg"),
+    ),
+    (
+        icon::HARNESS_CLAUDE,
+        include_bytes!("../assets/agents/claude.svg"),
+    ),
+    (
+        icon::HARNESS_OPENCODE,
+        include_bytes!("../assets/agents/opencode.svg"),
+    ),
+    (
+        icon::HARNESS_ANTIGRAVITY,
+        include_bytes!("../assets/agents/antigravity.svg"),
+    ),
+    (
+        icon::HARNESS_CURSOR,
+        include_bytes!("../assets/agents/cursor.svg"),
+    ),
 ];
 
 /// The Model Context Protocol's mark, the three strokes of the protocol's own
@@ -313,8 +334,10 @@ pub mod icon {
     /// The titlebar's agent mark, the MCP logo: dim while DBDelve listens and
     /// lit once an agent is attached.
     pub const AGENT_MARK: &str = "icons/mcp.svg";
-    /// Brand icons for the MCP agent harnesses in Connect an agent.
+    /// Agent marks for chat and MCP setup.
     pub const HARNESS_CLAUDE: &str = "icons/harness-claude.svg";
+    pub const HARNESS_OPENCODE: &str = "icons/harness-opencode.svg";
+    pub const HARNESS_CURSOR: &str = "icons/harness-cursor.svg";
     pub const HARNESS_CODEX: &str = "icons/harness-codex.svg";
     pub const HARNESS_ANTIGRAVITY: &str = "icons/harness-antigravity.svg";
 }
@@ -369,6 +392,9 @@ impl AssetSource for Icons {
             }
             _ => {}
         }
+        if let Some(&(_, bytes)) = HARNESSES.iter().find(|(name, _)| *name == path) {
+            return Ok(Some(Cow::Borrowed(bytes)));
+        }
         Ok(ICONS
             .iter()
             .find(|(name, _)| *name == path)
@@ -376,7 +402,11 @@ impl AssetSource for Icons {
     }
 
     fn list(&self, _: &str) -> Result<Vec<SharedString>> {
-        Ok(ICONS.iter().map(|(name, _)| (*name).into()).collect())
+        Ok(ICONS
+            .iter()
+            .map(|(name, _)| (*name).into())
+            .chain(HARNESSES.iter().map(|(name, _)| (*name).into()))
+            .collect())
     }
 }
 
@@ -488,6 +518,8 @@ mod tests {
             icon::AGENT_MARK,
             icon::HARNESS_CLAUDE,
             icon::HARNESS_CODEX,
+            icon::HARNESS_CURSOR,
+            icon::HARNESS_OPENCODE,
             icon::HARNESS_ANTIGRAVITY,
         ] {
             assert_draws(path);
@@ -498,11 +530,22 @@ mod tests {
     }
 
     #[test]
+    fn each_agent_has_its_own_embedded_mark() {
+        let mut marks = std::collections::HashSet::new();
+        for (path, _) in HARNESSES {
+            let svg = Icons.load(path).unwrap().unwrap();
+            let document = std::str::from_utf8(&svg).unwrap();
+            assert!(document.contains("<path "), "{path}");
+            assert!(marks.insert(svg), "{path} reuses another agent’s mark");
+        }
+    }
+
+    #[test]
     fn every_listed_icon_draws_something() {
         // The paths the library's own widgets ask for are never named in
         // dbdelve, so nothing above would notice a row here going bad.
-        for (path, _) in ICONS {
-            assert_draws(path);
+        for path in Icons.list("").unwrap() {
+            assert_draws(&path);
         }
     }
 

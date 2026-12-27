@@ -84,9 +84,11 @@ Filter Tables (a schema row's menu entry, the database row's where it holds the 
 
 It also does **not** ship the icons its `IconName` names: those are Lucide file
 paths with no files behind them. `src/icons.rs` is DBDelve's `AssetSource`: it
-serves the same paths from `icondata_lu` in memory, so nothing is vendored and
-the library's own widgets get their icons from it too. Add a row to `ICONS`
-when something needs one; an unlisted path draws nothing.
+serves Lucide paths from `icondata_lu` in memory, including those used by
+the library's own widgets. Add a row to `ICONS` for a new Lucide path.
+The provider picker and MCP setup use product SVGs from `assets/agents`,
+embedded through `HARNESSES`. Keep their source and license in `NOTICES.md`.
+An unlisted path draws nothing.
 
 Its `Button` is worth using for the mechanism (tooltip, focus ring, disabled
 gate) and nothing else. **Never construct one directly**: go through

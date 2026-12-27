@@ -264,7 +264,7 @@ hold hostnames, database names and anything a database driver logs.
 Copyright (C) 2026 Shayan Abbas and contributors, licensed under the
 [GPL-3.0](LICENSE). Code contributed before the switch was released under the
 [MIT License](licenses/MIT-dbdelve.txt), and that notice still applies to it.
-Third-party font and theme licenses are in [NOTICES.md](NOTICES.md).
+Third-party font, theme and icon licenses are in [NOTICES.md](NOTICES.md).
 
 ## Sponsors
 

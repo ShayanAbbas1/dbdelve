@@ -367,14 +367,21 @@ billing. Check which credentials and tools it uses before sending data.
 Prompts, attachments and tool results can reach its provider.
 
 - **Insert example prompt** puts a suggestion into an empty composer.
-  Edit it before sending. The example changes when you attach a result or
-  enable MCP.
-- **DBDelve MCP** requests this window’s database tools for a new conversation
-  on macOS or Linux. Support for session-provided MCP servers varies by agent.
-  First enable the MCP server, choose visible connections and review tool
-  permissions as described below. Skip external registration when using the
-  panel. The harness can also have tools or servers configured independently.
-- **Attach columns** shares column names and types for one message on a
+  Edit it before sending. The example changes with the available tools
+  and any attached columns.
+- The database icon (**Use shared connections**) starts on when this window
+  already serves agents as you first open the panel. Check the scope beside
+  the icon before sending. The agent can use **all shared connections**
+  under your existing permissions, including automatic reads or writes if
+  allowed. Turn the icon off before the first message for a chat without
+  DBDelve-provided tools. The harness can still have its own tools and
+  servers. Starting a chat never enables the server or shares a connection.
+- To set up database tools on macOS or Linux, follow steps 1–3 under
+  [Connecting an agent](#connecting-an-agent). Skip external registration.
+  Support for session-provided MCP servers varies by agent. Starting the
+  server does not add tools to an existing conversation. Choose **New chat**
+  and switch on the database icon if needed.
+- The table icon (**Attach columns**) shares column names and types for one message on a
   visible connection when schema access is allowed. The agent can retain
   these names and types in its conversation context. Try “Plot revenue by
   month as a line chart.” Keep the attached result selected until the reply
@@ -389,8 +396,9 @@ Prompts, attachments and tool results can reach its provider.
   Use **Show earlier messages** and **Show newer messages** to page through
   longer chats.
   **Stop agent** ends the session. **New chat** clears the panel history and lets
-  you switch agents. After switching, check your MCP and attachment choices
-  before sending.
+  you switch agents. Each chat with database tools gets a fresh session ID.
+  Switching agents keeps your unsent draft and the database icon setting
+  but clears any attached columns.
 
 ### If a conversation stops
 
@@ -399,8 +407,8 @@ Prompts, attachments and tool results can reach its provider.
   PATH from your terminal. Shell aliases and Windows installations that
   provide only a `.cmd` wrapper may need a native executable on PATH.
 - **Sign-in or session setup failed.** Check the agent’s account from the
-  terminal. If you enabled **DBDelve MCP**, try a new chat with it off to
-  isolate MCP configuration issues.
+  terminal. Try a new chat with the database icon off to isolate MCP
+  configuration issues.
 - **No response.** Startup has a one-minute limit. During a turn, DBDelve
   allows five minutes to send each message or receive the next complete ACP
   message. Time spent reviewing a permission does not count. Each complete
@@ -408,7 +416,7 @@ Prompts, attachments and tool results can reach its provider.
   text and 128 tool calls.
 - **Restore question** starts a new conversation with your last question
   in the composer. Clear any existing draft first. Review the question,
-  reattach columns or enable MCP if needed, then send it yourself.
+  check the database icon and reattach columns if needed, then send it yourself.
 
 ## Connecting an agent
 

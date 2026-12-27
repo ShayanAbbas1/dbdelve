@@ -13,6 +13,7 @@ use tokio::{
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Adapter {
     label: &'static str,
+    pub(super) icon: &'static str,
     program: &'static str,
     args: &'static [&'static str],
     missing: &'static str,
@@ -31,6 +32,7 @@ impl Adapter {
     pub(super) const ALL: [Self; 5] = [
         Self {
             label: "Codex",
+            icon: crate::icons::icon::HARNESS_CODEX,
             program: "codex-acp",
             args: &[],
             missing: "Install the Codex ACP adapter and make codex-acp available on DBDelve’s PATH.",
@@ -38,6 +40,7 @@ impl Adapter {
         },
         Self {
             label: "Claude Code",
+            icon: crate::icons::icon::HARNESS_CLAUDE,
             program: "claude-agent-acp",
             args: &[],
             missing: "Install the Claude Code ACP adapter and make claude-agent-acp available on DBDelve’s PATH.",
@@ -45,6 +48,7 @@ impl Adapter {
         },
         Self {
             label: "OpenCode",
+            icon: crate::icons::icon::HARNESS_OPENCODE,
             program: "opencode",
             args: &["acp"],
             missing: "Install OpenCode and make opencode available on DBDelve’s PATH.",
@@ -52,6 +56,7 @@ impl Adapter {
         },
         Self {
             label: "Antigravity",
+            icon: crate::icons::icon::HARNESS_ANTIGRAVITY,
             program: "agy",
             args: &["acp", "--process-per-session"],
             missing: "Install the Antigravity CLI and make agy available on DBDelve’s PATH.",
@@ -59,6 +64,7 @@ impl Adapter {
         },
         Self {
             label: "Cursor",
+            icon: crate::icons::icon::HARNESS_CURSOR,
             program: "cursor-agent",
             args: &["acp"],
             missing: "Install the Cursor CLI and make cursor-agent available on DBDelve’s PATH.",
@@ -482,7 +488,7 @@ impl<'a, W: AsyncWrite + Unpin, R: AsyncBufRead + Unpin> Peer<'a, W, R> {
                                 "The adapter rejected ACP initialization. Check that it supports ACP v1."
                             }
                             "session/new" if with_mcp => {
-                                "The adapter rejected session setup. Check sign-in or try a new chat with DBDelve MCP off."
+                                "The adapter rejected session setup. Check sign-in or start a new chat and turn off database tools."
                             }
                             "session/new" => {
                                 "The adapter rejected session setup. Check sign-in and the agent configuration."
@@ -825,7 +831,11 @@ mod tests {
         for (method, params, hint) in [
             ("initialize", json!({}), "ACP v1"),
             ("session/new", json!({"mcpServers":[]}), "configuration"),
-            ("session/new", json!({"mcpServers":[{}]}), "MCP off"),
+            (
+                "session/new",
+                json!({"mcpServers":[{}]}),
+                "turn off database tools",
+            ),
             ("session/prompt", json!({}), "prompt"),
         ] {
             let mut peer = Peer::new(

@@ -6,7 +6,7 @@ use super::chat_result::ResultSet;
 use super::result_chart::{LIMIT, Snapshot, Spec};
 use super::*;
 use crate::agent::policy::{PolicyLevel, PolicyRow};
-use crate::ui::choice_button;
+use gpui_component::Selectable;
 use gpui_component::input::{Textarea, TextareaState};
 use tokio::sync::mpsc;
 
@@ -180,6 +180,9 @@ impl Workspace {
             if self.settings_open {
                 self.drop_settings(window, cx);
             }
+            // Snapshot the default once. Turning on access elsewhere must
+            // never upgrade a draft or a conversation that started without it.
+            let mcp = self.chat_tools_available();
             let chat = self.chat.get_or_insert_with(|| {
                 let input = cx.new(|cx| {
                     TextareaState::new(window, cx)
@@ -202,7 +205,7 @@ impl Workspace {
                 Chat {
                     input,
                     adapter: Adapter::default(),
-                    mcp: false,
+                    mcp,
                     mcp_session: None,
                     attachment: None,
                     session: None,
@@ -240,6 +243,22 @@ impl Workspace {
         Some(profile.session.active_results()?.read(cx).delegate())
     }
 
+    fn chat_tools_available(&self) -> bool {
+        // A failed save during disconnect can leave the listener holding
+        // the socket lock even though all calls are already refused.
+        self.agent.access_choice != Some(false) && self.agent_mark_state().is_some()
+    }
+
+    fn chat_dashboard_available(&self) -> bool {
+        self.settings.agent_policy.get(PolicyRow::ExecuteSqlReads) != PolicyLevel::Deny
+            && self.profile().is_some_and(|active| {
+                active.config.agent_refusal().is_none()
+                    && self
+                        .agent_profile(&active.name)
+                        .is_ok_and(|profile| profile.id == active.id)
+            })
+    }
+
     fn send_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.chat_open
             || self.settings_open
@@ -256,6 +275,10 @@ impl Workspace {
         }
         let question = chat.input.read(cx).value().trim().to_owned();
         if question.is_empty() {
+            return;
+        }
+        if chat.mcp && !self.chat_tools_available() {
+            self.note("Database access changed. Start a new chat.".into(), cx);
             return;
         }
         let mut prompt = question.clone();
@@ -293,15 +316,10 @@ For a requested chart of this result, end with one fenced block like
 ```
 Use bar, line or area. Use zero-based column indexes and y:null for counts grouped by x. The app plots up to the first {LIMIT} fetched rows locally."#));
             dashboard_instructions(&mut prompt, false);
-        } else if chat.mcp {
+        } else if chat.mcp && self.chat_dashboard_available() {
             dashboard_instructions(&mut prompt, true);
         }
-        let mcp_available = self.agent_mark_state().is_some();
         let chat = self.chat.as_mut().unwrap();
-        if chat.mcp && !mcp_available {
-            self.note("Enable agent access before using MCP.".into(), cx);
-            return;
-        }
         if chat.mcp && chat.mcp_session.is_none() {
             match acp::session_key() {
                 Ok(key) => chat.mcp_session = Some(key),
@@ -316,6 +334,7 @@ Use bar, line or area. Use zero-based column indexes and y:null for counts group
             let connection = match acp::connect(chat.adapter, chat.mcp_session.clone()) {
                 Ok(connection) => connection,
                 Err(error) => {
+                    chat.mcp_session = None;
                     chat.error = Some(error);
                     cx.notify();
                     return;
@@ -331,6 +350,8 @@ Use bar, line or area. Use zero-based column indexes and y:null for counts group
             .try_send(prompt)
             .is_err()
         {
+            chat.session = None;
+            chat.mcp_session = None;
             chat.error = Some("Session ended. Start a new chat.");
         } else {
             chat.input
@@ -366,7 +387,7 @@ Use bar, line or area. Use zero-based column indexes and y:null for counts group
             || !chat.mcp
             || chat.session.is_none()
             || chat.turns.last()?.source.is_some()
-            || self.agent_mark_state().is_none()
+            || !self.chat_tools_available()
             || self.settings.agent_policy.get(PolicyRow::ExecuteSqlReads) == PolicyLevel::Deny
         {
             return None;
@@ -389,8 +410,9 @@ Use bar, line or area. Use zero-based column indexes and y:null for counts group
     }
 
     fn result_profile(&self, results: &[ResultSet]) -> Option<&Profile> {
-        self.agent_mark_state()?;
-        if self.settings.agent_policy.get(PolicyRow::ExecuteSqlReads) == PolicyLevel::Deny {
+        if !self.chat_tools_available()
+            || self.settings.agent_policy.get(PolicyRow::ExecuteSqlReads) == PolicyLevel::Deny
+        {
             return None;
         }
         self.sole_profile(&results.first()?.profile_id)
@@ -533,6 +555,7 @@ Use bar, line or area. Use zero-based column indexes and y:null for counts group
                 chat.permission = None;
                 if chat.error.is_some() {
                     chat.session = None;
+                    chat.mcp_session = None;
                 }
                 break;
             }
@@ -580,7 +603,7 @@ Use bar, line or area. Use zero-based column indexes and y:null for counts group
             .px(px(layout::SPACE_LG))
             .track_scroll(&chat.scroll);
         if chat.turns.is_empty() && chat.error.is_none() {
-            history = history.child(chat.introduction(t, cx));
+            history = history.child(chat.introduction(self, t, cx));
         }
         let page = chat.history_page;
         let range = history_range(chat.turns.len(), page);
@@ -676,7 +699,7 @@ Use bar, line or area. Use zero-based column indexes and y:null for counts group
                 .h_full()
                 .py(px(layout::SPACE_SM))
                 .pr(px(layout::SPACE_SM))
-                .child(panel.child(chat.composer(grid, self.agent_mark_state().is_some(), t, cx)))
+                .child(panel.child(chat.composer(grid, self, t, cx)))
                 .into_any_element(),
         )
     }
@@ -713,9 +736,35 @@ impl Chat {
         self.history_page = 0;
         self.error = None;
         self.attachment = None;
-        self.mcp = false;
+        // Preserve the local opt-out across provider switches and retries.
         self.mcp_session = None;
         self.scroll = gpui::ScrollHandle::new();
+    }
+
+    fn provider_mark(adapter: Adapter, t: Theme) -> gpui::Div {
+        use crate::theme::color::{Srgb, contrast_ratio};
+
+        // Keep the light and dark variants legible on custom themes too.
+        let brand = match adapter.icon {
+            icon::HARNESS_CODEX => Srgb::from_hex(0x3984ef),
+            icon::HARNESS_CLAUDE => Srgb::from_hex(0xd97757),
+            icon::HARNESS_ANTIGRAVITY => Srgb::from_hex(0x8676eb),
+            _ => t.text,
+        };
+        let ink = if t
+            .logo_planes()
+            .iter()
+            .all(|&bg| contrast_ratio(brand, bg) >= 3.)
+        {
+            brand
+        } else {
+            t.text
+        };
+        let side = px(layout::chrome(layout::ICON_SIZE));
+        div()
+            .size(side)
+            .flex_shrink_0()
+            .child(icon(adapter.icon).size(side).text_color(ink))
     }
 
     fn adapter_picker(&self, t: Theme, cx: &Context<Workspace>) -> AnyElement {
@@ -730,6 +779,7 @@ impl Chat {
             .flex()
             .items_center()
             .gap(px(layout::SPACE_SM))
+            .child(Self::provider_mark(current, t).debug_selector(|| "chat-provider-mark".into()))
             .child(label)
             .child(div().flex_1());
         if !self.turns.is_empty() || self.busy {
@@ -764,19 +814,33 @@ impl Chat {
                     menu = menu.item(
                         PopupMenuItem::element(move |_, cx| {
                             let t = popup_theme(cx);
-                            div()
-                                .debug_selector(move || format!("chat-option-{index}"))
-                                .flex_1()
+                            let details = div()
                                 .flex()
                                 .flex_col()
-                                .py(px(layout::SPACE_XS))
+                                .flex_1()
+                                .min_w_0()
                                 .child(div().font_weight(FontWeight::MEDIUM).child(adapter.label()))
                                 .child(
                                     div()
+                                        .whitespace_normal()
                                         .text_color(t.text_muted)
                                         .text_size(px(layout::chrome(layout::TEXT_SM)))
                                         .child(adapter.command_label()),
+                                );
+                            div()
+                                .debug_selector(move || format!("chat-option-{index}"))
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(layout::SPACE_MD))
+                                .py(px(layout::SPACE_XS))
+                                .child(
+                                    Self::provider_mark(adapter, t).debug_selector(move || {
+                                        format!("chat-option-mark-{index}")
+                                    }),
                                 )
+                                .child(details)
                         })
                         .element_label(adapter.label())
                         .checked(adapter == current)
@@ -789,8 +853,6 @@ impl Chat {
                                     && chat.turns.is_empty()
                                     && !chat.busy
                                 {
-                                    // The unsent draft stays local. Sharing choices belong to the
-                                    // previous provider and must be made again before sending.
                                     if adapter != current {
                                         chat.clear_session();
                                         chat.adapter = adapter;
@@ -846,6 +908,7 @@ impl Chat {
                                 if let Some(chat) = &mut w.chat {
                                     if chat.busy {
                                         chat.session = None;
+                                        chat.mcp_session = None;
                                         if let Some(turn) = chat.turns.last_mut() {
                                             turn.results.clear();
                                         }
@@ -934,7 +997,7 @@ impl Chat {
                                 .text_size(px(layout::chrome(layout::TEXT_SM)))
                                 .text_color(t.text_muted)
                                 .child(if empty {
-                                    "Restore as a draft. Sharing resets."
+                                    "Restore the draft without attachments."
                                 } else {
                                     "Clear the draft to restore."
                                 }),
@@ -976,20 +1039,27 @@ impl Chat {
             .into_any_element()
     }
 
-    fn introduction(&self, t: Theme, cx: &Context<Workspace>) -> gpui::Div {
-        let (guide, example) = if self.mcp {
+    fn introduction(&self, workspace: &Workspace, t: Theme, cx: &Context<Workspace>) -> gpui::Div {
+        let (guide, example) = if self.attachment.is_some() {
             (
-                "MCP can read shared connections under your agent policy. Review the query and layout before opening a dashboard.",
-                "Build a dashboard from a shared table.",
-            )
-        } else if self.attachment.is_some() {
-            (
-                "Column names and types will be shared with this message. Charts use local rows.",
+                "This message includes the column names and types. Charts use local rows.",
                 "Build a dashboard with totals.",
             )
+        } else if self.mcp && workspace.chat_tools_available() {
+            if workspace.chat_dashboard_available() {
+                (
+                    "Ask about the selected connection. Your access rules apply to every query. Review the SQL before opening a dashboard.",
+                    "Build a dashboard from a shared table.",
+                )
+            } else {
+                (
+                    "For a dashboard, select a shared connection that allows reads. Review permissions in AI Features.",
+                    "Which connections can I use?",
+                )
+            }
         } else {
             (
-                "Attach columns to chart a result, or enable DBDelve MCP before sending to request database tools.",
+                "Ask a question or attach column names and types to chart a result.",
                 "How do I group sales by month?",
             )
         };
@@ -1005,7 +1075,7 @@ impl Chat {
             .child(section_label(t, "Local adapter"))
             .child(self.command(t))
             .child(div().text_color(t.text_muted).child(format!(
-                "Sign in to {} outside DBDelve. Its tools can send prompts and results to the provider.",
+                "Sign in to {} outside DBDelve. Its own tools can send prompts and results to the provider.",
                 self.adapter.label()
             )));
         div()
@@ -1061,7 +1131,7 @@ impl Chat {
     fn composer(
         &self,
         grid: Option<&ResultGrid>,
-        mcp_available: bool,
+        workspace: &Workspace,
         t: Theme,
         cx: &Context<Workspace>,
     ) -> gpui::Div {
@@ -1075,43 +1145,109 @@ impl Chat {
             (Some(_), _) => "Detach columns".into(),
             _ => "Attach columns".into(),
         };
-        let mcp_tip = "Enable the MCP server in AI Features before starting a new chat.";
-        let columns_tip = "Share names and types once. Requires a result on an agent-visible connection with schema access.";
+        let available = workspace.chat_tools_available();
+        let enabled = self.mcp && available;
+        let locked = !self.turns.is_empty() || self.busy || self.error.is_some();
+        let scope = if enabled {
+            if workspace.agent_reachable_profiles().next().is_some() {
+                format!("{} can use all shared connections.", self.adapter.label())
+            } else {
+                "No connections shared".into()
+            }
+        } else {
+            "DBDelve tools off".into()
+        };
+        let tools_tip = if !available {
+            "Set up database access in Settings → AI Features.".to_owned()
+        } else if enabled {
+            let action = if locked {
+                "Start a new chat to turn off database tools."
+            } else {
+                "Turn off database tools for this chat."
+            };
+            format!("{action} {}", workspace.settings.agent_policy.summary())
+        } else if locked {
+            "Start a new chat to use shared connections.".to_owned()
+        } else {
+            format!(
+                "Use shared connections in this chat. {}",
+                workspace.settings.agent_policy.summary()
+            )
+        };
+        let columns_tip = if attached {
+            "Detach columns"
+        } else {
+            "Attach columns for one message. Shares names and types from an agent-visible result with schema access."
+        };
         let options = div()
             .flex()
             .items_center()
-            .flex_wrap()
             .gap(px(layout::SPACE_XS))
             .child(
-                choice_button("chat-mcp", "DBDelve MCP", self.mcp, t, cx)
+                icon_button("chat-mcp", icon::DATABASE, Tone::Quiet, Control::Compact, t)
                     .debug_selector(|| "chat-mcp".into())
-                    .disabled(!self.turns.is_empty() || (!self.mcp && !mcp_available))
-                    .tooltip(mcp_tip)
+                    .accessibility_label("Use shared connections")
+                    .selected(enabled)
+                    .toggled(enabled)
+                    .disabled(locked || !available)
+                    .tooltip(tools_tip)
                     .on_click(cx.listener(|w, _, _, cx| {
-                        if let Some(chat) = &mut w.chat
+                        if w.chat_tools_available()
+                            && let Some(chat) = &mut w.chat
                             && chat.turns.is_empty()
+                            && !chat.busy
+                            && chat.error.is_none()
                         {
                             chat.mcp = !chat.mcp;
+                            chat.mcp_session = None;
                             cx.notify();
                         }
                     })),
             )
             .child(
-                choice_button("chat-columns", columns_label, attached, t, cx)
-                    .debug_selector(|| "chat-columns".into())
-                    .disabled(!attached && grid.is_none())
-                    .tooltip(columns_tip)
-                    .on_click(cx.listener(|w, _, _, cx| {
-                        let revision = w.shared_grid(cx).map(ResultGrid::fetched_revision);
-                        if let Some(chat) = &mut w.chat {
-                            chat.attachment = if chat.attachment.is_some() {
-                                None
-                            } else {
-                                revision
-                            };
-                            cx.notify();
+                icon_button(
+                    "chat-columns",
+                    icon::TABLE,
+                    Tone::Quiet,
+                    Control::Compact,
+                    t,
+                )
+                .debug_selector(|| "chat-columns".into())
+                .accessibility_label(columns_label.clone())
+                .selected(attached)
+                .toggled(attached)
+                .disabled(!attached && grid.is_none())
+                .tooltip(columns_tip)
+                .on_click(cx.listener(|w, _, _, cx| {
+                    let revision = w.shared_grid(cx).map(ResultGrid::fetched_revision);
+                    if let Some(chat) = &mut w.chat {
+                        chat.attachment = if chat.attachment.is_some() {
+                            None
+                        } else {
+                            revision
+                        };
+                        cx.notify();
+                    }
+                })),
+            )
+            .child(
+                div()
+                    .debug_selector(move || {
+                        if enabled {
+                            "chat-tools-on".into()
+                        } else {
+                            "chat-tools-off".into()
                         }
-                    })),
+                    })
+                    .flex_1()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .text_size(px(layout::chrome(layout::TEXT_SM)))
+                    .text_color(t.text_muted)
+                    .child(scope)
+                    .when(attached && !stale, |d| {
+                        d.child(div().text_color(t.accent).child(columns_label))
+                    }),
             );
         div()
             .p(px(layout::SPACE_MD))

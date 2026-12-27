@@ -1,6 +1,6 @@
 # Third-Party Licenses
 
-DBDelve redistributes the following third-party font families, embedded within the binary through the `guic-gpui-assets` crate and registered at startup, and the theme files below.
+DBDelve redistributes the fonts, theme files and agent icons below. The `guic-gpui-assets` crate embeds the fonts in the binary, and DBDelve registers them at startup.
 
 ## IBM Plex Sans
 
@@ -43,6 +43,15 @@ Zed's Ayu, Gruvbox and One theme files, from [`assets/themes`](https://github.co
 - **License:** MIT
 - **Upstream:** https://github.com/atom/atom/tree/master/packages/one-dark-ui
 - **Full License Text:** [licenses/MIT-one.txt](licenses/MIT-one.txt)
+
+## Lobe Icons
+
+DBDelve bundles the Codex, Claude, OpenCode, Antigravity and Cursor SVGs from [@lobehub/icons-static-svg 1.107.0](https://www.npmjs.com/package/@lobehub/icons-static-svg/v/1.107.0) to identify the corresponding tools. The marks belong to their respective owners.
+
+- **Copyright:** Copyright (c) 2023 LobeHub
+- **License:** MIT
+- **Upstream:** https://github.com/lobehub/lobe-icons/tree/979a584b5e04a0354532c3ec296092ce57d9a9c9
+- **Full License Text:** [licenses/MIT-lobe-icons.txt](licenses/MIT-lobe-icons.txt)
 
 ## unixODBC
 

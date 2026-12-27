@@ -54890,25 +54890,34 @@ fn chat_picker_fits_a_narrow_panel_and_switching_keeps_only_the_draft(cx: &mut T
         assert!(trigger.left() >= panel.left() && trigger.right() <= panel.right());
         // GPUI's debug_bounds takes a static selector. Keep the picker test
         // in sync with the catalog as the adapter list changes.
-        let options: Vec<(&'static str, &'static str)> = Adapter::ALL
+        let options: Vec<(&'static str, &'static str, &'static str)> = Adapter::ALL
             .iter()
             .enumerate()
             .map(|(i, adapter)| {
                 let row: &'static str = format!("chat-option-{i}").leak();
                 let current: &'static str = format!("chat-current-{}", adapter.label()).leak();
-                (row, current)
+                let mark: &'static str = format!("chat-option-mark-{i}").leak();
+                (row, current, mark)
             })
             .collect();
         click_selector(cx, "chat-adapter");
         press(cx, "escape");
         assert!(!menu_is_up(cx));
-        for (i, &(row, selected)) in options.iter().enumerate() {
+        for (i, &(row, selected, _)) in options.iter().enumerate() {
             click_selector(cx, "chat-adapter");
-            for &(option, _) in &options {
-                assert!(cx.debug_bounds(option).is_some(), "{option}");
+            for &(option, _, mark) in &options {
+                let bounds = cx.debug_bounds(option).unwrap();
+                let logo = cx.debug_bounds(mark).unwrap();
+                assert!(logo.size.width > gpui::px(0.) && logo.size.width == logo.size.height);
+                assert_eq!(logo.intersect(&bounds), logo, "{mark} clipped in {option}");
             }
             click_selector(cx, row);
-            assert!(cx.debug_bounds(selected).is_some(), "{selected}");
+            let logo = cx.debug_bounds("chat-provider-mark").unwrap();
+            assert_eq!(logo.intersect(&trigger), logo);
+            assert!(
+                logo.right() <= cx.debug_bounds(selected).unwrap().left(),
+                "{selected}"
+            );
             click_selector(cx, "copy-agent-command");
             assert_eq!(
                 cx.read_from_clipboard().unwrap().text().unwrap(),
@@ -54926,9 +54935,11 @@ fn chat_picker_fits_a_narrow_panel_and_switching_keeps_only_the_draft(cx: &mut T
         click_selector(cx, "send-chat");
         assert_eq!(sent.try_recv().unwrap(), "Draft question");
         assert!(cx.debug_bounds("chat-adapter").is_none());
+        assert!(cx.debug_bounds("chat-provider-mark").is_some());
         adapter.try_send(Event::Done(true)).unwrap();
         settle(cx);
         assert!(cx.debug_bounds("chat-adapter").is_none());
+        assert!(cx.debug_bounds("chat-provider-mark").is_some());
         click_selector(cx, "reset-chat");
         assert!(adapter.is_closed());
         click_selector(cx, "chat-adapter");
@@ -55298,7 +55309,7 @@ fn exercise_mcp_board(cx: &mut TestAppContext, multi: bool) {
             w.profile().unwrap().session.offers_result_views(cx)
         }));
         click_selector(cx, "agent-chat");
-        click_selector(cx, "chat-mcp");
+        assert!(cx.debug_bounds("chat-tools-on").is_some());
         let (prompts, mut sent) = mpsc::channel(1);
         let (adapter, events) = mpsc::channel(4);
         workspace.update(cx, |w, cx| {
@@ -55532,6 +55543,101 @@ fn board_range_tracks_labels_and_resets_without_rerunning_sql(cx: &mut TestAppCo
         assert_eq!(rows(cx), 10);
         click_selector(cx, "board-close");
         assert_eq!(history_sql(&workspace, cx), history);
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn database_tools_stay_scoped_to_the_selected_chat_and_provider(cx: &mut TestAppContext) {
+    use super::acp::{Connection, Event};
+    use tokio::sync::mpsc;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_connections(
+            cx,
+            BIRDS,
+            "ai_features = true",
+            &sqlite_profile("birds", "Birds", "agent_visible = true"),
+        );
+        cx.executor().allow_parking();
+        front_saved_sqlite(&workspace, cx);
+        resize_to(&workspace, cx, 1450., false);
+        let connect = |cx: &mut VisualTestContext| {
+            let (prompts, sent) = mpsc::channel(4);
+            let (peer, events) = mpsc::channel(4);
+            workspace.update(cx, |w, cx| {
+                w.chat
+                    .as_mut()
+                    .unwrap()
+                    .listen(Connection { prompts, events }, cx)
+            });
+            (peer, sent)
+        };
+        let send = |cx: &mut VisualTestContext, text: &str| {
+            click_selector(cx, "agent-chat-input");
+            cx.simulate_input(text);
+            click_selector(cx, "send-chat");
+        };
+        let session = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |w, _| w.chat_read_session().map(str::to_owned))
+        };
+        click_selector(cx, "agent-chat");
+        assert!(cx.debug_bounds("chat-tools-off").is_some());
+        let (plain, mut sent) = connect(cx);
+        send(cx, "Explain GROUP BY");
+        assert_eq!(sent.try_recv().unwrap(), "Explain GROUP BY");
+        assert_eq!(agent_mark_state(&workspace, cx), None);
+        plain.try_send(Event::Done(true)).unwrap();
+        settle(cx);
+
+        // Existing sessions never gain tools, even after the user starts
+        // serving agents and the current profile is already shared.
+        workspace.update(cx, |w, cx| w.turn_on_agent_access(cx));
+        settle(cx);
+        assert!(agent_mark_state(&workspace, cx).is_some());
+        assert!(cx.debug_bounds("chat-tools-off").is_some());
+        send(cx, "Show an example");
+        assert_eq!(sent.try_recv().unwrap(), "Show an example");
+        assert!(session(cx).is_none());
+        plain.try_send(Event::Done(true)).unwrap();
+        settle(cx);
+        click_selector(cx, "reset-chat");
+
+        click_selector(cx, "chat-mcp");
+        assert!(cx.debug_bounds("chat-tools-on").is_some());
+        click_selector(cx, "chat-mcp");
+        click_selector(cx, "chat-adapter");
+        click_selector(cx, "chat-option-1");
+        assert!(cx.debug_bounds("chat-tools-off").is_some());
+        let (peer, mut sent) = connect(cx);
+        send(cx, "Keep it plain");
+        assert_eq!(sent.try_recv().unwrap(), "Keep it plain");
+        assert!(session(cx).is_none());
+        peer.try_send(Event::Failed("Disconnected")).unwrap();
+        settle(cx);
+        click_selector(cx, "restore-chat");
+        assert!(cx.debug_bounds("chat-tools-off").is_some());
+        assert!(agent_mark_state(&workspace, cx).is_some());
+
+        click_selector(cx, "chat-mcp");
+        let (peer, mut sent) = connect(cx);
+        click_selector(cx, "send-chat");
+        assert!(sent.try_recv().unwrap().starts_with("Keep it plain"));
+        let key = session(cx).unwrap();
+        peer.try_send(Event::Done(true)).unwrap();
+        settle(cx);
+        click_selector(cx, "reset-chat");
+        click_selector(cx, "chat-adapter");
+        click_selector(cx, "chat-option-0");
+        let (_peer, mut sent) = connect(cx);
+        send(cx, "Show sales");
+        assert!(sent.try_recv().unwrap().contains("execute_sql"));
+        assert_ne!(session(cx).unwrap(), key);
+        workspace.update(cx, |w, cx| w.disconnect_agents(cx));
+        settle(cx);
+        assert!(session(cx).is_none());
+        assert!(cx.debug_bounds("agent-panel").is_none());
         quit(workspace, cx);
     });
 }
