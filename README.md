@@ -1,5 +1,17 @@
 # DBDelve desktop demos
 
+## Agent panel
+
+**[Watch the 31-second portrait walkthrough](https://raw.githubusercontent.com/ShayanAbbas1/dbdelve/codex/dashboard-demos/panel.mp4)**
+
+[All five providers](providers.png) · [Dark](panel-dark.png) · [Tokyo Night Glass](panel-glass.png) · [Light Glass](panel-light.png) · [Design decisions](decisions.md)
+
+| Codex with shared connections | Claude Code | Plain chat with DBDelve tools off |
+| --- | --- | --- |
+| ![Glass](panel-glass.png) | ![Dark](panel-dark.png) | ![Light](panel-light.png) |
+
+The installed Codex adapter used scripted local responses with real MCP calls and synthetic SQLite tables. Other walkthroughs below show earlier versions of the panel.
+
 **[Watch the 30-second portrait demo on a phone](https://raw.githubusercontent.com/ShayanAbbas1/dbdelve/codex/dashboard-demos/phone.mp4)**
 
 A cropped view of the real Codex session with a scripted local model. Europe is the middle heatmap row.

@@ -53,7 +53,7 @@
 | Keep Codex first, followed by Claude Code and the three new agents | Preserve the existing default and order. | Alphabetical ordering, auto-detection, remembering the last agent across workspaces |
 | Keep a conversation with one harness until New chat | Switching during a conversation risks sharing history with another provider. | Replay the thread automatically, maintain five concurrent sessions |
 | Preserve the unsent draft when changing agents | The user can compare agents without retyping. No draft is sent by selecting a provider. | Clear the draft or save a separate draft per provider |
-| Clear attachments and the MCP choice on a switch | Each provider gets a fresh sharing decision. | Carry over the previous provider’s context |
+| Clear attachments and session credentials on a switch | The draft stays local, and the user’s database tools choice survives. | Reset access preferences or transfer the previous session |
 | Use installed CLIs with fixed arguments | The displayed command matches the launched process. Credentials stay under each harness’s control. | Generic shell command, auto-installation or an embedded login |
 | Use agy and cursor-agent | These names identify the intended CLI. | Launch the Antigravity desktop application or try a generic executable named agent |
 | Interpret the ACP authentication error by code | A provider can change or translate its message. | Match one exact English error string |
@@ -69,7 +69,7 @@ The first pass established the five agent commands and the second pass looked at
 | CLI visibility | Display the exact command alongside each agent so users can identify what to install. | Brand logos alone or a command hidden in a tooltip |
 | Conversation ownership | Keep each conversation with one agent until a new chat starts. | Forward history to another service or keep five sessions open |
 | Drafts | Keep unsent text when switching, so people can change their mind without retyping. | Drop the draft or keep separate drafts for each harness |
-| Data access | Clear attachment and MCP choices on provider change. Each new provider gets a separate sharing decision. | Reuse settings from the last provider |
+| Data access | Respect existing shared connections and show who can use them before sending. Keep a per-chat opt-out. | Require a second MCP setup in every new conversation |
 | Launching | Invoke a locally installed CLI directly with fixed arguments. Authentication stays with its provider. | Shell strings, automatic installs or in-app credentials |
 | Executable names | Pick agy and cursor-agent to avoid invoking a desktop application or unrelated program called agent. | Fall back to a generic executable |
 | Authentication | Interpret ACP’s authentication code independently of the wording of a provider’s error. | Match English messages verbatim |
@@ -79,8 +79,8 @@ The first pass established the five agent commands and the second pass looked at
 | Waiting | Limit silent transport stalls and preserve time for the user to read a permission prompt. | A single deadline for the entire conversation or waiting forever |
 | Streaming | Apply queued events together so rapid output costs fewer workspace updates. | Update on every token or hold the reply until the whole turn finishes |
 | Glass readability | Give the conversation an opaque theme surface. This keeps background window text from showing through instructions. | Depend on the OS blur effect, or turn off glass for the whole workspace |
-| Setup | Show the launch command with a copy control on both the introduction and the error screen. | Hide the command in documentation or launch installers from chat |
-| First prompt | Offer an editable example based on attached columns or the MCP setting. Inserting it requires an empty composer and never sends it. | Static sample text, automatic submission or replacing the draft |
+| Setup | Show the launch command and copy control in Agent setup and privacy and on the error screen. | Hide the command in documentation or launch installers from chat |
+| First prompt | Offer three editable starters based on available tools and attachments. Choosing a starter requires an empty composer and never sends the draft. | Static sample text, automatic submission or replacing the draft |
 | History | Mount at most 12 turns with paging arrows and a range. Older replies remain available in the current conversation. | Rebuild every message per frame, silently evict history or implement variable-height virtualization immediately |
 | Following output | Follow output near the bottom of the conversation. Preserve the reader’s place when they scroll up. | Force scrolling on every chunk or disable automatic following entirely |
 | Hidden approvals | Highlight the toolbar icon while a request waits for the user. | Force the panel open, animate the button or allow the request to be missed |
@@ -99,3 +99,23 @@ The first pass established the five agent commands and the second pass looked at
 | Opt into a 250 ms KPI transition | GPUI retargets changes and respects reduced motion. The script runs once to describe the board. | Always animate, expose a frame callback in Luau, or use a longer entrance effect |
 | Keep demonstrations outside application history on a media branch | Direct MP4 links and portrait framing work on a phone. | Desktop-only captures, release bundles, or ZIP archives |
 | Stack changes by dependency | Review foundations, analysis and linked datasets separately. SQLite plan advice can land independently. | One large PR or duplicating dependencies across parallel PRs |
+
+# Provider picker and database access
+
+| Decision | Why | Alternatives considered |
+|---|---|---|
+| Pair each provider’s mark with its name | A distinctive shape helps frequent users scan the list. Text keeps unfamiliar providers identifiable. | Text alone or an unlabeled strip of logos |
+| Tint the marks with the theme and bundle them locally | The picker works offline and stays legible on dark, light and glass backgrounds. | Full-color badges or fetching logos at runtime |
+| Use the existing agent access setting when starting a conversation | People who already shared connections can ask a database question immediately. The panel never enables server access. | Make users enable MCP again in every chat or enable access globally from the picker |
+| Keep an opt-out before sending | Some shared connections allow automatic reads. Users can still ask for plain chat, and external harnesses keep their own independent tools. | Remove all controls or add an extra confirmation before every conversation |
+| Identify the provider and scope of access in plain language | Someone choosing an agent should know what it can reach without knowing the protocol name. | A permanent MCP label or explaining scope only in a tooltip |
+
+# Conversation design
+
+| Decision | Why | Alternatives considered |
+|---|---|---|
+| Use the active provider as the panel heading | One row identifies the agent and leaves more room for the conversation. | A separate Agent title above a full-width selector |
+| Put adapter setup behind the info button | The command is useful during setup and recovery. It does not need a permanent card above every draft. | Always show installation details or send users to external documentation |
+| Offer three editable starting points | The first actions reflect whether the user can query data or attach a result. Choosing one only fills an empty draft. | A static sample, a blank panel, or sending on click |
+| Keep sharing controls and send in one input area | The person writing a prompt can see access scope next to the action that sends it. | A second toolbar above the editor |
+| Visually separate questions, replies, tool calls and approval prompts | Spacing and code typography make statements easier to check before approving them. | Uniform text blocks or hiding the SQL behind another click |
