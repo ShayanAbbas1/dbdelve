@@ -500,6 +500,9 @@ DBDelve has no shared throttled clock for repeating animations.
   or `animate = true` in Luau, changing a filter can start a GPUI
   transition of up to 250 ms. A drag retargets from the visible value.
   Numeric KPIs keep their key across redraws and counts stay integral.
+  Ratio cards divide paired sums for the current selection, category or
+  heatmap cell before rendering. An undefined ratio removes a ranking
+  entry or leaves a dash on a KPI or heatmap. A dash has no click target.
   Ranking bars interpolate widths only when the same categories keep
   their positions, signs and baseline. Compare original cell values for
   groups and source rows for ungrouped data. Changes to order, labels,

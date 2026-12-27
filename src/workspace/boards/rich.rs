@@ -12,6 +12,20 @@ const RANKS: usize = 6;
 const COLUMNS: usize = 12;
 const ROWS: usize = 8;
 
+// Count only groups that occurred in the data. A sparse heatmap can
+// contain many unobserved combinations, which are not failed calculations.
+fn note_undefined(caption: &mut String, totals: &[Measure], card: &Card) {
+    if card.aggregate == Aggregate::Ratio {
+        let missing = totals
+            .iter()
+            .filter(|total| total.populated && total.result(card).is_none())
+            .count();
+        if missing > 0 {
+            caption.insert_str(0, &format!("{missing} undefined · "));
+        }
+    }
+}
+
 pub(super) struct Ranking {
     entries: Vec<(Category, f64, String)>,
     zero: f32,
@@ -27,11 +41,12 @@ impl Ranking {
         card: &Card,
         caption: &mut String,
     ) -> Self {
+        note_undefined(caption, &totals, card);
         let mut entries: Vec<_> = groups
             .into_iter()
             .zip(totals)
             .filter_map(|(group, total)| {
-                let value = total.result(card.aggregate).filter(|v| v.is_finite())?;
+                let value = total.result(card).filter(|v| v.is_finite())?;
                 Some((group, value))
             })
             .collect();
@@ -266,12 +281,12 @@ pub(super) fn heatmap(data: &db::QueryResult, card: &Card, rows: &[usize]) -> Vi
         if i >= x.len() || j >= groups.len() {
             continue;
         }
-        if let Some(value) = amount(data, row, card) {
-            totals[j * x.len() + i].push(card.aggregate, value);
-        } else {
+        if !totals[j * x.len() + i].push(data, row, card) {
             skipped += 1;
         }
     }
+    let mut caption = caption(data, card, skipped);
+    note_undefined(&mut caption, &totals, card);
     let mut peak = 0_f64;
     let cells = totals
         .into_iter()
@@ -280,12 +295,11 @@ pub(super) fn heatmap(data: &db::QueryResult, card: &Card, rows: &[usize]) -> Vi
             if total.count == 0 {
                 return None;
             }
-            let value = total.result(card.aggregate).filter(|v| v.is_finite())?;
+            let value = total.result(card).filter(|v| v.is_finite())?;
             peak = peak.max(value.abs());
             Some((value, card.format.display(value)))
         })
         .collect();
-    let mut caption = caption(data, card, skipped);
     caption.push_str(&format!(
         " · {} across {}",
         short(&data.columns[group].name),
@@ -421,6 +435,67 @@ mod tests {
     }
 
     #[test]
+    fn grouped_ratios_use_complete_pairs_and_exclude_only_undefined_groups() {
+        let mut canvas = Canvas::new(Board {
+            extra: vec![],
+            name: "Rates".into(),
+            source: r#"{"title":"Rates","animate":true,"cards":[
+                {"kind":"ranking","title":"Rank","x":1,"y":2,"denominator":3,"aggregate":"ratio","format":"percent"},
+                {"kind":"heatmap","title":"Grid","x":0,"group":1,"y":2,"denominator":3,"aggregate":"ratio","format":"percent"}
+            ]}"#.into(),
+            data: Arc::new(db::result(&["month","market","won","attempted"], &[
+                &[Some("Jan"),Some("A"),Some("1"),Some("1")],
+                &[Some("Jan"),Some("A"),Some("1"),Some("9")],
+                &[Some("Jan"),Some("A"),None,Some("100")],
+                &[Some("Feb"),Some("B"),Some("3"),Some("1")],
+                &[Some("Feb"),Some("B"),Some("1"),Some("-1")],
+                &[Some("Jan"),Some("C"),Some("0"),Some("5")],
+                &[Some("Feb"),Some("D"),Some("NaN"),Some("2")],
+                &[Some("Jan"),Some("E"),Some("-1"),Some("2")],
+                &[Some("Jan"),Some("A"),Some("100"),Some("inf")],
+            ])), refresh:None,
+        }).unwrap();
+        for view in &canvas.views {
+            assert!(view.caption.starts_with("2 undefined"));
+            assert!(view.caption.contains("3 skipped"));
+        }
+        let Content::Ranking(ranking) = &canvas.views[0].content else {
+            panic!()
+        };
+        assert!(ranking.motion.is_some());
+        assert_eq!(
+            ranking
+                .entries
+                .iter()
+                .map(|(g, _, label)| (g.label.as_str(), label.as_str()))
+                .collect::<Vec<_>>(),
+            [("A", "20%"), ("C", "0%"), ("E", "-50%")]
+        );
+        let negative = ranking.entries[2].0.key;
+        let Content::Heatmap(matrix) = &canvas.views[1].content else {
+            panic!()
+        };
+        assert_eq!(
+            matrix.cells,
+            [
+                Some((0.2, "20%".into())),
+                None,
+                None,
+                None,
+                Some((0., "0%".into())),
+                None,
+                None,
+                None,
+                Some((-0.5, "-50%".into())),
+                None,
+            ]
+        );
+        canvas.select(Some(negative));
+        assert_eq!(canvas.sets[0].rows, [7]);
+        assert!(!canvas.views[0].caption.contains("undefined"));
+    }
+
+    #[test]
     fn heatmap_distinguishes_absence_from_zero_and_filters_both_dimensions() {
         let mut canvas = sample(&[
             &[Some("Jan"), None, Some("-5")],
@@ -480,7 +555,11 @@ mod tests {
         for magnitude in [f64::MAX, f64::MIN_POSITIVE, 0.] {
             let data = db::result(&["category"], &[&[Some("A")], &[Some("B")]]);
             let groups = categories(&data, &[0, 1], 0, 0, true).0;
-            let totals = [magnitude, -magnitude].map(|value| Measure { value, count: 1 });
+            let totals = [magnitude, -magnitude].map(|value| Measure {
+                value,
+                count: 1,
+                ..Default::default()
+            });
             let rank = Ranking::new(groups, totals.into(), card, &mut String::new());
             let expected = if magnitude == 0. { 0. } else { 0.5 };
             assert_eq!(rank.zero, expected);
@@ -508,7 +587,11 @@ mod tests {
             let groups = categories(&data, rows, 0, 0, false).0;
             let totals = values
                 .iter()
-                .map(|&value| Measure { value, count: 1 })
+                .map(|&value| Measure {
+                    value,
+                    count: 1,
+                    ..Default::default()
+                })
                 .collect();
             Ranking::new(groups, totals, card, &mut String::new())
         };

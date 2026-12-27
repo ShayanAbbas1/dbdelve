@@ -55565,6 +55565,52 @@ fn a_wide_board_table_pages_through_every_column(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn grouped_ratios_rank_weighted_totals_and_filter_local_rows(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        run_in_front(
+            &workspace,
+            cx,
+            "SELECT 'Jan' AS month, 'West' AS region, 9 AS amount, 1 AS items
+             UNION ALL SELECT 'Jan','West',1,9 UNION ALL SELECT 'Feb','West',10,10
+             UNION ALL SELECT 'Jan','East',2,1 UNION ALL SELECT 'Feb','North',3,0",
+        );
+        resize_to(&workspace, cx, 1350., false);
+        let history = history_sql(&workspace, cx);
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_board(
+                r#"return dashboard { title="Refund per item", cards={
+                    ranking {title="Regions", x=1, y=2, denominator=3, aggregate="ratio"},
+                    heatmap {title="Months", x=0, group=1, y=2, denominator=3, aggregate="ratio"}
+                } }"#
+                    .into(),
+                window,
+                cx,
+            )
+        });
+        settle(cx);
+        let rows = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |w, _| w.board.as_ref().unwrap().visible_rows())
+        };
+        assert_eq!(rows(cx), 5);
+        // North has no defined rate and cannot be clicked.
+        assert!(cx.debug_bounds("board-rank-0-2").is_none());
+        assert!(cx.debug_bounds("board-heat-1-2-1").is_none());
+        // West ranks second at 20/20, behind East at 2/1. Averaging
+        // individual rates would put West first.
+        click_selector(cx, "board-rank-0-1");
+        assert_eq!(rows(cx), 3);
+        assert!(cx.debug_bounds("board-heat-1-1-0").is_none());
+        click_selector(cx, "board-heat-1-0-0");
+        assert_eq!(rows(cx), 2);
+        click_selector(cx, "board-clear");
+        assert_eq!(rows(cx), 5);
+        assert_eq!(history_sql(&workspace, cx), history);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn ranking_widths_interpolate_only_while_the_same_categories_hold_rank(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite(cx);

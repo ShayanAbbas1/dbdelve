@@ -179,19 +179,21 @@ impl Card {
         {
             return Err("Column index outside this result. The first column is 0.");
         }
+        let measure = matches!(self.kind, Kind::Kpi | Kind::Ranking | Kind::Heatmap);
         if self.aggregate == Aggregate::Ratio {
-            if self.kind != Kind::Kpi || self.y.is_none() || self.denominator.is_none() {
-                return Err("A ratio needs a KPI with y and denominator columns.");
+            if !measure {
+                return Err("Use a ratio on a KPI, ranking or heatmap.");
+            }
+            if self.y.is_none() || self.denominator.is_none() {
+                return Err("A ratio needs y and denominator columns.");
             }
         } else if self.denominator.is_some() {
-            return Err("Only a ratio KPI uses a denominator column.");
+            return Err("Only a ratio uses a denominator column.");
         }
         if self.kind != Kind::Heatmap && self.group.is_some() {
             return Err("Only a heatmap uses a group column.");
         }
-        if !matches!(self.kind, Kind::Kpi | Kind::Ranking | Kind::Heatmap)
-            && self.format != Format::Number
-        {
+        if !measure && self.format != Format::Number {
             return Err("Use a number format on a KPI, ranking or heatmap.");
         }
         match self.kind {
@@ -340,13 +342,16 @@ fn run_luau(source: &str) -> mlua::Result<Json> {
 // Traverse only the three expected levels. A generic recursive conversion
 // would expand aliases or loop on a cyclic table before checking its shape.
 fn object(table: Table, board: bool) -> mlua::Result<Json> {
+    // Bound extraction before serde checks the field names. Card constructors
+    // also add kind, so a fully specified ratio heatmap has ten fields.
+    let max_fields = if board { 5 } else { 10 };
     let mut map = Map::new();
     for pair in table.pairs::<Value, Value>() {
         let (key, value) = pair?;
         let Value::String(name) = key else {
             return Err(Error::runtime("Expected a named field."));
         };
-        if name.as_bytes().len() > 32 || map.len() >= 8 {
+        if name.as_bytes().len() > 32 || map.len() >= max_fields {
             return Err(Error::runtime("Unexpected field."));
         }
         let key = name.to_str()?.to_string();
@@ -389,17 +394,20 @@ mod tests {
     #[test]
     fn documented_json_and_luau_examples_render_the_same_layout() {
         let guide = include_str!("../../docs/visualizations.md");
-        let example = |fence: &str| {
-            guide
-                .split_once(fence)
-                .unwrap()
-                .1
-                .split_once("```")
-                .unwrap()
-                .0
+        let example = |fence: &str, index| {
+            let block = guide.split(fence).nth(index).unwrap();
+            parse(block.split_once("```").unwrap().0, 4).unwrap()
         };
-        let json = parse(example("```json"), 4).unwrap();
-        let luau = parse(example("```lua"), 4).unwrap();
+        let json = example("```json", 1);
+        let luau = example("```lua", 1);
+        let rates = example("```json", 2);
+        assert_eq!(rates.cards.len(), 3);
+        assert!(
+            rates
+                .cards
+                .iter()
+                .all(|card| card.aggregate == Aggregate::Ratio)
+        );
         assert_eq!(json, luau);
         assert_eq!(json.range, Some(0));
         assert!(json.animate);
@@ -474,12 +482,63 @@ mod tests {
             source.replace("y=1", "y=3"),
             source.replace("y=1", "x=0, y=1"),
             source.replace("ratio", "sum"),
-            source.replace("kpi {", "ranking {x=0,"),
-            source.replace("kpi {", "heatmap {x=0, group=1,"),
+            source.replace("kpi {", "ranking {"),
+            source.replace("kpi {", "heatmap {x=0, group=0,"),
             json.replace("\"range\":0", "\"range\":true"),
             json.replace("\"denominator\":2", "\"denominator\":null"),
         ] {
             assert!(parse(&invalid, 3).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn wide_formatted_ratio_heatmaps_accept_every_card_field_and_no_extras() {
+        let lua = r#"return dashboard {title="Sales", filter=0, range=0, animate=true, cards={
+            heatmap {title="Revenue per order", dataset=1, x=0, group=4, y=1,
+                     denominator=2, aggregate="ratio", format="usd", wide=true}
+        }}"#;
+        let json = r#"{"title":"Sales","filter":0,"range":0,"animate":true,"cards":[
+            {"kind":"heatmap","title":"Revenue per order","dataset":1,"x":0,"group":4,
+             "y":1,"denominator":2,"aggregate":"ratio","format":"usd","wide":true}
+        ]}"#;
+        let widths = [1, 5];
+        let board = parse_multi(lua, &widths).unwrap();
+        assert_eq!(board, parse_multi(json, &widths).unwrap());
+        assert!(board.cards[0].wide);
+        let primary = lua.replace("dataset=1,", "");
+        assert_eq!(parse(&primary, 5).unwrap().cards[0].dataset, 0);
+        for invalid in [
+            lua.replace("wide=true", "wide=true, extra=true"),
+            primary.replace("wide=true", "wide=true, extra=true"),
+            json.replace(r#""wide":true"#, r#""wide":true,"extra":true"#),
+        ] {
+            assert!(parse_multi(&invalid, &[5, 5]).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn grouped_ratios_require_both_operands_in_the_cards_dataset() {
+        let source = r#"return dashboard { title="Refunds", cards={
+            ranking {title="Regions", dataset=1, x=0, y=2, denominator=3, aggregate="ratio"},
+            heatmap {title="Months", x=1, group=0, y=2, denominator=3, aggregate="ratio"}
+        }}"#;
+        let board = parse_multi(source, &[4, 4]).unwrap();
+        let json = serde_json::to_string(&board).unwrap();
+        assert_eq!(parse_multi(&json, &[4, 4]).unwrap(), board);
+        for widths in [[4, 3], [3, 4]] {
+            assert!(parse_multi(&json, &widths).is_err());
+        }
+        for invalid in [
+            source.replace("ranking", "bar"),
+            source.replace("ranking", "line"),
+            source.replace("ranking", "area"),
+            source.replace("ranking", "data_table"),
+            source.replace("x=1, group=0,", "x=1,"),
+            source.replace("x=0, y=2,", "x=0,"),
+            source.replace("group=0, y=2, denominator=3,", "group=0, y=2,"),
+            source.replace("ratio", "avg"),
+        ] {
+            assert!(parse_multi(&invalid, &[4, 4]).is_err(), "{invalid}");
         }
     }
 

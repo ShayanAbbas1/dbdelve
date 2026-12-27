@@ -144,7 +144,7 @@ result_id: <id>
 Use zero-based column indexes, trimmed titles of 1-100 characters, 1-12 cards and optional wide boolean per card. No SQL or row values in the layout.
 Optional board boolean animate animates KPI values and ranking bar widths when filtering. Optional board fields filter and range select columns. For timelines set range to a date or period column in chronological result order. The endpoints are inclusive.
 Chart kinds bar, line, area, ranking require x. A heatmap requires distinct x and group indexes and an aggregate. A table has no x, y or aggregation. Use numeric y with sum, avg, min, max or none (raw chart), or omit y for count.
-A kpi has no x and requires aggregation. For rates or averages per unit, use a ratio KPI with aggregate "ratio", y for the numerator column and denominator for the divisor column. This divides filtered sums. Only kpi, ranking and heatmap support optional format number, usd, eur, gbp, percent (0.42 means 42%) or compact.
+A kpi has no x and requires aggregation. For rates or averages per unit on kpi, ranking or heatmap, use aggregate "ratio" with y and denominator column indexes. This divides filtered sums per KPI, ranked category or heatmap cell. Omit denominator for other aggregates. Only kpi, ranking and heatmap support optional format number, usd, eur, gbp, percent (0.42 means 42%) or compact.
 If explicitly asked for Luau, replace just the JSON with return dashboard { title = "Overview", cards = { data_table { title = "Rows" } } } using constructors kpi, bar, line, area, ranking, heatmap or data_table and no libraries."#);
 }
 

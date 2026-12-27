@@ -197,29 +197,102 @@ fn categories(
     (choices, slots)
 }
 
+// Ratio cards never pass their inputs to the f32 plot renderer. Keep the
+// full finite f64 range and reject decimal underflow instead of counting a
+// nonzero operand as zero.
+fn operand(text: Option<&str>) -> Option<f64> {
+    let text = text.filter(|v| v.len() <= 128)?.trim();
+    let value = text.parse::<f64>().ok()?;
+    if !value.is_finite()
+        || (value == 0.
+            && text
+                .split(['e', 'E'])
+                .next()?
+                .bytes()
+                .any(|b| matches!(b, b'1'..=b'9')))
+    {
+        return None;
+    }
+    Some(value)
+}
+
+// Preserve small contributions when large positive and negative amounts
+// cancel (Neumaier summation). An overflowing sum remains undefined.
+fn add_compensated(value: &mut f64, correction: &mut f64, term: f64) {
+    let sum = *value + term;
+    *correction += if value.abs() >= term.abs() {
+        (*value - sum) + term
+    } else {
+        (term - sum) + *value
+    };
+    *value = sum;
+}
+
 #[derive(Clone, Default)]
 struct Measure {
     value: f64,
+    denominator: f64,
+    corrections: [f64; 2],
     count: usize,
+    populated: bool,
 }
+
 impl Measure {
-    fn push(&mut self, aggregate: Aggregate, value: f64) {
-        self.value = match aggregate {
-            Aggregate::Min if self.count > 0 => self.value.min(value),
-            Aggregate::Max if self.count > 0 => self.value.max(value),
-            _ => self.value + value,
-        };
+    fn push(&mut self, data: &db::QueryResult, row: usize, card: &Card) -> bool {
+        self.populated = true;
+        let cell = |column| data.rows[row].get(column);
+        if card.aggregate == Aggregate::Ratio {
+            // Both sums must describe the same set of rows.
+            let (Some(top), Some(bottom)) = (
+                operand(card.y.and_then(cell)),
+                operand(card.denominator.and_then(cell)),
+            ) else {
+                return false;
+            };
+            add_compensated(&mut self.value, &mut self.corrections[0], top);
+            add_compensated(&mut self.denominator, &mut self.corrections[1], bottom);
+        } else {
+            let value = if card.aggregate == Aggregate::Count {
+                1.
+            } else if let Some(value) = number(card.y.and_then(cell)) {
+                value
+            } else {
+                return false;
+            };
+            self.value = match card.aggregate {
+                Aggregate::Min if self.count > 0 => self.value.min(value),
+                Aggregate::Max if self.count > 0 => self.value.max(value),
+                _ => self.value + value,
+            };
+        }
         self.count += 1;
+        true
     }
-    fn result(&self, aggregate: Aggregate) -> Option<f64> {
-        if self.count == 0 && aggregate != Aggregate::Count {
+
+    fn denominator(&self) -> f64 {
+        self.denominator + self.corrections[1]
+    }
+
+    fn result(&self, card: &Card) -> Option<f64> {
+        if self.count == 0 && card.aggregate != Aggregate::Count {
             return None;
         }
-        Some(if aggregate == Aggregate::Avg {
-            self.value / self.count as f64
-        } else {
-            self.value
-        })
+        match card.aggregate {
+            Aggregate::Avg => Some(self.value / self.count as f64),
+            Aggregate::Ratio => {
+                let top = self.value + self.corrections[0];
+                let bottom = self.denominator();
+                if bottom == 0. || !bottom.is_finite() || !top.is_finite() {
+                    return None;
+                }
+                let ratio = top / bottom;
+                (ratio.is_finite()
+                    && (ratio != 0. || top == 0.)
+                    && (card.format != visual::Format::Percent || (100. * ratio).is_finite()))
+                .then_some(ratio)
+            }
+            _ => Some(self.value),
+        }
     }
 }
 
@@ -233,14 +306,6 @@ enum Content {
 struct View {
     content: Content,
     caption: String,
-}
-
-fn amount(data: &db::QueryResult, row: usize, card: &Card) -> Option<f64> {
-    if card.aggregate == Aggregate::Count {
-        Some(1.)
-    } else {
-        card.y.and_then(|y| number(data.rows[row].get(y)))
-    }
 }
 
 fn caption(data: &db::QueryResult, card: &Card, skipped: usize) -> String {
@@ -275,47 +340,12 @@ fn kpi(card: &Card, value: Option<f64>) -> Content {
     )
 }
 
-// Only complete numeric pairs contribute. A conversion rate is total
-// conversions divided by total opportunities, not an average of row rates.
-fn ratio(data: &db::QueryResult, card: &Card, rows: &[usize]) -> View {
-    let denominator = card.denominator.expect("validated ratio denominator");
-    let (mut top, mut bottom, mut skipped) = (0., 0., 0);
-    for &row in rows {
-        match (
-            amount(data, row, card),
-            number(data.rows[row].get(denominator)),
-        ) {
-            (Some(n), Some(d)) => {
-                top += n;
-                bottom += d;
-            }
-            _ => skipped += 1,
-        }
-    }
-    let mut caption = caption(data, card, skipped);
-    let value = if bottom == 0. {
-        if rows.len() != skipped {
-            caption.push_str(" · Zero denominator");
-        }
-        None
-    } else {
-        Some(top / bottom).filter(|v| v.is_finite())
-    };
-    View {
-        content: kpi(card, value),
-        caption,
-    }
-}
-
 fn project(data: &db::QueryResult, card: &Card, rows: &[usize]) -> View {
     if card.kind == Kind::Table {
         return View {
             content: Content::Table,
             caption: String::new(),
         };
-    }
-    if card.aggregate == Aggregate::Ratio {
-        return ratio(data, card, rows);
     }
     if card.kind == Kind::Heatmap {
         return rich::heatmap(data, card, rows);
@@ -328,15 +358,17 @@ fn project(data: &db::QueryResult, card: &Card, rows: &[usize]) -> View {
     let mut totals = vec![Measure::default(); groups.len().max(1)];
     let mut skipped = 0;
     for (i, &row) in rows.iter().enumerate() {
-        if let Some(value) = amount(data, row, card) {
-            totals[slots.get(i).copied().unwrap_or(0)].push(aggregate, value);
-        } else {
+        if !totals[slots.get(i).copied().unwrap_or(0)].push(data, row, card) {
             skipped += 1;
         }
     }
     let mut caption = caption(data, card, skipped);
     let content = if card.kind == Kind::Kpi {
-        kpi(card, totals[0].result(aggregate))
+        let total = &totals[0];
+        if aggregate == Aggregate::Ratio && total.count != 0 && total.denominator() == 0. {
+            caption.push_str(" · Zero denominator");
+        }
+        kpi(card, total.result(card))
     } else if card.kind == Kind::Ranking {
         Content::Ranking(rich::Ranking::new(groups, totals, card, &mut caption))
     } else {
@@ -344,7 +376,7 @@ fn project(data: &db::QueryResult, card: &Card, rows: &[usize]) -> View {
         let mut choices = vec![];
         let mut omitted = 0;
         for (group, total) in groups.into_iter().zip(totals) {
-            if let Some(v) = total.result(aggregate) {
+            if let Some(v) = total.result(card) {
                 if points.len() >= chart::LIMIT || !chart::plottable(v) {
                     omitted += 1;
                     continue;
@@ -1146,7 +1178,7 @@ impl Studio {
             .child(panel(t).w(px(290.)).child(title("Columns")).child(columns).when(canvas.sets.len()>1, |d| d.child("Set dataset on each card. Filters link unique, matching column names across reads."))
                 .child("Use column numbers for x, y, filter and range. A range follows result order. A heatmap needs group. Change the title to save a separate board.")
                 .child("Cards · kpi, bar, line, area, ranking, heatmap, table")
-                .child("Aggregates · sum, avg, count, min, max, none. A ratio KPI divides the sum of y by the sum of denominator.")
+                .child("Aggregates · sum, avg, count, min, max, none. For KPI, ranking and heatmap, ratio divides the sum of y by the sum of denominator using complete pairs.")
                 .child("KPI, ranking and heatmap formats · number, usd, eur, gbp, compact, percent")
                 .child(action("board-example","Copy Luau example",Tone::Quiet,Action::Sample,t,cx))).into_any_element()
     }
@@ -1366,6 +1398,36 @@ mod tests {
         })
         .unwrap()
     }
+    #[test]
+    fn ratios_never_turn_unrepresentable_values_into_measured_zero() {
+        let spec = visual::parse(r#"{"title":"Rates","cards":[{"kind":"kpi","title":"Rate","y":0,"denominator":1,"aggregate":"ratio"}]}"#, 2).unwrap();
+        let rate = |rows: &[&[Option<&str>]]| {
+            let data = db::result(&["won", "attempted"], rows);
+            let view = project(&data, &spec.cards[0], &(0..rows.len()).collect::<Vec<_>>());
+            let Content::Kpi(_, value) = view.content else {
+                panic!()
+            };
+            value
+        };
+        assert_eq!(rate(&[&[Some("1e300"), Some("2e300")]]), Some(0.5));
+        assert_eq!(rate(&[&[Some("1e-300"), Some("1e300")]]), None);
+        assert_eq!(rate(&[&[Some("1e300"), Some("1e-300")]]), None);
+        assert_eq!(rate(&[&[Some("1e-500"), Some("1")]]), None);
+        assert_eq!(rate(&[&[Some("0e-500"), Some("1")]]), Some(0.));
+        assert_eq!(
+            rate(&[&[Some("1"), Some("1e308")], &[Some("1"), Some("1e308")]]),
+            None
+        );
+        assert_eq!(
+            rate(&[
+                &[Some("1e100"), Some("1")],
+                &[Some("3"), Some("1")],
+                &[Some("-1e100"), Some("1")],
+            ]),
+            Some(1.)
+        );
+    }
+
     #[test]
     fn linked_filter_recomputes_every_card_from_the_full_result() {
         let mut canvas = example();

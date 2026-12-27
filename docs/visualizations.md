@@ -55,11 +55,16 @@ a region and a range of months to recalculate the whole board.
   series. Check the caption for skipped values or omitted points.
 - A `kpi` needs an aggregate and has no `x`. On charts and KPIs,
   `"aggregate": "count"` counts rows, including nulls. Omit `y` for counts.
-- A ratio KPI divides the sum of `y` by the sum of `denominator` for the
-  current selection. Both fields are column numbers. DBDelve skips a row
-  if either value is missing or nonnumeric. A zero denominator total or
-  no usable pairs gives a dash. Only ratio KPIs accept `denominator`.
-- A `ranking` takes the same fields as a bar chart. It sorts the measures
+- Use `"aggregate": "ratio"` on a KPI, ranking or heatmap to divide the
+  sum of `y` by the sum of `denominator`. Both fields are column numbers.
+  DBDelve recalculates the sums for the current selection, separately for
+  each ranked category or heatmap cell. Only ratios accept `denominator`.
+  A row contributes to both sums only if both values are usable numbers.
+  If no pairs qualify, the denominator sums to zero or the result is outside
+  the numeric range, the ratio is undefined. KPIs and heatmaps show a dash.
+  Undefined cells cannot be selected and undefined categories drop out
+  of the ranking.
+- A `ranking` supports bar chart measures and ratios. It sorts the measures
   from highest to lowest and shows up to six entries. Click a bar to filter
   the board by that category.
 - A `heatmap` needs two distinct column numbers, `x` across the top and
@@ -82,10 +87,19 @@ a region and a range of months to recalculate the whole board.
 
 If one month has 2 orders from 10 visits and the next has 8 orders from
 90 visits, selecting both months gives 10 orders from 100 visits, or 10%.
-With orders in column 1 and visits in column 2, add this card to `cards`.
+To compare rates by region and month, use a result with month, orders,
+visits and region in that order. Click a region to narrow the KPI and
+heatmap to that region, then click a cell to select one month.
 
 ```json
-{"kind": "kpi", "title": "Conversion", "aggregate": "ratio", "y": 1, "denominator": 2, "format": "percent"}
+{
+  "title": "Conversion",
+  "cards": [
+    {"kind": "kpi", "title": "Overall", "aggregate": "ratio", "y": 1, "denominator": 2, "format": "percent"},
+    {"kind": "ranking", "title": "By region", "x": 3, "aggregate": "ratio", "y": 1, "denominator": 2, "format": "percent"},
+    {"kind": "heatmap", "title": "By month and region", "x": 0, "group": 3, "aggregate": "ratio", "y": 1, "denominator": 2, "format": "percent"}
+  ]
+}
 ```
 
 ## Luau layouts
