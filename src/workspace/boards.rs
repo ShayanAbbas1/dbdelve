@@ -1225,12 +1225,25 @@ impl Workspace {
                 ("board-back", icon::CHEVRON_LEFT, "Previous filters", false),
                 ("board-forward", icon::CHEVRON_RIGHT, "Next filters", true),
             ] {
+                let enabled = !busy && canvas.can_navigate(forward);
+                let ink = if enabled {
+                    t.text.alpha(1.)
+                } else {
+                    t.text_faint.alpha(0.55)
+                };
                 navigation = navigation.child(
-                    icon_button(id, path, Tone::Quiet, Control::Standard, t)
+                    ui::control(id, Tone::Quiet, Control::Standard)
+                        .w(px(Control::Standard.height()))
+                        .p_0()
+                        .child(
+                            icon(path)
+                                .size(px(layout::chrome(layout::ICON_SIZE)))
+                                .text_color(ink),
+                        )
                         .debug_selector(move || id.into())
                         .tooltip(label)
                         .accessibility_label(label)
-                        .disabled(busy || !canvas.can_navigate(forward))
+                        .disabled(!enabled)
                         .on_click(cx.listener(move |w, _, _, cx| w.navigate_board(forward, cx))),
                 );
             }
