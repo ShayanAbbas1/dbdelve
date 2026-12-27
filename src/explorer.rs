@@ -639,10 +639,38 @@ pub fn files(
 /// Each of `files` by its name, and by its folder too where another listed
 /// beside it has the same name.
 pub fn file_labels(files: &[PathBuf]) -> Vec<String> {
-    files
-        .iter()
-        .map(|path| file_label(path, files.iter().map(PathBuf::as_path)))
-        .collect()
+    if let [only] = files {
+        return vec![crate::sql_file::file_name(only)];
+    }
+    let paths = files.iter().map(PathBuf::as_path);
+    paths.clone().map(file_labeler(paths)).collect()
+}
+
+/// Labels for a batch of files, disambiguated against the whole listing.
+/// Build the index only if needed: a strip can show no file tabs even when
+/// other profiles have files open.
+pub(crate) fn file_labeler<'a>(
+    listed: impl Iterator<Item = &'a Path> + 'a,
+) -> impl Fn(&Path) -> String + 'a {
+    let names = std::cell::LazyCell::new(move || {
+        let mut names = HashMap::with_capacity(listed.size_hint().0);
+        for path in listed {
+            // Repeated copies of the same path need no folder. None means
+            // two distinct paths share this display name.
+            let first = names
+                .entry(crate::sql_file::file_name(path))
+                .or_insert(Some(path));
+            if *first != Some(path) {
+                *first = None;
+            }
+        }
+        names
+    });
+    move |path| {
+        let own = crate::sql_file::file_name(path);
+        let shared = names.get(&own).is_some_and(|first| *first != Some(path));
+        qualified_file_label(path, own, shared)
+    }
 }
 
 /// `path` by its name, and by its folder too where another of `listed` has
@@ -651,6 +679,10 @@ pub fn file_label<'a>(path: &Path, mut listed: impl Iterator<Item = &'a Path>) -
     let name = crate::sql_file::file_name;
     let own = name(path);
     let shared = listed.any(|other| other != path && name(other) == own);
+    qualified_file_label(path, own, shared)
+}
+
+fn qualified_file_label(path: &Path, own: String, shared: bool) -> String {
     match path.parent().and_then(Path::file_name) {
         Some(folder) if shared => format!("{own} — {}", folder.to_string_lossy()),
         _ => own,
@@ -2124,6 +2156,17 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].label, "analytics");
         assert_eq!(items[0].children[0].children[0].label, "events");
+    }
+
+    #[test]
+    fn repeated_paths_only_need_folders_when_a_different_path_shares_the_name() {
+        let a = PathBuf::from("work/a/query.sql");
+        let b = PathBuf::from("work/b/query.sql");
+        assert_eq!(file_labels(&[a.clone(), a.clone()]), ["query.sql"; 2]);
+        assert_eq!(
+            file_labels(&[a.clone(), b, a]),
+            ["query.sql — a", "query.sql — b", "query.sql — a"]
+        );
     }
 
     #[test]
