@@ -656,6 +656,9 @@ impl Workspace {
     fn board_select_keys(&mut self, keys: &[Selection], cx: &mut Context<Self>) {
         if let Some(studio) = self.board.as_mut()
             && let Some(canvas) = studio.canvas.as_mut()
+            && studio.page == Page::View
+            && studio.pending.is_none()
+            && (!keys.is_empty() || canvas.has_filters())
             && keys.iter().all(|s| {
                 canvas.sets.get(s.dataset).is_some_and(|set| {
                     s.column < set.data.columns.len() && s.row < set.data.rows.len()
@@ -670,6 +673,8 @@ impl Workspace {
     }
     fn clear_board_column(&mut self, dataset: usize, column: usize, cx: &mut Context<Self>) {
         if let Some(studio) = self.board.as_mut()
+            && studio.page == Page::View
+            && studio.pending.is_none()
             && let Some(canvas) = studio.canvas.as_mut()
         {
             canvas.clear_column(dataset, column);
@@ -868,26 +873,30 @@ fn menu_choices(
 }
 
 impl Canvas {
-    fn filters(&self, t: Theme, cx: &Context<Workspace>) -> gpui::Div {
+    fn has_filters(&self) -> bool {
+        !self.selections.is_empty() || self.range.as_ref().is_some_and(OrderedRange::active)
+    }
+
+    fn filters(&self, busy: bool, t: Theme, cx: &Context<Workspace>) -> gpui::Div {
         let data = &self.board.data;
         let mut row = strip().flex_wrap();
         if let Some(column) = self.spec.filter {
-            row =
-                row.child(line(short(&data.columns[column].name)).font_weight(FontWeight::MEDIUM));
-        }
-        let limited = self.range.as_ref().is_some_and(OrderedRange::active);
-        if self.spec.filter.is_some() || !self.selections.is_empty() {
-            row = row.child(
-                choice_button(
-                    "board-clear",
-                    "All",
-                    self.selections.is_empty() && !limited,
-                    t,
-                    cx,
-                )
-                .debug_selector(|| "board-clear".into())
-                .on_click(cx.listener(|w, _, _, cx| w.board_select(None, cx))),
-            );
+            let all = !self
+                .selections
+                .iter()
+                .any(|&s| self.primary_column(s) == Some(column));
+            row = row
+                .child(line(short(&data.columns[column].name)).font_weight(FontWeight::MEDIUM))
+                .child(
+                    choice_button("board-filter-all", "All", all, t, cx)
+                        .debug_selector(|| "board-filter-all".into())
+                        .disabled(busy)
+                        .on_click(cx.listener(move |w, _, _, cx| {
+                            if !all {
+                                w.clear_board_column(0, column, cx);
+                            }
+                        })),
+                );
         }
         let mut shown = false;
         for (i, category) in self.filters.iter().take(5).enumerate() {
@@ -907,6 +916,7 @@ impl Canvas {
                     cx,
                 )
                 .debug_selector(move || format!("board-filter-{i}"))
+                .disabled(busy)
                 .on_click(cx.listener(move |w, _, _, cx| {
                     if selected {
                         w.clear_board_column(key.dataset, key.column, cx)
@@ -920,9 +930,11 @@ impl Canvas {
             let choices = self.filters.clone();
             let workspace = cx.weak_entity();
             row = row.child(
-                choice_button("more-filter", "More  ▾", false, t, cx).dropdown_menu(
-                    move |menu, _, _| menu_choices(choices.clone(), workspace.clone(), menu),
-                ),
+                choice_button("more-filter", "More  ▾", false, t, cx)
+                    .disabled(busy)
+                    .dropdown_menu(move |menu, _, _| {
+                        menu_choices(choices.clone(), workspace.clone(), menu)
+                    }),
             );
         }
         for &s in &self.selections {
@@ -951,6 +963,7 @@ impl Canvas {
                     cx,
                 )
                 .debug_selector(move || selector.clone())
+                .disabled(busy)
                 .on_click(
                     cx.listener(move |w, _, _, cx| w.clear_board_column(s.dataset, s.column, cx)),
                 ),
@@ -1226,33 +1239,45 @@ impl Workspace {
             let canvas = current?;
             let linked = canvas.board.refresh.is_some();
             let busy = studio.pending.is_some();
-            let mut navigation = strip().gap(px(2.)).flex_none();
-            for (id, path, label, forward) in [
-                ("board-back", icon::CHEVRON_LEFT, "Previous filters", false),
-                ("board-forward", icon::CHEVRON_RIGHT, "Next filters", true),
-            ] {
-                let enabled = !busy && canvas.can_navigate(forward);
+            let filter_button = |id: &'static str, path, label: &'static str, available: bool| {
+                let enabled = !busy && available;
                 let ink = if enabled {
                     t.text.alpha(1.)
                 } else {
                     t.text_faint.alpha(0.55)
                 };
+                ui::control(id, Tone::Quiet, Control::Standard)
+                    .w(px(Control::Standard.height()))
+                    .p_0()
+                    .child(
+                        icon(path)
+                            .size(px(layout::chrome(layout::ICON_SIZE)))
+                            .text_color(ink),
+                    )
+                    .debug_selector(move || id.into())
+                    .tooltip(label)
+                    .accessibility_label(label)
+                    .disabled(!enabled)
+            };
+            let mut navigation = strip().gap(px(2.)).flex_none();
+            for (id, path, label, forward) in [
+                ("board-back", icon::CHEVRON_LEFT, "Previous filters", false),
+                ("board-forward", icon::CHEVRON_RIGHT, "Next filters", true),
+            ] {
                 navigation = navigation.child(
-                    ui::control(id, Tone::Quiet, Control::Standard)
-                        .w(px(Control::Standard.height()))
-                        .p_0()
-                        .child(
-                            icon(path)
-                                .size(px(layout::chrome(layout::ICON_SIZE)))
-                                .text_color(ink),
-                        )
-                        .debug_selector(move || id.into())
-                        .tooltip(label)
-                        .accessibility_label(label)
-                        .disabled(!enabled)
+                    filter_button(id, path, label, canvas.can_navigate(forward))
                         .on_click(cx.listener(move |w, _, _, cx| w.navigate_board(forward, cx))),
                 );
             }
+            navigation = navigation.child(
+                filter_button(
+                    "board-clear",
+                    icon::CLEAR_FILTERS,
+                    "Clear all filters",
+                    canvas.has_filters(),
+                )
+                .on_click(cx.listener(|w, _, _, cx| w.board_select(None, cx))),
+            );
             header = header.child(navigation);
             for (id, path, label, page) in [
                 ("board-library", icon::FOLDER, "Saved boards", Page::Library),
@@ -1321,7 +1346,7 @@ impl Workspace {
         let content = match studio.page {
             Page::View => {
                 let canvas = current?;
-                body = body.child(canvas.filters(t, cx));
+                body = body.child(canvas.filters(studio.pending.is_some(), t, cx));
                 canvas.grid(t, cx)
             }
             Page::Edit => studio.editor(current?, t, cx),

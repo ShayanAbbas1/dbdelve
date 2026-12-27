@@ -6,7 +6,10 @@ the layout and choose **Apply changes**. Pick a filter value, then use a chart�
 **Drill down** menu to narrow the cards that share that column. For example, choosing Europe
 and drilling into December shows only December rows for Europe. A new choice
 on the same column replaces the previous one. Click a selected value marked
-**×** to remove just that filter, or **All** to clear every filter.
+**×** to remove just that filter. Choose **All** beside the region buttons
+to see every region in December. This clears only the named column across
+linked datasets and keeps the date range and other filters. To reset the
+entire board, use **Clear all filters** beside the history arrows.
 
 Use the **Back** and **Forward** arrows beside the dashboard title to revisit
 your last 32 filter changes. One click on a heatmap cell sets both dimensions

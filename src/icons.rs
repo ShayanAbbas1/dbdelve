@@ -122,6 +122,7 @@ const ICONS: &[(&str, &IconData)] = &[
     ("icons/import.svg", icondata_lu::LuImport),
     ("icons/ban.svg", icondata_lu::LuBan),
     ("icons/rotate-ccw.svg", icondata_lu::LuRotateCcw),
+    ("icons/funnel-x.svg", icondata_lu::LuFunnelX),
     ("icons/scan.svg", icondata_lu::LuScan),
     ("icons/download.svg", icondata_lu::LuDownload),
     ("icons/engine-postgres.svg", icondata_si::SiPostgresql),
@@ -329,6 +330,7 @@ pub mod icon {
     pub const IMPORT: &str = "icons/import.svg";
     /// Back to the default: a font's family or size.
     pub const RESET: &str = "icons/rotate-ccw.svg";
+    pub const CLEAR_FILTERS: &str = "icons/funnel-x.svg";
     /// A connection an agent may reach, beside its name.
     pub const AGENT_VISIBLE: &str = "icons/bot.svg";
     /// The titlebar's agent mark, the MCP logo: dim while DBDelve listens and
@@ -514,6 +516,7 @@ mod tests {
             icon::IMPORT,
             icon::CHOOSE,
             icon::NO_COLOR,
+            icon::CLEAR_FILTERS,
             icon::AGENT_VISIBLE,
             icon::AGENT_MARK,
             icon::HARNESS_CLAUDE,

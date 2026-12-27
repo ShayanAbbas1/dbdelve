@@ -55494,7 +55494,8 @@ fn exercise_mcp_board(cx: &mut TestAppContext, multi: bool) {
         assert_eq!(rows(cx), 2, "restore both original result snapshots");
         click_selector(cx, "board-forward");
         assert_eq!(rows(cx), 1);
-        click_selector(cx, "board-clear");
+        click_selector(cx, "board-filter-all");
+        assert_eq!(rows(cx), 2, "clear the name even when ranked in dataset 1");
         assert!(cx.debug_bounds("board-heat-1-0-1").is_none());
         click_selector(cx, "board-heat-1-1-1");
         assert_eq!(rows(cx), 1);
@@ -55715,6 +55716,14 @@ fn board_history_restores_ranges_and_two_axis_filters_without_sql(cx: &mut TestA
         assert_eq!(rows(cx), 4);
         click_selector(cx, "board-forward");
         assert_eq!(rows(cx), 1);
+        click_selector(cx, "board-filter-all");
+        assert_eq!(rows(cx), 2, "both regions in the selected month");
+        click_selector(cx, "board-selection-0");
+        assert_eq!(rows(cx), 4, "the date range still applies");
+        click_selector(cx, "board-back");
+        assert_eq!(rows(cx), 2);
+        click_selector(cx, "board-back");
+        assert_eq!(rows(cx), 1, "restore the region in one step");
         click_selector(cx, "board-clear");
         assert_eq!(rows(cx), 6);
         click_selector(cx, "board-back");
