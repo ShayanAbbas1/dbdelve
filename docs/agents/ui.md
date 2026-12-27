@@ -459,6 +459,15 @@ moves it.
   row holds the keyboard, as it does for Table, so the window's chords
   (`secondary-shift-m` back to Table among them) keep working.
 
+## Dashboard navigation
+
+Filter history belongs to the current board canvas because selections refer
+to rows in its result snapshots. The header arrows restore selections and
+range endpoints together, using the same local projections as a new filter.
+Keep the two arrows together when the header wraps. Disable unavailable
+directions so the controls stay in the same place while stepping through
+history.
+
 ## Animation hazards
 
 The redraw hazard, the one that costs CPU, is in `AGENTS.md`, "GPUI hazards". The rest:

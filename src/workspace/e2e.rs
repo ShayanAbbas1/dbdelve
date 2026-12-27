@@ -55490,6 +55490,10 @@ fn exercise_mcp_board(cx: &mut TestAppContext, multi: bool) {
         }
         click_selector(cx, "board-rank-0-0");
         assert_eq!(rows(cx), 1);
+        click_selector(cx, "board-back");
+        assert_eq!(rows(cx), 2, "restore both original result snapshots");
+        click_selector(cx, "board-forward");
+        assert_eq!(rows(cx), 1);
         click_selector(cx, "board-clear");
         assert!(cx.debug_bounds("board-heat-1-0-1").is_none());
         click_selector(cx, "board-heat-1-1-1");
@@ -55515,6 +55519,8 @@ fn exercise_mcp_board(cx: &mut TestAppContext, multi: bool) {
         click_selector(cx, "board-refresh-confirm");
         settle(cx);
         assert_eq!(rows(cx), 3);
+        click_selector(cx, "board-back");
+        assert_eq!(rows(cx), 3, "old filters cannot reach refreshed rows");
         assert!(sent.try_recv().is_err(), "refresh never prompts the agent");
         click_selector(cx, "board-save");
         click_selector(cx, "board-save-snapshot");
@@ -55664,6 +55670,64 @@ fn ranking_widths_interpolate_only_while_the_same_categories_hold_rank(cx: &mut 
 }
 
 #[gpui::test]
+fn board_history_restores_ranges_and_two_axis_filters_without_sql(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        run_in_front(
+            &workspace,
+            cx,
+            "SELECT 'Jan' AS month, 'West' AS region
+             UNION ALL SELECT 'Jan','East' UNION ALL SELECT 'Feb','West'
+             UNION ALL SELECT 'Feb','East' UNION ALL SELECT 'Mar','West'
+             UNION ALL SELECT 'Mar','East'",
+        );
+        resize_to(&workspace, cx, 1180., false);
+        let history = history_sql(&workspace, cx);
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_board(
+                r#"return dashboard {title="Orders", range=0, filter=1, cards={
+                    heatmap {title="Counts", x=0, group=1, aggregate="count", wide=true}
+                }}"#
+                .into(),
+                window,
+                cx,
+            )
+        });
+        settle(cx);
+        let rows = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |w, _| w.board.as_ref().unwrap().visible_rows())
+        };
+        click_selector(cx, "board-range-start");
+        click_selector(cx, "board-range-start-1");
+        assert_eq!(rows(cx), 4);
+        click_selector(cx, "board-heat-0-1-1");
+        assert_eq!(rows(cx), 1);
+        click_selector(cx, "board-back");
+        assert_eq!(rows(cx), 4, "one step removes both dimensions");
+        click_selector(cx, "board-back");
+        assert_eq!(rows(cx), 6);
+        click_selector(cx, "board-forward");
+        assert_eq!(rows(cx), 4);
+        click_selector(cx, "board-forward");
+        assert_eq!(rows(cx), 1);
+        click_selector(cx, "board-clear");
+        assert_eq!(rows(cx), 6);
+        click_selector(cx, "board-back");
+        assert_eq!(rows(cx), 1);
+        click_selector(cx, "board-selection-0");
+        assert_eq!(rows(cx), 2, "the restored range and region still apply");
+        click_selector(cx, "board-forward");
+        assert_eq!(rows(cx), 2, "a new selection replaces the forward path");
+        click_selector(cx, "board-range-reset");
+        assert_eq!(rows(cx), 3);
+        click_selector(cx, "board-back");
+        assert_eq!(rows(cx), 2);
+        assert_eq!(history_sql(&workspace, cx), history);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn board_range_tracks_labels_and_resets_without_rerunning_sql(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite_holding(
@@ -55710,6 +55774,10 @@ fn board_range_tracks_labels_and_resets_without_rerunning_sql(cx: &mut TestAppCo
         point.x = track.left() + track.size.width * 0.75;
         cx.simulate_click(point, gpui::Modifiers::default());
         settle(cx);
+        assert_eq!(rows(cx), 4);
+        click_selector(cx, "board-back");
+        assert_eq!(rows(cx), 5);
+        click_selector(cx, "board-forward");
         assert_eq!(rows(cx), 4);
         click_selector(cx, "board-clear");
         assert_eq!(rows(cx), 10);

@@ -14,6 +14,7 @@ use std::sync::{
 };
 
 mod datasets;
+mod history;
 mod motion;
 mod range;
 mod table;
@@ -407,6 +408,7 @@ fn project(data: &db::QueryResult, card: &Card, rows: &[usize]) -> View {
 }
 
 struct Canvas {
+    history: history::FilterHistory,
     motion: motion::Motion,
     board: Board,
     spec: visual::Board,
@@ -666,6 +668,19 @@ impl Workspace {
             && let Some(canvas) = studio.canvas.as_mut()
         {
             canvas.clear_column(dataset, column);
+            studio.feedback = None;
+            cx.notify();
+        }
+    }
+
+    fn navigate_board(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if let Some(studio) = self.board.as_mut()
+            && studio.page == Page::View
+            && studio.pending.is_none()
+            && let Some(canvas) = studio.canvas.as_mut()
+            && canvas.navigate(forward)
+        {
+            studio.mount_range(cx);
             studio.feedback = None;
             cx.notify();
         }
@@ -1202,8 +1217,24 @@ impl Workspace {
             .child(icon(icon::CHART).size(px(20.)).text_color(t.accent))
             .child(title(name.to_owned()).flex_1());
         if studio.page == Page::View {
-            let linked = current?.board.refresh.is_some();
+            let canvas = current?;
+            let linked = canvas.board.refresh.is_some();
             let busy = studio.pending.is_some();
+            let mut navigation = strip().gap(px(2.)).flex_none();
+            for (id, path, label, forward) in [
+                ("board-back", icon::CHEVRON_LEFT, "Previous filters", false),
+                ("board-forward", icon::CHEVRON_RIGHT, "Next filters", true),
+            ] {
+                navigation = navigation.child(
+                    icon_button(id, path, Tone::Quiet, Control::Standard, t)
+                        .debug_selector(move || id.into())
+                        .tooltip(label)
+                        .accessibility_label(label)
+                        .disabled(busy || !canvas.can_navigate(forward))
+                        .on_click(cx.listener(move |w, _, _, cx| w.navigate_board(forward, cx))),
+                );
+            }
+            header = header.child(navigation);
             for (id, path, label, page) in [
                 ("board-library", icon::FOLDER, "Saved boards", Page::Library),
                 ("board-edit", icon::EDIT, "Edit", Page::Edit),

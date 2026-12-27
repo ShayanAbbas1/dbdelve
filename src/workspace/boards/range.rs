@@ -9,7 +9,7 @@ pub(super) struct OrderedRange {
     labels: Arc<Vec<Category>>,
     slots: Vec<usize>,
     label_width: f32,
-    first: usize,
+    pub(super) first: usize,
     pub(super) last: usize,
     slider: Option<Entity<SliderState>>,
 }
@@ -61,8 +61,13 @@ impl OrderedRange {
                 .default_value((self.first as f32, self.last as f32))
         });
         cx.subscribe(&slider, |workspace, slider, event, cx| {
-            if let SliderEvent::Change(SliderValue::Range(first, last)) = event {
-                workspace.set_board_range(&slider, *first as usize, *last as usize, false, cx);
+            // Preview continuously, but record one step per gesture.
+            let (value, snap) = match event {
+                SliderEvent::Change(value) => (value, false),
+                SliderEvent::Release(value) => (value, true),
+            };
+            if let SliderValue::Range(first, last) = value {
+                workspace.set_board_range(&slider, *first as usize, *last as usize, snap, cx);
             }
         })
         .detach();
@@ -196,11 +201,11 @@ impl Workspace {
         let Some(range) = canvas.range.as_mut() else {
             return;
         };
-        if range.slider.as_ref() != Some(slider)
-            || last >= range.labels.len()
-            || first > last
-            || (first, last) == (range.first, range.last)
-        {
+        if range.slider.as_ref() != Some(slider) || last >= range.labels.len() || first > last {
+            return;
+        }
+        let changed = (first, last) != (range.first, range.last);
+        if !changed && !snap {
             return;
         }
         range.first = first;
@@ -208,8 +213,11 @@ impl Workspace {
         if snap {
             range.slider = None;
             range.mount(cx);
+            canvas.remember_filters();
         }
-        canvas.recompute();
+        if changed {
+            canvas.recompute();
+        }
         studio.feedback = None;
         cx.notify();
     }
@@ -221,6 +229,7 @@ impl Workspace {
         {
             range.reset();
             range.mount(cx);
+            canvas.remember_filters();
             canvas.recompute();
             studio.feedback = None;
             cx.notify();

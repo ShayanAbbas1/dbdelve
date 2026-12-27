@@ -60,6 +60,7 @@ impl Canvas {
             .and_then(|column| OrderedRange::new(&board.data, &all, column));
         let sets = board.datasets().map(Projection::new).collect();
         let mut canvas = Self {
+            history: Default::default(),
             motion: Default::default(),
             sets,
             board,
@@ -69,6 +70,7 @@ impl Canvas {
             selections: vec![],
             views: vec![],
         };
+        canvas.remember_filters();
         canvas.recompute();
         Ok(canvas)
     }
@@ -118,9 +120,15 @@ impl Canvas {
             }
         }
         for &key in keys {
+            // A linked dataset can express the same filter with a different
+            // source row. Keep its original key and position in the chip row.
+            if self.selected(key) {
+                continue;
+            }
             self.forget(key.dataset, key.column);
             self.selections.push(key);
         }
+        self.remember_filters();
         self.recompute();
     }
 
@@ -131,6 +139,7 @@ impl Canvas {
 
     pub(super) fn clear_column(&mut self, dataset: usize, column: usize) {
         self.forget(dataset, column);
+        self.remember_filters();
         self.recompute();
     }
 
@@ -272,6 +281,65 @@ mod tests {
         }));
         assert_eq!(c.sets[0].rows.len(), 3);
         assert_eq!(c.sets[1].rows.len(), 5);
+    }
+
+    #[test]
+    fn linked_filters_navigate_as_one_step_without_recording_equivalent_keys() {
+        let mut c = example();
+        let east = c.filters[1].key;
+        let linked_east = Selection {
+            dataset: 1,
+            column: 2,
+            row: 1,
+        };
+        let feb = Selection {
+            dataset: 1,
+            column: 1,
+            row: 0,
+        };
+        c.select_keys(&[linked_east, feb]);
+        assert_eq!(c.sets[1].rows, [0]);
+        c.clear_column(1, 1);
+        assert_eq!(c.sets[1].rows, [0, 1]);
+        assert!(c.navigate(false));
+        c.select(Some(east));
+        assert!(c.navigate(true));
+        assert_eq!(c.sets[1].rows, [0, 1]);
+        assert!(c.navigate(false));
+        assert!(c.navigate(false));
+        assert!(!c.navigate(false));
+        assert_eq!(c.sets[1].rows.len(), 5);
+        c.select(None);
+        assert!(c.can_navigate(true));
+        c.select(Some(c.filters[2].key));
+        assert!(!c.navigate(true));
+        assert_eq!(c.sets[1].rows, [3]);
+        let fresh = Canvas::new(c.board.clone()).unwrap();
+        assert!(!fresh.can_navigate(false) && !fresh.can_navigate(true));
+    }
+
+    #[test]
+    fn history_caps_both_directions_and_restores_range_with_selection() {
+        let mut c = example();
+        for i in 0..40 {
+            c.select(Some(c.filters[i % 2].key));
+        }
+        for _ in 0..32 {
+            assert!(c.navigate(false));
+        }
+        assert!(!c.navigate(false));
+        for _ in 0..32 {
+            assert!(c.navigate(true));
+        }
+        assert!(!c.navigate(true));
+        c.range.as_mut().unwrap().last = 1;
+        c.remember_filters();
+        c.select(None);
+        assert_eq!(c.sets[1].rows.len(), 5);
+        assert!(c.navigate(false));
+        assert_eq!(c.sets[1].rows, [0]);
+        assert!(c.navigate(false));
+        assert_eq!(c.sets[1].rows, [0, 1]);
     }
 
     #[test]

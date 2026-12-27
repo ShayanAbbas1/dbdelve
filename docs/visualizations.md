@@ -8,6 +8,13 @@ and drilling into December shows only December rows for Europe. A new choice
 on the same column replaces the previous one. Click a selected value marked
 **×** to remove just that filter, or **All** to clear every filter.
 
+Use the **Back** and **Forward** arrows beside the dashboard title to revisit
+your last 32 filter changes. One click on a heatmap cell sets both dimensions
+in a single step. Dragging a range handle also counts as one step. After
+going back, changing a filter starts a new path. Navigation uses the current
+results locally and never runs SQL. Loading a board, applying a layout or
+refreshing the results starts a fresh history.
+
 For example, suppose the result has columns `month`, `revenue`, `region`
 and `orders`, in that order, with months in chronological order. Paste this
 JSON into the editor to compare monthly sales and revenue per order. Pick
