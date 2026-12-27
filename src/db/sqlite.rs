@@ -693,7 +693,7 @@ impl<F: Fn(&str) -> Result<QueryResult, DbError>> Schema<F> {
         // NULL `to`: an empty one names a column called so. A key whose
         // parent has no primary key column to pair with is left out whole,
         // rather than pointed at whatever the fallback would name.
-        let foreign_keys = (self.run)(&format!(
+        let mut foreign_keys = (self.run)(&format!(
             "SELECT {schema_literal} AS table_schema,
                     tables.name AS table_name,
                     CAST(keys.id AS text) AS constraint_name,
@@ -703,11 +703,7 @@ impl<F: Fn(&str) -> Result<QueryResult, DbError>> Schema<F> {
                         WHERE name = keys.\"from\" COLLATE NOCASE
                     ), keys.\"from\") AS column_name,
                     {schema_literal} AS referenced_schema,
-                    COALESCE((
-                        SELECT name
-                        FROM {master}.sqlite_master
-                        WHERE type = 'table' AND name = keys.\"table\" COLLATE NOCASE
-                    ), keys.\"table\") AS referenced_table,
+                    keys.\"table\" AS referenced_table,
                     COALESCE((
                         SELECT name
                         FROM pragma_table_xinfo(keys.\"table\"{argument})
@@ -738,6 +734,25 @@ impl<F: Fn(&str) -> Result<QueryResult, DbError>> Schema<F> {
                )
              ORDER BY tables.name, keys.id, keys.seq"
         ))?;
+        // SQLite preserves the spelling in REFERENCES. Resolve it against
+        // this schema's tables once: sqlite_master has no index on name, so
+        // a correlated lookup scans the catalog for every key column.
+        if !foreign_keys.rows.is_empty() {
+            let names: HashMap<_, _> = columns
+                .rows
+                .chunk_by(|a, b| a.get(1) == b.get(1))
+                .filter_map(|table| table[0].get(1))
+                .map(|name| (name.to_ascii_lowercase(), name))
+                .collect();
+            for row in &mut foreign_keys.rows {
+                if let Some(parent) = row.get(5)
+                    && let Some(&name) = names.get(&parent.to_ascii_lowercase())
+                    && name != parent
+                {
+                    row.replace(&[(5, Some(name))]);
+                }
+            }
+        }
         Ok([columns, unique_keys, foreign_keys])
     }
 
@@ -3087,7 +3102,7 @@ SELECT count(*) FROM counting
             "CREATE TABLE t (id INTEGER PRIMARY KEY, code TEXT);
              ATTACH ':memory:' AS other;
              CREATE TABLE other.t (id INTEGER PRIMARY KEY, code TEXT UNIQUE);
-             CREATE TABLE other.c (t_id INT REFERENCES t (id));",
+             CREATE TABLE other.c (t_id INT REFERENCES T (id));",
         )
         .schema_graph(&["main".into(), "other".into()])
         .expect("the graph should read");
