@@ -356,9 +356,9 @@ The picker shows which tools are installed. If you're signed in to Codex
 or Claude Code, DBDelve selects your tool and shows the account email when
 available. When both are signed in, Codex is the default. Otherwise DBDelve
 looks for OpenCode, Antigravity and Cursor before considering a separate
-connector. Choose a different agent
-from the picker any time before sending. The panel remembers your choice
-in this workspace, including when you start a new chat.
+connector. You can choose a different agent before sending. The panel
+remembers your choice in this workspace, including when you start a new
+chat.
 
 DBDelve asks the installed Codex CLI for its account status with
 `account/read` over its local app server. For Claude Code it runs
@@ -372,12 +372,18 @@ terms, usage limits and account settings apply. Confirm that your account
 allows this use before sending.
 
 If an agent is missing, choose **Installation guide** to open its official
-instructions. If you need to sign in, run the command for your tool in a
-terminal, then choose **Check again**. Use the refresh button beside an
-account to check for changes before sending. If Codex or Claude Code
-reports an API key, the panel requires a separate **Use API key billing**
-confirmation before you can send. Other tools may use credentials already
-configured in their CLI. Check those settings before sending.
+instructions. If Codex or Claude Code reports you're signed out, choose
+**Sign in** to let your installed CLI open the browser. Complete sign-in
+there. DBDelve waits up to five minutes, then checks the account again.
+If the browser doesn't open or requests a code, choose **Cancel**. You can
+always run your tool’s sign-in command in a terminal and choose **Check
+again**. Never paste a code or token into the chat.
+
+Use the refresh button beside the account to check for changes before
+sending. If Codex or Claude Code reports an API key, the panel requires a
+separate **Use API key billing** confirmation before you can send. Other
+tools may use credentials already configured in their CLI. Your provider's
+configuration and plan determine charges even when an account is shown.
 
 ### Provider commands
 
@@ -400,7 +406,8 @@ If the Codex or Claude Code CLI is absent, DBDelve can also use an
 existing `codex-acp` or `claude-agent-acp` connector. The picker shows
 **Connector installed** in this case. The label **ACP connector · Billing
 unverified** reminds you to check that connector’s credentials and charges.
-DBDelve never installs a connector or runs a login command.
+DBDelve never installs a connector. It only runs a login command when you
+choose **Sign in**.
 
 ### Start a conversation
 

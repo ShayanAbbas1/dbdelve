@@ -48,7 +48,7 @@ pub(in crate::workspace) fn codex() -> Option<Login> {
     )
 }
 
-async fn timeout_probe(mut command: Command) -> Reply<Login> {
+pub(super) async fn timeout_probe(mut command: Command) -> Reply<Login> {
     let cwd = working_directory()?;
     let mut child = command
         .current_dir(cwd.path())

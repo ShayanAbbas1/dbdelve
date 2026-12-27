@@ -691,7 +691,7 @@ Use bar, line or area. Use distinct zero-based column indexes for x and y, or y:
             history =
                 history.child(chat.turns[index].render(index, current, chat.adapter, self, t, cx));
         }
-        if chat.availability.missing() || chat.availability == Availability::SignIn {
+        if chat.availability.needs_setup() {
             history = history.child(chat.sign_in(t, cx));
         }
         let mut panel = div()
@@ -936,7 +936,9 @@ impl Chat {
                                         chat.login = None;
                                         chat.availability = Availability::Unknown;
                                         chat.probe_agent(Probe::Selected, cx);
-                                    } else if chat.probe.is_some() {
+                                    } else if chat.availability == Availability::Unknown
+                                        && chat.probe.is_some()
+                                    {
                                         // Selecting the displayed default while discovery runs
                                         // counts as an explicit choice too.
                                         chat.probe_agent(Probe::Selected, cx);

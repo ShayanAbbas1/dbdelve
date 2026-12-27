@@ -10,6 +10,7 @@ const CLAUDE: Adapter = Adapter::ALL[1];
 pub(super) enum Probe {
     FirstOpen,
     Selected,
+    AfterLogin(bool),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -17,12 +18,18 @@ pub(super) enum Availability {
     Unknown,
     Ready(acp::Source),
     SignIn,
+    SigningIn,
+    LoginFailed(&'static str),
     Missing,
     StillMissing,
 }
 
 impl Availability {
-    pub(super) fn missing(self) -> bool {
+    pub(super) fn needs_setup(self) -> bool {
+        !matches!(self, Self::Unknown | Self::Ready(_))
+    }
+
+    fn missing(self) -> bool {
         matches!(self, Self::Missing | Self::StillMissing)
     }
 }
@@ -161,6 +168,15 @@ impl Chat {
                     (CLAUDE, Some(Login::SignedIn { .. }), _) => {
                         Availability::Ready(acp::Source::Claude)
                     }
+                    (_, Some(Login::SignedOut), _) => match probe {
+                        Probe::AfterLogin(true) => Availability::LoginFailed(
+                            "The CLI still reports you’re signed out. Try the terminal command below.",
+                        ),
+                        Probe::AfterLogin(false) => Availability::LoginFailed(
+                            "Sign-in stopped or timed out. Retry or use the terminal command below.",
+                        ),
+                        _ => Availability::SignIn,
+                    },
                     (_, Some(_), _) => Availability::SignIn,
                     (_, None, Some(source)) => Availability::Ready(source),
                     _ if retry => Availability::StillMissing,
@@ -252,10 +268,75 @@ impl Chat {
         }
     }
 
+    fn sign_in_clicked(
+        w: &mut Workspace,
+        _: &ClickEvent,
+        _: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) {
+        let Some(chat) = &mut w.chat else { return };
+        if !w.chat_open
+            || !w.settings.ai_features
+            || !chat.turns.is_empty()
+            || chat.login != Some(Login::SignedOut)
+            || !matches!(chat.adapter, CODEX | CLAUDE)
+        {
+            return;
+        }
+        if chat.availability == Availability::SigningIn {
+            // The receiver owns the CLI process. Cancel, switching agents and
+            // closing the workspace all end it by dropping the same task.
+            chat.probe = None;
+            chat.availability = Availability::SignIn;
+        } else if chat.probe.is_none()
+            && matches!(
+                chat.availability,
+                Availability::SignIn | Availability::LoginFailed(_)
+            )
+        {
+            let adapter = chat.adapter;
+            #[cfg(not(test))]
+            let pending = acp::discovery::sign_in(adapter);
+            #[cfg(test)]
+            let pending = if cx.try_global::<e2e::InstalledAgents>().is_some() {
+                let (send, ended) = tokio::sync::oneshot::channel();
+                cx.set_global(e2e::BrowserLogin(Some(send)));
+                Ok(ended)
+            } else {
+                acp::discovery::sign_in(adapter)
+            };
+            match pending {
+                Ok(ended) => {
+                    chat.availability = Availability::SigningIn;
+                    chat.probe = Some(cx.spawn(async move |workspace, cx| {
+                        let success = ended.await.unwrap_or(false);
+                        _ = workspace.update(cx, |w, cx| {
+                            if let Some(chat) = &mut w.chat
+                                && chat.adapter == adapter
+                                && chat.availability == Availability::SigningIn
+                            {
+                                // Never accept the exit status as proof of account or billing.
+                                chat.probe_agent(Probe::AfterLogin(success), cx);
+                                cx.notify();
+                            }
+                        });
+                    }));
+                }
+                Err(message) => chat.availability = Availability::LoginFailed(message),
+            }
+        }
+        cx.notify();
+    }
+
     pub(super) fn sign_in(&self, t: Theme, cx: &Context<Workspace>) -> gpui::Div {
         let agent = self.adapter.label();
         let guide = self.adapter.guide;
         let missing = self.availability.missing();
+        let signing_in = self.availability == Availability::SigningIn;
+        let failed = match self.availability {
+            Availability::LoginFailed(message) => Some(message),
+            _ => None,
+        };
         let (headline, help) = match self.login {
             None => (
                 format!("Set up {agent}"),
@@ -265,9 +346,13 @@ impl Chat {
                 format!("{agent} uses an API key"),
                 "Messages will be billed to your API account. To use a different account, switch in the CLI and check again.",
             ),
+            Some(Login::SignedOut) if signing_in => (
+                format!("Waiting for {agent} sign-in…"),
+                "Finish in your browser within five minutes. If it doesn’t open or asks for a code, cancel and sign in from a terminal.",
+            ),
             Some(Login::SignedOut) => (
                 format!("Sign in to {agent}"),
-                "Run the command in a terminal, then check again. Your draft stays here.",
+                "Your installed CLI opens the browser. You can also run the command in a terminal, then check again.",
             ),
             Some(Login::Other) => (
                 format!("Check your {agent} account"),
@@ -294,12 +379,20 @@ impl Chat {
             .whitespace_normal()
             .child(div().font_weight(FontWeight::MEDIUM).child(headline))
             .child(div().text_color(t.text_muted).child(help))
+            .when_some(failed, |panel, message| {
+                panel.child(
+                    div()
+                        .debug_selector(|| "chat-login-failed".into())
+                        .text_color(t.danger)
+                        .child(message),
+                )
+            })
             .when(missing, |panel| panel.child(
                 button("agent-guide", "Installation guide ↗", Tone::Primary, Control::Standard, t)
                     .debug_selector(|| "agent-guide".into())
                     .on_click(move |_, _, cx| cx.open_url(guide)),
             ))
-            .child(
+            .when(!signing_in, |panel| panel.child(
                 div()
                     .flex()
                     .items_center()
@@ -314,12 +407,24 @@ impl Chat {
                                 cx.write_to_clipboard(ClipboardItem::new_string(command.to_owned()))
                             }),
                     ),
-            )
+            ))
             .child(
                 div()
                     .flex()
                     .flex_wrap()
                     .gap(px(layout::SPACE_SM))
+                    .when(self.login == Some(Login::SignedOut), |actions| {
+                        let (id, label, tone) = if signing_in {
+                            ("cancel-sign-in", "Cancel", Tone::Quiet)
+                        } else {
+                            ("sign-in", "Sign in", Tone::Primary)
+                        };
+                        actions.child(
+                            button(id, label, tone, Control::Standard, t)
+                                .debug_selector(move || id.into())
+                                .on_click(cx.listener(Self::sign_in_clicked)),
+                        )
+                    })
                     .when(self.login == Some(Login::ApiKey), |actions| {
                         actions.child(
                             button(
@@ -346,7 +451,7 @@ impl Chat {
                             })),
                         )
                     })
-                    .child(
+                    .when(!signing_in, |actions| actions.child(
                         button(
                             "check-agent",
                             if self.probe.is_some() { "Checking…" } else { "Check again" },
@@ -357,7 +462,7 @@ impl Chat {
                         .debug_selector(|| "check-agent".into())
                         .disabled(self.probe.is_some())
                         .on_click(cx.listener(Self::recheck_account)),
-                    ),
+                    )),
             )
             .when(self.availability == Availability::StillMissing, |panel| panel.child(
                 div().debug_selector(|| "agent-still-missing".into())

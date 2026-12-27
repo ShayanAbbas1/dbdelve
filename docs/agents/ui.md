@@ -480,6 +480,9 @@ for the selected provider alone. Replacing a probe cancels its delivery
 so a slow reply cannot overwrite a provider choice. Account checks keep
 the draft, clear permissions if the account changes and never start a
 conversation. Native CLI API key billing requires an explicit choice.
+Only a signed-out Codex or Claude Code CLI offers Sign in. Clicking it
+starts a cancellable CLI process. The CLI handles the browser callback.
+Always recheck status after completion, even on a successful exit.
 
 Database tools start off for each conversation. A provider change, retry or
 new chat clears the grant together with its session. Hiding the panel keeps

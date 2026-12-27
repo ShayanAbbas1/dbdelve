@@ -22,6 +22,8 @@ impl Adapter {
         }
         let mut command = self.native_command("claude", dirs)?;
         command
+            // Account-hosted servers are independent of --strict-mcp-config.
+            .env("ENABLE_CLAUDEAI_MCP_SERVERS", "false")
             .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
             .env("DISABLE_AUTOUPDATER", "1");
         Ok(command)
@@ -100,7 +102,14 @@ fn windows_launcher(program: &str, dir: &Path, dirs: &[&PathBuf]) -> Option<Comm
     let package = match program {
         "claude" => "@anthropic-ai/claude-code/bin/claude.exe",
         "codex" => "@openai/codex/bin/codex.js",
-        "opencode" => "opencode-ai/bin/opencode.exe",
+        "opencode" => {
+            // The v2 and v1 npm packages publish the same command.
+            return ["@opencode/cli", "opencode-ai"]
+                .into_iter()
+                .map(|name| dir.join("node_modules").join(name).join("bin/opencode.exe"))
+                .find(|path| executable(path))
+                .map(Command::new);
+        }
         "codex-acp" => "@agentclientprotocol/codex-acp/dist/index.js",
         "claude-agent-acp" => "@agentclientprotocol/claude-agent-acp/dist/index.js",
         _ => return None,
@@ -210,10 +219,196 @@ pub(super) fn email_hint(email: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
+// Only an explicit click starts this worker. Dropping the receiver cancels it.
+// CLI output can contain a one-time sign-in URL. Leave the browser and the
+// loopback callback to the CLI, and report only its exit status to the panel.
+pub(in crate::workspace) fn sign_in(
+    adapter: Adapter,
+) -> Result<oneshot::Receiver<bool>, &'static str> {
+    if adapter != Adapter::ALL[0] && adapter != Adapter::ALL[1] {
+        return Err("This agent manages its own sign-in.");
+    }
+    let (mut sender, receiver) = oneshot::channel();
+    std::thread::Builder::new()
+        .name("agent-sign-in".into())
+        .spawn(move || {
+            let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+            let success = runtime.block_on(login(
+                adapter,
+                &search_dirs(),
+                &mut sender,
+                Duration::from_secs(300),
+            ));
+            _ = sender.send(success.unwrap_or(false));
+        })
+        .map_err(|_| "Could not start sign-in.")?;
+    Ok(receiver)
+}
+
+async fn login(
+    adapter: Adapter,
+    dirs: &[PathBuf],
+    sender: &mut oneshot::Sender<bool>,
+    limit: Duration,
+) -> Reply<bool> {
+    // A login command can replace an existing account. Recheck here in case
+    // the user already signed in outside the app after opening the panel.
+    let status = tokio::select! {
+        biased;
+        _ = sender.closed() => return Ok(false),
+        status = async {
+            if adapter == Adapter::ALL[0] {
+                codex::timeout_probe(adapter.codex_command(dirs)?).await
+            } else {
+                probe(adapter.claude_command(dirs)?, Duration::from_secs(12)).await.ok_or(INVALID)
+            }
+        } => status?,
+    };
+    if status != Login::SignedOut || sender.is_closed() {
+        return Ok(false);
+    }
+    let mut command = if adapter == Adapter::ALL[0] {
+        let mut command = adapter.native_command("codex", dirs)?;
+        command.arg("login");
+        command
+    } else {
+        let mut command = adapter.claude_command(dirs)?;
+        command.args(["auth", "login"]);
+        command
+    };
+    let dir = working_directory()?;
+    let mut child = command
+        .current_dir(dir.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|_| ENDED)?;
+    tokio::select! {
+        biased;
+        _ = sender.closed() => {},
+        _ = tokio::time::sleep(limit) => {},
+        result = child.wait() => return Ok(result.is_ok_and(|status| status.success())),
+    }
+    // Only target the login process. A process group or job could also
+    // contain the user's new browser. Unix npm launchers forward SIGTERM.
+    #[cfg(unix)]
+    if let Some(pid) = child
+        .id()
+        .and_then(|id| i32::try_from(id).ok())
+        .filter(|id| *id > 1)
+    {
+        // SAFETY: this is our own, still unreaped child, with a positive PID.
+        unsafe { libc::kill(pid, libc::SIGTERM) };
+        if timeout(Duration::from_secs(1), child.wait()).await.is_ok() {
+            return Ok(false);
+        }
+    }
+    _ = timeout(Duration::from_secs(1), child.kill()).await;
+    Ok(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::tests::install_stub;
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn browser_login_is_only_for_a_still_signed_out_native_cli() {
+        assert!(sign_in(Adapter::ALL[2]).is_err());
+        for (adapter, program, expected) in [
+            (Adapter::ALL[0], "codex", "login"),
+            (Adapter::ALL[1], "claude", "auth login"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = install_stub(dir.path(), program);
+            std::fs::write(&path, r#"#!/bin/sh
+case "$1 $2" in
+  'auth status')
+    if [ -f "$0.login" ]; then echo '{"loggedIn":true,"apiProvider":"firstParty","authMethod":"api_key"}'; exit 0; fi
+    echo '{"loggedIn":false}'; exit 1 ;;
+  app-server*)
+    read -r init
+    echo '{"id":1,"result":{}}'
+    read -r initialized
+    read -r account
+    if [ -f "$0.login" ]; then echo '{"id":2,"result":{"account":{"type":"apiKey"}}}'
+    else echo '{"id":2,"result":{"account":null}}'; fi
+    exit 0 ;;
+esac
+if read -r code; then exit 1; fi
+echo "$*" >> "$0.login"
+echo 'private browser link'
+echo 'private warning' >&2
+"#).unwrap();
+            let dirs = [dir.path().to_owned()];
+            let (mut sender, _receiver) = oneshot::channel();
+            let limit = Duration::from_secs(5);
+            assert!(login(adapter, &dirs, &mut sender, limit).await.unwrap());
+            assert!(!login(adapter, &dirs, &mut sender, limit).await.unwrap());
+            assert_eq!(
+                std::fs::read_to_string(path.with_extension("login"))
+                    .unwrap()
+                    .trim(),
+                expected
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelling_a_browser_login_or_timing_out_reaps_the_cli() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = install_stub(dir.path(), "claude");
+        std::fs::write(
+            &path,
+            r#"#!/bin/sh
+if [ "$2" = status ]; then echo '{"loggedIn":false}'; exit 1; fi
+echo $$ > "$0.pid"
+exec /bin/sleep 30
+"#,
+        )
+        .unwrap();
+        let dirs = [dir.path().to_owned()];
+        let provider = Adapter::ALL[1];
+        let (mut sender, receiver) = oneshot::channel();
+        let pid = path.with_extension("pid");
+        let cancel = async {
+            while !pid.is_file() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            drop(receiver);
+        };
+        let attempt = login(provider, &dirs, &mut sender, Duration::from_secs(30));
+        let (result, ()) = timeout(Duration::from_secs(5), async {
+            tokio::join!(attempt, cancel)
+        })
+        .await
+        .unwrap();
+        assert!(!result.unwrap());
+        let child: libc::pid_t = std::fs::read_to_string(pid)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // SAFETY: signal zero only checks whether the test process still exists.
+        assert_eq!(unsafe { libc::kill(child, 0) }, -1);
+        let (mut sender, _receiver) = oneshot::channel();
+        let timed_out = login(provider, &dirs, &mut sender, Duration::from_millis(100));
+        assert!(
+            !timeout(Duration::from_secs(5), timed_out)
+                .await
+                .unwrap()
+                .unwrap()
+        );
+    }
 
     #[test]
     fn lookup_uses_only_absolute_installed_commands_outside_the_working_directory() {
@@ -226,6 +421,9 @@ mod tests {
         ];
         let command = Adapter::ALL[1].claude_command(&dirs).unwrap();
         assert_eq!(command.as_std().get_program(), path);
+        assert!(command.as_std().get_envs().any(|(key, value)| {
+            key == "ENABLE_CLAUDEAI_MCP_SERVERS" && value == Some(OsStr::new("false"))
+        }));
         let expected = env::join_paths([dir.path()]).unwrap();
         assert!(
             command
@@ -270,6 +468,20 @@ mod tests {
                 assert!(command.as_std().get_args().eq([path.as_os_str()]));
             }
         }
+    }
+
+    #[test]
+    fn opencode_v2_uses_the_official_npm_binary_on_windows() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let package = dir.join("node_modules/@opencode/cli/bin");
+        std::fs::create_dir_all(&package).unwrap();
+        let path = package.join("opencode.exe");
+        std::fs::rename(install_stub(&package, "runtime"), &path).unwrap();
+        std::fs::write(dir.join("opencode.cmd"), "never run this").unwrap();
+        let command = windows_launcher("opencode", dir, &[]).unwrap();
+        assert_eq!(command.as_std().get_program(), path);
+        assert_eq!(command.as_std().get_args().count(), 0);
     }
 
     #[test]

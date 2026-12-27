@@ -46,6 +46,9 @@ pub(super) struct InstalledAgents {
 }
 impl gpui::Global for InstalledAgents {}
 
+pub(super) struct BrowserLogin(pub(super) Option<tokio::sync::oneshot::Sender<bool>>);
+impl gpui::Global for BrowserLogin {}
+
 /// `launch` with these plugins discovered.
 fn launch_with<'a>(
     cx: &'a mut TestAppContext,
@@ -55542,6 +55545,74 @@ fn chat_finds_a_signed_in_claude_and_respects_an_explicit_provider(cx: &mut Test
         assert!(cx.debug_bounds("chat-current-Codex").is_some());
         assert!(cx.debug_bounds("chat-account").is_none());
         assert!(cx.debug_bounds("chat-connector").is_some());
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn chat_browser_sign_in_cancels_and_rechecks_without_sending_the_draft(cx: &mut TestAppContext) {
+    use super::acp::discovery::Login;
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        resize_to(&workspace, cx, 1060., false);
+        workspace.update(cx, |w, cx| {
+            cx.set_global(InstalledAgents {
+                codex: Some(Login::SignedOut),
+                claude: Some(Login::SignedOut),
+                ..Default::default()
+            });
+            w.set_ai_features(true, cx);
+        });
+        settle(cx);
+        click_selector(cx, "agent-chat");
+        assert!(cx.debug_bounds("chat-current-Codex").is_some());
+        assert!(cx.update(|_, cx| cx.try_global::<BrowserLogin>().is_none()));
+        cx.simulate_input("Keep this draft");
+        let start = |cx: &mut VisualTestContext| {
+            click_selector(cx, "sign-in");
+            assert!(cx.debug_bounds("cancel-sign-in").is_some());
+            assert!(cx.debug_bounds("check-agent").is_none());
+            cx.update(|_, cx| cx.global_mut::<BrowserLogin>().0.take().unwrap())
+        };
+        let canceled = start(cx);
+        click_selector(cx, "cancel-sign-in");
+        assert!(canceled.is_closed());
+        assert!(cx.debug_bounds("copy-sign-in").is_some());
+        let switched = start(cx);
+        click_selector(cx, "chat-adapter");
+        click_selector(cx, "chat-option-1");
+        assert!(switched.is_closed());
+        assert!(cx.debug_bounds("chat-current-Claude Code").is_some());
+        start(cx).send(false).unwrap();
+        settle(cx);
+        assert!(cx.debug_bounds("chat-login-failed").is_some());
+        // An exit status alone cannot enable billing or submit a prompt.
+        let login = start(cx);
+        cx.update(|_, cx| cx.global_mut::<InstalledAgents>().claude = Some(Login::ApiKey));
+        login.send(true).unwrap();
+        settle(cx);
+        assert!(cx.debug_bounds("use-api-key").is_some());
+        assert!(cx.debug_bounds("sign-in").is_none());
+        click_selector(cx, "chat-adapter");
+        click_selector(cx, "chat-option-0");
+        let login = start(cx);
+        cx.update(|_, cx| {
+            cx.global_mut::<InstalledAgents>().codex = Some(Login::SignedIn {
+                email: Some("signed-in@example.org".into()),
+                method: Some("chatgpt".into()),
+            });
+        });
+        login.send(true).unwrap();
+        settle(cx);
+        assert!(cx.debug_bounds("chat-account").is_some());
+        assert!(cx.debug_bounds("chat-tools-off").is_some());
+        assert_eq!(workspace.read_with(cx, |w, _| w.chat_read_turn()), Some(0));
+        click_selector(cx, "agent-chat-input");
+        cx.simulate_keystrokes("secondary-a secondary-c");
+        assert_eq!(
+            cx.read_from_clipboard().unwrap().text().unwrap(),
+            "Keep this draft"
+        );
         quit(workspace, cx);
     });
 }
