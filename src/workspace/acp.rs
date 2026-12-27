@@ -2,7 +2,13 @@
 //! tool execution. Dropping the UI receiver stops even a stalled handshake.
 
 use serde_json::{Value, json};
-use std::{process::Stdio, time::Duration};
+use std::{
+    env,
+    ffi::OsStr,
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     process::Command,
@@ -17,6 +23,9 @@ pub(super) struct Adapter {
     program: &'static str,
     args: &'static [&'static str],
     missing: &'static str,
+    pub(super) guide: &'static str,
+    pub(super) connector: Option<&'static str>,
+    pub(super) sign_in_command: &'static str,
     sign_in: &'static str,
 }
 
@@ -34,40 +43,55 @@ impl Adapter {
             label: "Codex",
             icon: crate::icons::icon::HARNESS_CODEX,
             program: "codex-acp",
+            guide: "https://github.com/agentclientprotocol/codex-acp#installation",
+            connector: Some("@agentclientprotocol/codex-acp"),
             args: &[],
-            missing: "Install the Codex ACP adapter and make codex-acp available on DBDelve’s PATH.",
-            sign_in: "Sign in to Codex with “codex login” in a terminal, then start a new chat.",
+            missing: "DBDelve couldn’t find the Codex connector. Follow the setup steps and check again.",
+            sign_in_command: "codex-acp cli login",
+            sign_in: "Sign in to Codex with “codex-acp cli login” (or “codex login”) in a terminal, then start a new chat.",
         },
         Self {
             label: "Claude Code",
             icon: crate::icons::icon::HARNESS_CLAUDE,
             program: "claude-agent-acp",
+            guide: "https://github.com/agentclientprotocol/claude-agent-acp",
+            connector: Some("@agentclientprotocol/claude-agent-acp"),
             args: &[],
-            missing: "Install the Claude Code ACP adapter and make claude-agent-acp available on DBDelve’s PATH.",
-            sign_in: "Sign in to Claude Code with “claude auth login” in a terminal, then start a new chat.",
+            missing: "DBDelve couldn’t find the Claude Code connector. Follow the setup steps and check again.",
+            sign_in_command: "claude-agent-acp --cli auth login",
+            sign_in: "Sign in to Claude Code with “claude-agent-acp --cli auth login” (or “claude auth login”) in a terminal, then start a new chat.",
         },
         Self {
             label: "OpenCode",
             icon: crate::icons::icon::HARNESS_OPENCODE,
             program: "opencode",
+            guide: "https://opencode.ai/docs/",
+            connector: None,
             args: &["acp"],
-            missing: "Install OpenCode and make opencode available on DBDelve’s PATH.",
+            missing: "DBDelve couldn’t find OpenCode. Follow the setup steps and check again.",
+            sign_in_command: "opencode auth login",
             sign_in: "Run “opencode auth login” in a terminal to connect OpenCode to a provider, then start a new chat.",
         },
         Self {
             label: "Antigravity",
             icon: crate::icons::icon::HARNESS_ANTIGRAVITY,
             program: "agy",
+            guide: "https://antigravity.google/docs/cli/overview",
+            connector: None,
             args: &["acp", "--process-per-session"],
-            missing: "Install the Antigravity CLI and make agy available on DBDelve’s PATH.",
+            missing: "DBDelve couldn’t find the Antigravity CLI. Follow the setup steps and check again.",
+            sign_in_command: "agy acp --login",
             sign_in: "Sign in to Antigravity with “agy acp --login” in a terminal, then start a new chat.",
         },
         Self {
             label: "Cursor",
             icon: crate::icons::icon::HARNESS_CURSOR,
             program: "cursor-agent",
+            guide: "https://cursor.com/docs/cli/installation",
+            connector: None,
             args: &["acp"],
-            missing: "Install the Cursor CLI and make cursor-agent available on DBDelve’s PATH.",
+            missing: "DBDelve couldn’t find the Cursor CLI. Follow the setup steps and check again.",
+            sign_in_command: "cursor-agent login",
             sign_in: "Sign in to Cursor with “cursor-agent login” in a terminal, then start a new chat.",
         },
     ];
@@ -81,10 +105,75 @@ impl Adapter {
         label
     }
 
-    fn command(self) -> Command {
-        let mut command = Command::new(self.program);
-        command.args(self.args);
+    // Probe on a worker without launching a process or reading credentials.
+    // Resolve again at send time so a stale check never authorizes a launch.
+    pub(super) fn available(self) -> bool {
+        self.command().is_ok()
+    }
+
+    pub(super) fn is_missing(self, message: &str) -> bool {
+        message == self.missing
+    }
+
+    fn command(self) -> Reply<Command> {
+        // Dock launches usually miss Homebrew. An npm launcher also needs
+        // its interpreter on the child's PATH, not just an absolute filename.
+        let mut extra = Vec::new();
+        if cfg!(target_os = "macos") {
+            extra.push(PathBuf::from("/opt/homebrew/bin"));
+            extra.push(PathBuf::from("/usr/local/bin"));
+            if let Some(home) = env::var_os("HOME").map(PathBuf::from)
+                && home.is_absolute()
+                && home.parent().is_some()
+            {
+                extra.push(home.join(".local/bin"));
+            }
+        }
+        self.command_in(&env::var_os("PATH").unwrap_or_default(), &extra)
+    }
+
+    fn command_in(self, inherited: &OsStr, extra: &[PathBuf]) -> Reply<Command> {
+        // Never search the working directory, which changes for each chat.
+        let dirs: Vec<_> = env::split_paths(inherited)
+            .chain(extra.iter().cloned())
+            .filter(|dir| dir.is_absolute())
+            .collect();
+        let name = format!("{}{}", self.program, env::consts::EXE_SUFFIX);
+        let mut command = dirs
+            .iter()
+            .find_map(|dir| {
+                let program = dir.join(&name);
+                if executable(&program) {
+                    return Some(Command::new(program));
+                }
+                #[cfg(windows)]
+                return self.npm_command(dir, &dirs);
+                #[cfg(not(windows))]
+                None
+            })
+            .ok_or(self.missing)?;
         command
+            .args(self.args)
+            .env("PATH", env::join_paths(dirs).map_err(|_| self.missing)?);
+        Ok(command)
+    }
+
+    // npm creates .cmd wrappers on Windows. Never invoke a shell to run
+    // one. Both published connectors declare dist/index.js as their bin.
+    #[cfg(any(windows, test))]
+    fn npm_command(self, dir: &Path, dirs: &[PathBuf]) -> Option<Command> {
+        let package = self.connector?;
+        let script = dir.join("node_modules").join(package).join("dist/index.js");
+        if !dir.join(self.program).with_extension("cmd").is_file() || !script.is_file() {
+            return None;
+        }
+        let node = dirs
+            .iter()
+            .map(|dir| dir.join("node.exe"))
+            .find(|path| executable(path))?;
+        let mut command = Command::new(node);
+        command.arg(script);
+        Some(command)
     }
 
     pub(super) fn label(self) -> &'static str {
@@ -100,6 +189,20 @@ impl Adapter {
             _ => "Could not start the adapter. Check that its command runs in a terminal.",
         }
     }
+}
+
+fn executable(file: &Path) -> bool {
+    let Ok(metadata) = file.metadata() else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o111 == 0 {
+            return false;
+        }
+    }
+    metadata.is_file()
 }
 
 pub(super) struct Permission {
@@ -205,7 +308,7 @@ async fn run(
 ) -> Reply<()> {
     let dir = working_directory()?;
     let cwd = dir.path().canonicalize().map_err(|_| ENDED)?;
-    let mut command = adapter.command();
+    let mut command = adapter.command()?;
     #[cfg(unix)]
     command.process_group(0);
     let mut child = command
@@ -573,6 +676,79 @@ impl<'a, W: AsyncWrite + Unpin, R: AsyncBufRead + Unpin> Peer<'a, W, R> {
 mod tests {
     use super::*;
 
+    fn install_stub(dir: &Path, name: &str) -> PathBuf {
+        let file = dir.join(name).with_extension(env::consts::EXE_EXTENSION);
+        std::fs::write(&file, b"").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        file
+    }
+
+    #[test]
+    fn adapter_lookup_uses_absolute_path_entries_before_dock_defaults() {
+        let adapter = Adapter::default();
+        let user = tempfile::tempdir().unwrap();
+        let brew = tempfile::tempdir().unwrap();
+        let inherited = env::join_paths([Path::new(""), Path::new("."), user.path()]).unwrap();
+        let lookup = || adapter.command_in(&inherited, &[brew.path().to_owned()]);
+        assert!(adapter.is_missing(lookup().unwrap_err()));
+        let fallback = install_stub(brew.path(), adapter.program);
+        let command = lookup().unwrap();
+        assert_eq!(command.as_std().get_program(), fallback.as_os_str());
+        let path = env::join_paths([user.path(), brew.path()]).unwrap();
+        assert!(
+            command
+                .as_std()
+                .get_envs()
+                .any(|(k, v)| k == "PATH" && v == Some(path.as_os_str()))
+        );
+        let preferred = install_stub(user.path(), adapter.program);
+        assert_eq!(
+            lookup().unwrap().as_std().get_program(),
+            preferred.as_os_str()
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&preferred, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(
+                lookup().unwrap().as_std().get_program(),
+                fallback.as_os_str()
+            );
+        }
+    }
+
+    #[test]
+    fn windows_npm_launch_uses_only_the_known_entry_point_without_a_shell() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = dir.path().join("node.exe");
+        std::fs::rename(install_stub(dir.path(), "runtime"), &node).unwrap();
+        let dirs = [dir.path().to_owned()];
+        for adapter in Adapter::ALL {
+            let launch = || adapter.npm_command(dir.path(), &dirs);
+            let marker = dir.path().join(adapter.program).with_extension("cmd");
+            std::fs::write(marker, "never run this").unwrap();
+            assert!(launch().is_none());
+            let Some(package) = adapter.connector else {
+                continue;
+            };
+            let script = dir
+                .path()
+                .join("node_modules")
+                .join(package)
+                .join("dist/index.js");
+            std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+            std::fs::write(&script, "").unwrap();
+            assert!(adapter.npm_command(dir.path(), &[]).is_none());
+            let command = launch().unwrap();
+            assert_eq!(command.as_std().get_program(), node.as_os_str());
+            assert!(command.as_std().get_args().eq([script.as_os_str()]));
+        }
+    }
+
     #[test]
     fn picker_launches_the_installed_acp_commands_with_separate_arguments() {
         let expected: [(&str, &str, &[&str]); 5] = [
@@ -584,19 +760,22 @@ mod tests {
         ];
         assert_eq!(Adapter::ALL.len(), expected.len());
         for (adapter, (label, program, args)) in Adapter::ALL.into_iter().zip(expected) {
-            let command = adapter.command();
+            let dir = tempfile::tempdir().unwrap();
+            let path = install_stub(dir.path(), program);
+            let command = adapter.command_in(dir.path().as_os_str(), &[]).unwrap();
             assert_eq!(adapter.label(), label);
             assert_eq!(
                 adapter.command_label(),
                 format!("{program} {}", args.join(" ")).trim()
             );
             let missing = adapter.launch_error(std::io::ErrorKind::NotFound);
-            assert!(missing.contains(program) && missing.contains(label));
+            assert!(adapter.is_missing(missing) && missing.contains(label));
+            assert!(missing.contains("setup"));
             assert_ne!(
                 missing,
                 adapter.launch_error(std::io::ErrorKind::PermissionDenied)
             );
-            assert_eq!(command.as_std().get_program(), program);
+            assert_eq!(command.as_std().get_program(), path.as_os_str());
             assert!(
                 command
                     .as_std()
@@ -819,6 +998,7 @@ mod tests {
                     Err(adapter.sign_in)
                 );
                 assert!(adapter.sign_in.contains(adapter.label()));
+                assert!(adapter.sign_in.contains(adapter.sign_in_command));
             }
         }
     }

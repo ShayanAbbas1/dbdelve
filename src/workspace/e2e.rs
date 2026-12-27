@@ -38,6 +38,9 @@ fn launch(cx: &mut TestAppContext) -> (Entity<Workspace>, &mut VisualTestContext
     launch_with(cx, Vec::new())
 }
 
+pub(super) struct InstalledAgent(pub(super) bool);
+impl gpui::Global for InstalledAgent {}
+
 /// `launch` with these plugins discovered.
 fn launch_with<'a>(
     cx: &'a mut TestAppContext,
@@ -54,6 +57,7 @@ fn launch_with<'a>(
             .expect("bundled fonts must be loadable");
         gpui_component::init(cx);
         cx.set_global(Fonts::default());
+        cx.set_global(InstalledAgent(true));
         theme::user::reload();
         let theme = theme::starting_theme(theme::Appearance::of_system(cx.window_appearance()));
         theme.apply_to_components(cx);
@@ -54861,6 +54865,62 @@ fn chat_respects_ai_features_and_hands_focus_back_to_the_query(cx: &mut TestAppC
         assert!(cx.debug_bounds("agent-chat").is_none());
         assert!(cx.debug_bounds("send-chat").is_none());
         assert!(workspace.read_with(cx, |w, _| w.chat.is_none()));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn chat_checks_the_selected_agent_without_sending_or_losing_a_draft(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_resize(gpui::size(gpui::px(1060.), gpui::px(790.)));
+        workspace.update(cx, |w, cx| {
+            cx.set_global(InstalledAgent(false));
+            w.set_ai_features(true, cx);
+        });
+        settle(cx);
+        click_selector(cx, "agent-chat");
+        let panel = cx.debug_bounds("agent-panel").unwrap();
+        assert!(cx.debug_bounds("chat-example").is_none());
+        for (selector, command) in [
+            (
+                "copy-connector",
+                "npm install -g @agentclientprotocol/codex-acp",
+            ),
+            ("copy-sign-in", "codex-acp cli login"),
+        ] {
+            let copy = cx.debug_bounds(selector).unwrap();
+            assert_eq!(copy.intersect(&panel), copy);
+            click_selector(cx, selector);
+            assert_eq!(cx.read_from_clipboard().unwrap().text().unwrap(), command);
+        }
+        click_selector(cx, "agent-chat-input");
+        cx.simulate_input("A private draft");
+        press(cx, "enter");
+        click_selector(cx, "send-chat");
+        assert_eq!(workspace.read_with(cx, |w, _| w.chat_read_turn()), Some(0));
+        click_selector(cx, "check-agent");
+        assert!(cx.debug_bounds("agent-still-missing").is_some());
+        click_selector(cx, "chat-adapter");
+        click_selector(cx, "chat-option-2");
+        assert!(cx.debug_bounds("copy-connector").is_none());
+        assert!(cx.debug_bounds("agent-still-missing").is_none());
+        click_selector(cx, "copy-sign-in");
+        assert_eq!(
+            cx.read_from_clipboard().unwrap().text().unwrap(),
+            "opencode auth login"
+        );
+        cx.update(|_, cx| cx.set_global(InstalledAgent(true)));
+        click_selector(cx, "check-agent");
+        assert!(cx.debug_bounds("agent-installation").is_none());
+        assert!(cx.debug_bounds("chat-example").is_some());
+        click_selector(cx, "agent-chat-input");
+        cx.simulate_keystrokes("secondary-a secondary-c");
+        assert_eq!(
+            cx.read_from_clipboard().unwrap().text().unwrap(),
+            "A private draft"
+        );
+        assert_eq!(workspace.read_with(cx, |w, _| w.chat_read_turn()), Some(0));
         quit(workspace, cx);
     });
 }

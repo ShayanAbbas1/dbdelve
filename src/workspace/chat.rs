@@ -1,6 +1,9 @@
 //! A proposal can only reference a grid explicitly attached by the user or
 //! eligible MCP reads that DBDelve completed during this turn.
 
+mod setup;
+
+use self::setup::Availability;
 use super::acp::{self, Adapter, Event};
 use super::chat_result::ResultSet;
 use super::result_chart::{LIMIT, Snapshot, Spec};
@@ -36,6 +39,8 @@ pub(super) struct Chat {
     input: Entity<TextareaState>,
     adapter: Adapter,
     setup: bool,
+    availability: Availability,
+    probe: Option<gpui::Task<()>>,
     mcp: bool,
     mcp_session: Option<String>,
     attachment: Option<(u64, u64)>,
@@ -218,6 +223,8 @@ impl Workspace {
                     input,
                     adapter: Adapter::default(),
                     setup: false,
+                    availability: Availability::Unknown,
+                    probe: None,
                     mcp,
                     mcp_session: None,
                     attachment: None,
@@ -230,6 +237,9 @@ impl Workspace {
                     error: None,
                 }
             });
+            if chat.turns.is_empty() && chat.error.is_none() {
+                chat.check_installation(cx);
+            }
             chat.input.focus_handle(cx).focus(window, cx);
         } else {
             self.refocus_front();
@@ -283,7 +293,7 @@ impl Workspace {
         let Some(chat) = self.chat.as_ref() else {
             return;
         };
-        if chat.busy || chat.error.is_some() {
+        if chat.busy || chat.error.is_some() || !chat.installed() {
             return;
         }
         let question = chat.input.read(cx).value().trim().to_owned();
@@ -525,6 +535,9 @@ Use bar, line or area. Use zero-based column indexes and y:null for counts group
                 }
                 Event::Permission(request) => chat.permission = Some(request),
                 Event::Failed(reason) => {
+                    if chat.adapter.is_missing(reason) {
+                        chat.availability = Availability::Missing;
+                    }
                     chat.error = Some(reason);
                     chat.busy = false;
                 }
@@ -606,7 +619,7 @@ Use bar, line or area. Use zero-based column indexes and y:null for counts group
             return None;
         }
         let chat = self.chat.as_ref()?;
-        let t = popup_theme(cx);
+        let t = *theme(cx);
         let grid = self.shared_grid(cx);
         let current = grid.map(ResultGrid::fetched_revision);
         let mut history = div()
@@ -618,7 +631,16 @@ Use bar, line or area. Use zero-based column indexes and y:null for counts group
             .pb(px(layout::SPACE_SM))
             .track_scroll(&chat.scroll);
         if chat.turns.is_empty() && chat.error.is_none() {
-            history = history.child(chat.introduction(self, t, cx));
+            if chat.installed() {
+                history = history.child(chat.introduction(self, t, cx));
+            } else if chat.availability == Availability::Unknown {
+                history = history.child(
+                    div()
+                        .pt(px(layout::SPACE_LG))
+                        .text_color(t.text_muted)
+                        .child(format!("Looking for {}…", chat.adapter.label())),
+                );
+            }
         }
         let page = chat.history_page;
         let range = history_range(chat.turns.len(), page);
@@ -628,12 +650,13 @@ Use bar, line or area. Use zero-based column indexes and y:null for counts group
             history =
                 history.child(chat.turns[index].render(index, current, chat.adapter, self, t, cx));
         }
+        if chat.availability.missing() {
+            history = history.child(chat.installation(t, cx));
+        }
         let mut panel = div()
             .id("agent-panel")
             .debug_selector(|| "agent-panel".into())
-            // This persistent reading surface needs a solid backing even if
-            // the platform cannot blur windows underneath a glass theme.
-            .bg(t.overlay)
+            .bg(t.panel_glass())
             .size_full()
             .flex()
             .flex_col()
@@ -752,6 +775,8 @@ impl Chat {
                 }
             }
         });
+        self.probe = None;
+        self.availability = Availability::Ready;
         self.session = Some(Live {
             prompts,
             _reader: reader,
@@ -880,6 +905,8 @@ impl Chat {
                                     if adapter != current {
                                         chat.clear_session();
                                         chat.adapter = adapter;
+                                        chat.availability = Availability::Unknown;
+                                        chat.check_installation(cx);
                                     }
                                     chat.input.focus_handle(cx).focus(window, cx);
                                     cx.notify();
@@ -949,6 +976,7 @@ impl Chat {
                                         chat.error = Some("Stopped. Start a new chat to continue.");
                                     } else {
                                         chat.clear_session();
+                                        chat.check_installation(cx);
                                         chat.input.update(cx, |input, cx| {
                                             input.set_value("", window, cx)
                                         });
@@ -978,10 +1006,10 @@ impl Chat {
                         .text_size(px(layout::chrome(layout::TEXT_SM)))
                         .whitespace_normal()
                         .child(format!(
-                            "Install and sign in to {} outside DBDelve. Make this launch command available on your PATH.",
-                            self.adapter.label()
+                            "Run “{}” in a terminal to sign in. DBDelve starts {} automatically on your first message.",
+                            self.adapter.sign_in_command, self.adapter.label()
                         ))
-                        .when(self.error.is_none(), |d| d.child(self.command(t)))
+                        .child(self.command(t))
                         .child(div().text_color(t.text_muted).child(
                             "The agent’s own tools can send prompts and results to its provider. DBDelve permissions apply only to DBDelve tools.",
                         )),
@@ -1034,7 +1062,9 @@ impl Chat {
             .border_t_1()
             .border_color(t.border)
             .child(div().text_color(t.danger).child(error))
-            .child(self.command(t))
+            .when(!self.adapter.is_missing(error) && !self.setup, |d| {
+                d.child(self.command(t))
+            })
             .when(!self.turns.is_empty(), |panel| {
                 panel.child(
                     div()
@@ -1077,6 +1107,7 @@ impl Chat {
                                             chat.turns.last().map(|turn| turn.question.clone())
                                     {
                                         chat.clear_session();
+                                        chat.check_installation(cx);
                                         chat.input.update(cx, |input, cx| {
                                             input.set_value(question, window, cx)
                                         });
@@ -1261,8 +1292,11 @@ impl Chat {
         } else {
             "Attach columns for one message. Shares names and types from an agent-visible result with schema access."
         };
-        let ready =
-            !self.busy && self.error.is_none() && !stale && has_message(self.input.read(cx));
+        let ready = self.installed()
+            && !self.busy
+            && self.error.is_none()
+            && !stale
+            && has_message(self.input.read(cx));
         let side = px(layout::chrome(layout::CONTROL_HEIGHT));
         let send = ui::control("send-chat", Tone::Quiet, Control::Standard)
             .w(side)
@@ -1271,7 +1305,11 @@ impl Chat {
             .flex_shrink_0()
             .debug_selector(|| "send-chat".into())
             .accessibility_label("Send message")
-            .tooltip("Enter to send · Shift+Enter for a new line")
+            .tooltip(if self.installed() {
+                "Enter to send · Shift+Enter for a new line"
+            } else {
+                "Finish agent setup to send your draft"
+            })
             .disabled(!ready)
             .when(ready, |button| {
                 button
