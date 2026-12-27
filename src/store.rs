@@ -1537,14 +1537,16 @@ fn decode_mixed(text: &str, unavailable: &[bool]) -> Result<ProfileList, String>
 /// Each supported profile above an unavailable one, as its id and how many
 /// above it share that id: where [`interleaved`] puts it back.
 fn follows<'a>(ids: impl Iterator<Item = &'a str>) -> Vec<(String, usize)> {
-    let ids = ids.collect::<Vec<_>>();
-    ids.iter()
-        .enumerate()
-        .map(|(at, id)| {
-            let before = ids[..at].iter().filter(|earlier| *earlier == id).count();
-            (id.to_string(), before)
-        })
-        .collect()
+    // A missing plugin can leave many profiles to place. Count each id as
+    // it passes rather than searching the whole prefix for every occurrence.
+    let mut seen = HashMap::with_capacity(ids.size_hint().0);
+    ids.map(|id| {
+        let count = seen.entry(id).or_insert(0);
+        let before = *count;
+        *count += 1;
+        (id.to_owned(), before)
+    })
+    .collect()
 }
 
 /// The profile file the way `ProfileFile`'s derive reads it, but with its
