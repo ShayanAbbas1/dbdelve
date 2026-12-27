@@ -544,6 +544,9 @@ impl Workspace {
             return;
         }
         let generation = profile.generation;
+        // A schema switch can return to the original name without opening
+        // another connection. Results from before that switch are stale.
+        let scope = profile.confirmed_scope();
         let opening =
             agent_read::open_agent(cx.background_executor(), config.clone(), profile.id.clone());
         cx.spawn(async move |workspace, cx| {
@@ -551,6 +554,7 @@ impl Workspace {
                 w.profile().is_some_and(|p| {
                     p.id == owner.id
                         && p.generation == generation
+                        && p.confirmed_scope() == scope
                         && sources[0].matches(p)
                         && p.session.objects.iter().any(|tab| {
                             matches!(&tab.body, ObjectBody::Board(b) if b.refreshing(revision))

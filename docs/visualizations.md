@@ -23,8 +23,11 @@ Use the **Back** and **Forward** arrows beside the dashboard title to revisit
 your last 32 filter changes. One click on a heatmap cell sets both dimensions
 in a single step. Dragging a range handle also counts as one step. After
 going back, changing a filter starts a new path. Navigation uses the current
-results locally and never runs SQL. Loading a board, applying a layout or
-refreshing the results starts a fresh history.
+results locally and never runs SQL. Layout changes keep compatible filters
+and their history. If **Undo** removes a dataset, a linked selection stays
+on a remaining dataset with the same unambiguous column name and exact
+value. Steps that become identical collapse into one. Loading a board or
+refreshing its results starts a fresh history.
 
 For example, suppose the result has columns `month`, `revenue`, `region`
 and `orders`, in that order, with months in chronological order. Paste this
@@ -373,8 +376,9 @@ the current dashboard intact. Inspect again after a conflict. **Undo**
 and **Redo** step through up to 24 layout changes in the tab, including
 added datasets. Filter navigation uses **Back** and **Forward**. Save
 explicitly to keep changes on disk. Turn off **Live editing** in the tab
-to stop access. Closing the tab, hiding the connection, disconnecting
-agents or denying schema, read or open-tab access also ends the grant.
+to stop access. Closing the tab, switching databases or schemas, hiding
+the connection, disconnecting agents or denying schema, read or open-tab
+access also ends the grant.
 Refreshing the data or loading another snapshot starts a fresh edit
 history and requires a new grant.
 

@@ -56394,6 +56394,69 @@ fn dashboard_refresh_requires_a_confirmed_schema_throughout_the_read(cx: &mut Te
     });
 }
 
+#[cfg(unix)]
+#[gpui::test]
+fn returning_to_the_same_schema_does_not_restore_a_live_grant_or_a_pending_refresh(
+    cx: &mut TestAppContext,
+) {
+    use super::board_data::Source;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_duckdb_seeded(
+            cx,
+            "ai_features = true",
+            "agent_visible = true",
+            "CREATE SCHEMA other; CREATE TABLE t AS SELECT 1 AS n UNION ALL SELECT 2;",
+            "",
+        );
+        resize_to(&workspace, cx, 1500., true);
+        run_command(&workspace, cx, Command::TurnOnAgentAccess);
+        workspace.update(cx, |w, cx| assert!(w.set_schema("main".into(), cx)));
+        settle(cx);
+        run_in_front(&workspace, cx, "SELECT n FROM t ORDER BY n");
+        let source = workspace.update_in(cx, |w, window, cx| {
+            let source = Source::capture(w.profile().unwrap(), cx).unwrap();
+            w.open_board(String::new(), window, cx);
+            source
+        });
+        settle(cx);
+        click_selector(cx, "board-filter-0");
+        click_selector(cx, "board-live-editing");
+        click_selector(cx, "board-live-confirm");
+        workspace.update(cx, |w, cx| {
+            let board = w.board_mut().unwrap();
+            assert!(board.live_editing());
+            assert_eq!(board.visible_rows(), 1);
+            board.hold_refresh(42);
+            w.refresh_board(vec![source], 42, cx);
+            assert!(w.board().unwrap().refreshing(42));
+            assert!(w.set_schema("other".into(), cx));
+            assert!(!w.board().unwrap().live_editing());
+            assert!(w.dashboard_access_scope().is_none());
+            assert!(w.set_schema("main".into(), cx));
+            // Complete the round trip before the refresh worker can land.
+            let p = w.profile_mut().unwrap();
+            p.confirm_scope(p.scope_revision);
+            assert!(w.dashboard_access_scope().is_some());
+        });
+        drive_until(cx, |cx| {
+            workspace.read_with(cx, |w, _| !w.board().unwrap().refreshing(42))
+        });
+        settle(cx);
+        workspace.read_with(cx, |w, _| {
+            let board = w.board().unwrap();
+            assert!(!board.live_editing());
+            assert_eq!(board.visible_rows(), 1, "kept the filtered snapshot");
+        });
+        click_selector(cx, "board-refresh");
+        click_selector(cx, "board-refresh-confirm");
+        drive_until(cx, |cx| {
+            workspace.read_with(cx, |w, _| w.board().unwrap().visible_rows() == 2)
+        });
+        quit(workspace, cx);
+    });
+}
+
 pub(super) fn save_dashboard_profile(id: &str, path: &str) -> ConnectionConfig {
     let text = sqlite_profile(id, id, "").replace("DB_PATH", &format!("{path:?}"));
     let list = store::decode_profiles(&text, &[]).unwrap();
@@ -56601,6 +56664,85 @@ fn dashboard_tabs_keep_their_own_filters_and_return_focus_to_the_query(cx: &mut 
         cx.simulate_keystrokes("secondary-a");
         cx.simulate_input("select 42");
         assert_eq!(buffer(&workspace, cx), "select 42");
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn save_and_refresh_let_you_review_all_eight_dashboard_queries(cx: &mut TestAppContext) {
+    use super::board_data::{self, Board, Dataset, Source};
+    use gpui::{ScrollDelta, ScrollWheelEvent, TouchPhase, point, px, size};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        let mut datasets = Vec::new();
+        for i in 0..8 {
+            run_in_front(
+                &workspace,
+                cx,
+                &format!("SELECT name FROM birds WHERE id > {i} - 8"),
+            );
+            datasets.push(workspace.read_with(cx, |w, cx| {
+                let p = w.profile().unwrap();
+                let grid = p.session.active_results().unwrap().read(cx).delegate();
+                Dataset {
+                    data: board_data::bounded(grid.result()).unwrap(),
+                    refresh: Some(Source::capture(p, cx).unwrap()),
+                }
+            }));
+        }
+        let last = datasets[7].refresh.as_ref().unwrap().description();
+        let first = datasets.remove(0);
+        workspace.update_in(cx, |w, window, cx| {
+            w.sidebar_hidden = true;
+            w.open_benchmark_board(
+                Board {
+                    name: "Birds".into(),
+                    source: r#"{"title":"Birds","cards":[{"title":"Names","kind":"table"}]}"#
+                        .into(),
+                    data: first.data,
+                    refresh: first.refresh,
+                    extra: datasets,
+                },
+                window,
+                cx,
+            );
+        });
+        cx.simulate_resize(size(px(800.), px(600.)));
+        settle(cx);
+        for (open, confirm) in [
+            ("board-save", "board-save-confirm"),
+            ("board-refresh", "board-refresh-confirm"),
+        ] {
+            click_selector(cx, open);
+            let board = cx.debug_bounds("board").unwrap();
+            let list = cx.debug_bounds("board-sql-list").unwrap();
+            let button = cx.debug_bounds(confirm).unwrap();
+            assert_eq!(button.intersect(&board), button);
+            assert!(list.bottom() <= button.top());
+            let readable = |cx: &mut VisualTestContext, selector| {
+                let sql = cx.debug_bounds(selector).unwrap();
+                let visible = sql.intersect(&list).intersect(&board);
+                assert!(
+                    visible.size.height >= px(70.),
+                    "{selector}: {sql:?} in {list:?}"
+                );
+            };
+            readable(cx, "board-sql-0");
+            cx.simulate_event(ScrollWheelEvent {
+                position: point(list.left() + px(4.), list.center().y),
+                delta: ScrollDelta::Pixels(point(px(0.), px(-2000.))),
+                touch_phase: TouchPhase::Moved,
+                modifiers: gpui::Modifiers::default(),
+            });
+            settle(cx);
+            readable(cx, "board-sql-7");
+            click_selector(cx, "board-sql-7");
+            cx.simulate_keystrokes("secondary-a secondary-c");
+            assert_eq!(clipboard_text(cx), last);
+            assert_eq!(cx.debug_bounds(confirm), Some(button));
+            click_selector(cx, "board-close");
+        }
         quit(workspace, cx);
     });
 }

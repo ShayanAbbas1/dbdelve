@@ -1996,7 +1996,10 @@ impl Studio {
                 .into_any_element(),
             Page::Save | Page::Refresh => {
                 let board = &current?.board;
-                let mut review = panel(t).max_h_full().child(title(board.name.clone()));
+                let mut review = panel(t)
+                    .max_h_full()
+                    .min_h_0()
+                    .child(title(board.name.clone()));
                 let mut actions = strip().flex_wrap().flex_shrink_0();
                 if self.page == Page::Save {
                     if self
@@ -2055,17 +2058,29 @@ impl Studio {
                         cx,
                     ));
                 }
+                // Keep every statement readable even when the pane cannot
+                // fit all eight previews above the confirmation buttons.
+                let mut queries = div()
+                    .id("board-sql-list")
+                    .debug_selector(|| "board-sql-list".into())
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .min_h_0()
+                    .overflow_y_scroll();
                 for (index, sql) in self.queries.iter().enumerate() {
                     if self.queries.len() > 1 {
-                        review = review.child(
-                            line(format!("Dataset {index}")).font_weight(FontWeight::MEDIUM),
+                        queries = queries.child(
+                            line(format!("Dataset {index}"))
+                                .flex_shrink_0()
+                                .font_weight(FontWeight::MEDIUM),
                         );
                     }
-                    review = review.child(
+                    queries = queries.child(
                         div()
                             .id(("board-sql", index))
                             .debug_selector(move || format!("board-sql-{index}"))
-                            .min_h_0()
+                            .flex_shrink_0()
                             .h(px(if self.queries.len() > 1 { 130. } else { 260. }))
                             .p(px(12.))
                             .bg(t.panel)
@@ -2077,6 +2092,9 @@ impl Studio {
                                     .aria_label("Refresh SQL"),
                             ),
                     );
+                }
+                if !self.queries.is_empty() {
+                    review = review.child(queries);
                 }
                 review.child(actions).into_any_element()
             }

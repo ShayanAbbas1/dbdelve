@@ -153,6 +153,9 @@ impl Workspace {
     pub(super) fn dashboard_access_allowed(&self) -> bool {
         self.chat_tools_available()
             && self.live_policy_allows_editing()
+            && self
+                .profile()
+                .is_some_and(|p| p.confirmed_scope().is_some())
             && self.chat_dashboard_available()
     }
 
@@ -163,6 +166,7 @@ impl Workspace {
         let p = self.profile()?;
         serde_json::to_string(&(
             &p.id,
+            p.confirmed_scope()?,
             p.config.snapshot_key(),
             p.config.schema(),
             p.active_database(),
@@ -179,7 +183,7 @@ impl Workspace {
         }
     }
 
-    fn revoke_grants(&mut self, profile_id: Option<&str>) {
+    pub(super) fn revoke_grants(&mut self, profile_id: Option<&str>) {
         for p in &mut self.profiles {
             if profile_id.is_some_and(|id| id != p.id) {
                 continue;

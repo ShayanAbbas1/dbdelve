@@ -2430,6 +2430,7 @@ impl Workspace {
         let id = profile.id.clone();
         let revision = profile.invalidate_scope();
         connection.set_database(profile.config.database_name().as_deref());
+        self.revoke_grants(Some(&id));
         let applying = connection.clone();
         let set = spawn_blocking(cx.background_executor(), move || applying.apply_schema());
         self.refresh_explorer(&id, cx);
@@ -2554,6 +2555,7 @@ impl Workspace {
         let (id, generation) = (profile.id.clone(), profile.generation);
         let connection = profile.connection();
         let revision = profile.invalidate_scope();
+        self.revoke_grants(Some(&id));
         self.remember_profiles(cx);
         self.rebuild_explorer_opening(&id, true, Some(picked), cx);
         cx.notify();

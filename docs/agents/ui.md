@@ -521,7 +521,11 @@ splitting the pane never run its SQL. Only the focused copy of a mirrored
 tab mounts the editor and range controls because those widgets keep their
 own focus and measured bounds. Refresh opens a review. Completion finds
 the original tab by its unique pending revision even if another tab is in
-front. A profile or scope change still invalidates the read.
+front. Compare the confirmed scope revision as well as the profile and
+target names. Switching databases or schemas invalidates pending refreshes
+and live editing grants, even when the user switches back. Keep every
+SQL statement reachable by scrolling the review while leaving the action
+buttons in view.
 
 A dashboard stays out of the profile’s restored catalog objects. Only Save
 writes snapshots. Load the library when entering Save or Saved boards so a
@@ -533,7 +537,10 @@ to rows in its result snapshots. The header arrows restore selections and
 range endpoints together, using the same local projections as a new filter.
 Keep the two arrows together when the header wraps. Disable unavailable
 directions so the controls stay in the same place while stepping through
-history.
+history. Layout changes retain compatible selections and ranges. When
+undo removes a dataset, transfer linked selections to an unambiguous
+matching column and value in the retained snapshots, then coalesce
+adjacent identical history entries.
 
 Luau boards run on a worker after opening, applying, refreshing and
 filtering. Each job belongs to one canvas. Discard results made stale by

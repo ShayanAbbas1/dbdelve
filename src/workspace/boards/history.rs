@@ -20,6 +20,25 @@ pub(super) struct FilterHistory {
 }
 
 impl Canvas {
+    // Undoing an append can remove the row that identifies a linked
+    // selection. Use the same name and exact value as normal filtering.
+    fn retained_key(&self, key: Selection, count: usize) -> Option<Selection> {
+        if key.dataset < count {
+            return Some(key);
+        }
+        let value = self.sets[key.dataset].data.rows[key.row].get(key.column);
+        (0..count).find_map(|dataset| {
+            let column = self.linked_column(key, dataset)?;
+            let rows = &self.sets[dataset].data.rows;
+            let row = rows.iter().position(|r| r.get(column) == value)?;
+            Some(Selection {
+                dataset,
+                column,
+                row,
+            })
+        })
+    }
+
     // An edit keeps the original rows in order and can append or undo
     // datasets. Match ranges by dataset and column, not slider position.
     pub(super) fn inherit_filters(&mut self, previous: &Self) {
@@ -44,20 +63,31 @@ impl Canvas {
             }
         }
         let count = self.sets.len();
-        self.selections = previous
-            .selections
-            .iter()
-            .copied()
-            .filter(|s| s.dataset < count)
-            .collect();
-        self.history = previous.history.clone();
-        for entry in &mut self.history.entries {
-            entry.selections.retain(|s| s.dataset < count);
-            entry.ranges = mapping
-                .iter()
-                .map(|&(from, defaults)| from.map_or(defaults, |i| entry.ranges[i]))
-                .collect();
+        let selections = |keys: &[Selection]| {
+            keys.iter()
+                .filter_map(|&s| previous.retained_key(s, count))
+                .collect()
+        };
+        self.selections = selections(&previous.selections);
+        let mut history = FilterHistory::default();
+        for (index, entry) in previous.history.entries.iter().enumerate() {
+            let next = Filters {
+                selections: selections(&entry.selections),
+                ranges: mapping
+                    .iter()
+                    .map(|&(from, defaults)| from.map_or(defaults, |i| entry.ranges[i]))
+                    .collect(),
+            };
+            // Removing a control can collapse several steps into one.
+            // Keep the cursor on that step even with forward history.
+            if history.entries.back() != Some(&next) {
+                history.entries.push_back(next);
+            }
+            if index == previous.history.current {
+                history.current = history.entries.len() - 1;
+            }
         }
+        self.history = history;
         self.recompute_rows();
     }
 

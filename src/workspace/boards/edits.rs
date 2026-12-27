@@ -882,6 +882,62 @@ mod tests {
     }
 
     #[test]
+    fn undoing_an_append_keeps_linked_filters_and_skips_unlinked_history_steps() {
+        let data = db::result(
+            &["region", "day"],
+            &[
+                &[Some("NULL"), Some("1")],
+                &[None, Some("2")],
+                &[Some("North"), Some("3")],
+            ],
+        );
+        let mut s = Studio::from_bounded(Arc::new(data), SOURCE.into(), None, vec![]).unwrap();
+        s.edits.scope = Some("database".into());
+        let extra = Dataset {
+            data: Arc::new(db::result(
+                &["day", "region", "day"],
+                &[
+                    &[Some("1"), Some("North"), Some("2")],
+                    &[Some("1"), None, Some("3")],
+                ],
+            )),
+            refresh: None,
+        };
+        edit(&mut s, SOURCE, vec![extra]).unwrap();
+        let c = s.canvas.as_mut().unwrap();
+        let key = |column, row| {
+            Some(Selection {
+                dataset: 1,
+                column,
+                row,
+            })
+        };
+        c.select(key(1, 0));
+        // Only the appended dataset is filtered by an ambiguous name.
+        c.select(key(0, 0));
+        c.select(key(1, 1));
+        assert_eq!(c.sets[0].rows, [1]);
+        assert!(c.navigate(false));
+        assert_eq!(c.sets[0].rows, [2]);
+
+        restore(&mut s, Change::Undo);
+        let c = s.canvas.as_mut().unwrap();
+        assert_eq!(c.sets[0].rows, [2]);
+        assert!(c.navigate(false));
+        assert_eq!(c.sets[0].rows, [0, 1, 2]);
+        assert!(!c.can_navigate(false));
+        assert!(c.navigate(true));
+        assert_eq!(c.sets[0].rows, [2]);
+        restore(&mut s, Change::Redo);
+        let c = s.canvas.as_mut().unwrap();
+        assert_eq!(c.sets[1].rows, [0]);
+        assert!(c.navigate(true));
+        assert_eq!(c.sets[0].rows, [1]);
+        assert_eq!(c.sets[1].rows, [1]);
+        assert!(!c.can_navigate(true));
+    }
+
+    #[test]
     fn undo_recovers_refresh_links_unless_the_user_removed_sql() {
         let mut s = studio();
         s.edits.scope = Some("database".into());
