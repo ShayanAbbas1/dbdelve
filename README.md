@@ -1,5 +1,13 @@
 # DBDelve desktop demos
 
+## Linked chart history
+
+[Watch Back and Forward on a phone](https://raw.githubusercontent.com/ShayanAbbas1/dbdelve/codex/dashboard-demos/linked-history.mp4) · [Europe in October](linked-history.png) · [Luau source](scale.luau)
+
+Select Europe in the refunds ranking. October revenue changes from $40,800 to $12,240. Back restores all three regions. Forward restores Europe across both queries. The MCP audit stayed unchanged during these actions.
+
+This portrait cut follows the controls, refunds and gross revenue from the same desktop frames. It uses the Dark theme and synthetic SQLite data from the OpenCode demo below.
+
 ## Scoped dashboard filters
 
 [Watch the portrait walkthrough](https://raw.githubusercontent.com/ShayanAbbas1/dbdelve/codex/dashboard-demos/scope.mp4) · [Dark](scope-dark.png) · [Tokyo Night Glass](scope-glass.png) · [Luau source](scale.luau) · [Design choices](decisions.md#scoped-dashboard-filters)

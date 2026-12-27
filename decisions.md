@@ -169,3 +169,10 @@ The first pass established the five agent commands and the second pass looked at
 | Put a separate **Clear all filters** icon beside Back and Forward | The global reset stays in the header as the filter row changes. A tooltip and an accessible label explain its scope. | Include a text button in the filter row or bury the action in a menu |
 | Keep the global reset visible and dim it when unavailable | The controls stay in place even when the board has no active filters. | Hide the icon or allow repeated resets |
 | Treat a reset as one step in filter history | Back restores the complete previous view without rerunning the queries. | Ask for confirmation or record a separate history entry for each cleared filter |
+
+# Linked chart history verification
+
+| Decision | Why | Alternatives considered |
+|---|---|---|
+| Show filters, ranking and revenue together in the portrait clip | Each panel comes from the same frame, so the effect on both queries stays visible on a phone. | Scale down the entire window or pan between charts |
+| Allow more time for the chat test client to receive a reply after initialization | GPUI can spend several seconds drawing and arming the approval dialog on a busy machine. The separate progress checks still catch stalls. | Extend every timeout, retry the entire test or skip the real approval click |
