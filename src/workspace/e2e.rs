@@ -54883,11 +54883,50 @@ fn chat_picker_fits_a_narrow_panel_and_switching_keeps_only_the_draft(cx: &mut T
         settle(cx);
         run_in_front(&workspace, cx, "select 42 as secret");
         click_selector(cx, "agent-chat");
+        let panel = cx.debug_bounds("agent-panel").unwrap();
+        let header = cx.debug_bounds("chat-header").unwrap();
+        let hero = cx.debug_bounds("chat-welcome-mark").unwrap();
+        let small = cx.debug_bounds("chat-provider-mark").unwrap();
+        assert!(hero.size.width > small.size.width && hero.top() > header.bottom());
+        assert_eq!(hero.intersect(&panel), hero);
+        assert!(cx.debug_bounds("copy-agent-command").is_none());
+        let mut bottom = hero.bottom();
+        for (selector, phrase) in [
+            ("chat-example", "dashboard"),
+            ("chat-explore", "duplicate"),
+            ("chat-sql", "SQL query"),
+        ] {
+            let bounds = cx.debug_bounds(selector).unwrap();
+            assert_eq!(bounds.intersect(&panel), bounds);
+            assert!(
+                bounds.top() >= bottom,
+                "{selector} overlaps another starter"
+            );
+            bottom = bounds.bottom();
+            click_selector(cx, selector);
+            // The first click focuses the editable draft. A second starter
+            // cannot replace it, even before the user starts typing.
+            click_selector(
+                cx,
+                if selector == "chat-sql" {
+                    "chat-example"
+                } else {
+                    "chat-sql"
+                },
+            );
+            cx.simulate_keystrokes("secondary-a secondary-c");
+            assert!(
+                cx.read_from_clipboard()
+                    .unwrap()
+                    .text()
+                    .unwrap()
+                    .contains(phrase)
+            );
+            cx.simulate_keystrokes("backspace");
+            settle(cx);
+        }
         cx.simulate_input("Draft question");
         click_selector(cx, "chat-columns");
-        let panel = cx.debug_bounds("agent-panel").unwrap();
-        let trigger = cx.debug_bounds("chat-adapter").unwrap();
-        assert!(trigger.left() >= panel.left() && trigger.right() <= panel.right());
         // GPUI's debug_bounds takes a static selector. Keep the picker test
         // in sync with the catalog as the adapter list changes.
         let options: Vec<(&'static str, &'static str, &'static str)> = Adapter::ALL
@@ -54912,17 +54951,32 @@ fn chat_picker_fits_a_narrow_panel_and_switching_keeps_only_the_draft(cx: &mut T
                 assert_eq!(logo.intersect(&bounds), logo, "{mark} clipped in {option}");
             }
             click_selector(cx, row);
+            let mut right = header.left();
+            for selector in ["chat-adapter", "chat-setup", "reset-chat", "hide-chat"] {
+                let button = cx.debug_bounds(selector).unwrap();
+                assert_eq!(button.intersect(&header), button, "{selector} clipped");
+                assert!(button.left() >= right, "{selector} overlaps its neighbor");
+                right = button.right();
+            }
+            let trigger = cx.debug_bounds("chat-adapter").unwrap();
             let logo = cx.debug_bounds("chat-provider-mark").unwrap();
             assert_eq!(logo.intersect(&trigger), logo);
             assert!(
                 logo.right() <= cx.debug_bounds(selected).unwrap().left(),
                 "{selected}"
             );
+            click_selector(cx, "chat-setup");
+            let details = cx.debug_bounds("chat-setup-details").unwrap();
+            let copy = cx.debug_bounds("copy-agent-command").unwrap();
+            assert_eq!(details.intersect(&panel), details);
+            assert_eq!(copy.intersect(&details), copy);
             click_selector(cx, "copy-agent-command");
             assert_eq!(
                 cx.read_from_clipboard().unwrap().text().unwrap(),
                 Adapter::ALL[i].command_label()
             );
+            click_selector(cx, "chat-setup");
+            assert!(cx.debug_bounds("copy-agent-command").is_none());
         }
         let (prompts, mut sent) = mpsc::channel(1);
         let (adapter, events) = mpsc::channel(4);
@@ -54988,8 +55042,15 @@ fn chat_recovers_only_an_explicit_draft_after_a_hidden_request_disconnects(
                 "{selector} {button:?} clipped by {panel:?}"
             );
         };
-        for selector in ["chat-example", "copy-agent-command", "send-chat"] {
+        for selector in ["chat-example", "chat-setup", "send-chat"] {
             assert_visible(cx, selector);
+        }
+        let composer = cx.debug_bounds("chat-composer").unwrap();
+        let input = cx.debug_bounds("agent-chat-input").unwrap();
+        for selector in ["chat-mcp", "chat-columns", "send-chat"] {
+            let control = cx.debug_bounds(selector).unwrap();
+            assert_eq!(control.intersect(&composer), control, "{selector}");
+            assert!(input.bottom() <= control.top(), "{selector}");
         }
         click_selector(cx, "chat-example");
         assert!(sent.try_recv().is_err());
@@ -54998,6 +55059,7 @@ fn chat_recovers_only_an_explicit_draft_after_a_hidden_request_disconnects(
         assert!(prompt.contains("orders"));
         let question = prompt.lines().next().unwrap();
         assert!(question.contains("dashboard"));
+        assert_visible(cx, "chat-working");
         click_selector(cx, "hide-chat");
         let (answer, mut decision) = oneshot::channel();
         adapter
@@ -55010,6 +55072,16 @@ fn chat_recovers_only_an_explicit_draft_after_a_hidden_request_disconnects(
         settle(cx);
         click_selector(cx, "agent-chat-pending");
         assert!(cx.debug_bounds("chat-permission").is_some());
+        assert!(cx.debug_bounds("chat-working").is_none());
+        for selector in [
+            "chat-permission-scope",
+            "chat-permission-allow",
+            "chat-permission-deny",
+            "chat-composer",
+            "send-chat",
+        ] {
+            assert_visible(cx, selector);
+        }
         drop(adapter);
         settle(cx);
         assert!(cx.debug_bounds("chat-permission").is_none());
@@ -55394,6 +55466,7 @@ fn exercise_mcp_board(cx: &mut TestAppContext, multi: bool) {
         adapter.try_send(Event::Done(true)).unwrap();
         settle(cx);
         assert_eq!(front_dialog(&workspace, cx), None);
+        assert!(cx.debug_bounds("chat-dashboard-source").is_some());
         assert!(cx.debug_bounds("chat-dashboard-sql").is_some());
         if multi {
             assert!(cx.debug_bounds("chat-dashboard-sql-1").is_some());

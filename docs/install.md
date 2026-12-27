@@ -346,7 +346,7 @@ runs SQL because a script or an agent supplied a visualization.
 
 Enable **Settings → AI Features** and open **Agent conversation** in the titlebar.
 Install your preferred CLI or adapter and sign in through the agent first.
-The executable must be on the app's PATH. Pick it from the **Agent** menu.
+The executable must be on the app's PATH. Choose it from the provider menu at the top of the panel.
 
 | Agent | Installation or ACP reference | Command DBDelve runs | Sign in from a terminal |
 | --- | --- | --- | --- |
@@ -366,9 +366,12 @@ turns. Your harness controls sign-in, model availability, usage limits and
 billing. Check which credentials and tools it uses before sending data.
 Prompts, attachments and tool results can reach its provider.
 
-- **Insert example prompt** puts a suggestion into an empty composer.
-  Edit it before sending. The example changes with the available tools
-  and any attached columns.
+- Open **Agent setup and privacy** with the info icon to review the
+  selected agent’s launch command and copy it.
+- Choose a starter to draft a dashboard, data exploration or SQL question.
+  Suggestions adapt to available tools and attached columns. They only fill
+  an empty draft. Edit it, then press **Enter** to send or **Shift+Enter**
+  for a new line.
 - The database icon (**Use shared connections**) starts on when this window
   already serves agents as you first open the panel. Check the scope beside
   the icon before sending. The agent can use **all shared connections**
