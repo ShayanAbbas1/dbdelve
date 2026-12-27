@@ -13444,6 +13444,7 @@ fn users_tab_with_roles(
                 UsersEvent::Select(name, _) => format!("select {name}"),
                 UsersEvent::Edit(name) => format!("edit {name}"),
                 UsersEvent::ShowGrants(name) => format!("grants {name}"),
+                UsersEvent::SetLogin(name, login) => format!("login {name} {login}"),
                 _ => "other".into(),
             })
         })
@@ -13582,15 +13583,20 @@ fn a_right_click_on_a_users_row_offers_the_detail_panels_actions_for_that_row(
             }
             press(cx, "enter");
         };
-        // bo: Edit…, Reset Password…, Show Grants, Deactivate…. The right
-        // click picks the row first, as a left one does.
+        // bo: Edit…, Show Grants, Reset Password…, Copy DROP ROLE,
+        // Deactivate…. The right click picks the row first, as a left one
+        // does.
         menu_item(cx, "users-row-bo", 0);
         assert_eq!(*events.borrow(), ["select bo", "edit bo"]);
         events.borrow_mut().clear();
-        menu_item(cx, "users-row-bo", 2);
+        menu_item(cx, "users-row-bo", 1);
         assert_eq!(*events.borrow(), ["grants bo"]);
         events.borrow_mut().clear();
-        // A role has no password to reset: Edit…, Show Grants, Allow Login….
+        menu_item(cx, "users-row-bo", 4);
+        assert_eq!(*events.borrow(), ["login bo false"]);
+        events.borrow_mut().clear();
+        // A role has no password to reset: Edit…, Show Grants, Copy DROP ROLE,
+        // Allow Login….
         menu_item(cx, "users-row-reporting", 1);
         assert_eq!(*events.borrow(), ["select reporting", "grants reporting"]);
         view.read_with(cx, |view, _| assert_eq!(view.selected(), Some("reporting")));

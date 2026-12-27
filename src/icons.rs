@@ -67,6 +67,9 @@ const ICONS: &[(&str, &IconData)] = &[
     ("icons/globe.svg", icondata_lu::LuGlobe),
     ("icons/map.svg", icondata_lu::LuMap),
     ("icons/users.svg", icondata_lu::LuUsers),
+    ("icons/user-plus.svg", icondata_lu::LuUserPlus),
+    ("icons/user-check.svg", icondata_lu::LuUserCheck),
+    ("icons/user-x.svg", icondata_lu::LuUserX),
     ("icons/user.svg", icondata_lu::LuUser),
     ("icons/shield.svg", icondata_lu::LuShield),
     ("icons/lock.svg", icondata_lu::LuLock),
@@ -258,6 +261,11 @@ pub mod icon {
     pub const USERS: &str = "icons/users.svg";
     /// One login.
     pub const USER: &str = "icons/user.svg";
+    pub const NEW_USER: &str = "icons/user-plus.svg";
+    /// Reactivate and Allow Login, which run the same statement.
+    pub const ALLOW_LOGIN: &str = "icons/user-check.svg";
+    pub const DEACTIVATE: &str = "icons/user-x.svg";
+    pub const PASSWORD: &str = "icons/key.svg";
     /// Show Grants, and a superuser.
     pub const SHIELD: &str = "icons/shield.svg";
     /// A role that cannot log in.
@@ -476,6 +484,10 @@ mod tests {
             icon::IMPORT,
             icon::CHOOSE,
             icon::NO_COLOR,
+            icon::NEW_USER,
+            icon::ALLOW_LOGIN,
+            icon::DEACTIVATE,
+            icon::PASSWORD,
             icon::AGENT_VISIBLE,
             icon::AGENT_MARK,
             icon::HARNESS_CLAUDE,

@@ -3548,15 +3548,15 @@ mod tests {
         );
         assert_eq!(
             role_node_actions(&role(true), Some(&read(true, None)), true),
-            [Edit, ResetPassword, ShowGrants, Deactivate, CopyDropRole]
+            [Edit, ShowGrants, ResetPassword, CopyDropRole, Deactivate]
         );
         assert_eq!(
             role_node_actions(&role(true), Some(&read(false, Some(true))), true),
-            [Edit, ResetPassword, ShowGrants, Reactivate, CopyDropRole]
+            [Edit, ShowGrants, ResetPassword, CopyDropRole, Reactivate]
         );
         assert_eq!(
             role_node_actions(&role(false), Some(&read(false, None)), true),
-            [Edit, ShowGrants, AllowLogin, CopyDropRole]
+            [Edit, ShowGrants, CopyDropRole, AllowLogin]
         );
         assert!(role_node_actions(&role(false), None, true).is_empty());
         assert!(role_node_actions(&Node::Group, None, true).is_empty());

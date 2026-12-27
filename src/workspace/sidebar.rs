@@ -1387,6 +1387,7 @@ impl Workspace {
                     name.as_deref(),
                     actions,
                     &menu_workspace,
+                    cx,
                 );
             }
             let Some(node) = state.connections_node(id) else {
