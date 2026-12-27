@@ -2947,6 +2947,36 @@ fn text_typed_in_an_open_cell_keeps_its_tab_open_for_the_discard_question(cx: &m
 }
 
 #[gpui::test]
+fn clearing_a_palette_search_keeps_the_field_ready_for_typing(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_keystrokes("secondary-shift-p");
+        settle(cx);
+        cx.simulate_input("zzzzzzzz");
+        settle(cx);
+        assert_palette_matches(&workspace, cx, &[]);
+        for key in ["up", "down", "enter"] {
+            cx.simulate_keystrokes(key);
+            settle(cx);
+            workspace.read_with(cx, |workspace, cx| {
+                let palette = workspace.palette.as_ref().expect("the palette stays open");
+                assert_eq!(palette.read(cx).selected_row(), None, "after {key}");
+            });
+        }
+        assert_palette_matches(&workspace, cx, &[]);
+
+        click_selector(cx, "palette-clear");
+        assert!(cx.debug_bounds("palette-clear").is_none());
+        cx.simulate_input("^Settings$");
+        settle(cx);
+        assert_palette_matches(&workspace, cx, &["Settings"]);
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn the_command_palette_opens_on_the_welcome_surface(cx: &mut TestAppContext) {
     // A `PG*` connection from the environment opens in place of the welcome
     // surface, as CI's live-test job sets.
@@ -18613,7 +18643,7 @@ fn agent_access_rows(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) 
     workspace.read_with(cx, |workspace, _| {
         crate::palette::agent_items(workspace)
             .into_iter()
-            .map(|item| item.label)
+            .map(|item| item.label.to_string())
             .filter(|label| label != "Copy Claude Code registration")
             .collect()
     })
@@ -37501,7 +37531,7 @@ fn history_sql(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec
             .session
             .history
             .iter()
-            .map(|entry| entry.sql.clone())
+            .map(|entry| entry.sql.to_string())
             .collect()
     })
 }
@@ -37528,7 +37558,7 @@ fn a_row_send_is_recorded_in_history(cx: &mut TestAppContext) {
         assert!(held[1].contains("'robin'"), "{held:?}");
         let on_file: Vec<String> = store::history("e2e")
             .into_iter()
-            .map(|entry| entry.sql)
+            .map(|entry| entry.sql.to_string())
             .collect();
         assert_eq!(on_file, held, "newest first, as the file reads back");
         let notice = shown_notice(&workspace, cx).expect("the last send is on the status line");
