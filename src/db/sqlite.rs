@@ -737,6 +737,8 @@ impl<F: Fn(&str) -> Result<QueryResult, DbError>> Schema<F> {
         // SQLite preserves the spelling in REFERENCES. Resolve it against
         // this schema's tables once: sqlite_master has no index on name, so
         // a correlated lookup scans the catalog for every key column.
+        // Like SQLite's NOCASE, fold ASCII only. Leave unknown names alone:
+        // graph assembly drops references to absent or excluded tables.
         if !foreign_keys.rows.is_empty() {
             let names: HashMap<_, _> = columns
                 .rows
@@ -3119,6 +3121,32 @@ SELECT count(*) FROM counting
                 columns: vec![0]
             }
         );
+    }
+
+    #[test]
+    fn a_graph_folds_only_ascii_and_only_within_the_parent_schema() {
+        let graph = memory(
+            r#"CREATE TABLE missing (id INTEGER PRIMARY KEY);
+               ATTACH ':memory:' AS "team's.db";
+               CREATE TABLE "team's.db"."Équipe" (id INTEGER PRIMARY KEY AUTOINCREMENT);
+               CREATE TABLE "team's.db".child (
+                   local_id INT REFERENCES "ÉQUIPE" (id),
+                   other_case INT REFERENCES "équipe" (id),
+                   other_schema INT REFERENCES missing (id),
+                   hidden INT REFERENCES SQLITE_SEQUENCE (seq)
+               );"#,
+        )
+        .schema_graph(&["main".into(), "team's.db".into()])
+        .unwrap();
+        assert_eq!(graph.tables.len(), 3);
+        assert_eq!(graph.keys.len(), 1);
+        assert_eq!(graph.keys[0].columns, [0]);
+        let crate::db::KeyTarget::Table { table, .. } = graph.keys[0].referenced else {
+            panic!("expected the local parent");
+        };
+        let parent = &graph.tables[table as usize];
+        assert_eq!(parent.schema.as_ref(), "team's.db");
+        assert_eq!(parent.name.as_ref(), "Équipe");
     }
 
     #[test]
