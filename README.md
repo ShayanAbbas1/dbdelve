@@ -1,5 +1,17 @@
 # DBDelve desktop demos
 
+## Regional rankings
+
+[Watch the 24-second portrait walkthrough](https://raw.githubusercontent.com/ShayanAbbas1/dbdelve/codex/dashboard-demos/ranking.mp4) · [Dark in Q3](ranking-dark.png) · [Tokyo Night Glass in Q4](ranking-glass.png) · [Luau source](linked.luau) · [Design choices](decisions.md#motion-in-rankings)
+
+Asia Pacific moves from third to first as the date range changes. Selecting its Q4 bar filters both saved results locally to three rows each.
+
+| July to September | October to December |
+| --- | --- |
+| ![Dark dashboard](ranking-dark.png) | ![Glass dashboard](ranking-glass.png) |
+
+OpenCode and the Codex adapter used scripted local model responses and real DBDelve MCP calls against synthetic SQLite data. The video uses cropped desktop footage from OpenCode. Software rendering can skip intermediate frames. A separate GPUI test checks how bar widths change over time and verifies reduced motion.
+
 ## Agent panel
 
 **[Watch the 31-second portrait walkthrough](https://raw.githubusercontent.com/ShayanAbbas1/dbdelve/codex/dashboard-demos/panel.mp4)**

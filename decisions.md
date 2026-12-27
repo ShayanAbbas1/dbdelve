@@ -119,3 +119,13 @@ The first pass established the five agent commands and the second pass looked at
 | Offer three editable starting points | The first actions reflect whether the user can query data or attach a result. Choosing one only fills an empty draft. | A static sample, a blank panel, or sending on click |
 | Keep sharing controls and send in one input area | The person writing a prompt can see access scope next to the action that sends it. | A second toolbar above the editor |
 | Visually separate questions, replies, tool calls and approval prompts | Spacing and code typography make statements easier to check before approving them. | Uniform text blocks or hiding the SQL behind another click |
+
+# Motion in rankings
+
+| Decision | Why | Alternatives considered |
+|---|---|---|
+| Use the existing board-level animation setting | One choice works for both KPIs and rankings in Luau and JSON. Users who prefer reduced motion get immediate changes. | A second ranking setting, automatic motion or script callbacks |
+| Animate the bar fill for a quarter second | A changing width shows a shift in relative size. The final number and click target are available immediately. | Animate the text, move rows between ranks, or replay an entrance from zero |
+| Match categories using the original value | Different values can have identical shortened labels, and a filter can change the first row in a group. Raw rows retain their own identity. | Key by visible label, row index for grouped data, or rank alone |
+| Snap when the order, membership, sign or zero position changes | The previous width could otherwise belong to a different category or the opposite side of zero. | Animate through a reorder or keep the original order after filtering |
+| Scale against visible values and zero | Small groups stay readable after filtering. The tooltip explains the changing scale. Normalizing before subtraction also protects extreme signed values. | Fix the scale at the full snapshot’s maximum, or subtract the raw extremes directly |
