@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use encoding_rs::{DecoderResult, UTF_16BE, UTF_16LE, WINDOWS_1252};
@@ -435,10 +435,27 @@ impl<'de> Deserialize<'de> for Fields {
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Fields, A::Error> {
                 let mut fields: Vec<(String, Json)> = Vec::new();
+                // Most objects have only a few fields. Index the first
+                // position of each key only when a scan becomes costly.
+                let mut positions = HashMap::new();
                 while let Some((key, value)) = map.next_entry::<String, Json>()? {
-                    match fields.iter_mut().find(|(k, _)| *k == key) {
-                        Some(field) => field.1 = value,
-                        None => fields.push((key, value)),
+                    if fields.len() < 32 {
+                        match fields.iter_mut().find(|(k, _)| *k == key) {
+                            Some(field) => field.1 = value,
+                            None => fields.push((key, value)),
+                        }
+                        continue;
+                    }
+                    if positions.is_empty() {
+                        for (at, (name, _)) in fields.iter().enumerate() {
+                            positions.insert(name.clone(), at);
+                        }
+                    }
+                    let at = *positions.entry(key.clone()).or_insert(fields.len());
+                    if at == fields.len() {
+                        fields.push((key, value));
+                    } else {
+                        fields[at].1 = value;
                     }
                 }
                 Ok(Fields(fields))
@@ -649,10 +666,11 @@ fn read_json(text: &str) -> Result<Table, String> {
     };
 
     let mut columns: Vec<String> = Vec::new();
+    let mut seen = HashSet::new();
     for (_, value) in &records {
         if let Json::Object(fields) = value {
             for (key, _) in fields {
-                if !columns.contains(key) {
+                if seen.insert(key.as_str()) {
                     columns.push(key.clone());
                 }
             }
@@ -996,6 +1014,28 @@ mod tests {
             lines.rows.iter().map(|r| r.line).collect::<Vec<_>>(),
             [1, 2]
         );
+    }
+
+    #[test]
+    fn wide_json_keys_keep_their_first_column_and_last_value() {
+        let fields = (0..64)
+            .map(|i| format!(r#""f{i}":{i}"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        let table = read_json(&format!(
+            r#"[{{{fields},"f0":99,"f63":null}},{{"later":1}}]"#
+        ))
+        .unwrap();
+        assert_eq!(table.columns.len(), 65);
+        assert_eq!(table.columns[0], "f0");
+        assert_eq!(table.columns[63], "f63");
+        assert_eq!(table.columns[64], "later");
+        assert_eq!(
+            table.rows[0].cells[0],
+            Cell::Json(Json::Number("99".into()))
+        );
+        assert_eq!(table.rows[0].cells[63], Cell::Json(Json::Null));
+        assert_eq!(table.rows[0].cells[64], Cell::Missing);
     }
 
     #[test]
