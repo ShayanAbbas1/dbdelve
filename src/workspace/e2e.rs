@@ -57016,6 +57016,443 @@ fn exercise_dashboard_tool(cx: &mut TestAppContext, auto_scripts: bool) {
 }
 
 #[cfg(unix)]
+fn dashboard_mcp_reply(
+    workspace: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+    task: std::thread::JoinHandle<serde_json::Value>,
+) -> String {
+    drive_until(cx, |cx| {
+        task.is_finished() || !pending_calls(workspace, cx).is_empty()
+    });
+    assert!(
+        pending_calls(workspace, cx).is_empty(),
+        "unexpected approval"
+    );
+    let reply = task.join().unwrap();
+    settle(cx);
+    reply["content"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{reply}"))
+        .to_owned()
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn standalone_mcp_auto_opens_json_but_waits_for_approval_to_run_luau(cx: &mut TestAppContext) {
+    use crate::agent::{
+        policy::{PolicyLevel, PolicyRow},
+        shim::testing::standalone_session,
+    };
+    use serde_json::json;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_connections(
+            cx,
+            BIRDS,
+            "ai_features = true",
+            &sqlite_profile("birds", "Birds", "agent_visible = true"),
+        );
+        cx.executor().allow_parking();
+        front_saved_sqlite(&workspace, cx);
+        resize_to(&workspace, cx, 1500., true);
+        run_command(&workspace, cx, Command::TurnOnAgentAccess);
+        let policy = |cx: &mut VisualTestContext, level| {
+            workspace.update(cx, |w, cx| {
+                w.set_agent_policy(PolicyRow::OpenTabs, level, cx)
+            });
+            settle(cx);
+        };
+        policy(cx, PolicyLevel::Auto);
+        let call = standalone_session(crate::agent::socket_path().unwrap());
+        let preview = dashboard_mcp_reply(
+            &workspace,
+            cx,
+            call(
+                "execute_sql",
+                json!({
+                    "connection":"Birds", "sql":"SELECT id, name FROM birds ORDER BY id", "preview":true
+                }),
+            ),
+        );
+        let result = preview
+            .lines()
+            .last()
+            .unwrap()
+            .strip_prefix("DBDelve result_id: ")
+            .unwrap_or_else(|| panic!("{preview}"));
+        let render = |layout: &str| {
+            call(
+                "render_dashboard",
+                json!({
+                    "connection":"Birds", "result_ids":[result], "layout":layout
+                }),
+            )
+        };
+        let title = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |w, _| w.board().unwrap().title().to_owned())
+        };
+        let opened = dashboard_mcp_reply(
+            &workspace,
+            cx,
+            render(r#"{"title":"First","cards":[{"kind":"table","title":"Birds"}]}"#),
+        );
+        assert!(opened.starts_with("status: executed"), "{opened}");
+        assert_eq!(title(cx), "First");
+        let held = |cx: &mut VisualTestContext, layout: &str| {
+            let task = render(layout);
+            drive_until(cx, |cx| {
+                task.is_finished() || !pending_calls(&workspace, cx).is_empty()
+            });
+            settle(cx);
+            assert!(!task.is_finished(), "a new script needs approval");
+            assert!(cx.debug_bounds("agent-approval-approve").is_some());
+            assert_eq!(title(cx), "First");
+            task
+        };
+        // A syntax check is safe before review. Executing this layout
+        // would instead exhaust the script budget.
+        let rejected = held(cx, "while true do end");
+        press(cx, "escape");
+        let refusal = dashboard_mcp_reply(&workspace, cx, rejected);
+        assert!(refusal.starts_with("status: rejected"), "{refusal}");
+        assert_eq!(title(cx), "First");
+
+        // Changing a filter binding after a selection is a script error.
+        let script = r#"return dashboard {title="Birds " .. rows(0)[1].name .. " " .. #rows(0),
+            filter=#rows(0)==2 and "name" or "id",
+            cards={kpi {title="Sum",y="id",aggregate="sum"}}}"#;
+        let request = held(cx, script);
+        approve_front(cx);
+        let answer = dashboard_mcp_reply(&workspace, cx, request);
+        assert!(answer.starts_with("status: executed"), "{answer}");
+        wait_for_board_script(&workspace, cx);
+        assert_eq!(title(cx), "Birds wren 2");
+        assert!(workspace.read_with(cx, |w, _| !w.board().unwrap().live_editing()));
+        // A title can contain arbitrary values from the source data.
+        // Ordinary tab metadata must never expose it, even for shared tabs.
+        let check_tabs = |cx: &mut VisualTestContext| {
+            let reply = dashboard_mcp_reply(
+                &workspace,
+                cx,
+                call("list_tabs", json!({"connection":"Birds"})),
+            );
+            let listed: serde_json::Value =
+                serde_json::from_str(reply.strip_prefix("status: executed\n").unwrap()).unwrap();
+            let dashboards: Vec<_> = listed["tabs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|tab| tab["kind"] == "dashboard")
+                .collect();
+            assert_eq!(dashboards.len(), 2, "{listed}");
+            for tab in dashboards {
+                assert_eq!(tab["title"], "Dashboard");
+                assert!(tab.get("table").is_none() && tab.get("rows").is_none());
+            }
+            assert!(
+                !reply.contains("First") && !reply.contains("wren"),
+                "{reply}"
+            );
+        };
+        check_tabs(cx);
+        click_selector(cx, "board-live-editing");
+        click_selector(cx, "board-live-confirm");
+        check_tabs(cx);
+        let id = workspace.read_with(cx, |w, _| w.board().unwrap().dashboard_id());
+        let inspection = |cx: &mut VisualTestContext| {
+            dashboard_mcp_reply(
+                &workspace,
+                cx,
+                call(
+                    "inspect_dashboard",
+                    json!({"connection":"Birds","dashboard_id":id}),
+                ),
+            )
+        };
+        let inspect = |cx: &mut VisualTestContext| -> serde_json::Value {
+            let reply = inspection(cx);
+            serde_json::from_str(reply.strip_prefix("status: executed\n").unwrap()).unwrap()
+        };
+        assert_eq!(inspect(cx)["cards"][0]["value"], 3.);
+        click_selector(cx, "board-filter-0");
+        drive_until(cx, |cx| {
+            workspace.read_with(cx, |w, _| w.board().unwrap().live_revision().is_some())
+        });
+        let failure = inspect(cx);
+        assert_eq!(failure["status"], "failed");
+        assert!(
+            failure["error"].as_str().unwrap().contains("same filter"),
+            "{failure}"
+        );
+        assert!(failure.get("cards").is_none());
+        click_selector(cx, "board-filter-all");
+        wait_for_board_script(&workspace, cx);
+        let restored = inspect(cx);
+        assert_eq!(restored["cards"][0]["value"], 3.);
+        assert!(restored.get("error").is_none());
+
+        policy(cx, PolicyLevel::Deny);
+        assert!(cx.debug_bounds("board-live-editing").is_none());
+        assert!(!inspection(cx).starts_with("status: executed"));
+        policy(cx, PolicyLevel::Auto);
+        assert!(cx.debug_bounds("board-live-editing").is_some());
+        assert!(!inspection(cx).starts_with("status: executed"));
+        assert_eq!(title(cx), "Birds wren 2");
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn chat_can_inspect_and_revise_just_the_shared_dashboard(cx: &mut TestAppContext) {
+    exercise_live_dashboard(cx, true);
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn standalone_mcp_can_inspect_and_revise_just_the_shared_dashboard(cx: &mut TestAppContext) {
+    exercise_live_dashboard(cx, false);
+}
+
+// Drive the MCP handshake, real SQLite read, dashboard tab and local edit
+// history through both clients. Only the in-app chat's ACP peer is simulated.
+#[cfg(unix)]
+fn exercise_live_dashboard(cx: &mut TestAppContext, chat: bool) {
+    use super::acp::{Connection, Event};
+    use crate::agent::shim::testing::{
+        call_through_chat_shim, call_through_the_shim, standalone_session,
+    };
+    use serde_json::{Value, json};
+    use tokio::sync::mpsc;
+
+    const SOURCE: &str = r#"{"title":"Flock","filter":"name","range":"id","cards":[
+        {"kind":"kpi","title":"Count","aggregate":"count"},
+        {"kind":"table","title":"Details"}]}"#;
+    const JSON: &str = r#"{"title":"Totals","filter":"name","range":"id","cards":[
+        {"kind":"kpi","title":"Sum","y":"id","aggregate":"sum","format":"usd"},
+        {"kind":"ranking","title":"By bird","x":"name","y":"id","aggregate":"sum"}]}"#;
+    const SCRIPT: &str = r#"local totals = group_by(rows(1),"name","score","sum")
+        return dashboard {title="Scores", filter="name", range="id", cards={
+            kpi {title="Score", data=totals, y="value", aggregate="sum"},
+            bar {title="By name", dataset=1, x="name", y="score"}
+        }}"#;
+
+    fn parsed(reply: &str) -> Value {
+        let body = reply
+            .strip_prefix("status: executed\n")
+            .unwrap_or_else(|| panic!("{reply}"));
+        serde_json::from_str(body).unwrap_or_else(|_| panic!("Expected a JSON reply, got {body}"))
+    }
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_connections(
+            cx,
+            BIRDS,
+            "ai_features = true",
+            &sqlite_profile("birds", "Birds", "agent_visible = true"),
+        );
+        cx.executor().allow_parking();
+        front_saved_sqlite(&workspace, cx);
+        resize_to(&workspace, cx, 1850., true);
+        run_command(&workspace, cx, Command::TurnOnAgentAccess);
+        run_in_front(
+            &workspace,
+            cx,
+            "SELECT id, name, 'private-cell' AS notes FROM birds ORDER BY id",
+        );
+        let history = history_sql(&workspace, cx);
+        workspace.update_in(cx, |w, window, cx| w.open_board(SOURCE.into(), window, cx));
+        settle(cx);
+        click_selector(cx, "board-filter-1");
+        click_selector(cx, "board-range-start");
+        click_selector(cx, "board-range-start-1");
+        click_selector(cx, "board-live-editing");
+        assert!(workspace.read_with(cx, |w, _| w.board().unwrap().live_inspect().is_null()));
+        click_selector(cx, "board-live-confirm");
+        let id = workspace.read_with(cx, |w, _| w.board().unwrap().dashboard_id());
+        let (adapter, events) = mpsc::channel(4);
+        let (prompts, mut sent) = mpsc::channel(2);
+        let ask = |cx: &mut VisualTestContext, message: &str| {
+            click_selector(cx, "agent-chat-input");
+            cx.simulate_input(message);
+            click_selector(cx, "send-chat");
+        };
+        let session = chat.then(|| {
+            click_selector(cx, "agent-chat");
+            click_selector(cx, "chat-mcp");
+            workspace.update(cx, |w, cx| {
+                w.chat
+                    .as_mut()
+                    .unwrap()
+                    .listen(Connection { prompts, events }, cx)
+            });
+            ask(cx, "Calculate totals");
+            let prompt = sent.try_recv().unwrap();
+            assert!(
+                prompt.contains(&id) && prompt.contains("revision"),
+                "{prompt}"
+            );
+            for private in ["Flock", "private-cell", "SELECT", "Count"] {
+                assert!(!prompt.contains(private), "{prompt}");
+            }
+            workspace.read_with(cx, |w, _| w.chat_read_session().unwrap().to_owned())
+        });
+        let path = crate::agent::socket_path().unwrap();
+        let standalone = standalone_session(path.clone());
+        let call = |cx: &mut VisualTestContext, tool: &str, args: Value| {
+            let task = match &session {
+                Some(key) => call_through_chat_shim(path.clone(), tool, args, key.clone()),
+                None => standalone(tool, args),
+            };
+            dashboard_mcp_reply(&workspace, cx, task)
+        };
+        let list = |cx: &mut VisualTestContext| {
+            parsed(&call(cx, "list_dashboards", json!({"connection":"Birds"})))
+        };
+        let inspect = |cx: &mut VisualTestContext| {
+            call(
+                cx,
+                "inspect_dashboard",
+                json!({"connection":"Birds","dashboard_id":id}),
+            )
+        };
+        let update = |revision: &Value, layout: &str| {
+            json!({
+                "connection":"Birds", "dashboard_id":id, "revision":revision, "layout":layout
+            })
+        };
+        let listed = list(cx);
+        assert_eq!(
+            listed["dashboards"].as_array().unwrap().len(),
+            1,
+            "{listed}"
+        );
+        let summary = &listed["dashboards"][0];
+        assert_eq!(summary["dashboard_id"], id);
+        assert_eq!(summary["active"], true);
+        assert!(summary.get("layout").is_none());
+        let first = parsed(&inspect(cx));
+        assert_eq!(first["revision"], summary["revision"]);
+        assert!(first["revision"].is_string());
+        assert_eq!(first["layout"], SOURCE);
+        assert_eq!(first["datasets"][0]["row_count"], 2);
+        assert_eq!(first["datasets"][0]["visible_rows"], 1);
+        assert_eq!(first["datasets"][0]["columns"][1]["name"], "name");
+        assert_eq!(first["filters"][0]["value"], "tit");
+        assert_eq!(first["filters"][1]["start"], "2");
+        assert_eq!(first["cards"][0]["value"], 1.0);
+        for private in ["private-cell", "wren", "SELECT id"] {
+            assert!(!first.to_string().contains(private));
+        }
+        let edited = parsed(&call(
+            cx,
+            "update_dashboard",
+            update(&first["revision"], JSON),
+        ));
+        assert_eq!(edited["dashboard_id"], id);
+        assert_ne!(edited["revision"], first["revision"]);
+        assert_eq!(edited["render_status"], "projected");
+        assert_eq!(edited["cards"][0]["value"], 2.0);
+        assert_eq!(edited["cards"][0]["display"], "$2.00");
+        let current = parsed(&inspect(cx));
+        assert_eq!(current["layout"], JSON);
+        assert_eq!(current["filters"], first["filters"]);
+        assert_eq!(current["cards"][1]["entries"][0]["label"], "tit");
+        assert_eq!(current["cards"][1]["entries"][0]["value"], 2.0);
+        let rev = &edited["revision"];
+        let rejected = |cx: &mut VisualTestContext, args: Value| {
+            let text = call(cx, "update_dashboard", args);
+            assert!(!text.starts_with("status: executed"), "{text}");
+        };
+        rejected(cx, update(&first["revision"], SOURCE));
+        rejected(
+            cx,
+            update(rev, &JSON.replace("\"y\":\"id\"", "\"y\":\"missing\"")),
+        );
+        rejected(cx, update(rev, "return dashboard {"));
+        rejected(
+            cx,
+            update(
+                rev,
+                r#"return dashboard {title="Broken",cards={
+            data_table {title="OK"}, kpi {title="Bad",aggregate="sum",y="missing"}
+        }}"#,
+            ),
+        );
+        assert_eq!(parsed(&inspect(cx)), current);
+        let extra = call(
+            cx,
+            "execute_sql",
+            json!({
+                "connection":"Birds","preview":true,
+                "sql":"SELECT name, id * 10 AS score FROM birds ORDER BY id"
+            }),
+        );
+        let result = extra
+            .lines()
+            .last()
+            .unwrap()
+            .strip_prefix("DBDelve result_id: ")
+            .unwrap_or_else(|| panic!("{extra}"));
+        let mut append = update(rev, SCRIPT);
+        append["result_ids"] = json!([result]);
+        // An independent client can see the shared tab, but cannot reuse
+        // another client's data receipt.
+        let other = call_through_the_shim(path.clone(), "update_dashboard", append.clone());
+        assert!(!dashboard_mcp_reply(&workspace, cx, other).starts_with("status: executed"));
+        assert_eq!(parsed(&inspect(cx)), current);
+        let changed = parsed(&call(cx, "update_dashboard", append));
+        assert_eq!(changed["language"], "luau");
+        assert_eq!(changed["dataset_count"], 2);
+        assert_eq!(changed["cards"][0]["value"], 20.0);
+        assert_eq!(changed["cards"][1]["points"], 1);
+        let scores = parsed(&inspect(cx));
+        assert_eq!(scores["layout"], SCRIPT);
+        assert_eq!(scores["filters"], first["filters"]);
+        assert_eq!(scores["datasets"][1]["visible_rows"], 1);
+        assert_eq!(scores["datasets"][2]["computed"], true);
+
+        for (selector, title, layout, datasets) in [
+            ("board-undo", "Totals", JSON, 1),
+            ("board-redo", "Scores", SCRIPT, 2),
+        ] {
+            click_selector(cx, selector);
+            drive_until(cx, |cx| {
+                workspace.read_with(cx, |w, _| {
+                    let board = w.board().unwrap();
+                    board.live_revision().is_some() && board.title() == title
+                })
+            });
+            let restored = parsed(&inspect(cx));
+            assert_eq!(restored["dashboard_id"], id);
+            assert_eq!(restored["layout"], layout);
+            assert_eq!(restored["filters"], first["filters"]);
+            assert_eq!(restored["dataset_count"], datasets);
+            assert_ne!(restored["revision"], scores["revision"]);
+        }
+        let revision = parsed(&inspect(cx))["revision"].clone();
+        click_selector(cx, "board-live-editing");
+        assert_eq!(list(cx)["dashboards"], json!([]));
+        assert!(!inspect(cx).starts_with("status: executed"));
+        rejected(cx, update(&revision, SOURCE));
+        assert_eq!(
+            workspace.read_with(cx, |w, _| w.board().unwrap().title().to_owned()),
+            "Scores"
+        );
+        if chat {
+            adapter.try_send(Event::Done(true)).unwrap();
+            settle(cx);
+            ask(cx, "Next question");
+            assert_eq!(sent.try_recv().unwrap(), "Next question");
+            adapter.try_send(Event::Done(true)).unwrap();
+            settle(cx);
+        }
+        assert_eq!(history_sql(&workspace, cx), history);
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
 fn exercise_mcp_board(cx: &mut TestAppContext, multi: bool) {
     use super::acp::{Connection, Event};
     use crate::agent::policy::{PolicyLevel, PolicyRow};

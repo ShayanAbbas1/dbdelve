@@ -1,0 +1,966 @@
+//! Local undo and redo are independent of filter navigation. An edit can
+//! append snapshots, but cannot replace earlier rows or execute a query.
+use super::*;
+use board_data::Dataset;
+use ring::rand::{SecureRandom, SystemRandom};
+use std::collections::VecDeque;
+use std::sync::LazyLock;
+use visual::{Evaluated, script::Input};
+
+// At most 24 × 64 KiB of source across both edit stacks. The independent
+// filter history is carried forward once, never captured in an edit.
+const STEPS: usize = 24;
+// A standalone MCP client can retain an old tab ID across app restarts.
+// The tab counter alone is unique only within one process.
+static LAUNCH: LazyLock<u128> = LazyLock::new(|| {
+    let mut nonce = [0; 16];
+    if SystemRandom::new().fill(&mut nonce).is_ok() {
+        u128::from_le_bytes(nonce)
+    } else {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    }
+});
+const STALE: &str = "The dashboard changed. Inspect it again before editing.";
+const REVIEW: &str = "Any connected MCP agent can inspect this tab’s layout, column names and types, displayed values and filters. Agents can edit the dashboard and run validated Luau without further approval. Treat every snapshot row as shared. Scripts can expose its values in card results, including rows revealed when filters change. Only you can save or refresh this board.";
+
+pub(super) fn next_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+pub(in crate::workspace) fn evaluate_edit(
+    source: &str,
+    inputs: &[Input],
+) -> Result<Evaluated, String> {
+    if source.trim_start().starts_with('{') {
+        let columns: Vec<_> = inputs.iter().map(|s| s.data.columns.as_slice()).collect();
+        visual::parse_columns(source, &columns).map(|spec| Evaluated {
+            spec,
+            computed: vec![],
+            errors: vec![],
+        })
+    } else {
+        visual::evaluate(source, inputs)
+    }
+}
+
+struct Step {
+    // Only the control bindings are needed to determine which rows a
+    // restored script should see. Never retain projected cards or a VM.
+    ranges: Vec<visual::Filter>,
+    name: String,
+    source: String,
+    bindings: Bindings,
+}
+
+// An append can only add a suffix to a fixed set of Arc-backed snapshots.
+// Keep the suffix for redo. Keep prior SQL only at the step that dropped it
+// by linking a snapshot without a compatible refresh query.
+enum Bindings {
+    Same,
+    Trim {
+        to: usize,
+        restore: Option<Vec<Source>>,
+    },
+    Append {
+        tail: Vec<Dataset>,
+        detach: bool,
+    },
+}
+
+impl Step {
+    fn capture(canvas: &Canvas, after: &Board) -> Self {
+        let before = &canvas.board;
+        let ranges = canvas
+            .sets
+            .iter()
+            .enumerate()
+            .filter_map(|(dataset, s)| {
+                s.range.as_ref().map(|r| visual::Filter {
+                    dataset,
+                    range: Some(r.column),
+                    filter: None,
+                })
+            })
+            .collect();
+        Self {
+            ranges,
+            name: before.name.clone(),
+            source: before.source.clone(),
+            bindings: match before.extra.len().cmp(&after.extra.len()) {
+                std::cmp::Ordering::Equal => Bindings::Same,
+                std::cmp::Ordering::Less => Bindings::Trim {
+                    to: before.extra.len(),
+                    restore: if after.refresh.is_none() {
+                        before.sources()
+                    } else {
+                        None
+                    },
+                },
+                std::cmp::Ordering::Greater => Bindings::Append {
+                    tail: before.extra[after.extra.len()..].to_vec(),
+                    detach: before.refresh.is_none(),
+                },
+            },
+        }
+    }
+
+    fn restore(&self, current: &Board) -> Board {
+        let mut board = current.clone();
+        board.source.clone_from(&self.source);
+        board.name.clone_from(&self.name);
+        match &self.bindings {
+            Bindings::Same => {}
+            Bindings::Trim { to, restore } => {
+                board.extra.truncate(*to);
+                if let Some(sources) = restore {
+                    let mut links = sources.iter().cloned();
+                    board.refresh = links.next();
+                    for dataset in &mut board.extra {
+                        dataset.refresh = links.next();
+                    }
+                }
+            }
+            Bindings::Append { tail, detach } => {
+                board.extra.extend_from_slice(tail);
+                if *detach {
+                    board.refresh = None;
+                    for dataset in &mut board.extra {
+                        dataset.refresh = None;
+                    }
+                }
+            }
+        }
+        board
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Change {
+    Edit,
+    Undo,
+    Redo,
+}
+
+pub(super) struct Edits {
+    id: u64,
+    scope: Option<String>,
+    review: Option<(String, u64)>,
+    undo: VecDeque<Step>,
+    redo: Vec<Step>,
+    pending: Option<(u64, gpui::Task<()>)>,
+}
+
+impl Default for Edits {
+    fn default() -> Self {
+        Self {
+            id: next_id(),
+            scope: None,
+            review: None,
+            undo: VecDeque::new(),
+            redo: Vec::new(),
+            pending: None,
+        }
+    }
+}
+
+impl Edits {
+    fn remember(&mut self, change: Change, before: &Canvas, after: &Board) {
+        if change == Change::Edit
+            && before.board.source == after.source
+            && before.board.extra.len() == after.extra.len()
+        {
+            return;
+        }
+        let inverse = Step::capture(before, after);
+        match change {
+            Change::Edit => self.redo.clear(),
+            Change::Undo => {
+                self.undo.pop_back();
+                self.redo.push(inverse);
+                return;
+            }
+            Change::Redo => {
+                self.redo.pop();
+            }
+        }
+        if self.undo.len() == STEPS {
+            self.undo.pop_front();
+        }
+        self.undo.push_back(inverse);
+    }
+
+    pub(super) fn pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    pub(super) fn forget_sql(&mut self) {
+        // Saving without SQL must survive undoing a dataset append.
+        for step in self.undo.iter_mut().chain(&mut self.redo) {
+            match &mut step.bindings {
+                Bindings::Same => {}
+                Bindings::Trim { restore, .. } => *restore = None,
+                Bindings::Append { tail, .. } => {
+                    for dataset in tail {
+                        dataset.refresh = None;
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Canvas {
+    fn edit_inputs(&self, board: &Board, restore: Option<&Step>) -> Vec<Input> {
+        if restore.is_none() && board.extra.len() == self.board.extra.len() {
+            return self.inputs();
+        }
+        // Include new datasets in the existing name-based links before the
+        // script sees any rows. This temporary projection draws no cards.
+        let mut spec = self.spec.clone();
+        if let Some(step) = restore {
+            spec.filter = None;
+            spec.range = None;
+            spec.filters.clone_from(&step.ranges);
+        }
+        let mut next = Self::from_spec(board.clone(), spec);
+        next.inherit_filters(self);
+        next.inputs()
+    }
+
+    fn edited(&self, mut board: Board, result: Evaluated, change: Change) -> Result<Self, String> {
+        let Evaluated {
+            spec,
+            computed,
+            errors,
+        } = result;
+        if change == Change::Edit
+            && let Some((i, Some(error))) = errors.iter().enumerate().find(|(_, e)| e.is_some())
+        {
+            return Err(format!("Card {} · {error}", i + 1));
+        }
+        if change == Change::Edit && spec.title != self.spec.title {
+            board.name.clone_from(&spec.title);
+        }
+        let mut next = Self::from_spec(board, spec);
+        for (old, new) in self.sets.iter().zip(&next.sets) {
+            if change == Change::Edit
+                && let Some(range) = old.range.as_ref().filter(|r| r.active())
+                && new.range.as_ref().is_none_or(|r| r.column != range.column)
+            {
+                return Err("Keep the current range column or reset its range first.".into());
+            }
+        }
+        next.inherit_filters(self);
+        next.program.active = !next.board.source.trim_start().starts_with('{');
+        next.project_evaluated(computed, errors);
+        for (old, new) in self
+            .sets
+            .iter()
+            .zip(&mut next.sets)
+            .chain(self.program.computed.iter().zip(&mut next.program.computed))
+        {
+            new.page = old.page.min(new.rows.len().saturating_sub(1) / PAGE);
+            new.column_page = old
+                .column_page
+                .min(new.data.columns.len().saturating_sub(1) / TABLE_COLUMNS);
+        }
+        Ok(next)
+    }
+}
+
+impl Studio {
+    pub(in crate::workspace) fn dashboard_id(&self) -> String {
+        format!("dashboard-{:032x}-{}", *LAUNCH, self.edits.id)
+    }
+
+    pub(in crate::workspace) fn live_scope(&self) -> Option<&str> {
+        self.edits.scope.as_deref()
+    }
+
+    pub(in crate::workspace) fn live_editing(&self) -> bool {
+        self.edits.scope.is_some()
+    }
+
+    pub(in crate::workspace) fn live_revision(&self) -> Option<u64> {
+        let canvas = self.canvas.as_ref()?;
+        (self.live_editing()
+            && self.page == Page::View
+            && self.pending.is_none()
+            && self.edits.pending.is_none()
+            && !canvas.program.running())
+        .then_some(canvas.revision)
+    }
+
+    pub(in crate::workspace) fn revoke_live_editing(&mut self) {
+        if self.live_editing() || self.edits.review.is_some() {
+            self.edits.scope = None;
+            self.invalidate_review();
+        }
+    }
+
+    pub(super) fn invalidate_review(&mut self) {
+        self.edits.review = None;
+        self.page_id = Rc::new(());
+        if let Some(canvas) = &mut self.canvas {
+            canvas.revision = next_id();
+        }
+    }
+
+    pub(in crate::workspace) fn live_inputs(
+        &self,
+        extra: Vec<Dataset>,
+    ) -> Result<(u64, Board, Vec<Input>), String> {
+        let revision = self.live_revision().ok_or(STALE)?;
+        let canvas = self.canvas.as_ref().ok_or(STALE)?;
+        let mut board = canvas.board.clone();
+        if !extra.is_empty() {
+            board.extra.extend(extra);
+            board.validate_size()?;
+            if board.sources().is_none() {
+                board.refresh = None;
+                for dataset in &mut board.extra {
+                    dataset.refresh = None;
+                }
+            }
+        }
+        let inputs = canvas.edit_inputs(&board, None);
+        Ok((revision, board, inputs))
+    }
+
+    pub(in crate::workspace) fn commit_live_edit(
+        &mut self,
+        expected: u64,
+        board: Board,
+        evaluated: Evaluated,
+        cx: &mut Context<Workspace>,
+    ) -> Result<u64, String> {
+        self.commit_at_revision(expected, board, evaluated)?;
+        self.mount_range(cx);
+        cx.notify();
+        self.live_revision().ok_or_else(|| STALE.into())
+    }
+
+    fn commit_at_revision(
+        &mut self,
+        expected: u64,
+        board: Board,
+        evaluated: Evaluated,
+    ) -> Result<(), String> {
+        if self.live_revision() != Some(expected) {
+            return Err(STALE.into());
+        }
+        let canvas = self.canvas.as_ref().ok_or(STALE)?;
+        if board.extra.len() < canvas.board.extra.len()
+            || !canvas
+                .board
+                .datasets()
+                .zip(board.datasets())
+                .all(|(old, new)| Arc::ptr_eq(old, new))
+        {
+            return Err(STALE.into());
+        }
+        self.install_edit(Change::Edit, board, evaluated)
+    }
+
+    fn install_edit(
+        &mut self,
+        change: Change,
+        board: Board,
+        result: Evaluated,
+    ) -> Result<(), String> {
+        let current = self.canvas.as_ref().ok_or(STALE)?;
+        let next = current.edited(board, result, change)?;
+        // No mutation before every check has passed. A failed undo leaves
+        // both navigation stacks and the displayed dashboard untouched.
+        self.edits.remember(change, current, &next.board);
+        self.canvas = Some(next);
+        self.feedback = None;
+        self.editor = None;
+        self.page = Page::View;
+        self.invalidate_review();
+        Ok(())
+    }
+
+    pub(super) fn apply_edit(&mut self, cx: &mut Context<Workspace>) -> Result<(), String> {
+        let Some((canvas, editor)) = self.canvas.as_ref().zip(self.editor.as_ref()) else {
+            return Ok(());
+        };
+        let mut board = canvas.board.clone();
+        board.source = editor.read(cx).value().to_string();
+        self.local_edit(Change::Edit, board, cx)
+    }
+
+    fn local_edit(
+        &mut self,
+        change: Change,
+        board: Board,
+        cx: &mut Context<Workspace>,
+    ) -> Result<(), String> {
+        let canvas = self.canvas.as_ref().ok_or(STALE)?;
+        if self.edits.pending.is_some() || canvas.program.running() || self.pending.is_some() {
+            return Err("Wait for the dashboard to finish calculating.".into());
+        }
+        let restore = match change {
+            Change::Edit => None,
+            Change::Undo => self.edits.undo.back(),
+            Change::Redo => self.edits.redo.last(),
+        };
+        let inputs = canvas.edit_inputs(&board, restore);
+        let revision = canvas.revision;
+        let id = next_id();
+        let worker = spawn_blocking(cx.background_executor(), move || {
+            let result = evaluate_edit(&board.source, &inputs);
+            (board, result)
+        });
+        let task = cx.spawn(async move |workspace, cx| {
+            let (board, result) = worker.await;
+            _ = workspace.update(cx, |w, cx| {
+                let front = w
+                    .board()
+                    .is_some_and(|s| s.edits.pending.as_ref().is_some_and(|(job, _)| *job == id));
+                let Some(studio) = w
+                    .profiles
+                    .iter_mut()
+                    .flat_map(|p| &mut p.session.objects)
+                    .find_map(|tab| match &mut tab.body {
+                        ObjectBody::Board(studio)
+                            if studio
+                                .edits
+                                .pending
+                                .as_ref()
+                                .is_some_and(|(job, _)| *job == id) =>
+                        {
+                            Some(studio)
+                        }
+                        _ => None,
+                    })
+                else {
+                    return;
+                };
+                studio.edits.pending = None;
+                let unchanged = studio
+                    .canvas
+                    .as_ref()
+                    .is_some_and(|c| c.revision == revision)
+                    && studio
+                        .editor
+                        .as_ref()
+                        .is_none_or(|e| e.read(cx).value().as_str() == board.source.as_str());
+                if unchanged {
+                    match result.and_then(|evaluated| studio.install_edit(change, board, evaluated))
+                    {
+                        Ok(()) => {
+                            studio.mount_range(cx);
+                            if change == Change::Edit && front {
+                                w.refocus_front();
+                            }
+                        }
+                        Err(error) => studio.feedback = Some(Err(error)),
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self.edits.pending = Some((id, task));
+        Ok(())
+    }
+
+    pub(super) fn edit_controls(
+        &self,
+        available: bool,
+        t: Theme,
+        cx: &Context<Workspace>,
+    ) -> Option<gpui::Div> {
+        let canvas = self.canvas.as_ref()?;
+        let revision = canvas.revision;
+        let busy =
+            self.pending.is_some() || canvas.program.running() || self.edits.pending.is_some();
+        let active = self.live_editing();
+        if self.page != Page::View && !active {
+            return None;
+        }
+        let mut controls = strip()
+            .gap(px(2.))
+            .min_w_0()
+            .max_w(gpui::relative(1.))
+            .flex_wrap();
+        if self.page == Page::View
+            && (active || !self.edits.undo.is_empty() || !self.edits.redo.is_empty())
+        {
+            for (id, label, change, empty) in [
+                (
+                    "board-undo",
+                    "Undo",
+                    Change::Undo,
+                    self.edits.undo.is_empty(),
+                ),
+                (
+                    "board-redo",
+                    "Redo",
+                    Change::Redo,
+                    self.edits.redo.is_empty(),
+                ),
+            ] {
+                controls = controls.child(
+                    self.action(
+                        id,
+                        label,
+                        Tone::Quiet,
+                        move |w, _, cx| {
+                            let Some(studio) = w.board_mut() else { return };
+                            let Some(canvas) =
+                                studio.canvas.as_ref().filter(|c| c.revision == revision)
+                            else {
+                                return;
+                            };
+                            let step = if change == Change::Undo {
+                                studio.edits.undo.back()
+                            } else {
+                                studio.edits.redo.last()
+                            };
+                            if let Some(step) = step {
+                                let board = step.restore(&canvas.board);
+                                if let Err(e) = studio.local_edit(change, board, cx) {
+                                    studio.feedback = Some(Err(e));
+                                }
+                                cx.notify();
+                            }
+                        },
+                        t,
+                        cx,
+                    )
+                    .disabled(busy || empty)
+                    .tooltip(if change == Change::Undo {
+                        "Undo layout edit"
+                    } else {
+                        "Redo layout edit"
+                    }),
+                );
+            }
+        } else if !available && !active {
+            return None;
+        }
+        // A grant is always revocable, even when the selected database or
+        // policy has changed and would block granting access now.
+        if available || active {
+            controls = controls.child(
+                self.action(
+                    "board-live-editing",
+                    if active {
+                        "Live editing on"
+                    } else {
+                        "Live editing"
+                    },
+                    if active { Tone::Primary } else { Tone::Quiet },
+                    move |w, _, cx| {
+                        let scope = w.dashboard_access_scope();
+                        let Some(studio) = w.board_mut() else { return };
+                        if active {
+                            studio.revoke_live_editing();
+                        } else if let Some(scope) = scope
+                            && studio
+                                .canvas
+                                .as_ref()
+                                .is_some_and(|c| c.revision == revision)
+                        {
+                            studio.invalidate_review();
+                            if let Some(canvas) = &studio.canvas {
+                                studio.edits.review = Some((scope, canvas.revision));
+                            }
+                        }
+                        cx.notify();
+                    },
+                    t,
+                    cx,
+                )
+                .disabled(!active && busy)
+                .tooltip(if active {
+                    "Stop live editing for this tab"
+                } else {
+                    "Review access for connected MCP agents"
+                }),
+            );
+        }
+        Some(controls)
+    }
+
+    pub(super) fn live_disclosure(
+        &self,
+        available: bool,
+        t: Theme,
+        cx: &Context<Workspace>,
+    ) -> Option<gpui::Div> {
+        let (_, expected) = self.edits.review.as_ref()?;
+        if !available || self.page != Page::View || self.canvas.as_ref()?.revision != *expected {
+            return None;
+        }
+        Some(
+            panel(t)
+                .debug_selector(|| "board-live-review".into())
+                .min_w_0()
+                .child(div().w_full().whitespace_normal().child(REVIEW))
+                .child(
+                    strip()
+                        .flex_wrap()
+                        .child(self.action(
+                            "board-live-cancel",
+                            "Cancel",
+                            Tone::Quiet,
+                            |w, _, cx| {
+                                if let Some(studio) = w.board_mut() {
+                                    studio.invalidate_review();
+                                    cx.notify();
+                                }
+                            },
+                            t,
+                            cx,
+                        ))
+                        .child(self.action(
+                            "board-live-confirm",
+                            "Allow for this tab",
+                            Tone::Primary,
+                            |w, _, cx| {
+                                let current = w.dashboard_access_scope();
+                                if let Some(studio) = w.board_mut() {
+                                    if let Some((scope, revision)) = studio.edits.review.take()
+                                        && current.as_ref() == Some(&scope)
+                                        && studio
+                                            .canvas
+                                            .as_ref()
+                                            .is_some_and(|c| c.revision == revision)
+                                        && studio.pending.is_none()
+                                        && studio.edits.pending.is_none()
+                                    {
+                                        studio.edits.scope = Some(scope);
+                                    }
+                                    studio.invalidate_review();
+                                    cx.notify();
+                                }
+                            },
+                            t,
+                            cx,
+                        )),
+                ),
+        )
+    }
+}
+
+// A tab and its split preview have independent viewports. Retain them even
+// while the source editor is on screen, and bridge small and large layouts.
+#[derive(Clone, Default)]
+pub(super) struct Viewport {
+    scroll: gpui::ScrollHandle,
+    list: Rc<std::cell::RefCell<Option<Rows>>>,
+}
+
+struct Rows {
+    state: gpui::ListState,
+    cards: Vec<std::ops::Range<usize>>,
+}
+
+impl Viewport {
+    pub(super) fn eager(&self) -> gpui::ScrollHandle {
+        if let Some(list) = self.list.borrow_mut().take() {
+            self.scroll
+                .set_offset(list.state.scroll_px_offset_for_scrollbar());
+        }
+        self.scroll.clone()
+    }
+
+    pub(super) fn list(&self, rows: &[std::ops::Range<usize>], changed: bool) -> gpui::ListState {
+        let mut slot = self.list.borrow_mut();
+        let list = slot.get_or_insert_with(|| {
+            let state = gpui::ListState::new(rows.len(), gpui::ListAlignment::Top, px(24.));
+            let offset = -self.scroll.offset().y;
+            if offset > px(0.) {
+                state.scroll_to(gpui::ListOffset {
+                    item_ix: 0,
+                    offset_in_item: offset,
+                });
+            }
+            Rows {
+                state,
+                cards: rows.to_vec(),
+            }
+        });
+        if list.cards != rows {
+            let old = list.state.logical_scroll_top();
+            let anchor = list.cards.get(old.item_ix).map_or(0, |r| r.start);
+            list.state.reset(rows.len());
+            if let Some(item_ix) = rows.iter().position(|r| r.contains(&anchor)) {
+                list.state.scroll_to(gpui::ListOffset {
+                    item_ix,
+                    offset_in_item: old.offset_in_item,
+                });
+            } else {
+                list.state.scroll_to_end();
+            }
+            rows.clone_into(&mut list.cards);
+        } else if changed {
+            list.state.remeasure();
+        }
+        list.state.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SOURCE: &str = r#"{"title":"Readings","filter":"region","range":"day","cards":[{"title":"Details","kind":"table"}]}"#;
+
+    fn studio() -> Studio {
+        let mut data = db::result(
+            &[
+                "region", "day", "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k",
+            ],
+            &[],
+        );
+        for day in 1..=20 {
+            for region in ["North", "South"] {
+                let day = day.to_string();
+                let mut cells = [None; 13];
+                cells[0] = Some(region);
+                cells[1] = Some(&day);
+                data.rows.push(db::Row::new(cells).unwrap());
+            }
+        }
+        Studio::from_bounded(Arc::new(data), SOURCE.into(), None, vec![]).unwrap()
+    }
+
+    fn edit(studio: &mut Studio, source: &str, extra: Vec<Dataset>) -> Result<(), String> {
+        let (expected, mut board, inputs) = studio.live_inputs(extra)?;
+        board.source = source.to_string();
+        let evaluated = evaluate_edit(source, &inputs)?;
+        studio.commit_at_revision(expected, board, evaluated)
+    }
+
+    fn restore(studio: &mut Studio, change: Change) {
+        let canvas = studio.canvas.as_ref().unwrap();
+        let step = match change {
+            Change::Undo => studio.edits.undo.back(),
+            Change::Redo => studio.edits.redo.last(),
+            Change::Edit => unreachable!(),
+        }
+        .unwrap();
+        let board = step.restore(&canvas.board);
+        let inputs = canvas.edit_inputs(&board, Some(step));
+        let result = evaluate_edit(&board.source, &inputs).unwrap();
+        studio.install_edit(change, board, result).unwrap();
+    }
+
+    #[test]
+    fn dashboard_identity_survives_edits_but_is_scoped_to_process_and_snapshot() {
+        let mut s = studio();
+        let id = s.dashboard_id();
+        assert!(id.starts_with(&format!("dashboard-{:032x}-", *LAUNCH)));
+        s.invalidate_review();
+        assert_eq!(id, s.dashboard_id());
+        s.edits = Edits::default();
+        assert_ne!(id, s.dashboard_id());
+    }
+
+    #[test]
+    fn edit_reflow_anchors_the_visible_card_and_preserves_its_scroll_offset() {
+        let pane = Viewport::default();
+        let wide = [0..2, 2..4, 4..6, 6..8];
+        let thin: Vec<_> = (0..8).map(|i| i..i + 1).collect();
+        pane.list(&wide, false).scroll_to(gpui::ListOffset {
+            item_ix: 2,
+            offset_in_item: px(37.),
+        });
+        let top = pane.list(&thin, true).logical_scroll_top();
+        assert_eq!((top.item_ix, top.offset_in_item), (4, px(37.)));
+        let top = pane.list(&thin, true).logical_scroll_top();
+        assert_eq!((top.item_ix, top.offset_in_item), (4, px(37.)));
+        let top = pane.list(&wide, true).logical_scroll_top();
+        assert_eq!((top.item_ix, top.offset_in_item), (2, px(37.)));
+    }
+
+    #[test]
+    fn stale_filters_pages_and_revoked_grants_never_replace_the_displayed_board() {
+        let mut s = studio();
+        assert!(s.live_inputs(vec![]).is_err());
+        let mut other = studio();
+        other.edits.scope = Some("database".into());
+        assert_ne!(s.dashboard_id(), other.dashboard_id());
+        s.edits.scope = Some("database".into());
+        let (revision, board, inputs) = s.live_inputs(vec![]).unwrap();
+        let result = || evaluate_edit(SOURCE, &inputs).unwrap();
+        assert!(
+            other
+                .commit_at_revision(revision, board.clone(), result())
+                .is_err()
+        );
+        s.canvas.as_mut().unwrap().select(Some(Selection {
+            dataset: 0,
+            column: 0,
+            row: 0,
+        }));
+        assert!(
+            s.commit_at_revision(revision, board.clone(), result())
+                .is_err()
+        );
+        let filtered = s.live_revision().unwrap();
+        s.page = Page::Edit;
+        s.invalidate_review();
+        assert!(s.live_revision().is_none());
+        s.page = Page::View;
+        assert!(
+            s.commit_at_revision(filtered, board.clone(), result())
+                .is_err()
+        );
+        let prior = s.live_revision().unwrap();
+        s.revoke_live_editing();
+        assert!(s.live_inputs(vec![]).is_err());
+        s.edits.scope = Some("database".into());
+        assert!(s.commit_at_revision(prior, board, result()).is_err());
+        assert_eq!(s.title(), "Readings");
+        assert!(s.edits.undo.is_empty());
+    }
+
+    #[test]
+    fn live_appends_link_before_evaluation_and_undo_preserves_independent_filter_history() {
+        let mut s = studio();
+        let identity = s.dashboard_id();
+        s.edits.scope = Some("database".into());
+        let canvas = s.canvas.as_mut().unwrap();
+        canvas.sets[0].range.as_mut().unwrap().last = 10;
+        canvas.remember_filters();
+        canvas.recompute();
+        canvas.select(Some(Selection {
+            dataset: 0,
+            column: 0,
+            row: 0,
+        }));
+        canvas.sets[0].page = 1;
+        canvas.sets[0].column_page = 1;
+        let extra = Dataset {
+            data: Arc::new(db::result(
+                &["day", "region"],
+                &[
+                    &[Some("9"), Some("South")],
+                    &[Some("4"), Some("North")],
+                    &[Some("18"), Some("North")],
+                ],
+            )),
+            refresh: None,
+        };
+        let source = r#"return dashboard{title="Rows " .. #rows(0) .. " and " .. #rows(1),
+            filter="region", range="day", cards={
+                data_table{title="Monthly"}, kpi{title="Summary",dataset=1,aggregate="count"}
+            }}"#;
+        let revision = s.live_revision().unwrap();
+        edit(&mut s, source, vec![extra.clone()]).unwrap();
+        assert_ne!(s.live_revision(), Some(revision));
+        assert_eq!(s.title(), "Rows 11 and 1");
+        assert_eq!(s.canvas.as_ref().unwrap().sets[1].rows, [1]);
+        restore(&mut s, Change::Undo);
+        assert_eq!(s.title(), "Readings");
+        assert_eq!(s.canvas.as_ref().unwrap().sets.len(), 1);
+        restore(&mut s, Change::Redo);
+        assert_eq!(s.title(), "Rows 11 and 1");
+        assert_eq!(s.dashboard_id(), identity);
+        let canvas = s.canvas.as_mut().unwrap();
+        assert!(Arc::ptr_eq(&extra.data, &canvas.sets[1].data));
+        assert_eq!((canvas.sets[0].page, canvas.sets[0].column_page), (1, 1));
+        assert_eq!(
+            canvas.sets[0].range.as_ref().unwrap().endpoints(),
+            ("1", "11")
+        );
+        assert!(canvas.navigate(false));
+        assert_eq!(canvas.sets[0].rows.len(), 22);
+        assert_eq!(canvas.sets[1].rows, [0, 1]);
+        assert!(canvas.navigate(false));
+        assert_eq!(canvas.sets[1].rows, [0, 1, 2]);
+        assert!(canvas.navigate(true));
+        assert_eq!(canvas.sets[1].rows, [0, 1]);
+    }
+
+    #[test]
+    fn undo_recovers_refresh_links_unless_the_user_removed_sql() {
+        let mut s = studio();
+        s.edits.scope = Some("database".into());
+        let board = &mut s.canvas.as_mut().unwrap().board;
+        let columns: Vec<_> = board.data.columns.iter().map(|c| &c.name).collect();
+        let source: Source = serde_json::from_value(serde_json::json!({
+            "target":"database", "sql":"SELECT 1", "columns": columns
+        }))
+        .unwrap();
+        board.refresh = Some(source.clone());
+        let mut extra = Dataset {
+            data: board.data.clone(),
+            refresh: Some(source),
+        };
+        edit(&mut s, SOURCE, vec![extra.clone()]).unwrap();
+        extra.refresh = None;
+        edit(&mut s, SOURCE, vec![extra]).unwrap();
+        assert!(s.canvas.as_ref().unwrap().board.sources().is_none());
+        restore(&mut s, Change::Undo);
+        assert_eq!(s.canvas.as_ref().unwrap().board.sources().unwrap().len(), 2);
+        restore(&mut s, Change::Redo);
+        assert!(s.canvas.as_ref().unwrap().board.sources().is_none());
+        s.edits.forget_sql();
+        restore(&mut s, Change::Undo);
+        restore(&mut s, Change::Undo);
+        restore(&mut s, Change::Redo);
+        let board = &s.canvas.as_ref().unwrap().board;
+        assert!(board.refresh.is_none() && board.extra[0].refresh.is_none());
+    }
+
+    #[test]
+    fn failed_layouts_leave_both_edit_stacks_intact_and_a_new_branch_discards_redo() {
+        let mut s = studio();
+        s.edits.scope = Some("database".into());
+        for i in 1..=STEPS + 2 {
+            edit(
+                &mut s,
+                &SOURCE.replace("Readings", &format!("Revision {i}")),
+                vec![],
+            )
+            .unwrap();
+        }
+        assert_eq!(s.edits.undo.len(), STEPS);
+        assert_eq!(s.edits.undo.front().unwrap().name, "Revision 2");
+        restore(&mut s, Change::Undo);
+        let revision = s.live_revision();
+        let bad =
+            r#"return dashboard{title="Bad",cards={kpi{title="Bad",aggregate="sum",y="missing"}}}"#;
+        assert!(edit(&mut s, bad, vec![]).unwrap_err().contains("Card 1"));
+        assert!(edit(&mut s, "return dashboard{", vec![]).is_err());
+        assert_eq!(s.live_revision(), revision);
+        assert_eq!(s.edits.redo.len(), 1);
+        assert_eq!(s.edits.undo.len(), STEPS - 1);
+        edit(&mut s, SOURCE, vec![]).unwrap();
+        assert!(s.edits.redo.is_empty());
+        assert_eq!(s.title(), "Readings");
+    }
+
+    #[test]
+    fn editing_cannot_silently_expand_a_restricted_range() {
+        let mut s = studio();
+        s.edits.scope = Some("database".into());
+        let c = s.canvas.as_mut().unwrap();
+        c.sets[0].range.as_mut().unwrap().first = 5;
+        c.remember_filters();
+        c.recompute();
+        let without = SOURCE.replace(r#""range":"day","#, "");
+        assert!(edit(&mut s, &without, vec![]).is_err());
+        assert!(s.edits.undo.is_empty());
+        assert_eq!(s.visible_rows(), 30);
+        assert!(
+            s.live_inputs(vec![
+                Dataset {
+                    data: Arc::new(db::result(&["n"], &[])),
+                    refresh: None
+                };
+                visual::MAX_DATASETS
+            ])
+            .is_err()
+        );
+    }
+}

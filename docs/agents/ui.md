@@ -496,15 +496,22 @@ distinct permission event. Auto-approve forwards that event to the bridge
 where the connection restrictions, SQL gate and AI policy still apply.
 An external ACP permission request always needs its own decision.
 
-The chat shim advertises `get_theme` and `render_dashboard` only for a
-chat session. A result ID identifies a delivered snapshot in the last
-12 eligible reads of that conversation. Check the active shared connection,
-database, schema and permissions again when opening the tab. JSON can
-follow the Open tabs policy. Luau can only be syntax checked and staged
-by the tool. Present the last staged script on successful turn completion.
-Only the user's Open dashboard click supplies the snapshot to a fresh VM.
-A short preview changes the reply size while keeping the same bounded
-snapshot available for later layout corrections.
+Both MCP paths advertise dashboard tools. A result ID identifies a
+delivered snapshot in the last 12 eligible reads of a conversation or
+the separate 12-entry pool shared by external MCP clients. For external
+reads only preview requests capture results. Check the private shim
+session, active shared connection, database, schema and permissions
+again when using a result. JSON can follow the Open tabs policy. For
+a new Luau dashboard, stage a syntax-checked script on successful chat
+completion or hold the external request for Open dashboard.
+
+Live editing is an explicit grant for the open tab and current target.
+It authorizes inspection and in-place edits, including running revised
+Luau against snapshot rows. Recheck the grant and revision after worker
+evaluation. Refuse conflicting or invalid updates without mutating the
+tab. Keep layout undo independent from filter history. Do not persist
+a grant, put source or results in the audit log, or send display data as
+ambient prompt context.
 
 ## Dashboard navigation
 

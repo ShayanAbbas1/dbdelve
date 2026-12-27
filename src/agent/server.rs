@@ -44,15 +44,17 @@ const PRESENCE_CAP: usize = 16;
 // many do at once, with room for every call and presence to reconnect.
 const PENDING_CAP: usize = 2 * (CALL_CAP + PRESENCE_CAP);
 
-// ponytail: an answer is at most `wire::REPLY_LIMIT`, more than a socket
+// ponytail: an answer can reach `wire::reply_limit`, more than a socket
 // buffer holds on macOS, so a caller that stops reading would park the writer
 // and keep its call's place; a live shim reads it at once.
 const REPLY_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
+// A dashboard worker may still be finishing after a bridge restart.
+// Its outcome must never touch a later listener's read or receipt.
+static NEXT_CONNECTION: AtomicU64 = AtomicU64::new(0);
+
 struct Shared {
     stop: AtomicBool,
-    /// Numbers every connection. Calls are numbered from it too.
-    next_id: AtomicU64,
     calls: AtomicUsize,
     presences: AtomicUsize,
     /// Connections accepted that have not yet sent their first frame.
@@ -156,7 +158,6 @@ fn listen_with(
     let ipc::Bound { listener, lock } = ipc::bind_if(path, permitted)?;
     let shared = Arc::new(Shared {
         stop: AtomicBool::new(false),
-        next_id: AtomicU64::new(0),
         calls: AtomicUsize::new(0),
         presences: AtomicUsize::new(0),
         pending: AtomicUsize::new(0),
@@ -239,7 +240,7 @@ fn serve(stream: UnixStream, shared: &Shared, inbound: &UnboundedSender<Inbound>
     if !ipc::admit(&stream, ipc::current_euid()) {
         return;
     }
-    let conn = ConnId(shared.next_id.fetch_add(1, Ordering::SeqCst));
+    let conn = ConnId(NEXT_CONNECTION.fetch_add(1, Ordering::Relaxed));
     let Some(registered) = Registered::new(shared, conn, &stream) else {
         return;
     };
@@ -345,7 +346,9 @@ fn call(
     // Made before the call is sent and shared with the window, so a window
     // that has not yet heard the hangup can still know the caller left.
     let gone = Arc::new(AtomicBool::new(false));
-    let chat = tool == Tool::ExecuteSql && args.chat_session.is_some();
+    let receipt = tool == Tool::ExecuteSql
+        && (args.chat_session.is_some()
+            || (args.mcp_session.is_some() && args.preview == Some(true)));
     let call = Inbound::Call {
         id,
         tool,
@@ -363,7 +366,7 @@ fn call(
     if let Ok(reply) = answers.recv() {
         if !deliver(stream, &reply, &gone, REPLY_WRITE_TIMEOUT) {
             let _ = inbound.send(Inbound::Undelivered { id });
-        } else if chat && reply.status == Status::Executed {
+        } else if receipt && reply.status == Status::Executed {
             let _ = inbound.send(Inbound::ChatDelivered { id });
         }
     }
@@ -777,6 +780,75 @@ mod tests {
             rig.inbound.recv_timeout(Duration::from_secs(5)),
             Ok(Inbound::Call { .. })
         ));
+    }
+
+    #[test]
+    fn a_new_listener_never_reuses_an_unfinished_calls_id() {
+        let start = |rig: &Rig| {
+            let mut stream = rig.client();
+            writeln!(
+                stream,
+                "{}",
+                frame(r#""kind":"call","tool":"list_connections""#)
+            )
+            .unwrap();
+            let Ok(Inbound::Call { id, reply, .. }) = rig.inbound.recv_timeout(FIRST_FRAME_TIMEOUT)
+            else {
+                panic!("missing call")
+            };
+            (id, stream, reply)
+        };
+        let mut first = Rig::new(FIRST_FRAME_TIMEOUT);
+        let old = start(&first);
+        first.listener.take();
+        let second = Rig::new(FIRST_FRAME_TIMEOUT);
+        let new = start(&second);
+        assert_ne!(old.0, new.0);
+    }
+
+    #[test]
+    fn only_a_delivered_preview_or_chat_read_completes_a_receipt() {
+        for (chat, preview, status, receipt) in [
+            (false, true, Status::Executed, true),
+            (false, true, Status::RefusedByGate, false),
+            (false, false, Status::Executed, false),
+            (true, false, Status::Executed, true),
+        ] {
+            let rig = Rig::new(FIRST_FRAME_TIMEOUT);
+            let mut client = rig.client();
+            let request = wire::Hello::Call {
+                v: wire::PROTOCOL_VERSION,
+                tool: Tool::ExecuteSql,
+                connection: Some("Orders".into()),
+                args: CallArgs {
+                    sql: Some("SELECT 1".into()),
+                    preview: preview.then_some(true),
+                    mcp_session: (!chat && preview).then(|| "a".repeat(32)),
+                    chat_session: chat.then(|| "b".repeat(32)),
+                    ..Default::default()
+                },
+            };
+            client.write_all(wire::encode(&request).as_bytes()).unwrap();
+            let Ok(Inbound::Call { id, reply, .. }) = rig.inbound.recv_timeout(FIRST_FRAME_TIMEOUT)
+            else {
+                panic!("missing call");
+            };
+            reply
+                .send(Reply {
+                    status,
+                    text: "ok".into(),
+                })
+                .unwrap();
+            assert!(!Rig::closed_with(&mut client).is_empty());
+            // A successful writer posts the receipt before shutting down
+            // the socket, which in turn wakes the hangup watcher.
+            let next = rig.inbound.recv_timeout(FIRST_FRAME_TIMEOUT).unwrap();
+            if receipt {
+                assert!(matches!(next, Inbound::ChatDelivered { id: got } if got == id));
+            } else {
+                assert!(matches!(next, Inbound::Hangup { id: got } if got == id));
+            }
+        }
     }
 
     #[test]

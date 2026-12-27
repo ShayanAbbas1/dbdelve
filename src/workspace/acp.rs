@@ -465,7 +465,13 @@ const REVIEW_LIMIT: usize = 16 * 1024;
 // use extra space for its escaped layout. External ACP still asks every time.
 fn review_limit(tool: &Value, mcp: bool) -> usize {
     let raw = &tool["rawInput"];
-    if mcp && raw["server"] == "dbdelve" && raw["tool"] == Tool::RenderDashboard.name() {
+    if mcp
+        && raw["server"] == "dbdelve"
+        && raw["tool"]
+            .as_str()
+            .and_then(Tool::from_name)
+            .is_some_and(Tool::has_dashboard_layout)
+    {
         REVIEW_LIMIT + dashboard_payload(raw["arguments"]["layout"].as_str())
     } else {
         REVIEW_LIMIT
@@ -793,7 +799,7 @@ impl<'a, W: AsyncWrite + Unpin, R: AsyncBufRead + Unpin> Peer<'a, W, R> {
             return Ok(false);
         }
         let details = format!("{name}\n{args}");
-        let limit = if tool == Tool::RenderDashboard {
+        let limit = if tool.has_dashboard_layout() {
             REVIEW_LIMIT + dashboard_payload(args["layout"].as_str())
         } else {
             REVIEW_LIMIT
@@ -886,25 +892,22 @@ mod tests {
         let args = json!({"layout": "\"".repeat(64 * 1024)});
         assert!(!peer.forward_dbdelve("execute_sql", &args).await.unwrap());
         let too_long = json!({"layout": "x".repeat(64 * 1024 + 1)});
-        assert!(
-            !peer
-                .forward_dbdelve("render_dashboard", &too_long)
-                .await
-                .unwrap()
-        );
-        let review = async {
-            let Some(Event::DbDelve(request)) = updates.recv().await else {
-                panic!("missing DBDelve review");
+        for name in ["render_dashboard", "update_dashboard"] {
+            assert!(!peer.forward_dbdelve(name, &too_long).await.unwrap());
+            let review = async {
+                let Some(Event::DbDelve(request)) = updates.recv().await else {
+                    panic!("missing DBDelve review");
+                };
+                assert!(request.details.starts_with(&format!("{name}\n")));
+                request.answer.send(false).unwrap();
             };
-            assert!(request.details.starts_with("render_dashboard\n"));
-            request.answer.send(false).unwrap();
-        };
-        let (sent, ()) = timeout(Duration::from_secs(2), async {
-            tokio::join!(peer.forward_dbdelve("render_dashboard", &args), review)
-        })
-        .await
-        .unwrap();
-        assert!(!sent.unwrap());
+            let (sent, ()) = timeout(Duration::from_secs(2), async {
+                tokio::join!(peer.forward_dbdelve(name, &args), review)
+            })
+            .await
+            .unwrap();
+            assert!(!sent.unwrap());
+        }
     }
 
     #[test]
@@ -1206,22 +1209,26 @@ mod tests {
             "_meta":{"is_mcp_tool_approval":true},
             "options":[{"optionId":"once","kind":"allow_once","name":"Allow"}]
         });
-        let mut tools = AnnouncedTools::default();
-        tools.observe(&call);
-        let approval = peer.permission(&params, tools.take(&params));
-        let review = async {
-            let Some(Event::Permission(request)) = updates.recv().await else {
-                panic!("expected a manual ACP permission");
+        for name in ["render_dashboard", "update_dashboard"] {
+            call["rawInput"]["tool"] = json!(name);
+            let mut tools = AnnouncedTools::default();
+            tools.observe(&call);
+            let approval = peer.permission(&params, tools.take(&params));
+            let review = async {
+                let Some(Event::Permission(request)) = updates.recv().await else {
+                    panic!("expected a manual ACP permission");
+                };
+                assert!(request.details.len() > 128 * 1024);
+                assert!(request.details.contains(name));
+                request.answer.send(false).unwrap();
             };
-            assert!(request.details.len() > 128 * 1024);
-            request.answer.send(false).unwrap();
-        };
-        let (selected, ()) = timeout(Duration::from_secs(2), async {
-            tokio::join!(approval, review)
-        })
-        .await
-        .unwrap();
-        assert_eq!(selected.unwrap(), None);
+            let (selected, ()) = timeout(Duration::from_secs(2), async {
+                tokio::join!(approval, review)
+            })
+            .await
+            .unwrap();
+            assert_eq!(selected.unwrap(), None);
+        }
         call["rawInput"]["server"] = json!("other");
         let mut tools = AnnouncedTools::default();
         tools.observe(&call);

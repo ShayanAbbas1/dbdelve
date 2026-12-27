@@ -4813,6 +4813,9 @@ impl Workspace {
         if call.profile_id.is_some() && profile.is_none() {
             return None;
         }
+        let luau = matches!(&call.approval, agent::Approval::Tool(approval)
+            if tool == crate::agent::tools::Tool::RenderDashboard
+                && approval.args.layout.as_deref().is_some_and(|s| !s.trim_start().starts_with('{')));
         let source_key = match &call.approval {
             agent::Approval::Sql(approval) => approval.sql.clone(),
             agent::Approval::Tool(approval) => agent::tool_approval_source(tool, &approval.args),
@@ -4974,8 +4977,11 @@ impl Workspace {
                     crate::agent::tools::Tool::ReadQueryTab => {
                         Some("Reads the SQL text of the named open query tab.")
                     }
+                    crate::agent::tools::Tool::RenderDashboard if luau => Some(
+                        "Open dashboard runs this Luau script locally on the agent’s query snapshots. No SQL runs. Live editing stays off.",
+                    ),
                     crate::agent::tools::Tool::RenderDashboard => Some(
-                        "Opens a dashboard tab using local results from this chat. No SQL runs.",
+                        "Opens a dashboard tab using this agent’s local query results. No SQL runs.",
                     ),
                     crate::agent::tools::Tool::GetTheme => {
                         Some("Shares the active theme and light and dark theme names.")
@@ -4992,7 +4998,9 @@ impl Workspace {
                     .text_size(px(layout::chrome(layout::TEXT_SM)))
                     .text_color(t.text_muted)
                     .child(format!("Tool: {}", tool.name()))
-                    .child("Held because this tool's AI Features policy is set to Ask.")
+                    .child(if luau {
+                        "Review the Luau source. Opening runs it in a local sandbox on the listed results."
+                    } else { "Held because this tool's AI Features policy is set to Ask." })
                     .when_some(extra_fact, |col, fact| col.child(fact));
                 let arg_rows = agent::tool_approval_args(tool, &approval.args);
                 let block = div()
@@ -5145,7 +5153,7 @@ impl Workspace {
                                         .child(
                                             button_inked(
                                                 format!("approve-write-{}", id.0),
-                                                "Approve",
+                                                if luau { "Open dashboard" } else { "Approve" },
                                                 Tone::Quiet,
                                                 Control::Standard,
                                                 approve_ink(t, armed),

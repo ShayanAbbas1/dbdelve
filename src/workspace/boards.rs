@@ -15,14 +15,17 @@ use std::sync::{
 
 mod datasets;
 mod drawing;
+mod edits;
 mod geography;
 mod history;
+mod inspect;
 mod motion;
 mod programs;
 mod range;
 mod series;
 mod table;
 use datasets::Projection;
+pub(super) use edits::evaluate_edit;
 mod rich;
 use range::OrderedRange;
 
@@ -449,6 +452,7 @@ fn grid_rows(cards: &[(bool, bool, Option<usize>)], width: f32) -> Vec<std::ops:
 }
 
 struct Canvas {
+    revision: u64,
     program: programs::Program,
     generation: Rc<()>,
     history: history::FilterHistory,
@@ -471,6 +475,9 @@ enum Page {
 }
 
 pub(crate) struct Studio {
+    edits: edits::Edits,
+    viewport: edits::Viewport,
+    mirror: edits::Viewport,
     // Load on entry to the library or a save review. Keeping the file in
     // every open tab would multiply its memory and miss another tab's saves.
     library: Option<Library>,
@@ -508,6 +515,9 @@ impl Studio {
             Page::Library
         };
         Self {
+            edits: Default::default(),
+            viewport: Default::default(),
+            mirror: Default::default(),
             library,
             canvas,
             page,
@@ -542,21 +552,6 @@ impl Studio {
         Ok(Self::new(None, Some(canvas)))
     }
 
-    fn apply(&mut self, cx: &App) -> Result<(), String> {
-        let Some((canvas, editor)) = self.canvas.as_mut().zip(self.editor.as_ref()) else {
-            return Ok(());
-        };
-        let mut next = canvas.board.clone();
-        next.source = editor.read(cx).value().to_string();
-        next.name.clear();
-        *canvas = Canvas::prepare(next)?;
-        if !canvas.program.active {
-            canvas.board.name = canvas.spec.title.trim().to_owned();
-        }
-        self.editor = None;
-        self.page = Page::View;
-        Ok(())
-    }
     fn save(&mut self, linked: bool) -> Result<(), String> {
         let Some(canvas) = self.canvas.as_mut() else {
             return Ok(());
@@ -577,6 +572,9 @@ impl Studio {
             .save(board.clone())?;
         self.library = None;
         self.queries.clear();
+        if !linked {
+            self.edits.forget_sql();
+        }
         canvas.board = board;
         self.editor = None;
         self.page = Page::View;
@@ -773,6 +771,7 @@ impl Workspace {
             return;
         };
         studio.feedback = None;
+        studio.invalidate_review();
         match studio.page {
             Page::Remove(_) => studio.page = Page::Library,
             Page::View | Page::Library => {
@@ -853,6 +852,7 @@ impl Workspace {
             studio.feedback = Some(data.and_then(|data| {
                 let board = canvas.updated(data)?;
                 *canvas = Canvas::prepare(board)?;
+                studio.edits = Default::default();
                 Ok("Updated rows · Save to keep this refresh".into())
             }));
         }
@@ -926,7 +926,10 @@ impl Workspace {
             .profile()
             .filter(|_| matches!(action, Action::Page(Page::Save)))
             .map(Library::load);
-        let Some(studio) = self.board_mut().filter(|studio| studio.pending.is_none()) else {
+        let Some(studio) = self
+            .board_mut()
+            .filter(|studio| studio.pending.is_none() && !studio.edits.pending())
+        else {
             return;
         };
         studio.feedback = None;
@@ -961,11 +964,13 @@ impl Workspace {
                             .collect();
                     }
                     studio.page = page;
-                    studio.page_id = Rc::new(());
+                    studio.invalidate_review();
                 }
                 Action::Load(i) => {
                     if let Some(board) = studio.library.as_ref().and_then(|l| l.boards.get(i)) {
                         studio.canvas = Some(Canvas::prepare(board.clone())?);
+                        studio.edits = Default::default();
+                        studio.invalidate_review();
                         studio.library = None;
                         studio.page = Page::View;
                     }
@@ -981,7 +986,7 @@ impl Workspace {
                     }
                 }
                 Action::Save(linked) => studio.save(linked)?,
-                Action::Apply => studio.apply(cx)?,
+                Action::Apply => studio.apply_edit(cx)?,
                 Action::Sample => {
                     cx.write_to_clipboard(ClipboardItem::new_string(
                         visual::LUA_EXAMPLE.to_owned(),
@@ -1013,12 +1018,12 @@ impl Workspace {
         let refocus = result.is_ok()
             && matches!(
                 action,
-                Action::Apply
-                    | Action::Save(_)
-                    | Action::Page(Page::Save | Page::Refresh | Page::Remove(_))
+                Action::Save(_) | Action::Page(Page::Save | Page::Refresh | Page::Remove(_))
             );
         if let Err(error) = result {
             studio.feedback = Some(Err(error));
+        } else if matches!(action, Action::Rows(..) | Action::Columns(..)) {
+            studio.invalidate_review();
         }
         studio.mount_range(cx);
         if refocus {
@@ -1038,6 +1043,7 @@ impl Workspace {
         };
         static REVISION: AtomicU64 = AtomicU64::new(1);
         let revision = REVISION.fetch_add(1, Ordering::Relaxed);
+        studio.invalidate_review();
         studio.pending = Some(revision);
         studio.editor = None;
         studio.queries.clear();
@@ -1323,7 +1329,14 @@ impl Canvas {
         row
     }
 
-    fn grid(&self, page: &Rc<()>, busy: bool, t: Theme, cx: &Context<Workspace>) -> AnyElement {
+    fn grid(
+        &self,
+        page: &Rc<()>,
+        viewport: &edits::Viewport,
+        busy: bool,
+        t: Theme,
+        cx: &Context<Workspace>,
+    ) -> AnyElement {
         // Small boards usually fit in one viewport.
         let eager = self.views.len() <= 8
             && !self
@@ -1336,7 +1349,7 @@ impl Canvas {
             .try_global::<super::e2e::BoardProbe>()
             .map_or(eager, |probe| probe.eager);
         if eager {
-            return self.eager_grid(busy, t, cx);
+            return self.eager_grid(viewport, busy, t, cx);
         }
 
         let cards: Vec<_> = self
@@ -1404,39 +1417,21 @@ impl Canvas {
                 },
             );
 
+        let viewport = viewport.clone();
         gpui::container_query(move |size, window, cx| {
             let rows = grid_rows(&cards, f32::from(size.width));
             let key = (size, cards, key);
             // Scoped to this pane and tab by the ancestors of the container.
             // A filter or page can change the height of an offscreen row.
-            let state = window.use_keyed_state("board-rows", cx, |_, _| {
-                (
-                    gpui::ListState::new(0, gpui::ListAlignment::Top, px(24.)),
-                    Vec::<std::ops::Range<usize>>::new(),
-                    None,
-                )
-            });
-            let list = state.update(cx, |(list, old_rows, previous), _| {
-                if *old_rows != rows {
-                    // Preserve the leading card across a resize, including
-                    // reflows that keep the same number of rows.
-                    let anchor = old_rows
-                        .get(list.logical_scroll_top().item_ix)
-                        .map_or(0, |r| r.start);
-                    list.reset(rows.len());
-                    if let Some(item_ix) = rows.iter().position(|r| r.contains(&anchor)) {
-                        list.scroll_to(gpui::ListOffset {
-                            item_ix,
-                            offset_in_item: px(0.),
-                        });
-                    }
-                    old_rows.clone_from(&rows);
-                } else if previous.as_ref() != Some(&key) {
-                    list.remeasure();
+            let state = window.use_keyed_state("board-rows", cx, |_, _| None);
+            let changed = state.update(cx, |previous, _| {
+                if previous.as_ref() == Some(&key) {
+                    return false;
                 }
                 *previous = Some(key);
-                list.clone()
+                true
             });
+            let list = viewport.list(&rows, changed);
             #[cfg(test)]
             if let Some(probe) = cx.try_global::<super::e2e::BoardProbe>() {
                 *probe.list.borrow_mut() = Some(list.clone());
@@ -1452,9 +1447,16 @@ impl Canvas {
         .into_any_element()
     }
 
-    fn eager_grid(&self, busy: bool, t: Theme, cx: &Context<Workspace>) -> AnyElement {
+    fn eager_grid(
+        &self,
+        viewport: &edits::Viewport,
+        busy: bool,
+        t: Theme,
+        cx: &Context<Workspace>,
+    ) -> AnyElement {
         let mut body = div()
             .id("board-cards")
+            .track_scroll(&viewport.eager())
             .flex_1()
             .min_h_0()
             .overflow_y_scroll();
@@ -1793,6 +1795,7 @@ impl Studio {
         &self,
         connection: &str,
         mirrored: bool,
+        live_available: bool,
         cx: &Context<Workspace>,
     ) -> Option<AnyElement> {
         let current = self.canvas.as_ref();
@@ -1811,7 +1814,7 @@ impl Studio {
                     .gap(px(14.))
                     .p(px(16.))
                     .child(title(self.title().to_owned()))
-                    .child(canvas.grid(&self.page_id, true, app, cx))
+                    .child(canvas.grid(&self.page_id, &self.mirror, true, app, cx))
                     .into_any_element(),
             );
         }
@@ -1832,11 +1835,11 @@ impl Studio {
             .child(title(name.to_owned()).flex_1().min_w(px(100.)));
         if self.page == Page::View {
             let canvas = current?;
-            if canvas.program.running() {
+            if canvas.program.running() || self.edits.pending() {
                 header = header.child(line("Calculating…").text_color(t.text_muted));
             }
             let linked = canvas.board.refresh.is_some();
-            let busy = self.pending.is_some();
+            let busy = self.pending.is_some() || self.edits.pending();
             let filter_button = |id: &'static str, path, label: &'static str, available: bool| {
                 let enabled = !busy && available;
                 let ink = if enabled {
@@ -1876,7 +1879,9 @@ impl Studio {
                 )
                 .on_click(cx.listener(|w, _, _, cx| w.board_select(None, cx))),
             );
-            header = header.child(navigation);
+            header = header
+                .child(navigation)
+                .children(self.edit_controls(live_available, t, cx));
             for (id, path, label, page) in [
                 ("board-library", icon::FOLDER, "Saved boards", Page::Library),
                 ("board-edit", icon::EDIT, "Edit", Page::Edit),
@@ -1911,6 +1916,9 @@ impl Studio {
                 }
                 header = header.child(control);
             }
+        }
+        if self.page != Page::View && self.live_editing() {
+            header = header.children(self.edit_controls(live_available, t, cx));
         }
         let in_front = self.still_in_front();
         header = header.child(
@@ -1947,7 +1955,8 @@ impl Studio {
             .gap(px(14.))
             .p(px(20.))
             .overflow_hidden()
-            .child(header);
+            .child(header)
+            .children(self.live_disclosure(live_available, t, cx));
         if let Some(message) = &self.feedback {
             let (text, color) = match message {
                 Ok(s) => (s, t.success),
@@ -1961,7 +1970,7 @@ impl Studio {
         let content = match self.page {
             Page::View => {
                 let canvas = current?;
-                let busy = self.pending.is_some();
+                let busy = self.pending.is_some() || self.edits.pending();
                 body = body.child(
                     div()
                         .id("board-filters")
@@ -1969,7 +1978,7 @@ impl Studio {
                         .overflow_y_scroll()
                         .child(canvas.filters(busy, t, cx)),
                 );
-                canvas.grid(&self.page_id, busy, app, cx)
+                canvas.grid(&self.page_id, &self.viewport, busy, app, cx)
             }
             Page::Edit => self.editor(current?, t, cx),
             Page::Library => self.library(self.library.as_ref()?, t, cx),

@@ -427,7 +427,7 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   (`start_next`): one whose profile was hidden, here or in another window's
   saved file, one admitted for a target the profile no longer reaches, and one
   whose gate verdict changed with the mode are answered and never sent; a
-  running read is left to finish. The wire speaks version 5, a call's
+  running read is left to finish. The wire speaks version 7, a call's
   arguments nested under `args` as `CallArgs`; a shim already running from an
   older build keeps speaking an earlier version until its agent restarts it, and is
   refused. AI Features is gated by `Settings::ai_features` (default false, with
@@ -440,7 +440,8 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   because a person decides how far to trust an agent by what a call can do:
   Schema and plans (every catalog tool, `explain_query` and `list_tabs`) and
   `execute_sql` reads default to `Auto`; `execute_sql` writes, Read query tabs
-  and Open tabs (`open_query_tab`, `open_table`) default to `Ask`
+  and Open tabs (`open_query_tab`, `open_table`, `render_dashboard`,
+  `update_dashboard`) default to `Ask`
   (`execute_sql` writes switching to `Auto` asks in `agent-writes-auto` with
   Cancel default); and `execute_sql` sensitive reads default to `Deny`
   (offering `Deny` and `Ask` only). Missing or unknown entries fall back to
@@ -457,7 +458,11 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   hide or kill switch). A denied tool or class is answered `refused_by_policy` and audited
   before anything is sent, `list_tools` in the shim reads `[settings.agent_policy]`
   from `profiles.toml` to omit denied tools, and an `Ask` tool
-  waits in `agent-approval` showing the tool name and its arguments. The titlebar
+  waits in `agent-approval` showing the tool name and its arguments.
+  For listing, inspecting and updating live dashboards, the user grants
+  access explicitly per tab. A Deny on schema, ordinary reads or Open tabs
+  still wins. Creating a Luau dashboard always needs Open dashboard.
+  The titlebar
   mark has three states and is the same in all three titlebars: nothing while
   `ai_features` is off or no bridge runs, the MCP logo dim while one listens
   alone, and lit with the count of waiting calls once a shim is attached or a

@@ -81,6 +81,9 @@ pub(crate) struct Shim {
     /// denied by the owner's AI Features policy.
     profiles: Option<PathBuf>,
     chat_session: Option<String>,
+    /// One private namespace per standalone shim, stable across its separate
+    /// socket connections. Never sent when carrying an in-app chat call.
+    mcp_session: Option<String>,
     progress_every: Duration,
     presence_retry: Duration,
     /// Whether this shim's one presence connection is open. A lock rather than
@@ -92,6 +95,12 @@ pub(crate) struct Shim {
 #[cfg(unix)]
 impl Shim {
     pub(crate) fn new(socket: Result<PathBuf, String>) -> Self {
+        use ring::rand::{SecureRandom, SystemRandom};
+        let mut key = [0; 16];
+        let mcp_session = SystemRandom::new()
+            .fill(&mut key)
+            .ok()
+            .map(|()| hex::encode(key));
         let profiles = crate::store::dbdelve_directory()
             .ok()
             .map(|dir| dir.join("profiles.toml"));
@@ -99,6 +108,7 @@ impl Shim {
             socket,
             profiles,
             chat_session: None,
+            mcp_session,
             progress_every: PROGRESS_EVERY,
             presence_retry: PRESENCE_RETRY,
             presence: Arc::new(Mutex::new(false)),
@@ -183,6 +193,7 @@ impl Shim {
     /// answers it.
     async fn carry(
         &self,
+        tool: Tool,
         hello: String,
         context: &RequestContext<RoleServer>,
     ) -> Result<(Status, String), ErrorData> {
@@ -205,7 +216,7 @@ impl Shim {
         let mut sent = 0.0;
         // Built once: a tick must not rebuild the reader and lose what it
         // has already buffered.
-        let reply = read_reply(&mut stream);
+        let reply = read_reply(&mut stream, tool);
         tokio::pin!(reply);
         loop {
             tokio::select! {
@@ -262,31 +273,19 @@ impl ServerHandler for Shim {
         Ok(ListToolsResult::with_all_items(
             Tool::ALL
                 .into_iter()
-                .chain(
-                    Tool::CHAT
-                        .into_iter()
-                        .filter(|_| self.chat_session.is_some()),
-                )
                 .filter(|tool| policy.tool_listed(*tool))
                 .map(|tool| {
-                    let mut schema = tool.input_schema();
-                    if self.chat_session.is_none()
-                        && tool == Tool::ExecuteSql
-                        && let Some(properties) = schema
-                            .get_mut("properties")
-                            .and_then(serde_json::Value::as_object_mut)
-                    {
-                        properties.remove("preview");
-                    }
-                    McpTool::new(tool.name(), tool.description(), schema)
+                    McpTool::new(tool.name(), tool.description(), tool.input_schema())
                         .with_title(tool.title())
                         .with_annotations(
                             ToolAnnotations::with_title(tool.title())
                                 .read_only(tool.read_only())
-                                // Only execute_sql changes data, and an UPDATE
-                                // can overwrite values; the window's tools add a
-                                // tab and nothing else.
-                                .destructive(tool == Tool::ExecuteSql)
+                                // SQL can overwrite rows. A dashboard update
+                                // replaces the layout in an existing tab.
+                                .destructive(matches!(
+                                    tool,
+                                    Tool::ExecuteSql | Tool::UpdateDashboard
+                                ))
                                 .idempotent(tool.read_only())
                                 .open_world(false),
                         )
@@ -311,15 +310,17 @@ impl ServerHandler for Shim {
             .map(|info| info.client_info.name.clone());
         for (_, args) in &mut calls {
             args.client = client.clone();
-            if (Tool::CHAT.contains(&tool) || args.preview.is_some()) && self.chat_session.is_none()
-            {
-                return Err(ErrorData::invalid_params(
-                    "This tool requires DBDelve chat.",
-                    None,
-                ));
-            }
-            if tool == Tool::ExecuteSql || Tool::CHAT.contains(&tool) {
-                args.chat_session = self.chat_session.clone();
+            if tool == Tool::ExecuteSql || tool.is_dashboard() {
+                if let Some(session) = &self.chat_session {
+                    args.chat_session = Some(session.clone());
+                } else if tool.is_dashboard() || args.preview == Some(true) {
+                    args.mcp_session = Some(self.mcp_session.clone().ok_or_else(|| {
+                        ErrorData::internal_error("Could not start a dashboard session.", None)
+                    })?);
+                } else {
+                    // Preserve the ordinary standalone SQL request and reply.
+                    args.preview = None;
+                }
             }
         }
         // Encoded before anything is opened, because the app drops a first
@@ -350,14 +351,14 @@ impl ServerHandler for Shim {
         // One table is one call to the app; several are one each, in order,
         // so each is gated, audited and answered as if asked alone.
         if let [(None, hello)] = hellos.as_mut_slice() {
-            let (status, text) = self.carry(std::mem::take(hello), &context).await?;
+            let (status, text) = self.carry(tool, std::mem::take(hello), &context).await?;
             return Ok(answer(status, &text).into());
         }
         let mut answers = Vec::with_capacity(hellos.len());
         for (table, hello) in hellos {
             answers.push((
                 table.unwrap_or_default(),
-                self.carry(hello, &context).await?,
+                self.carry(tool, hello, &context).await?,
             ));
         }
         Ok(described_together(&answers).into())
@@ -507,14 +508,18 @@ fn failed_connect_text(error: &std::io::Error) -> String {
 /// answer carries rows, and one that does not end in a newline, or does not
 /// decode, is no answer.
 #[cfg(unix)]
-async fn read_reply(stream: &mut UnixStream) -> Option<Reply> {
+async fn read_reply(stream: &mut UnixStream, tool: Tool) -> Option<Reply> {
     let mut line = Vec::new();
-    let mut reader = BufReader::new(stream.take(wire::REPLY_LIMIT));
+    let mut reader = BufReader::new(stream.take(wire::reply_limit(tool)));
     reader.read_until(b'\n', &mut line).await.ok()?;
     if line.pop() != Some(b'\n') {
         return None;
     }
-    serde_json::from_slice(&line).ok()
+    let reply: Reply = serde_json::from_slice(&line).ok()?;
+    if tool == Tool::InspectDashboard && reply.text.len() > super::tools::MAX_DASHBOARD_INSPECTION {
+        return None;
+    }
+    Some(reply)
 }
 
 /// Serve MCP on stdio until the client closes it. The exit code is the
@@ -535,7 +540,7 @@ pub(crate) fn run() -> i32 {
         let mut shim = Shim::new(super::socket_path());
         shim.chat_session = std::env::var("DBDELVE_CHAT_SESSION")
             .ok()
-            .filter(|tag| tag.len() == 32 && tag.bytes().all(|b| b.is_ascii_hexdigit()));
+            .filter(|tag| wire::session_key(tag));
         shim.keep_presence();
         let service = match shim.serve(stdio()).await {
             Ok(service) => service,
@@ -945,6 +950,28 @@ pub(crate) mod testing {
         call(Shim::new(Ok(socket)), tool, arguments, PATIENCE)
     }
 
+    /// Keep one standalone MCP client alive while the GUI test drives
+    /// approvals and uses an earlier preview's receipt in a later call.
+    pub(crate) fn standalone_session(socket: PathBuf) -> impl Fn(&str, Value) -> JoinHandle<Value> {
+        type Request = (String, Value, oneshot::Sender<Value>);
+        let (send, mut requests) = tokio::sync::mpsc::unbounded_channel::<Request>();
+        thread::spawn(move || {
+            block_on(async move {
+                let mut client = Client::serve(Shim::new(Ok(socket)));
+                client.initialize().await;
+                client.line_timeout = Duration::from_secs(60);
+                while let Some((tool, args, reply)) = requests.recv().await {
+                    let _ = reply.send(result(client.call(&tool, args).await));
+                }
+            })
+        });
+        move |tool, args| {
+            let (reply, response) = oneshot::channel();
+            send.send((tool.to_owned(), args, reply)).unwrap();
+            thread::spawn(move || response.blocking_recv().expect("the shim replies"))
+        }
+    }
+
     pub(crate) fn call_through_chat_shim(
         socket: PathBuf,
         tool: &str,
@@ -965,14 +992,17 @@ pub(crate) mod testing {
                 let mut client = Client::serve(shim);
                 client.initialize().await;
                 client.line_timeout = wait;
-                let answered = client.call(&tool, arguments).await;
-                answered
-                    .get("result")
-                    .or_else(|| answered.get("error"))
-                    .cloned()
-                    .expect("a response carries a result or an error")
+                result(client.call(&tool, arguments).await)
             })
         })
+    }
+
+    fn result(answered: Value) -> Value {
+        answered
+            .get("result")
+            .or_else(|| answered.get("error"))
+            .cloned()
+            .expect("a response carries a result or an error")
     }
 
     /// A shim that has done its handshake and been asked nothing, running on a
@@ -1054,11 +1084,17 @@ mod tests {
     use crate::agent::{CallId, ConnId, Inbound, Listener, tests::short_socket_path};
 
     #[test]
-    fn the_private_chat_session_is_never_a_tool_argument() {
-        let args = json!({"connection":"db", "sql":"select 1", "chat_session":"forged"});
-        assert!(Tool::ExecuteSql.check(args.as_object().unwrap()).is_err());
+    fn neither_private_session_is_a_tool_argument() {
         let plain = serde_json::to_value(CallArgs::default()).unwrap();
-        assert!(plain.get("chat_session").is_none());
+        for key in ["chat_session", "mcp_session"] {
+            assert!(plain.get(key).is_none());
+            let mut args = json!({"connection":"db", "sql":"select 1","preview":true});
+            args[key] = json!("a".repeat(32));
+            assert!(Tool::ExecuteSql.check(args.as_object().unwrap()).is_err());
+            for tool in Tool::ALL {
+                assert!(tool.input_schema()["properties"].get(key).is_none());
+            }
+        }
     }
 
     /// What the app side of a test heard from its connections.
@@ -1322,33 +1358,106 @@ mod tests {
             for tool in listed["result"]["tools"].as_array().unwrap() {
                 let name = tool["name"].as_str().unwrap();
                 let hints = &tool["annotations"];
-                let read_only = !matches!(name, "execute_sql" | "open_query_tab" | "open_table");
+                let read_only = !matches!(
+                    name,
+                    "execute_sql"
+                        | "open_query_tab"
+                        | "open_table"
+                        | "render_dashboard"
+                        | "update_dashboard"
+                );
                 assert_eq!(hints["readOnlyHint"], read_only, "{name}");
-                assert_eq!(hints["destructiveHint"], name == "execute_sql", "{name}");
+                assert_eq!(
+                    hints["destructiveHint"],
+                    matches!(name, "execute_sql" | "update_dashboard"),
+                    "{name}"
+                );
                 assert!(tool["title"].is_string(), "{name}");
             }
         });
     }
 
     #[test]
-    fn dashboard_tools_are_only_offered_and_routed_in_chat() {
+    fn dashboard_sessions_stay_private_and_isolated_across_shim_lifetimes() {
+        let capture = FrameCapture::bound();
         block_on(async {
-            let mut shim = Shim::new(Ok(short_socket_path()));
-            shim.chat_session = Some("a".repeat(32));
-            let mut chat = Client::serve(shim);
-            chat.initialize().await;
-            let tools = chat.request("tools/list", json!({})).await;
-            let names = listed_names(&tools);
-            assert!(names.contains(&"get_theme") && names.contains(&"render_dashboard"));
-            let mut external = Client::serve(Shim::new(Ok(short_socket_path())));
-            external.initialize().await;
-            let response = external.call("get_theme", json!({})).await;
-            assert!(
-                response["error"]["message"]
-                    .as_str()
+            let mut sessions = vec![];
+            for chat in [false, false, true] {
+                let mut shim = Shim::new(Ok(capture.path.clone()));
+                shim.chat_session = chat.then(|| "a".repeat(32));
+                let mut client = Client::serve(shim);
+                client.initialize().await;
+                let tools = client.request("tools/list", json!({})).await;
+                let names = listed_names(&tools);
+                assert!(Tool::ALL.iter().all(|tool| names.contains(&tool.name())));
+                let sql = tools["result"]["tools"]
+                    .as_array()
                     .unwrap()
-                    .contains("DBDelve chat")
-            );
+                    .iter()
+                    .find(|t| t["name"] == "execute_sql")
+                    .unwrap();
+                assert_eq!(
+                    sql["inputSchema"]["properties"]["preview"]["type"],
+                    "boolean"
+                );
+                let mut tag = None;
+                for (name, args) in [
+                    (
+                        "execute_sql",
+                        json!({"connection":"db","sql":"select 1","preview":true}),
+                    ),
+                    ("get_theme", json!({})),
+                    (
+                        "render_dashboard",
+                        json!({"connection":"db","result_ids":["id"],"layout":"{}"}),
+                    ),
+                    ("list_dashboards", json!({"connection":"db"})),
+                    (
+                        "inspect_dashboard",
+                        json!({"connection":"db","dashboard_id":"d"}),
+                    ),
+                    (
+                        "update_dashboard",
+                        json!({"connection":"db","dashboard_id":"d","revision":"r","layout":"{}","result_ids":["id"]}),
+                    ),
+                    ("execute_sql", json!({"connection":"db","sql":"select 1"})),
+                    (
+                        "execute_sql",
+                        json!({"connection":"db","sql":"select 1","preview":false}),
+                    ),
+                ] {
+                    let response = client.call(name, args.clone()).await;
+                    assert_eq!(
+                        response["result"]["content"][0]["text"],
+                        "status: executed\nok"
+                    );
+                    let line = capture.written.recv_timeout(PATIENCE).unwrap();
+                    let wire::Hello::Call {
+                        args: sent, tool, ..
+                    } = wire::decode_hello(line.trim_end()).unwrap()
+                    else {
+                        panic!()
+                    };
+                    assert_eq!(tool.name(), name);
+                    if chat {
+                        assert_eq!(sent.chat_session, Some("a".repeat(32)));
+                        assert!(sent.mcp_session.is_none());
+                    } else {
+                        assert!(sent.chat_session.is_none());
+                        if tool == Tool::ExecuteSql && args["preview"] != true {
+                            assert!(sent.mcp_session.is_none() && sent.preview.is_none());
+                        } else {
+                            let token = sent.mcp_session.unwrap();
+                            assert!(wire::session_key(&token));
+                            assert_eq!(tag.get_or_insert_with(|| token.clone()), &token);
+                        }
+                    }
+                }
+                if !chat {
+                    sessions.push(tag.unwrap());
+                }
+            }
+            assert_ne!(sessions[0], sessions[1]);
         });
     }
 
@@ -1476,6 +1585,39 @@ mod tests {
                     .iter()
                     .any(|seen| matches!(seen, Seen::Call(_, Tool::ListConnections)))
             );
+        });
+    }
+
+    #[test]
+    fn only_inspection_accepts_an_escaped_source_and_metadata_beyond_the_usual_reply_budget() {
+        use crate::agent::tools::{MAX_DASHBOARD_INSPECTION, MAX_DASHBOARD_SOURCE};
+        let layout = "\u{1}".repeat(MAX_DASHBOARD_SOURCE);
+        let mut inspection = json!({"layout":layout,"metadata":""});
+        inspection["metadata"] =
+            json!("x".repeat(MAX_DASHBOARD_INSPECTION - inspection.to_string().len()));
+        let text = inspection.to_string();
+        assert_eq!(text.len(), MAX_DASHBOARD_INSPECTION);
+        let app = App::answering(executed(&text));
+        block_on(async {
+            let mut client = Client::serve(Shim::new(Ok(app.path.clone())));
+            client.initialize().await;
+            let args = json!({"connection":"Orders","dashboard_id":"dashboard"});
+            let answered = client.call("inspect_dashboard", args).await;
+            assert_eq!(
+                answered["result"]["content"][0]["text"]
+                    .as_str()
+                    .map(str::len),
+                Some(text.len() + "status: executed\n".len())
+            );
+            let payload = answered["result"]["content"][0]["text"].as_str().unwrap();
+            assert_eq!(
+                payload.strip_prefix("status: executed\n"),
+                Some(text.as_str())
+            );
+            let other = client
+                .call("list_dashboards", json!({"connection":"Orders"}))
+                .await;
+            assert!(error_text(&other).contains("no_answer"));
         });
     }
 
@@ -2054,7 +2196,25 @@ mod tests {
             assert!(!names.contains(&"open_query_tab"), "{names:?}");
             assert!(names.contains(&"read_query_tab"), "{names:?}");
             assert!(names.contains(&"execute_sql"), "{names:?}");
-            assert_eq!(names.len(), Tool::ALL.len() - 2);
+            assert!(!names.contains(&"render_dashboard") && !names.contains(&"update_dashboard"));
+            assert!(!names.contains(&"list_dashboards") && !names.contains(&"inspect_dashboard"));
+            assert_eq!(names.len(), Tool::ALL.len() - 6);
+            // An attached client sees policy changes when it asks again.
+            for key in ["schema", "execute_sql_reads", "open_tabs"] {
+                std::fs::write(
+                    &path,
+                    format!("[settings.agent_policy]\n{key} = \"deny\"\n"),
+                )
+                .unwrap();
+                let next = client.request("tools/list", json!({})).await;
+                let names = listed_names(&next);
+                for name in ["list_dashboards", "inspect_dashboard", "update_dashboard"] {
+                    assert!(!names.contains(&name), "{key} still listed {name}");
+                }
+            }
+            std::fs::write(&path, "[settings.agent_policy]\n").unwrap();
+            let next = client.request("tools/list", json!({})).await;
+            assert_eq!(listed_names(&next).len(), Tool::ALL.len());
         });
         let _ = std::fs::remove_dir_all(&dir);
     }

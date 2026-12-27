@@ -9,14 +9,14 @@ pub(super) struct Program {
     pub(super) active: bool,
     pub(super) dirty: bool,
     job: Option<(u64, gpui::Task<()>)>,
-    failed: bool,
+    pub(super) failure: Option<String>,
     pub(super) computed: Vec<Projection>,
     pub(super) errors: Vec<Option<String>>,
 }
 
 impl Program {
     pub(super) fn ready(&self) -> bool {
-        !self.running() && !self.failed
+        !self.running() && self.failure.is_none()
     }
 
     pub(super) fn running(&self) -> bool {
@@ -85,6 +85,15 @@ impl Canvas {
             }
             self.spec = spec;
         }
+        self.project_evaluated(computed, errors);
+        Ok(())
+    }
+
+    pub(super) fn project_evaluated(
+        &mut self,
+        computed: Vec<Arc<db::QueryResult>>,
+        errors: Vec<Option<String>>,
+    ) {
         if self.board.name.is_empty() {
             self.board.name = self.spec.title.trim().to_owned();
         }
@@ -97,9 +106,18 @@ impl Canvas {
             })
             .collect();
         self.program.errors = errors;
-        self.program.failed = false;
+        self.program.failure = None;
         self.project_cards();
-        Ok(())
+    }
+
+    pub(super) fn inputs(&self) -> Vec<Input> {
+        self.sets
+            .iter()
+            .map(|s| Input {
+                data: s.data.clone(),
+                rows: s.rows.clone(),
+            })
+            .collect()
     }
 }
 
@@ -114,14 +132,7 @@ impl Studio {
         }
         canvas.program.dirty = false;
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let inputs = canvas
-            .sets
-            .iter()
-            .map(|s| Input {
-                data: s.data.clone(),
-                rows: s.rows.clone(),
-            })
-            .collect::<Vec<_>>();
+        let inputs = canvas.inputs();
         let source = canvas.board.source.clone();
         let worker = spawn_blocking(cx.background_executor(), move || {
             visual::evaluate(&source, &inputs)
@@ -152,7 +163,7 @@ impl Studio {
                 canvas.program.job = None;
                 if !canvas.program.dirty {
                     if let Err(error) = output.and_then(|result| canvas.accept(result)) {
-                        canvas.program.failed = true;
+                        canvas.program.failure = Some(error.clone());
                         canvas.generation = Rc::new(());
                         if canvas.spec.cards.is_empty() {
                             canvas.spec.title = "Dashboard error".into();
@@ -175,7 +186,7 @@ impl Studio {
 
     #[cfg(test)]
     pub(in crate::workspace) fn script_ready(&self) -> bool {
-        self.canvas.as_ref().is_some_and(|c| c.program.ready())
+        !self.edits.pending() && self.canvas.as_ref().is_some_and(|c| c.program.ready())
     }
 }
 

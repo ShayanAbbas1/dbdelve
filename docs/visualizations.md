@@ -150,7 +150,7 @@ light and dark while a tab is open. Set `tone` to `accent`, `positive`,
 `warning` or `danger` on a board, an individual card or a chart. A card
 inherits its board’s tone unless it has its own. For example,
 `kpi {title="Overdue", aggregate="count", tone="warning"}` highlights
-a count. Raw color values are rejected. The chat tool `get_theme` reports
+a count. Raw color values are rejected. The MCP tool `get_theme` reports
 the current theme and appearance, the selected light and dark themes
 and whether DBDelve follows system appearance.
 
@@ -328,13 +328,77 @@ checks JSON, applies the **Open tabs** policy and reports whether the tab
 opened. For Luau, the tool checks syntax only. The last successfully
 staged script in a completed turn appears for review. Even with
 **Auto-approve**, it runs only when you click **Open dashboard**.
-Runtime errors and computed values stay local. The agent can correct
-a validation error using the same IDs. It cannot supply SQL or rows. Starting a new chat clears the IDs. Keep the original
+The agent can correct validation errors using the same IDs. Starting a
+new chat clears the IDs. Keep the original
 connection selected and shared, with read access.
 
 Fenced proposals also work. Review the SQL, row count and layout in the
 panel and choose **Open dashboard**. Save a board before clearing the chat
 or opening enough new proposals to expire the old ones.
+
+### Edit an open dashboard with an agent
+
+With the MCP server on, select the shared connection and open the
+dashboard. Choose **Live editing** in that tab and confirm once. In chat,
+enable the database tools and try “Add a seven-day moving average to
+this dashboard. Keep my filters and the existing cards.” A connected
+external MCP client can do the same. You can grant access to a saved board
+after reopening it, even if the original query result IDs have expired.
+
+**Only share a snapshot that connected agents may read.** The grant
+covers all connected agents with access to that connection. They can
+inspect the layout, columns, displayed results, errors and filters. An
+agent can use a Luau edit to display values from snapshot rows. These
+values can reach the provider. DBDelve does not send a screenshot, raw
+row dump or refresh SQL through the inspection tool. The grant includes
+running revised Luau locally without another prompt. It does not grant
+database access for new queries, saving or refreshing.
+
+1. `list_dashboards(connection)` returns shared tabs and marks the active
+   one. In-app chat includes the active shared dashboard ID and revision
+   when database tools are enabled and no grid is attached.
+2. `inspect_dashboard(connection, dashboard_id)` returns the full layout,
+   an opaque revision, source and computed column metadata, filters and
+   card results. A projected card has passed local evaluation. It can be
+   off screen, and a map can still be loading.
+3. `update_dashboard(connection, dashboard_id, revision, layout)` supplies
+   a complete replacement JSON or Luau source string. Existing source
+   datasets keep their indexes. Optional `result_ids` append snapshots
+   from that agent’s own session, within the same combined limits. An
+   appended snapshot without a repeatable query disables refresh for
+   the combined board. The tool returns the new revision and card results.
+
+One update can run per tab. Invalid edits and outdated revisions leave
+the current dashboard intact. Inspect again after a conflict. **Undo**
+and **Redo** step through up to 24 layout changes in the tab, including
+added datasets. Filter navigation uses **Back** and **Forward**. Save
+explicitly to keep changes on disk. Turn off **Live editing** in the tab
+to stop access. Closing the tab, hiding the connection, disconnecting
+agents or denying schema, read or open-tab access also ends the grant.
+Refreshing the data or loading another snapshot starts a fresh edit
+history and requires a new grant.
+
+Inspection abbreviates column names, types, selected values, captions and
+errors longer than 160 characters. Use the column index if a name was
+clipped. Above 512 KiB, inspection drops optional detail and flags the
+omission. Lists and update reports have a 96 KiB budget. A large update
+can return a summary with the revision. IDs and revisions are strings up
+to 128 bytes.
+
+### Use an external MCP client
+
+[Connect the client](install.md#connecting-an-agent) to a running DBDelve
+on macOS or Linux. Restart an older MCP process after updating. The client
+can call `get_theme`, then `execute_sql` with `preview: true` to obtain
+result IDs for `render_dashboard` or `update_dashboard`. Ordinary external
+queries do not retain dashboard results. The last 12 eligible preview
+results are retained across external clients combined. Each process can
+reuse only its own IDs, on the same active shared connection, database
+and schema. Restarting the client ends that session.
+
+For a new Luau tab the client waits while you review the source and click
+**Open dashboard** in DBDelve. The client can have its own permission
+prompts. The dashboard runs in the desktop app.
 
 ### Combine up to eight queries
 

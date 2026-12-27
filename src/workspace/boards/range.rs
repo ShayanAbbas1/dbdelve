@@ -43,6 +43,13 @@ impl OrderedRange {
         })
     }
 
+    pub(super) fn endpoints(&self) -> (&str, &str) {
+        (
+            &self.labels[self.first].label,
+            &self.labels[self.last].label,
+        )
+    }
+
     pub(super) fn contains(&self, row: usize) -> bool {
         (self.first..=self.last).contains(&self.slots[row])
     }

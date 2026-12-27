@@ -451,10 +451,15 @@ Prompts, attachments and tool results can reach its provider.
   in Chart** lets you change it and save a snapshot.
 - Ask for a dashboard to combine several cards. Review the proposed
   [JSON or Luau layout](visualizations.md) before choosing **Open dashboard**.
-  All agent Luau proposals wait for your click, even with **Auto-approve**.
+  New Luau dashboards wait for your click, even with **Auto-approve**.
   With database tools enabled, `render_dashboard` checks Luau syntax or
   validates and opens JSON under the **Open tabs** policy. The agent can
   reuse the last 12 eligible results within the same chat.
+- Enable [Live editing](visualizations.md#edit-an-open-dashboard-with-an-agent)
+  once in a dashboard tab to let connected agents inspect it and apply
+  changes, including revised Luau, without a prompt per edit. Share only
+  snapshots whose rows the agents can read. Use **Undo** or **Redo** in
+  the tab. Save explicitly to keep the changes.
 - In native Codex and Claude Code chats with database tools enabled,
   **Auto-approve** sends DBDelve tool calls straight to your **AI Features**
   policy. DBDelve still asks about calls set to **Ask**, refuses calls set
@@ -547,6 +552,15 @@ these tools:
 | `read_query_tab` | The SQL in one of your query tabs, once you allow it |
 | `open_query_tab` | A new query tab holding SQL for you to read and run |
 | `open_table` | A table's rows, its structure, or its schema's diagram, in a new tab |
+| `get_theme` | Active theme, appearance and selected light and dark themes |
+| `render_dashboard` | A new dashboard tab from this client's recent `execute_sql` results with `preview: true` |
+| `list_dashboards` | Tabs shared for live editing on the active connection |
+| `inspect_dashboard` | A shared tab's layout, revision, columns, filters, values and card status |
+| `update_dashboard` | An in-place edit using the latest revision, optionally appending query results |
+
+See [external dashboard tools](visualizations.md#use-an-external-mcp-client)
+for session limits and approval behavior. Restart the MCP client after
+updating DBDelve so the shim and the running app use the same protocol.
 
 Reads run on a read-only connection of the agent's own, never on yours. A
 statement that changes data, and that the gate admits, waits in DBDelve until

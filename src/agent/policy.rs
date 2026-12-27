@@ -57,15 +57,15 @@ impl PolicyLevel {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
 pub(crate) enum PolicyRow {
-    /// The catalog tools, `explain_query` and `list_tabs`: names and shapes,
-    /// never a row value.
+    /// The catalog tools, plans and tab metadata. Dashboard inspection also
+    /// requires access to reads, open tabs and a per-tab Live editing grant.
     Schema = 0,
     ExecuteSqlReads = 1,
     ExecuteSqlWrites = 2,
     ExecuteSqlSensitiveReads = 3,
     /// `read_query_tab`: the text in the user's own editor.
     ReadQueryTab = 4,
-    /// `open_query_tab` and `open_table`: a new tab brought to the front.
+    /// Open a tab or update an explicitly shared dashboard in place.
     OpenTabs = 5,
 }
 
@@ -91,8 +91,13 @@ impl PolicyRow {
         match tool {
             Tool::ExecuteSql => None,
             Tool::ReadQueryTab => Some(Self::ReadQueryTab),
-            Tool::OpenQueryTab | Tool::OpenTable | Tool::RenderDashboard => Some(Self::OpenTabs),
+            Tool::OpenQueryTab
+            | Tool::OpenTable
+            | Tool::RenderDashboard
+            | Tool::UpdateDashboard => Some(Self::OpenTabs),
             Tool::GetTheme
+            | Tool::ListDashboards
+            | Tool::InspectDashboard
             | Tool::ListConnections
             | Tool::ListDatabases
             | Tool::ListSchemas
@@ -190,6 +195,15 @@ impl AgentPolicy {
 
     /// The policy level for a non-`execute_sql` tool.
     pub(crate) fn tool_level(&self, tool: Tool) -> Option<PolicyLevel> {
+        // Setting any of these to Deny revokes all live grants, including
+        // access to the layout and values through the two read-only tools.
+        if tool.is_live_edit()
+            && (self.get(PolicyRow::Schema) == PolicyLevel::Deny
+                || self.get(PolicyRow::ExecuteSqlReads) == PolicyLevel::Deny
+                || self.get(PolicyRow::OpenTabs) == PolicyLevel::Deny)
+        {
+            return Some(PolicyLevel::Deny);
+        }
         PolicyRow::from_tool(tool).map(|row| self.get(row))
     }
 
@@ -197,10 +211,7 @@ impl AgentPolicy {
     /// omitted; `execute_sql` stays listed so its classes are enforced per
     /// statement.
     pub(crate) fn tool_listed(&self, tool: Tool) -> bool {
-        match PolicyRow::from_tool(tool) {
-            Some(row) => self.get(row) != PolicyLevel::Deny,
-            None => true,
-        }
+        self.tool_level(tool) != Some(PolicyLevel::Deny)
     }
 
     /// How many tools `list_tools` currently advertises.
@@ -348,6 +359,12 @@ const ASK_THE_USER: &str = " The user can change this in DBDelve's AI Features s
 
 /// The message returned to an agent when a tool's row is denied by policy.
 pub(crate) fn tool_denied_text(tool: Tool) -> String {
+    if tool.is_live_edit() {
+        return format!(
+            "The `{}` tool is denied by DBDelve's AI Features policy. Setting Schema and plans, Reads or Open tabs to Deny turns off Live editing. Only the user can change those settings and share the dashboard again.",
+            tool.name()
+        );
+    }
     format!(
         "The `{}` tool is denied by DBDelve's AI Features policy.{ASK_THE_USER}",
         tool.name()
@@ -597,6 +614,30 @@ mod tests {
         assert!(!policy.tool_listed(Tool::OpenQueryTab));
         assert!(policy.tool_listed(Tool::DescribeTable));
         assert!(policy.tool_listed(Tool::ExecuteSql));
-        assert_eq!(policy.listed_tool_count(), Tool::ALL.len() - 2);
+        assert_eq!(policy.listed_tool_count(), Tool::ALL.len() - 6);
+    }
+
+    #[test]
+    fn live_dashboard_access_respects_every_denied_policy_at_listing_and_dispatch() {
+        for row in [
+            PolicyRow::Schema,
+            PolicyRow::ExecuteSqlReads,
+            PolicyRow::OpenTabs,
+        ] {
+            let mut policy = AgentPolicy::default();
+            policy.set(row, PolicyLevel::Deny);
+            for tool in [
+                Tool::ListDashboards,
+                Tool::InspectDashboard,
+                Tool::UpdateDashboard,
+            ] {
+                assert_eq!(policy.tool_level(tool), Some(PolicyLevel::Deny));
+                assert!(!policy.tool_listed(tool));
+                let refusal = tool_denied_text(tool);
+                assert!(refusal.contains(tool.name()));
+                assert!(refusal.contains(row.label()));
+                assert!(refusal.contains("Live editing"));
+            }
+        }
     }
 }

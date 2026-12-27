@@ -90,6 +90,10 @@ pub(crate) struct AgentState {
     pub(super) chat_reads: HashMap<u64, chat_result::Tag>,
     /// Recent replies awaiting confirmation from their socket writers.
     pub(super) pending_chat: VecDeque<(CallId, chat_result::Tag, chat_result::ResultSet)>,
+    // One bounded pool for the entire bridge. Its private session key
+    // restricts reuse to the MCP process that actually received the read.
+    pub(super) mcp_results: VecDeque<(String, chat_result::ResultSet)>,
+    pub(super) dashboard_jobs: HashSet<String>,
     /// What opens an agent's connection; `None` is the real open. Tests put
     /// one here to stand in for an open that never returns.
     pub(crate) opener: Option<agent_read::Opener>,
@@ -1100,6 +1104,7 @@ impl Workspace {
     /// an approved write already running on this one: it finishes and is
     /// audited (D-16).
     pub(crate) fn reject_calls_for(&mut self, profile_id: &str, cx: &mut Context<Self>) {
+        self.revoke_dashboard_access(Some(profile_id));
         let waiting: Vec<CallId> = self
             .agent
             .calls
@@ -1860,6 +1865,9 @@ impl Workspace {
         for (row, level) in &self.agent.policy_choices {
             self.settings.agent_policy.set(*row, *level);
         }
+        if !self.live_policy_allows_editing() {
+            self.revoke_dashboard_permissions();
+        }
         self.settings.csv_export = self.csv_export_choice.clone().unwrap_or_else(|| {
             super::read_csv_export(settings.and_then(|settings| settings.csv_export.as_ref())).0
         });
@@ -1997,6 +2005,9 @@ impl Workspace {
             return;
         }
         self.choose_agent_policy(row, level);
+        if !self.live_policy_allows_editing() {
+            self.revoke_dashboard_permissions();
+        }
         self.remember_profiles(cx);
         cx.notify();
     }
@@ -2107,6 +2118,7 @@ impl Workspace {
     // which the owner declined (D-31).
     pub(crate) fn drop_bridge(&mut self) {
         self.end_chat();
+        self.revoke_dashboard_access(None);
         self.agent.chat_reads.clear();
         self.agent.pending_chat.clear();
         self.agent.bridge = None;
@@ -2137,6 +2149,7 @@ impl Workspace {
     ///    that. The notice repeats on every press, since it stays true.
     pub(crate) fn disconnect_agents(&mut self, cx: &mut Context<Self>) {
         self.end_chat();
+        self.revoke_dashboard_access(None);
         self.reject_every_call(cx);
         let was_serving = self.agent.bridge.is_some();
         // Saved while the bridge still holds the serving lock: a launch that
@@ -2225,10 +2238,10 @@ impl Workspace {
                 text: self.connections_json(),
             };
         }
-        if !self.chat_session_matches(args) {
+        if !self.dashboard_session_matches(args) {
             return Reply {
                 status: Status::RefusedByGate,
-                text: "This tool requires the active DBDelve chat.".into(),
+                text: "This tool requires an active DBDelve agent session.".into(),
             };
         }
         let t = crate::theme::theme(cx);
@@ -2285,8 +2298,8 @@ impl Workspace {
             reply,
             ..
         } = &message
-            && (Tool::CHAT.contains(tool) || args.preview.is_some())
-            && !self.chat_session_matches(args)
+            && (tool.is_dashboard() || args.preview == Some(true))
+            && !self.dashboard_session_matches(args)
         {
             self.agent_answered(
                 *id,
@@ -2296,7 +2309,7 @@ impl Workspace {
                 reply,
                 Reply {
                     status: Status::RefusedByGate,
-                    text: "Use the active shared connection in this DBDelve chat.".into(),
+                    text: "Use the active shared connection in this DBDelve agent session.".into(),
                 },
                 CallFacts {
                     elapsed_ms: elapsed_ms(arrived),
@@ -2415,7 +2428,8 @@ impl Workspace {
                 };
                 // The schema requires a statement, so only an injected call
                 // has none; it is the empty statement.
-                let chat_call = self.chat_session_matches(&args);
+                let standalone = args.mcp_session.is_some() && args.preview == Some(true);
+                let capture = standalone || self.chat_session_matches(&args);
                 let reason = args.reason.filter(|reason| !reason.trim().is_empty());
                 let client = args.client.map(|client| {
                     client
@@ -2436,10 +2450,11 @@ impl Workspace {
                 );
                 // Only ordinary reads may supply local chat data. Policy still
                 // decides whether they run automatically, wait or are denied.
-                if chat_call
-                    && let Some(session) = args.chat_session
+                if capture
+                    && let Some(session) = args.chat_session.or(args.mcp_session)
                     && let Some(tag) = self.chat_read_tag(
                         session,
+                        standalone,
                         &resolved.id,
                         snapshot_refusal(engine, &sql, &verdict),
                         args.preview == Some(true),
@@ -2834,6 +2849,28 @@ impl Workspace {
                 self.run_agent_work(id, resolved, work, reply, arrived, cx);
             }
             Inbound::Call {
+                tool: tool @ (Tool::ListDashboards | Tool::InspectDashboard | Tool::UpdateDashboard),
+                id,
+                connection,
+                args,
+                reply,
+                gone,
+            } => {
+                self.handle_dashboard_call(
+                    dashboard_agent::Call {
+                        session: self.agent.session,
+                        id,
+                        tool,
+                        connection,
+                        args,
+                        reply,
+                        gone,
+                        arrived,
+                    },
+                    cx,
+                );
+            }
+            Inbound::Call {
                 tool:
                     tool @ (Tool::ListTabs
                     | Tool::ReadQueryTab
@@ -2926,7 +2963,13 @@ impl Workspace {
                         return;
                     }
                 }
-                if policy == PolicyLevel::Ask {
+                // A new external Luau dashboard always needs the user's click.
+                let script = tool == Tool::RenderDashboard
+                    && args
+                        .layout
+                        .as_deref()
+                        .is_some_and(|s| !s.trim_start().starts_with('{'));
+                if policy == PolicyLevel::Ask || script {
                     let expiry = self.expiry_of(id, cx);
                     self.agent.calls.push(PendingCall {
                         id,

@@ -151,6 +151,10 @@ pub(crate) struct CallArgs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) layout: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) dashboard_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) schema: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) table: Option<String>,
@@ -186,6 +190,10 @@ pub(crate) struct CallArgs {
     /// argument, a grant of database access, or part of the audit record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) chat_session: Option<String>,
+    /// Private standalone MCP routing tag. A call has at most one origin.
+    /// Session tags separate snapshots and never authorize a read or edit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) mcp_session: Option<String>,
 }
 
 /// What a connection thread tells the window.
@@ -217,7 +225,7 @@ pub(crate) enum Inbound {
     /// leaving and its `Hangup` reaching the window. Sent after the call has
     /// finished, so the window only ever marks what it logged.
     Undelivered { id: CallId },
-    /// The socket writer completed an in-app chat's execute_sql reply.
+    /// The socket writer delivered a chat or standalone preview SQL reply.
     #[cfg(unix)]
     ChatDelivered { id: CallId },
     /// A shim opened its presence connection: an agent is attached, though it

@@ -141,6 +141,10 @@ pub(super) fn lines(data: &db::QueryResult, card: &Card, rows: &[usize]) -> View
 }
 
 impl Lines {
+    pub(super) fn counts(&self) -> (usize, usize) {
+        (self.points.marks.len(), self.keys.len())
+    }
+
     pub(super) fn render(
         &self,
         id: usize,

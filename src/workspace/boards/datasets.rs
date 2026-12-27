@@ -109,6 +109,7 @@ impl Canvas {
             }
         }
         let mut canvas = Self {
+            revision: edits::next_id(),
             program: Default::default(),
             generation: Rc::new(()),
             history: Default::default(),
@@ -249,11 +250,16 @@ impl Canvas {
             .collect()
     }
 
-    pub(super) fn recompute(&mut self) {
+    pub(super) fn recompute_rows(&mut self) {
         for i in 0..self.sets.len() {
             self.sets[i].rows = self.filtered(i);
             self.sets[i].page = 0;
         }
+    }
+
+    pub(super) fn recompute(&mut self) {
+        self.revision = edits::next_id();
+        self.recompute_rows();
         if self.program.active {
             self.program.dirty = true;
         } else {
@@ -262,6 +268,7 @@ impl Canvas {
     }
 
     pub(super) fn project_cards(&mut self) {
+        self.revision = edits::next_id();
         self.generation = Rc::new(());
         self.views = self
             .spec

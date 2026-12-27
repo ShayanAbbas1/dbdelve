@@ -32,6 +32,7 @@ mod boards;
 pub(crate) use boards::Studio;
 mod chat;
 mod chat_result;
+mod dashboard_agent;
 mod forms;
 mod grant_edits;
 mod grants_dialog;
@@ -3263,6 +3264,7 @@ impl Render for Workspace {
             .child(div().flex_1().min_h_0().child(views::render_main_content(
                 profile,
                 &self.profiles,
+                self.board().is_some() && self.dashboard_access_allowed(),
                 self.split.as_ref(),
                 self.active_pane,
                 self.view_mode(),

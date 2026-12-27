@@ -37,6 +37,12 @@ pub(super) struct Ranking {
 }
 
 impl Ranking {
+    pub(super) fn displayed(&self) -> impl ExactSizeIterator<Item = (&str, f64, &str)> {
+        self.entries
+            .iter()
+            .map(|(key, value, label)| (key.label.as_str(), *value, label.as_str()))
+    }
+
     pub(super) fn new(
         groups: Vec<Category>,
         totals: Vec<Measure>,
@@ -401,6 +407,14 @@ fn ramp(t: Theme, tint: Srgb) -> impl Fn(f32) -> Srgb {
 }
 
 impl Heatmap {
+    pub(super) fn counts(&self) -> (usize, usize, usize) {
+        (
+            self.groups.len(),
+            self.x.len(),
+            self.cells.iter().flatten().count(),
+        )
+    }
+
     fn strength(&self, value: f64) -> f32 {
         if self.peak == 0. {
             return 0.;

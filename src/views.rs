@@ -207,6 +207,7 @@ pub struct RowInput {
 pub fn render_main_content(
     profile: &Profile,
     profiles: &[Profile],
+    live_available: bool,
     split: Option<&crate::session::TabSplit>,
     active_pane: usize,
     mode: ViewMode,
@@ -243,6 +244,7 @@ pub fn render_main_content(
                 tab,
                 pane,
                 mirrored,
+                live_available && pane == active_pane,
                 profile,
                 // A diagram reads the connection's own database, so a tab of
                 // another one offers none.
@@ -1514,6 +1516,7 @@ fn render_object(
     tab: &ObjectTab,
     pane: usize,
     mirrored: bool,
+    live_available: bool,
     profile: &Profile,
     draws_diagrams: bool,
     disconnected: bool,
@@ -1535,7 +1538,12 @@ fn render_object(
             .id(SharedString::from(scope))
             .size_full()
             .overflow_hidden()
-            .children(studio.render_board(&profile.name, mirrored && row_panel.is_none(), cx))
+            .children(studio.render_board(
+                &profile.name,
+                mirrored && row_panel.is_none(),
+                live_available,
+                cx,
+            ))
             .into_any_element();
     }
     if let ObjectBody::Diagram { view, .. } = &tab.body {

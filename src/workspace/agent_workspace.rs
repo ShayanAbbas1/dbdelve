@@ -451,10 +451,12 @@ impl Workspace {
                     }
                 }
                 Tool::RenderDashboard
-                    if !args
-                        .layout
-                        .as_deref()
-                        .is_some_and(|s| s.trim_start().starts_with('{')) =>
+                    if !(args.mcp_session.is_some()
+                        && matches!(decision, Some(Decision::Approved)))
+                        && !args
+                            .layout
+                            .as_deref()
+                            .is_some_and(|s| s.trim_start().starts_with('{')) =>
                 {
                     Reply {
                         status: Status::RefusedByGate,
@@ -476,7 +478,11 @@ impl Workspace {
                     match opened {
                         Ok(()) => Reply {
                             status: Status::Executed,
-                            text: "Dashboard validated and opened in a tab.".into(),
+                            text: if args.layout.as_deref().is_some_and(|s| s.trim_start().starts_with('{')) {
+                                "Dashboard validated and opened in a tab."
+                            } else {
+                                "User opened the dashboard in a tab. Luau evaluation is pending. Live editing enables inspection."
+                            }.into(),
                         },
                         Err(text) => Reply {
                             status: Status::Failed,
@@ -575,12 +581,20 @@ impl Workspace {
                         tabs.push(TabSummary {
                             tab_id: format_tab_id(Tab::Object(id)),
                             kind,
-                            title: ot.label().to_string(),
+                            // A Luau title can contain arbitrary snapshot values.
+                            // Only the grant-checked dashboard tools share it.
+                            title: if matches!(ot.body, ObjectBody::Board(_)) {
+                                "Dashboard".into()
+                            } else {
+                                ot.label().to_string()
+                            },
                             active: profile.session.active == Tab::Object(id),
                             dirty,
                             database: ot.database.clone(),
                             schema: (!ot.schema.is_empty()).then(|| ot.schema.clone()),
-                            table: (!ot.name.is_empty()).then(|| ot.name.clone()),
+                            table: (!matches!(ot.body, ObjectBody::Board(_))
+                                && !ot.name.is_empty())
+                            .then(|| ot.name.clone()),
                             state,
                             rows,
                         });

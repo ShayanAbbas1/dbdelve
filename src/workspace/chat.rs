@@ -348,13 +348,13 @@ impl Workspace {
         Some(profile.session.active_results()?.read(cx).delegate())
     }
 
-    fn chat_tools_available(&self) -> bool {
+    pub(super) fn chat_tools_available(&self) -> bool {
         // A failed save during disconnect can leave the listener holding
         // the socket lock even though all calls are already refused.
         self.agent.access_choice != Some(false) && self.agent_mark_state().is_some()
     }
 
-    fn chat_dashboard_available(&self) -> bool {
+    pub(super) fn chat_dashboard_available(&self) -> bool {
         self.settings.agent_policy.get(PolicyRow::ExecuteSqlReads) != PolicyLevel::Deny
             && self.profile().is_some_and(|active| {
                 active.config.agent_refusal().is_none()
@@ -395,6 +395,14 @@ impl Workspace {
             return;
         }
         let mut prompt = question.clone();
+        // Never send a dashboard title, layout or values as ambient context.
+        // Tool access and a per-tab grant are both required even for its ID.
+        if chat.mcp
+            && chat.attachment.is_none()
+            && let Some(context) = self.active_dashboard_context()
+        {
+            prompt.push_str(&context);
+        }
         let source = chat.attachment;
         if let Some(revision) = source {
             let Some(grid) = self
@@ -592,18 +600,24 @@ Use bar, line, area or scatter. Use distinct exact names or zero-based indexes f
         profile_id: &str,
         args: &crate::agent::CallArgs,
     ) -> Result<Vec<ResultSet>, String> {
-        if !self.chat_session_matches(args) || self.profile().is_none_or(|p| p.id != profile_id) {
+        if !self.dashboard_session_matches(args)
+            || self.profile().is_none_or(|p| p.id != profile_id)
+        {
             return Err("Use the active shared connection in this conversation.".into());
         }
-        let results = self
-            .resolve_chat_results(args.result_ids.as_deref().unwrap_or_default())
-            .ok_or_else(|| {
-                format!(
-                    "Supply 1–{} distinct result IDs from the last {RECENT_RESULTS} eligible reads \
-                     in this chat on the active connection, database and schema.",
-                    visual::MAX_DATASETS
-                )
-            })?;
+        let ids = args.result_ids.as_deref().unwrap_or_default();
+        let results = if let Some(session) = args.mcp_session.as_deref() {
+            self.resolve_mcp_results(session, ids)
+        } else {
+            self.resolve_chat_results(ids)
+        }
+        .ok_or_else(|| {
+            format!(
+                "Supply 1–{} distinct result IDs from the last {RECENT_RESULTS} eligible reads \
+                     in this session on the active connection, database and schema.",
+                visual::MAX_DATASETS
+            )
+        })?;
         ResultSet::check_combined(&results)?;
         Ok(results)
     }
@@ -624,6 +638,11 @@ Use bar, line, area or scatter. Use distinct exact names or zero-based indexes f
             return Ok(None);
         }
         visual::check_script(layout)?;
+        if args.mcp_session.is_some() {
+            // The standalone client has no chat proposal surface. The
+            // workspace holds this request for the Open dashboard click.
+            return Ok(None);
+        }
         let chat = self.chat.as_mut().ok_or("Chat ended.")?;
         chat.pending_script = Some((layout.trim().to_string(), results));
         Ok(Some("Luau syntax checked. The last script in this turn will be offered for review. It has not run. Ask the user to click Open dashboard.".into()))

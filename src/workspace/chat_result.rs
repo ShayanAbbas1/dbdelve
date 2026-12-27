@@ -108,7 +108,8 @@ impl ResultSet {
 #[derive(Clone)]
 pub(super) struct Tag {
     session: String,
-    turn: usize,
+    // Standalone MCP receipts live in a separate, process-scoped cache.
+    turn: Option<usize>,
     pub(super) preview: bool,
     unavailable: Option<&'static str>,
 }
@@ -117,13 +118,18 @@ impl Workspace {
     pub(super) fn chat_read_tag(
         &self,
         session: String,
+        standalone: bool,
         profile_id: &str,
         unavailable: Option<&'static str>,
         preview: bool,
     ) -> Option<Tag> {
         let mut tag = Tag {
             session,
-            turn: self.chat_read_turn()?,
+            turn: if standalone {
+                None
+            } else {
+                Some(self.chat_read_turn()?)
+            },
             preview,
             unavailable,
         };
@@ -137,13 +143,17 @@ impl Workspace {
         if let Some(reason) = tag.unavailable {
             return Some(reason);
         }
-        if self.chat_turn_has_grid() {
-            return Some("this message uses an attached grid instead of query results");
-        }
-        if self.chat_read_session() != Some(tag.session.as_str())
-            || self.chat_read_turn() != Some(tag.turn)
-        {
-            return Some("chat or read permission changed");
+        if tag.turn.is_some() {
+            if self.chat_turn_has_grid() {
+                return Some("this message uses an attached grid instead of query results");
+            }
+            if self.chat_read_session() != Some(tag.session.as_str())
+                || self.chat_read_turn() != tag.turn
+            {
+                return Some("chat or read permission changed");
+            }
+        } else if !self.chat_tools_available() || !self.chat_dashboard_available() {
+            return Some("connection or read permission changed");
         }
         if self
             .profile()
@@ -182,7 +192,15 @@ impl Workspace {
             && tag.unavailable.is_none()
             && self.profile().is_some_and(|p| data.matches(p))
         {
-            self.remember_chat_result(&tag.session, data);
+            if tag.turn.is_some() {
+                self.remember_chat_result(&tag.session, data);
+            } else if self.chat_read_issue(&tag, &data.profile_id).is_none() {
+                let cache = &mut self.agent.mcp_results;
+                if cache.len() == chat::RECENT_RESULTS {
+                    cache.pop_front();
+                }
+                cache.push_back((tag.session, data));
+            }
         }
     }
 }
