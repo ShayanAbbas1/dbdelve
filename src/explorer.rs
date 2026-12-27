@@ -1221,6 +1221,8 @@ pub fn shortcuts(
         rows: HashMap::new(),
         catalog,
         queries,
+        // A single pin needs no separate pass to check the library order.
+        binary_lookup: (shortcuts.pins.len() <= 1 && shortcuts.folders.is_empty()).then_some(false),
         database,
         shown,
     };
@@ -1271,11 +1273,25 @@ struct ShortcutBuilder<'a> {
     rows: HashMap<String, Shortcut>,
     catalog: Option<&'a Catalog>,
     queries: &'a [String],
+    binary_lookup: Option<bool>,
     database: &'a ShortcutDatabase,
     shown: &'a Shown,
 }
 
 impl ShortcutBuilder<'_> {
+    // The store sorts the library. Check that once per build, and only if a
+    // query is pinned or in a folder. Other callers may supply any order.
+    fn has_query(&mut self, name: &String) -> bool {
+        if *self
+            .binary_lookup
+            .get_or_insert_with(|| self.queries.is_sorted())
+        {
+            self.queries.binary_search(name).is_ok()
+        } else {
+            self.queries.contains(name)
+        }
+    }
+
     fn folder(&mut self, parent: Option<&str>, folder: &Folder) -> Option<TreeItem> {
         let id = match parent {
             Some(parent) => nested_row(parent, &folder_row(&folder.name)),
@@ -1308,12 +1324,7 @@ impl ShortcutBuilder<'_> {
     ) -> Option<TreeItem> {
         let id = nested_row(parent, &member.id());
         let (label, leaf, present, hidden) = match member {
-            Member::Query(name) => (
-                query_file_name(name),
-                None,
-                self.queries.contains(name),
-                false,
-            ),
+            Member::Query(name) => (query_file_name(name), None, self.has_query(name), false),
             Member::Object(object) => {
                 let here = match (self.database, object.database.as_deref()) {
                     (ShortcutDatabase::Unnamed, _) => true,
@@ -2522,6 +2533,27 @@ mod tests {
         for item in items {
             into.push(item.id.to_string());
             every_id(&item.children, into);
+        }
+    }
+
+    #[test]
+    fn query_pins_match_exact_names_even_when_the_library_is_out_of_order() {
+        let shortcuts = Shortcuts {
+            pins: vec![Pin::Member(query("daily")), Pin::Member(query("Daily"))],
+            folders: vec![],
+        };
+        for names in [["daily", "weekly"], ["weekly", "daily"]] {
+            let tree = super::shortcuts(
+                &shortcuts,
+                None,
+                &names.map(String::from),
+                &ShortcutDatabase::Unnamed,
+                &Shown::everything(),
+                "",
+            );
+            let rows = &tree.items[0].children;
+            assert_eq!(tree.shortcuts[rows[0].id.as_ref()].query(), Some("daily"));
+            assert_eq!(tree.shortcuts[rows[1].id.as_ref()].query(), None);
         }
     }
 
