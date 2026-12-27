@@ -812,6 +812,7 @@ pub(crate) mod testing {
         lines: Lines<BufReader<ReadHalf<DuplexStream>>>,
         writer: WriteHalf<DuplexStream>,
         next_id: u64,
+        line_timeout: Duration,
     }
 
     impl Client {
@@ -831,6 +832,7 @@ pub(crate) mod testing {
                 lines: BufReader::new(read).lines(),
                 writer,
                 next_id: 1,
+                line_timeout: PATIENCE,
             }
         }
 
@@ -842,7 +844,7 @@ pub(crate) mod testing {
         }
 
         pub(super) async fn line(&mut self) -> Value {
-            let line = timeout(PATIENCE, self.lines.next_line())
+            let line = timeout(self.line_timeout, self.lines.next_line())
                 .await
                 .expect("the shim writes a line in time")
                 .expect("the line reads")
@@ -919,7 +921,7 @@ pub(crate) mod testing {
         tool: &str,
         arguments: Value,
     ) -> JoinHandle<Value> {
-        call(Shim::new(Ok(socket)), tool, arguments)
+        call(Shim::new(Ok(socket)), tool, arguments, PATIENCE)
     }
 
     pub(crate) fn call_through_chat_shim(
@@ -930,15 +932,18 @@ pub(crate) mod testing {
     ) -> JoinHandle<Value> {
         let mut shim = Shim::new(Ok(socket));
         shim.chat_session = Some(session);
-        call(shim, tool, arguments)
+        // The chat test draws, arms and clicks Approve while the shim waits
+        // in real time. Dropping the client mid-draw dismisses the dialog.
+        call(shim, tool, arguments, Duration::from_secs(60))
     }
 
-    fn call(shim: Shim, tool: &str, arguments: Value) -> JoinHandle<Value> {
+    fn call(shim: Shim, tool: &str, arguments: Value, wait: Duration) -> JoinHandle<Value> {
         let tool = tool.to_string();
         thread::spawn(move || {
             block_on(async move {
                 let mut client = Client::serve(shim);
                 client.initialize().await;
+                client.line_timeout = wait;
                 let answered = client.call(&tool, arguments).await;
                 answered
                     .get("result")
