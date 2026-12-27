@@ -436,7 +436,13 @@ impl Snapshot {
 
     pub(super) fn plot_in(&self, id: usize, t: Theme) -> AnyElement {
         let color = gpui::Hsla::from(t.accent);
-        let data = self.points.clone();
+        // The chart reads the x scale in layout, paint and hover. Avoid
+        // allocating a fresh String for each label on every pass.
+        let data = self
+            .points
+            .iter()
+            .map(|(label, value)| (gpui::SharedString::from(label), *value))
+            .collect::<Vec<_>>();
         let ticks = if data.iter().any(|(x, _)| x.chars().count() > 10) {
             2
         } else if id == 0 {
@@ -462,7 +468,7 @@ impl Snapshot {
         } else {
             self.kind
         };
-        let axis = Axis::for_points(&data, kind);
+        let axis = Axis::for_points(&self.points, kind);
         let show_values =
             main && data.len() <= 8 && data.iter().all(|(_, v)| v.fract() == 0. && v.abs() < 1e6);
         let plot = match kind {
@@ -503,7 +509,9 @@ impl Snapshot {
                 .x(|p| p.0.clone())
                 .y(|p| p.1)
                 .linear()
-                .dot()
+                // Keep every observation and its hover target. On long
+                // dashboard series, overlapping dots obscure the line.
+                .when(self.points.len() <= LIMIT, LineChart::dot)
                 .tooltip_value(|p, _| tooltip_number(p.1))
                 .y_axis(true)
                 .x_tick_count(ticks)

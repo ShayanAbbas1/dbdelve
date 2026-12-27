@@ -9,7 +9,7 @@ use gpui_component::tooltip::Tooltip;
 use std::time::Duration;
 
 // Fit an ordered comparison in a standard-height card.
-const RANKS: usize = 6;
+const DEFAULT_RANKS: usize = 6;
 // Fit a year of monthly columns and keep the matrix to 96 interactive cells.
 const COLUMNS: usize = 12;
 const ROWS: usize = 8;
@@ -55,9 +55,10 @@ impl Ranking {
         // Equal values keep their first-seen order. Sort before truncating so
         // the highest value can come from the very last fetched row.
         entries.sort_by(|a, b| b.1.total_cmp(&a.1));
-        if entries.len() > RANKS {
-            caption.push_str(&format!(" · Top {RANKS} of {}", entries.len()));
-            entries.truncate(RANKS);
+        let limit = card.limit.unwrap_or(DEFAULT_RANKS);
+        if entries.len() > limit {
+            caption.push_str(&format!(" · Top {limit} of {}", entries.len()));
+            entries.truncate(limit);
         }
         let lo = entries.last().map_or(0., |e| e.1.min(0.));
         let hi = entries.first().map_or(0., |e| e.1.max(0.));
@@ -118,8 +119,9 @@ impl Ranking {
         });
         // Reserve one key per displayed position together. A new key snaps
         // the entire ranking when even one position changes meaning.
-        self.motion =
-            Some(previous.unwrap_or_else(|| NEXT.fetch_add(RANKS as u64, Ordering::Relaxed)));
+        self.motion = Some(previous.unwrap_or_else(|| {
+            NEXT.fetch_add(self.entries.len().max(1) as u64, Ordering::Relaxed)
+        }));
     }
 
     pub(super) fn render(
@@ -174,7 +176,7 @@ impl Ranking {
                 });
             body = body.child(
                 strip()
-                    .id(("board-rank", id * RANKS + i))
+                    .id(format!("board-rank-{id}-{i}"))
                     .debug_selector(move || format!("board-rank-{id}-{i}"))
                     .flex_grow(1.)
                     .min_h(px(layout::chrome(29.)))
@@ -183,11 +185,9 @@ impl Ranking {
                     .rounded(px(5.))
                     .cursor_pointer()
                     .hover(|s| s.bg(t.element_hover))
-                    .child(
-                        line((i + 1).to_string())
-                            .text_color(t.text_muted)
-                            .w(px(14.)),
-                    )
+                    .child(line((i + 1).to_string()).text_color(t.text_muted).w(px(
+                        layout::chrome(if self.entries.len() > 9 { 24. } else { 14. }),
+                    )))
                     .child(line(group.label.clone()).w(relative(0.28)))
                     .child(track)
                     .child(
@@ -262,7 +262,7 @@ impl RenderOnce for Fill {
 pub(super) struct Heatmap {
     x: Vec<Category>,
     groups: Vec<Category>,
-    cells: Vec<Option<(f64, String)>>,
+    cells: Vec<Option<(f64, SharedString)>>,
     floor: f64,
     peak: f64,
     legend: Option<Legend>,
@@ -314,7 +314,7 @@ pub(super) fn heatmap(data: &db::QueryResult, card: &Card, rows: &[usize]) -> Vi
             peak = peak.max(value.abs());
             negative |= value < 0.;
             nonnegative |= value >= 0.;
-            Some((value, card.format.display(value)))
+            Some((value, card.format.display(value).into()))
         })
         .collect();
     caption.push_str(&format!(
@@ -488,46 +488,102 @@ impl Heatmap {
             .child(head);
         let positive = ramp(t, t.accent);
         let negative = ramp(t, negative_tint(t));
+        let width = self.x.len();
+        let columns: Rc<Vec<_>> =
+            Rc::new(self.x.iter().map(|x| (x.key, x.label.clone())).collect());
         for (j, group) in self.groups.iter().enumerate() {
-            let mut band = row().child(label(&group.label));
-            for (i, x) in self.x.iter().enumerate() {
-                let index = self.x.len() * j + i;
-                let frame = cell().rounded(px(5.)).h(px(layout::chrome(36.)));
-                let Some((value, text)) = &self.cells[index] else {
-                    band = band.child(frame.bg(t.panel).text_color(t.text_muted).child("—"));
-                    continue;
+            let cells: Vec<_> = self.cells[j * width..(j + 1) * width]
+                .iter()
+                .map(|cell| {
+                    cell.as_ref().map(|(value, text)| {
+                        let strength = self.strength(*value);
+                        let bg = if *value < 0. {
+                            negative(strength)
+                        } else {
+                            positive(strength)
+                        };
+                        (bg, text.clone())
+                    })
+                })
+                .collect();
+            let band = row().child(label(&group.label));
+            let columns = columns.clone();
+            let (key, name) = (group.key, group.label.clone());
+            let workspace = cx.weak_entity();
+            let strip = visible_cells(width, move |i| {
+                let frame = div()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(5.));
+                let Some((bg, text)) = cells[i].clone() else {
+                    return frame
+                        .bg(t.panel)
+                        .text_color(t.text_muted)
+                        .child("—")
+                        .into_any_element();
                 };
-                let strength = self.strength(*value);
-                let bg = if *value < 0. {
-                    negative(strength)
-                } else {
-                    positive(strength)
-                };
-                let keys = [x.key, group.key];
-                let tip = format!(
-                    "{}  ·  {}  ·  {text}  ·  Filter board",
-                    group.label, x.label
-                );
-                band = band.child(
-                    frame
-                        .id(("board-heat", id * ROWS * COLUMNS + index))
-                        .debug_selector(move || format!("board-heat-{id}-{j}-{i}"))
-                        .bg(bg)
-                        .text_color(ink(t, bg))
-                        .font_weight(FontWeight::MEDIUM)
-                        .border_1()
-                        .border_color(bg)
-                        .cursor_pointer()
-                        .hover(|s| s.border_color(t.text))
-                        .child(line(text.clone()))
-                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                        .on_click(cx.listener(move |w, _, _, cx| w.board_select_keys(&keys, cx))),
-                );
-            }
-            grid = grid.child(band);
+                let index = j * width + i;
+                let keys = [columns[i].0, key];
+                let tip = format!("{}  ·  {}  ·  {text}  ·  Filter board", name, columns[i].1);
+                let workspace = workspace.clone();
+                frame
+                    .id(("board-heat", id * ROWS * COLUMNS + index))
+                    .debug_selector(move || format!("board-heat-{id}-{j}-{i}"))
+                    .bg(bg)
+                    .text_color(ink(t, bg))
+                    .font_weight(FontWeight::MEDIUM)
+                    .border_1()
+                    .border_color(bg)
+                    .cursor_pointer()
+                    .hover(|s| s.border_color(t.text))
+                    .child(line(text))
+                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    .on_click(move |_, _, cx| {
+                        _ = workspace.update(cx, |w, cx| w.board_select_keys(&keys, cx));
+                    })
+                    .into_any_element()
+            });
+            grid = grid.child(band.child(strip));
         }
         div().min_w_0().child(grid)
     }
+}
+
+// The matrix can be wider than the card and taller than the pane. Keep its
+// full scroll extent but only build GPUI controls for visible cells. The
+// stride matches the equal flex widths and gaps in the column header.
+fn visible_cells(count: usize, build: impl Fn(usize) -> AnyElement + 'static) -> impl IntoElement {
+    let gap = px(4.);
+    gpui::canvas(
+        move |bounds, window, cx| {
+            let clip = window.content_mask().bounds;
+            let mut controls = Vec::new();
+            if !bounds.intersects(&clip) {
+                return controls;
+            }
+            let stride = (bounds.size.width + gap) / count as f32;
+            let size = gpui::size(stride - gap, bounds.size.height);
+            for i in 0..count {
+                let origin = bounds.origin + gpui::point(stride * i as f32, px(0.));
+                if gpui::Bounds::new(origin, size).intersects(&clip) {
+                    let mut cell = build(i);
+                    cell.prepaint_as_root(origin, size.into(), window, cx);
+                    controls.push(cell);
+                }
+            }
+            controls
+        },
+        |_, controls, window, cx| {
+            for mut cell in controls {
+                cell.paint(window, cx);
+            }
+        },
+    )
+    .flex_1()
+    .min_w_0()
+    .h(px(layout::chrome(36.)))
 }
 
 #[cfg(test)]
@@ -690,7 +746,7 @@ mod tests {
     fn matrix_bounds_both_axes_and_ranking_sorts_before_limiting() {
         let numbers: Vec<_> = (0..50).map(|v| v.to_string()).collect();
         let records: Vec<_> = numbers.iter().map(|n| [Some(n.as_str()); 3]).collect();
-        let canvas = sample(&records.iter().map(|r| r.as_slice()).collect::<Vec<_>>());
+        let mut canvas = sample(&records.iter().map(|r| r.as_slice()).collect::<Vec<_>>());
         let Content::Heatmap(matrix) = &canvas.views[0].content else {
             panic!()
         };
@@ -699,9 +755,27 @@ mod tests {
         let Content::Ranking(ranking) = &canvas.views[1].content else {
             panic!()
         };
-        assert_eq!(ranking.entries.len(), RANKS);
+        assert_eq!(ranking.entries.len(), DEFAULT_RANKS);
         assert_eq!(ranking.entries[0].0.key.row, 49);
         assert_eq!(ranking.entries[0].2, "4,900%");
+
+        canvas.spec.cards[1].limit = Some(36);
+        canvas.spec.animate = true;
+        canvas.recompute();
+        let Content::Ranking(long) = &canvas.views[1].content else {
+            panic!()
+        };
+        assert!(canvas.views[1].caption.contains("Top 36 of 50"));
+        assert_eq!(long.entries.len(), 36);
+        assert_eq!(long.entries[35].0.key.row, 14);
+        let first_key = long.motion.unwrap();
+        canvas.spec.cards[1].limit = Some(1);
+        canvas.recompute();
+        let Content::Ranking(short) = &canvas.views[1].content else {
+            panic!()
+        };
+        assert_eq!(short.entries.len(), 1);
+        assert!(short.motion.unwrap() >= first_key + 36);
     }
 
     #[test]
@@ -780,6 +854,55 @@ mod tests {
         ] {
             assert_ne!(key_for(rank, Aggregate::Sum), key);
         }
+    }
+
+    #[gpui::test]
+    fn a_scrolled_heatmap_mounts_click_targets_only_for_visible_columns(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{Modifiers, ScrollDelta, ScrollWheelEvent, TouchPhase, point};
+        use std::cell::Cell;
+
+        struct Probe {
+            visible: Rc<Cell<u16>>,
+            clicked: Rc<Cell<usize>>,
+        }
+        impl gpui::Render for Probe {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let visible = self.visible.clone();
+                let clicked = self.clicked.clone();
+                visible.set(0);
+                div().id("matrix").w(px(180.)).overflow_x_scroll().child(
+                    div().flex().w(px(596.)).child(visible_cells(6, move |i| {
+                        visible.set(visible.get() | (1 << i));
+                        let clicked = clicked.clone();
+                        div()
+                            .id(("cell", i))
+                            .size_full()
+                            .on_click(move |_, _, _| clicked.set(i))
+                            .into_any_element()
+                    })),
+                )
+            }
+        }
+        let visible = Rc::new(Cell::new(0));
+        let clicked = Rc::new(Cell::new(usize::MAX));
+        let (_, cx) = cx.add_window_view(|_, _| Probe {
+            visible: visible.clone(),
+            clicked: clicked.clone(),
+        });
+        cx.run_until_parked();
+        assert_eq!(visible.get(), 0b000011);
+        let position = point(px(150.), px(15.));
+        cx.simulate_event(ScrollWheelEvent {
+            position,
+            delta: ScrollDelta::Pixels(point(px(-600.), px(0.))),
+            modifiers: Modifiers::default(),
+            touch_phase: TouchPhase::Moved,
+        });
+        assert_eq!(visible.get(), 0b110000);
+        cx.simulate_click(position, Modifiers::default());
+        assert_eq!(clicked.get(), 5);
     }
 
     #[gpui::test]

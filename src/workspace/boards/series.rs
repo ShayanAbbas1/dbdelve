@@ -2,7 +2,7 @@
 //! nor a filtered-out row is a measured zero.
 
 use super::*;
-use chart::points::{Data, Mark, SERIES, palette};
+use chart::points::{Bars, Data, Mark, SERIES, palette};
 
 pub(super) fn scatter(data: &db::QueryResult, card: &Card, rows: &[usize]) -> View {
     let x = card.x.expect("validated scatter x");
@@ -31,13 +31,15 @@ pub(super) fn scatter(data: &db::QueryResult, card: &Card, rows: &[usize]) -> Vi
 }
 
 pub(super) struct Lines {
-    points: Data,
+    points: Rc<Data>,
+    bars: Option<Rc<Bars>>,
+    height: f32,
     keys: Vec<(usize, Selection)>,
 }
 
 pub(super) fn lines(data: &db::QueryResult, card: &Card, rows: &[usize]) -> View {
-    let x = card.x.expect("validated line x");
-    let group = card.group.expect("validated line group");
+    let x = card.x.expect("validated series x");
+    let group = card.group.expect("validated series group");
     let (bands, xs) = categories(data, rows, card.dataset, x, true);
     let (groups, gs) = categories(data, rows, card.dataset, group, true);
     let mut points = Data {
@@ -89,7 +91,9 @@ pub(super) fn lines(data: &db::QueryResult, card: &Card, rows: &[usize]) -> View
         let Some(v) = total.result(card) else {
             continue;
         };
-        if points.marks.len() == chart::LIMIT || !chart::plottable(v) {
+        // Keep all bounded line observations. For bars limit whole bands
+        // so an omitted observation cannot change the height of a stack.
+        if (card.kind == Kind::Bar && column >= chart::LIMIT) || !chart::plottable(v) {
             omitted += 1;
         } else {
             points.marks.push(Mark {
@@ -119,8 +123,19 @@ pub(super) fn lines(data: &db::QueryResult, card: &Card, rows: &[usize]) -> View
     if omitted > 0 {
         caption.push_str(&format!(" · {omitted} points omitted"));
     }
+    let bars = (card.kind == Kind::Bar).then(|| {
+        // Match legend order to the stable order of bars and stack segments.
+        keys.sort_by_key(|&(slot, _)| slot);
+        Rc::new(Bars::new(&points, card.stacked))
+    });
+    let height = card.height.map_or(190., |h| (h as f32 - 100.).max(120.));
     View {
-        content: Content::Lines(Lines { points, keys }),
+        content: Content::Lines(Lines {
+            points: Rc::new(points),
+            bars,
+            height,
+            keys,
+        }),
         caption,
     }
 }
@@ -155,12 +170,11 @@ impl Lines {
                 .on_click(cx.listener(move |w, _, _, cx| w.board_select(Some(key), cx))),
             );
         }
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(6.))
-            .child(legend)
-            .child(div().h(px(190.)).child(self.points.plot(id + 100, t)))
+        div().flex().flex_col().gap(px(6.)).child(legend).child(
+            div()
+                .h(px(self.height))
+                .child(self.points.series_plot(id + 100, t, self.bars.clone())),
+        )
     }
 }
 
@@ -264,6 +278,83 @@ mod tests {
             }
         );
         assert_eq!(filtered.points.marks.len(), 2);
+    }
+
+    #[test]
+    fn grouped_and_stacked_bars_aggregate_before_drawing_and_keep_the_legend_stable() {
+        let data = db::result(
+            &["month", "site", "amount"],
+            &[
+                &[Some("Jan"), Some("West"), Some("1")],
+                &[Some("Jan"), Some("East"), Some("-8")],
+                &[Some("Feb"), Some("East"), Some("4")],
+                &[Some("Jan"), Some("West"), Some("2")],
+            ],
+        );
+        for stacked in [false, true] {
+            let source = serde_json::json!({
+                "title":"Sales",
+                "cards":[{"title":"Orders","kind":"bar","x":"month","group":"site","y":"amount",
+                           "aggregate":"sum","height":360,"stacked":stacked}]
+            });
+            let spec = visual::parse_columns(&source.to_string(), &[&data.columns]).unwrap();
+            let card = &spec.cards[0];
+            let Content::Lines(bars) = project(&data, card, &[0, 1, 2, 3]).content else {
+                panic!()
+            };
+            assert!(bars.bars.is_some());
+            assert_eq!(bars.height, 260.);
+            assert_eq!(bars.points.bands, ["Jan", "Feb"]);
+            assert_eq!(
+                bars.points.marks,
+                [
+                    Mark {
+                        x: 0.,
+                        group: 0,
+                        y: 3.
+                    },
+                    Mark {
+                        x: 0.,
+                        group: 1,
+                        y: -8.
+                    },
+                    Mark {
+                        x: 1.,
+                        group: 1,
+                        y: 4.
+                    }
+                ]
+            );
+            let Content::Lines(east) = project(&data, card, &[1, 2]).content else {
+                panic!()
+            };
+            assert_eq!(east.keys[0].0, 1);
+            assert_eq!(east.points.groups[1], "East");
+            assert_eq!(east.points.marks.len(), 2);
+        }
+    }
+
+    #[test]
+    fn grouped_lines_keep_the_entire_board_sample() {
+        let labels: Vec<_> = (0..2_000).map(|i| i.to_string()).collect();
+        let rows: Vec<_> = labels
+            .iter()
+            .map(|s| [Some(s.as_str()), Some("West"), Some("1")])
+            .collect();
+        let data = db::result(
+            &["month", "site", "amount"],
+            &rows.iter().map(|r| r.as_slice()).collect::<Vec<_>>(),
+        );
+        let card: Card =
+            serde_json::from_str(r#"{"title":"Orders","kind":"line","x":0,"group":1,"y":2}"#)
+                .unwrap();
+        let view = project(&data, &card, &(0..2_000).collect::<Vec<_>>());
+        assert!(!view.caption.contains("omitted"));
+        let Content::Lines(long) = view.content else {
+            panic!()
+        };
+        assert_eq!(long.points.marks.len(), 2_000);
+        assert_eq!(long.points.bands[1_999], "1999");
     }
 
     #[test]

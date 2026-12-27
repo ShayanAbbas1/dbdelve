@@ -2896,35 +2896,35 @@ impl Workspace {
                         return;
                     }
                 };
-                // Reject stale IDs and invalid layouts before asking to open a tab.
-                if tool == Tool::RenderDashboard
-                    && let Err(text) =
-                        self.dashboard_request(&resolved.id, &args)
-                            .and_then(|results| {
-                                let columns: Vec<_> =
-                                    results.iter().map(|r| r.data.columns.as_slice()).collect();
-                                visual::parse_columns(
-                                    args.layout.as_deref().unwrap_or_default(),
-                                    &columns,
-                                )
-                            })
-                {
-                    self.agent_answered(
-                        id,
-                        tool,
-                        Some(resolved.name),
-                        None,
-                        &reply,
-                        Reply {
+                if tool == Tool::RenderDashboard {
+                    // Script staging answers the tool immediately. Never let
+                    // code enter the automatic tab-opening queue.
+                    let answer = match self.prepare_dashboard_tool(&resolved.id, &args) {
+                        Ok(None) => None,
+                        Ok(Some(text)) => Some(Reply {
+                            status: Status::Executed,
+                            text,
+                        }),
+                        Err(text) => Some(Reply {
                             status: Status::Failed,
                             text,
-                        },
-                        CallFacts {
-                            elapsed_ms: elapsed_ms(arrived),
-                            ..CallFacts::default()
-                        },
-                    );
-                    return;
+                        }),
+                    };
+                    if let Some(answer) = answer {
+                        self.agent_answered(
+                            id,
+                            tool,
+                            Some(resolved.name),
+                            None,
+                            &reply,
+                            answer,
+                            CallFacts {
+                                elapsed_ms: elapsed_ms(arrived),
+                                ..CallFacts::default()
+                            },
+                        );
+                        return;
+                    }
                 }
                 if policy == PolicyLevel::Ask {
                     let expiry = self.expiry_of(id, cx);

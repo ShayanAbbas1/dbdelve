@@ -56,7 +56,10 @@ a region and a range of months to recalculate the whole board.
   `y="revenue"` in Luau. Indexes start at 0 and work for duplicate names.
   The optional board field `filter` chooses the
   column for the filter buttons. Set `wide` to `true` on a card to request a
-  full row.
+  full row. For finer control use `span` from 1 to 12 in a 12-column grid.
+  Spans fill the row below 560 pixels of available width. Set `height`
+  to request a minimum of 96–800 pixels. A `section` is a full-row heading.
+  A `text` card takes a `body` of 1–2,000 characters, including line breaks.
 - Set `"animate": true` in JSON or `animate = true` in Luau to animate KPI
   values and ranking bar widths when filtering. They settle in about a
   quarter of a second. Rankings show the new order and exact values
@@ -85,11 +88,14 @@ a region and a range of months to recalculate the whole board.
   Undefined cells cannot be selected and undefined categories drop out
   of the ranking.
 - A `ranking` supports bar chart measures and ratios. It sorts the measures
-  from highest to lowest and shows up to six entries. Click a bar to filter
+  from highest to lowest. Use `limit` for 1–36 entries (default 6). Click a bar to filter
   the board by that category.
 - A `scatter` card plots numeric `x` and `y` pairs. A `line` card can
   use `group` to split up to six series by category. Order the query by
   `x` to draw periods in order. Missing values leave gaps.
+  A `bar` with `group` and an aggregate places up to six series side by
+  side. Set `stacked` to true to stack them, with positive and negative
+  values on opposite sides of zero.
 - A `map` card uses longitude in `x` and latitude in `y`, or a single
   WKT geometry column in `x`. The map works offline. Street tiles use the
   same opt-in as the result map. Omit `aggregate` on scatter plots and maps.
@@ -112,7 +118,9 @@ a region and a range of months to recalculate the whole board.
 - A `table` shows six rows and 12 columns per page. Use **Previous columns**
   and **Next columns** for wide results. Omit `x`, `y` and `aggregate`.
 - A board accepts one to eight datasets sharing a budget of 2,000 fetched rows, 512 columns and 4 MiB of
-  serialized data across all datasets. Each plot shows up to 256 points. Totals apply to the
+  serialized data across all datasets. Lines and areas use up to 2,000
+  observations. Single lines above 256 points omit dots. Bars show up to
+  256 categories and scatter uses the first 256 rows. Totals apply to the
   board rows in the current selection. For whole-table totals, aggregate in
   SQL before creating the board.
 
@@ -169,20 +177,114 @@ return dashboard {
 }
 ```
 
-Both formats accept up to 64 KiB of source and use the same layout checks.
-A source starting with `{` is JSON. Other input runs as text in a fresh,
-in-process Luau sandbox when you open, validate or apply the layout or
-refresh a board. The only globals
-are `dashboard`, `kpi`, `bar`, `line`, `area`, `scatter`, `map`, `ranking`, `heatmap` and
-`data_table`. The program
-can build a layout with local variables, arithmetic and loops. It has no
-access to result rows, SQL, files, network or standard libraries.
+Both formats accept up to 64 KiB of source. A source starting with `{` is
+JSON. Use Luau when the dashboard needs to compute a measure, take a
+different shape after a selection or draw a chart of its own.
 
-The VM has a 2 MiB heap budget while executing. At function calls and loop
-checkpoints, execution stops after 10,000 checks or 50 ms. The time limit
-is checked at those points, so it is not a hard deadline for parsing or
-rendering. DBDelve reads only the returned layout, with limited depth and
-size.
+### Try the sensor dashboard
+
+Run this query in the [SQLite demo database](../dev/sqlite/001-dbdelve-demo.sql).
+It returns one reading per sensor per six-minute cycle. Set the query
+row limit to at least 720 to include all 30 cycles.
+
+```sql
+SELECT 1 + (id - 1) / 24 AS cycle, sensor, temperature_c, pressure_kpa,
+       CASE WHEN healthy THEN 0 ELSE 1 END AS fault
+FROM measurements
+WHERE id BETWEEN 1 AND 720
+ORDER BY id
+```
+
+Choose **New board → Edit**, paste the [sensor dashboard](examples/sensor-dashboard.luau)
+and choose **Apply changes**. Each of the 24 traces uses the same temperature
+scale. Select the bar beside **sensor-03**. The summary changes from 6 faults
+in 720 readings to 1 in 30. The drawing now shows that sensor's readings
+with individual tooltips. The line below recomputes the three-cycle moving
+average. **Previous filters** restores the overview without querying again.
+
+### Calculate from filtered data
+
+`rows(0)` returns a read-only array of visible rows from dataset zero.
+Use one-based Luau positions inside it. For example, `rows(0)[1][2]` reads
+the second column of the first visible row. `row.sensor` and
+`row["sensor"]` use the exact unique name. Values are strings or `nil` for
+SQL NULL. `num(v)` accepts a finite number or up to 256 bytes of numeric
+text and otherwise returns `nil`.
+
+```lua
+local values = {}
+for _, row in rows(0) do
+    local c = num(row.temperature_c)
+    values[#values + 1] = {row.sensor, c and (c * 1.8 + 32)}
+end
+local temps = series({"sensor", "fahrenheit"}, values)
+return dashboard {
+    title = "Temperature", filter = "sensor",
+    cards = {
+        ranking {title="Peak °F", data=temps, x="sensor", y="fahrenheit",
+                 aggregate="max", limit=12, span=7},
+        data_table {title="Readings", data=temps, span=5},
+    },
+}
+```
+
+Use `data` in place of `dataset` on any card. A series has `columns` and
+`rows`. Give columns unique, trimmed names of 1–100 characters. The
+card's column references still use exact names or zero-based positions.
+Reusing the same series on multiple cards counts once against the
+separate combined allowance of 2,000 computed rows, 512 columns and
+4 MiB serialized. A calculated category can filter original data when
+its unique column name and exact value match a source cell.
+
+| Function | Result |
+| --- | --- |
+| `group_by(rows(0), "sensor", "temperature_c", "avg")` | Two columns named `key` and `value`, in first-seen order. Accepts `sum`, `avg`, `count`, `min` or `max`. Omit the measure for counts. |
+| `running_total(s)` | First column and cumulative sum of the second. |
+| `moving_average(s, n)` | Average over the last n positions, skipping missing numbers. |
+| `period_change(s)` | Fractional change from the previous value. Missing or zero baselines give a null. |
+| `top_n(s, n)` | Largest n values in descending order, then an Other row summing the remainder. |
+
+### Draw a card
+
+`draw {title="Distribution", shapes=marks}` accepts an ordered array of
+shape tables. Coordinates are percentages from the top left, from 0 to
+100. `scale(value, low, high, first, last)` maps a number linearly, with
+optional output endpoints defaulting to 0 and 100. Reverse the endpoints
+for a vertical scale. Equal input endpoints give the output midpoint.
+
+| `kind` | Required fields |
+| --- | --- |
+| `rect` | `x`, `y`, positive `w` and `h`, all edges in bounds |
+| `line` | `x`, `y`, `x2`, `y2` for distinct endpoints |
+| `path` | `points={{x,y},{x2,y2},...}` with at least two points |
+| `circle` | `x`, `y`, positive `r` up to 100 percent of the shorter side |
+| `text` | `x`, `y`, single-line `label` |
+| `axis` | Horizontal or vertical endpoints as for a line, plus distinct numeric `start` and `finish`. The `axis {...}` helper sets the kind. |
+
+A shape can include a theme `tone` and a single-line `tooltip`. A clickable
+shape also gives a source column in `filter` and the exact visible string
+in `value`. For example, use
+`{kind="circle", x=30, y=50, r=5, tone="warning", tooltip=row.sensor, filter="sensor", value=row.sensor}`.
+Rust applies this selection like any other filter. Shape strings have a
+200-character limit. Each shape accepts only the documented fields, up
+to 12. A board can return up to 2,000 drawing primitives. Each path segment
+costs one, and an axis costs 11 for its line, five ticks and five labels.
+
+### Execution and errors
+
+DBDelve runs a fresh sandbox on a worker when you open a board, apply
+a script, refresh data or change filters. Scrolling, animation and theme
+changes reuse the drawing. Fast filter changes supersede older runs.
+Keep filter and range definitions stable across selections. Scripts
+receive data but have no SQL, file, network, host object or standard
+library access. A script cannot issue queries or return event handlers.
+
+The VM has a 16 MiB heap limit. It checks elapsed time at function calls,
+loop backedges and during extraction. It stops after 250,000 interrupt
+checks or 250 ms at a checkpoint. Rendering runs outside this cooperative
+time budget. Invalid cards show their own errors while
+valid cards remain usable. Syntax errors, execution failures and invalid
+board-level fields show a board error. Edit and apply again to retry.
 
 ## Ask an agent
 
@@ -222,10 +324,12 @@ for a partial result before using a total.
 
 The agent can call `render_dashboard` with `connection`, `result_ids`
 in dataset order and `layout` containing a JSON or Luau string. DBDelve
-checks the layout, applies the **Open tabs** policy and reports whether
-the dashboard opened. The agent can correct an invalid layout using the
-same IDs. The tool validates Luau in the local sandbox. It cannot supply
-SQL or rows. Starting a new chat clears the IDs. Keep the original
+checks JSON, applies the **Open tabs** policy and reports whether the tab
+opened. For Luau, the tool checks syntax only. The last successfully
+staged script in a completed turn appears for review. Even with
+**Auto-approve**, it runs only when you click **Open dashboard**.
+Runtime errors and computed values stay local. The agent can correct
+a validation error using the same IDs. It cannot supply SQL or rows. Starting a new chat clears the IDs. Keep the original
 connection selected and shared, with read access.
 
 Fenced proposals also work. Review the SQL, row count and layout in the
@@ -284,6 +388,15 @@ hidden by the selection, in a local JSON file for this connection. Treat
 that file as sensitive. Saving under the same title replaces the previous
 board. Edit the title to keep a separate copy. The library holds up to
 24 boards and 16 MiB per connection. Each refresh statement is limited to 128 KiB.
+
+Existing boards still open. Newly saved boards go into a separate version 2
+file. Older builds can read their original library and cannot see version 2
+boards. Replacing or deleting a legacy board removes that entry from the
+old library. If both versions have a board by the same name, the older
+entry is labeled separately. If saving from an older build puts the two
+files over the combined limit, you can still inspect and delete boards
+until they fit. A title computed after filtering does not
+rename the saved board.
 
 Saving a chart or board and refreshing a board require a matching saved
 connection. If another window removed or changed that connection, you

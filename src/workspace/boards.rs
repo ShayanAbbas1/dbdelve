@@ -14,9 +14,11 @@ use std::sync::{
 };
 
 mod datasets;
+mod drawing;
 mod geography;
 mod history;
 mod motion;
+mod programs;
 mod range;
 mod series;
 mod table;
@@ -41,35 +43,36 @@ fn dataset_summary(board: &Board) -> String {
 fn starter(data: &db::QueryResult) -> String {
     let (x, y, second) = chart::suggested_columns(data);
     let name = |i: usize| short(&data.columns[i].name);
-    let mut cards = vec![Card {
+    let card = |kind, title| Card {
+        kind,
+        title,
         tone: None,
+        span: None,
+        height: None,
+        limit: None,
+        stacked: false,
+        body: None,
+        shapes: None,
         dataset: 0,
         group: None,
         denominator: None,
         format: Default::default(),
-        title: "Rows".into(),
-        kind: Kind::Kpi,
         x: None,
         y: None,
-        aggregate: Aggregate::Count,
+        aggregate: Aggregate::None,
         relative: false,
         wide: false,
+    };
+    let mut cards = vec![Card {
+        aggregate: Aggregate::Count,
+        ..card(Kind::Kpi, "Rows".into())
     }];
     if let Some(i) = y {
         for (title, aggregate) in [("Total", Aggregate::Sum), ("Average", Aggregate::Avg)] {
             cards.push(Card {
-                tone: None,
-                dataset: 0,
-                group: None,
-                denominator: None,
-                format: Default::default(),
-                title: format!("{title} {}", name(i)),
-                kind: Kind::Kpi,
-                x: None,
                 y: Some(i),
                 aggregate,
-                relative: false,
-                wide: false,
+                ..card(Kind::Kpi, format!("{title} {}", name(i)))
             });
         }
     }
@@ -81,13 +84,6 @@ fn starter(data: &db::QueryResult) -> String {
         )
     };
     cards.push(Card {
-        tone: None,
-        dataset: 0,
-        group: None,
-        denominator: None,
-        format: Default::default(),
-        title: title(y),
-        kind: Kind::Bar,
         x: Some(x),
         y,
         aggregate: if y.is_some() {
@@ -95,20 +91,14 @@ fn starter(data: &db::QueryResult) -> String {
         } else {
             Aggregate::Count
         },
-        relative: false,
         wide: y.is_none(),
+        ..card(Kind::Bar, title(y))
     });
     if let Some(i) = y {
+        let label = second
+            .map(|j| title(Some(j)))
+            .unwrap_or_else(|| format!("Average {} by {}", name(i), name(x)));
         cards.push(Card {
-            tone: None,
-            dataset: 0,
-            group: None,
-            denominator: None,
-            format: Default::default(),
-            title: second
-                .map(|j| title(Some(j)))
-                .unwrap_or_else(|| format!("Average {} by {}", name(i), name(x))),
-            kind: Kind::Area,
             x: Some(x),
             y: Some(second.unwrap_or(i)),
             aggregate: if second.is_some() {
@@ -116,23 +106,12 @@ fn starter(data: &db::QueryResult) -> String {
             } else {
                 Aggregate::Avg
             },
-            relative: false,
-            wide: false,
+            ..card(Kind::Area, label)
         });
     }
     cards.push(Card {
-        tone: None,
-        dataset: 0,
-        group: None,
-        denominator: None,
-        format: Default::default(),
-        title: "Records".into(),
-        kind: Kind::Table,
-        x: None,
-        y: None,
-        aggregate: Aggregate::None,
-        relative: false,
         wide: true,
+        ..card(Kind::Table, "Records".into())
     });
     serde_json::to_string_pretty(&visual::Board {
         tone: Default::default(),
@@ -166,10 +145,10 @@ fn categories(
     group: bool,
 ) -> (Vec<Category>, Vec<usize>) {
     let mut choices = vec![];
-    let mut slots = vec![];
+    let mut slots = Vec::with_capacity(rows.len());
     let mut seen = HashMap::new();
     let mut counts = HashMap::new();
-    let mut used = HashSet::new();
+    let mut used = HashSet::with_capacity(rows.len());
     for &row in rows {
         let value = data.rows[row].get(column);
         let slot = if group {
@@ -181,16 +160,23 @@ fn categories(
         if slot < choices.len() {
             continue;
         }
-        let base = match value {
+        let mut label = match value {
             None => "NULL".into(),
             Some("") => "(empty)".into(),
             Some(text) => short(text),
         };
-        let mut label = base.clone();
-        let count = counts.entry(base.clone()).or_insert(1);
-        while !used.insert(label.clone()) {
-            *count += 1;
-            label = format!("{base} · {count}");
+        // Most labels are unique. Allocate a suffix counter only when
+        // ellipses, whitespace or literal values cause a collision.
+        if !used.insert(gpui::SharedString::from(&label)) {
+            let base = label;
+            let count = counts.entry(base.clone()).or_insert(1);
+            loop {
+                *count += 1;
+                label = format!("{base} · {count}");
+                if used.insert(gpui::SharedString::from(&label)) {
+                    break;
+                }
+            }
         }
         choices.push(Category {
             label,
@@ -288,6 +274,9 @@ impl Measure {
 }
 
 enum Content {
+    Error(String),
+    Prose,
+    Drawing,
     Kpi(String, Option<f64>),
     Plot(Snapshot, Arc<Vec<Category>>),
     Scatter(chart::points::Data),
@@ -336,6 +325,18 @@ fn kpi(card: &Card, value: Option<f64>) -> Content {
 
 fn project(data: &db::QueryResult, card: &Card, rows: &[usize]) -> View {
     match card.kind {
+        Kind::Draw => {
+            return View {
+                content: Content::Drawing,
+                caption: String::new(),
+            };
+        }
+        Kind::Text | Kind::Section => {
+            return View {
+                content: Content::Prose,
+                caption: String::new(),
+            };
+        }
         Kind::Table => {
             return View {
                 content: Content::Table,
@@ -344,7 +345,7 @@ fn project(data: &db::QueryResult, card: &Card, rows: &[usize]) -> View {
         }
         Kind::Heatmap => return rich::heatmap(data, card, rows),
         Kind::Scatter => return series::scatter(data, card, rows),
-        Kind::Line if card.group.is_some() => return series::lines(data, card, rows),
+        Kind::Line | Kind::Bar if card.group.is_some() => return series::lines(data, card, rows),
         Kind::Map => return geography::map(data, card),
         _ => {}
     }
@@ -375,7 +376,8 @@ fn project(data: &db::QueryResult, card: &Card, rows: &[usize]) -> View {
         let mut omitted = 0;
         for (group, total) in groups.into_iter().zip(totals) {
             if let Some(v) = total.result(card) {
-                if points.len() >= chart::LIMIT || !chart::plottable(v) {
+                if (card.kind == Kind::Bar && points.len() >= chart::LIMIT) || !chart::plottable(v)
+                {
                     omitted += 1;
                     continue;
                 }
@@ -412,12 +414,30 @@ fn card_width(kpi: bool) -> f32 {
 
 // Match the wrapping grid's column widths. The list can then measure
 // each row at its actual height, including large tables and heatmaps.
-fn grid_rows(cards: &[(bool, bool)], width: f32) -> Vec<std::ops::Range<usize>> {
+fn grid_rows(cards: &[(bool, bool, Option<usize>)], width: f32) -> Vec<std::ops::Range<usize>> {
     let mut rows: Vec<std::ops::Range<usize>> = vec![];
-    for (i, &(kpi, wide)) in cards.iter().enumerate() {
+    let mut used = 0;
+    for (i, &(kpi, wide, span)) in cards.iter().enumerate() {
+        if let Some(span) = span {
+            // Reflow spans to full width in a split pane. A short final row
+            // keeps the same column units as a complete row.
+            if width >= 560.
+                && used + span <= 12
+                && let Some(row) = rows.last_mut()
+                && cards[row.start].2.is_some()
+            {
+                row.end += 1;
+                used += span;
+            } else {
+                rows.push(i..i + 1);
+                used = span;
+            }
+            continue;
+        }
+        used = 0;
         if !wide
             && let Some(row) = rows.last_mut()
-            && cards[row.start] == (kpi, false)
+            && cards[row.start] == (kpi, false, None)
             && row.len() as f32 * (card_width(kpi) + GAP) + card_width(kpi) <= width
         {
             row.end += 1;
@@ -429,6 +449,8 @@ fn grid_rows(cards: &[(bool, bool)], width: f32) -> Vec<std::ops::Range<usize>> 
 }
 
 struct Canvas {
+    program: programs::Program,
+    generation: Rc<()>,
     history: history::FilterHistory,
     motion: motion::Motion,
     board: Board,
@@ -507,14 +529,16 @@ impl Studio {
         } else {
             source
         };
-        let mut canvas = Canvas::new(Board {
+        let mut canvas = Canvas::prepare(Board {
             name: String::new(),
             data,
             source,
             refresh,
             extra,
         })?;
-        canvas.board.name = canvas.spec.title.trim().to_owned();
+        if !canvas.program.active {
+            canvas.board.name = canvas.spec.title.trim().to_owned();
+        }
         Ok(Self::new(None, Some(canvas)))
     }
 
@@ -524,8 +548,11 @@ impl Studio {
         };
         let mut next = canvas.board.clone();
         next.source = editor.read(cx).value().to_string();
-        *canvas = Canvas::new(next)?;
-        canvas.board.name = canvas.spec.title.trim().to_owned();
+        next.name.clear();
+        *canvas = Canvas::prepare(next)?;
+        if !canvas.program.active {
+            canvas.board.name = canvas.spec.title.trim().to_owned();
+        }
         self.editor = None;
         self.page = Page::View;
         Ok(())
@@ -534,6 +561,9 @@ impl Studio {
         let Some(canvas) = self.canvas.as_mut() else {
             return Ok(());
         };
+        if !canvas.program.ready() {
+            return Err("Wait for a successful dashboard run before saving.".into());
+        }
         let mut board = canvas.board.clone();
         if !linked {
             board.refresh = None;
@@ -822,7 +852,7 @@ impl Workspace {
         if let Some(canvas) = studio.canvas.as_mut() {
             studio.feedback = Some(data.and_then(|data| {
                 let board = canvas.updated(data)?;
-                *canvas = Canvas::new(board)?;
+                *canvas = Canvas::prepare(board)?;
                 Ok("Updated rows · Save to keep this refresh".into())
             }));
         }
@@ -838,13 +868,12 @@ impl Workspace {
             && studio.page == Page::View
             && studio.pending.is_none()
             && (!keys.is_empty() || canvas.has_filters())
-            && keys.iter().all(|s| {
-                canvas.sets.get(s.dataset).is_some_and(|set| {
-                    s.column < set.data.columns.len() && s.row < set.data.rows.len()
-                })
-            })
+            && let Some(keys) = keys
+                .iter()
+                .map(|&s| canvas.source_key(s))
+                .collect::<Option<Vec<_>>>()
         {
-            canvas.select_keys(keys);
+            canvas.select_keys(&keys);
             studio.mount_range(cx);
             studio.feedback = None;
             cx.notify();
@@ -857,6 +886,7 @@ impl Workspace {
             && let Some(canvas) = studio.canvas.as_mut()
         {
             canvas.clear_column(dataset, column);
+            studio.schedule_script(cx);
             studio.feedback = None;
             cx.notify();
         }
@@ -935,7 +965,7 @@ impl Workspace {
                 }
                 Action::Load(i) => {
                     if let Some(board) = studio.library.as_ref().and_then(|l| l.boards.get(i)) {
-                        studio.canvas = Some(Canvas::new(board.clone())?);
+                        studio.canvas = Some(Canvas::prepare(board.clone())?);
                         studio.library = None;
                         studio.page = Page::View;
                     }
@@ -959,14 +989,20 @@ impl Workspace {
                     studio.feedback = Some(Ok("Luau example copied".into()));
                 }
                 Action::Columns(dataset, page) => {
-                    if let Some(set) = studio.canvas.as_mut().and_then(|c| c.sets.get_mut(dataset))
+                    if let Some(set) = studio
+                        .canvas
+                        .as_mut()
+                        .and_then(|c| c.projection_mut(dataset))
                     {
                         set.column_page =
                             page.min(set.data.columns.len().saturating_sub(1) / TABLE_COLUMNS);
                     }
                 }
                 Action::Rows(dataset, page) => {
-                    if let Some(set) = studio.canvas.as_mut().and_then(|c| c.sets.get_mut(dataset))
+                    if let Some(set) = studio
+                        .canvas
+                        .as_mut()
+                        .and_then(|c| c.projection_mut(dataset))
                     {
                         set.page = page.min(set.rows.len().saturating_sub(1) / PAGE);
                     }
@@ -1088,6 +1124,7 @@ fn title(text: impl Into<SharedString>) -> gpui::Div {
 fn category_menu(
     trigger: gpui_component::button::Button,
     choices: &Arc<Vec<Category>>,
+    generation: &Rc<()>,
     busy: bool,
     cx: &Context<Workspace>,
 ) -> AnyElement {
@@ -1095,6 +1132,7 @@ fn category_menu(
     if busy || choices.is_empty() {
         return trigger.disabled(true).into_any_element();
     }
+    let generation = generation.clone();
     let choices = choices.clone();
     let workspace = cx.weak_entity();
     trigger
@@ -1102,10 +1140,18 @@ fn category_menu(
             menu = menu.scrollable(true);
             for category in choices.iter() {
                 let key = category.key;
+                let generation = generation.clone();
                 let workspace = workspace.clone();
                 menu = menu.item(PopupMenuItem::new(category.label.clone()).on_click(
                     move |_, _, cx| {
-                        _ = workspace.update(cx, |w, cx| w.board_select(Some(key), cx));
+                        _ = workspace.update(cx, |w, cx| {
+                            if w.board()
+                                .and_then(|s| s.canvas.as_ref())
+                                .is_some_and(|c| Rc::ptr_eq(&generation, &c.generation))
+                            {
+                                w.board_select(Some(key), cx);
+                            }
+                        });
                     },
                 ));
             }
@@ -1207,6 +1253,7 @@ impl Canvas {
                     choice_button(("more-filter", dataset), "More  ▾", false, t, cx)
                         .debug_selector(move || control_id("board-filter-more", dataset)),
                     &set.filters,
+                    &self.generation,
                     busy,
                     cx,
                 ));
@@ -1278,7 +1325,12 @@ impl Canvas {
 
     fn grid(&self, page: &Rc<()>, busy: bool, t: Theme, cx: &Context<Workspace>) -> AnyElement {
         // Small boards usually fit in one viewport.
-        let eager = self.views.len() <= 8;
+        let eager = self.views.len() <= 8
+            && !self
+                .spec
+                .cards
+                .iter()
+                .any(|c| c.span.is_some() || c.kind == Kind::Section);
         #[cfg(test)]
         let eager = cx
             .try_global::<super::e2e::BoardProbe>()
@@ -1291,13 +1343,21 @@ impl Canvas {
             .spec
             .cards
             .iter()
-            .map(|c| (c.kind == Kind::Kpi, c.wide))
+            .map(|c| {
+                (
+                    c.kind == Kind::Kpi,
+                    c.wide || c.kind == Kind::Section,
+                    c.span,
+                )
+            })
             .collect();
         let key = (
             layout::chrome(14.),
+            Rc::as_ptr(&self.generation),
             self.selections.clone(),
             self.sets
                 .iter()
+                .chain(&self.program.computed)
                 .map(|s| {
                     (
                         s.rows.len(),
@@ -1310,30 +1370,39 @@ impl Canvas {
         );
         // A preview in another pane may be drawing a different board.
         let page = page.clone();
-        let render = cx.processor(move |w, range: std::ops::Range<usize>, _, cx| {
-            let Some(canvas) = w
-                .profiles
-                .iter()
-                .flat_map(|p| &p.session.objects)
-                .find_map(|tab| match &tab.body {
-                    ObjectBody::Board(studio) if Rc::ptr_eq(&page, &studio.page_id) => {
-                        studio.canvas.as_ref()
-                    }
-                    _ => None,
-                })
-            else {
-                return div().into_any_element();
-            };
-            let last = range.end == canvas.views.len();
-            div()
-                .w_full()
-                .min_w_0()
-                .flex()
-                .gap(px(GAP))
-                .when(!last, |d| d.pb(px(GAP)))
-                .children(range.map(|i| canvas.draw_card(i, busy, t, cx)))
-                .into_any_element()
-        });
+        let render =
+            cx.processor(
+                move |w, (range, width): (std::ops::Range<usize>, f32), _, cx| {
+                    let Some(canvas) = w.profiles.iter().flat_map(|p| &p.session.objects).find_map(
+                        |tab| match &tab.body {
+                            ObjectBody::Board(studio) if Rc::ptr_eq(&page, &studio.page_id) => {
+                                studio.canvas.as_ref()
+                            }
+                            _ => None,
+                        },
+                    ) else {
+                        return div().into_any_element();
+                    };
+                    let last = range.end == canvas.views.len();
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .gap(px(GAP))
+                        .when(!last, |d| d.pb(px(GAP)))
+                        .children(range.map(|i| {
+                            let item = canvas.draw_card(i, busy, t, cx);
+                            if let Some(span) = canvas.spec.cards[i].span {
+                                let units = if width < 560. { 12 } else { span };
+                                let width = ((width + GAP) * units as f32 / 12. - GAP).max(0.);
+                                item.flex_none().w(px(width))
+                            } else {
+                                item
+                            }
+                        }))
+                        .into_any_element()
+                },
+            );
 
         gpui::container_query(move |size, window, cx| {
             let rows = grid_rows(&cards, f32::from(size.width));
@@ -1374,7 +1443,7 @@ impl Canvas {
                 probe.frames.set(probe.frames.get() + 1);
             }
             gpui::list(list, move |i, window, cx| {
-                render(rows[i].clone(), window, cx)
+                render((rows[i].clone(), f32::from(size.width)), window, cx)
             })
             .size_full()
         })
@@ -1425,7 +1494,9 @@ impl Canvas {
             .min_w_0()
             .flex_grow(1.)
             .flex_basis(px(card_width(kpi)))
-            .when(card.wide, |d| d.flex_basis(gpui::relative(1.)));
+            .when(card.wide, |d| d.flex_basis(gpui::relative(1.)))
+            .when_some(card.height, |d, h| d.min_h(px(h as f32)));
+        let chart_height = card.height.map_or(190., |h| (h as f32 - 70.).max(120.));
         // Keep the dot with its title. On narrow cards the measure and
         // drill menu can wrap below the title without hiding the values.
         let heading = strip()
@@ -1439,17 +1510,21 @@ impl Canvas {
                     .text_size(px(layout::chrome(14.))),
             );
         let mut head = strip().flex_wrap().child(heading);
-        if self.sets.len() > 1 {
+        if self.sets.len() > 1 || card.dataset >= self.sets.len() {
             let dataset = card.dataset;
             head = head.child(
-                line(format!("D{dataset}"))
-                    .debug_selector(move || format!("board-card-{i}-dataset-{dataset}"))
-                    .px(px(6.))
-                    .py(px(2.))
-                    .rounded(px(4.))
-                    .text_color(t.text_muted)
-                    .bg(t.panel)
-                    .font_weight(FontWeight::MEDIUM),
+                line(if dataset >= self.sets.len() {
+                    "Calculated".to_owned()
+                } else {
+                    format!("D{dataset}")
+                })
+                .debug_selector(move || format!("board-card-{i}-dataset-{dataset}"))
+                .px(px(6.))
+                .py(px(2.))
+                .rounded(px(4.))
+                .text_color(t.text_muted)
+                .bg(t.panel)
+                .font_weight(FontWeight::MEDIUM),
             );
         }
         if !kpi && !view.caption.is_empty() {
@@ -1460,6 +1535,29 @@ impl Canvas {
             );
         }
         match &view.content {
+            Content::Drawing => {
+                item = item
+                    .child(head)
+                    .child(drawing::render(i, card, chart_height, t, cx));
+            }
+            Content::Prose => {
+                if let Some(body) = &card.body {
+                    item = item.child(head).child(div().w_full().child(body.clone()));
+                } else {
+                    item = item.bg(t.panel).border_0().child(
+                        div()
+                            .text_color(color)
+                            .text_size(px(layout::chrome(18.)))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(card.title.clone()),
+                    );
+                }
+            }
+            Content::Error(error) => {
+                item = item
+                    .child(head)
+                    .child(div().text_color(t.danger).child(error.clone()));
+            }
             Content::Kpi(value, _) => {
                 item = item
                     .child(head)
@@ -1471,23 +1569,24 @@ impl Canvas {
                     choice_button(("board-drill", i), "Drill down  ▾", false, t, cx)
                         .debug_selector(move || format!("board-drill-{i}")),
                     choices,
+                    &self.generation,
                     busy,
                     cx,
                 ));
                 item = item
                     .child(head)
-                    .child(div().h(px(190.)).child(plot.plot_in(i + 100, t)));
+                    .child(div().h(px(chart_height)).child(plot.plot_in(i + 100, t)));
             }
             Content::Scatter(points) => {
                 item = item
                     .child(head)
-                    .child(div().h(px(190.)).child(points.plot(i + 100, t)));
+                    .child(div().h(px(chart_height)).child(points.plot(i + 100, t)));
             }
             Content::Lines(lines) => {
                 item = item.child(head).child(lines.render(i, busy, t, cx));
             }
             Content::Map(map) => {
-                let set = &self.sets[card.dataset];
+                let set = self.projection(card.dataset);
                 item = item.child(head).child(map.render(set, t));
             }
             Content::Ranking(ranking) => {
@@ -1498,9 +1597,12 @@ impl Canvas {
                 item = item.child(head).child(matrix.render(i, t, cx));
             }
             Content::Table => {
-                item = item
-                    .child(head)
-                    .child(self.sets[card.dataset].table(card.dataset, i, t, cx))
+                item = item.child(head).child(self.projection(card.dataset).table(
+                    card.dataset,
+                    i,
+                    t,
+                    cx,
+                ))
             }
         }
 
@@ -1667,7 +1769,9 @@ impl Studio {
             .child(columns)
             .when(canvas.sets.len() > 1, |d| d.child("Set dataset on each card. Filters link unique, matching column names across reads."))
             .child("Use exact column names or zero-based indexes. A range follows result order. A heatmap needs group. Change the title to save a separate board.")
-            .child("Cards · kpi, bar, line, area, scatter, map, ranking, heatmap, table")
+            .child("1–36 cards · kpi, bar, line, area, scatter, map, ranking, heatmap, table, section, text and Luau draw")
+            .child("Set span to 1–12 grid columns and height to 96–800 pixels. Group bars with group and an aggregate, then set stacked to true to stack them.")
+            .child("Luau rows(0) reads the filtered result. Row positions start at 1. Use num(row.amount) for calculations and data=series(columns, values) for computed rows.")
             .child("Set group on lines for separate series. Maps take x as WKT, or x as longitude and y as latitude.")
             .child("Board and card tones · accent, positive, warning, danger")
             .child("Aggregates · sum, avg, count, min, max, none. For KPI, ranking and heatmap, ratio divides the sum of y by the sum of denominator using complete pairs.")
@@ -1728,6 +1832,9 @@ impl Studio {
             .child(title(name.to_owned()).flex_1().min_w(px(100.)));
         if self.page == Page::View {
             let canvas = current?;
+            if canvas.program.running() {
+                header = header.child(line("Calculating…").text_color(t.text_muted));
+            }
             let linked = canvas.board.refresh.is_some();
             let busy = self.pending.is_some();
             let filter_button = |id: &'static str, path, label: &'static str, available: bool| {
@@ -1790,7 +1897,10 @@ impl Studio {
                     t,
                 )
                 .debug_selector(move || id.into())
-                .disabled(busy || (page == Page::Refresh && !linked))
+                .disabled(
+                    busy || (page == Page::Refresh && !linked)
+                        || (page == Page::Save && !canvas.program.ready()),
+                )
                 .on_click(cx.listener(move |w, _, window, cx| {
                     if in_front(w) {
                         w.board_action(Action::Page(page), window, cx)
@@ -1971,10 +2081,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn explicit_spans_reflow_in_narrow_panes_and_leave_partial_rows_aligned() {
+        let span = |n| (false, false, Some(n));
+        let cards = [
+            span(3),
+            span(4),
+            span(5),
+            span(8),
+            span(6),
+            (false, true, None),
+            span(2),
+        ];
+        assert_eq!(grid_rows(&cards, 900.), [0..3, 3..4, 4..5, 5..6, 6..7]);
+        assert_eq!(grid_rows(&cards, 540.).len(), cards.len());
+    }
+
+    #[test]
     fn board_rows_preserve_every_card_and_give_wide_cards_a_row() {
-        let compact = (true, false);
-        let chart = (false, false);
-        let wide = (false, true);
+        let compact = (true, false, None);
+        let chart = (false, false, None);
+        let wide = (false, true, None);
         let cards = [compact, compact, chart, chart, wide, chart, chart, compact];
         assert_eq!(grid_rows(&cards, 774.), [0..2, 2..4, 4..5, 5..7, 7..8]);
         assert_eq!(
@@ -2129,6 +2255,42 @@ mod tests {
         assert_eq!(canvas.sets[0].rows, [0, 2]);
         canvas.select(None);
         assert_eq!(canvas.sets[0].rows, [0, 1, 2]);
+    }
+
+    #[test]
+    fn literal_suffixes_and_whitespace_keep_their_original_drill_keys() {
+        let data = db::result(
+            &["category"],
+            &[
+                &[Some("x · 2")],
+                &[Some(" x")],
+                &[Some("x")],
+                &[Some("x")],
+                &[Some("x · 3")],
+            ],
+        );
+        let rows = [2, 0, 1, 3, 4];
+        let labels = |group| {
+            let (choices, slots) = categories(&data, &rows, 4, 0, group);
+            slots
+                .iter()
+                .map(|&slot| {
+                    let choice = &choices[slot];
+                    assert_eq!((choice.key.dataset, choice.key.column), (4, 0));
+                    (choice.label.clone(), choice.key.row)
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut expected = vec![
+            ("x".to_owned(), 2),
+            ("x · 2".to_owned(), 0),
+            ("x · 3".to_owned(), 1),
+            ("x".to_owned(), 2),
+            ("x · 3 · 2".to_owned(), 4),
+        ];
+        assert_eq!(labels(true), expected);
+        expected[3] = ("x · 4".to_owned(), 3);
+        assert_eq!(labels(false), expected);
     }
 
     #[test]

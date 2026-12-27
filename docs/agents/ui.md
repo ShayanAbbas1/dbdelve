@@ -499,9 +499,12 @@ An external ACP permission request always needs its own decision.
 The chat shim advertises `get_theme` and `render_dashboard` only for a
 chat session. A result ID identifies a delivered snapshot in the last
 12 eligible reads of that conversation. Check the active shared connection,
-database, schema and permissions again when opening the tab. The layout
-cannot supply SQL or rows. A short preview changes the reply size while
-keeping the same bounded snapshot available for later layout corrections.
+database, schema and permissions again when opening the tab. JSON can
+follow the Open tabs policy. Luau can only be syntax checked and staged
+by the tool. Present the last staged script on successful turn completion.
+Only the user's Open dashboard click supplies the snapshot to a fresh VM.
+A short preview changes the reply size while keeping the same bounded
+snapshot available for later layout corrections.
 
 ## Dashboard navigation
 
@@ -524,6 +527,19 @@ range endpoints together, using the same local projections as a new filter.
 Keep the two arrows together when the header wraps. Disable unavailable
 directions so the controls stay in the same place while stepping through
 history.
+
+Luau boards run on a worker after opening, applying, refreshing and
+filtering. Each job belongs to one canvas. Discard results made stale by
+a new selection. The VM reads visible rows only. Its output uses separate
+computed projections and validated drawing instructions. Save the script
+and raw snapshots, leaving all computed rows and drawings transient.
+New files use the version 2 library. Check both revisions when writing so
+a legacy application can keep reading the original format.
+
+Large boards use a GPUI list of variable-height rows. Preserve the first
+visible card when a pane's width changes. Run `benchmark_full_board` in
+release mode with `--ignored --nocapture --test-threads=1` to compare
+layout strategies at 36 cards, eight datasets and 2,000 rows.
 
 ## Animation hazards
 

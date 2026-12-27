@@ -335,7 +335,9 @@ all cards together or drill into a chart and inspect the matching records.
 Open **Dashboard → Interactive boards** to find your saved boards.
 
 A board can retain up to 2,000 fetched rows, 512 columns and 4 MiB of data.
-A chart displays up to 256 points. Each target has space for 24 boards and
+Boards support up to 36 cards and eight datasets. Lines and areas use
+up to 2,000 observations. Scatter plots and bars show up to 256 points
+or categories. Each target has space for 24 boards and
 16 MiB in total. These local files can contain sensitive rows and SQL literals.
 Review the source before saving it or keep a data-only copy. For eligible
 reads, **Refresh** asks before running the original query on a separate
@@ -449,9 +451,9 @@ Prompts, attachments and tool results can reach its provider.
   in Chart** lets you change it and save a snapshot.
 - Ask for a dashboard to combine several cards. Review the proposed
   [JSON or Luau layout](visualizations.md) before choosing **Open dashboard**.
-  A fenced Luau proposal runs in the local sandbox when opened. With
-  database tools enabled, `render_dashboard` can validate a layout and
-  open a dashboard tab under the **Open tabs** policy. The agent can
+  All agent Luau proposals wait for your click, even with **Auto-approve**.
+  With database tools enabled, `render_dashboard` checks Luau syntax or
+  validates and opens JSON under the **Open tabs** policy. The agent can
   reuse the last 12 eligible results within the same chat.
 - In native Codex and Claude Code chats with database tools enabled,
   **Auto-approve** sends DBDelve tool calls straight to your **AI Features**

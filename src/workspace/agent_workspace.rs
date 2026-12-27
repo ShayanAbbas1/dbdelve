@@ -450,6 +450,17 @@ impl Workspace {
                         text: "Open tabs permission changed. Request this dashboard again.".into(),
                     }
                 }
+                Tool::RenderDashboard
+                    if !args
+                        .layout
+                        .as_deref()
+                        .is_some_and(|s| s.trim_start().starts_with('{')) =>
+                {
+                    Reply {
+                        status: Status::RefusedByGate,
+                        text: "Only the user can open a Luau proposal.".into(),
+                    }
+                }
                 Tool::RenderDashboard => {
                     let opened = self
                         .dashboard_request(&profile_id, &args)

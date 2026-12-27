@@ -1,6 +1,8 @@
-//! Scatter and grouped lines share the plot, axes and hover treatment. Project
+//! Scatter, lines and bars share the plot, axes and hover treatment. Project
 //! in f64 before converting to pixels so a tight cluster at a large offset
 //! (timestamps, for example) doesn't collapse into one point.
+
+use std::rc::Rc;
 
 use super::tooltip_number;
 use crate::theme::{
@@ -80,6 +82,16 @@ impl Data {
     }
 
     pub(in crate::workspace) fn plot(&self, id: usize, t: Theme) -> AnyElement {
+        Rc::new(self.clone()).series_plot(id, t, None)
+    }
+
+    // Keep long series and their labels in the projection across pointer redraws.
+    pub(in crate::workspace) fn series_plot(
+        self: &Rc<Self>,
+        id: usize,
+        t: Theme,
+        bars: Option<Rc<Bars>>,
+    ) -> AnyElement {
         if self.marks.is_empty() {
             return div()
                 .text_color(t.text_muted)
@@ -94,7 +106,10 @@ impl Data {
         Points {
             id,
             x,
-            y: Domain::of(self.marks.iter().map(|p| p.y)),
+            y: bars
+                .as_ref()
+                .map_or_else(|| Domain::of(self.marks.iter().map(|p| p.y)), |b| b.y),
+            bars,
             data: self.clone(),
             inks: if self.bands.is_empty() {
                 [t.accent; SERIES]
@@ -142,11 +157,76 @@ impl Domain {
     }
 }
 
+// The slot is a stable color index. A lane is its current horizontal
+// position after filtering, so hiding a series never leaves a blank lane.
+pub(in crate::workspace) struct Bars {
+    lanes: [usize; SERIES],
+    count: usize,
+    starts: Vec<f64>,
+    y: Domain,
+}
+
+impl Bars {
+    pub(in crate::workspace) fn new(data: &Data, stacked: bool) -> Self {
+        let mut lanes = [0; SERIES];
+        let mut count = 0;
+        for (i, name) in data.groups.iter().enumerate() {
+            if !name.is_empty() {
+                lanes[i] = count;
+                count += 1;
+            }
+        }
+        if stacked {
+            count = 1;
+            lanes.fill(0);
+        }
+        // Signed stacks grow independently above and below the zero line.
+        let mut sums = vec![[0.; 2]; data.bands.len()];
+        let mut starts = Vec::with_capacity(data.marks.len());
+        let mut y = Domain(0., 0.);
+        for mark in &data.marks {
+            let sum = &mut sums[mark.x as usize][usize::from(mark.y < 0.)];
+            let start = if stacked { *sum } else { 0. };
+            starts.push(start);
+            *sum = start + mark.y;
+            y.0 = y.0.min(*sum);
+            y.1 = y.1.max(*sum);
+        }
+        if y.0 == y.1 {
+            y.1 = 1.;
+        }
+        Self {
+            lanes,
+            count,
+            starts,
+            y,
+        }
+    }
+
+    // Painting and hit testing use the same local rectangle. The two
+    // endpoints stay in f64 until projected, even for very large stacks.
+    fn frame(&self, data: &Data, index: usize, size: gpui::Size<Pixels>) -> Bounds<Pixels> {
+        let mark = data.marks[index];
+        let band = size.width / data.bands.len() as f32;
+        let step = (band * 0.8 / self.count as f32).min(px(58.));
+        let center = band * (mark.x as f32 + 0.5)
+            + step * (self.lanes[mark.group] as f32 + 0.5 - 0.5 * self.count as f32);
+        let half = step * if self.count > 1 { 0.45 } else { 0.5 };
+        let base = self.starts[index];
+        let y = |value| size.height * (1. - self.y.position(value));
+        Bounds::from_corners(
+            point(center - half, y(base + mark.y.max(0.))),
+            point(center + half, y(base + mark.y.min(0.))),
+        )
+    }
+}
+
 struct Points {
     id: usize,
     x: Domain,
     y: Domain,
-    data: Data,
+    data: Rc<Data>,
+    bars: Option<Rc<Bars>>,
     inks: [Srgb; SERIES],
     theme: Theme,
     area: Bounds<Pixels>,
@@ -214,8 +294,19 @@ impl Plot for Points {
         {
             x.remove(1);
         }
+        let bars = self.bars.is_some();
+        let all_labels = bars && width.as_f32() >= self.data.bands.len() as f32 * 54.;
+        if all_labels {
+            x = (0..self.data.bands.len()).map(|i| i as f64).collect();
+        }
         let slot = (width.as_f32() / x.len() as f32 - 6.).max(1.);
-        let xt = x.iter().map(|v| width * self.x.position(*v));
+        let xt = x.iter().map(|v| {
+            if bars {
+                width * ((*v as f32 + 0.5) / self.data.bands.len() as f32)
+            } else {
+                width * self.x.position(*v)
+            }
+        });
         self.grid = Grid::new()
             .x(xt.clone())
             .y(yt.clone())
@@ -223,7 +314,7 @@ impl Plot for Points {
         self.axis = PlotAxis::new()
             .x(height)
             .x_label(x.iter().zip(xt).map(|(&v, tick)| {
-                let align = if x.len() == 1 {
+                let align = if x.len() == 1 || all_labels {
                     TextAlign::Center
                 } else if v == self.x.0 {
                     TextAlign::Left
@@ -257,7 +348,21 @@ impl Plot for Points {
         }
         self.grid.paint(&self.area, window);
         self.axis.paint(&self.area, window, cx);
-        if self.data.bands.is_empty() {
+        if let Some(bars) = &self.bars {
+            let zero = self.area.origin.y + self.area.size.height * (1. - self.y.position(0.));
+            window.paint_quad(gpui::fill(
+                Bounds::new(
+                    point(self.area.origin.x, zero),
+                    size(self.area.size.width, px(1.)),
+                ),
+                gpui::Hsla::from(self.theme.border_strong),
+            ));
+            for (i, mark) in self.data.marks.iter().enumerate() {
+                let mut frame = bars.frame(&self.data, i, self.area.size);
+                frame.origin += self.area.origin;
+                window.paint_quad(gpui::fill(frame, gpui::Hsla::from(self.inks[mark.group])));
+            }
+        } else if self.data.bands.is_empty() {
             for mark in &self.data.marks {
                 let centre = self.area.origin + self.local(mark);
                 let disc = Bounds::new(centre - point(px(4.), px(4.)), size(px(8.), px(8.)));
@@ -273,18 +378,25 @@ impl Plot for Points {
                 .chunk_by(|a, b| a.group == b.group && b.x - a.x <= 1.)
             {
                 let color = gpui::Hsla::from(self.inks[run[0].group]);
-                Line::new()
+                let line = Line::new()
                     .data(run.iter().map(|m| self.local(m)))
                     .x(|p| Some(p.x.as_f32()))
                     .y(|p| Some(p.y.as_f32()))
                     .curve(Curve::Linear)
                     .stroke(color)
-                    .stroke_width(2.)
-                    .dot()
-                    .dot_size(7.)
-                    .dot_fill(color)
-                    .dot_stroke(self.theme.bg)
-                    .paint(&self.area, window);
+                    .stroke_width(2.);
+                // Overlapping markers would turn a dense line into a solid band.
+                let spaced =
+                    run.len() == 1 || self.area.size.width / self.data.bands.len() as f32 >= px(8.);
+                let line = if spaced {
+                    line.dot()
+                        .dot_size(7.)
+                        .dot_fill(color)
+                        .dot_stroke(self.theme.bg)
+                } else {
+                    line
+                };
+                line.paint(&self.area, window);
             }
         }
     }
@@ -296,6 +408,25 @@ impl Plot for Points {
         _: &App,
     ) -> Option<TooltipState> {
         let offset = self.area.origin - bounds.origin;
+        if let Some(bars) = &self.bars {
+            let cursor = position - offset;
+            return self
+                .data
+                .marks
+                .iter()
+                .enumerate()
+                .find_map(|(index, mark)| {
+                    let frame = bars.frame(&self.data, index, self.area.size);
+                    let hit = if mark.y == 0. {
+                        frame.dilate(px(2.))
+                    } else {
+                        frame
+                    };
+                    let center = offset + frame.center();
+                    hit.contains(&cursor)
+                        .then(|| TooltipState::new(index, center, vec![center]))
+                });
+        }
         let (index, dot, distance) = self
             .data
             .marks
@@ -363,6 +494,86 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn bar_lanes_are_compact_and_signed_stacks_have_separate_baselines() {
+        let data = Data {
+            bands: vec!["A".into(), "B".into()],
+            groups: vec!["".into(), "North".into(), "South".into(), "East".into()],
+            marks: vec![
+                Mark {
+                    x: 0.,
+                    group: 1,
+                    y: 10.,
+                },
+                Mark {
+                    x: 1.,
+                    group: 1,
+                    y: -3.,
+                },
+                Mark {
+                    x: 0.,
+                    group: 2,
+                    y: -5.,
+                },
+                Mark {
+                    x: 1.,
+                    group: 2,
+                    y: -7.,
+                },
+                Mark {
+                    x: 0.,
+                    group: 3,
+                    y: 20.,
+                },
+            ],
+        };
+        let size = size(px(360.), px(200.));
+        let grouped = Bars::new(&data, false);
+        assert_eq!(grouped.count, 3);
+        assert_eq!((grouped.y.0, grouped.y.1), (-7., 20.));
+        let a = grouped.frame(&data, 0, size);
+        let b = grouped.frame(&data, 2, size);
+        assert!(a.right() < b.left());
+        assert_eq!(a.bottom(), b.top());
+        assert_eq!(b.center().x, px(90.));
+
+        let stacked = Bars::new(&data, true);
+        assert_eq!(stacked.count, 1);
+        assert_eq!(stacked.starts, [0., 0., 0., -3., 10.]);
+        assert_eq!((stacked.y.0, stacked.y.1), (-10., 30.));
+        let first = stacked.frame(&data, 0, size);
+        let above = stacked.frame(&data, 4, size);
+        let below = stacked.frame(&data, 2, size);
+        assert_eq!(above.left(), first.left());
+        assert_eq!(first.left(), below.left());
+        assert_eq!(above.bottom(), first.top());
+        assert_eq!(first.bottom(), below.top());
+        assert_eq!(above.top(), px(0.));
+        assert_eq!(stacked.frame(&data, 3, size).bottom(), size.height);
+    }
+
+    #[test]
+    fn zero_and_extreme_bar_stacks_keep_finite_coordinates() {
+        for value in [0., f32::MAX as f64 / 4., -(f32::MAX as f64 / 4.)] {
+            let data = Data {
+                bands: vec!["Q1".into()],
+                groups: (0..SERIES).map(|i| i.to_string()).collect(),
+                marks: (0..SERIES)
+                    .map(|group| Mark {
+                        x: 0.,
+                        group,
+                        y: value,
+                    })
+                    .collect(),
+            };
+            let bars = Bars::new(&data, true);
+            let frame = bars.frame(&data, SERIES - 1, size(px(250.), px(140.)));
+            assert!(frame.top().as_f32().is_finite());
+            assert!(frame.bottom().as_f32().is_finite());
+            assert_eq!(frame.size.height == px(0.), value == 0.);
         }
     }
 

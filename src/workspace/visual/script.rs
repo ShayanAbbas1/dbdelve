@@ -1,0 +1,991 @@
+//! One short-lived Luau VM per projection. The only input to a script is
+//! the visible part of the already bounded board snapshots. No connection,
+//! editor, application state or library is reachable from its environment.
+
+use super::{MAX_CARDS, MAX_DATASETS, MAX_SOURCE, MAX_TITLE};
+use crate::{db, workspace::board_data};
+use mlua::{
+    Error, Lua, Result as LuaResult, StdLib, Table, Value, VmState,
+    chunk::{ChunkMode, Compiler},
+};
+use serde_json::{Map, Value as Json};
+use std::{
+    cell::Cell,
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+pub(in crate::workspace) struct Input {
+    pub data: Arc<db::QueryResult>,
+    pub rows: Vec<usize>,
+}
+
+pub(in crate::workspace) struct Output {
+    pub layout: Json,
+    pub computed: Vec<Arc<db::QueryResult>>,
+    // Preserve all indexes, including a null placeholder for a failed card.
+    pub errors: Vec<(usize, String)>,
+}
+
+// Leave space to transform a full 4 MiB snapshot while bounding temporary
+// Luau tables and strings. Packed source rows stay outside the VM.
+const HEAP: usize = 16 * 1024 * 1024;
+// Stop tight loops even on fast machines. Also cap elapsed time for slow
+// operations so a queued filter change can run promptly on the worker.
+const CHECKS: u32 = 250_000;
+const TIME: Duration = Duration::from_millis(250);
+const TIMEOUT: &str = "Dashboard execution limit exceeded.";
+const TOO_LARGE: &str = "Computed data exceeds 2,000 rows, 512 columns or 4 MiB across cards.";
+// Allow one simple mark per possible input row. Count each path segment
+// and each stroke or label of an axis to bound painting and hit testing.
+const MAX_PRIMITIVES: usize = 2_000;
+const AXIS_COST: usize = 1 + 5 + 5; // baseline, tick strokes and labels
+const TOO_MANY_SHAPES: &str = "Use at most 2,000 drawing primitives across cards. Each axis costs 11 and each path segment costs 1.";
+
+// Pure Luau keeps work in the same VM, subject to the same memory and
+// interrupt limits as the supplied source. Series helpers preserve order
+// and column names unless they explicitly group or rank.
+const HELPERS: &str = r#"
+local function card(kind)
+    return function(options)
+        if options.kind ~= nil and options.kind ~= kind then return false end
+        options.kind = kind
+        return options
+    end
+end
+local function series(columns, values)
+    return {columns = columns, rows = values}
+end
+local function scale(v, lo, hi, first, last)
+    if first == nil then first = 0 end
+    if last == nil then last = 100 end
+    v, lo, hi, first, last = num(v), num(lo), num(hi), num(first), num(last)
+    if not (v and lo and hi and first and last) then return nil end
+    if lo == hi then return (first + last) / 2 end
+    return first + (last - first) * ((v - lo) / (hi - lo))
+end
+local function group_by(input, key, value, op)
+    op = op or (value and "sum" or "count")
+    if op ~= "sum" and op ~= "count" and op ~= "avg" and op ~= "min" and op ~= "max" then
+        return {}
+    end
+    local groups, counts, out = {}, {}, {}
+    for i = 1, #input do
+        local row = input[i]
+        local label = row[key]
+        local n = op == "count" and 1 or num(row[value])
+        if label ~= nil and n ~= nil then
+            local at = groups[label]
+            if not at then
+                at = #out + 1
+                groups[label] = at
+                out[at] = {label, n}
+                counts[at] = 1
+            else
+                local total = out[at][2]
+                if op == "min" then
+                    if n < total then out[at][2] = n end
+                elseif op == "max" then
+                    if n > total then out[at][2] = n end
+                else
+                    out[at][2] = total + n
+                end
+                counts[at] += 1
+            end
+        end
+    end
+    if op == "avg" then
+        for i = 1, #out do out[i][2] /= counts[i] end
+    end
+    return series({"key", "value"}, out)
+end
+local function transform(input, op, window)
+    local values, out, total, count, previous = input.rows, {}, 0, 0, nil
+    if op == "avg" and (not window or window < 1 or window % 1 ~= 0) then return {} end
+    for i = 1, #values do
+        local n, result = num(values[i][2]), nil
+        if op == "change" then
+            if n and previous and previous ~= 0 then result = (n - previous) / previous end
+            previous = n
+        else
+            if n then total += n count += 1 end
+            if op == "avg" and i > window then
+                local old = num(values[i - window][2])
+                if old then total -= old count -= 1 end
+            end
+            if count > 0 then result = op == "avg" and total / count or total end
+        end
+        out[i] = {values[i][1], result}
+    end
+    return series({input.columns[1], input.columns[2]}, out)
+end
+local function top_n(input, n)
+    if not n or n < 1 or n % 1 ~= 0 then return {} end
+    local sorted, work = {}, {}
+    for i = 1, #input.rows do
+        local value = num(input.rows[i][2])
+        if value then sorted[#sorted + 1] = {input.rows[i][1], value} end
+    end
+    -- Stable merge sort. No library or user-supplied comparison function.
+    local width, size = 1, #sorted
+    while width < size do
+        for start = 1, size, 2 * width do
+            local middle = start + width
+            local stop = middle + width
+            if stop > size + 1 then stop = size + 1 end
+            local a, b = start, middle
+            for target = start, stop - 1 do
+                if b >= stop or (a < middle and sorted[a][2] >= sorted[b][2]) then
+                    work[target] = sorted[a]
+                    a += 1
+                else
+                    work[target] = sorted[b]
+                    b += 1
+                end
+            end
+        end
+        sorted, work = work, sorted
+        width *= 2
+    end
+    if n < size then
+        local rest = 0
+        for i = n + 1, size do rest += sorted[i][2] sorted[i] = nil end
+        sorted[n + 1] = {"Other", rest}
+    end
+    return series({input.columns[1], input.columns[2]}, sorted)
+end
+return {
+    dashboard = function(options) return options end,
+    kpi = card("kpi"), bar = card("bar"), line = card("line"),
+    scatter = card("scatter"), map = card("map"),
+    area = card("area"), ranking = card("ranking"),
+    heatmap = card("heatmap"), data_table = card("table"),
+    section = card("section"), text = card("text"), draw = card("draw"),
+    axis = card("axis"), scale = scale,
+    rows = rows, num = num, series = series, group_by = group_by, top_n = top_n,
+    moving_average = function(s, n) return transform(s, "avg", n) end,
+    running_total = function(s) return transform(s, "sum") end,
+    period_change = function(s) return transform(s, "change") end,
+}
+"#;
+
+fn number(_: &Lua, value: Value) -> LuaResult<Option<f64>> {
+    let n = match value {
+        Value::Integer(i) => Some(i as f64),
+        Value::Number(n) => Some(n),
+        // Avoid repeatedly parsing multi-MiB strings in a tight loop.
+        Value::String(s) if s.as_bytes().len() <= 256 => {
+            s.to_str().ok().and_then(|s| s.trim().parse().ok())
+        }
+        _ => None,
+    };
+    Ok(n.filter(|v| v.is_finite()))
+}
+
+fn check_time(start: Instant) -> LuaResult<()> {
+    if start.elapsed() >= TIME {
+        return Err(Error::runtime(TIMEOUT));
+    }
+    Ok(())
+}
+
+// Materialize only the outer array and a read-only proxy per visible row.
+// A wide, sparse snapshot can have a million cells. Eagerly storing both a
+// name and an index for every cell could exhaust the heap before the script.
+fn environment<'a>(
+    lua: &Lua,
+    inputs: &'a [Input],
+    start: Instant,
+    originals: &mut HashMap<usize, &'a db::Row>,
+) -> LuaResult<Table> {
+    let mut datasets = Vec::with_capacity(inputs.len());
+    for input in inputs {
+        check_time(start)?;
+        let data = input.data.clone();
+        let mut names = HashMap::new();
+        for (i, col) in data.columns.iter().enumerate() {
+            names
+                .entry(col.name.clone())
+                .and_modify(|index| *index = None)
+                .or_insert(Some(i));
+        }
+        let rows = lua.create_table_with_capacity(input.rows.len(), 0)?;
+        let meta = lua.create_table()?;
+        let mut positions = HashMap::with_capacity(input.rows.len());
+        for (i, &index) in input.rows.iter().enumerate() {
+            if index >= data.rows.len() {
+                return Err(Error::runtime("A filtered row is outside the result."));
+            }
+            let row = lua.create_table()?;
+            row.set_metatable(Some(meta.clone()))?;
+            row.set_readonly(true);
+            let id = row.to_pointer() as usize;
+            positions.insert(id, index);
+            originals.insert(id, &input.data.rows[index]);
+            rows.raw_set(i + 1, row)?;
+        }
+        let width = data.columns.len();
+        meta.raw_set("__len", lua.create_function(move |_, ()| Ok(width))?)?;
+        meta.raw_set(
+            "__index",
+            lua.create_function(move |lua, (row, key): (Table, Value)| {
+                let col = match key {
+                    Value::String(s) => match names.get(&*s.to_str()?) {
+                        Some(Some(i)) => *i,
+                        Some(None) => {
+                            return Err(Error::runtime(
+                                "Ambiguous column name. Use row[1] or another one-based index.",
+                            ));
+                        }
+                        None => return Err(Error::runtime("Unknown column name in row.")),
+                    },
+                    _ => key
+                        .as_usize()
+                        .and_then(|n| n.checked_sub(1))
+                        .filter(|&n| n < width)
+                        .ok_or_else(|| Error::runtime("Row columns use one-based indexes."))?,
+                };
+                let index = positions
+                    .get(&(row.to_pointer() as usize))
+                    .ok_or_else(|| Error::runtime("Unknown row."))?;
+                data.rows[*index]
+                    .get(col)
+                    .map(|s| lua.create_string(s))
+                    .transpose()
+            })?,
+        )?;
+        meta.set_readonly(true);
+        rows.set_readonly(true);
+        datasets.push(rows);
+    }
+    let globals = lua.create_table()?;
+    globals.raw_set(
+        "rows",
+        lua.create_function(move |_, id: Value| {
+            id.as_usize()
+                .and_then(|i| datasets.get(i))
+                .cloned()
+                .ok_or_else(|| Error::runtime("Choose a source dataset, starting at rows(0)."))
+        })?,
+    )?;
+    globals.raw_set("num", lua.create_function(number)?)?;
+    globals.set_readonly(true);
+    let env = lua
+        .load(HELPERS)
+        .set_environment(globals)
+        .call::<Table>(())?;
+    env.set_readonly(true);
+    Ok(env)
+}
+
+pub(in crate::workspace) fn run(source: &str, inputs: &[Input]) -> Result<Output, String> {
+    if source.len() > MAX_SOURCE || source.trim().is_empty() || source.contains('\0') {
+        return Err("Use a nonempty Luau dashboard of at most 64 KiB without NUL bytes.".into());
+    }
+    if !(1..=MAX_DATASETS).contains(&inputs.len()) {
+        return Err(format!("Choose 1–{MAX_DATASETS} input datasets."));
+    }
+    board_data::check_combined(
+        inputs
+            .iter()
+            .map(|i| (i.rows.len(), i.data.columns.len(), i.data.bytes)),
+    )?;
+    execute(source, inputs).map_err(|e| format!("Luau error · {}", message(&e)))
+}
+
+fn message(error: &Error) -> String {
+    error.to_string().chars().take(240).collect()
+}
+
+fn execute(source: &str, inputs: &[Input]) -> LuaResult<Output> {
+    let start = Instant::now();
+    let lua = Lua::new_with(StdLib::NONE, Default::default())?;
+    lua.set_memory_limit(HEAP)?;
+    lua.sandbox(true)?;
+    let mut originals = HashMap::new();
+    let env = environment(&lua, inputs, start, &mut originals)?;
+    let remaining = Cell::new(CHECKS);
+    lua.set_interrupt(move |_| {
+        let left = remaining
+            .get()
+            .checked_sub(1)
+            .ok_or_else(|| Error::runtime(TIMEOUT))?;
+        remaining.set(left);
+        check_time(start)?;
+        Ok(VmState::Continue)
+    });
+    let board = lua
+        .load(source)
+        .set_name("dashboard")
+        .set_mode(ChunkMode::Text)
+        .set_compiler(Compiler::new().set_optimization_level(0))
+        .set_environment(env)
+        .call::<Table>(())?;
+    lua.remove_interrupt();
+    extract(board, inputs.len(), &originals, start)
+}
+
+// Read only the known levels. A generic recursive conversion would expand
+// cycles and repeated references before a size or shape check could run.
+fn array_len(list: &Table, min: usize, max: usize) -> LuaResult<usize> {
+    let len = list.raw_len();
+    if !(min..=max).contains(&len) {
+        return Err(Error::runtime(format!("Include {min}–{max} entries.")));
+    }
+    let mut count = 0;
+    for pair in list.pairs::<Value, Value>() {
+        let (key, _) = pair?;
+        if key.as_usize().is_none_or(|i| !(1..=len).contains(&i)) {
+            return Err(Error::runtime("Use a consecutive list starting at 1."));
+        }
+        count += 1;
+    }
+    if count != len {
+        return Err(Error::runtime("An array entry is missing."));
+    }
+    Ok(len)
+}
+
+enum Object {
+    Board,
+    Filter,
+    Card,
+    Shape,
+}
+
+fn fields(table: &Table, kind: Object) -> LuaResult<Json> {
+    let mut map = Map::new();
+    let max = match kind {
+        Object::Board => 7,
+        Object::Filter => 3,
+        Object::Card => 19,
+        Object::Shape => 12,
+    };
+    for (i, pair) in table.pairs::<Value, Value>().enumerate() {
+        let (key, value) = pair?;
+        let Value::String(key) = key else {
+            return Err(Error::runtime("Expected a named field."));
+        };
+        if key.as_bytes().len() > 32 || i >= max {
+            return Err(Error::runtime("Unexpected field."));
+        }
+        let key = key.to_str()?;
+        match (&kind, &*key) {
+            (Object::Board, "cards" | "filters")
+            | (Object::Card, "data" | "shapes")
+            | (Object::Shape, "points") => continue,
+            _ => {}
+        }
+        let size = match (&kind, &*key) {
+            (Object::Card, "body") => 2_000,
+            (Object::Shape, _) => 200,
+            _ => MAX_TITLE,
+        };
+        let value = match value {
+            Value::String(s) if s.as_bytes().len() <= size * 4 => {
+                let text = s.to_str()?;
+                if text.chars().count() > size {
+                    return Err(Error::runtime(format!(
+                        "Use at most {size} characters for {key}."
+                    )));
+                }
+                Json::String(text.to_string())
+            }
+            Value::Integer(i) => Json::from(i),
+            Value::Number(n) if matches!(kind, Object::Shape) && n.is_finite() => Json::from(n),
+            Value::Boolean(b) if !matches!(kind, Object::Shape) => Json::from(b),
+            _ => return Err(Error::runtime(format!("Invalid value for {key}."))),
+        };
+        map.insert(key.to_string(), value);
+    }
+    Ok(Json::Object(map))
+}
+
+fn coordinate(value: Value) -> LuaResult<Json> {
+    match value {
+        Value::Integer(i) => Ok(Json::from(i)),
+        Value::Number(n) if n.is_finite() => Ok(Json::from(n)),
+        _ => Err(Error::runtime("Path coordinates must be finite numbers.")),
+    }
+}
+
+fn drawing(list: Table, remaining: &mut usize, start: Instant) -> LuaResult<Json> {
+    // Check the primitive budget before allocating any points. Count each
+    // appearance independently even if many shapes alias one Luau table.
+    let n = array_len(&list, 1, MAX_PRIMITIVES)?;
+    if n > *remaining {
+        return Err(Error::runtime(TOO_MANY_SHAPES));
+    }
+    let mut shapes = Vec::with_capacity(n);
+    for i in 1..=n {
+        check_time(start)?;
+        let shape = list.raw_get::<Table>(i)?;
+        let mut item = fields(&shape, Object::Shape)?;
+        let cost = if item["kind"] == "axis" { AXIS_COST } else { 1 };
+        *remaining = remaining
+            .checked_sub(cost)
+            .ok_or_else(|| Error::runtime(TOO_MANY_SHAPES))?;
+        if let Some(points) = shape.raw_get::<Option<Table>>("points")? {
+            let len = array_len(&points, 2, MAX_PRIMITIVES + 1)?;
+            // The first segment already counted as this shape.
+            *remaining = remaining
+                .checked_sub(len - 2)
+                .ok_or_else(|| Error::runtime(TOO_MANY_SHAPES))?;
+            let mut path = Vec::with_capacity(len);
+            for index in 1..=len {
+                let point = points.raw_get::<Table>(index)?;
+                array_len(&point, 2, 2)?;
+                path.push(Json::Array(vec![
+                    coordinate(point.raw_get(1)?)?,
+                    coordinate(point.raw_get(2)?)?,
+                ]));
+            }
+            item["points"] = Json::Array(path);
+        }
+        shapes.push(item);
+    }
+    Ok(Json::Array(shapes))
+}
+
+fn check_source(index: &Json, input_count: usize) -> LuaResult<()> {
+    if !index.is_null() && index.as_u64().is_none_or(|i| i >= input_count as u64) {
+        return Err(Error::runtime(
+            "Choose an input dataset starting at 0. Computed series use data.",
+        ));
+    }
+    Ok(())
+}
+
+fn extract(
+    board: Table,
+    input_count: usize,
+    originals: &HashMap<usize, &db::Row>,
+    start: Instant,
+) -> LuaResult<Output> {
+    check_time(start)?;
+    let mut layout = fields(&board, Object::Board)?;
+    if let Some(filters) = board.raw_get::<Option<Table>>("filters")? {
+        let n = array_len(&filters, 1, MAX_DATASETS)?;
+        let mut out = Vec::with_capacity(n);
+        for i in 1..=n {
+            let item = fields(&filters.raw_get::<Table>(i)?, Object::Filter)?;
+            check_source(&item["dataset"], input_count)?;
+            out.push(item);
+        }
+        layout["filters"] = Json::Array(out);
+    }
+    let cards = board.raw_get::<Table>("cards")?;
+    let count = array_len(&cards, 1, MAX_CARDS)?;
+    let mut items = Vec::with_capacity(count);
+    let mut errors = vec![];
+    let mut series = Computed::default();
+    let mut remaining = MAX_PRIMITIVES;
+    for i in 0..count {
+        check_time(start)?;
+        let result = (|| {
+            let card = cards.raw_get::<Table>(i + 1)?;
+            let mut item = fields(&card, Object::Card)?;
+            let mut next = remaining;
+            match (
+                item["kind"] == "draw",
+                card.raw_get::<Option<Table>>("shapes")?,
+            ) {
+                (true, Some(shapes)) => item["shapes"] = drawing(shapes, &mut next, start)?,
+                (true, None) => return Err(Error::runtime("A draw card needs shapes.")),
+                (false, Some(_)) => return Err(Error::runtime("Only draw cards accept shapes.")),
+                (false, None) => {}
+            }
+            match card.raw_get::<Option<Table>>("data")? {
+                Some(_) if !item["dataset"].is_null() => {
+                    return Err(Error::runtime("Use either data or dataset on a card."));
+                }
+                Some(data) => {
+                    let id = series.add(data, originals, start)?;
+                    item["dataset"] = Json::from(input_count + id);
+                }
+                None => check_source(&item["dataset"], input_count)?,
+            }
+            remaining = next;
+            Ok(item)
+        })();
+        match result {
+            Ok(item) => items.push(item),
+            Err(error) => {
+                errors.push((i, message(&error)));
+                items.push(Json::Null);
+            }
+        }
+    }
+    check_time(start)?;
+    layout["cards"] = Json::Array(items);
+    Ok(Output {
+        layout,
+        computed: series.data,
+        errors,
+    })
+}
+
+// A series table reused by several cards is evaluated and charged once.
+// The returned board owns the tables for the entire extraction.
+#[derive(Default)]
+struct Computed {
+    data: Vec<Arc<db::QueryResult>>,
+    sizes: Vec<(usize, usize, usize)>,
+    seen: HashMap<usize, usize>,
+}
+
+impl Computed {
+    fn check(&self, rows: usize, width: usize, bytes: usize) -> LuaResult<()> {
+        board_data::check_combined(self.sizes.iter().copied().chain([(rows, width, bytes)]))
+            .map_err(|_| Error::runtime(TOO_LARGE))
+    }
+
+    fn add(
+        &mut self,
+        data: Table,
+        originals: &HashMap<usize, &db::Row>,
+        start: Instant,
+    ) -> LuaResult<usize> {
+        let key = data.to_pointer() as usize;
+        if let Some(&id) = self.seen.get(&key) {
+            return Ok(id);
+        }
+        for pair in data.pairs::<Value, Value>() {
+            let (name, _) = pair?;
+            if !matches!(name, Value::String(ref key) if matches!(&*key.as_bytes(), b"columns" | b"rows"))
+            {
+                return Err(Error::runtime("A series contains only columns and rows."));
+            }
+        }
+        let columns = data.raw_get::<Table>("columns")?;
+        let rows = data.raw_get::<Table>("rows")?;
+        let width = array_len(&columns, 1, board_data::MAX_COLUMNS)?;
+        let len = array_len(&rows, 0, board_data::LIMIT)?;
+        self.check(len, width, 0)?;
+        let used: usize = self.sizes.iter().map(|s| s.2).sum();
+        let mut room = board_data::MAX_DATA - used;
+        let mut result = db::QueryResult::default();
+        let mut names = HashSet::new();
+        for i in 1..=width {
+            let Value::String(name) = columns.raw_get::<Value>(i)? else {
+                return Err(Error::runtime("Use column names for a computed series."));
+            };
+            charge(&mut room, name.as_bytes().len())?;
+            let name = name.to_str()?;
+            if !super::title_ok(&name) || !names.insert(name.to_string()) {
+                return Err(Error::runtime(
+                    "Use distinct, nonempty column names of up to 100 characters.",
+                ));
+            }
+            result.columns.push(db::Column {
+                name: name.to_string(),
+                data_type: None,
+            });
+        }
+        let mut builder = db::RowBuilder::default();
+        let mut copied = HashMap::<usize, usize>::new();
+        for i in 1..=len {
+            check_time(start)?;
+            let row = rows.raw_get::<Table>(i)?;
+            let id = row.to_pointer() as usize;
+            // Source proxies already point at packed rows. A repeated row
+            // table is also immutable during extraction. Reuse its checked
+            // representation without running any Lua, charging every copy.
+            if let Some(original) = originals
+                .get(&id)
+                .copied()
+                .or_else(|| copied.get(&id).map(|&index| &result.rows[index]))
+            {
+                if original.len() != width {
+                    return Err(Error::runtime("Use the same width as the source row."));
+                }
+                charge(&mut room, original.text_len() + 3 * width)?;
+                result.rows.push(original.clone());
+                continue;
+            }
+            // Check every supplied key before filling gaps as NULL. A huge
+            // index or string key must never silently disappear or grow a row.
+            for pair in row.pairs::<Value, Value>() {
+                if pair?.0.as_usize().is_none_or(|i| !(1..=width).contains(&i)) {
+                    return Err(Error::runtime(
+                        "Computed row indexes must match the columns.",
+                    ));
+                }
+            }
+            for column in 1..=width {
+                append(&mut builder, row.raw_get(column)?, &mut room)?;
+            }
+            copied.insert(id, result.rows.len());
+            result
+                .rows
+                .push(builder.finish().map_err(|_| Error::runtime(TOO_LARGE))?);
+        }
+        // Confirm serialized size, including escaping, before committing any
+        // budget. A rejected card leaves valid siblings' allowance intact.
+        let (bounded, bytes) =
+            board_data::bounded_with_size(&result).map_err(|_| Error::runtime(TOO_LARGE))?;
+        self.check(len, width, bytes)?;
+        let id = self.data.len();
+        self.sizes.push((len, width, bytes));
+        self.data.push(bounded);
+        self.seen.insert(key, id);
+        Ok(id)
+    }
+}
+
+fn charge(room: &mut usize, n: usize) -> LuaResult<()> {
+    *room = room
+        .checked_sub(n)
+        .ok_or_else(|| Error::runtime(TOO_LARGE))?;
+    Ok(())
+}
+
+fn append(builder: &mut db::RowBuilder, value: Value, room: &mut usize) -> LuaResult<()> {
+    let number;
+    let string;
+    let cell = match &value {
+        Value::Nil => None,
+        Value::String(s) => {
+            // Charge before conversion or copying. Thousands of aliases of
+            // one large string cannot multiply the VM heap on the host.
+            charge(room, s.as_bytes().len() + 3)?;
+            string = s.to_str()?;
+            builder.push(Some(&string));
+            return Ok(());
+        }
+        Value::Integer(i) => {
+            number = i.to_string();
+            Some(number.as_str())
+        }
+        Value::Number(n) if n.is_finite() => {
+            number = n.to_string();
+            Some(number.as_str())
+        }
+        Value::Boolean(true) => Some("true"),
+        Value::Boolean(false) => Some("false"),
+        _ => {
+            return Err(Error::runtime(
+                "Expected a string, finite number, boolean or nil cell.",
+            ));
+        }
+    };
+    charge(room, cell.map_or(5, |s| s.len() + 3))?;
+    builder.push(cell);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sales() -> Input {
+        Input {
+            data: Arc::new(db::result(
+                &["region", "sales"],
+                &[
+                    &[Some("A"), Some("20")],
+                    &[Some("B"), Some("-8")],
+                    &[Some("A"), Some("10")],
+                    &[Some("C"), None],
+                ],
+            )),
+            rows: vec![2, 3, 0],
+        }
+    }
+
+    fn values(result: &db::QueryResult, column: usize) -> Vec<Option<&str>> {
+        result.rows.iter().map(|r| r.get(column)).collect()
+    }
+
+    #[test]
+    fn only_visible_rows_are_exposed_in_projection_order() {
+        let source = r#"
+            local input = rows(0)
+            if #input ~= 3 or input[4] ~= nil or input[2].sales ~= nil then return nil end
+            local out = {}
+            for i, r in input do
+                if r[1] ~= r.region or r[2] ~= r.sales then return nil end
+                out[i] = {r[1], num(r.sales), r.sales ~= nil}
+            end
+            return dashboard { title="Sales", cards={
+                bar {title="By region", data=series({"label","sum","valid"}, out), x="label", y="sum"},
+                data_table {title="Rows", data={columns={"region","value"}, rows=input}}
+            }}
+        "#;
+        let answer = run(source, &[sales()]).unwrap();
+        assert!(answer.errors.is_empty(), "{:?}", answer.errors);
+        assert_eq!(answer.layout["cards"][0]["dataset"], 1);
+        assert_eq!(answer.layout["cards"][1]["dataset"], 2);
+        assert!(answer.layout["cards"][0].get("data").is_none());
+        assert_eq!(
+            values(&answer.computed[0], 1),
+            [Some("10"), None, Some("20")]
+        );
+        assert_eq!(
+            values(&answer.computed[0], 2),
+            [Some("true"), Some("false"), Some("true")]
+        );
+        assert_eq!(
+            values(&answer.computed[1], 0),
+            [Some("A"), Some("C"), Some("A")]
+        );
+    }
+
+    #[test]
+    fn mutating_rows_or_using_unknown_or_ambiguous_names_fails_closed() {
+        for stmt in [
+            "rows(0)[1][1]='changed'",
+            "rows(0)[1].region='changed'",
+            "rows(0)[1]=nil",
+            "rows(0)[4]={}",
+            "local x=rows(1)",
+            "local x=rows(0)[1][0]",
+            "local x=rows(0)[1].Region",
+            "rows=nil",
+            "local x=('x'):rep(2)",
+        ] {
+            let source =
+                format!("{stmt}\nreturn {{title='Rows',cards={{data_table{{title='Test'}}}}}}");
+            assert!(run(&source, &[sales()]).is_err(), "{stmt}");
+        }
+        let mut input = sales();
+        Arc::get_mut(&mut input.data).unwrap().columns[1].name = "region".into();
+        let source =
+            "local x=rows(0)[1].region return {title='Rows',cards={data_table{title='Test'}}}";
+        assert!(run(source, std::slice::from_ref(&input)).is_err());
+        assert!(run(&source.replace(".region", "[1]"), &[input]).is_ok());
+    }
+
+    #[test]
+    fn helpers_preserve_time_order_and_aggregate_filtered_values() {
+        let source = r#"
+            if num("NaN") or num("inf") or num(false) or num(1/0) or num(nil) then return nil end
+            local s = series({"month","amount"}, {{"a",10},{"b",20},{"c",0},{"d",20},{"e",5}})
+            local grouped = group_by(rows(1), "region", "sales", "avg")
+            return dashboard {title="Computed", cards={
+                data_table {title="Mean", data=moving_average(s,2)},
+                data_table {title="Total", data=running_total(s)},
+                data_table {title="Change", data=period_change(s)},
+                data_table {title="Top", data=top_n(s,2)},
+                data_table {title="Regions", data=grouped},
+                data_table {title="Counts", data=group_by(rows(1),1)},
+                bar {title="Same", x="key", y="value", data=grouped}
+            }}
+        "#;
+        let answer = run(source, &[sales(), sales()]).unwrap();
+        assert!(answer.errors.is_empty(), "{:?}", answer.errors);
+        let data = &answer.computed;
+        assert_eq!(data.len(), 6);
+        assert_eq!(answer.layout["cards"][6]["dataset"], 6);
+        assert_eq!(
+            values(&data[0], 1),
+            [Some("10"), Some("15"), Some("10"), Some("10"), Some("12.5")]
+        );
+        assert_eq!(
+            values(&data[1], 1),
+            [Some("10"), Some("30"), Some("30"), Some("50"), Some("55")]
+        );
+        assert_eq!(
+            values(&data[2], 1),
+            [None, Some("1"), Some("-1"), None, Some("-0.75")]
+        );
+        assert_eq!(values(&data[3], 0), [Some("b"), Some("d"), Some("Other")]);
+        assert_eq!(values(&data[3], 1), [Some("20"), Some("20"), Some("15")]);
+        assert_eq!(values(&data[4], 1), [Some("15")]);
+        assert_eq!(values(&data[5], 1), [Some("2"), Some("1")]);
+    }
+
+    #[test]
+    fn malformed_cards_do_not_hide_siblings_or_retarget_their_data() {
+        let source = r#"
+            local data = series({"key","value"},{{"A", 2}})
+            local cyclic = {} cyclic[1] = cyclic
+            return dashboard {title="Tests",cards={
+                line {title="Valid", x=0,y=1,data=data},
+                data_table {title="Forged",dataset=1},
+                data_table {title="Both",dataset=0,data=data},
+                data_table {title="Duplicate",data=series({"a","a"},{})},
+                data_table {title="Cycle",data=series({"a"},cyclic)},
+                data_table {title="Huge",data=series({"a"},{{[1000000]=1}})},
+                data_table {title="Not finite",data=series({"a"},{{0/0}})},
+                text {title="Safe",body="A note",span=6,height=180},
+                bar {title="Valid",data=data,x="key",y="value",stacked=true,limit=3}
+            }}
+        "#;
+        let output = run(source, &[sales()]).unwrap();
+        assert_eq!(output.computed.len(), 1);
+        let cards = output.layout["cards"].as_array().unwrap();
+        assert_eq!(cards.len(), 9);
+        assert_eq!(
+            output.errors.iter().map(|e| e.0).collect::<Vec<_>>(),
+            [1, 2, 3, 4, 5, 6]
+        );
+        assert!(cards[1..=6].iter().all(Json::is_null));
+        assert_eq!(cards[7]["body"], "A note");
+        assert_eq!(cards[8]["dataset"], 1);
+        assert_eq!(cards[8]["stacked"], true);
+    }
+
+    #[test]
+    fn drawing_helpers_scale_visible_values_and_preserve_shape_fields() {
+        let source = r#"
+            local input = rows(0)
+            local x = scale(input[1].sales, 0, 40)
+            local y = scale(input[3].sales, 0, 40, 90, 10)
+            return dashboard {title="Overview", cards={
+                section {title="Sales"},
+                draw {title="Trend", span=12, height=200, shapes={
+                    axis {x=0,y=100,x2=100,y2=100,start=0,finish=40},
+                    {kind="path",points={{x,y},{scale(5,5,5), 70.5}},tone="warning"},
+                    {kind="circle",x=12.5,y=y,r=1.5,tooltip="Sale",filter="region",value=input[1].region}
+                }}
+            }}
+        "#;
+        let output = run(source, &[sales()]).unwrap();
+        assert!(output.errors.is_empty(), "{:?}", output.errors);
+        let cards = &output.layout["cards"];
+        assert_eq!(cards[0]["kind"], "section");
+        assert_eq!(cards[1]["span"], 12);
+        assert_eq!(cards[1]["height"], 200);
+        let shapes = &cards[1]["shapes"];
+        assert_eq!(shapes[0]["kind"], "axis");
+        assert_eq!(
+            shapes[1]["points"],
+            serde_json::json!([[25, 50], [50, 70.5]])
+        );
+        assert_eq!(shapes[1]["tone"], "warning");
+        assert_eq!(shapes[2]["value"], "A");
+        assert_eq!(shapes[2]["r"], 1.5);
+        let bound = super::super::evaluate(source, &[sales()]).unwrap();
+        assert!(
+            bound.errors.iter().all(Option::is_none),
+            "{:?}",
+            bound.errors
+        );
+        let shapes = bound.spec.cards[1].shapes.as_ref().unwrap();
+        assert_eq!(shapes[2].filter, Some((0, 2)));
+    }
+
+    #[test]
+    fn drawings_and_notes_use_bounded_flat_fields_and_recover_per_card() {
+        let source = r#"
+            local label, note = "", ""
+            for i=1,200 do label ..= "🌍" end
+            for i=1,10 do note ..= label end
+            local cyclic = {} cyclic[1] = cyclic
+            return dashboard {title="Boundaries", cards={
+                draw {title="Missing"},
+                draw {title="Empty", shapes={}},
+                text {title="Wrong kind", shapes={{kind="circle"}}},
+                draw {title="Long", shapes={{kind="text",label=label.."!"}}},
+                draw {title="Cycle", shapes=cyclic},
+                draw {title="Boolean", shapes={{kind="circle",r=false}}},
+                draw {title="Not finite", shapes={{kind="circle",x=1/0}}},
+                draw {title="Missing point", shapes={{kind="path",points={{0,1},[3]={1,2}}}}},
+                draw {title="Bad pair", shapes={{kind="path",points={{0,1},{1,"2"}}}}},
+                draw {title="Wide", shapes={{a=1,b=1,c=1,d=1,e=1,f=1,g=1,h=1,i=1,j=1,k=1,l=1,m=1}}},
+                text {title="Long note", body=note.."!"},
+                draw {title="Valid", shapes={{kind="text",label=label,x=0,y=0}}},
+                text {title="Note", body=note}
+            }}
+        "#;
+        let output = run(source, &[sales()]).unwrap();
+        assert_eq!(output.errors.len(), 11, "{:?}", output.errors);
+        let cards = output.layout["cards"].as_array().unwrap();
+        assert!(cards[..11].iter().all(Json::is_null));
+        assert_eq!(cards[11]["shapes"][0]["label"], "🌍".repeat(200));
+        assert_eq!(cards[12]["body"], "🌍".repeat(2_000));
+    }
+
+    #[test]
+    fn path_segments_share_one_board_budget_and_rejected_cards_do_not_consume_it() {
+        let source = r#"
+            local points = {}
+            for i=1,1001 do points[i] = {i % 100, i % 20} end
+            local path = {kind="path",points=points}
+            return dashboard {title="Boundaries", cards={
+                draw {title="Too many", shapes={path,path,path}},
+                draw {title="First", shapes={path}},
+                draw {title="Second", shapes={path}},
+                draw {title="Extra", shapes={{kind="circle",x=1,y=1,r=1}}},
+                text {title="Last", body="End"}
+            }}
+        "#;
+        let output = run(source, &[sales()]).unwrap();
+        assert_eq!(
+            output.errors.iter().map(|e| e.0).collect::<Vec<_>>(),
+            [0, 3]
+        );
+        assert!(output.errors.iter().all(|e| e.1.contains(TOO_MANY_SHAPES)));
+        assert_eq!(output.layout["cards"][4]["body"], "End");
+    }
+
+    #[test]
+    fn each_axis_charges_its_baseline_ticks_and_labels() {
+        let source = r#"
+            local ticks = axis {x=0,y=90,x2=100,y2=90,start=0,finish=10}
+            local axes = {}
+            for i=1,181 do axes[i] = ticks end
+            local nine = {}
+            for i=1,9 do nine[i] = {kind="circle",x=i,y=5,r=1} end
+            return dashboard {title="Axes", cards={
+                draw {title="1991 marks", shapes=axes},
+                draw {title="Too many axes", shapes={ticks}},
+                draw {title="Exactly 2000", shapes=nine},
+                draw {title="One too many", shapes={nine[1]}}
+            }}
+        "#;
+        let output = run(source, &[sales()]).unwrap();
+        assert_eq!(
+            output.errors.iter().map(|e| e.0).collect::<Vec<_>>(),
+            [1, 3]
+        );
+        assert!(output.errors.iter().all(|e| e.1.contains(TOO_MANY_SHAPES)));
+    }
+
+    #[test]
+    fn computed_limits_cover_the_combined_rows_and_aliased_strings() {
+        let source = r#"
+            local a = {}
+            for i=1,1001 do a[i] = {i} end
+            local large = "x"
+            for i=1,19 do large = large .. large end
+            local b = {}
+            for i=1,9 do b[i] = {large} end
+            return dashboard {title="Bounded",cards={
+                data_table {title="First",data=series({"n"},a)},
+                data_table {title="Combined",data=series({"n"},a)},
+                data_table {title="Aliases",data=series({"a"},b)},
+                data_table {title="Last",data=series({"n"},{{42}})}
+            }}
+        "#;
+        let output = run(source, &[sales()]).unwrap();
+        assert_eq!(
+            output.errors.iter().map(|e| e.0).collect::<Vec<_>>(),
+            [1, 2]
+        );
+        assert_eq!(output.computed.len(), 2);
+        assert_eq!(values(&output.computed[1], 0), [Some("42")]);
+    }
+
+    #[test]
+    fn shared_series_count_once_and_distinct_empty_series_still_charge_their_columns() {
+        let source = r#"
+            local headers = {}
+            for i=1,512 do headers[i] = "c"..i end
+            local data = series(headers, {})
+            return dashboard {title="Widths", cards={
+                data_table {title="First",data=data},
+                data_table {title="Other view",data=data},
+                data_table {title="One too many",data=series({"extra"},{})}
+            }}
+        "#;
+        let output = run(source, &[sales()]).unwrap();
+        assert_eq!(output.computed.len(), 1);
+        assert_eq!(output.computed[0].columns.len(), 512);
+        assert_eq!(output.errors.len(), 1);
+        assert_eq!(output.errors[0].0, 2);
+        assert!(output.errors[0].1.contains(TOO_LARGE));
+    }
+}

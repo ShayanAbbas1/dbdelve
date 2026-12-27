@@ -67,9 +67,12 @@ enum Kind {
 /// the app, and ten answers stay inside what an agent reads at once.
 pub(crate) const MOST_NAMES: usize = 10;
 
-// Shared with the workspace parser. The source limit applies to UTF-8 before
-// the layout is quoted inside a tool call.
+// Every dataset adds a refresh read, linked ranges and filter controls.
+// Eight leaves four spare receipts in chat for revising a full board.
 pub(crate) const MAX_DASHBOARD_DATASETS: usize = 8;
+// A 36-card fixture with named columns needs 23,799 bytes. Allow space
+// for calculations and drawing code while bounding compiler input and
+// transport cost. Count UTF-8 bytes before quoting the layout for a call.
 pub(crate) const MAX_DASHBOARD_SOURCE: usize = 64 * 1024;
 
 /// Extra room only for the layout itself, leaving the usual limit in force
@@ -185,7 +188,7 @@ impl Tool {
                 "Returns DBDelve’s active theme, appearance, saved light and dark selections and available semantic tones. Dashboards follow theme changes automatically."
             }
             Tool::RenderDashboard => concat!(
-                "Validate and open a dashboard tab using 1–8 datasets from the last 12 eligible execute_sql reads in this chat on the active shared connection. Keep all datasets within 512 columns and 4 MiB combined. Use preview=true on execute_sql for five sample rows while retaining up to 100 locally. Correct validation errors with the same IDs. ",
+                "Validate and open JSON in a tab, or syntax-check Luau for the user to review and open. Use 1–8 datasets from the last 12 eligible execute_sql reads in this chat on the active shared connection. Keep all datasets within 512 columns and 4 MiB combined. Use preview=true on execute_sql for five sample rows while retaining up to 100 locally. Correct validation errors with the same IDs. ",
                 include_str!("dashboard.md")
             ),
             Tool::ListConnections => {

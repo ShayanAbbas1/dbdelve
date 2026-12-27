@@ -18,7 +18,7 @@ pub(super) struct Projection {
 }
 
 impl Projection {
-    fn new(data: &Arc<db::QueryResult>) -> Self {
+    pub(super) fn new(data: &Arc<db::QueryResult>) -> Self {
         Self {
             data: data.clone(),
             rows: vec![],
@@ -59,6 +59,12 @@ impl Canvas {
         board.validate_size()?;
         let columns: Vec<_> = board.datasets().map(|d| d.columns.as_slice()).collect();
         let spec = visual::parse_columns(&board.source, &columns)?;
+        let mut canvas = Self::from_spec(board, spec);
+        canvas.recompute();
+        Ok(canvas)
+    }
+
+    pub(super) fn from_spec(board: Board, spec: visual::Board) -> Self {
         let mut sets: Vec<_> = board.datasets().map(Projection::new).collect();
         for (i, set) in sets.iter_mut().enumerate() {
             let definition = spec.filters.iter().find(|f| f.dataset == i);
@@ -103,6 +109,8 @@ impl Canvas {
             }
         }
         let mut canvas = Self {
+            program: Default::default(),
+            generation: Rc::new(()),
             history: Default::default(),
             motion: Default::default(),
             sets,
@@ -112,8 +120,7 @@ impl Canvas {
             views: vec![],
         };
         canvas.remember_filters();
-        canvas.recompute();
-        Ok(canvas)
+        canvas
     }
 
     pub(super) fn updated(&self, data: Vec<Arc<db::QueryResult>>) -> Result<Board, String> {
@@ -135,8 +142,37 @@ impl Canvas {
         Ok(board)
     }
 
+    // A derived category can drill down only if it identifies a real
+    // source value in an unambiguously named column. Never reinterpret
+    // computed row numbers as offsets in the original result.
+    pub(super) fn source_key(&self, key: Selection) -> Option<Selection> {
+        if let Some(set) = self.sets.get(key.dataset) {
+            return (key.column < set.data.columns.len() && key.row < set.data.rows.len())
+                .then_some(key);
+        }
+        let data = &self
+            .program
+            .computed
+            .get(key.dataset - self.sets.len())?
+            .data;
+        let name = &data.columns.get(key.column)?.name;
+        let value = data.rows.get(key.row)?.get(key.column);
+        self.sets.iter().enumerate().find_map(|(dataset, set)| {
+            let column = unique(&set.data, name)?;
+            let row = set.data.rows.iter().position(|r| r.get(column) == value)?;
+            Some(Selection {
+                dataset,
+                column,
+                row,
+            })
+        })
+    }
+
     pub(super) fn selected(&self, key: Selection) -> bool {
-        let rows = &self.sets[key.dataset].data.rows;
+        let Some(source) = self.sets.get(key.dataset) else {
+            return false;
+        };
+        let rows = &source.data.rows;
         self.selections.iter().any(|s| {
             linked(&self.sets, s.dataset, s.column, key.dataset) == Some(key.column)
                 && self.sets[s.dataset].data.rows[s.row].get(s.column)
@@ -218,24 +254,47 @@ impl Canvas {
             self.sets[i].rows = self.filtered(i);
             self.sets[i].page = 0;
         }
+        if self.program.active {
+            self.program.dirty = true;
+        } else {
+            self.project_cards();
+        }
+    }
+
+    pub(super) fn project_cards(&mut self) {
+        self.generation = Rc::new(());
         self.views = self
             .spec
             .cards
             .iter()
             .enumerate()
             .map(|(index, card)| {
-                let set = &self.sets[card.dataset];
+                if let Some(Some(error)) = self.program.errors.get(index) {
+                    return View {
+                        content: Content::Error(error.clone()),
+                        caption: String::new(),
+                    };
+                }
+                let set = self.projection(card.dataset);
                 let mut view = project(&set.data, card, &set.rows);
                 if self.spec.animate
                     && let Content::Ranking(rank) = &mut view.content
                 {
-                    rank.animate(self.views.get(index), &set.data, card.aggregate);
+                    // Computed rows are rebuilt after every selection. Only
+                    // raw snapshots retain the previous row identities.
+                    let previous = self
+                        .views
+                        .get(index)
+                        .filter(|_| card.dataset < self.sets.len());
+                    rank.animate(previous, &set.data, card.aggregate);
                 }
                 view
             })
             .collect();
         if self.spec.animate {
             self.motion.update(&self.views);
+        } else {
+            self.motion = Default::default();
         }
     }
 }

@@ -18,7 +18,8 @@ use tokio::sync::mpsc;
 // Keep a full board plus four spare receipts available for corrections.
 // Recent reads and retained proposals each hold at most twelve references
 // to bounded snapshots (4 MiB apiece), independently of card count. Clones
-// share the immutable rows by Arc.
+// share the immutable rows by Arc. The staged script can pin one additional
+// board (4 MiB across all its datasets) until the turn finishes or stops.
 pub(super) const RECENT_RESULTS: usize = 12;
 const _: () = assert!(visual::MAX_DATASETS <= RECENT_RESULTS);
 const MAX_REPLY: usize = 128 * 1024;
@@ -53,6 +54,9 @@ pub(super) struct Chat {
     probe: Option<gpui::Task<()>>,
     mcp: bool,
     mcp_session: Option<String>,
+    // A tool can stage code, but only the user's Open dashboard action may
+    // give it rows. Promote the last proposal only on a completed turn.
+    pending_script: Option<(String, Vec<ResultSet>)>,
     attachment: Option<(u64, u64)>,
     session: Option<Live>,
     turns: Vec<Turn>,
@@ -171,7 +175,7 @@ fn completed_receipts(text: &str, batch: &[Event]) -> Option<Vec<String>> {
 }
 
 fn dashboard_instructions(prompt: &mut String) {
-    prompt.push_str("\nFor a dashboard of the attached columns, send one ```dbdelve-dashboard fenced block without result IDs. ");
+    prompt.push_str("\nFor a dashboard of the attached columns, send one ```dbdelve-dashboard fenced block without result IDs. Luau can compute directly from rows(0) after the user opens it. ");
     prompt.push_str(include_str!("../agent/dashboard.md"));
 }
 
@@ -292,6 +296,7 @@ impl Workspace {
                     probe: None,
                     mcp: false,
                     mcp_session: None,
+                    pending_script: None,
                     attachment: None,
                     session: None,
                     turns: vec![],
@@ -470,6 +475,7 @@ Use bar, line, area or scatter. Use distinct exact names or zero-based indexes f
                 .update(cx, |input, cx| input.set_value("", window, cx));
             // Sending unmounts the custom model field, which may still have focus.
             chat.input.focus_handle(cx).focus(window, cx);
+            chat.pending_script = None;
             chat.turns.push(Turn {
                 question,
                 text: String::new(),
@@ -602,6 +608,27 @@ Use bar, line, area or scatter. Use distinct exact names or zero-based indexes f
         Ok(results)
     }
 
+    // JSON is data-only and can proceed to the normal Open Tabs policy.
+    // For Luau the compiler can check syntax without creating a VM or
+    // evaluating a single instruction, even if auto-approval is enabled.
+    pub(super) fn prepare_dashboard_tool(
+        &mut self,
+        profile_id: &str,
+        args: &crate::agent::CallArgs,
+    ) -> Result<Option<String>, String> {
+        let results = self.dashboard_request(profile_id, args)?;
+        let layout = args.layout.as_deref().unwrap_or_default();
+        if layout.trim_start().starts_with('{') {
+            let columns: Vec<_> = results.iter().map(|r| r.data.columns.as_slice()).collect();
+            visual::parse_columns(layout, &columns)?;
+            return Ok(None);
+        }
+        visual::check_script(layout)?;
+        let chat = self.chat.as_mut().ok_or("Chat ended.")?;
+        chat.pending_script = Some((layout.trim().to_string(), results));
+        Ok(Some("Luau syntax checked. The last script in this turn will be offered for review. It has not run. Ask the user to click Open dashboard.".into()))
+    }
+
     pub(super) fn chat_session_matches(&self, args: &crate::agent::CallArgs) -> bool {
         self.chat.as_ref().is_some_and(|c| c.busy)
             && self
@@ -700,6 +727,9 @@ Use bar, line, area or scatter. Use distinct exact names or zero-based indexes f
                     chat.busy = false;
                     if !complete {
                         turn.text.push_str("\nTurn interrupted.");
+                    } else if let Some((source, results)) = chat.pending_script.take() {
+                        turn.dashboard = Some(source);
+                        turn.results = results;
                     } else if chat.mcp && turn.source.is_none() && turn.text.contains(DASHBOARD) {
                         turn.bind_query_dashboard(verified.take());
                     } else if turn.source.is_some() && turn.text.contains(DASHBOARD) {
@@ -742,6 +772,7 @@ Use bar, line, area or scatter. Use distinct exact names or zero-based indexes f
             }
         }
         if !chat.busy {
+            chat.pending_script = None;
             Turn::expire_results(&mut chat.turns);
         }
         // Follow new output unless the reader scrolled up to an earlier reply.
@@ -940,6 +971,7 @@ impl Chat {
         // A grant belongs to the conversation, including its provider.
         self.mcp = false;
         self.mcp_session = None;
+        self.pending_script = None;
         self.scroll = gpui::ScrollHandle::new();
     }
 
@@ -1109,6 +1141,7 @@ impl Chat {
                                     if chat.busy {
                                         chat.session = None;
                                         chat.mcp_session = None;
+                                        chat.pending_script = None;
                                         if let Some(turn) = chat.turns.last_mut() {
                                             turn.results.clear();
                                         }

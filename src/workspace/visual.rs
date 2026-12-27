@@ -5,16 +5,13 @@ use crate::{
     db::Column,
     theme::{Theme, color::contrast_ratio},
 };
-use mlua::{
-    Error, Lua, StdLib, Table, Value, VmState,
-    chunk::{ChunkMode, Compiler},
-};
+use mlua::chunk::Compiler;
+pub(super) mod drawing;
+pub(super) mod script;
+use crate::db;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as Json};
-use std::{
-    cell::Cell,
-    time::{Duration, Instant},
-};
+use std::sync::Arc;
 
 pub(super) use crate::agent::tools::{
     MAX_DASHBOARD_DATASETS as MAX_DATASETS, MAX_DASHBOARD_SOURCE as MAX_SOURCE,
@@ -116,11 +113,26 @@ pub(super) struct Card {
     pub relative: bool,
     #[serde(default)]
     pub wide: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub span: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub height: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stacked: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    #[serde(skip)]
+    pub shapes: Option<Arc<[drawing::Shape]>>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub(super) enum Kind {
+    Text,
+    Section,
+    Draw,
     Kpi,
     Bar,
     Line,
@@ -229,6 +241,38 @@ impl Card {
         if !title_ok(&self.title) {
             return Err("Use a single-line title of 1–100 characters.");
         }
+        // One responsive grid row. Bound the minimum height so a card
+        // cannot force a huge offscreen surface or swallow the scroll area.
+        if self
+            .span
+            .is_some_and(|s| !(1..=12).contains(&s) || self.wide || self.kind == Kind::Section)
+            || self.height.is_some_and(|h| !(96..=800).contains(&h))
+        {
+            return Err("Use span 1–12 instead of wide, or height 96–800. Sections fill a row.");
+        }
+        // Limit simultaneous labels and animations to one board's worth.
+        if self
+            .limit
+            .is_some_and(|n| self.kind != Kind::Ranking || !(1..=36).contains(&n))
+        {
+            return Err("Only rankings take a limit of 1–36 entries.");
+        }
+        if self.stacked && (self.kind != Kind::Bar || self.group.is_none()) {
+            return Err("Stacked bars need a group column.");
+        }
+        if self.group.is_some() && self.kind == Kind::Bar && self.aggregate == Aggregate::None {
+            return Err("Grouped bars need an aggregate.");
+        }
+        // Bound line breaking and shaping of script-produced prose.
+        if self.body.as_ref().is_some_and(|s| {
+            self.kind != Kind::Text
+                || s.trim().is_empty()
+                || s.chars().count() > 2_000
+                || s.chars().any(|c| c.is_control() && c != '\n')
+        }) || (self.kind == Kind::Text && self.body.is_none())
+        {
+            return Err("Supply a body of 1–2,000 characters only on text cards.");
+        }
         if [self.x, self.y, self.group, self.denominator]
             .into_iter()
             .flatten()
@@ -248,9 +292,10 @@ impl Card {
             return Err("Only a ratio uses a denominator column.");
         }
         if self.group.is_some()
-            && (!matches!(self.kind, Kind::Heatmap | Kind::Line) || self.x == self.group)
+            && (!matches!(self.kind, Kind::Heatmap | Kind::Line | Kind::Bar)
+                || self.x == self.group)
         {
-            return Err("A group must differ from x and requires a heatmap or line.");
+            return Err("A group must differ from x and requires a heatmap, bar or line.");
         }
         if self.kind != Kind::Heatmap && self.relative {
             return Err("Only a heatmap supports relative shading.");
@@ -278,12 +323,12 @@ impl Card {
                     Ok(())
                 };
             }
-            Kind::Table => {
+            Kind::Table | Kind::Section | Kind::Text | Kind::Draw => {
                 return if self.x.is_none() && self.y.is_none() && self.aggregate == Aggregate::None
                 {
                     Ok(())
                 } else {
-                    Err("Tables use all columns and no aggregation.")
+                    Err("Omit x, y and aggregation for tables, text and sections.")
                 };
             }
             Kind::Kpi if self.x.is_some() || self.aggregate == Aggregate::None => {
@@ -399,24 +444,123 @@ fn parse_bound(source: &str, widths: &[usize], datasets: &[&[Column]]) -> Result
     if source.is_empty() || source.contains('\0') {
         return Err("Enter a JSON object or Luau code returning a dashboard.".into());
     }
-    let invalid = |e: serde_json::Error| {
-        format!(
-            "Invalid dashboard · {}",
-            e.to_string().chars().take(240).collect::<String>()
-        )
-    };
-    let mut object: Json = if source.starts_with('{') {
+    let object: Json = if source.starts_with('{') {
         serde_json::from_str::<Fields<true>>(source)
-            .map_err(invalid)?
+            .map_err(invalid_layout)?
             .0
     } else {
-        run_luau(source).map_err(|e| {
-            format!(
-                "Luau error · {}",
-                e.to_string().chars().take(240).collect::<String>()
-            )
-        })?
+        // Only tests of the static grammar use this path. Live scripts run
+        // on the board worker after a user opens or applies them.
+        #[cfg(test)]
+        {
+            let inputs = widths
+                .iter()
+                .map(|_| script::Input {
+                    data: Arc::new(db::QueryResult::default()),
+                    rows: vec![],
+                })
+                .collect::<Vec<_>>();
+            let output = script::run(source, &inputs)?;
+            if let Some((_, error)) = output.errors.first() {
+                return Err(error.clone());
+            }
+            output.layout
+        }
+        #[cfg(not(test))]
+        return Err("Open this Luau layout in a dashboard tab.".into());
     };
+    let board = bind(object, widths, datasets, widths.len())?;
+    if board.cards.iter().any(|c| c.kind == Kind::Draw) {
+        return Err("Custom drawings require a Luau script.".into());
+    }
+    Ok(board)
+}
+
+fn invalid_layout(e: serde_json::Error) -> String {
+    format!(
+        "Invalid dashboard · {}",
+        e.to_string().chars().take(240).collect::<String>()
+    )
+}
+
+// A bad local card is replaced in place. Subsequent cards keep their
+// original indexes, and the error is never sent back to the agent.
+pub(super) struct Evaluated {
+    pub spec: Board,
+    pub computed: Vec<Arc<db::QueryResult>>,
+    pub errors: Vec<Option<String>>,
+}
+
+pub(super) fn evaluate(source: &str, inputs: &[script::Input]) -> Result<Evaluated, String> {
+    let script::Output {
+        mut layout,
+        computed,
+        errors,
+    } = script::run(source, inputs)?;
+    let datasets = inputs
+        .iter()
+        .map(|i| i.data.columns.as_slice())
+        .chain(computed.iter().map(|d| d.columns.as_slice()))
+        .collect::<Vec<_>>();
+    let widths = datasets.iter().map(|d| d.len()).collect::<Vec<_>>();
+    let cards = layout
+        .get_mut("cards")
+        .and_then(Json::as_array_mut)
+        .filter(|c| (1..=MAX_CARDS).contains(&c.len()))
+        .ok_or("Include 1–36 cards.")?;
+    let mut failures = vec![None; cards.len()];
+    let mut drawings = vec![None; cards.len()];
+    for (index, message) in errors {
+        if let Some(slot) = failures.get_mut(index) {
+            *slot = Some(message);
+        }
+    }
+    for (index, entry) in cards.iter_mut().enumerate() {
+        if failures[index].is_none() {
+            let result = (|| -> Result<(), String> {
+                let dataset = entry["dataset"].as_u64().unwrap_or_default() as usize;
+                let columns = datasets
+                    .get(dataset)
+                    .ok_or("Choose an available dataset.")?;
+                resolve_columns(entry, &["x", "y", "group", "denominator"], columns)?;
+                if entry["kind"] == "draw" {
+                    drawings[index] =
+                        Some(drawing::parse(entry["shapes"].take(), dataset, inputs)?);
+                    entry.as_object_mut().unwrap().remove("shapes");
+                }
+                let card: Card = serde_json::from_value(entry.clone()).map_err(invalid_layout)?;
+                card.validate(columns.len()).map_err(str::to_string)
+            })();
+            failures[index] = result.err();
+        }
+        if failures[index].is_some() {
+            let title = entry["title"]
+                .as_str()
+                .filter(|s| title_ok(s))
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("Card {}", index + 1));
+            *entry = serde_json::json!({"kind":"table","title":title});
+        }
+    }
+    let mut spec = bind(layout, &widths, &datasets, inputs.len())?;
+    for (card, drawing) in spec.cards.iter_mut().zip(drawings) {
+        if card.kind == Kind::Draw {
+            card.shapes = drawing;
+        }
+    }
+    Ok(Evaluated {
+        spec,
+        computed,
+        errors: failures,
+    })
+}
+
+fn bind(
+    mut object: Json,
+    widths: &[usize],
+    datasets: &[&[Column]],
+    raw: usize,
+) -> Result<Board, String> {
     if let Some(primary) = datasets.first() {
         resolve_columns(&mut object, &["filter", "range"], primary)?;
         for (key, fields) in [
@@ -434,7 +578,7 @@ fn parse_bound(source: &str, widths: &[usize], datasets: &[&[Column]]) -> Result
             }
         }
     }
-    let board: Board = serde_json::from_value(object).map_err(invalid)?;
+    let board: Board = serde_json::from_value(object).map_err(invalid_layout)?;
     if !title_ok(&board.title) {
         return Err("Give the dashboard a single-line title of 1–100 characters.".into());
     }
@@ -449,7 +593,7 @@ fn parse_bound(source: &str, widths: &[usize], datasets: &[&[Column]]) -> Result
         return Err("Choose a range column in this result.".into());
     }
     for (i, filter) in board.filters.iter().enumerate() {
-        let Some(&width) = widths.get(filter.dataset) else {
+        let Some(&width) = widths[..raw].get(filter.dataset) else {
             return Err(format!("Filter {} · Dataset outside this board.", i + 1));
         };
         if (filter.filter.is_none() && filter.range.is_none())
@@ -484,106 +628,20 @@ fn parse_bound(source: &str, widths: &[usize], datasets: &[&[Column]]) -> Result
     Ok(board)
 }
 
-// The returned environment has no fallback to the VM globals. Constructors
-// are Luau closures over static strings, with no Rust object or row access.
-const CONSTRUCTORS: &str = r#"
-local function card(kind)
-    return function(options)
-        options.kind = kind
-        return options
-    end
-end
-return {
-    dashboard = function(options) return options end,
-    kpi = card("kpi"), bar = card("bar"), line = card("line"),
-    scatter = card("scatter"), map = card("map"),
-    area = card("area"), ranking = card("ranking"),
-    heatmap = card("heatmap"), data_table = card("table"),
-}
-"#;
-
-fn run_luau(source: &str) -> mlua::Result<Json> {
-    let lua = Lua::new_with(StdLib::NONE, Default::default())?;
-    // Bound allocations even in a short expression such as repeated string doubling.
-    lua.set_memory_limit(2 * 1024 * 1024)?;
-    lua.sandbox(true)?;
-    let env = lua
-        .load(CONSTRUCTORS)
-        .set_environment(lua.create_table()?)
-        .call::<Table>(())?;
-    env.set_readonly(true);
-    // Luau checks at loop backedges and calls, not on every opcode. Bound
-    // both those checkpoints and elapsed time, including costly expressions.
-    let remaining = Cell::new(10_000u32);
-    let start = Instant::now();
-    lua.set_interrupt(move |_| {
-        if remaining.get() == 0 || start.elapsed() > Duration::from_millis(50) {
-            return Err(Error::runtime("Dashboard execution limit exceeded."));
-        }
-        remaining.set(remaining.get() - 1);
-        Ok(VmState::Continue)
-    });
-    let board = lua
-        .load(source)
-        .set_mode(ChunkMode::Text)
-        .set_name("dashboard")
-        .set_compiler(Compiler::new().set_optimization_level(0))
-        .set_environment(env)
-        .call::<Table>(())?;
-    // Extraction never runs code. Leave room for errors and table handles
-    // even if the program filled the heap before returning.
-    lua.remove_interrupt();
-    lua.set_memory_limit(3 * 1024 * 1024)?;
-    object(board, true)
-}
-
-// Traverse only the three expected levels. A generic recursive conversion
-// would expand aliases or loop on a cyclic table before checking its shape.
-fn object(table: Table, board: bool) -> mlua::Result<Json> {
-    let max_fields = if board { 7 } else { 12 };
-    let mut map = Map::new();
-    for pair in table.pairs::<Value, Value>() {
-        let (key, value) = pair?;
-        let Value::String(name) = key else {
-            return Err(Error::runtime("Expected a named field."));
-        };
-        if name.as_bytes().len() > 32 || map.len() >= max_fields {
-            return Err(Error::runtime("Unexpected field."));
-        }
-        let key = name.to_str()?.to_string();
-        let value = match value {
-            Value::String(s) if s.as_bytes().len() <= MAX_TITLE * 4 => {
-                Json::String(s.to_str()?.to_string())
-            }
-            Value::Integer(i) => Json::from(i),
-            Value::Boolean(b) => Json::from(b),
-            Value::Table(cards) if board && key == "cards" => object_array(cards, MAX_CARDS)?,
-            Value::Table(filters) if board && key == "filters" => {
-                object_array(filters, MAX_DATASETS)?
-            }
-            _ => return Err(Error::runtime(format!("Invalid value for {key}."))),
-        };
-        map.insert(key, value);
+pub(super) fn check_script(source: &str) -> Result<(), String> {
+    if source.trim().is_empty() || source.contains('\0') || source.len() > MAX_SOURCE {
+        return Err("Supply a Luau script of up to 64 KiB without NUL bytes.".into());
     }
-    Ok(Json::Object(map))
-}
-
-fn object_array(cards: Table, limit: usize) -> mlua::Result<Json> {
-    let len = cards.raw_len();
-    if !(1..=limit).contains(&len) {
-        return Err(Error::runtime(format!("Include 1–{limit} entries.")));
-    }
-    let mut array = vec![Json::Null; len];
-    for pair in cards.pairs::<Value, Table>() {
-        let (index, card) = pair?;
-        let Some(i) = index.as_usize().filter(|i| (1..=len).contains(i)) else {
-            return Err(Error::runtime(
-                "Entries must form a consecutive list starting at 1.",
-            ));
-        };
-        array[i - 1] = object(card, false)?;
-    }
-    Ok(Json::Array(array))
+    Compiler::new()
+        .set_optimization_level(0)
+        .compile(source)
+        .map(|_| ())
+        .map_err(|e| {
+            format!(
+                "Luau syntax · {}",
+                e.to_string().chars().take(240).collect::<String>()
+            )
+        })
 }
 
 #[cfg(test)]
@@ -641,6 +699,38 @@ mod tests {
                 .iter()
                 .any(|card| card.aggregate == Aggregate::Ratio && card.denominator == Some(3))
         );
+    }
+
+    #[test]
+    fn responsive_prose_and_stacks_reject_invalid_sizes_and_roles() {
+        let source = r#"{"title":"Details","cards":[
+            {"kind":"section","title":"Group"},
+            {"kind":"text","title":"Notes","body":"Useful","span":4,"height":96},
+            {"kind":"bar","title":"Series","x":0,"group":1,"y":2,"aggregate":"sum","stacked":true,"span":8},
+            {"kind":"ranking","title":"Most","x":0,"y":2,"aggregate":"avg","limit":36}
+        ]}"#;
+        let board = parse(source, 3).unwrap();
+        assert_eq!(
+            board,
+            parse(&serde_json::to_string(&board).unwrap(), 3).unwrap()
+        );
+        for (before, after) in [
+            (r#""span":4"#, r#""span":0"#),
+            (r#""span":4"#, r#""span":13"#),
+            (r#""span":4"#, r#""span":4,"wide":true"#),
+            ("96", "95"),
+            ("96", "801"),
+            ("36", "37"),
+            ("36", "0"),
+            ("bar", "line"),
+            ("sum", "none"),
+            ("text", "table"),
+            ("Useful", "  "),
+            ("section", "draw"),
+        ] {
+            assert!(parse(&source.replace(before, after), 3).is_err(), "{after}");
+        }
+        assert!(parse(&source.replace("Useful", &"x".repeat(2_001)), 3).is_err());
     }
 
     #[test]
@@ -930,7 +1020,6 @@ mod tests {
             "string",
             "table",
             "sql",
-            "rows",
         ];
         for name in forbidden {
             let source = format!("if {name} then return nil end\n{LUA_EXAMPLE}");

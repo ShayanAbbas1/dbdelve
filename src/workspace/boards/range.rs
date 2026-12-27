@@ -221,6 +221,7 @@ impl Studio {
     }
 
     pub(super) fn mount_range(&mut self, cx: &mut Context<Workspace>) {
+        self.schedule_script(cx);
         for range in self
             .canvas
             .iter_mut()
@@ -274,6 +275,7 @@ impl Workspace {
         }
         if changed {
             canvas.recompute();
+            studio.schedule_script(cx);
         }
         studio.feedback = None;
         cx.notify();
@@ -290,6 +292,7 @@ impl Workspace {
             range.mount(cx);
             canvas.remember_filters();
             canvas.recompute();
+            studio.schedule_script(cx);
             studio.feedback = None;
             cx.notify();
         }

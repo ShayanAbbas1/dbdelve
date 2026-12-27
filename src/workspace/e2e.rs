@@ -56641,6 +56641,90 @@ fn a_live_board_opens_saved_rows_and_refreshes_only_after_review(cx: &mut TestAp
     });
 }
 
+fn wait_for_board_script(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) {
+    drive_until(cx, |cx| {
+        workspace.read_with(cx, |w, _| w.board().is_some_and(|b| b.script_ready()))
+    });
+    settle(cx);
+}
+
+#[gpui::test]
+fn sensor_dashboard_example_filters_a_drawing_and_recalculates_on_reopen(cx: &mut TestAppContext) {
+    const DEMO: &str = include_str!("../../dev/sqlite/001-dbdelve-demo.sql");
+    const SOURCE: &str = include_str!("../../docs/examples/sensor-dashboard.luau");
+    const QUERY: &str = "SELECT 1 + (id - 1) / 24 AS cycle, sensor, temperature_c, pressure_kpa,
+        CASE WHEN healthy THEN 0 ELSE 1 END AS fault
+        FROM measurements WHERE id BETWEEN 1 AND 720 ORDER BY id";
+    const ALL: &str = "Sensor health · 6 of 720 unhealthy";
+    store::tests::with_home(|| {
+        let measurements = &DEMO[DEMO.find("CREATE TABLE measurements").unwrap()
+            ..DEMO.find("CREATE TABLE documents").unwrap()];
+        let (workspace, cx) = launch_on_sqlite_holding(cx, measurements);
+        resize_to(&workspace, cx, 1480., false);
+        run_in_front(&workspace, cx, QUERY);
+        let history = history_sql(&workspace, cx);
+        workspace.update_in(cx, |w, window, cx| w.open_board(SOURCE.into(), window, cx));
+        let check = |cx: &mut VisualTestContext, rows: usize, title: &str| {
+            wait_for_board_script(&workspace, cx);
+            workspace.read_with(cx, |w, _| {
+                let board = w.board().unwrap();
+                assert_eq!(board.row_count(), 720);
+                assert_eq!(board.visible_rows(), rows);
+                assert_eq!(board.title(), title);
+            });
+            assert!(cx.debug_bounds("board-drawing-0").is_some());
+            assert_eq!(history_sql(&workspace, cx), history);
+        };
+        check(cx, 720, ALL);
+
+        // Hit the third sensor's status bar at (34–37%, 8–21%).
+        let plot = cx.debug_bounds("board-drawing-0").unwrap();
+        let marker = gpui::point(
+            plot.left() + plot.size.width * 0.355,
+            plot.top() + plot.size.height * 0.145,
+        );
+        assert!(cx.debug_bounds("board").unwrap().contains(&marker));
+        cx.simulate_click(marker, gpui::Modifiers::default());
+        settle(cx);
+        check(cx, 30, "sensor-03 · 1 of 30 unhealthy");
+
+        // Save while filtered. Only the original snapshots and the script
+        // persist. On reopen the series is recomputed from all sensors.
+        click_selector(cx, "board-save");
+        if cx.debug_bounds("board-save-snapshot").is_some() {
+            click_selector(cx, "board-save-snapshot");
+        } else {
+            click_selector(cx, "board-save-confirm");
+        }
+        let saved = workspace.read_with(cx, |w, _| {
+            super::board_data::Library::load(w.profile().unwrap()).unwrap()
+        });
+        let board = &saved.boards[0];
+        assert_eq!(board.name, ALL);
+        assert_eq!(board.source, SOURCE);
+        assert!(board.refresh.is_none() && board.extra.is_empty());
+        let sensor = super::visual::script::Input {
+            data: board.data.clone(),
+            rows: (2..720).step_by(24).collect(),
+        };
+        let result = super::visual::evaluate(SOURCE, &[sensor]).unwrap();
+        assert!(
+            result.errors.iter().all(Option::is_none),
+            "{:?}",
+            result.errors
+        );
+        let trend = &result.computed[0].rows;
+        // The first three temperatures are 18.3, 20.7 and 23.1 °C.
+        assert!((trend[2].get(1).unwrap().parse::<f64>().unwrap() - 20.7).abs() < 1e-9);
+        click_selector(cx, "board-close");
+        click_selector(cx, "dashboard");
+        click_selector(cx, "open-boards");
+        click_selector(cx, "board-load-0");
+        check(cx, 720, ALL);
+        quit(workspace, cx);
+    });
+}
+
 #[gpui::test]
 fn chat_proposes_luau_without_opening_a_board_until_clicked(cx: &mut TestAppContext) {
     use super::acp::{Connection, Event};
@@ -56654,6 +56738,7 @@ fn chat_proposes_luau_without_opening_a_board_until_clicked(cx: &mut TestAppCont
             w.open_agent_visibility(0, cx);
             w.confirm_agent_visibility(cx);
             w.set_agent_policy(PolicyRow::Schema, PolicyLevel::Ask, cx);
+            w.set_agent_policy(PolicyRow::OpenTabs, PolicyLevel::Auto, cx);
         });
         settle(cx);
         run_in_front(&workspace, cx, "select 'January' as month, 42 as revenue");
@@ -56681,15 +56766,20 @@ fn chat_proposes_luau_without_opening_a_board_until_clicked(cx: &mut TestAppCont
         adapter.try_send(Event::Done(true)).unwrap();
         settle(cx);
         assert_eq!(front_dialog(&workspace, cx), None);
+        assert!(cx.debug_bounds("chat-dashboard-source").is_some());
+        assert!(cx.debug_bounds("board").is_none());
         click_selector(cx, "open-chat-dashboard");
+        wait_for_board_script(&workspace, cx);
         assert_eq!(front_dialog(&workspace, cx), None);
-        assert!(cx.debug_bounds("board").is_some());
+        assert!(cx.debug_bounds("board-filter-0").is_some());
         click_selector(cx, "board-edit");
         click_selector(cx, "agent-chat-input");
         cx.simulate_input("Follow up");
         press(cx, "escape");
         assert!(cx.debug_bounds("board-editor").is_some());
         click_selector(cx, "board-apply");
+        wait_for_board_script(&workspace, cx);
+        assert!(cx.debug_bounds("board-card-0").is_some());
         click_selector(cx, "board-close");
         assert_eq!(front_dialog(&workspace, cx), None);
         quit(workspace, cx);
@@ -56715,6 +56805,17 @@ fn approved_mcp_results_filter_and_refresh_together(cx: &mut TestAppContext) {
 #[cfg(unix)]
 #[gpui::test]
 fn dashboard_tools_validate_reuse_and_render_only_in_their_chat(cx: &mut TestAppContext) {
+    exercise_dashboard_tool(cx, false)
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn auto_approval_never_runs_a_dashboard_script_without_a_click(cx: &mut TestAppContext) {
+    exercise_dashboard_tool(cx, true)
+}
+
+#[cfg(unix)]
+fn exercise_dashboard_tool(cx: &mut TestAppContext, auto_scripts: bool) {
     use super::acp::{Connection, Event};
     use crate::agent::{
         policy::{PolicyLevel, PolicyRow},
@@ -56819,7 +56920,7 @@ fn dashboard_tools_validate_reuse_and_render_only_in_their_chat(cx: &mut TestApp
         settle(cx);
         send(cx, "Plot that result");
         assert_eq!(sent.try_recv().unwrap(), "Plot that result");
-        let layout = r#"return dashboard {title="Readings",tone="warning",cards={kpi {title="Total",aggregate="sum",y="amount"}}}"#;
+        let layout = r#"{"title":"Readings","tone":"warning","cards":[{"kind":"kpi","title":"Total","aggregate":"sum","y":"amount"}]}"#;
         let render = |cx: &mut VisualTestContext, key: &str, layout: &str, approve: bool| {
             call(
                 cx,
@@ -56829,6 +56930,62 @@ fn dashboard_tools_validate_reuse_and_render_only_in_their_chat(cx: &mut TestApp
                 approve,
             )
         };
+        if auto_scripts {
+            workspace.update(cx, |w, cx| {
+                w.set_agent_policy(PolicyRow::OpenTabs, PolicyLevel::Auto, cx);
+            });
+            let bad = render(cx, &session, "return dashboard {", false);
+            assert!(
+                bad.starts_with("status: failed") && bad.contains("Luau syntax"),
+                "{bad}"
+            );
+
+            // Execution would exhaust the sandbox budget. The MCP reply
+            // acknowledges a syntax check, then an interrupted turn discards it.
+            let inert = render(cx, &session, "while true do end", false);
+            assert!(
+                inert.contains("syntax checked") && inert.contains("not run"),
+                "{inert}"
+            );
+            assert!(cx.debug_bounds("board").is_none());
+            assert!(cx.debug_bounds("open-chat-dashboard").is_none());
+            adapter.try_send(Event::Done(false)).unwrap();
+            settle(cx);
+            assert!(cx.debug_bounds("open-chat-dashboard").is_none());
+            assert!(cx.debug_bounds("board").is_none());
+            send(cx, "Try again");
+            assert_eq!(sent.try_recv().unwrap(), "Try again");
+
+            let script = r#"return dashboard {
+                title = "Rows " .. #rows(0), filter = "amount",
+                cards = {kpi {title="Total", aggregate="sum", y="amount"}},
+            }"#;
+            let staged = render(cx, &session, script, false);
+            assert!(staged.contains("Open dashboard"), "{staged}");
+            assert!(cx.debug_bounds("open-chat-dashboard").is_none());
+            adapter.try_send(Event::Done(true)).unwrap();
+            settle(cx);
+            assert_eq!(front_dialog(&workspace, cx), None);
+            assert!(cx.debug_bounds("board").is_none());
+            assert!(cx.debug_bounds("chat-dashboard-source").is_some());
+            assert!(cx.debug_bounds("chat-dashboard-sql").is_some());
+            click_selector(cx, "open-chat-dashboard");
+            let title = |cx: &mut VisualTestContext| {
+                wait_for_board_script(&workspace, cx);
+                workspace.read_with(cx, |w, _| w.board().unwrap().title().to_owned())
+            };
+            assert_eq!(title(cx), "Rows 6");
+            click_selector(cx, "board-filter-0");
+            assert_eq!(title(cx), "Rows 1");
+            click_selector(cx, "board-back");
+            assert_eq!(title(cx), "Rows 6");
+            assert!(
+                sent.try_recv().is_err(),
+                "local runs never prompt the agent"
+            );
+            quit(workspace, cx);
+            return;
+        }
         assert!(
             render(cx, "0123456789abcdef0123456789abcdef", layout, false)
                 .contains("active shared connection")
@@ -56949,17 +57106,16 @@ fn exercise_mcp_board(cx: &mut TestAppContext, multi: bool) {
             .unwrap()
             .execute_batch("INSERT INTO birds VALUES (3,'robin')")
             .unwrap();
-        let source = r#"{"title":"Birds","filter":0,"cards":[
-            {"kind":"ranking","title":"By name","x":0,"aggregate":"count"},
-            {"kind":"heatmap","title":"Sightings","x":0,"group":1,"aggregate":"count"}
-        ]}"#;
         let source = if multi {
-            source.replace(
-                r#""x":0,"aggregate":"count""#,
-                r#""dataset":1,"x":1,"y":0,"aggregate":"sum""#,
-            )
+            r#"return dashboard {title="Birds", filter=0, cards={
+                ranking {title="By name",dataset=1,x=1,y=0,aggregate="sum"},
+                heatmap {title="Sightings",x=0,group=1,aggregate="count"}
+            }}"#
         } else {
-            source.to_owned()
+            r#"{"title":"Birds","filter":0,"cards":[
+                {"kind":"ranking","title":"By name","x":0,"aggregate":"count"},
+                {"kind":"heatmap","title":"Sightings","x":0,"group":1,"aggregate":"count"}
+            ]}"#
         };
         adapter
             .try_send(Event::Text(format!(
@@ -56974,10 +57130,14 @@ fn exercise_mcp_board(cx: &mut TestAppContext, multi: bool) {
         if multi {
             assert!(cx.debug_bounds("chat-dashboard-sql-1").is_some());
         }
+        assert!(cx.debug_bounds("board").is_none());
         click_selector(cx, "open-chat-dashboard");
         assert_eq!(front_dialog(&workspace, cx), None);
         assert!(cx.debug_bounds("board").is_some());
         let rows = |cx: &mut VisualTestContext| {
+            if multi {
+                wait_for_board_script(&workspace, cx);
+            }
             workspace.read_with(cx, |w, _| {
                 let board = w.board().unwrap();
                 let n = board.visible_rows();
@@ -57039,6 +57199,7 @@ fn exercise_mcp_board(cx: &mut TestAppContext, multi: bool) {
             assert!(saved.boards[0].extra[0].refresh.is_none());
             click_selector(cx, "board-library");
             click_selector(cx, "board-load-0");
+            wait_for_board_script(&workspace, cx);
             click_selector(cx, "board-filter-1");
             assert_eq!(rows(cx), 1);
         }
@@ -57616,6 +57777,94 @@ pub(super) struct BoardProbe {
     pub(super) frames: Rc<std::cell::Cell<usize>>,
 }
 impl gpui::Global for BoardProbe {}
+
+#[gpui::test]
+fn dashboard_rows_reflow_without_losing_the_range_or_hiding_the_last_card(cx: &mut TestAppContext) {
+    use gpui::{point, px, size};
+    use serde_json::json;
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_resize(size(px(1480.), px(900.)));
+        run_in_front(
+            &workspace,
+            cx,
+            "select 'Jan' as month union all select 'Feb' union all select 'Mar'",
+        );
+        let history = history_sql(&workspace, cx);
+        let probe = BoardProbe::default();
+        cx.update(|_, cx| cx.set_global(probe.clone()));
+        let cards: Vec<_> = (0..36)
+            .map(|i| {
+                let mut card = match i % 7 {
+                    1 => json!({"kind":"table"}),
+                    5 => json!({"kind":"kpi","aggregate":"count"}),
+                    _ => json!({"kind":"bar","x":"month","aggregate":"count"}),
+                };
+                card["title"] = json!(format!("Card {i}"));
+                card["wide"] = json!(i % 6 == 0);
+                card
+            })
+            .collect();
+        let source = json!({"title":"Months","range":"month","cards":cards});
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_board(source.to_string(), window, cx)
+        });
+        settle(cx);
+        let viewport = || probe.list.borrow().clone().unwrap();
+        let first = "board-card-0";
+        let last = "board-card-35";
+        let visible = |cx: &mut VisualTestContext, id: &'static str| {
+            let bounds = viewport().viewport_bounds();
+            cx.debug_bounds(id)
+                .is_some_and(|card| card.intersects(&bounds))
+        };
+        let reach = |cx: &mut VisualTestContext, id: &'static str, dy: f32| {
+            let bounds = viewport().viewport_bounds();
+            for _ in 0..80 {
+                if visible(cx, id) {
+                    return;
+                }
+                cx.simulate_event(gpui::ScrollWheelEvent {
+                    position: point(bounds.left() + px(6.), bounds.center().y),
+                    delta: gpui::ScrollDelta::Pixels(point(px(0.), px(dy))),
+                    modifiers: gpui::Modifiers::default(),
+                    touch_phase: gpui::TouchPhase::Moved,
+                });
+                settle(cx);
+            }
+            panic!("{id} was unreachable at {bounds:?}");
+        };
+        assert!(visible(cx, first));
+        assert!(cx.debug_bounds(last).is_none());
+        click_selector(cx, "board-range-start");
+        click_selector(cx, "board-range-start-1");
+        let rows = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |w, _| w.board().unwrap().visible_rows())
+        };
+        assert_eq!(rows(cx), 2);
+        let wide = viewport().item_count();
+        reach(cx, last, -260.);
+        assert!(cx.debug_bounds(first).is_none());
+        cx.simulate_resize(size(px(820.), px(900.)));
+        settle(cx);
+        assert!(viewport().item_count() > wide);
+        assert_eq!(rows(cx), 2);
+        reach(cx, last, -260.);
+        let card = cx.debug_bounds(last).unwrap();
+        let bounds = viewport().viewport_bounds();
+        assert!(card.left() >= bounds.left() && card.right() <= bounds.right() + px(1.));
+        reach(cx, first, 260.);
+        cx.simulate_resize(size(px(1480.), px(900.)));
+        settle(cx);
+        assert_eq!(viewport().item_count(), wide);
+        assert!(visible(cx, first));
+        assert_eq!(rows(cx), 2);
+        click_selector(cx, "board-range-reset");
+        assert_eq!(rows(cx), 3);
+        assert_eq!(history_sql(&workspace, cx), history);
+        quit(workspace, cx);
+    });
+}
 
 /// cargo test --release --locked --no-default-features --features desktop benchmark_full_board -- --ignored --nocapture --test-threads=1
 /// Timings include GPUI event dispatch, projection, layout and paint in the
