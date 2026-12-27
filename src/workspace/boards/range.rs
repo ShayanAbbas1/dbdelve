@@ -74,7 +74,7 @@ impl OrderedRange {
         self.slider = Some(slider);
     }
 
-    fn endpoint(&self, start: bool, t: Theme, cx: &Context<Workspace>) -> impl IntoElement + use<> {
+    fn endpoint(&self, start: bool, busy: bool, t: Theme, cx: &Context<Workspace>) -> AnyElement {
         let (id, title, selected) = if start {
             ("board-range-start", "Start of range", self.first)
         } else {
@@ -85,7 +85,7 @@ impl OrderedRange {
         let (first, last) = (self.first, self.last);
         let slider = self.slider.clone();
         let workspace = cx.weak_entity();
-        ui::control(id, Tone::Quiet, Control::Compact)
+        let trigger = ui::control(id, Tone::Quiet, Control::Compact)
             .debug_selector(move || id.into())
             .tooltip(format!("{title} · {label}"))
             .accessibility_label(format!("{title}, {label}"))
@@ -97,7 +97,12 @@ impl OrderedRange {
                             .w(px(layout::chrome(self.label_width))),
                     )
                     .child(ui::row_icon(t, icon::CHEVRON_DOWN)),
-            )
+            );
+        // The dropdown handles clicks on a wrapper outside its button.
+        if busy {
+            return trigger.disabled(true).into_any_element();
+        }
+        trigger
             .dropdown_menu(move |mut menu, _, _| {
                 let Some(slider) = &slider else { return menu };
                 menu = menu.scrollable(true);
@@ -126,11 +131,13 @@ impl OrderedRange {
                 }
                 menu
             })
+            .into_any_element()
     }
 
     pub(super) fn render(
         &self,
         data: &db::QueryResult,
+        busy: bool,
         t: Theme,
         cx: &Context<Workspace>,
     ) -> gpui::Div {
@@ -142,7 +149,7 @@ impl OrderedRange {
                     .max_w(px(100.))
                     .font_weight(FontWeight::MEDIUM),
             )
-            .child(self.endpoint(true, t, cx));
+            .child(self.endpoint(true, busy, t, cx));
         if let Some(slider) = &self.slider {
             control = control.child(
                 div()
@@ -153,12 +160,13 @@ impl OrderedRange {
                     .debug_selector(|| "board-range-track".into())
                     .child(
                         Slider::new(slider)
+                            .disabled(busy)
                             .bg(t.accent)
                             .accessibility_label(format!("{name} range")),
                     ),
             );
         }
-        control.child(self.endpoint(false, t, cx)).child(
+        control.child(self.endpoint(false, busy, t, cx)).child(
             icon_button(
                 "board-range-reset",
                 icon::RESET,
@@ -169,7 +177,7 @@ impl OrderedRange {
             .debug_selector(|| "board-range-reset".into())
             .tooltip("Reset this range")
             .accessibility_label("Reset this range")
-            .disabled(!self.active())
+            .disabled(busy || !self.active())
             .on_click(cx.listener(|w, _, _, cx| w.reset_board_range(cx))),
         )
     }
@@ -192,7 +200,11 @@ impl Workspace {
         snap: bool,
         cx: &mut Context<Self>,
     ) {
-        let Some(studio) = self.board.as_mut().filter(|s| s.page == Page::View) else {
+        let Some(studio) = self
+            .board
+            .as_mut()
+            .filter(|s| s.page == Page::View && s.pending.is_none())
+        else {
             return;
         };
         let Some(canvas) = studio.canvas.as_mut() else {
@@ -224,6 +236,8 @@ impl Workspace {
 
     fn reset_board_range(&mut self, cx: &mut Context<Self>) {
         if let Some(studio) = self.board.as_mut()
+            && studio.page == Page::View
+            && studio.pending.is_none()
             && let Some(canvas) = studio.canvas.as_mut()
             && let Some(range) = &mut canvas.range
         {

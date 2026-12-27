@@ -970,7 +970,7 @@ impl Canvas {
             );
         }
         if let Some(range) = &self.range {
-            row = row.child(range.render(data, t, cx));
+            row = row.child(range.render(data, busy, t, cx));
         }
         row = row.child(div().flex_1());
         for (i, set) in self.sets.iter().enumerate() {
@@ -1099,6 +1099,11 @@ impl Canvas {
 impl Studio {
     pub(super) fn refreshing(&self, revision: u64) -> bool {
         self.pending == Some(revision)
+    }
+
+    #[cfg(test)]
+    pub(super) fn hold_refresh(&mut self, revision: u64) {
+        self.pending = Some(revision);
     }
 
     #[cfg(test)]

@@ -55781,13 +55781,38 @@ fn board_range_tracks_labels_and_resets_without_rerunning_sql(cx: &mut TestAppCo
         click_selector(cx, "board-range-start");
         click_selector(cx, "board-range-start-1");
         assert_eq!(rows(cx), 2);
+        click_selector(cx, "board-back");
+        assert_eq!(rows(cx), 3);
+        // Hold the refresh across clicks without racing a real SQLite query.
+        workspace.update(cx, |w, cx| {
+            w.board.as_mut().unwrap().hold_refresh(1);
+            cx.notify();
+        });
+        settle(cx);
+        click_selector(cx, "board-range-start");
+        assert!(cx.debug_bounds("board-range-start-1").is_none());
+        click_selector(cx, "board-range-end");
+        assert!(cx.debug_bounds("board-range-end-2").is_none());
+        click_selector(cx, "board-range-reset");
+        assert_eq!(rows(cx), 3);
+        let click_april = |cx: &mut VisualTestContext| {
+            let track = cx.debug_bounds("board-range-track").unwrap();
+            let mut point = track.center();
+            point.x = track.left() + track.size.width * 0.75;
+            cx.simulate_click(point, gpui::Modifiers::default());
+            settle(cx);
+        };
+        click_april(cx);
+        assert_eq!(rows(cx), 3);
+        workspace.update(cx, |w, cx| {
+            w.board_refreshed(1, Err("Read failed".into()), cx)
+        });
+        settle(cx);
+        click_selector(cx, "board-forward");
+        assert_eq!(rows(cx), 2, "failed refresh preserves the forward path");
         click_selector(cx, "board-range-reset");
         assert_eq!(rows(cx), 5, "reset keeps the selected region");
-        let track = cx.debug_bounds("board-range-track").unwrap();
-        let mut point = track.center();
-        point.x = track.left() + track.size.width * 0.75;
-        cx.simulate_click(point, gpui::Modifiers::default());
-        settle(cx);
+        click_april(cx);
         assert_eq!(rows(cx), 4);
         click_selector(cx, "board-back");
         assert_eq!(rows(cx), 5);
