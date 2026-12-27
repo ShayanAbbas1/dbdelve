@@ -35131,6 +35131,33 @@ fn connections_row_open(
 }
 
 #[gpui::test]
+fn the_initial_connections_tree_restores_idle_rows_without_a_front_profile(
+    cx: &mut TestAppContext,
+) {
+    store::tests::with_home(|| {
+        let directory = store::dbdelve_directory().unwrap();
+        std::fs::create_dir_all(&directory).unwrap();
+        let (a, b) = (connection_row("a"), connection_row("b"));
+        let mut file =
+            String::from("[settings]\ncheck_for_updates = false\nview_mode = 'complex'\n");
+        for (id, row) in [("a", &a), ("b", &b)] {
+            let extra = format!("open_rows = [{row:?}]\nselected_rows = [{row:?}]");
+            file.push_str(&sqlite_profile(id, id, &extra).replace("DB_PATH", "'unused.db'"));
+        }
+        std::fs::write(directory.join("profiles.toml"), file).unwrap();
+
+        let (workspace, cx) = launch(cx);
+        assert_eq!(selected_rows(&workspace, cx).0, [a, b]);
+        for id in ["a", "b"] {
+            assert_eq!(profile_state(&workspace, cx, id), "idle");
+            assert!(connections_row(&workspace, cx, &connection_row(id)).is_some());
+            assert!(!connections_row_open(&workspace, cx, &connection_row(id)));
+        }
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn folds_and_the_selection_in_the_connections_tree_come_back_after_a_relaunch(
     cx: &mut TestAppContext,
 ) {
