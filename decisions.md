@@ -176,3 +176,11 @@ The first pass established the five agent commands and the second pass looked at
 |---|---|---|
 | Show filters, ranking and revenue together in the portrait clip | Each panel comes from the same frame, so the effect on both queries stays visible on a phone. | Scale down the entire window or pan between charts |
 | Allow more time for the chat test client to receive a reply after initialization | GPUI can spend several seconds drawing and arming the approval dialog on a busy machine. The separate progress checks still catch stalls. | Extend every timeout, retry the entire test or skip the real approval click |
+
+# Dashboard menus during refresh
+
+| Decision | Why | Alternatives considered |
+|---|---|---|
+| Keep More and Drill down in place but disable them during refresh | Users can keep reading the current results without opening a list that might change underneath them. | Hide the controls, leave menus open or queue the choice for the next result |
+| Give both controls one shared rule for when a popup can open | The popup has its own click target. Disabling just its button can still expose choices. | Add separate checks to each menu or ignore only the final selection |
+| Keep the last successful results and selection on a failed read | Users can continue exploring the same snapshot and retry later. | Clear the view or require a successful retry before allowing local filtering |

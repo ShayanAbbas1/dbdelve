@@ -1,5 +1,15 @@
 # DBDelve desktop demos
 
+## Dashboard menus during refresh
+
+[Portrait walkthrough](https://raw.githubusercontent.com/ShayanAbbas1/dbdelve/codex/dashboard-demos/menus.mp4) · [Dark](menus-dark.png) · [Tokyo Night Glass](menus-glass.png) · [Luau layout](menus.luau) · [Decisions](decisions.md#dashboard-menus-during-refresh)
+
+In the Dark demo, choose December through **More** and refresh both queries. A temporary lock on the synthetic SQLite database makes the read fail. December stays selected with $52,400 in revenue. **More** is available again and selecting November updates the linked charts to $46,900 in revenue and $55.56 per refunded item.
+
+The desktop recording uses the installed OpenCode ACP adapter, DBDelve MCP and scripted local model responses. The charts use the actual query results.
+
+In Tokyo Night Glass, Codex ACP used the same local model script. [Drill down](menus-glass.png) from Monthly revenue to [June](menus-june.png). Both datasets show three rows, with $30,300 in revenue and $115 per refunded item.
+
 ## Linked chart history
 
 [Watch Back and Forward on a phone](https://raw.githubusercontent.com/ShayanAbbas1/dbdelve/codex/dashboard-demos/linked-history.mp4) · [Europe in October](linked-history.png) · [Luau source](scale.luau)
