@@ -15544,9 +15544,7 @@ fn an_odbc_profile_saves_and_restores_as_it_was(cx: &mut TestAppContext) {
         cx.update(|window, cx| {
             workspace.update(cx, |workspace, cx| {
                 workspace.profiles.clear();
-                for stored in list.profiles {
-                    workspace.restore_profile(stored, window, cx);
-                }
+                workspace.restore_profiles(list.profiles, window, cx);
             });
         });
         assert_eq!(cx.update(|_, cx| external(workspace.read(cx))), restored);
@@ -35936,6 +35934,24 @@ fn the_save_chord_in_the_grid_applies_edits(cx: &mut TestAppContext) {
         });
         cx.simulate_keystrokes("secondary-s");
         assert_eq!(*resolved.borrow(), ["apply"]);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn only_the_first_profile_to_restore_a_file_keeps_it_bound(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let path = user_sql_file("shared.sql", "SELECT 1;");
+        let tab = format!("[[profiles.open_queries]]\nid = 0\npath = {path:?}");
+        let profiles = sqlite_profile("a", "A", &tab) + &sqlite_profile("b", "B", &tab);
+        let (workspace, cx) = launch_connections(cx, "", "", &profiles);
+        workspace.read_with(cx, |workspace, cx| {
+            let first = &workspace.profiles[0].session.queries[0];
+            let later = &workspace.profiles[1].session.queries[0];
+            assert_eq!(first.file.as_ref().unwrap().path, path);
+            assert!(later.file.is_none());
+            assert_eq!(later.editor.read(cx).value().as_str(), "SELECT 1;");
+        });
         quit(workspace, cx);
     });
 }

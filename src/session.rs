@@ -2419,7 +2419,7 @@ impl Session {
     /// it, when anything was unbound.
     pub(crate) fn unbind_duplicates(
         &mut self,
-        mut held: HashSet<PathBuf>,
+        held: &mut HashSet<PathBuf>,
         cx: &App,
     ) -> Option<String> {
         let mut unbound = None;
