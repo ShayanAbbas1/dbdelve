@@ -37,10 +37,11 @@ a region and a range of months to recalculate the whole board.
 - Column numbers start at 0. The optional board field `filter` chooses the
   column for the filter buttons. Set `wide` to `true` on a card to request a
   full row.
-- Set `"animate": true` in JSON or `animate = true` in Luau for short KPI
-  transitions when filtering. Counts and totals settle in about a quarter
-  of a second. Reduced motion skips the transition. The app handles the
-  frames locally without rerunning Luau. Omit `animate` for instant changes.
+- Set `"animate": true` in JSON or `animate = true` in Luau to animate KPI
+  values and ranking bar widths when filtering. They settle in about a
+  quarter of a second. Rankings show the new order and exact values
+  immediately. The app draws each frame locally without rerunning SQL or
+  Luau. Omit `animate` or use reduced motion for instant changes.
 - Set the optional board field `range` to the column for an inclusive
   interval. The control follows the order in which distinct values first
   appear. Use `ORDER BY` in your query for ISO dates, month labels or fiscal

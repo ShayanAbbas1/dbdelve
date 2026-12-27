@@ -180,9 +180,16 @@ impl Canvas {
             .spec
             .cards
             .iter()
-            .map(|card| {
+            .enumerate()
+            .map(|(index, card)| {
                 let set = &self.sets[card.dataset];
-                project(&set.data, card, &set.rows)
+                let mut view = project(&set.data, card, &set.rows);
+                if self.spec.animate
+                    && let Content::Ranking(rank) = &mut view.content
+                {
+                    rank.animate(self.views.get(index), &set.data, card.aggregate);
+                }
+                view
             })
             .collect();
         if self.spec.animate {

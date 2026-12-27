@@ -55565,6 +55565,59 @@ fn a_wide_board_table_pages_through_every_column(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn ranking_widths_interpolate_only_while_the_same_categories_hold_rank(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.update(|_, cx| cx.set_reduce_motion(false));
+        run_in_front(
+            &workspace,
+            cx,
+            "SELECT 'Jan' AS month, 'West' AS region, 10 AS sales
+             UNION ALL SELECT 'Jan','East',2 UNION ALL SELECT 'Feb','West',2
+             UNION ALL SELECT 'Feb','East',6",
+        );
+        let history = history_sql(&workspace, cx);
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_board(
+                r#"return dashboard { title="Sales", filter=0, animate=true, cards={
+                    ranking { title="Regions", x=1, y=2, aggregate="sum" }
+                } }"#
+                    .into(),
+                window,
+                cx,
+            )
+        });
+        settle(cx);
+        let width =
+            |cx: &mut VisualTestContext| cx.debug_bounds("board-rank-fill-0-1").unwrap().size.width;
+        let advance = |cx: &mut VisualTestContext| {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(125));
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            width(cx)
+        };
+        // East moves from 8/12 to 2/10 of the leading bar.
+        let initial = width(cx);
+        click_selector(cx, "board-filter-0");
+        let midway = advance(cx);
+        let january = advance(cx);
+        assert!(initial > midway && midway > january);
+        // February puts West in second place. Never reuse East's width.
+        click_selector(cx, "board-filter-1");
+        let february = width(cx);
+        assert!(february > january && february < initial);
+        assert_eq!(advance(cx), february);
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        click_selector(cx, "board-clear");
+        assert_eq!(width(cx), initial);
+        click_selector(cx, "board-filter-0");
+        assert_eq!(width(cx), january);
+        assert_eq!(history_sql(&workspace, cx), history);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn board_range_tracks_labels_and_resets_without_rerunning_sql(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite_holding(

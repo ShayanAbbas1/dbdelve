@@ -3,8 +3,10 @@
 
 use super::*;
 use crate::theme::color::{Srgb, contrast_ratio};
-use gpui::relative;
+use gpui::{RenderOnce, relative};
+use gpui_base::{Transition, transition};
 use gpui_component::tooltip::Tooltip;
+use std::time::Duration;
 
 const RANKS: usize = 6;
 const COLUMNS: usize = 12;
@@ -13,7 +15,9 @@ const ROWS: usize = 8;
 pub(super) struct Ranking {
     entries: Vec<(Category, f64, String)>,
     zero: f32,
+    peak: f64,
     span: f64,
+    motion: Option<u64>,
 }
 
 impl Ranking {
@@ -27,7 +31,7 @@ impl Ranking {
             .into_iter()
             .zip(totals)
             .filter_map(|(group, total)| {
-                let value = total.result(card.aggregate)?;
+                let value = total.result(card.aggregate).filter(|v| v.is_finite())?;
                 Some((group, value))
             })
             .collect();
@@ -40,16 +44,65 @@ impl Ranking {
         }
         let lo = entries.last().map_or(0., |e| e.1.min(0.));
         let hi = entries.first().map_or(0., |e| e.1.max(0.));
-        let span = if hi == lo { 1. } else { hi - lo };
+        // Normalize before subtraction. Two finite endpoints can have
+        // an infinite difference, collapsing both halves of a signed bar.
+        let peak = hi.max(-lo);
+        let peak = if peak == 0. { 1. } else { peak };
+        let span = (hi / peak - lo / peak).max(1.);
         let entries = entries
             .into_iter()
             .map(|(group, value)| (group, value, card.format.display(value)))
             .collect();
         Self {
             entries,
-            zero: (-lo / span) as f32,
+            zero: (-lo / peak / span) as f32,
+            peak,
             span,
+            motion: None,
         }
+    }
+
+    fn width(&self, value: f64) -> f32 {
+        (value.abs() / self.peak / self.span) as f32
+    }
+
+    pub(super) fn animate(
+        &mut self,
+        previous: Option<&View>,
+        data: &db::QueryResult,
+        aggregate: Aggregate,
+    ) {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let same_rank = |(a, av, _): &(Category, f64, String),
+                         (b, bv, _): &(Category, f64, String)| {
+            let (a, b) = (a.key, b.key);
+            // A group can have a different first row after filtering. Compare
+            // its original cell, never the shortened and disambiguated label.
+            av.partial_cmp(&0.) == bv.partial_cmp(&0.)
+                && a.dataset == b.dataset
+                && a.column == b.column
+                && (a.row == b.row
+                    || (aggregate != Aggregate::None
+                        && data.rows[a.row].get(a.column) == data.rows[b.row].get(b.column)))
+        };
+        let previous = previous.and_then(|view| match &view.content {
+            Content::Ranking(old)
+                if self.zero == old.zero
+                    && self.entries.len() == old.entries.len()
+                    && self
+                        .entries
+                        .iter()
+                        .zip(&old.entries)
+                        .all(|(a, b)| same_rank(a, b)) =>
+            {
+                old.motion
+            }
+            _ => None,
+        });
+        // Reserve one key per displayed position together. A new key snaps
+        // the entire ranking when even one position changes meaning.
+        self.motion =
+            Some(previous.unwrap_or_else(|| NEXT.fetch_add(RANKS as u64, Ordering::Relaxed)));
     }
 
     pub(super) fn render(
@@ -70,13 +123,11 @@ impl Ranking {
             .gap(px(3.));
         for (i, (group, value, label)) in self.entries.iter().enumerate() {
             let key = group.key;
-            let width = (value.abs() / self.span) as f32;
-            let (left, tint) = if *value < 0. {
-                ((self.zero - width).max(0.), t.danger)
-            } else {
-                (self.zero, color)
-            };
-            let tip = format!("{}  ·  {label}  ·  Filter board", group.label);
+            let negative = *value < 0.;
+            let tip = format!(
+                "{}  ·  {label}  ·  Scaled to visible values and zero  ·  Filter board",
+                group.label
+            );
             let track = div()
                 .relative()
                 .flex_1()
@@ -84,16 +135,14 @@ impl Ranking {
                 .h(px(13.))
                 .rounded(px(3.))
                 .bg(t.text.alpha(0.07))
-                .when(width > 0., |d| {
-                    d.child(
-                        div()
-                            .absolute()
-                            .left(relative(left))
-                            .w(relative(width))
-                            .h_full()
-                            .rounded(px(3.))
-                            .bg(tint),
-                    )
+                .child(Fill {
+                    card: id,
+                    position: i,
+                    key: self.motion.map(|base| base + i as u64),
+                    width: self.width(*value),
+                    zero: self.zero,
+                    negative,
+                    tint: if negative { t.danger } else { color },
                 })
                 .when(self.zero > 0. && self.zero < 1., |d| {
                     d.child(
@@ -138,6 +187,61 @@ impl Ranking {
     }
 }
 
+const DURATION: Duration = Duration::from_millis(250);
+
+#[derive(IntoElement)]
+struct Fill {
+    card: usize,
+    position: usize,
+    key: Option<u64>,
+    width: f32,
+    zero: f32,
+    negative: bool,
+    tint: Srgb,
+}
+
+impl Fill {
+    fn sample(&self, window: &mut Window, cx: &mut App) -> f32 {
+        let width = match self.key {
+            Some(key) => transition(
+                gpui::ElementId::from(("board-rank-fill", key)),
+                self.width,
+                Transition::new(DURATION),
+                window,
+                cx,
+            ),
+            None => self.width,
+        };
+        width.clamp(
+            0.,
+            if self.negative {
+                self.zero
+            } else {
+                1. - self.zero
+            },
+        )
+    }
+}
+
+impl RenderOnce for Fill {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let width = self.sample(window, cx);
+        let left = if self.negative {
+            self.zero - width
+        } else {
+            self.zero
+        };
+        div()
+            .debug_selector(move || format!("board-rank-fill-{}-{}", self.card, self.position))
+            .absolute()
+            .left(relative(left))
+            .w(relative(width))
+            .h_full()
+            .rounded(px(3.))
+            .bg(self.tint)
+    }
+}
+
 pub(super) struct Heatmap {
     x: Vec<Category>,
     groups: Vec<Category>,
@@ -176,7 +280,7 @@ pub(super) fn heatmap(data: &db::QueryResult, card: &Card, rows: &[usize]) -> Vi
             if total.count == 0 {
                 return None;
             }
-            let value = total.result(card.aggregate)?;
+            let value = total.result(card.aggregate).filter(|v| v.is_finite())?;
             peak = peak.max(value.abs());
             Some((value, card.format.display(value)))
         })
@@ -367,6 +471,125 @@ mod tests {
         assert_eq!(ranking.entries.len(), RANKS);
         assert_eq!(ranking.entries[0].0.key.row, 49);
         assert_eq!(ranking.entries[0].2, "4,900%");
+    }
+
+    #[test]
+    fn ranking_widths_normalize_before_subtracting_extreme_values() {
+        let canvas = sample(&[]);
+        let card = &canvas.spec.cards[1];
+        for magnitude in [f64::MAX, f64::MIN_POSITIVE, 0.] {
+            let data = db::result(&["category"], &[&[Some("A")], &[Some("B")]]);
+            let groups = categories(&data, &[0, 1], 0, 0, true).0;
+            let totals = [magnitude, -magnitude].map(|value| Measure { value, count: 1 });
+            let rank = Ranking::new(groups, totals.into(), card, &mut String::new());
+            let expected = if magnitude == 0. { 0. } else { 0.5 };
+            assert_eq!(rank.zero, expected);
+            assert_eq!(rank.width(magnitude), expected);
+            assert_eq!(rank.width(-magnitude), expected);
+            assert!(rank.motion.is_none());
+        }
+    }
+
+    #[test]
+    fn only_an_unchanged_ranking_identity_order_baseline_and_sign_can_tween() {
+        let data = db::result(
+            &["group"],
+            &[
+                &[Some("A")],
+                &[None],
+                &[Some("A")],
+                &[Some("NULL")],
+                &[Some("C")],
+            ],
+        );
+        let canvas = sample(&[]);
+        let card = &canvas.spec.cards[1];
+        let ranking = |rows: &[usize], values: &[f64]| {
+            let groups = categories(&data, rows, 0, 0, false).0;
+            let totals = values
+                .iter()
+                .map(|&value| Measure { value, count: 1 })
+                .collect();
+            Ranking::new(groups, totals, card, &mut String::new())
+        };
+        let mut first = ranking(&[0, 1, 4], &[4., 2., -4.]);
+        first.animate(None, &data, Aggregate::Sum);
+        let key = first.motion.unwrap();
+        let old = View {
+            content: Content::Ranking(first),
+            caption: String::new(),
+        };
+        let key_for = |mut rank: Ranking, aggregate| {
+            rank.animate(Some(&old), &data, aggregate);
+            rank.motion.unwrap()
+        };
+        assert_eq!(
+            key_for(ranking(&[2, 1, 4], &[8., 2., -8.]), Aggregate::Sum),
+            key
+        );
+        assert_ne!(
+            key_for(ranking(&[2, 1, 4], &[8., 2., -8.]), Aggregate::None),
+            key
+        );
+        for rank in [
+            ranking(&[0, 3, 4], &[4., 2., -4.]),
+            ranking(&[0, 1, 4], &[2., 4., -4.]),
+            ranking(&[0, 4], &[4., -4.]),
+            ranking(&[0, 1, 4], &[8., 2., -4.]),
+            ranking(&[0, 1, 4], &[4., -2., -4.]),
+            ranking(&[0, 1, 4], &[4., 0., -4.]),
+        ] {
+            assert_ne!(key_for(rank, Aggregate::Sum), key);
+        }
+    }
+
+    #[gpui::test]
+    fn ranking_motion_retargets_and_respects_reduced_motion(cx: &mut gpui::TestAppContext) {
+        use std::{cell::Cell, rc::Rc};
+        struct Probe {
+            target: Rc<Cell<f32>>,
+            width: Rc<Cell<f32>>,
+        }
+        impl gpui::Render for Probe {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let fill = Fill {
+                    key: Some(42),
+                    card: 0,
+                    position: 0,
+                    width: self.target.get(),
+                    zero: 0.5,
+                    negative: true,
+                    tint: Theme::dark().danger,
+                };
+                self.width.set(fill.sample(window, cx));
+                gpui::Empty
+            }
+        }
+        cx.update(|cx| cx.set_reduce_motion(false));
+        let target = Rc::new(Cell::new(0.1));
+        let width = Rc::new(Cell::new(0.));
+        let probe = Probe {
+            target: target.clone(),
+            width: width.clone(),
+        };
+        let window = cx.open_window(gpui::size(px(300.), px(100.)), move |_, _| probe);
+        cx.run_until_parked();
+        let render = |cx: &mut gpui::TestAppContext, value| {
+            target.set(value);
+            window.update(cx, |_, window, _| window.refresh()).unwrap();
+            cx.run_until_parked();
+            width.get()
+        };
+        assert_eq!(render(cx, 0.5), 0.1);
+        cx.executor().advance_clock(DURATION / 2);
+        let mid = render(cx, 0.5);
+        assert!(mid > 0.1 && mid < 0.5);
+        assert_eq!(render(cx, 0.2), mid);
+        cx.executor().advance_clock(DURATION);
+        assert_eq!(render(cx, 0.2), 0.2);
+        cx.update(|cx| cx.set_reduce_motion(true));
+        assert_eq!(render(cx, 0.4), 0.4);
+        assert_eq!(render(cx, 0.9), 0.5);
     }
 
     #[test]

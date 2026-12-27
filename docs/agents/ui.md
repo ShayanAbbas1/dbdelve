@@ -495,15 +495,18 @@ DBDelve has no shared throttled clock for repeating animations.
   an arriving tile notifies it.
 - **The row panel's "copied" check** fades in once over 150ms. It does not
   repeat, so it is not the redraw hazard in `AGENTS.md`.
-- **Dashboard KPIs** (`workspace/boards/motion.rs`) change instantly by
-  default. A board can opt in with `"animate": true` in JSON or
-  `animate = true` in Luau. When a filter changes a numeric KPI,
-  `gpui_base::transition_with_status` interpolates the displayed value
-  for up to 250 ms. Each card keeps its key across redraws, so a drag
-  retargets from the visible value. The first value, a missing value and
-  the first value after a gap appear immediately. Counts stay integral.
-  At rest or with `reduce_motion`, the card shows the exact formatted
-  result. The transition never repeats or runs SQL or Luau per frame.
+- **Dashboard KPIs and rankings** (`workspace/boards/motion.rs` and
+  `rich.rs`) change instantly by default. With `"animate": true` in JSON
+  or `animate = true` in Luau, changing a filter can start a GPUI
+  transition of up to 250 ms. A drag retargets from the visible value.
+  Numeric KPIs keep their key across redraws and counts stay integral.
+  Ranking bars interpolate widths only when the same categories keep
+  their positions, signs and baseline. Compare original cell values for
+  groups and source rows for ungrouped data. Changes to order, labels,
+  tooltips and click targets take effect immediately. First values
+  and values after gaps also appear immediately. With `reduce_motion`,
+  all changes are immediate. No transition repeats or runs SQL or Luau
+  per frame.
 - **The welcome surface's entrance** (`workspace/welcome.rs`), approved for
   that screen alone. The mark, the title, the card and the engine tiles fade
   and rise a few pixels into place (opacity and a relative `top`, never
