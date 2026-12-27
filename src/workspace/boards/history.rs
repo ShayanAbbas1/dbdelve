@@ -4,6 +4,7 @@
 use super::*;
 use std::collections::VecDeque;
 
+// Bound per-tab undo memory even after a long series of slider changes.
 const STEPS: usize = 32;
 
 #[derive(PartialEq)]

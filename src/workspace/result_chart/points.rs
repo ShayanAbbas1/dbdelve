@@ -19,6 +19,7 @@ use gpui_component::plot::{
     tooltip::{Dot, Tooltip},
 };
 
+// Keep the legend readable with a distinct thematic color per series.
 pub(in crate::workspace) const SERIES: usize = 6;
 
 #[derive(Clone, Copy, Debug, PartialEq)]

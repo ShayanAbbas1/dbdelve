@@ -16,9 +16,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(super) const MAX_SOURCE: usize = 16 * 1024;
-pub(super) const MAX_DATASETS: usize = 3;
-const MAX_CARDS: usize = 12;
+pub(super) use crate::agent::tools::{
+    MAX_DASHBOARD_DATASETS as MAX_DATASETS, MAX_DASHBOARD_SOURCE as MAX_SOURCE,
+};
+// Each card adds a separate projection on every filter change. Exercise the
+// ceiling with benchmark_full_board, including cards beyond the viewport.
+const MAX_CARDS: usize = 36;
+// Keep labels usable in the tab strip, card headings and saved-board list.
 const MAX_TITLE: usize = 100;
 
 pub(super) const LUA_EXAMPLE: &str = r#"return dashboard {
@@ -389,7 +393,7 @@ fn parse_bound(source: &str, widths: &[usize], datasets: &[&[Column]]) -> Result
         return Err(format!("A dashboard needs 1–{MAX_DATASETS} datasets."));
     }
     if source.len() > MAX_SOURCE {
-        return Err("Use a dashboard source of at most 16 KiB.".into());
+        return Err("Use a dashboard source of at most 64 KiB.".into());
     }
     let source = source.trim();
     if source.is_empty() || source.contains('\0') {
@@ -500,6 +504,7 @@ return {
 
 fn run_luau(source: &str) -> mlua::Result<Json> {
     let lua = Lua::new_with(StdLib::NONE, Default::default())?;
+    // Bound allocations even in a short expression such as repeated string doubling.
     lua.set_memory_limit(2 * 1024 * 1024)?;
     lua.sandbox(true)?;
     let env = lua
@@ -666,7 +671,13 @@ mod tests {
         assert!(!json.contains(r#""dataset":0"#));
         assert_eq!(parse_multi(&json, &widths).unwrap(), board);
         assert!(parse(&json, 3).is_err());
-        for wrong in [&[][..], &[1, 2], &[1, 2, 3, 4], &[1, 1, 3], &[1, 2, 2]] {
+        for wrong in [
+            &[][..],
+            &[1, 2],
+            &[4; MAX_DATASETS + 1],
+            &[1, 1, 3],
+            &[1, 2, 2],
+        ] {
             assert!(parse_multi(source, wrong).is_err());
         }
         for bad in [
@@ -930,11 +941,38 @@ mod tests {
     }
 
     #[test]
+    fn full_size_layouts_allow_long_titles_and_named_columns() {
+        let names = ["period", "region", "sales", "returns"].map(|s| format!("{s:0<72}"));
+        let data = crate::db::result(&names.iter().map(String::as_str).collect::<Vec<_>>(), &[]);
+        let columns = [data.columns.as_slice(); 8];
+        let cards: Vec<_> = (0..36).map(|i| serde_json::json!({
+            "kind":"heatmap", "title":format!("Region {i:0<90}"), "dataset":i % 8,
+            "x":names[0], "group":names[1], "y":names[2], "denominator":names[3],
+            "aggregate":"ratio", "format":"percent", "relative":true, "wide":true, "tone":"positive"
+        })).collect();
+        let mut layout = serde_json::json!({"title":"Sales", "cards": cards});
+        let source = serde_json::to_string_pretty(&layout).unwrap();
+        assert!(source.len() > 16 * 1024 && source.len() <= MAX_SOURCE);
+        assert_eq!(parse_columns(&source, &columns).unwrap().cards.len(), 36);
+        let mut overflow = layout["cards"][0].clone();
+        overflow["title"] = "Extra".into();
+        layout["cards"].as_array_mut().unwrap().push(overflow);
+        assert!(
+            parse_columns(&layout.to_string(), &columns)
+                .unwrap_err()
+                .contains("36 cards")
+        );
+        let lua = "local cards={} for i=1,36 do cards[i]=data_table{title='Sample',dataset=(i-1)%8} end return dashboard{title='Full',cards=cards}";
+        assert_eq!(parse_columns(lua, &columns).unwrap().cards.len(), 36);
+        assert!(parse_columns(lua, &columns[..7]).is_err());
+    }
+
+    #[test]
     fn source_heap_execution_and_output_are_bounded() {
         assert!(
             parse(&" ".repeat(MAX_SOURCE + 1), 1)
                 .unwrap_err()
-                .contains("16 KiB")
+                .contains("64 KiB")
         );
         assert!(
             parse("while true do end", 1)
@@ -943,7 +981,7 @@ mod tests {
         );
         let memory = parse("local s='abc' for i=1,30 do s=s..s end return s", 1).unwrap_err();
         assert!(memory.to_lowercase().contains("memory"), "{memory}");
-        let overflow = "local a={} for i=1,13 do a[i]=data_table{title='More'} end return dashboard{title='Many',cards=a}";
+        let overflow = "local a={} for i=1,37 do a[i]=data_table{title='More'} end return dashboard{title='Many',cards=a}";
         assert!(parse(overflow, 1).is_err());
     }
 }

@@ -443,11 +443,13 @@ mod tests {
         );
         args["layout"] = json!("{}");
         assert!(check_tool("render_dashboard", &args).is_ok());
-        args["result_ids"] = json!(["a", "b", "c", "d"]);
+        args["result_ids"] = json!(["a", "b", "c", "d", "e", "f", "g", "h"]);
+        assert!(check_tool("render_dashboard", &args).is_ok());
+        args["result_ids"].as_array_mut().unwrap().push(json!("i"));
         assert!(
             check_tool("render_dashboard", &args)
                 .unwrap_err()
-                .contains("1 to 3")
+                .contains("1 to 8")
         );
     }
 

@@ -67,6 +67,27 @@ enum Kind {
 /// the app, and ten answers stay inside what an agent reads at once.
 pub(crate) const MOST_NAMES: usize = 10;
 
+// Shared with the workspace parser. The source limit applies to UTF-8 before
+// the layout is quoted inside a tool call.
+pub(crate) const MAX_DASHBOARD_DATASETS: usize = 8;
+pub(crate) const MAX_DASHBOARD_SOURCE: usize = 64 * 1024;
+
+/// Extra room only for the layout itself, leaving the usual limit in force
+/// for every other field. JSON can expand a control byte to six bytes.
+pub(crate) fn dashboard_payload(layout: Option<&str>) -> usize {
+    layout
+        .filter(|s| s.len() <= MAX_DASHBOARD_SOURCE)
+        .map_or(0, |s| {
+            s.bytes()
+                .map(|byte| match byte {
+                    b'"' | b'\\' | b'\t' | b'\r' | b'\n' | 8 | 12 => 2,
+                    0..=31 => 6,
+                    _ => 1,
+                })
+                .sum()
+        })
+}
+
 impl Tool {
     pub(crate) const CHAT: [Tool; 2] = [Tool::GetTheme, Tool::RenderDashboard];
 
@@ -164,7 +185,7 @@ impl Tool {
                 "Returns DBDelve’s active theme, appearance, saved light and dark selections and available semantic tones. Dashboards follow theme changes automatically."
             }
             Tool::RenderDashboard => concat!(
-                "Validate and open a dashboard tab using the last 12 eligible execute_sql results in this chat on the active shared connection. Use preview=true to see five rows while retaining up to 100 locally. Correct validation errors with the same IDs. ",
+                "Validate and open a dashboard tab using 1–8 datasets from the last 12 eligible execute_sql reads in this chat on the active shared connection. Keep all datasets within 512 columns and 4 MiB combined. Use preview=true on execute_sql for five sample rows while retaining up to 100 locally. Correct validation errors with the same IDs. ",
                 include_str!("dashboard.md")
             ),
             Tool::ListConnections => {
@@ -230,14 +251,14 @@ impl Tool {
                 (
                     "result_ids",
                     true,
-                    Kind::Names(3),
-                    "One to three distinct result IDs in dataset order.",
+                    Kind::Names(MAX_DASHBOARD_DATASETS),
+                    "One to eight distinct result IDs in dataset order, indexed from zero.",
                 ),
                 (
                     "layout",
                     true,
                     Kind::String,
-                    "JSON or Luau dashboard source up to 16 KiB, without fences.",
+                    "JSON or Luau dashboard source up to 64 KiB, without fences.",
                 ),
             ],
             Tool::ListDatabases | Tool::ListSchemas | Tool::ListTabs => &[CONNECTION],
@@ -443,7 +464,9 @@ impl Tool {
                     Kind::String => "a string",
                     Kind::Boolean => "a boolean",
                     Kind::View => "one of data, structure or diagram",
-                    Kind::Names(3) => "a list of 1 to 3 result IDs",
+                    Kind::Names(_) if self == Tool::RenderDashboard => {
+                        "a list of 1 to 8 result IDs"
+                    }
                     Kind::Names(_) => "a list of 1 to 10 names",
                 };
                 return Err(format!("`{}`'s `{name}` must be {wanted}.", self.name()));
@@ -453,6 +476,13 @@ impl Tool {
             if *needed && !arguments.contains_key(*name) {
                 return Err(format!("`{}` needs `{name}`.", self.name()));
             }
+        }
+        if self == Tool::RenderDashboard
+            && arguments["layout"]
+                .as_str()
+                .is_some_and(|s| s.len() > MAX_DASHBOARD_SOURCE)
+        {
+            return Err("Use a dashboard source of at most 64 KiB.".into());
         }
         if self == Tool::DescribeTable
             && arguments.contains_key("table") == arguments.contains_key("tables")
@@ -487,6 +517,30 @@ mod tests {
         for word in ["approve", "DBDelve window", "open_query_tab", "LIMIT"] {
             assert!(text.contains(word), "{word}: {text}");
         }
+    }
+
+    #[test]
+    fn dashboard_arguments_allow_eight_datasets_and_measure_source_in_bytes() {
+        let tool = Tool::RenderDashboard;
+        let schema = tool.input_schema();
+        assert_eq!(schema["properties"]["result_ids"]["maxItems"], 8);
+        assert!(tool.description().contains("1–36"));
+        let layout = "é".repeat(MAX_DASHBOARD_SOURCE / 2);
+        let ids = (0..8).map(|i| format!("{i:032x}")).collect::<Vec<_>>();
+        let mut args = object(json!({"connection":"Orders","layout":layout,"result_ids":ids}));
+        tool.check(&args).unwrap();
+        args.insert("layout".into(), json!(format!("{layout}x")));
+        assert!(tool.check(&args).unwrap_err().contains("64 KiB"));
+        args.insert("layout".into(), json!("{}"));
+        for invalid in [json!([]), json!(vec!["x"; 9]), json!(["x", 42])] {
+            args.insert("result_ids".into(), invalid);
+            assert!(tool.check(&args).unwrap_err().contains("1 to 8"));
+        }
+        let mixed = (0_u8..=127).map(char::from).collect::<String>() + "🎉";
+        assert_eq!(
+            dashboard_payload(Some(&mixed)),
+            serde_json::to_string(&mixed).unwrap().len() - 2
+        );
     }
 
     #[test]

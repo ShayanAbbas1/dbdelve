@@ -252,7 +252,7 @@ fn serve(stream: UnixStream, shared: &Shared, inbound: &UnboundedSender<Inbound>
         stream: &stream,
         until: Instant::now() + shared.first_frame_timeout,
     });
-    let Ok(Some(line)) = wire::read_frame(&mut reading, wire::FRAME_LIMIT) else {
+    let Ok(Some(line)) = wire::read_frame(&mut reading) else {
         return;
     };
     drop(reading);

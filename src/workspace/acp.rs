@@ -5,6 +5,7 @@ mod claude;
 pub(super) mod codex;
 pub(super) mod discovery;
 
+use crate::agent::tools::{Tool, dashboard_payload};
 use serde_json::{Value, json};
 use std::{
     env,
@@ -458,6 +459,19 @@ fn session_params(cwd: &std::path::Path, mcp: Option<&str>) -> Reply<Value> {
 #[derive(Default)]
 struct AnnouncedTools(std::collections::HashMap<String, Option<String>>);
 
+const REVIEW_LIMIT: usize = 16 * 1024;
+
+// Limit the envelope as before. Only an identified DBDelve dashboard may
+// use extra space for its escaped layout. External ACP still asks every time.
+fn review_limit(tool: &Value, mcp: bool) -> usize {
+    let raw = &tool["rawInput"];
+    if mcp && raw["server"] == "dbdelve" && raw["tool"] == Tool::RenderDashboard.name() {
+        REVIEW_LIMIT + dashboard_payload(raw["arguments"]["layout"].as_str())
+    } else {
+        REVIEW_LIMIT
+    }
+}
+
 fn tool_details(tool: &Value, mcp: bool) -> Option<String> {
     let title = tool["title"].as_str()?.trim();
     if title.is_empty() {
@@ -502,7 +516,11 @@ impl AnnouncedTools {
             && update["kind"] == "execute"
             && update["status"] == "in_progress"
         {
-            tool_details(update, true).filter(|s| s.len() <= 16 * 1024)
+            tool_details(update, true).filter(|s| {
+                s.len() <= review_limit(update, true)
+                    && s.len() + self.0.values().flatten().map(String::len).sum::<usize>()
+                        <= 128 * REVIEW_LIMIT
+            })
         } else {
             None
         };
@@ -768,7 +786,6 @@ impl<'a, W: AsyncWrite + Unpin, R: AsyncBufRead + Unpin> Peer<'a, W, R> {
     // This grant covers forwarding once to DBDelve. Every call still passes
     // through the window's current visibility, policy, SQL gate and audit.
     async fn forward_dbdelve(&self, name: &str, args: &Value) -> Reply<bool> {
-        use crate::agent::tools::Tool;
         let Some(tool) = Tool::from_name(name) else {
             return Ok(false);
         };
@@ -776,12 +793,10 @@ impl<'a, W: AsyncWrite + Unpin, R: AsyncBufRead + Unpin> Peer<'a, W, R> {
             return Ok(false);
         }
         let details = format!("{name}\n{args}");
-        // A valid 16 KiB layout grows when escaped inside the tool arguments.
-        // Keep room for those escapes and the receipt list up to the wire cap.
         let limit = if tool == Tool::RenderDashboard {
-            64 * 1024
+            REVIEW_LIMIT + dashboard_payload(args["layout"].as_str())
         } else {
-            16 * 1024
+            REVIEW_LIMIT
         };
         if details.len() > limit {
             return Ok(false);
@@ -829,10 +844,12 @@ impl<'a, W: AsyncWrite + Unpin, R: AsyncBufRead + Unpin> Peer<'a, W, R> {
         let tool = &params["toolCall"];
         let mcp = params["_meta"]["is_mcp_tool_approval"] == true
             || tool["_meta"]["is_mcp_tool_call"] == true;
+        // Sparse calls were size-checked at announcement with the full arguments.
+        let checked = announced.is_some();
         let Some(details) = announced.or_else(|| tool_details(tool, mcp)) else {
             return Ok(None);
         };
-        if details.len() > 16 * 1024
+        if (!checked && details.len() > review_limit(tool, mcp))
             || scope.is_empty()
             || scope.len() > 180
             || scope.contains(char::is_control)
@@ -866,8 +883,15 @@ mod tests {
     async fn escaped_layouts_fit_the_native_review_and_still_require_a_decision() {
         let (events, mut updates) = mpsc::channel(1);
         let peer = Peer::new(Adapter::default(), Vec::new(), tokio::io::empty(), &events);
-        let args = json!({"layout": "\"".repeat(16 * 1024)});
+        let args = json!({"layout": "\"".repeat(64 * 1024)});
         assert!(!peer.forward_dbdelve("execute_sql", &args).await.unwrap());
+        let too_long = json!({"layout": "x".repeat(64 * 1024 + 1)});
+        assert!(
+            !peer
+                .forward_dbdelve("render_dashboard", &too_long)
+                .await
+                .unwrap()
+        );
         let review = async {
             let Some(Event::DbDelve(request)) = updates.recv().await else {
                 panic!("missing DBDelve review");
@@ -1164,6 +1188,44 @@ mod tests {
             .write_all(format!("{message}\n").as_bytes())
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn large_dashboard_approvals_are_scoped_and_still_manual_on_external_acp() {
+        let (events, mut updates) = mpsc::channel(1);
+        let peer = Peer::new(Adapter::default(), Vec::new(), tokio::io::empty(), &events);
+        let mut call = json!({
+            "sessionUpdate":"tool_call","toolCallId":"one","kind":"execute",
+            "title":"Open a dashboard","status":"in_progress",
+            "rawInput":{"server":"dbdelve","tool":"render_dashboard",
+                "arguments":{"layout":"\"".repeat(64 * 1024)}},
+            "_meta":{"is_mcp_tool_call":true}
+        });
+        let params = json!({
+            "toolCall":{"toolCallId":"one","kind":"execute","status":"pending"},
+            "_meta":{"is_mcp_tool_approval":true},
+            "options":[{"optionId":"once","kind":"allow_once","name":"Allow"}]
+        });
+        let mut tools = AnnouncedTools::default();
+        tools.observe(&call);
+        let approval = peer.permission(&params, tools.take(&params));
+        let review = async {
+            let Some(Event::Permission(request)) = updates.recv().await else {
+                panic!("expected a manual ACP permission");
+            };
+            assert!(request.details.len() > 128 * 1024);
+            request.answer.send(false).unwrap();
+        };
+        let (selected, ()) = timeout(Duration::from_secs(2), async {
+            tokio::join!(approval, review)
+        })
+        .await
+        .unwrap();
+        assert_eq!(selected.unwrap(), None);
+        call["rawInput"]["server"] = json!("other");
+        let mut tools = AnnouncedTools::default();
+        tools.observe(&call);
+        assert!(tools.take(&params).is_none());
     }
 
     #[tokio::test]

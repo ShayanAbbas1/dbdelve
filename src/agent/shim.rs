@@ -326,18 +326,18 @@ impl ServerHandler for Shim {
         // frame past its limit and the agent would be told the app had closed.
         let mut hellos = Vec::with_capacity(calls.len());
         for (table, args) in calls {
+            let limit = wire::call_limit(tool, &args);
             let hello = wire::encode(&wire::Hello::Call {
                 v: wire::PROTOCOL_VERSION,
                 tool,
                 connection: connection.clone(),
                 args,
             });
-            if hello.len() as u64 > wire::FRAME_LIMIT {
+            if hello.len() as u64 > limit {
                 return Err(ErrorData::invalid_params(
                     format!(
-                        "The call is {} bytes once encoded; DBDelve reads a call of at most {}.",
-                        hello.len(),
-                        wire::FRAME_LIMIT
+                        "The encoded call is {} bytes. DBDelve accepts up to {limit} bytes for this call.",
+                        hello.len()
                     ),
                     None,
                 ));
@@ -1349,6 +1349,31 @@ mod tests {
                     .unwrap()
                     .contains("DBDelve chat")
             );
+        });
+    }
+
+    #[test]
+    fn a_full_escaped_dashboard_reaches_the_window_and_oversized_source_does_not() {
+        let app = App::answering(executed("opened"));
+        block_on(async {
+            let mut shim = Shim::new(Ok(app.path.clone()));
+            shim.chat_session = Some("a".repeat(32));
+            let mut client = Client::serve(shim);
+            client.initialize().await;
+            let ids = (0..8).map(|i| format!("{i:032x}")).collect::<Vec<_>>();
+            let size = crate::agent::tools::MAX_DASHBOARD_SOURCE;
+            let mut args =
+                json!({"connection":"Orders","result_ids":ids,"layout":"\u{1}".repeat(size)});
+            let response = client.call("render_dashboard", args.clone()).await;
+            assert_eq!(
+                response["result"]["content"][0]["text"],
+                "status: executed\nopened"
+            );
+            args["layout"] = json!("x".repeat(size + 1));
+            let oversized = client.call("render_dashboard", args).await;
+            assert_eq!(oversized["error"]["code"], -32602);
+            let heard = app.collect(Duration::from_millis(100), |_| false).await;
+            assert_eq!(called(&heard), 1, "{heard:?}");
         });
     }
 

@@ -9,6 +9,8 @@ use ring::rand::{SecureRandom, SystemRandom};
 pub(super) struct ResultSet {
     pub(super) id: String,
     pub(super) data: Arc<db::QueryResult>,
+    // Measured once on the query worker including JSON escaping and headers.
+    serialized_bytes: usize,
     pub(super) sql: String,
     pub(super) profile_id: String,
     pub(super) database: Option<String>,
@@ -18,6 +20,23 @@ pub(super) struct ResultSet {
 }
 
 impl ResultSet {
+    #[cfg(test)]
+    pub(super) fn for_test(id: usize, value: &str) -> Self {
+        let result = db::result(&["name"], &[&[Some(value)]]);
+        let (data, serialized_bytes) = board_data::bounded_with_size(&result).unwrap();
+        Self {
+            id: format!("{id:032x}"),
+            data,
+            serialized_bytes,
+            sql: "SELECT name FROM birds".into(),
+            profile_id: "birds".into(),
+            database: None,
+            schema: None,
+            target: String::new(),
+            configured_schema: None,
+        }
+    }
+
     // Called on the query worker, only for a read the gate classified Run.
     pub(super) fn capture(
         profile_id: &str,
@@ -45,7 +64,7 @@ impl ResultSet {
         if result.rows.len() > agent_read::AGENT_ROWS {
             return Err("row limit exceeded".into());
         }
-        let data = board_data::bounded(result)?;
+        let (data, serialized_bytes) = board_data::bounded_with_size(result)?;
         let mut nonce = [0_u8; 16];
         SystemRandom::new()
             .fill(&mut nonce)
@@ -54,6 +73,7 @@ impl ResultSet {
         Ok(Self {
             id: hex::encode(nonce),
             data,
+            serialized_bytes,
             sql: sql.to_owned(),
             profile_id: profile_id.to_owned(),
             target: config.snapshot_key(),
@@ -61,6 +81,14 @@ impl ResultSet {
             database,
             schema,
         })
+    }
+
+    pub(super) fn check_combined(results: &[Self]) -> Result<(), String> {
+        board_data::check_combined(
+            results
+                .iter()
+                .map(|r| (r.data.rows.len(), r.data.columns.len(), r.serialized_bytes)),
+        )
     }
 
     pub(super) fn receipt(&self) -> String {

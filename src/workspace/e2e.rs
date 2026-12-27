@@ -57603,3 +57603,236 @@ fn themed_dashboard_charts_filter_and_switch_appearance_without_sql(cx: &mut Tes
         quit(workspace, cx);
     });
 }
+
+// GPUI strips debug selectors in release builds. Capture the real button
+// bounds and scroll handle only while the timing test is running.
+#[derive(Clone, Default)]
+pub(super) struct BoardProbe {
+    pub(super) eager: bool,
+    pub(super) list: Rc<RefCell<Option<gpui::ListState>>>,
+    pub(super) built: Rc<std::cell::Cell<usize>>,
+    pub(super) scroll: gpui::ScrollHandle,
+    pub(super) filter: Rc<std::cell::Cell<gpui::Bounds<gpui::Pixels>>>,
+    pub(super) frames: Rc<std::cell::Cell<usize>>,
+}
+impl gpui::Global for BoardProbe {}
+
+/// cargo test --release --locked --no-default-features --features desktop benchmark_full_board -- --ignored --nocapture --test-threads=1
+/// Timings include GPUI event dispatch, projection, layout and paint in the
+/// normal workspace. The headless platform does not present to a GPU.
+#[gpui::test]
+#[ignore = "measures release dashboard scrolling and linked filters at the combined row limit"]
+fn benchmark_full_board(cx: &mut TestAppContext) {
+    use super::board_data::{self, Board, Dataset};
+    use gpui::{Modifiers, MouseButton, ScrollDelta, ScrollWheelEvent, TouchPhase, point, px};
+    use serde_json::json;
+    use std::time::Instant;
+
+    fn dataset(id: usize) -> Dataset {
+        let mut result = crate::db::result(&["segment", "day", "site", "value"], &[]);
+        // Each half contains a complete 12 by 8 grid, so filtering never
+        // turns the heatmaps into a cheaper sparse layout.
+        for i in 0..250 {
+            result.rows.push(
+                crate::db::Row::new([
+                    Some(format!("Zone {}", i % 2)),
+                    Some((i / 2 % 12).to_string()),
+                    Some(format!("S{}", i / 24 % 8)),
+                    Some((((i * 17 + id * 29) % 251) as i32 - 125).to_string()),
+                ])
+                .unwrap(),
+            );
+        }
+        Dataset {
+            data: board_data::bounded(&result).unwrap(),
+            refresh: None,
+        }
+    }
+
+    fn report(kind: &str, action: &str, mut samples: Vec<f64>) {
+        samples.sort_unstable_by(f64::total_cmp);
+        let n = samples.len();
+        let median = (samples[(n - 1) / 2] + samples[n / 2]) / 2.;
+        let p95 = samples[(n * 95).div_ceil(100) - 1];
+        let slow = samples.iter().filter(|&&t| t > 1000. / 60.).count();
+        println!(
+            "{kind} {action} n={n} median={median:.2}ms p95={p95:.2}ms max={:.2}ms over_16.67ms={slow}",
+            samples[n - 1]
+        );
+    }
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_resize(gpui::size(px(1440.), px(960.)));
+        settle(cx);
+        let data: Vec<_> = (0..8).map(dataset).collect();
+        assert_eq!(
+            data.iter().map(|d| d.data.rows.len()).sum::<usize>(),
+            board_data::LIMIT
+        );
+        let heatmap =
+            json!({"kind":"heatmap","x":"day","group":"site","y":"value","aggregate":"avg"});
+        let mixed = [
+            json!({"kind":"kpi","y":"value","aggregate":"avg"}),
+            json!({"kind":"bar","x":"day","y":"value","aggregate":"sum"}),
+            json!({"kind":"line","x":"day","group":"site","y":"value","aggregate":"avg"}),
+            json!({"kind":"scatter","x":"day","y":"value"}),
+            json!({"kind":"area","x":"day","y":"value","aggregate":"sum"}),
+            json!({"kind":"ranking","x":"site","y":"value","aggregate":"avg"}),
+            json!({"kind":"table"}),
+            json!({"kind":"line","x":"day","y":"value","aggregate":"max"}),
+            heatmap.clone(),
+        ];
+        for kind in ["mixed", "heatmaps"] {
+            let cards: Vec<_> = (0..36)
+                .map(|i| {
+                    let mut card = if kind == "mixed" {
+                        mixed[i % mixed.len()].clone()
+                    } else {
+                        heatmap.clone()
+                    };
+                    card["title"] = json!(format!("Reading {i}"));
+                    card["dataset"] = json!(i % data.len());
+                    card
+                })
+                .collect();
+            let board = Board {
+                name: kind.into(),
+                source: json!({"title":kind,"filter":"segment","cards":cards}).to_string(),
+                data: data[0].data.clone(),
+                refresh: None,
+                extra: data[1..].to_vec(),
+            };
+            for eager in [true, false] {
+                let label = format!("{kind} {}", if eager { "eager" } else { "virtual" });
+                let probe = BoardProbe {
+                    eager,
+                    ..Default::default()
+                };
+                cx.update(|_, cx| cx.set_global(probe.clone()));
+                workspace.update_in(cx, |w, window, cx| {
+                    w.open_benchmark_board(board.clone(), window, cx)
+                });
+                settle(cx);
+                let list = probe.list.borrow().clone();
+                assert_eq!(list.is_none(), eager);
+                let scroll = &probe.scroll;
+                let viewport = list
+                    .as_ref()
+                    .map_or_else(|| scroll.bounds(), gpui::ListState::viewport_bounds);
+                let top = || {
+                    list.as_ref()
+                        .map_or_else(
+                            || scroll.offset(),
+                            gpui::ListState::scroll_px_offset_for_scrollbar,
+                        )
+                        .y
+                };
+                let wheel = |cx: &mut VisualTestContext, delta: f32| {
+                    // The left padding stays inside the grid but outside nested
+                    // horizontal table and heatmap scroll targets.
+                    let position = point(viewport.left() + px(6.), viewport.center().y);
+                    let start = Instant::now();
+                    cx.simulate_event(ScrollWheelEvent {
+                        position,
+                        delta: ScrollDelta::Pixels(point(px(0.), px(delta))),
+                        modifiers: Modifiers::default(),
+                        touch_phase: TouchPhase::Moved,
+                    });
+                    settle(cx);
+                    start.elapsed().as_secs_f64() * 1000.
+                };
+                let click = |cx: &mut VisualTestContext, expected: usize| {
+                    let at = probe.filter.get().center();
+                    cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::default());
+                    settle(cx);
+                    // Start at release, excluding the initial pressed-state frame.
+                    let start = Instant::now();
+                    cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::default());
+                    settle(cx);
+                    let elapsed = start.elapsed().as_secs_f64() * 1000.;
+                    workspace.read_with(cx, |w, _| {
+                        let board = w.board().unwrap();
+                        for id in 0..8 {
+                            assert_eq!(board.visible_in(id), expected);
+                        }
+                    });
+                    elapsed
+                };
+                // Visit all rows once to resolve the full content height. Both
+                // paths then traverse that same extent in 48 ticks each way.
+                for _ in 0..36 {
+                    let before = top();
+                    wheel(cx, -10_000.);
+                    if top() == before {
+                        break;
+                    }
+                }
+                wheel(cx, 100_000.);
+                let distance = f32::from(
+                    list.as_ref()
+                        .map_or_else(
+                            || scroll.max_offset(),
+                            gpui::ListState::max_offset_for_scrollbar,
+                        )
+                        .y,
+                );
+                assert!(
+                    viewport.size.height > px(0.)
+                        && distance > 2. * f32::from(viewport.size.height)
+                );
+                println!(
+                    "{label} 36 cards, 8 datasets, 2000 rows, viewport {:?}, scroll travel {distance:.0}px",
+                    viewport.size
+                );
+                let step = distance / 48.;
+                for _ in 0..3 {
+                    wheel(cx, -step);
+                    wheel(cx, step);
+                    click(cx, 125);
+                    click(cx, 250);
+                }
+                let mut ticks = Vec::new();
+                let mut mounted = 0;
+                let mut filter = Vec::new();
+                let mut clear = Vec::new();
+                for direction in [-1., 1.] {
+                    for _ in 0..48 {
+                        let before = top();
+                        let count = probe.built.get();
+                        let frames = probe.frames.get();
+                        let elapsed = wheel(cx, direction * step);
+                        assert_ne!(
+                            top(),
+                            before,
+                            "a wheel tick must actually move the viewport"
+                        );
+                        assert!(
+                            probe.frames.get() > frames,
+                            "a wheel tick must render the grid"
+                        );
+                        mounted += probe.built.get() - count;
+                        ticks.push(elapsed);
+                    }
+                    let target = if direction < 0. { -distance } else { 0. };
+                    assert!((f32::from(top()) - target).abs() < 2.);
+                    for _ in 0..12 {
+                        filter.push(click(cx, 125));
+                        clear.push(click(cx, 250));
+                    }
+                }
+                println!(
+                    "{label} mean cards built per wheel tick {:.2}",
+                    mounted as f64 / ticks.len() as f64
+                );
+                report(&label, "scroll", ticks);
+                report(&label, "filter", filter);
+                report(&label, "clear", clear);
+                cx.simulate_keystrokes("secondary-w");
+                settle(cx);
+                assert!(workspace.read_with(cx, |w, _| w.board().is_none()));
+            }
+        }
+        quit(workspace, cx);
+    });
+}

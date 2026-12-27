@@ -11,8 +11,11 @@ use serde::{Deserialize, Serialize};
 
 pub(super) mod points;
 
+// Keep the row sample and point count bounded for pinned chart snapshots.
 pub(super) const LIMIT: usize = 256;
+// Pinned charts share one sidebar and are loaded together.
 const MAX_CARDS: usize = 24;
+// Group on exact values, avoiding large keys in every bucket of a snapshot.
 const MAX_KEY_BYTES: usize = 4096;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -230,6 +233,7 @@ pub(super) struct Snapshot {
 }
 
 pub(super) fn short(text: &str) -> String {
+    // Short labels keep axes and table cells readable. Selections use raw values.
     let mut label = text.chars().take(20).collect::<String>();
     if label.len() < text.len() {
         label.push('…');

@@ -1,12 +1,15 @@
 //! The frames a call is made of: newline-delimited JSON, one object per line,
-//! at most [`FRAME_LIMIT`] bytes, or [`REPLY_LIMIT`] for the answer. A
+//! at most [`call_limit`] bytes, or [`REPLY_LIMIT`] for the answer. A
 //! connection opens with one [`Hello`] and is answered with one `Reply` line.
 
 use std::io::{self, BufRead, Read};
 
 use serde::{Deserialize, Serialize};
 
-use super::{CallArgs, tools::Tool};
+use super::{
+    CallArgs,
+    tools::{MAX_DASHBOARD_SOURCE, Tool, dashboard_payload},
+};
 
 /// The version the first frame must carry. A frame from another one is
 /// refused rather than read as if it meant what this build's frames mean.
@@ -17,10 +20,16 @@ pub(super) const PROTOCOL_VERSION: u32 = 6;
 // cap is what stops a connection from making the app buffer without end.
 pub(super) const FRAME_LIMIT: u64 = 64 * 1024;
 
+pub(super) fn call_limit(tool: Tool, args: &CallArgs) -> u64 {
+    match tool {
+        Tool::RenderDashboard => FRAME_LIMIT + dashboard_payload(args.layout.as_deref()) as u64,
+        _ => FRAME_LIMIT,
+    }
+}
+
 // ponytail: an answer is the app's text under `RESULT_BUDGET`, and JSON writes
 // each `"` and `\` as two bytes, so the worst case is twice the text plus the
-// frame's own keys; the assert below is what keeps the two numbers honest. A
-// request keeps `FRAME_LIMIT`: only the answer carries rows.
+// frame's own keys; the assert below is what keeps the two numbers honest.
 pub(super) const REPLY_LIMIT: u64 = 256 * 1024;
 
 const _: () = assert!(2 * super::result::RESULT_BUDGET as u64 + 4096 <= REPLY_LIMIT);
@@ -54,13 +63,28 @@ pub(super) fn encode<T: Serialize>(frame: &T) -> String {
 }
 
 /// The next frame, without its newline. `None` is a reader with nothing left;
-/// a line longer than `limit`, one cut short by the end of the stream, or one
+/// an oversized line, one cut short by the end of the stream, or one
 /// that is not UTF-8 is an error.
-pub(super) fn read_frame(reader: &mut impl BufRead, limit: u64) -> io::Result<Option<String>> {
+pub(super) fn read_frame(reader: &mut impl BufRead) -> io::Result<Option<String>> {
     let mut line = Vec::new();
-    let read = reader.by_ref().take(limit).read_until(b'\n', &mut line)?;
+    let mut limit = FRAME_LIMIT;
+    let mut read = reader.by_ref().take(limit).read_until(b'\n', &mut line)?;
     if read == 0 {
         return Ok(None);
+    }
+    // Only the shim's canonical dashboard header can extend a first frame.
+    // Bound the initial read even for a client that never sends a newline.
+    // decode_hello checks the actual layout allowance after JSON decoding.
+    if read as u64 == limit && !line.ends_with(b"\n") {
+        let header = format!(
+            r#"{{"kind":"call","v":{PROTOCOL_VERSION},"tool":"{}","#,
+            Tool::RenderDashboard.name()
+        );
+        if line.starts_with(header.as_bytes()) {
+            let extra = 6 * MAX_DASHBOARD_SOURCE as u64;
+            limit += extra;
+            read += reader.by_ref().take(extra).read_until(b'\n', &mut line)?;
+        }
     }
     if line.last() != Some(&b'\n') {
         let reason = if read as u64 >= limit {
@@ -99,6 +123,11 @@ pub(super) fn decode_hello(line: &str) -> Result<Hello, String> {
             "The first frame speaks version {v}; this build speaks version {PROTOCOL_VERSION}."
         ));
     }
+    if let Hello::Call { tool, args, .. } = &hello
+        && line.len() as u64 >= call_limit(*tool, args)
+    {
+        return Err("The tool call exceeds the frame size limit.".into());
+    }
     Ok(hello)
 }
 
@@ -124,7 +153,7 @@ mod tests {
         assert!(line.ends_with('\n'));
         assert_eq!(line.matches('\n').count(), 1);
         let mut reader = Cursor::new(line.into_bytes());
-        let frame = read_frame(&mut reader, FRAME_LIMIT)
+        let frame = read_frame(&mut reader)
             .expect("the frame reads")
             .expect("there is a frame");
         assert_eq!(decode_hello(&frame), Ok(hello));
@@ -206,10 +235,35 @@ mod tests {
         );
 
         let mut long = Cursor::new(vec![b'a'; FRAME_LIMIT as usize + 10]);
-        let error = read_frame(&mut long, FRAME_LIMIT).expect_err("a frame with no end is refused");
+        let error = read_frame(&mut long).expect_err("a frame with no end is refused");
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         let mut empty = Cursor::new(Vec::new());
-        assert!(matches!(read_frame(&mut empty, FRAME_LIMIT), Ok(None)));
+        assert!(matches!(read_frame(&mut empty), Ok(None)));
+    }
+
+    #[test]
+    fn an_escaped_dashboard_extends_only_the_layout_budget() {
+        let body = "\u{1}".repeat(MAX_DASHBOARD_SOURCE);
+        let frame = |tool, connection| Hello::Call {
+            v: PROTOCOL_VERSION,
+            tool,
+            connection: Some(connection),
+            args: CallArgs {
+                layout: Some(body.clone()),
+                ..Default::default()
+            },
+        };
+        let dashboard = frame(Tool::RenderDashboard, "Orders".into());
+        let encoded = encode(&dashboard);
+        let line = read_frame(&mut Cursor::new(encoded.as_bytes()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(decode_hello(&line), Ok(dashboard));
+        let oversized = frame(Tool::RenderDashboard, "x".repeat(FRAME_LIMIT as usize));
+        assert!(decode_hello(encode(&oversized).trim_end()).is_err());
+        let mut other = Cursor::new(encode(&frame(Tool::ExecuteSql, "Orders".into())));
+        assert!(read_frame(&mut other).is_err());
+        assert_eq!(other.position(), FRAME_LIMIT);
     }
 
     #[test]

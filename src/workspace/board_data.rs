@@ -8,11 +8,17 @@ use crate::result_grid::ResultScope;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+// Combined across datasets to bound repeated filter scans and card projections.
 pub(super) const LIMIT: usize = 2_000;
+// Limit the number of saved snapshots loaded and checked for one connection.
 pub(super) const MAX_BOARDS: usize = 24;
+// A refresh must preserve and display each complete, reviewable statement.
 const MAX_SQL_BYTES: usize = 128 * 1024;
+// A few large cells may exhaust memory even in a tiny result.
 const MAX_DATA: usize = 4 * 1024 * 1024;
+// A library is read and atomically replaced as a unit, including its sources.
 const MAX_LIBRARY: usize = 16 * 1024 * 1024;
+// Very wide rows multiply schema lookups, widget counts and edit metadata.
 const MAX_COLUMNS: usize = 512;
 const INVALID: &str = "The saved boards could not be read. The file was left unchanged.";
 const LARGE: &str = "Select fewer columns or rows. A board holds up to 2,000 rows, 512 columns and 4 MiB across all results.";
@@ -85,17 +91,33 @@ struct Budget {
 
 impl Budget {
     fn include(&mut self, data: &db::QueryResult) -> Result<(), String> {
-        self.rows += data.rows.len();
-        self.columns += data.columns.len();
-        if self.rows > LIMIT || self.columns > MAX_COLUMNS {
+        if data.rows.len() > LIMIT - self.rows || data.columns.len() > MAX_COLUMNS - self.columns {
             return Err(LARGE.into());
         }
-        self.bytes += dataset::size(data)?;
-        if self.bytes > MAX_DATA {
+        self.charge(data.rows.len(), data.columns.len(), dataset::size(data)?)
+    }
+
+    fn charge(&mut self, rows: usize, columns: usize, bytes: usize) -> Result<(), String> {
+        if rows > LIMIT - self.rows
+            || columns > MAX_COLUMNS - self.columns
+            || bytes > MAX_DATA - self.bytes
+        {
             return Err(LARGE.into());
         }
+        self.rows += rows;
+        self.columns += columns;
+        self.bytes += bytes;
         Ok(())
     }
+}
+
+// Preflight a chat proposal on the UI thread using sizes already measured
+// by the read workers. No serialization or second copy of the rows here.
+pub(super) fn check_combined(
+    mut sizes: impl Iterator<Item = (usize, usize, usize)>,
+) -> Result<(), String> {
+    let mut budget = Budget::default();
+    sizes.try_for_each(|(rows, columns, bytes)| budget.charge(rows, columns, bytes))
 }
 
 // Persist labels, type tags, visible data and coverage only. In particular,
@@ -136,9 +158,25 @@ mod dataset {
         if data.columns.is_empty() || data.rows.iter().any(|row| row.len() != data.columns.len()) {
             return Err(LARGE.into());
         }
-        Ok(serde_json::to_vec(&sample(data))
-            .map_err(|_| INVALID)?
-            .len())
+        // Count the bytes that would actually be persisted, including
+        // escaping, without allocating a second potentially multi-MiB copy.
+        struct Counter(usize);
+        impl std::io::Write for Counter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if buf.len() > MAX_DATA - self.0 {
+                    return Err(std::io::Error::other(LARGE));
+                }
+                self.0 += buf.len();
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut count = Counter(0);
+        serde_json::to_writer(&mut count, &sample(data)).map_err(|_| LARGE)?;
+        Ok(count.0)
     }
 
     pub(super) fn deserialize<'de, D: Deserializer<'de>>(
@@ -169,7 +207,15 @@ mod dataset {
 }
 
 pub(super) fn bounded(result: &db::QueryResult) -> Result<Arc<db::QueryResult>, String> {
-    sample_into(result, &mut Budget::default())
+    bounded_with_size(result).map(|(data, _)| data)
+}
+
+pub(super) fn bounded_with_size(
+    result: &db::QueryResult,
+) -> Result<(Arc<db::QueryResult>, usize), String> {
+    let mut budget = Budget::default();
+    let data = sample_into(result, &mut budget)?;
+    Ok((data, budget.bytes))
 }
 
 fn sample_into(
@@ -875,6 +921,50 @@ mod tests {
                     .eq(saved.datasets())
             );
         });
+    }
+
+    #[test]
+    fn a_wide_chat_result_counts_byte_offsets_as_well_as_cell_text() {
+        // Maximize the number of offsets with the widest legal chat result.
+        // 78 bytes per cell leaves room for the JSON quotes and separators.
+        let mut sample = db::result(&["x"; MAX_COLUMNS], &[]);
+        let value = "x".repeat(78);
+        let row = db::Row::new(std::iter::repeat_n(Some(&value), MAX_COLUMNS)).unwrap();
+        sample.rows = vec![row; agent_read::AGENT_ROWS];
+        let (result, serialized) = bounded_with_size(&sample).unwrap();
+        let rows = result
+            .rows
+            .iter()
+            .map(|r| size_of::<db::Row>() + r.text_len() + r.len() * size_of::<u32>())
+            .sum::<usize>();
+        let recent = rows * chat::RECENT_RESULTS;
+        println!(
+            "{serialized} bytes serialized, {rows} bytes of packed rows, {recent} bytes for twelve sets"
+        );
+        assert!(serialized > MAX_DATA * 98 / 100);
+        assert!(rows > serialized); // the serialized limit is not a heap limit
+        let copies = vec![result.clone(); visual::MAX_DATASETS];
+        assert!(copies.iter().all(|copy| Arc::ptr_eq(copy, &result)));
+    }
+
+    #[test]
+    fn chat_preflight_matches_saved_board_costs() {
+        let (data, bytes) = bounded_with_size(&db::result(&["price"], &[&[Some("1")]])).unwrap();
+        assert_eq!(bytes, dataset::size(&data).unwrap());
+        // The JSON escapes alone can exhaust the budget.
+        let escaped = "\n".repeat(MAX_DATA / 2);
+        assert_eq!(
+            dataset::size(&db::result(&["n"], &[&[Some(&escaped)]])).unwrap_err(),
+            LARGE
+        );
+        let raised = [(LIMIT / 8, MAX_COLUMNS / 8, MAX_DATA / 8); 8];
+        assert_eq!(check_combined(raised.into_iter()), Ok(()));
+        for excess in [(1, 0, 0), (0, 1, 0), (0, 0, 1)] {
+            assert_eq!(
+                check_combined(raised.into_iter().chain([excess])).unwrap_err(),
+                LARGE
+            );
+        }
     }
 
     #[test]

@@ -50,7 +50,7 @@ a region and a range of months to recalculate the whole board.
 
 ## Layout rules
 
-- Use one title and a list of 1–12 cards. Board and card titles must have
+- Use one title and a list of 1–36 cards. Board and card titles must have
   1–100 characters, with no surrounding whitespace or control characters.
 - Use an exact, unique column name such as `"y":"revenue"` in JSON or
   `y="revenue"` in Luau. Indexes start at 0 and work for duplicate names.
@@ -109,9 +109,9 @@ a region and a range of months to recalculate the whole board.
   `number` uses grouped digits. Use `usd`, `eur` or `gbp` for currency symbols,
   `compact` for values like 1.25M, or `percent` to display 0.42 as 42%.
   Formatting affects only the display and never converts currencies.
-- A `table` shows all result columns in pages of 12. Use **Previous columns**
+- A `table` shows six rows and 12 columns per page. Use **Previous columns**
   and **Next columns** for wide results. Omit `x`, `y` and `aggregate`.
-- The board holds up to 2,000 fetched rows, 512 columns and 4 MiB of
+- A board accepts one to eight datasets sharing a budget of 2,000 fetched rows, 512 columns and 4 MiB of
   serialized data across all datasets. Each plot shows up to 256 points. Totals apply to the
   board rows in the current selection. For whole-table totals, aggregate in
   SQL before creating the board.
@@ -169,7 +169,7 @@ return dashboard {
 }
 ```
 
-Both formats accept up to 16 KiB of source and use the same layout checks.
+Both formats accept up to 64 KiB of source and use the same layout checks.
 A source starting with `{` is JSON. Other input runs as text in a fresh,
 in-process Luau sandbox when you open, validate or apply the layout or
 refresh a board. The only globals
@@ -232,7 +232,7 @@ Fenced proposals also work. Review the SQL, row count and layout in the
 panel and choose **Open dashboard**. Save a board before clearing the chat
 or opening enough new proposals to expire the old ones.
 
-### Combine two or three queries
+### Combine up to eight queries
 
 Try “Show monthly sales and returns by region on one dashboard. Use a
 separate query for each, include a region filter and animate the totals.”
@@ -241,7 +241,7 @@ in the same chat. A fenced proposal shows each dataset’s SQL, row count and an
 partial-result warning. Opening the dashboard uses those snapshots
 without querying the database again.
 
-The first line in the fence lists distinct IDs separated by spaces. For
+The first line in the fence lists one to eight distinct IDs separated by spaces. For
 example, suppose the first read returned `month, region, revenue` and the
 second returned `region, returns`. The agent replaces both placeholders
 below with the exact IDs from the tools.
@@ -283,7 +283,7 @@ Choose **Save** to keep the layout and **all** board rows, including rows
 hidden by the selection, in a local JSON file for this connection. Treat
 that file as sensitive. Saving under the same title replaces the previous
 board. Edit the title to keep a separate copy. The library holds up to
-24 boards and 16 MiB per connection.
+24 boards and 16 MiB per connection. Each refresh statement is limited to 128 KiB.
 
 Saving a chart or board and refreshing a board require a matching saved
 connection. If another window removed or changed that connection, you

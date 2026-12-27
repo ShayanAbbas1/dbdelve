@@ -15,7 +15,12 @@ use gpui_component::button::{ButtonCustomVariant, ButtonVariants};
 use gpui_component::input::{Textarea, TextareaState};
 use tokio::sync::mpsc;
 
+// Keep a full board plus four spare receipts available for corrections.
+// Recent reads and retained proposals each hold at most twelve references
+// to bounded snapshots (4 MiB apiece), independently of card count. Clones
+// share the immutable rows by Arc.
 pub(super) const RECENT_RESULTS: usize = 12;
+const _: () = assert!(visual::MAX_DATASETS <= RECENT_RESULTS);
 const MAX_REPLY: usize = 128 * 1024;
 const MAX_COLUMNS_BYTES: usize = 64 * 1024;
 
@@ -171,6 +176,20 @@ fn dashboard_instructions(prompt: &mut String) {
 }
 
 impl Turn {
+    // Drop old proposals as a whole. Removing a subset would change the
+    // dataset indexes in a layout that the user already reviewed.
+    fn expire_results(turns: &mut [Self]) {
+        let mut remaining = RECENT_RESULTS;
+        for turn in turns.iter_mut().rev() {
+            if turn.results.len() > remaining {
+                turn.results = Vec::new();
+                remaining = 0;
+            } else {
+                remaining -= turn.results.len();
+            }
+        }
+    }
+
     fn bind_query_dashboard(&mut self, verified: Option<Vec<ResultSet>>) {
         self.results.clear();
         if let Some(results) = verified
@@ -180,6 +199,11 @@ impl Turn {
                 .copied()
                 .eq(results.iter().map(|r| r.id.as_str()))
         {
+            if let Err(reason) = ResultSet::check_combined(&results) {
+                self.text.push('\n');
+                self.text.push_str(&reason);
+                return;
+            }
             let columns = results
                 .iter()
                 .map(|r| r.data.columns.as_slice())
@@ -565,8 +589,17 @@ Use bar, line, area or scatter. Use distinct exact names or zero-based indexes f
         if !self.chat_session_matches(args) || self.profile().is_none_or(|p| p.id != profile_id) {
             return Err("Use the active shared connection in this conversation.".into());
         }
-        self.resolve_chat_results(args.result_ids.as_deref().unwrap_or_default())
-            .ok_or_else(||"Supply 1–3 distinct result IDs from the last 12 eligible reads in this chat on the active connection, database and schema.".into())
+        let results = self
+            .resolve_chat_results(args.result_ids.as_deref().unwrap_or_default())
+            .ok_or_else(|| {
+                format!(
+                    "Supply 1–{} distinct result IDs from the last {RECENT_RESULTS} eligible reads \
+                     in this chat on the active connection, database and schema.",
+                    visual::MAX_DATASETS
+                )
+            })?;
+        ResultSet::check_combined(&results)?;
+        Ok(results)
     }
 
     pub(super) fn chat_session_matches(&self, args: &crate::agent::CallArgs) -> bool {
@@ -709,17 +742,7 @@ Use bar, line, area or scatter. Use distinct exact names or zero-based indexes f
             }
         }
         if !chat.busy {
-            // Bound retained result cells independently of conversation length.
-            // Expire whole proposals so dataset indices can never shift.
-            let mut remaining = RECENT_RESULTS;
-            for past in chat.turns.iter_mut().rev() {
-                if past.results.len() > remaining {
-                    past.results.clear();
-                    remaining = 0;
-                } else {
-                    remaining -= past.results.len();
-                }
-            }
+            Turn::expire_results(&mut chat.turns);
         }
         // Follow new output unless the reader scrolled up to an earlier reply.
         if chat.history_page == 0
@@ -2096,14 +2119,17 @@ mod tests {
         let a = "a".repeat(32);
         let b = "b".repeat(32);
         let c = "c".repeat(32);
-        let d = "d".repeat(32);
+        let eight: Vec<_> = ('a'..='f')
+            .chain(['0', '1'])
+            .map(|letter| letter.to_string().repeat(32))
+            .collect();
         let proposal = |ids: &str| format!("{DASHBOARD}\nresult_id: {ids}\n{{}}\n```");
         for invalid in [
             "",
             " ",
             &format!("{a} {a}"),
             &format!("{a},{b}"),
-            &format!("{a} {b} {c} {d}"),
+            &format!("{} {}", eight.join(" "), "f0".repeat(16)),
             &format!("{a} {b} {a}"),
         ] {
             assert!(query_layout(&proposal(invalid)).is_none());
@@ -2111,6 +2137,7 @@ mod tests {
         for ids in [
             vec![b.clone(), a.clone()],
             vec![c.clone(), a.clone(), b.clone()],
+            eight,
         ] {
             let text = proposal(&ids.join(" "));
             let (start, end) = text.split_at(text.find(&a).unwrap() + 20);
@@ -2131,6 +2158,52 @@ mod tests {
     }
 
     #[test]
+    fn newest_eight_dataset_proposals_are_retained_whole_and_checked_before_opening() {
+        let proposal = |reads: Vec<ResultSet>| {
+            let ids = reads
+                .iter()
+                .map(|r| r.id.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let last = reads.len() - 1;
+            let layout = format!(
+                r#"{{"title":"Birds","cards":[{{"title":"Birds","kind":"table","dataset":{last}}}]}}"#
+            );
+            let mut turn = Turn {
+                question: String::new(),
+                text: format!("{DASHBOARD}\nresult_id: {ids}\n{layout}\n```"),
+                tools: vec![],
+                source: None,
+                chart: None,
+                dashboard: None,
+                results: vec![],
+            };
+            turn.bind_query_dashboard(Some(reads));
+            turn
+        };
+        let reads = |range: std::ops::Range<usize>| {
+            range.map(|id| ResultSet::for_test(id, "wren")).collect()
+        };
+        let mut turns = [
+            proposal(reads(0..5)),
+            proposal(reads(5..9)),
+            proposal(reads(9..17)),
+        ];
+        let newest = turns[2].results[7].data.clone();
+        Turn::expire_results(&mut turns);
+        assert_eq!(turns.each_ref().map(|t| t.results.len()), [0, 4, 8]);
+        assert!(Arc::ptr_eq(&turns[2].results[7].data, &newest));
+        assert_eq!(turns[2].results[7].id, format!("{:032x}", 16));
+
+        // Eight individually eligible reads exceed the combined 4 MiB
+        // budget after JSON escapes each tab to two bytes.
+        let value = "\t".repeat(256 * 1024);
+        let oversized = proposal((0..8).map(|id| ResultSet::for_test(id, &value)).collect());
+        assert!(oversized.results.is_empty() && oversized.dashboard.is_none());
+        assert!(oversized.text.contains("4 MiB"));
+    }
+
+    #[test]
     fn attachment_guidance_offers_both_languages_without_query_receipts() {
         let mut prompt = String::new();
         dashboard_instructions(&mut prompt);
@@ -2138,6 +2211,7 @@ mod tests {
             prompt.contains("JSON") && prompt.contains("Luau") && !prompt.contains("explicitly")
         );
         assert!(!prompt.contains("execute_sql"));
+        assert!(prompt.contains("1–36") && prompt.contains("64 KiB"));
         assert_eq!(prompt.matches(DASHBOARD).count(), 1);
     }
 

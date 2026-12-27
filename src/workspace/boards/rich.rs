@@ -8,7 +8,9 @@ use gpui_base::{Transition, transition};
 use gpui_component::tooltip::Tooltip;
 use std::time::Duration;
 
+// Fit an ordered comparison in a standard-height card.
 const RANKS: usize = 6;
+// Fit a year of monthly columns and keep the matrix to 96 interactive cells.
 const COLUMNS: usize = 12;
 const ROWS: usize = 8;
 

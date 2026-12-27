@@ -24,6 +24,7 @@ use datasets::Projection;
 mod rich;
 use range::OrderedRange;
 
+// Preserve space for other cards and cap mounted table cells per page.
 const PAGE: usize = 6;
 const TABLE_COLUMNS: usize = 12;
 
@@ -404,6 +405,29 @@ fn project(data: &db::QueryResult, card: &Card, rows: &[usize]) -> View {
     View { content, caption }
 }
 
+const GAP: f32 = 14.;
+fn card_width(kpi: bool) -> f32 {
+    if kpi { 208. } else { 380. }
+}
+
+// Match the wrapping grid's column widths. The list can then measure
+// each row at its actual height, including large tables and heatmaps.
+fn grid_rows(cards: &[(bool, bool)], width: f32) -> Vec<std::ops::Range<usize>> {
+    let mut rows: Vec<std::ops::Range<usize>> = vec![];
+    for (i, &(kpi, wide)) in cards.iter().enumerate() {
+        if !wide
+            && let Some(row) = rows.last_mut()
+            && cards[row.start] == (kpi, false)
+            && row.len() as f32 * (card_width(kpi) + GAP) + card_width(kpi) <= width
+        {
+            row.end += 1;
+        } else {
+            rows.push(i..i + 1);
+        }
+    }
+    rows
+}
+
 struct Canvas {
     history: history::FilterHistory,
     motion: motion::Motion,
@@ -573,6 +597,18 @@ impl Workspace {
         if let Err(error) = studio.and_then(|studio| self.show_studio(studio, window, cx)) {
             self.note(error, cx);
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn open_benchmark_board(
+        &mut self,
+        board: Board,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let canvas = Canvas::new(board).expect("benchmark fixture must be a valid dashboard");
+        self.show_studio(Studio::new(None, Some(canvas)), window, cx)
+            .unwrap();
     }
 
     pub(super) fn open_agent_boards(
@@ -1126,34 +1162,45 @@ impl Canvas {
                             }
                         })),
                 );
+            // Keep common choices inline. Every other value remains in More.
             for (i, category) in set.filters.iter().take(5).enumerate() {
                 let key = category.key;
                 let selected = self.selected(key);
                 if selected {
                     shown.push((dataset, column));
                 }
-                row = row.child(
-                    choice_button(
-                        ("board-filter", dataset * 5 + i),
-                        if selected {
-                            format!("{}   ×", category.label)
-                        } else {
-                            category.label.clone()
-                        },
-                        selected,
-                        t,
-                        cx,
-                    )
-                    .debug_selector(move || control_id(&format!("board-filter-{i}"), dataset))
-                    .disabled(busy)
-                    .on_click(cx.listener(move |w, _, _, cx| {
-                        if selected {
-                            w.clear_board_column(key.dataset, key.column, cx)
-                        } else {
-                            w.board_select(Some(key), cx)
-                        }
-                    })),
-                );
+                let button = choice_button(
+                    ("board-filter", dataset * 5 + i),
+                    if selected {
+                        format!("{}   ×", category.label)
+                    } else {
+                        category.label.clone()
+                    },
+                    selected,
+                    t,
+                    cx,
+                )
+                .debug_selector(move || control_id(&format!("board-filter-{i}"), dataset))
+                .disabled(busy)
+                .on_click(cx.listener(move |w, _, _, cx| {
+                    if selected {
+                        w.clear_board_column(key.dataset, key.column, cx)
+                    } else {
+                        w.board_select(Some(key), cx)
+                    }
+                }));
+                #[cfg(test)]
+                let button = if dataset == 0
+                    && i == 0
+                    && let Some(probe) = cx.try_global::<super::e2e::BoardProbe>()
+                {
+                    use gpui_component::ElementExt as _;
+                    let filter = probe.filter.clone();
+                    button.on_prepaint(move |bounds, _, _| filter.set(bounds))
+                } else {
+                    button
+                };
+                row = row.child(button);
             }
             if set.filters.len() > 5 {
                 row = row.child(category_menu(
@@ -1229,114 +1276,235 @@ impl Canvas {
         row
     }
 
-    fn grid(&self, busy: bool, t: Theme, cx: &Context<Workspace>) -> AnyElement {
+    fn grid(&self, page: &Rc<()>, busy: bool, t: Theme, cx: &Context<Workspace>) -> AnyElement {
+        // Small boards usually fit in one viewport.
+        let eager = self.views.len() <= 8;
+        #[cfg(test)]
+        let eager = cx
+            .try_global::<super::e2e::BoardProbe>()
+            .map_or(eager, |probe| probe.eager);
+        if eager {
+            return self.eager_grid(busy, t, cx);
+        }
+
+        let cards: Vec<_> = self
+            .spec
+            .cards
+            .iter()
+            .map(|c| (c.kind == Kind::Kpi, c.wide))
+            .collect();
+        let key = (
+            layout::chrome(14.),
+            self.selections.clone(),
+            self.sets
+                .iter()
+                .map(|s| {
+                    (
+                        s.rows.len(),
+                        s.page,
+                        s.column_page,
+                        s.range.as_ref().map(|r| (r.first, r.last)),
+                    )
+                })
+                .collect::<Vec<_>>(),
+        );
+        // A preview in another pane may be drawing a different board.
+        let page = page.clone();
+        let render = cx.processor(move |w, range: std::ops::Range<usize>, _, cx| {
+            let Some(canvas) = w
+                .profiles
+                .iter()
+                .flat_map(|p| &p.session.objects)
+                .find_map(|tab| match &tab.body {
+                    ObjectBody::Board(studio) if Rc::ptr_eq(&page, &studio.page_id) => {
+                        studio.canvas.as_ref()
+                    }
+                    _ => None,
+                })
+            else {
+                return div().into_any_element();
+            };
+            let last = range.end == canvas.views.len();
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .gap(px(GAP))
+                .when(!last, |d| d.pb(px(GAP)))
+                .children(range.map(|i| canvas.draw_card(i, busy, t, cx)))
+                .into_any_element()
+        });
+
+        gpui::container_query(move |size, window, cx| {
+            let rows = grid_rows(&cards, f32::from(size.width));
+            let key = (size, cards, key);
+            // Scoped to this pane and tab by the ancestors of the container.
+            // A filter or page can change the height of an offscreen row.
+            let state = window.use_keyed_state("board-rows", cx, |_, _| {
+                (
+                    gpui::ListState::new(0, gpui::ListAlignment::Top, px(24.)),
+                    Vec::<std::ops::Range<usize>>::new(),
+                    None,
+                )
+            });
+            let list = state.update(cx, |(list, old_rows, previous), _| {
+                if *old_rows != rows {
+                    // Preserve the leading card across a resize, including
+                    // reflows that keep the same number of rows.
+                    let anchor = old_rows
+                        .get(list.logical_scroll_top().item_ix)
+                        .map_or(0, |r| r.start);
+                    list.reset(rows.len());
+                    if let Some(item_ix) = rows.iter().position(|r| r.contains(&anchor)) {
+                        list.scroll_to(gpui::ListOffset {
+                            item_ix,
+                            offset_in_item: px(0.),
+                        });
+                    }
+                    old_rows.clone_from(&rows);
+                } else if previous.as_ref() != Some(&key) {
+                    list.remeasure();
+                }
+                *previous = Some(key);
+                list.clone()
+            });
+            #[cfg(test)]
+            if let Some(probe) = cx.try_global::<super::e2e::BoardProbe>() {
+                *probe.list.borrow_mut() = Some(list.clone());
+                probe.frames.set(probe.frames.get() + 1);
+            }
+            gpui::list(list, move |i, window, cx| {
+                render(rows[i].clone(), window, cx)
+            })
+            .size_full()
+        })
+        .flex_1()
+        .min_h_0()
+        .into_any_element()
+    }
+
+    fn eager_grid(&self, busy: bool, t: Theme, cx: &Context<Workspace>) -> AnyElement {
         let mut body = div()
             .id("board-cards")
             .flex_1()
             .min_h_0()
             .overflow_y_scroll();
-        let mut row = div().flex().flex_wrap().gap(px(14.));
+        #[cfg(test)]
+        if let Some(probe) = cx.try_global::<super::e2e::BoardProbe>() {
+            body = body.track_scroll(&probe.scroll);
+            probe.frames.set(probe.frames.get() + 1);
+        }
+        let mut row = div().flex().flex_wrap().gap(px(GAP));
         let mut last = None;
-        for (i, (card, view)) in self.spec.cards.iter().zip(&self.views).enumerate() {
+        for (i, card) in self.spec.cards.iter().enumerate() {
             let kpi = card.kind == Kind::Kpi;
             if last.is_some_and(|previous| previous != kpi) || card.wide {
                 if last.is_some() {
-                    body = body.child(row.mb(px(14.)));
+                    body = body.child(row.mb(px(GAP)));
                 }
-                row = div().flex().flex_wrap().gap(px(14.));
+                row = div().flex().flex_wrap().gap(px(GAP));
             }
             last = Some(kpi);
-            let t = card.tone.unwrap_or(self.spec.tone).apply(t);
-            let color = t.accent;
-            let mut item = panel(t)
-                .debug_selector(move || format!("board-card-{i}"))
-                .min_w_0()
-                .flex_grow(1.)
-                .flex_basis(px(if kpi { 208. } else { 380. }))
-                .when(card.wide, |d| d.flex_basis(gpui::relative(1.)));
-            // Keep the dot with its title. On narrow cards the measure and
-            // drill menu can wrap below the title without hiding the values.
-            let heading = strip()
-                .min_w_0()
-                .max_w(gpui::relative(1.))
-                .flex_grow(1.)
-                .child(div().size(px(8.)).flex_shrink_0().rounded_full().bg(color))
-                .child(
-                    line(card.title.clone())
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_size(px(layout::chrome(14.))),
-                );
-            let mut head = strip().flex_wrap().child(heading);
-            if self.sets.len() > 1 {
-                let dataset = card.dataset;
-                head = head.child(
-                    line(format!("D{dataset}"))
-                        .debug_selector(move || format!("board-card-{i}-dataset-{dataset}"))
-                        .px(px(6.))
-                        .py(px(2.))
-                        .rounded(px(4.))
-                        .text_color(t.text_muted)
-                        .bg(t.panel)
-                        .font_weight(FontWeight::MEDIUM),
-                );
-            }
-            if !kpi && !view.caption.is_empty() {
-                head = head.child(
-                    line(view.caption.clone())
-                        .max_w(gpui::relative(1.))
-                        .text_color(t.text_muted),
-                );
-            }
-            match &view.content {
-                Content::Kpi(value, _) => {
-                    item = item
-                        .child(head)
-                        .child(self.motion.value(i, card, value))
-                        .child(line(view.caption.clone()).text_color(t.text_muted));
-                }
-                Content::Plot(plot, choices) => {
-                    head = head.child(category_menu(
-                        choice_button(("board-drill", i), "Drill down  ▾", false, t, cx)
-                            .debug_selector(move || format!("board-drill-{i}")),
-                        choices,
-                        busy,
-                        cx,
-                    ));
-                    item = item
-                        .child(head)
-                        .child(div().h(px(190.)).child(plot.plot_in(i + 100, t)));
-                }
-                Content::Scatter(points) => {
-                    item = item
-                        .child(head)
-                        .child(div().h(px(190.)).child(points.plot(i + 100, t)));
-                }
-                Content::Lines(lines) => {
-                    item = item.child(head).child(lines.render(i, busy, t, cx));
-                }
-                Content::Map(map) => {
-                    let set = &self.sets[card.dataset];
-                    item = item.child(head).child(map.render(set, t));
-                }
-                Content::Ranking(ranking) => {
-                    item = item.child(head).child(ranking.render(i, color, t, cx));
-                }
-                Content::Heatmap(matrix) => {
-                    head = head.children(matrix.legend(i, t));
-                    item = item.child(head).child(matrix.render(i, t, cx));
-                }
-                Content::Table => {
-                    item = item.child(head).child(self.sets[card.dataset].table(
-                        card.dataset,
-                        i,
-                        t,
-                        cx,
-                    ))
-                }
-            }
-            row = row.child(item);
+            row = row.child(self.draw_card(i, busy, t, cx));
         }
         body.child(row).into_any_element()
+    }
+
+    fn draw_card(&self, i: usize, busy: bool, t: Theme, cx: &Context<Workspace>) -> gpui::Div {
+        #[cfg(test)]
+        if let Some(probe) = cx.try_global::<super::e2e::BoardProbe>() {
+            probe.built.set(probe.built.get() + 1);
+        }
+        let card = &self.spec.cards[i];
+        let view = &self.views[i];
+        let kpi = card.kind == Kind::Kpi;
+        let t = card.tone.unwrap_or(self.spec.tone).apply(t);
+        let color = t.accent;
+        let mut item = panel(t)
+            .debug_selector(move || format!("board-card-{i}"))
+            .min_w_0()
+            .flex_grow(1.)
+            .flex_basis(px(card_width(kpi)))
+            .when(card.wide, |d| d.flex_basis(gpui::relative(1.)));
+        // Keep the dot with its title. On narrow cards the measure and
+        // drill menu can wrap below the title without hiding the values.
+        let heading = strip()
+            .min_w_0()
+            .max_w(gpui::relative(1.))
+            .flex_grow(1.)
+            .child(div().size(px(8.)).flex_shrink_0().rounded_full().bg(color))
+            .child(
+                line(card.title.clone())
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(px(layout::chrome(14.))),
+            );
+        let mut head = strip().flex_wrap().child(heading);
+        if self.sets.len() > 1 {
+            let dataset = card.dataset;
+            head = head.child(
+                line(format!("D{dataset}"))
+                    .debug_selector(move || format!("board-card-{i}-dataset-{dataset}"))
+                    .px(px(6.))
+                    .py(px(2.))
+                    .rounded(px(4.))
+                    .text_color(t.text_muted)
+                    .bg(t.panel)
+                    .font_weight(FontWeight::MEDIUM),
+            );
+        }
+        if !kpi && !view.caption.is_empty() {
+            head = head.child(
+                line(view.caption.clone())
+                    .max_w(gpui::relative(1.))
+                    .text_color(t.text_muted),
+            );
+        }
+        match &view.content {
+            Content::Kpi(value, _) => {
+                item = item
+                    .child(head)
+                    .child(self.motion.value(i, card, value))
+                    .child(line(view.caption.clone()).text_color(t.text_muted));
+            }
+            Content::Plot(plot, choices) => {
+                head = head.child(category_menu(
+                    choice_button(("board-drill", i), "Drill down  ▾", false, t, cx)
+                        .debug_selector(move || format!("board-drill-{i}")),
+                    choices,
+                    busy,
+                    cx,
+                ));
+                item = item
+                    .child(head)
+                    .child(div().h(px(190.)).child(plot.plot_in(i + 100, t)));
+            }
+            Content::Scatter(points) => {
+                item = item
+                    .child(head)
+                    .child(div().h(px(190.)).child(points.plot(i + 100, t)));
+            }
+            Content::Lines(lines) => {
+                item = item.child(head).child(lines.render(i, busy, t, cx));
+            }
+            Content::Map(map) => {
+                let set = &self.sets[card.dataset];
+                item = item.child(head).child(map.render(set, t));
+            }
+            Content::Ranking(ranking) => {
+                item = item.child(head).child(ranking.render(i, color, t, cx));
+            }
+            Content::Heatmap(matrix) => {
+                head = head.children(matrix.legend(i, t));
+                item = item.child(head).child(matrix.render(i, t, cx));
+            }
+            Content::Table => {
+                item = item
+                    .child(head)
+                    .child(self.sets[card.dataset].table(card.dataset, i, t, cx))
+            }
+        }
+
+        item
     }
 }
 
@@ -1539,7 +1707,7 @@ impl Studio {
                     .gap(px(14.))
                     .p(px(16.))
                     .child(title(self.title().to_owned()))
-                    .child(canvas.grid(true, app, cx))
+                    .child(canvas.grid(&self.page_id, true, app, cx))
                     .into_any_element(),
             );
         }
@@ -1691,7 +1859,7 @@ impl Studio {
                         .overflow_y_scroll()
                         .child(canvas.filters(busy, t, cx)),
                 );
-                canvas.grid(busy, app, cx)
+                canvas.grid(&self.page_id, busy, app, cx)
             }
             Page::Edit => self.editor(current?, t, cx),
             Page::Library => self.library(self.library.as_ref()?, t, cx),
@@ -1801,6 +1969,27 @@ impl Studio {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn board_rows_preserve_every_card_and_give_wide_cards_a_row() {
+        let compact = (true, false);
+        let chart = (false, false);
+        let wide = (false, true);
+        let cards = [compact, compact, chart, chart, wide, chart, chart, compact];
+        assert_eq!(grid_rows(&cards, 774.), [0..2, 2..4, 4..5, 5..7, 7..8]);
+        assert_eq!(
+            grid_rows(&cards, 773.),
+            [0..2, 2..3, 3..4, 4..5, 5..6, 6..7, 7..8]
+        );
+        for count in 1..=36 {
+            for (kind, width) in [(chart, 200.), (wide, 4000.)] {
+                let rows = grid_rows(&vec![kind; count], width);
+                assert_eq!(rows.len(), count);
+                assert!(rows.into_iter().flatten().eq(0..count));
+            }
+        }
+    }
+
     fn example() -> Canvas {
         let data = Arc::new(db::result(
             &["month", "sales", "orders"],
