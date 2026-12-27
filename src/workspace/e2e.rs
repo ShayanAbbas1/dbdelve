@@ -7974,8 +7974,19 @@ fn typing_in_the_connections_filter_never_connects_or_loads_anything(cx: &mut Te
         assert_eq!(profile_state(&workspace, cx, "b"), "idle");
         assert_eq!(state(cx), untouched);
 
+        type_in("zzzzzz", cx);
+        assert!(cx.debug_bounds("sidebar-no-matches").is_some());
+
         // Cleared, the tree is the user's again: every fold as it was.
-        type_in("", cx);
+        // The button must restore focus even if the field has already lost it.
+        cx.update(|window, cx| window.blur(cx));
+        click_selector(cx, "sidebar-clear-filter");
+        cx.update(|window, cx| {
+            let filter = &workspace.read(cx).connections.filter;
+            assert!(filter.read(cx).value().is_empty());
+            assert!(filter.focus_handle(cx).is_focused(window));
+        });
+        assert!(cx.debug_bounds("sidebar-no-matches").is_none());
         assert_eq!(shown(cx), before);
         assert_eq!(profile_state(&workspace, cx, "b"), "idle");
         assert_eq!(state(cx), untouched);
