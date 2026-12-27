@@ -2595,9 +2595,13 @@ impl ConnectionConfig {
                 account.database.clone(),
                 account.user.clone(),
             ],
-            Self::External(external) => {
-                vec![external.plugin.id.to_string(), external.connection.clone()]
-            }
+            Self::External(external) => vec![
+                external.plugin.id.to_string(),
+                external.connection.clone(),
+                // Distinguish even a tunnel-shaped login from an old snapshot
+                // whose key went straight from connection string to tunnel.
+                format!("user {}", external.user),
+            ],
         };
         place
             .into_iter()
@@ -9052,6 +9056,32 @@ mod tests {
         assert!(base.retargets(&k8s(|k| k.resource_kind = K8sResourceKind::Pod)));
         assert!(base.retargets(&k8s(|k| k.resource = "pg-ro".into())));
         assert!(base.retargets(&k8s(|k| k.remote_port = 5433)));
+    }
+
+    #[test]
+    fn a_plugin_login_retargets_snapshots_even_on_the_same_dsn() {
+        let config = every_shape()
+            .into_iter()
+            .find_map(|config| match config {
+                ConnectionConfig::External(external) => Some(external),
+                _ => None,
+            })
+            .unwrap();
+        let login = |user: &str, password: &str| {
+            ConnectionConfig::External(ExternalConfig {
+                user: user.into(),
+                password: password.into(),
+                ..config.clone()
+            })
+        };
+        let stored = login("alice@example.test", "");
+        let rotated = login("alice@example.test", "new password");
+        assert!(!stored.retargets(&rotated));
+        assert_eq!(stored.snapshot_key(), rotated.snapshot_key());
+        for other in [login("bob", ""), login("", "")] {
+            assert!(stored.retargets(&other));
+            assert_ne!(stored.snapshot_key(), other.snapshot_key());
+        }
     }
 
     #[test]

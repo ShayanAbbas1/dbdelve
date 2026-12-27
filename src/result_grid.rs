@@ -403,7 +403,17 @@ pub enum Picked {
     Value(String),
 }
 
+/// The live session and name resolution under which a grid was fetched.
+/// Restored snapshots have no evidence of the original session.
+#[derive(PartialEq, Eq)]
+pub(crate) struct ResultScope {
+    pub(crate) generation: u64,
+    pub(crate) database: Option<String>,
+    pub(crate) schema: Option<String>,
+}
+
 pub struct ResultGrid {
+    pub(crate) fetched_in: Option<ResultScope>,
     /// Which rows sit at which index: new with every grid and every reorder,
     /// so whatever holds a row by its index can tell it now names another.
     rows_id: u64,
@@ -852,6 +862,7 @@ impl ResultGrid {
             .collect();
 
         let mut grid = Self {
+            fetched_in: None,
             rows_id: next_rows_id(),
             replaced: 0,
             view: (0..result.columns.len()).collect(),

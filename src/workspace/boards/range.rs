@@ -71,6 +71,20 @@ impl OrderedRange {
             }
         })
         .detach();
+        // gpui-base exposes the end thumb to assistive technology. Increment
+        // and Decrement set a scalar and notify without emitting SliderEvent.
+        // Commit as an end-menu choice to restore both thumbs for the next drag.
+        cx.observe(&slider, |workspace, slider, cx| {
+            if let SliderValue::Single(end) = slider.read(cx).value()
+                && let Some(studio) = &workspace.board
+                && let Some(canvas) = &studio.canvas
+                && let Some(range) = &canvas.range
+            {
+                let last = end as usize;
+                workspace.set_board_range(&slider, range.first.min(last), last, true, cx);
+            }
+        })
+        .detach();
         self.slider = Some(slider);
     }
 
@@ -184,6 +198,15 @@ impl OrderedRange {
 }
 
 impl Studio {
+    #[cfg(test)]
+    pub(in crate::workspace) fn range_slider(&self) -> Entity<SliderState> {
+        self.canvas
+            .as_ref()
+            .and_then(|canvas| canvas.range.as_ref())
+            .and_then(|range| range.slider.clone())
+            .unwrap()
+    }
+
     pub(super) fn mount_range(&mut self, cx: &mut Context<Workspace>) {
         if let Some(range) = self.canvas.as_mut().and_then(|c| c.range.as_mut()) {
             range.mount(cx);

@@ -51,7 +51,7 @@ pub(super) struct Chat {
     turns: Vec<Turn>,
     history_page: usize,
     busy: bool,
-    permission: Option<acp::Permission>,
+    permission: Option<Rc<acp::Permission>>,
     scroll: gpui::ScrollHandle,
     error: Option<&'static str>,
 }
@@ -583,7 +583,7 @@ Use bar, line or area. Use distinct zero-based column indexes for x and y, or y:
                     chat.error =
                         Some("Reply too large. Start a new chat with a narrower question.");
                 }
-                Event::Permission(request) => chat.permission = Some(request),
+                Event::Permission(request) => chat.permission = Some(Rc::new(request)),
                 Event::Failed(reason) => {
                     if chat.adapter.is_missing(reason) {
                         chat.availability = Availability::Missing;
@@ -1796,9 +1796,25 @@ impl Turn {
     }
 }
 
-fn permission_review(request: &acp::Permission, t: Theme, cx: &Context<Workspace>) -> gpui::Div {
+// A previous frame can still receive clicks after the next request arrives.
+// Keep only a weak reference so closing the chat cancels the request immediately.
+fn take_displayed_permission(
+    pending: &mut Option<Rc<acp::Permission>>,
+    displayed: &std::rc::Weak<acp::Permission>,
+) -> Option<acp::Permission> {
+    pending
+        .take_if(|current| Rc::as_ptr(current) == displayed.as_ptr())
+        .and_then(Rc::into_inner)
+}
+
+fn permission_review(
+    request: &Rc<acp::Permission>,
+    t: Theme,
+    cx: &Context<Workspace>,
+) -> gpui::Div {
     let mut answers = div().flex().items_center().gap(px(layout::SPACE_SM));
     for (allow, label) in [(false, "Deny"), (true, "Allow")] {
+        let displayed = Rc::downgrade(request);
         answers = answers.child(
             button(
                 label,
@@ -1823,7 +1839,9 @@ fn permission_review(request: &acp::Permission, t: Theme, cx: &Context<Workspace
                     return;
                 }
                 if !w.adopt_saved_visibility(cx)
-                    && let Some(request) = w.chat.as_mut().and_then(|chat| chat.permission.take())
+                    && let Some(chat) = w.chat.as_mut()
+                    && let Some(request) =
+                        take_displayed_permission(&mut chat.permission, &displayed)
                 {
                     _ = request.answer.send(allow);
                     cx.notify();
@@ -1895,6 +1913,42 @@ async fn receive_batch(events: &mut mpsc::Receiver<Event>, batch: &mut Vec<Event
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_permission_clicks_cannot_answer_an_identical_followup() {
+        use tokio::sync::oneshot;
+        let request = || {
+            let (answer, decision) = oneshot::channel();
+            let request = Rc::new(acp::Permission {
+                scope: "Allow once".into(),
+                details: "Inspect".into(),
+                answer,
+            });
+            (Rc::downgrade(&request), Some(request), decision)
+        };
+        let (first, mut pending, mut denied) = request();
+        take_displayed_permission(&mut pending, &first)
+            .unwrap()
+            .answer
+            .send(false)
+            .unwrap();
+        assert_eq!(denied.try_recv(), Ok(false));
+
+        let (next, mut pending, mut decision) = request();
+        assert!(take_displayed_permission(&mut pending, &first).is_none());
+        assert_eq!(
+            decision.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        );
+        take_displayed_permission(&mut pending, &next)
+            .unwrap()
+            .answer
+            .send(true)
+            .unwrap();
+        assert_eq!(decision.try_recv(), Ok(true));
+        assert!(take_displayed_permission(&mut pending, &next).is_none());
+    }
+
     #[test]
     fn attachments_bound_encoded_names_and_types_without_truncation() {
         let mut col = db::Column {

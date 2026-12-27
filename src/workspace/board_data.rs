@@ -4,6 +4,7 @@
 //! Opening, drawing and saving a board do not touch the database.
 
 use super::*;
+use crate::result_grid::ResultScope;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -229,6 +230,20 @@ pub(super) fn read_scope(
     (database, schema)
 }
 
+/// A grid can outlive a schema switch. Only offer refresh if the same
+/// namespace is known at submission, completion and capture.
+pub(super) fn grid_scope(profile: &Profile) -> Option<ResultScope> {
+    let schema = profile.active_schema().map(str::to_owned);
+    if profile.config.target().picks_schema() && schema.is_none() {
+        return None;
+    }
+    Some(ResultScope {
+        generation: profile.generation,
+        database: profile.active_database(),
+        schema,
+    })
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Source {
@@ -298,11 +313,16 @@ impl Source {
         {
             return None;
         }
-        let database = profile.active_database();
-        let schema = profile.active_schema().map(str::to_owned);
+        let grid = session.active_results()?.read(cx).delegate();
+        let scope = grid_scope(profile)?;
+        if grid.fetched_in.as_ref() != Some(&scope) {
+            return None;
+        }
+        let ResultScope {
+            database, schema, ..
+        } = scope;
         if let Some(binding) = profile.binding_of(session.active)
-            && (Some(&binding.database) != database.as_ref()
-                || (binding.schema.is_some() && binding.schema != schema))
+            && (Some(&binding.database) != database.as_ref() || binding.schema != schema)
         {
             return None;
         }
@@ -323,7 +343,7 @@ impl Source {
         if !allowed(&profile.config, statement, connection.server_version()) {
             return None;
         }
-        let data = session.active_results()?.read(cx).delegate().result();
+        let data = grid.result();
         Some(Self {
             target: target(&profile.id, &profile.config),
             database,

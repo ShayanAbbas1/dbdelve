@@ -58,6 +58,9 @@ pub(super) async fn timeout_probe(mut command: Command) -> Reply<Login> {
         .kill_on_drop(true)
         .spawn()
         .map_err(|_| STARTUP)?;
+    // Unlike interactive sign-in, a status probe never opens a browser.
+    #[cfg(windows)]
+    let _job = process_job(&child)?;
     let (events, _updates) = mpsc::channel(1);
     let mut peer = Peer::new(
         Adapter::ALL[0],

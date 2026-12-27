@@ -56162,6 +56162,35 @@ fn a_dashboard_keeps_the_readout_clear_of_table_paging(cx: &mut TestAppContext) 
 }
 
 #[gpui::test]
+fn a_board_never_refreshes_retained_rows_under_a_new_schema(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_duckdb_holding(
+            cx,
+            "CREATE TABLE sales AS SELECT 10 AS amount;
+             CREATE SCHEMA other;
+             CREATE TABLE other.sales AS SELECT 20 AS amount;",
+        );
+        let refreshable = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |w, cx| {
+                super::board_data::Source::capture(w.profile().unwrap(), cx).is_some()
+            })
+        };
+        let sql = "SELECT amount FROM sales";
+        run_in_front(&workspace, cx, sql);
+        assert_eq!(first_cell(&workspace, cx).as_deref(), Some("10"));
+        assert!(refreshable(cx));
+        assert!(workspace.update(cx, |w, cx| w.set_schema("other".into(), cx)));
+        settle(cx);
+        assert_eq!(first_cell(&workspace, cx).as_deref(), Some("10"));
+        assert!(!refreshable(cx));
+        run_in_front(&workspace, cx, sql);
+        assert_eq!(first_cell(&workspace, cx).as_deref(), Some("20"));
+        assert!(refreshable(cx));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn a_live_board_opens_saved_rows_and_refreshes_only_after_review(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
@@ -56786,6 +56815,21 @@ fn board_range_tracks_labels_and_resets_without_rerunning_sql(cx: &mut TestAppCo
         settle(cx);
         click_selector(cx, "board-forward");
         assert_eq!(rows(cx), 2, "failed refresh preserves the forward path");
+        // Accessibility actions write just the end thumb, without a release.
+        for (end, expected) in [(1., 1), (2., 2)] {
+            let slider = workspace.read_with(cx, |w, _| w.board.as_ref().unwrap().range_slider());
+            cx.update(|window, cx| {
+                slider.update(cx, |state, cx| state.set_value(end, window, cx));
+            });
+            settle(cx);
+            assert_eq!(rows(cx), expected, "keep the February start");
+        }
+        click_april(cx);
+        assert_eq!(rows(cx), 3, "both thumbs still work after increment");
+        click_selector(cx, "board-back");
+        assert_eq!(rows(cx), 2);
+        click_selector(cx, "board-back");
+        assert_eq!(rows(cx), 1, "each accessibility action is one history step");
         click_selector(cx, "board-range-reset");
         assert_eq!(rows(cx), 5, "reset keeps the selected region");
         click_april(cx);

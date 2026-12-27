@@ -2155,6 +2155,7 @@ impl Workspace {
         let id = profile.id.clone();
         let generation = profile.generation;
         let issued_under = profile.mode;
+        let fetched_in = board_data::grid_scope(profile);
         let primary = if engine.read_only_needs_idle_session() {
             profile
                 .connection()
@@ -3489,6 +3490,9 @@ impl Workspace {
                                 profile.auto_commit = true;
                             }
                         }
+                        let fetched_in = fetched_in.filter(|scope| {
+                            board_data::grid_scope(profile).as_ref() == Some(scope)
+                        });
                         let Some((state, results)) = profile.session.slot_at(tab, lane.as_ref())
                         else {
                             // A role change whose Users tab closed under it
@@ -3817,6 +3821,7 @@ impl Workspace {
                                         .with_client_sort(client_keys.as_deref())
                                         .with_layout(&carried_names, &carried_widths)
                                         .with_column_view(&column_view);
+                                    table.delegate_mut().fetched_in = fetched_in;
                                     table.delegate_mut().set_row_washes(row_washes);
                                     table.delegate_mut().set_row_deletes(deletes);
                                     // Streamed rows are the finished result's

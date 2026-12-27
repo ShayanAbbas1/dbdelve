@@ -101,7 +101,7 @@ fn windows_launcher(program: &str, dir: &Path, dirs: &[&PathBuf]) -> Option<Comm
     }
     let package = match program {
         "claude" => "@anthropic-ai/claude-code/bin/claude.exe",
-        "codex" => "@openai/codex/bin/codex.js",
+        "codex" => return windows_codex(dir, env::consts::ARCH),
         "opencode" => {
             // The v2 and v1 npm packages publish the same command.
             return ["@opencode/cli", "opencode-ai"]
@@ -128,6 +128,45 @@ fn windows_launcher(program: &str, dir: &Path, dirs: &[&PathBuf]) -> Option<Comm
     let mut command = Command::new(node);
     command.arg(entry);
     Some(command)
+}
+
+// On Windows npm's Node wrapper spawns the real login process. Killing
+// Node leaves that process listening for a callback, while killing its
+// entire job could close the user's browser. Own the native CLI directly.
+#[cfg(any(windows, test))]
+fn windows_codex(dir: &Path, arch: &str) -> Option<Command> {
+    let root = dir.join("node_modules/@openai/codex");
+    if !root.join("bin/codex.js").is_file() {
+        return None;
+    }
+    let targets: &[(&str, &str)] = match arch {
+        // Windows on Arm can also have an x64 Node installation.
+        "aarch64" => &[("arm64", "aarch64"), ("x64", "x86_64")],
+        "x86_64" => &[("x64", "x86_64")],
+        _ => return None,
+    };
+    for (package, triple) in targets {
+        let name = format!("codex-win32-{package}");
+        for package_root in [
+            root.join("node_modules/@openai").join(&name),
+            root.with_file_name(&name),
+            root.clone(),
+        ] {
+            let vendor = package_root.join(format!("vendor/{triple}-pc-windows-msvc"));
+            for relative in ["bin/codex.exe", "codex/codex.exe"] {
+                let path = vendor.join(relative);
+                if executable(&path) {
+                    let mut command = Command::new(path);
+                    // Match the npm wrapper's handling of terminal credentials.
+                    command
+                        .env_remove("OSC7577_TOKEN")
+                        .env_remove("PROGRAM_RESUME_TOKEN");
+                    return Some(command);
+                }
+            }
+        }
+    }
+    None
 }
 
 // Called on the blocking pool. Dropping the process on timeout or excessive
@@ -442,7 +481,6 @@ exec /bin/sleep 30
         let dirs = [&dir.path().to_owned()];
         for (program, entry) in [
             ("claude", "@anthropic-ai/claude-code/bin/claude.exe"),
-            ("codex", "@openai/codex/bin/codex.js"),
             ("opencode", "opencode-ai/bin/opencode.exe"),
             ("codex-acp", "@agentclientprotocol/codex-acp/dist/index.js"),
             (
@@ -468,6 +506,36 @@ exec /bin/sleep 30
                 assert!(command.as_std().get_args().eq([path.as_os_str()]));
             }
         }
+    }
+
+    #[test]
+    fn windows_codex_owns_the_native_login_process_without_a_node_wrapper() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("node_modules/@openai/codex");
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        std::fs::write(root.join("bin/codex.js"), "never run this").unwrap();
+        std::fs::write(dir.path().join("codex.cmd"), "never run this").unwrap();
+        let node = dir.path().join("node.exe");
+        std::fs::rename(install_stub(dir.path(), "runtime"), &node).unwrap();
+        let dirs = [&dir.path().to_owned()];
+        assert!(windows_launcher("codex", dir.path(), &dirs).is_none());
+        let install = |path: PathBuf| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::rename(install_stub(dir.path(), "cli"), &path).unwrap();
+            path
+        };
+        let x64 = install(
+            root.with_file_name("codex-win32-x64")
+                .join("vendor/x86_64-pc-windows-msvc/bin/codex.exe"),
+        );
+        let launch = |arch| windows_codex(dir.path(), arch).unwrap();
+        assert_eq!(launch("x86_64").as_std().get_program(), x64);
+        assert_eq!(launch("aarch64").as_std().get_program(), x64);
+        let arm = install(root.join(
+            "node_modules/@openai/codex-win32-arm64/vendor/aarch64-pc-windows-msvc/bin/codex.exe",
+        ));
+        assert_eq!(launch("aarch64").as_std().get_program(), arm);
+        assert_eq!(launch("x86_64").as_std().get_program(), x64);
     }
 
     #[test]
