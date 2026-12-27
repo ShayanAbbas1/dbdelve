@@ -5801,21 +5801,34 @@ pub(crate) fn plain_read(engine: Engine, sql: &str) -> bool {
 
 /// A single read that can be sent again to replace a restored result.
 pub(crate) fn snapshot_read(engine: Engine, sql: &str) -> bool {
-    match engine.syntax() {
+    snapshot_read_check(engine, sql).is_ok()
+}
+
+pub(crate) fn snapshot_read_check(engine: Engine, sql: &str) -> Result<(), &'static str> {
+    let safe = match engine.syntax() {
         Syntax::Sql => {
-            dialect(engine).is_some_and(|dialect| {
-                SqlParser::parse_sql(dialect.as_ref(), sql).is_ok_and(|statements| {
-                    matches!(statements.as_slice(), [statement @ Statement::Query(_)]
-                        if !statement.visit(&mut QueryEffects).is_break()
-                            && !calls_unlisted_function(engine, statement))
-                })
-            }) && Buffer::for_engine(engine, sql).statements().len() == 1
-                && rerunnable(engine, sql)
-                && !touches_session(engine, sql)
+            let dialect = dialect(engine).ok_or("unrecognized SQL dialect")?;
+            let statements = SqlParser::parse_sql(dialect.as_ref(), sql)
+                .map_err(|_| "could not parse the entire statement for a snapshot")?;
+            let [statement @ Statement::Query(_)] = statements.as_slice() else {
+                return Err("only a single query can supply a snapshot");
+            };
+            if statement.visit(&mut QueryEffects).is_break() {
+                return Err("the query includes locks, settings or other side effects");
+            }
+            if calls_unlisted_function(engine, statement) {
+                return Err("a function is outside this engine’s snapshot allowlist");
+            }
+            if Buffer::for_engine(engine, sql).statements().len() != 1 {
+                return Err("could not verify one statement boundary");
+            }
+            rerunnable(engine, sql) && !touches_session(engine, sql)
         }
         Syntax::Mongo => crate::mql::snapshot_read(sql),
         Syntax::Redis => crate::redis_cmd::snapshot_read(sql),
-    }
+    };
+    safe.then_some(())
+        .ok_or("not a repeatable, session-independent read")
 }
 
 /// Effects that a nested query or table reference can carry within a read.
@@ -14180,6 +14193,14 @@ mod tests {
     fn snapshot_refresh_only_repeats_a_single_plain_read() {
         for (engine, sql) in [
             (Engine::Sqlite, "SELECT name FROM birds WHERE id = 1"),
+            (
+                Engine::Postgres,
+                "WITH birds AS (SELECT 1 AS x) SELECT least(x, 9) FROM birds",
+            ),
+            (
+                Engine::Postgres,
+                "SELECT least(x, 9) FROM (SELECT 1 AS x) AS birds",
+            ),
             (Engine::Postgres, "WITH x AS (SELECT 1) SELECT * FROM x"),
             (Engine::Postgres, "SELECT * FROM (SELECT id FROM t) AS x"),
             (Engine::MongoDb, "db.books.find();"),

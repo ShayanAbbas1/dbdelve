@@ -309,7 +309,7 @@ async fn login(
         _ = sender.closed() => return Ok(false),
         status = async {
             if adapter == Adapter::ALL[0] {
-                codex::timeout_probe(adapter.codex_command(dirs)?).await
+                codex::timeout_probe(adapter.codex_command(dirs)?).await.map(|(login, _)| login)
             } else {
                 probe(adapter.claude_command(dirs)?, Duration::from_secs(12)).await.ok_or(INVALID)
             }

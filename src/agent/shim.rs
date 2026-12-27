@@ -262,9 +262,23 @@ impl ServerHandler for Shim {
         Ok(ListToolsResult::with_all_items(
             Tool::ALL
                 .into_iter()
+                .chain(
+                    Tool::CHAT
+                        .into_iter()
+                        .filter(|_| self.chat_session.is_some()),
+                )
                 .filter(|tool| policy.tool_listed(*tool))
                 .map(|tool| {
-                    McpTool::new(tool.name(), tool.description(), tool.input_schema())
+                    let mut schema = tool.input_schema();
+                    if self.chat_session.is_none()
+                        && tool == Tool::ExecuteSql
+                        && let Some(properties) = schema
+                            .get_mut("properties")
+                            .and_then(serde_json::Value::as_object_mut)
+                    {
+                        properties.remove("preview");
+                    }
+                    McpTool::new(tool.name(), tool.description(), schema)
                         .with_title(tool.title())
                         .with_annotations(
                             ToolAnnotations::with_title(tool.title())
@@ -297,7 +311,14 @@ impl ServerHandler for Shim {
             .map(|info| info.client_info.name.clone());
         for (_, args) in &mut calls {
             args.client = client.clone();
-            if tool == Tool::ExecuteSql {
+            if (Tool::CHAT.contains(&tool) || args.preview.is_some()) && self.chat_session.is_none()
+            {
+                return Err(ErrorData::invalid_params(
+                    "This tool requires DBDelve chat.",
+                    None,
+                ));
+            }
+            if tool == Tool::ExecuteSql || Tool::CHAT.contains(&tool) {
                 args.chat_session = self.chat_session.clone();
             }
         }
@@ -1306,6 +1327,28 @@ mod tests {
                 assert_eq!(hints["destructiveHint"], name == "execute_sql", "{name}");
                 assert!(tool["title"].is_string(), "{name}");
             }
+        });
+    }
+
+    #[test]
+    fn dashboard_tools_are_only_offered_and_routed_in_chat() {
+        block_on(async {
+            let mut shim = Shim::new(Ok(short_socket_path()));
+            shim.chat_session = Some("a".repeat(32));
+            let mut chat = Client::serve(shim);
+            chat.initialize().await;
+            let tools = chat.request("tools/list", json!({})).await;
+            let names = listed_names(&tools);
+            assert!(names.contains(&"get_theme") && names.contains(&"render_dashboard"));
+            let mut external = Client::serve(Shim::new(Ok(short_socket_path())));
+            external.initialize().await;
+            let response = external.call("get_theme", json!({})).await;
+            assert!(
+                response["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("DBDelve chat")
+            );
         });
     }
 

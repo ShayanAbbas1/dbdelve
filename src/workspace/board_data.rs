@@ -244,9 +244,14 @@ impl Owner {
                 .is_some_and(|config| target(&self.id, &config) == self.target)
     }
 
+    pub(super) fn check_saved(&self) -> Result<(), String> {
+        self.saved().then_some(()).ok_or_else(|| NO_OWNER.into())
+    }
+
     pub(super) fn lock(&self) -> Result<std::fs::File, String> {
         let lock = store::lock_profiles()?;
-        self.saved().then_some(lock).ok_or_else(|| NO_OWNER.into())
+        self.check_saved()?;
+        Ok(lock)
     }
 }
 
@@ -497,10 +502,14 @@ impl Workspace {
             agent_read::open_agent(cx.background_executor(), config.clone(), profile.id.clone());
         cx.spawn(async move |workspace, cx| {
             let current = |w: &Workspace| {
-                w.board.as_ref().is_some_and(|b| b.refreshing(revision))
-                    && w.profile()
-                        .is_some_and(|p| p.generation == generation && sources[0].matches(p))
-                    && owner.saved()
+                w.profile().is_some_and(|p| {
+                    p.id == owner.id
+                        && p.generation == generation
+                        && sources[0].matches(p)
+                        && p.session.objects.iter().any(|tab| {
+                            matches!(&tab.body, ObjectBody::Board(b) if b.refreshing(revision))
+                        })
+                }) && owner.saved()
             };
             // Recheck between reads in case the board closed or the user
             // switched connections. Never publish an intermediate result.
@@ -649,7 +658,7 @@ impl Library {
         // second window cannot silently overwrite a newer board or deletion.
         let _lock = self.owner.lock()?;
         if read(&self.path)?.as_deref().map(digest) != self.revision {
-            return Err("Boards changed in another window. Reopen them before saving.".into());
+            return Err("Saved boards changed in another tab or window. Reopen the review.".into());
         }
         store::write_file(&self.path, &text)?;
         self.revision = Some(digest(&text));

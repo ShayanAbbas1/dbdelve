@@ -489,7 +489,34 @@ new chat clears the grant together with its session. Hiding the panel keeps
 the conversation and its scope. The database icon grants the current chat
 access to all shared connections under the existing policy.
 
+Choose the model when creating a conversation. If the adapter cannot
+select it, let the user restore their question without attachments.
+Native Codex and Claude Code requests for our own tools have a
+distinct permission event. Auto-approve forwards that event to the bridge
+where the connection restrictions, SQL gate and AI policy still apply.
+An external ACP permission request always needs its own decision.
+
+The chat shim advertises `get_theme` and `render_dashboard` only for a
+chat session. A result ID identifies a delivered snapshot in the last
+12 eligible reads of that conversation. Check the active shared connection,
+database, schema and permissions again when opening the tab. The layout
+cannot supply SQL or rows. A short preview changes the reply size while
+keeping the same bounded snapshot available for later layout corrections.
+
 ## Dashboard navigation
+
+Interactive dashboards live in ordinary object tabs. Each tab owns its
+snapshot, editor and selections. Switching tabs, opening a saved board and
+splitting the pane never run its SQL. Only the focused copy of a mirrored
+tab mounts the editor and range controls because those widgets keep their
+own focus and measured bounds. Refresh opens a review. Completion finds
+the original tab by its unique pending revision even if another tab is in
+front. A profile or scope change still invalidates the read.
+
+A dashboard stays out of the profile’s restored catalog objects. Only Save
+writes snapshots. Load the library when entering Save or Saved boards so a
+confirmation can account for changes made from other tabs, then compare
+the revision again under the profile lock before replacing anything.
 
 Filter history belongs to the current board canvas because selections refer
 to rows in its result snapshots. The header arrows restore selections and

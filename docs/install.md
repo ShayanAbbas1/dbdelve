@@ -418,6 +418,14 @@ Prompts, attachments and tool results can reach its provider.
 
 - Open **Agent setup and privacy** with the info icon to review how the
   selected agent connects and copy ACP launch commands.
+- Choose **Default model** before your first message to see the model
+  picker. Leave the default selected to use the CLI’s choice. Codex lists
+  the models its CLI reports, and Claude Code offers the Sonnet, Opus and
+  Haiku aliases. Use **Custom ID…** for another model or an ACP adapter.
+  Enter the exact ID, including its provider prefix when needed. An ACP
+  adapter must advertise that ID when it creates the session. Choose
+  **New chat** to change models. A different agent or account resets
+  the model to its default.
 - Choose a starter to draft a dashboard, data exploration or SQL question.
   Suggestions adapt to available tools and attached columns. They only fill
   an empty draft. Edit it, then press **Enter** to send or **Shift+Enter**
@@ -441,9 +449,18 @@ Prompts, attachments and tool results can reach its provider.
   in Chart** lets you change it and save a snapshot.
 - Ask for a dashboard to combine several cards. Review the proposed
   [JSON or Luau layout](visualizations.md) before choosing **Open dashboard**.
-  A Luau proposal runs in the local sandbox only when opened.
-- Review adapter permission requests in the panel. Database approvals still
-  appear in DBDelve. Hiding the panel keeps the conversation running.
+  A fenced Luau proposal runs in the local sandbox when opened. With
+  database tools enabled, `render_dashboard` can validate a layout and
+  open a dashboard tab under the **Open tabs** policy. The agent can
+  reuse the last 12 eligible results within the same chat.
+- In native Codex and Claude Code chats with database tools enabled,
+  **Auto-approve** sends DBDelve tool calls straight to your **AI Features**
+  policy. DBDelve still asks about calls set to **Ask**, refuses calls set
+  to **Deny** and checks the connection mode and SQL restrictions. To review
+  every call in the panel first, click **Auto-approve** to switch to
+  **Ask each time**. You can change this between messages.
+- Review external ACP permission requests in the panel. These remain
+  manual. Hiding the panel keeps the conversation running.
   The agent icon highlights when an adapter permission needs your attention.
   Use **Show earlier messages** and **Show newer messages** to page through
   longer chats.

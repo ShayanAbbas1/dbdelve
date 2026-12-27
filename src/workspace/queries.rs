@@ -460,7 +460,7 @@ impl Workspace {
             // keystroke on is what lets that one have it.
             if matches!(
                 profile.session.active_object().map(|tab| &tab.body),
-                Some(ObjectBody::Diagram { .. } | ObjectBody::Users { .. })
+                Some(ObjectBody::Board(_) | ObjectBody::Diagram { .. } | ObjectBody::Users { .. })
             ) {
                 cx.propagate();
                 return;
@@ -2800,6 +2800,7 @@ impl Workspace {
                     ObjectBody::Relation { limit, .. } => *limit,
                     ObjectBody::Routine(_)
                     | ObjectBody::Structure { .. }
+                    | ObjectBody::Board(_)
                     | ObjectBody::Diagram { .. }
                     | ObjectBody::Users { .. } => None,
                 }),

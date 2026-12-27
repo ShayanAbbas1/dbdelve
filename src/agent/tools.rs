@@ -30,6 +30,8 @@ pub(crate) enum Tool {
     ReadQueryTab,
     OpenQueryTab,
     OpenTable,
+    GetTheme,
+    RenderDashboard,
 }
 
 /// Which view `open_table` opens.
@@ -58,8 +60,7 @@ enum Kind {
     String,
     Boolean,
     View,
-    /// A list of names, at most [`MOST_NAMES`].
-    Names,
+    Names(usize),
 }
 
 /// The most tables one `describe_table` call takes: each is its own call to
@@ -67,7 +68,9 @@ enum Kind {
 pub(crate) const MOST_NAMES: usize = 10;
 
 impl Tool {
-    /// Every tool, in the order the agent is shown them: the order it would
+    pub(crate) const CHAT: [Tool; 2] = [Tool::GetTheme, Tool::RenderDashboard];
+
+    /// General MCP tools, in the order the agent is shown them: the order it would
     /// reach for them in.
     pub(crate) const ALL: [Tool; 13] = [
         Tool::ListConnections,
@@ -88,6 +91,8 @@ impl Tool {
     /// The name the agent calls it by: the spelling serde writes for it.
     pub(crate) fn name(self) -> &'static str {
         match self {
+            Tool::GetTheme => "get_theme",
+            Tool::RenderDashboard => "render_dashboard",
             Tool::ListConnections => "list_connections",
             Tool::ListDatabases => "list_databases",
             Tool::ListSchemas => "list_schemas",
@@ -105,12 +110,17 @@ impl Tool {
     }
 
     pub(crate) fn from_name(name: &str) -> Option<Tool> {
-        Tool::ALL.into_iter().find(|tool| tool.name() == name)
+        Tool::ALL
+            .into_iter()
+            .chain(Tool::CHAT)
+            .find(|tool| tool.name() == name)
     }
 
     /// The short name a client shows a person.
     pub(crate) fn title(self) -> &'static str {
         match self {
+            Tool::GetTheme => "Get dashboard theme",
+            Tool::RenderDashboard => "Open dashboard",
             Tool::ListConnections => "List connections",
             Tool::ListDatabases => "List databases",
             Tool::ListSchemas => "List schemas",
@@ -131,7 +141,7 @@ impl Tool {
     pub(crate) fn read_only(self) -> bool {
         !matches!(
             self,
-            Tool::ExecuteSql | Tool::OpenQueryTab | Tool::OpenTable
+            Tool::ExecuteSql | Tool::OpenQueryTab | Tool::OpenTable | Tool::RenderDashboard
         )
     }
 
@@ -140,12 +150,23 @@ impl Tool {
     pub(crate) fn is_workspace(self) -> bool {
         matches!(
             self,
-            Tool::ListTabs | Tool::ReadQueryTab | Tool::OpenQueryTab | Tool::OpenTable
+            Tool::ListTabs
+                | Tool::ReadQueryTab
+                | Tool::OpenQueryTab
+                | Tool::OpenTable
+                | Tool::RenderDashboard
         )
     }
 
     pub(crate) fn description(self) -> &'static str {
         match self {
+            Tool::GetTheme => {
+                "Returns DBDelve’s active theme, appearance, saved light and dark selections and available semantic tones. Dashboards follow theme changes automatically."
+            }
+            Tool::RenderDashboard => concat!(
+                "Validate and open a dashboard tab using the last 12 eligible execute_sql results in this chat on the active shared connection. Use preview=true to see five rows while retaining up to 100 locally. Correct validation errors with the same IDs. ",
+                include_str!("dashboard.md")
+            ),
             Tool::ListConnections => {
                 "Lists the DBDelve connections the user has shared with agents. Each has its name (the `connection` every other tool takes), engine, access mode (read-only connections refuse every write), state, current database and schema, project, whether it is the one in front, and how many tabs it has open. Call it first unless you already know the connection's name and will only read."
             }
@@ -203,7 +224,22 @@ impl Tool {
             "The schema's name, exactly as list_schemas gives it. On MySQL and MariaDB a schema is a database.",
         );
         match self {
-            Tool::ListConnections => &[],
+            Tool::ListConnections | Tool::GetTheme => &[],
+            Tool::RenderDashboard => &[
+                CONNECTION,
+                (
+                    "result_ids",
+                    true,
+                    Kind::Names(3),
+                    "One to three distinct result IDs in dataset order.",
+                ),
+                (
+                    "layout",
+                    true,
+                    Kind::String,
+                    "JSON or Luau dashboard source up to 16 KiB, without fences.",
+                ),
+            ],
             Tool::ListDatabases | Tool::ListSchemas | Tool::ListTabs => &[CONNECTION],
             Tool::ListTables => &[CONNECTION, SCHEMA],
             Tool::SearchSchema => &[
@@ -227,7 +263,7 @@ impl Tool {
                 (
                     "tables",
                     false,
-                    Kind::Names,
+                    Kind::Names(MOST_NAMES),
                     "Several tables or views in the schema, to describe in one call; at most 10.",
                 ),
                 (
@@ -249,6 +285,12 @@ impl Tool {
             ],
             Tool::ExecuteSql => &[
                 CONNECTION,
+                (
+                    "preview",
+                    false,
+                    Kind::Boolean,
+                    "For dashboards in DBDelve chat, return a five-row preview and keep the fetched rows locally.",
+                ),
                 (
                     "sql",
                     true,
@@ -355,11 +397,11 @@ impl Tool {
                     "enum": ["data", "structure", "diagram"],
                     "description": description,
                 }),
-                Kind::Names => json!({
+                Kind::Names(limit) => json!({
                     "type": "array",
                     "items": { "type": "string" },
                     "minItems": 1,
-                    "maxItems": MOST_NAMES,
+                    "maxItems": limit,
                     "description": description,
                 }),
             };
@@ -392,8 +434,8 @@ impl Tool {
                 Kind::View => value
                     .as_str()
                     .is_some_and(|view| matches!(view, "data" | "structure" | "diagram")),
-                Kind::Names => value.as_array().is_some_and(|names| {
-                    (1..=MOST_NAMES).contains(&names.len()) && names.iter().all(Value::is_string)
+                Kind::Names(limit) => value.as_array().is_some_and(|names| {
+                    (1..=limit).contains(&names.len()) && names.iter().all(Value::is_string)
                 }),
             };
             if !fits {
@@ -401,7 +443,8 @@ impl Tool {
                     Kind::String => "a string",
                     Kind::Boolean => "a boolean",
                     Kind::View => "one of data, structure or diagram",
-                    Kind::Names => "a list of 1 to 10 names",
+                    Kind::Names(3) => "a list of 1 to 3 result IDs",
+                    Kind::Names(_) => "a list of 1 to 10 names",
                 };
                 return Err(format!("`{}`'s `{name}` must be {wanted}.", self.name()));
             }
@@ -430,7 +473,7 @@ mod tests {
 
     #[test]
     fn a_tool_is_spelled_the_same_in_its_name_and_on_the_wire() {
-        for tool in Tool::ALL {
+        for tool in Tool::ALL.into_iter().chain(Tool::CHAT) {
             assert_eq!(serde_json::to_value(tool).unwrap(), json!(tool.name()));
             assert_eq!(Tool::from_name(tool.name()), Some(tool));
         }
@@ -448,7 +491,7 @@ mod tests {
 
     #[test]
     fn every_argument_is_described_and_none_is_taken_unnamed() {
-        for tool in Tool::ALL {
+        for tool in Tool::ALL.into_iter().chain(Tool::CHAT) {
             let schema = tool.input_schema();
             assert_eq!(schema["type"], "object");
             assert_eq!(schema["additionalProperties"], false);
@@ -456,7 +499,7 @@ mod tests {
                 let described = property["description"].as_str().unwrap_or_default();
                 assert!(!described.is_empty(), "{}.{name}", tool.name());
             }
-            if tool != Tool::ListConnections {
+            if !matches!(tool, Tool::ListConnections | Tool::GetTheme) {
                 assert_eq!(schema["required"][0], "connection", "{}", tool.name());
             }
         }

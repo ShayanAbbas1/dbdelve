@@ -5,6 +5,7 @@ use super::*;
 use gpui_component::slider::{Slider, SliderEvent, SliderState, SliderValue};
 
 pub(super) struct OrderedRange {
+    dataset: usize,
     pub(super) column: usize,
     labels: Arc<Vec<Category>>,
     slots: Vec<usize>,
@@ -15,10 +16,16 @@ pub(super) struct OrderedRange {
 }
 
 impl OrderedRange {
-    pub(super) fn new(data: &db::QueryResult, rows: &[usize], column: usize) -> Option<Self> {
-        let (labels, slots) = categories(data, rows, 0, column, true);
+    pub(super) fn new(
+        data: &db::QueryResult,
+        rows: &[usize],
+        dataset: usize,
+        column: usize,
+    ) -> Option<Self> {
+        let (labels, slots) = categories(data, rows, dataset, column, true);
         // A single value offers no choice and no usable slider domain.
         (labels.len() > 1).then(|| Self {
+            dataset,
             column,
             // Fixed width keeps the track still as the labels change on drag.
             label_width: labels
@@ -76,9 +83,13 @@ impl OrderedRange {
         // Commit as an end-menu choice to restore both thumbs for the next drag.
         cx.observe(&slider, |workspace, slider, cx| {
             if let SliderValue::Single(end) = slider.read(cx).value()
-                && let Some(studio) = &workspace.board
+                && let Some(studio) = workspace.board()
                 && let Some(canvas) = &studio.canvas
-                && let Some(range) = &canvas.range
+                && let Some(range) = canvas
+                    .sets
+                    .iter()
+                    .filter_map(|s| s.range.as_ref())
+                    .find(|r| r.slider.as_ref() == Some(&slider))
             {
                 let last = end as usize;
                 workspace.set_board_range(&slider, range.first.min(last), last, true, cx);
@@ -94,13 +105,14 @@ impl OrderedRange {
         } else {
             ("board-range-end", "End of range", self.last)
         };
+        let dataset = self.dataset;
         let labels = self.labels.clone();
         let label = labels[selected].label.clone();
         let (first, last) = (self.first, self.last);
         let slider = self.slider.clone();
         let workspace = cx.weak_entity();
-        let trigger = ui::control(id, Tone::Quiet, Control::Compact)
-            .debug_selector(move || id.into())
+        let trigger = ui::control((id, self.dataset), Tone::Quiet, Control::Compact)
+            .debug_selector(move || control_id(id, dataset))
             .tooltip(format!("{title} · {label}"))
             .accessibility_label(format!("{title}, {label}"))
             .child(
@@ -126,7 +138,8 @@ impl OrderedRange {
                     let text = category.label.clone();
                     menu = menu.item(
                         PopupMenuItem::element(move |_, _| {
-                            line(text.clone()).debug_selector(move || format!("{id}-{i}"))
+                            line(text.clone())
+                                .debug_selector(move || control_id(&format!("{id}-{i}"), dataset))
                         })
                         .element_label(category.label.clone())
                         .checked(i == selected)
@@ -150,12 +163,12 @@ impl OrderedRange {
 
     pub(super) fn render(
         &self,
-        data: &db::QueryResult,
+        name: String,
         busy: bool,
         t: Theme,
         cx: &Context<Workspace>,
     ) -> gpui::Div {
-        let name = short(&data.columns[self.column].name);
+        let dataset = self.dataset;
         let mut control = strip()
             .min_w_0()
             .child(
@@ -171,7 +184,7 @@ impl OrderedRange {
                     .mx(px(8.))
                     .flex()
                     .items_center()
-                    .debug_selector(|| "board-range-track".into())
+                    .debug_selector(move || control_id("board-range-track", dataset))
                     .child(
                         Slider::new(slider)
                             .disabled(busy)
@@ -182,17 +195,17 @@ impl OrderedRange {
         }
         control.child(self.endpoint(false, busy, t, cx)).child(
             icon_button(
-                "board-range-reset",
+                ("board-range-reset", dataset),
                 icon::RESET,
                 Tone::Quiet,
                 Control::Compact,
                 t,
             )
-            .debug_selector(|| "board-range-reset".into())
+            .debug_selector(move || control_id("board-range-reset", dataset))
             .tooltip("Reset this range")
             .accessibility_label("Reset this range")
             .disabled(busy || !self.active())
-            .on_click(cx.listener(|w, _, _, cx| w.reset_board_range(cx))),
+            .on_click(cx.listener(move |w, _, _, cx| w.reset_board_range(dataset, cx))),
         )
     }
 }
@@ -202,13 +215,18 @@ impl Studio {
     pub(in crate::workspace) fn range_slider(&self) -> Entity<SliderState> {
         self.canvas
             .as_ref()
-            .and_then(|canvas| canvas.range.as_ref())
+            .and_then(|canvas| canvas.sets[0].range.as_ref())
             .and_then(|range| range.slider.clone())
             .unwrap()
     }
 
     pub(super) fn mount_range(&mut self, cx: &mut Context<Workspace>) {
-        if let Some(range) = self.canvas.as_mut().and_then(|c| c.range.as_mut()) {
+        for range in self
+            .canvas
+            .iter_mut()
+            .flat_map(|c| &mut c.sets)
+            .filter_map(|s| s.range.as_mut())
+        {
             range.mount(cx);
         }
     }
@@ -224,8 +242,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let Some(studio) = self
-            .board
-            .as_mut()
+            .board_mut()
             .filter(|s| s.page == Page::View && s.pending.is_none())
         else {
             return;
@@ -233,10 +250,15 @@ impl Workspace {
         let Some(canvas) = studio.canvas.as_mut() else {
             return;
         };
-        let Some(range) = canvas.range.as_mut() else {
+        let Some(range) = canvas
+            .sets
+            .iter_mut()
+            .filter_map(|s| s.range.as_mut())
+            .find(|r| r.slider.as_ref() == Some(slider))
+        else {
             return;
         };
-        if range.slider.as_ref() != Some(slider) || last >= range.labels.len() || first > last {
+        if last >= range.labels.len() || first > last {
             return;
         }
         let changed = (first, last) != (range.first, range.last);
@@ -257,12 +279,12 @@ impl Workspace {
         cx.notify();
     }
 
-    fn reset_board_range(&mut self, cx: &mut Context<Self>) {
-        if let Some(studio) = self.board.as_mut()
+    fn reset_board_range(&mut self, dataset: usize, cx: &mut Context<Self>) {
+        if let Some(studio) = self.board_mut()
             && studio.page == Page::View
             && studio.pending.is_none()
             && let Some(canvas) = studio.canvas.as_mut()
-            && let Some(range) = &mut canvas.range
+            && let Some(range) = canvas.sets.get_mut(dataset).and_then(|s| s.range.as_mut())
         {
             range.reset();
             range.mount(cx);
@@ -305,11 +327,11 @@ mod tests {
             &[Some("2026-01-01"), Some("West"), Some("40"), Some("50")],
             &[Some("2026-02-01"), Some("East"), Some("8"), Some("10")],
         ]);
-        c.range.as_mut().unwrap().last = 1;
+        c.sets[0].range.as_mut().unwrap().last = 1;
         c.recompute();
         assert_eq!(c.sets[0].rows, [0, 1, 3]);
         assert_eq!(rate(&c), "40%");
-        c.select(Some(c.filters[0].key));
+        c.select(Some(c.sets[0].filters[0].key));
         assert_eq!(c.sets[0].rows, [0, 1]);
         assert_eq!(rate(&c), "20%");
         c.select(Some(Selection {
@@ -322,7 +344,7 @@ mod tests {
         assert_eq!(c.sets[0].rows, [0, 1]);
         c.select(None);
         assert_eq!(c.sets[0].rows, [0, 1, 2, 3]);
-        assert!(!c.range.as_ref().unwrap().active());
+        assert!(!c.sets[0].range.as_ref().unwrap().active());
     }
 
     #[test]
@@ -336,17 +358,17 @@ mod tests {
         ]);
         assert_eq!(rate(&c), "75%");
         assert!(c.views[0].caption.contains("2 skipped"));
-        let r = c.range.as_mut().unwrap();
+        let r = c.sets[0].range.as_mut().unwrap();
         assert_eq!(r.labels.len(), 3);
         assert_ne!(r.labels[0].label, r.labels[1].label);
         r.last = 1;
         c.recompute();
         assert_eq!(rate(&c), "—");
         assert!(c.views[0].caption.contains("Zero denominator"));
-        c.select(Some(c.filters[1].key));
+        c.select(Some(c.sets[0].filters[1].key));
         assert!(c.sets[0].rows.is_empty());
         assert_eq!(rate(&c), "—");
-        assert!(canvas(&[]).range.is_none());
-        assert!(canvas(&[&[None, None, None, None]]).range.is_none());
+        assert!(canvas(&[]).sets[0].range.is_none());
+        assert!(canvas(&[&[None, None, None, None]]).sets[0].range.is_none());
     }
 }

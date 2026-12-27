@@ -4974,6 +4974,12 @@ impl Workspace {
                     crate::agent::tools::Tool::ReadQueryTab => {
                         Some("Reads the SQL text of the named open query tab.")
                     }
+                    crate::agent::tools::Tool::RenderDashboard => Some(
+                        "Opens a dashboard tab using local results from this chat. No SQL runs.",
+                    ),
+                    crate::agent::tools::Tool::GetTheme => {
+                        Some("Shares the active theme and light and dark theme names.")
+                    }
                     crate::agent::tools::Tool::OpenTable => {
                         Some("Opens a new tab and brings it to the front. Nothing is run.")
                     }

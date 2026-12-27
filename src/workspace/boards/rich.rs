@@ -375,8 +375,27 @@ fn ink(t: Theme, bg: Srgb) -> Srgb {
     }
 }
 
-fn shade(t: Theme, tint: Srgb, strength: f32) -> Srgb {
-    tint.over(t.bg, 0.08 + 0.87 * strength)
+fn negative_tint(t: Theme) -> Srgb {
+    if t.danger.distance(t.accent) < 40. {
+        t.text
+    } else {
+        t.danger
+    }
+}
+
+// A measured zero must stand apart from the card and from missing values.
+// Calculate the ramp once per sign, using the same endpoints for the legend.
+fn ramp(t: Theme, tint: Srgb) -> impl Fn(f32) -> Srgb {
+    let contrast = |c| contrast_ratio(c, t.bg).min(contrast_ratio(c, t.panel));
+    let high = (0..=10)
+        .map(|step| t.text.over(tint, step as f32 / 10.))
+        .find(|&c| contrast(c) >= 3.)
+        .unwrap_or(t.text);
+    let low = (4..=20)
+        .map(|step| high.over(t.bg, step as f32 / 20.))
+        .find(|&c| contrast(c) >= 1.5)
+        .unwrap_or(high);
+    move |strength| high.over(low, strength)
 }
 
 impl Heatmap {
@@ -398,7 +417,7 @@ impl Heatmap {
             label = label.child(line(low.clone()));
         }
         // Stack the two signs to show that both use the same endpoints.
-        let mut ramp = div().flex().flex_col().gap(px(1.)).flex_shrink_0();
+        let mut bands = div().flex().flex_col().gap(px(1.)).flex_shrink_0();
         let height = if key.negative && key.nonnegative {
             5.
         } else {
@@ -406,26 +425,27 @@ impl Heatmap {
         };
         for tint in [
             key.nonnegative.then_some(t.accent),
-            key.negative.then_some(t.danger),
+            key.negative.then_some(negative_tint(t)),
         ]
         .into_iter()
         .flatten()
         {
+            let shade = ramp(t, tint);
             let swatch = |strength| {
                 div()
                     .w(px(12.))
                     .h(px(height))
                     .rounded(px(2.))
-                    .bg(shade(t, tint, strength))
+                    .bg(shade(strength))
             };
             let band = strip().gap(px(2.));
-            ramp = ramp.child(if key.low.is_some() {
+            bands = bands.child(if key.low.is_some() {
                 band.children((0..=4).map(|step| swatch(step as f32 / 4.)))
             } else {
                 band.child(swatch(self.strength(self.peak)))
             });
         }
-        Some(label.child(ramp).child(line(key.high.clone())))
+        Some(label.child(bands).child(line(key.high.clone())))
     }
 
     pub(super) fn render(&self, id: usize, t: Theme, cx: &Context<Workspace>) -> gpui::Div {
@@ -464,6 +484,8 @@ impl Heatmap {
             .flex_col()
             .gap(px(4.))
             .child(head);
+        let positive = ramp(t, t.accent);
+        let negative = ramp(t, negative_tint(t));
         for (j, group) in self.groups.iter().enumerate() {
             let mut band = row().child(label(&group.label));
             for (i, x) in self.x.iter().enumerate() {
@@ -473,8 +495,12 @@ impl Heatmap {
                     band = band.child(frame.bg(t.panel).text_color(t.text_muted).child("—"));
                     continue;
                 };
-                let tint = if *value < 0. { t.danger } else { t.accent };
-                let bg = shade(t, tint, self.strength(*value));
+                let strength = self.strength(*value);
+                let bg = if *value < 0. {
+                    negative(strength)
+                } else {
+                    positive(strength)
+                };
                 let keys = [x.key, group.key];
                 let tip = format!(
                     "{}  ·  {}  ·  {text}  ·  Filter board",
@@ -804,12 +830,26 @@ mod tests {
     }
 
     #[test]
-    fn every_heatmap_tint_keeps_values_legible() {
-        for t in [Theme::dark(), Theme::light()] {
-            for tint in [t.accent, t.danger] {
-                for step in 0..=100 {
-                    let bg = tint.over(t.bg, step as f32 / 100.);
-                    assert!(contrast_ratio(ink(t, bg), bg) >= 4.5);
+    fn every_heatmap_tint_keeps_low_values_visible_and_labels_legible() {
+        use visual::Tone::*;
+        for base in Theme::built_in() {
+            for tone in [Accent, Positive, Warning, Danger] {
+                let t = tone.apply(base);
+                let positive = ramp(t, t.accent);
+                let negative = ramp(t, negative_tint(t));
+                assert_ne!(positive(1.), negative(1.), "{} · {tone:?}", t.name);
+                for shade in [positive, negative] {
+                    for step in 0..=100 {
+                        let bg = shade(step as f32 / 100.);
+                        assert!(contrast_ratio(ink(t, bg), bg) >= 4.5);
+                        for surface in [t.bg, t.panel] {
+                            assert!(
+                                contrast_ratio(surface, bg) >= 1.5,
+                                "{} · {tone:?} · {step}",
+                                t.name
+                            );
+                        }
+                    }
                 }
             }
         }

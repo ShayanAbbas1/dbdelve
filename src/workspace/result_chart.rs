@@ -9,6 +9,8 @@ use crate::ui::choice_button;
 use gpui_component::chart::{AreaChart, BarChart, LineChart};
 use serde::{Deserialize, Serialize};
 
+pub(super) mod points;
+
 pub(super) const LIMIT: usize = 256;
 const MAX_CARDS: usize = 24;
 const MAX_KEY_BYTES: usize = 4096;
@@ -20,12 +22,15 @@ pub(super) enum Kind {
     Bar,
     Line,
     Area,
+    Scatter,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Spec {
     kind: Kind,
+    #[serde(default)]
+    tone: visual::Tone,
     x: usize,
     // None counts rows by category, including non-numeric data.
     y: Option<usize>,
@@ -33,7 +38,64 @@ pub(super) struct Spec {
 
 impl Spec {
     pub(super) fn valid(self, columns: usize) -> bool {
-        self.x < columns && self.y.is_none_or(|i| i < columns && i != self.x)
+        self.x < columns
+            && (self.kind != Kind::Scatter || self.y.is_some())
+            && self.y.is_none_or(|i| i < columns && i != self.x)
+    }
+
+    fn with_axis(self, horizontal: bool, column: usize) -> Self {
+        // With exactly two numeric columns, users must be able to swap them
+        // without ever entering an invalid intermediary state.
+        if self.kind == Kind::Scatter
+            && let Some(y) = self.y
+            && column == if horizontal { y } else { self.x }
+        {
+            Self {
+                x: y,
+                y: Some(self.x),
+                ..self
+            }
+        } else if horizontal {
+            Self {
+                x: column,
+                y: self.y.filter(|&y| y != column),
+                ..self
+            }
+        } else {
+            Self {
+                y: Some(column),
+                ..self
+            }
+        }
+    }
+
+    fn with_kind(self, kind: Kind, result: &db::QueryResult) -> Self {
+        let mut next = Self { kind, ..self };
+        if kind == Kind::Scatter && self.kind != kind {
+            // Scan on click, never on a pointer redraw. Preserve numeric
+            // choices, replacing a categorical axis or row count where possible.
+            let numeric = |i| {
+                result
+                    .rows
+                    .iter()
+                    .take(32)
+                    .any(|r| number(r.get(i)).is_some())
+            };
+            let columns = 0..result.columns.len();
+            if !numeric(self.x) {
+                next.x = columns
+                    .clone()
+                    .find(|&i| Some(i) != self.y && numeric(i))
+                    .unwrap_or(self.x);
+            }
+            if self.y.is_none_or(|i| !numeric(i)) {
+                next.y = columns
+                    .clone()
+                    .find(|&i| i != next.x && numeric(i))
+                    .or_else(|| (0..result.columns.len()).find(|&i| i != next.x));
+            }
+        }
+        next
     }
 
     fn suggest(result: &db::QueryResult) -> Self {
@@ -51,6 +113,7 @@ impl Spec {
         }
         Self {
             kind: Kind::Bar,
+            tone: Default::default(),
             x,
             y,
         }
@@ -159,6 +222,8 @@ impl Chart {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub(super) struct Snapshot {
     pub(super) kind: Kind,
+    #[serde(default)]
+    pub(super) tone: visual::Tone,
     pub(super) title: String,
     pub(super) coverage: String,
     pub(super) points: Vec<(String, f64)>,
@@ -311,6 +376,15 @@ impl Snapshot {
                     1.
                 }
             };
+            if spec.kind == Kind::Scatter {
+                if let Some(x) = number(key) {
+                    // The numeric axis must retain its full precision, including
+                    // duplicate values, through the snapshot's text labels.
+                    points.push((x.to_string(), value));
+                    used += 1;
+                }
+                continue;
+            }
             // Category scales coalesce identical display labels, even those
             // made identical by ellipsizing or by a literal "NULL".
             let base = match key {
@@ -345,6 +419,7 @@ impl Snapshot {
         }
         Self {
             kind: spec.kind,
+            tone: spec.tone,
             title,
             coverage,
             points,
@@ -352,10 +427,11 @@ impl Snapshot {
     }
 
     pub(super) fn plot(&self, id: usize, t: Theme) -> AnyElement {
-        self.plot_in(id, t.accent.into())
+        self.plot_in(id, self.tone.apply(t))
     }
 
-    pub(super) fn plot_in(&self, id: usize, color: gpui::Hsla) -> AnyElement {
+    pub(super) fn plot_in(&self, id: usize, t: Theme) -> AnyElement {
+        let color = gpui::Hsla::from(t.accent);
         let data = self.points.clone();
         let ticks = if data.iter().any(|(x, _)| x.chars().count() > 10) {
             2
@@ -365,10 +441,14 @@ impl Snapshot {
             4
         };
         let main = id == 0;
-        let id = ("result-plot", id);
+        let plot_id = ("result-plot", id);
         if data.is_empty() {
             return div()
-                .child("No rows to plot. Choose another column or try Row count.")
+                .child(if self.kind == Kind::Scatter {
+                    "No numeric pairs to plot. Choose two numeric columns."
+                } else {
+                    "No rows to plot. Choose another column or try Row count."
+                })
                 .into_any_element();
         }
         // A filter can leave one category. An area with no segment would
@@ -382,9 +462,15 @@ impl Snapshot {
         let show_values =
             main && data.len() <= 8 && data.iter().all(|(_, v)| v.fract() == 0. && v.abs() < 1e6);
         let plot = match kind {
+            Kind::Scatter => {
+                let numeric = data
+                    .iter()
+                    .filter_map(|(x, y)| Some((number(Some(x))?, *y)));
+                points::Data::scatter(numeric).plot(id, t)
+            }
             Kind::Bar => {
                 let bars = BarChart::new(data)
-                    .id(id)
+                    .id(plot_id)
                     .appear(false)
                     .band(|p| p.0.clone())
                     .value(|p| p.1)
@@ -408,7 +494,7 @@ impl Snapshot {
                 }
             }
             Kind::Line => LineChart::new(data)
-                .id(id)
+                .id(plot_id)
                 .appear(false)
                 .x(|p| p.0.clone())
                 .y(|p| p.1)
@@ -424,7 +510,7 @@ impl Snapshot {
                 .stroke(color)
                 .into_any_element(),
             Kind::Area => AreaChart::new(data)
-                .id(id)
+                .id(plot_id)
                 .appear(false)
                 .x(|p| p.0.clone())
                 .y(|p| p.1)
@@ -514,13 +600,21 @@ pub(crate) fn render_chart(
         (Kind::Bar, "Bar", "chart-bar"),
         (Kind::Line, "Line", "chart-line"),
         (Kind::Area, "Area", "chart-area"),
+        (Kind::Scatter, "Scatter", "chart-scatter"),
     ] {
+        let source = grid.shared_result();
         kinds = kinds.child(
-            segmented_choice(id, label, spec.kind == kind, true, t)
-                .debug_selector(move || id.into())
-                .on_click(cx.listener(move |w, _, _, cx| {
-                    w.choose_chart(revision, Spec { kind, ..spec }, cx)
-                })),
+            segmented_choice(
+                id,
+                label,
+                spec.kind == kind,
+                kind != Kind::Scatter || result.columns.len() >= 2,
+                t,
+            )
+            .debug_selector(move || id.into())
+            .on_click(cx.listener(move |w, _, _, cx| {
+                w.choose_chart(revision, spec.with_kind(kind, &source), cx)
+            })),
         );
     }
     let mut controls = div()
@@ -547,19 +641,11 @@ pub(crate) fn render_chart(
                                     .update(cx, |w, cx| w.choose_chart(revision, choice, cx));
                             })
                     };
-                    if axis == "Y" {
+                    if axis == "Y" && spec.kind != Kind::Scatter {
                         menu = menu.item(item("Row count".into(), Spec { y: None, ..spec }));
                     }
                     for (i, col) in source.columns.iter().enumerate() {
-                        let choice = if axis == "X" {
-                            Spec {
-                                x: i,
-                                y: spec.y.filter(|&y| y != i),
-                                ..spec
-                            }
-                        } else {
-                            Spec { y: Some(i), ..spec }
-                        };
+                        let choice = spec.with_axis(axis == "X", i);
                         menu = menu.item(item(format!("{} · {}", i + 1, short(&col.name)), choice));
                     }
                     menu
@@ -920,10 +1006,11 @@ fn read_cards(path: &std::path::Path) -> Result<Vec<Snapshot>, String> {
                 || card.coverage.len() > 256
                 || card.points.is_empty()
                 || card.points.len() > LIMIT
-                || card
-                    .points
-                    .iter()
-                    .any(|(label, value)| label.len() > 128 || !plottable(*value))
+                || card.points.iter().any(|(label, value)| {
+                    label.len() > 128
+                        || !plottable(*value)
+                        || (card.kind == Kind::Scatter && number(Some(label)).is_none())
+                })
         })
     {
         return Err(invalid.into());
@@ -948,6 +1035,7 @@ mod tests {
             &db::result(&["department", "orders"], rows),
             Spec {
                 kind: Kind::Bar,
+                tone: Default::default(),
                 x: 0,
                 y,
             },
@@ -1026,6 +1114,54 @@ mod tests {
         assert_eq!(axis.label(-0.015000001), "-0.015");
         assert_eq!(axis.label(-1e-9), "0");
         assert_eq!(tooltip_number(-12345.6789).to_string(), "-12,345.6789");
+    }
+
+    #[test]
+    fn scatter_keeps_numeric_x_and_semantic_tones_in_snapshots() {
+        let result = db::result(
+            &["label", "reading", "day"],
+            &[
+                &[Some("A"), Some("4"), Some("12345678901.23456")],
+                &[Some("B"), Some("5"), Some("12345678901.23456")],
+                &[Some("C"), Some("6"), Some("NaN")],
+            ],
+        );
+        let base = Spec::suggest(&result);
+        let spec = Spec {
+            tone: visual::Tone::Warning,
+            ..base.with_kind(Kind::Scatter, &result)
+        };
+        assert_eq!((spec.x, spec.y), (2, Some(1)));
+        assert!(!Spec { y: None, ..spec }.valid(3));
+        let swapped = spec.with_axis(true, 1);
+        assert_eq!((swapped.x, swapped.y), (1, Some(2)));
+        assert_eq!(spec.with_axis(false, 2), swapped);
+        assert_eq!(swapped.with_axis(false, 1), spec);
+        let saved = Snapshot::project(&result, spec);
+        assert_eq!(
+            saved.points,
+            [
+                ("12345678901.23456".into(), 4.),
+                ("12345678901.23456".into(), 5.)
+            ]
+        );
+        let encoded = serde_json::to_string(&saved).unwrap();
+        let restored: Snapshot = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(saved, restored);
+        assert_eq!(restored.tone, visual::Tone::Warning);
+        assert_ne!(
+            restored.tone.apply(Theme::light()).accent,
+            restored.tone.apply(Theme::dark()).accent
+        );
+        assert!(
+            serde_json::from_str::<Spec>(r##"{"kind":"line","x":0,"y":1,"tone":"#ff8800"}"##)
+                .is_err()
+        );
+        let legacy: Snapshot = serde_json::from_str(
+            r#"{"kind":"bar","title":"t","coverage":"ok","points":[["old",5]]}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.tone, visual::Tone::Accent);
     }
 
     #[test]

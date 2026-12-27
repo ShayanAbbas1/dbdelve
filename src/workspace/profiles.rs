@@ -1612,7 +1612,6 @@ impl Workspace {
         let retargeted = profile.config.retargets(&config);
         if retargeted {
             self.dashboard = None;
-            self.board = None;
         }
         let reconnect = target_changed && !matches!(profile.state, ProfileState::Idle);
         // The visibility dialog's consent was given for the target it described.
@@ -1749,6 +1748,8 @@ impl Workspace {
                         .any(|tab| tab.results.read(cx).delegate().has_pending());
                 forget_what_was_read(profile, window, cx);
             }
+            // Removing a split pane may activate a different profile.
+            self.drop_board_tabs(index);
         }
         if discarded {
             self.note(
@@ -2101,7 +2102,6 @@ impl Workspace {
         }
 
         self.dashboard = None;
-        self.board = None;
         self.leave_database(window, cx);
 
         let Some(index) = self.active else {
@@ -2288,9 +2288,9 @@ impl Workspace {
         // A surviving split pane can become active directly, without
         // activate_profile clearing the departing connection's snapshots.
         self.dashboard = None;
-        self.board = None;
         self.active = None;
         self.leave_connection(&departing, window, cx);
+        self.drop_board_tabs(index);
         self.remember_profiles(cx);
         self.rebuild_connections(cx);
         if was_split && self.view_mode() == crate::sidebar::ViewMode::Complex {
@@ -4429,7 +4429,6 @@ impl Workspace {
         }
         if self.active != Some(index) {
             self.dashboard = None;
-            self.board = None;
         }
         self.active = Some(index);
         self.crumb_picker = None;
@@ -4567,7 +4566,6 @@ impl Workspace {
         let stopped = self.abandon_import(&id, cx);
 
         self.dashboard = None;
-        self.board = None;
         let removed = self.profiles.remove(index);
         // Removal does not pass through `set_agent_visible`, so it sweeps here
         // too: a call waiting on this profile has nothing left to be about.

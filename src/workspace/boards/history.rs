@@ -9,7 +9,7 @@ const STEPS: usize = 32;
 #[derive(PartialEq)]
 struct Filters {
     selections: Vec<Selection>,
-    range: Option<(usize, usize)>,
+    ranges: Vec<(usize, usize)>,
 }
 
 #[derive(Default)]
@@ -22,7 +22,12 @@ impl Canvas {
     pub(super) fn remember_filters(&mut self) {
         let next = Filters {
             selections: self.selections.clone(),
-            range: self.range.as_ref().map(|r| (r.first, r.last)),
+            ranges: self
+                .sets
+                .iter()
+                .filter_map(|s| s.range.as_ref())
+                .map(|r| (r.first, r.last))
+                .collect(),
         };
         let history = &mut self.history;
         // A drag that ends where it began must not discard the forward path.
@@ -57,7 +62,12 @@ impl Canvas {
         }
         let entry = &history.entries[history.current];
         self.selections.clone_from(&entry.selections);
-        if let (Some(range), Some((first, last))) = (&mut self.range, entry.range) {
+        for (range, &(first, last)) in self
+            .sets
+            .iter_mut()
+            .filter_map(|s| s.range.as_mut())
+            .zip(&entry.ranges)
+        {
             range.reset();
             range.first = first;
             range.last = last;

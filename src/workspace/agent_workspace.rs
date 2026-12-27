@@ -293,7 +293,7 @@ impl Workspace {
                     },
                 );
             }
-            Tool::OpenQueryTab | Tool::OpenTable => {
+            Tool::OpenQueryTab | Tool::OpenTable | Tool::RenderDashboard => {
                 let Some(expected_config) = expected_config else {
                     self.agent_answered(
                         id,
@@ -436,6 +436,43 @@ impl Workspace {
                     status: Status::Failed,
                     text: busy.to_string(),
                 },
+                Tool::RenderDashboard
+                    if self.settings.agent_policy.tool_level(tool).is_none_or(
+                        |level| match level {
+                            crate::agent::policy::PolicyLevel::Deny => true,
+                            crate::agent::policy::PolicyLevel::Ask => decision.is_none(),
+                            crate::agent::policy::PolicyLevel::Auto => false,
+                        },
+                    ) =>
+                {
+                    Reply {
+                        status: Status::RefusedByPolicy,
+                        text: "Open tabs permission changed. Request this dashboard again.".into(),
+                    }
+                }
+                Tool::RenderDashboard => {
+                    let opened = self
+                        .dashboard_request(&profile_id, &args)
+                        .and_then(|results| {
+                            let refs: Vec<_> = results.iter().collect();
+                            self.try_open_agent_boards(
+                                &refs,
+                                args.layout.clone().unwrap_or_default(),
+                                window,
+                                cx,
+                            )
+                        });
+                    match opened {
+                        Ok(()) => Reply {
+                            status: Status::Executed,
+                            text: "Dashboard validated and opened in a tab.".into(),
+                        },
+                        Err(text) => Reply {
+                            status: Status::Failed,
+                            text,
+                        },
+                    }
+                }
                 Tool::OpenQueryTab => self.agent_open_query_tab(&profile_id, &args, window, cx),
                 Tool::OpenTable if args.view == Some(TableView::Diagram) => {
                     self.agent_open_diagram(&profile_id, &args, window, cx)
@@ -519,6 +556,7 @@ impl Workspace {
                                 query_state_rows(query),
                             ),
                             ObjectBody::Structure { .. } => ("structure", false, None, None),
+                            ObjectBody::Board(_) => ("dashboard", false, None, None),
                             ObjectBody::Diagram { .. } => ("diagram", false, None, None),
                             ObjectBody::Routine(_) => ("routine", false, None, None),
                             ObjectBody::Users { .. } => ("users", false, None, None),

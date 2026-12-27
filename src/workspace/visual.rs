@@ -1,6 +1,10 @@
 //! A dashboard describes views of the result already in memory. JSON and
 //! Luau pass the same type and column checks before any renderer sees them.
 
+use crate::{
+    db::Column,
+    theme::{Theme, color::contrast_ratio},
+};
 use mlua::{
     Error, Lua, StdLib, Table, Value, VmState,
     chunk::{ChunkMode, Compiler},
@@ -27,9 +31,52 @@ pub(super) const LUA_EXAMPLE: &str = r#"return dashboard {
     },
 }"#;
 
+#[derive(Clone, Copy, Default, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Tone {
+    #[default]
+    Accent,
+    Positive,
+    Warning,
+    Danger,
+}
+
+impl Tone {
+    pub(super) fn apply(self, mut t: Theme) -> Theme {
+        t.accent = match self {
+            Self::Accent => t.accent,
+            Self::Positive => t.success,
+            Self::Warning => t.syntax_number,
+            Self::Danger => t.danger,
+        };
+        // Imported theme tokens are not necessarily suitable for filled
+        // controls. Move toward the theme's text only as far as necessary.
+        t.accent = (0..=20)
+            .map(|step| t.text.over(t.accent, step as f32 / 20.))
+            .find(|&ink| contrast_ratio(ink, t.bg) >= 4.5 && contrast_ratio(ink, t.panel) >= 4.5)
+            .unwrap_or(t.text);
+        t.on_accent = t.bg;
+        t
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Filter {
+    pub dataset: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filter: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub range: Option<usize>,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Board {
+    #[serde(default)]
+    pub tone: Tone,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub filters: Vec<Filter>,
     pub title: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub filter: Option<usize>,
@@ -43,6 +90,8 @@ pub(super) struct Board {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Card {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tone: Option<Tone>,
     pub title: String,
     pub kind: Kind,
     #[serde(default, skip_serializing_if = "is_primary")]
@@ -71,6 +120,8 @@ pub(super) enum Kind {
     Kpi,
     Bar,
     Line,
+    Scatter,
+    Map,
     Area,
     Ranking,
     Heatmap,
@@ -192,8 +243,10 @@ impl Card {
         } else if self.denominator.is_some() {
             return Err("Only a ratio uses a denominator column.");
         }
-        if self.kind != Kind::Heatmap && self.group.is_some() {
-            return Err("Only a heatmap uses a group column.");
+        if self.group.is_some()
+            && (!matches!(self.kind, Kind::Heatmap | Kind::Line) || self.x == self.group)
+        {
+            return Err("A group must differ from x and requires a heatmap or line.");
         }
         if self.kind != Kind::Heatmap && self.relative {
             return Err("Only a heatmap supports relative shading.");
@@ -209,6 +262,17 @@ impl Card {
                     || self.aggregate == Aggregate::None =>
             {
                 return Err("A heatmap needs different x and group columns and an aggregate.");
+            }
+            Kind::Map | Kind::Scatter => {
+                return if self.aggregate != Aggregate::None
+                    || self.x.is_none()
+                    || self.x == self.y
+                    || (self.kind == Kind::Scatter && self.y.is_none())
+                {
+                    Err("Use distinct x and y without aggregation, or x alone for WKT maps.")
+                } else {
+                    Ok(())
+                };
             }
             Kind::Table => {
                 return if self.x.is_none() && self.y.is_none() && self.aggregate == Aggregate::None
@@ -234,11 +298,93 @@ impl Card {
     }
 }
 
+#[cfg(test)]
 pub(super) fn parse(source: &str, columns: usize) -> Result<Board, String> {
     parse_multi(source, &[columns])
 }
 
+#[cfg(test)]
 pub(super) fn parse_multi(source: &str, widths: &[usize]) -> Result<Board, String> {
+    parse_bound(source, widths, &[])
+}
+
+pub(super) fn parse_columns(source: &str, datasets: &[&[Column]]) -> Result<Board, String> {
+    let widths: Vec<_> = datasets.iter().map(|cols| cols.len()).collect();
+    parse_bound(source, &widths, datasets)
+}
+
+// Bind names once. Projections and history keep positions in the same snapshot.
+pub(super) fn resolve_columns(
+    object: &mut Json,
+    fields: &[&str],
+    columns: &[Column],
+) -> Result<(), String> {
+    for &key in fields {
+        let Some(name) = object[key].as_str() else {
+            continue;
+        };
+        let mut matches = columns.iter().enumerate().filter(|(_, c)| c.name == name);
+        let label = || name.chars().take(80).collect::<String>();
+        let Some((index, _)) = matches.next() else {
+            return Err(format!(
+                "Unknown column {:?} for {key}. Check the exact result name.",
+                label()
+            ));
+        };
+        if matches.next().is_some() {
+            return Err(format!(
+                "Ambiguous column {:?} for {key}. Use a zero-based index.",
+                label()
+            ));
+        }
+        object[key] = Json::from(index);
+    }
+    Ok(())
+}
+
+// serde_json::Value normally keeps the last copy of a field. Resolve column
+// names only after checking the board, card and filter objects for duplicates.
+struct Fields<const ROOT: bool>(Json);
+
+impl<'de, const ROOT: bool> Deserialize<'de> for Fields<ROOT> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Object<const BOARD: bool>;
+        impl<'de, const BOARD: bool> serde::de::Visitor<'de> for Object<BOARD> {
+            type Value = Fields<BOARD>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a layout object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut fields: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut object = Map::new();
+                while let Some(key) = fields.next_key::<String>()? {
+                    if object.contains_key(&key) {
+                        return Err(serde::de::Error::custom(format!("duplicate field {key:?}")));
+                    }
+                    let value = if BOARD && matches!(key.as_str(), "cards" | "filters") {
+                        let entries = fields.next_value::<Vec<Fields<false>>>()?;
+                        Json::Array(entries.into_iter().map(|v| v.0).collect())
+                    } else {
+                        fields.next_value()?
+                    };
+                    object.insert(key, value);
+                }
+                Ok(Fields(Json::Object(object)))
+            }
+        }
+        deserializer.deserialize_map(Object::<ROOT>)
+    }
+}
+
+pub(super) fn chart_fields(source: &str) -> Result<Json, serde_json::Error> {
+    serde_json::from_str::<Fields<false>>(source).map(|f| f.0)
+}
+
+fn parse_bound(source: &str, widths: &[usize], datasets: &[&[Column]]) -> Result<Board, String> {
     if !(1..=MAX_DATASETS).contains(&widths.len()) {
         return Err(format!("A dashboard needs 1–{MAX_DATASETS} datasets."));
     }
@@ -249,23 +395,42 @@ pub(super) fn parse_multi(source: &str, widths: &[usize]) -> Result<Board, Strin
     if source.is_empty() || source.contains('\0') {
         return Err("Enter a JSON object or Luau code returning a dashboard.".into());
     }
-    let board: Board = if source.starts_with('{') {
-        serde_json::from_str(source)
-    } else {
-        let object = run_luau(source).map_err(|e| {
-            format!(
-                "Luau error · {}",
-                e.to_string().chars().take(240).collect::<String>()
-            )
-        })?;
-        serde_json::from_value(object)
-    }
-    .map_err(|e| {
+    let invalid = |e: serde_json::Error| {
         format!(
             "Invalid dashboard · {}",
             e.to_string().chars().take(240).collect::<String>()
         )
-    })?;
+    };
+    let mut object: Json = if source.starts_with('{') {
+        serde_json::from_str::<Fields<true>>(source)
+            .map_err(invalid)?
+            .0
+    } else {
+        run_luau(source).map_err(|e| {
+            format!(
+                "Luau error · {}",
+                e.to_string().chars().take(240).collect::<String>()
+            )
+        })?
+    };
+    if let Some(primary) = datasets.first() {
+        resolve_columns(&mut object, &["filter", "range"], primary)?;
+        for (key, fields) in [
+            ("cards", &["x", "y", "group", "denominator"][..]),
+            ("filters", &["filter", "range"][..]),
+        ] {
+            if let Some(items) = object.get_mut(key).and_then(Json::as_array_mut) {
+                for (i, item) in items.iter_mut().enumerate() {
+                    let dataset = item["dataset"].as_u64().unwrap_or(0) as usize;
+                    if let Some(columns) = datasets.get(dataset) {
+                        resolve_columns(item, fields, columns)
+                            .map_err(|e| format!("{key}[{i}] · Dataset {dataset} · {e}"))?;
+                    }
+                }
+            }
+        }
+    }
+    let board: Board = serde_json::from_value(object).map_err(invalid)?;
     if !title_ok(&board.title) {
         return Err("Give the dashboard a single-line title of 1–100 characters.".into());
     }
@@ -278,6 +443,28 @@ pub(super) fn parse_multi(source: &str, widths: &[usize]) -> Result<Board, Strin
     }
     if board.range.is_some_and(|i| i >= columns) {
         return Err("Choose a range column in this result.".into());
+    }
+    for (i, filter) in board.filters.iter().enumerate() {
+        let Some(&width) = widths.get(filter.dataset) else {
+            return Err(format!("Filter {} · Dataset outside this board.", i + 1));
+        };
+        if (filter.filter.is_none() && filter.range.is_none())
+            || filter.filter.is_some_and(|c| c >= width)
+            || filter.range.is_some_and(|c| c >= width)
+        {
+            return Err(format!(
+                "Filter {} · Choose a filter or range column in dataset {}.",
+                i + 1,
+                filter.dataset
+            ));
+        }
+        if (filter.dataset == 0 && (board.filter.is_some() || board.range.is_some()))
+            || board.filters[..i]
+                .iter()
+                .any(|f| f.dataset == filter.dataset)
+        {
+            return Err("Use one filter and range definition per dataset.".into());
+        }
     }
     for (index, card) in board.cards.iter().enumerate() {
         let Some(&width) = widths.get(card.dataset) else {
@@ -305,6 +492,7 @@ end
 return {
     dashboard = function(options) return options end,
     kpi = card("kpi"), bar = card("bar"), line = card("line"),
+    scatter = card("scatter"), map = card("map"),
     area = card("area"), ranking = card("ranking"),
     heatmap = card("heatmap"), data_table = card("table"),
 }
@@ -347,9 +535,7 @@ fn run_luau(source: &str) -> mlua::Result<Json> {
 // Traverse only the three expected levels. A generic recursive conversion
 // would expand aliases or loop on a cyclic table before checking its shape.
 fn object(table: Table, board: bool) -> mlua::Result<Json> {
-    // Bound extraction before serde checks the field names. Card constructors
-    // also add kind, so a fully specified ratio heatmap has eleven fields.
-    let max_fields = if board { 5 } else { 11 };
+    let max_fields = if board { 7 } else { 12 };
     let mut map = Map::new();
     for pair in table.pairs::<Value, Value>() {
         let (key, value) = pair?;
@@ -366,7 +552,10 @@ fn object(table: Table, board: bool) -> mlua::Result<Json> {
             }
             Value::Integer(i) => Json::from(i),
             Value::Boolean(b) => Json::from(b),
-            Value::Table(cards) if board && key == "cards" => cards_array(cards)?,
+            Value::Table(cards) if board && key == "cards" => object_array(cards, MAX_CARDS)?,
+            Value::Table(filters) if board && key == "filters" => {
+                object_array(filters, MAX_DATASETS)?
+            }
             _ => return Err(Error::runtime(format!("Invalid value for {key}."))),
         };
         map.insert(key, value);
@@ -374,17 +563,17 @@ fn object(table: Table, board: bool) -> mlua::Result<Json> {
     Ok(Json::Object(map))
 }
 
-fn cards_array(cards: Table) -> mlua::Result<Json> {
+fn object_array(cards: Table, limit: usize) -> mlua::Result<Json> {
     let len = cards.raw_len();
-    if !(1..=MAX_CARDS).contains(&len) {
-        return Err(Error::runtime(format!("Include 1–{MAX_CARDS} cards.")));
+    if !(1..=limit).contains(&len) {
+        return Err(Error::runtime(format!("Include 1–{limit} entries.")));
     }
     let mut array = vec![Json::Null; len];
     for pair in cards.pairs::<Value, Table>() {
         let (index, card) = pair?;
         let Some(i) = index.as_usize().filter(|i| (1..=len).contains(i)) else {
             return Err(Error::runtime(
-                "Cards must form a consecutive list starting at 1.",
+                "Entries must form a consecutive list starting at 1.",
             ));
         };
         array[i - 1] = object(card, false)?;
@@ -395,6 +584,32 @@ fn cards_array(cards: Table) -> mlua::Result<Json> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn semantic_inks_have_contrast_on_controls_and_card_backgrounds() {
+        for base in Theme::all() {
+            for tone in [Tone::Accent, Tone::Positive, Tone::Warning, Tone::Danger] {
+                let t = tone.apply(base);
+                assert!(
+                    contrast_ratio(t.accent, t.on_accent) >= 4.5,
+                    "{} {tone:?}",
+                    t.name
+                );
+                assert!(
+                    contrast_ratio(t.accent, t.panel) >= 4.5,
+                    "{} {tone:?}",
+                    t.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn duplicate_fields_cannot_silently_move_a_chart_to_another_column() {
+        let json = r#"{"title":"Totals","cards":[{"title":"T","kind":"line","x":0,"y":1,"y":2}]}"#;
+        assert!(parse(json, 3).unwrap_err().contains("duplicate field"));
+        assert!(chart_fields(r#"{"x":1,"x":2}"#).is_err());
+    }
 
     #[test]
     fn documented_json_and_luau_examples_render_the_same_layout() {

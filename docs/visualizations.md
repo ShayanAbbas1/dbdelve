@@ -6,7 +6,9 @@ many repeated categories, it can suggest **Row count** instead. Counts use
 the first 256 fetched rows at most. Select a numeric Y to see individual
 values in result order. You can select ID columns manually.
 
-Choose **New board** to build a dashboard from the fetched rows. The starter
+Choose **New board** to open a dashboard tab alongside queries and grids.
+Switching tabs keeps each dashboard’s filters, history and fetched rows.
+Save a board before closing its tab if you want to keep it. The starter
 skips `id` and `*_id` when choosing measures. Open **Edit** to see the column numbers, change
 the layout and choose **Apply changes**. Pick a filter value, then use a chart’s
 **Drill down** menu to narrow the cards that share that column. For example, choosing Europe
@@ -50,7 +52,9 @@ a region and a range of months to recalculate the whole board.
 
 - Use one title and a list of 1–12 cards. Board and card titles must have
   1–100 characters, with no surrounding whitespace or control characters.
-- Column numbers start at 0. The optional board field `filter` chooses the
+- Use an exact, unique column name such as `"y":"revenue"` in JSON or
+  `y="revenue"` in Luau. Indexes start at 0 and work for duplicate names.
+  The optional board field `filter` chooses the
   column for the filter buttons. Set `wide` to `true` on a card to request a
   full row.
 - Set `"animate": true` in JSON or `animate = true` in Luau to animate KPI
@@ -72,7 +76,7 @@ a region and a range of months to recalculate the whole board.
 - A `kpi` needs an aggregate and has no `x`. On charts and KPIs,
   `"aggregate": "count"` counts rows, including nulls. Omit `y` for counts.
 - Use `"aggregate": "ratio"` on a KPI, ranking or heatmap to divide the
-  sum of `y` by the sum of `denominator`. Both fields are column numbers.
+  sum of `y` by the sum of `denominator`. Both fields refer to columns.
   DBDelve recalculates the sums for the current selection, separately for
   each ranked category or heatmap cell. Only ratios accept `denominator`.
   A row contributes to both sums only if both values are usable numbers.
@@ -83,7 +87,13 @@ a region and a range of months to recalculate the whole board.
 - A `ranking` supports bar chart measures and ratios. It sorts the measures
   from highest to lowest and shows up to six entries. Click a bar to filter
   the board by that category.
-- A `heatmap` needs two distinct column numbers, `x` across the top and
+- A `scatter` card plots numeric `x` and `y` pairs. A `line` card can
+  use `group` to split up to six series by category. Order the query by
+  `x` to draw periods in order. Missing values leave gaps.
+- A `map` card uses longitude in `x` and latitude in `y`, or a single
+  WKT geometry column in `x`. The map works offline. Street tiles use the
+  same opt-in as the result map. Omit `aggregate` on scatter plots and maps.
+- A `heatmap` needs two distinct columns, `x` across the top and
   `group` down the side. Supply an aggregate and numeric `y` or use `count`
   without `y`. The matrix shows the first 12 columns and eight groups in
   result order. Click a cell to apply both filters. A dash marks an empty
@@ -125,6 +135,17 @@ heatmap to that region, then click a cell to select one month.
 }
 ```
 
+## Themes
+
+Boards and charts follow the active theme, including a change between
+light and dark while a tab is open. Set `tone` to `accent`, `positive`,
+`warning` or `danger` on a board, an individual card or a chart. A card
+inherits its board’s tone unless it has its own. For example,
+`kpi {title="Overdue", aggregate="count", tone="warning"}` highlights
+a count. Raw color values are rejected. The chat tool `get_theme` reports
+the current theme and appearance, the selected light and dark themes
+and whether DBDelve follows system appearance.
+
 ## Luau layouts
 
 Choose **Copy Luau example** in the editor or paste this equivalent layout.
@@ -150,9 +171,9 @@ return dashboard {
 
 Both formats accept up to 16 KiB of source and use the same layout checks.
 A source starting with `{` is JSON. Other input runs as text in a fresh,
-in-process Luau sandbox when you open or apply the layout or
+in-process Luau sandbox when you open, validate or apply the layout or
 refresh a board. The only globals
-are `dashboard`, `kpi`, `bar`, `line`, `area`, `ranking`, `heatmap` and
+are `dashboard`, `kpi`, `bar`, `line`, `area`, `scatter`, `map`, `ranking`, `heatmap` and
 `data_table`. The program
 can build a layout with local variables, arithmetic and loops. It has no
 access to result rows, SQL, files, network or standard libraries.
@@ -175,7 +196,9 @@ tools from its own harness, which may share more data.
 
 The agent can propose one fenced `dbdelve-dashboard` block containing JSON
 or Luau. Review the source and choose **Open dashboard** to apply it to the
-attached result. Receiving a proposal never runs Luau. If you changed tabs,
+attached result. A fenced proposal leaves Luau inert until you open it.
+If a reply has multiple dashboard blocks, DBDelve uses the last one.
+An invalid final block displays an error. If you changed tabs,
 return to the original result. If you fetched new rows, attach the new
 result and ask again.
 
@@ -190,31 +213,31 @@ connection, query revenue by month and region. Build a dashboard with a
 total, a ranking and a regional heatmap.” Review database approval prompts
 as usual. Query results can reach the agent’s provider.
 
-The agent needs to support session-provided MCP servers. An eligible
-`execute_sql` read returns a local result ID on its final line. The agent
-copies that ID into the first line inside a `dbdelve-dashboard` fence,
-followed by the JSON or Luau layout. DBDelve matches the ID to one of the
-last three eligible reads from that turn. An ID from another chat or an
-earlier turn cannot supply data for a new proposal.
+With chat database tools enabled, the last 12 eligible `execute_sql`
+reads stay available across messages. A read ends with a result ID or
+the reason a snapshot was unavailable. With `preview: true` the agent
+sees up to five sample rows while the dashboard can use all fetched rows.
+MCP reads fetch up to 100 rows. Aggregate larger results in SQL and check
+for a partial result before using a total.
 
-Review the executed SQL, row count and layout in the panel. **Open
-dashboard** uses the local copy of those rows. It never runs SQL from
-the proposal. Keep the original connection selected and shared with
-read access. MCP reads fetch at most 100 rows, so ask for aggregation in
-SQL when the source contains more data. Check for a partial result before
-using a total.
+The agent can call `render_dashboard` with `connection`, `result_ids`
+in dataset order and `layout` containing a JSON or Luau string. DBDelve
+checks the layout, applies the **Open tabs** policy and reports whether
+the dashboard opened. The agent can correct an invalid layout using the
+same IDs. The tool validates Luau in the local sandbox. It cannot supply
+SQL or rows. Starting a new chat clears the IDs. Keep the original
+connection selected and shared, with read access.
 
-The chat keeps up to three completed query results. When newer proposals
-need space, older proposals expire as a whole. Save a board before asking
-for another one or clearing the chat if you need it later. If the agent
-cannot obtain an ID, run the query yourself and use **Attach columns**.
+Fenced proposals also work. Review the SQL, row count and layout in the
+panel and choose **Open dashboard**. Save a board before clearing the chat
+or opening enough new proposals to expire the old ones.
 
 ### Combine two or three queries
 
 Try “Show monthly sales and returns by region on one dashboard. Use a
 separate query for each, include a region filter and animate the totals.”
 Both reads must come from the same active connection, database and schema
-in one turn. The review shows each dataset’s SQL, row count and any
+in the same chat. A fenced proposal shows each dataset’s SQL, row count and any
 partial-result warning. Opening the dashboard uses those snapshots
 without querying the database again.
 
@@ -239,11 +262,13 @@ result_id: <sales-id> <returns-id>
 
 The IDs stay in the chat. In the layout editor, use just the JSON or Luau.
 The optional card field `dataset` starts at 0 in ID order. A card without
-it uses dataset 0. Each card’s column numbers refer to that dataset alone.
+it uses dataset 0. Each card’s columns refer to that dataset alone.
 In Luau the second card could be
 `kpi {title="Returns", dataset=1, aggregate="sum", y=1}`.
 
-Board-level `filter` and `range` use dataset 0. Selections also apply to
+Board-level `filter` and `range` use dataset 0. For multiple controls
+use `"filters":[{"dataset":0,"filter":"region"},{"dataset":1,"filter":"sensor","range":"day"}]`.
+Supply at most one entry per dataset. Selections also apply to
 datasets where the same nonblank column name occurs exactly once on
 both sides. Values must match exactly, including case. A narrowed range
 matches the selected labels. Here, choosing a region filters both totals

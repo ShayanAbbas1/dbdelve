@@ -1,0 +1,379 @@
+//! Scatter and grouped lines share the plot, axes and hover treatment. Project
+//! in f64 before converting to pixels so a tight cluster at a large offset
+//! (timestamps, for example) doesn't collapse into one point.
+
+use super::tooltip_number;
+use crate::theme::{
+    Theme,
+    color::{Srgb, contrast_ratio},
+    layout,
+};
+use gpui::{
+    AnyElement, App, Bounds, ElementId, IntoElement, ParentElement, Pixels, Point, SharedString,
+    Styled, TextAlign, Window, div, point, px, size,
+};
+use gpui_component::plot::{
+    AxisLabelSide, AxisText, Curve, Grid, Plot, PlotAxis, PlotElement, TooltipState, axis_gutter,
+    label::{measure_text_width, truncate_text_to_width},
+    shape::Line,
+    tooltip::{Dot, Tooltip},
+};
+
+pub(in crate::workspace) const SERIES: usize = 6;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::workspace) struct Mark {
+    pub x: f64,
+    pub y: f64,
+    pub group: usize,
+}
+
+#[derive(Clone, Default)]
+pub(in crate::workspace) struct Data {
+    pub marks: Vec<Mark>,
+    // Empty on a numeric scatter plot. Grouped lines use shared categorical
+    // positions so missing observations leave a gap instead of shifting a line.
+    pub bands: Vec<String>,
+    pub groups: Vec<String>,
+}
+
+// Imported themes may reuse several syntax colors. Pick the most distinct
+// remaining ink for each series, starting with the card's semantic accent.
+pub(in crate::workspace) fn palette(t: Theme) -> [Srgb; SERIES] {
+    let mut colors = [t.accent; SERIES];
+    let choices = [
+        t.success,
+        t.danger,
+        t.syntax_number,
+        t.syntax_keyword,
+        t.syntax_function,
+        t.syntax_type,
+        t.syntax_string,
+        t.syntax_variable,
+        t.text_muted,
+        t.text,
+    ];
+    for i in 1..SERIES {
+        let distance = |ink: &Srgb| {
+            colors[..i]
+                .iter()
+                .map(|c| ink.distance(*c))
+                .fold(f32::INFINITY, f32::min)
+        };
+        colors[i] = choices
+            .iter()
+            .filter(|&&ink| contrast_ratio(ink, t.bg) >= 3.)
+            .max_by(|a, b| distance(a).total_cmp(&distance(b)))
+            .copied()
+            .unwrap_or(t.text);
+    }
+    colors
+}
+
+impl Data {
+    pub(in crate::workspace) fn scatter(pairs: impl Iterator<Item = (f64, f64)>) -> Self {
+        Self {
+            marks: pairs.map(|(x, y)| Mark { x, y, group: 0 }).collect(),
+            ..Default::default()
+        }
+    }
+
+    pub(in crate::workspace) fn plot(&self, id: usize, t: Theme) -> AnyElement {
+        if self.marks.is_empty() {
+            return div()
+                .text_color(t.text_muted)
+                .child("No numeric points to plot.")
+                .into_any_element();
+        }
+        let x = if self.bands.is_empty() {
+            Domain::of(self.marks.iter().map(|p| p.x))
+        } else {
+            Domain(0., (self.bands.len() - 1) as f64)
+        };
+        Points {
+            id,
+            x,
+            y: Domain::of(self.marks.iter().map(|p| p.y)),
+            data: self.clone(),
+            inks: if self.bands.is_empty() {
+                [t.accent; SERIES]
+            } else {
+                palette(t)
+            },
+            theme: t,
+            area: Bounds::default(),
+            axis: PlotAxis::new(),
+            grid: Grid::new(),
+        }
+        .into_any_element()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Domain(f64, f64);
+
+impl Domain {
+    fn of(values: impl Iterator<Item = f64>) -> Self {
+        values.fold(
+            Self(f64::INFINITY, f64::NEG_INFINITY),
+            |Self(low, high), n| Self(low.min(n), high.max(n)),
+        )
+    }
+
+    fn position(self, n: f64) -> f32 {
+        if self.0 == self.1 {
+            0.5
+        } else {
+            ((n - self.0) / (self.1 - self.0)) as f32
+        }
+    }
+
+    fn ticks(self) -> Vec<f64> {
+        if self.0 == self.1 {
+            return vec![self.0];
+        }
+        let mid = (self.0 + self.1) / 2.;
+        if mid > self.0 && mid < self.1 {
+            vec![self.0, mid, self.1]
+        } else {
+            vec![self.0, self.1]
+        }
+    }
+}
+
+struct Points {
+    id: usize,
+    x: Domain,
+    y: Domain,
+    data: Data,
+    inks: [Srgb; SERIES],
+    theme: Theme,
+    area: Bounds<Pixels>,
+    axis: PlotAxis,
+    grid: Grid,
+}
+
+impl Points {
+    fn local(&self, mark: &Mark) -> Point<Pixels> {
+        point(
+            self.area.size.width * self.x.position(mark.x),
+            self.area.size.height * (1. - self.y.position(mark.y)),
+        )
+    }
+
+    fn label(&self, x: f64) -> SharedString {
+        if self.data.bands.is_empty() {
+            tooltip_number(x)
+        } else {
+            self.data.bands[x as usize].clone().into()
+        }
+    }
+}
+
+impl IntoElement for Points {
+    type Element = PlotElement<Self>;
+    fn into_element(self) -> Self::Element {
+        PlotElement::new(self)
+    }
+}
+
+impl Plot for Points {
+    fn id(&self) -> Option<ElementId> {
+        Some(("data-points", self.id).into())
+    }
+
+    fn prepaint(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+        _: &mut App,
+    ) -> Vec<AnyElement> {
+        let font = px(layout::chrome(layout::TEXT_XS));
+        let ink = self.theme.text_muted.into();
+        let y = self.y.ticks();
+        let max_label = (bounds.size.width.as_f32() / 3.).max(1.);
+        let labels = y
+            .iter()
+            .map(|v| truncate_text_to_width(&tooltip_number(*v), font, max_label, window))
+            .collect::<Vec<_>>();
+        let gutter = labels
+            .iter()
+            .map(|s| measure_text_width(s, font, window))
+            .fold(0., f32::max)
+            + 8.;
+        let width = (bounds.size.width - px(gutter + 6.)).max(px(0.));
+        let height = (bounds.size.height - px(axis_gutter(font) + 14.)).max(px(0.));
+        self.area = Bounds::new(
+            bounds.origin + point(px(gutter), px(8.)),
+            size(width, height),
+        );
+        let yt = y.iter().map(|v| height * (1. - self.y.position(*v)));
+        let mut x = self.x.ticks();
+        if x.len() == 3 && (width < px(320.) || (!self.data.bands.is_empty() && x[1].fract() != 0.))
+        {
+            x.remove(1);
+        }
+        let slot = (width.as_f32() / x.len() as f32 - 6.).max(1.);
+        let xt = x.iter().map(|v| width * self.x.position(*v));
+        self.grid = Grid::new()
+            .x(xt.clone())
+            .y(yt.clone())
+            .stroke(gpui::Hsla::from(self.theme.border));
+        self.axis = PlotAxis::new()
+            .x(height)
+            .x_label(x.iter().zip(xt).map(|(&v, tick)| {
+                let align = if x.len() == 1 {
+                    TextAlign::Center
+                } else if v == self.x.0 {
+                    TextAlign::Left
+                } else if v == self.x.1 {
+                    TextAlign::Right
+                } else {
+                    TextAlign::Center
+                };
+                AxisText::new(
+                    truncate_text_to_width(&self.label(v), font, slot, window),
+                    tick,
+                    ink,
+                )
+                .font_size(font)
+                .align(align)
+            }))
+            .y(px(-5.))
+            .y_label_side(AxisLabelSide::Start)
+            .y_label(labels.into_iter().zip(yt).map(|(s, tick)| {
+                AxisText::new(s, tick, ink)
+                    .font_size(font)
+                    .align(TextAlign::Right)
+            }))
+            .stroke(gpui::Hsla::from(self.theme.border_strong));
+        vec![]
+    }
+
+    fn paint(&mut self, _: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
+        if self.area.size.width < px(1.) || self.area.size.height < px(1.) {
+            return;
+        }
+        self.grid.paint(&self.area, window);
+        self.axis.paint(&self.area, window, cx);
+        if self.data.bands.is_empty() {
+            for mark in &self.data.marks {
+                let centre = self.area.origin + self.local(mark);
+                let disc = Bounds::new(centre - point(px(4.), px(4.)), size(px(8.), px(8.)));
+                window.paint_quad(
+                    gpui::fill(disc, gpui::Hsla::from(self.theme.accent.alpha(0.8)))
+                        .corner_radii(px(4.)),
+                );
+            }
+        } else {
+            for run in self
+                .data
+                .marks
+                .chunk_by(|a, b| a.group == b.group && b.x - a.x <= 1.)
+            {
+                let color = gpui::Hsla::from(self.inks[run[0].group]);
+                Line::new()
+                    .data(run.iter().map(|m| self.local(m)))
+                    .x(|p| Some(p.x.as_f32()))
+                    .y(|p| Some(p.y.as_f32()))
+                    .curve(Curve::Linear)
+                    .stroke(color)
+                    .stroke_width(2.)
+                    .dot()
+                    .dot_size(7.)
+                    .dot_fill(color)
+                    .dot_stroke(self.theme.bg)
+                    .paint(&self.area, window);
+            }
+        }
+    }
+
+    fn tooltip_state(
+        &self,
+        position: Point<Pixels>,
+        bounds: Bounds<Pixels>,
+        _: &App,
+    ) -> Option<TooltipState> {
+        let offset = self.area.origin - bounds.origin;
+        let (index, dot, distance) = self
+            .data
+            .marks
+            .iter()
+            .enumerate()
+            .map(|(index, m)| {
+                let dot = offset + self.local(m);
+                let diff = dot - position;
+                (index, dot, diff.x.as_f32().hypot(diff.y.as_f32()))
+            })
+            .min_by(|a, b| a.2.total_cmp(&b.2))?;
+        (distance <= 18.).then(|| TooltipState::new(index, dot, vec![dot]))
+    }
+
+    fn tooltip(
+        &self,
+        state: &TooltipState,
+        cursor: Point<Pixels>,
+        bounds: Bounds<Pixels>,
+        _: &mut Window,
+        _: &mut App,
+    ) -> Option<AnyElement> {
+        let m = self.data.marks.get(state.index)?;
+        let ink = self.inks[m.group];
+        let name = self.data.groups.get(m.group).map_or("Y", String::as_str);
+        let title = if self.data.bands.is_empty() {
+            format!("X   {}", tooltip_number(m.x)).into()
+        } else {
+            self.label(m.x)
+        };
+        Some(
+            Tooltip::new(cursor, bounds.size)
+                .gap(px(8.))
+                .glide(false)
+                .title(title)
+                .row(ink, name.to_owned(), tooltip_number(m.y))
+                .dots([Dot::new(*state.dots.first()?)
+                    .size(9.)
+                    .halo(16.)
+                    .fill(ink.into())
+                    .stroke(self.theme.bg.into())])
+                .into_any_element(),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn series_inks_stand_apart_on_every_built_in_background() {
+        use crate::workspace::visual::Tone::*;
+        for base in Theme::built_in() {
+            for tone in [Accent, Positive, Warning, Danger] {
+                let t = tone.apply(base);
+                let colors = palette(t);
+                assert_eq!(colors[0], t.accent);
+                for (i, &ink) in colors.iter().enumerate() {
+                    assert!(contrast_ratio(ink, t.bg) >= 3., "{} {tone:?}", t.name);
+                    assert!(
+                        colors[..i].iter().all(|&other| ink.distance(other) >= 8.),
+                        "{} {tone:?}",
+                        t.name
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn numeric_axes_preserve_tight_offsets_unequal_intervals_and_constant_values() {
+        let x = 1e15;
+        let domain = Domain::of([x + 10., x, x + 1.].into_iter());
+        assert_eq!(domain.position(x + 1.), 0.1);
+        assert_eq!(domain.position(x + 10.), 1.);
+        assert_eq!(domain.position(x), 0.);
+        let single = Domain::of([9., 9.].into_iter());
+        assert_eq!(single.ticks(), [9.]);
+        assert_eq!(single.position(9.), 0.5);
+    }
+}

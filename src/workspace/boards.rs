@@ -14,9 +14,11 @@ use std::sync::{
 };
 
 mod datasets;
+mod geography;
 mod history;
 mod motion;
 mod range;
+mod series;
 mod table;
 use datasets::Projection;
 mod rich;
@@ -39,6 +41,7 @@ fn starter(data: &db::QueryResult) -> String {
     let (x, y, second) = chart::suggested_columns(data);
     let name = |i: usize| short(&data.columns[i].name);
     let mut cards = vec![Card {
+        tone: None,
         dataset: 0,
         group: None,
         denominator: None,
@@ -54,6 +57,7 @@ fn starter(data: &db::QueryResult) -> String {
     if let Some(i) = y {
         for (title, aggregate) in [("Total", Aggregate::Sum), ("Average", Aggregate::Avg)] {
             cards.push(Card {
+                tone: None,
                 dataset: 0,
                 group: None,
                 denominator: None,
@@ -76,6 +80,7 @@ fn starter(data: &db::QueryResult) -> String {
         )
     };
     cards.push(Card {
+        tone: None,
         dataset: 0,
         group: None,
         denominator: None,
@@ -94,6 +99,7 @@ fn starter(data: &db::QueryResult) -> String {
     });
     if let Some(i) = y {
         cards.push(Card {
+            tone: None,
             dataset: 0,
             group: None,
             denominator: None,
@@ -114,6 +120,7 @@ fn starter(data: &db::QueryResult) -> String {
         });
     }
     cards.push(Card {
+        tone: None,
         dataset: 0,
         group: None,
         denominator: None,
@@ -127,6 +134,8 @@ fn starter(data: &db::QueryResult) -> String {
         wide: true,
     });
     serde_json::to_string_pretty(&visual::Board {
+        tone: Default::default(),
+        filters: vec![],
         title: format!("{} overview", y.map(name).unwrap_or_else(|| name(x))),
         filter: Some(x),
         animate: false,
@@ -280,6 +289,9 @@ impl Measure {
 enum Content {
     Kpi(String, Option<f64>),
     Plot(Snapshot, Arc<Vec<Category>>),
+    Scatter(chart::points::Data),
+    Lines(series::Lines),
+    Map(geography::Map),
     Ranking(rich::Ranking),
     Heatmap(rich::Heatmap),
     Table,
@@ -322,14 +334,18 @@ fn kpi(card: &Card, value: Option<f64>) -> Content {
 }
 
 fn project(data: &db::QueryResult, card: &Card, rows: &[usize]) -> View {
-    if card.kind == Kind::Table {
-        return View {
-            content: Content::Table,
-            caption: String::new(),
-        };
-    }
-    if card.kind == Kind::Heatmap {
-        return rich::heatmap(data, card, rows);
+    match card.kind {
+        Kind::Table => {
+            return View {
+                content: Content::Table,
+                caption: String::new(),
+            };
+        }
+        Kind::Heatmap => return rich::heatmap(data, card, rows),
+        Kind::Scatter => return series::scatter(data, card, rows),
+        Kind::Line if card.group.is_some() => return series::lines(data, card, rows),
+        Kind::Map => return geography::map(data, card),
+        _ => {}
     }
     let aggregate = card.aggregate;
     let (groups, slots) = card
@@ -377,6 +393,7 @@ fn project(data: &db::QueryResult, card: &Card, rows: &[usize]) -> View {
         Content::Plot(
             Snapshot {
                 kind,
+                tone: card.tone.unwrap_or_default(),
                 points,
                 title: card.title.clone(),
                 coverage: caption.clone(),
@@ -392,9 +409,7 @@ struct Canvas {
     motion: motion::Motion,
     board: Board,
     spec: visual::Board,
-    filters: Arc<Vec<Category>>,
     selections: Vec<Selection>,
-    range: Option<OrderedRange>,
     sets: Vec<Projection>,
     views: Vec<View>,
 }
@@ -409,18 +424,38 @@ enum Page {
     Remove(usize),
 }
 
-pub(super) struct Studio {
-    library: Library,
+pub(crate) struct Studio {
+    // Load on entry to the library or a save review. Keeping the file in
+    // every open tab would multiply its memory and miss another tab's saves.
+    library: Option<Library>,
     canvas: Option<Canvas>,
     editor: Option<Entity<TextareaState>>,
     page: Page,
+    // A delayed click must never confirm a different tab or a reopened review.
+    page_id: Rc<()>,
     feedback: Option<Result<String, String>>,
     pending: Option<u64>,
     queries: Vec<Entity<TextareaState>>,
 }
 
 impl Studio {
-    fn new(library: Library, canvas: Option<Canvas>) -> Self {
+    pub(crate) fn title(&self) -> &str {
+        self.canvas
+            .as_ref()
+            .map_or("Saved boards", |c| c.spec.title.as_str())
+    }
+
+    pub(super) fn focus_target(&self, cx: &App) -> Focus {
+        self.editor.as_ref().map_or(Focus::Window, |editor| {
+            Focus::BoardEditor(editor.focus_handle(cx))
+        })
+    }
+
+    pub(super) fn can_go_back(&self) -> bool {
+        !matches!(self.page, Page::View | Page::Library)
+    }
+
+    fn new(library: Option<Library>, canvas: Option<Canvas>) -> Self {
         let page = if canvas.is_some() {
             Page::View
         } else {
@@ -430,6 +465,7 @@ impl Studio {
             library,
             canvas,
             page,
+            page_id: Rc::new(()),
             editor: None,
             feedback: None,
             pending: None,
@@ -437,7 +473,6 @@ impl Studio {
         }
     }
     fn from_bounded(
-        profile: &Profile,
         data: Arc<db::QueryResult>,
         source: String,
         refresh: Option<Source>,
@@ -456,7 +491,7 @@ impl Studio {
             extra,
         })?;
         canvas.board.name = canvas.spec.title.trim().to_owned();
-        Ok(Self::new(Library::load(profile)?, Some(canvas)))
+        Ok(Self::new(None, Some(canvas)))
     }
 
     fn apply(&mut self, cx: &App) -> Result<(), String> {
@@ -482,7 +517,11 @@ impl Studio {
                 dataset.refresh = None;
             }
         }
-        self.library.save(board.clone())?;
+        self.library
+            .as_mut()
+            .ok_or("Reopen the save review.")?
+            .save(board.clone())?;
+        self.library = None;
         self.queries.clear();
         canvas.board = board;
         self.editor = None;
@@ -493,6 +532,25 @@ impl Studio {
 }
 
 impl Workspace {
+    pub(super) fn board(&self) -> Option<&Studio> {
+        let ObjectBody::Board(studio) = &self.profile()?.session.active_object()?.body else {
+            return None;
+        };
+        Some(studio)
+    }
+
+    pub(super) fn board_mut(&mut self) -> Option<&mut Studio> {
+        let session = &mut self.profile_mut()?.session;
+        let Tab::Object(id) = session.active else {
+            return None;
+        };
+        let tab = session.objects.iter_mut().find(|tab| tab.id == id)?;
+        let ObjectBody::Board(studio) = &mut tab.body else {
+            return None;
+        };
+        Some(studio)
+    }
+
     pub(super) fn open_board(
         &mut self,
         source: String,
@@ -510,13 +568,13 @@ impl Workspace {
             return;
         }
         let studio = board_data::bounded(grid.result()).and_then(|data| {
-            Studio::from_bounded(profile, data, source, Source::capture(profile, cx), vec![])
+            Studio::from_bounded(data, source, Source::capture(profile, cx), vec![])
         });
-        self.show_studio(studio, window, cx);
+        if let Err(error) = studio.and_then(|studio| self.show_studio(studio, window, cx)) {
+            self.note(error, cx);
+        }
     }
 
-    /// Recheck the target on click. Never fall back to a tab's data or SQL
-    /// when a proposal names a specific MCP result.
     pub(super) fn open_agent_boards(
         &mut self,
         results: &[&chat_result::ResultSet],
@@ -524,22 +582,31 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Err(error) = self.try_open_agent_boards(results, source, window, cx) {
+            self.note(error, cx);
+        }
+    }
+
+    /// A proposal never substitutes the current grid for a named receipt.
+    pub(super) fn try_open_agent_boards(
+        &mut self,
+        results: &[&chat_result::ResultSet],
+        source: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
         if self.adopt_saved_visibility_for_read(cx) || self.agent_mark_state().is_none() {
-            return;
+            return Err("Database access changed. Start a new chat.".into());
         }
         let Some((&result, rest)) = results.split_first() else {
-            return;
+            return Err("Choose at least one result.".into());
         };
         let Some(profile) = self.profile().filter(|p| {
             results.len() <= visual::MAX_DATASETS
                 && results.iter().all(|r| r.matches(p))
                 && self.sole_profile(&p.id).is_some()
         }) else {
-            self.note(
-                "Select the original shared connection to open this board.".into(),
-                cx,
-            );
-            return;
+            return Err("Select the original shared connection to open this board.".into());
         };
         // The receipt already passed board_data::bounded on the query worker.
         let mut refresh = Source::from_agent(profile, result);
@@ -557,61 +624,162 @@ impl Workspace {
                 dataset.refresh = None;
             }
         }
-        let studio = Studio::from_bounded(profile, result.data.clone(), source, refresh, extra);
-        self.show_studio(studio, window, cx);
+        let studio = Studio::from_bounded(result.data.clone(), source, refresh, extra)?;
+        self.show_studio(studio, window, cx)
     }
 
     pub(super) fn open_board_library(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(profile) = self.profile() else {
             return;
         };
-        self.show_studio(
-            Library::load(profile).map(|l| Studio::new(l, None)),
-            window,
-            cx,
-        );
-    }
-    fn show_studio(
-        &mut self,
-        board: Result<Studio, String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        match board {
-            Ok(mut board) => {
-                board.mount_range(cx);
-                self.close_settings(window, cx);
-                self.board = Some(board);
-                cx.notify();
-            }
-            Err(error) => self.note(error, cx),
+        let library = Library::load(profile);
+        if let Err(error) =
+            library.and_then(|l| self.show_studio(Studio::new(Some(l), None), window, cx))
+        {
+            self.note(error, cx);
         }
     }
+
+    fn show_studio(
+        &mut self,
+        mut studio: Studio,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let Some(profile) = self.profile() else {
+            return Err("Choose a connection before opening a board.".into());
+        };
+        // An agent can finish while the user is editing a row. Its tab
+        // opening must not trigger a save or dismiss a pending decision.
+        let front = profile.session.active;
+        // A just-approved tool opens before the next frame has removed its
+        // approval dialog. Consult the live queue for this particular dialog.
+        if self
+            .dialog_in_front
+            .get()
+            .is_some_and(|name| name != "agent-approval")
+            || self.front_approval().is_some()
+            || self.palette.is_some()
+            || self.form.is_some()
+            || self.settings_open
+            || profile.has_pending_prompt()
+            || profile.session.import_rows.is_some()
+            || (profile.session.edit_mode(front) == EditMode::Row
+                && self.would_lose_on_close(front, cx))
+        {
+            return Err("Finish the current edit or dialog before opening a dashboard.".into());
+        }
+        // A split shares the inspector. If it refuses to stage an invalid
+        // draft, switch_view would leave a newly registered tab hidden.
+        if self.split.is_some() && self.stage_row_inputs(cx).1 {
+            return Err("Finish the row edit before opening a dashboard.".into());
+        }
+        studio.mount_range(cx);
+        let Some(profile) = self.profile_mut() else {
+            return Err("The connection closed before the dashboard could open.".into());
+        };
+        let schema = profile.active_schema().unwrap_or_default().to_owned();
+        let session = &mut profile.session;
+        let id = session.next_object_id;
+        session.next_object_id += 1;
+        session.objects.push(ObjectTab {
+            id,
+            database: None,
+            schema,
+            name: String::new(),
+            kind: None,
+            export_format: Default::default(),
+            body: ObjectBody::Board(Box::new(studio)),
+        });
+        session.place_last(session::TabKey::Object(id));
+        self.register_pane_tab(Tab::Object(id));
+        let composing = self.chat_input_focused(window, cx);
+        self.activate_tab(Tab::Object(id), window, cx);
+        if composing && let Some(profile) = self.profile_mut() {
+            profile.session.editor_needs_focus = false;
+        }
+        cx.notify();
+        Ok(())
+    }
+
     pub(super) fn close_board(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(studio) = self.board.as_mut() else {
+        let Some(studio) = self.board_mut() else {
             return;
         };
         studio.feedback = None;
         match studio.page {
             Page::Remove(_) => studio.page = Page::Library,
-            Page::View => self.board = None,
-            Page::Library if studio.canvas.is_none() => self.board = None,
+            Page::View | Page::Library => {
+                self.close_tab(&CloseTab, window, cx);
+                return;
+            }
             _ => {
                 studio.page = Page::View;
                 studio.editor = None;
                 studio.queries.clear();
-                self.dialog_focus.focus(window, cx);
+                studio.library = None;
             }
         }
+        self.refocus_front();
         cx.notify();
     }
+
+    /// A disconnect or retarget retires snapshots for that connection only.
+    /// Retargeting can happen from a different profile, so avoid close_object,
+    /// which resolves a tab ID on the front connection and loads its neighbour.
+    pub(super) fn drop_board_tabs(&mut self, index: usize) {
+        let profile = &mut self.profiles[index];
+        let session = &mut profile.session;
+        let mut closing = Vec::new();
+        session.objects.retain(|tab| {
+            if matches!(tab.body, ObjectBody::Board(_)) {
+                closing.push(Tab::Object(tab.id));
+                false
+            } else {
+                true
+            }
+        });
+        if closing.is_empty() {
+            return;
+        }
+        let front = closing.contains(&session.active);
+        if front {
+            if let Some(next) = session.strip_tabs().first() {
+                session.active = *next;
+            }
+            session.editor_needs_focus = true;
+        }
+        let owner = profile.id.clone();
+        let next = self.detach_views(None, |view| {
+            view.profile == owner && closing.contains(&view.tab)
+        });
+        if front
+            && self.active == Some(index)
+            && let Some(view) = next
+            && let Some(active) = self.profiles.iter().position(|p| p.id == view.profile)
+        {
+            self.active = Some(active);
+            self.profiles[active].session.active = view.tab;
+            self.refocus_front();
+        }
+    }
+
     pub(super) fn board_refreshed(
         &mut self,
         revision: u64,
         data: Result<Vec<Arc<db::QueryResult>>, String>,
         cx: &mut Context<Self>,
     ) {
-        let Some(studio) = self.board.as_mut().filter(|s| s.refreshing(revision)) else {
+        // A refresh belongs to its original tab even after a switch.
+        let Some(studio) = self
+            .profiles
+            .iter_mut()
+            .flat_map(|p| &mut p.session.objects)
+            .find_map(|tab| match &mut tab.body {
+                ObjectBody::Board(studio) if studio.refreshing(revision) => Some(studio),
+                _ => None,
+            })
+        else {
             return;
         };
         studio.pending = None;
@@ -629,7 +797,7 @@ impl Workspace {
         self.board_select_keys(choice.as_slice(), cx);
     }
     fn board_select_keys(&mut self, keys: &[Selection], cx: &mut Context<Self>) {
-        if let Some(studio) = self.board.as_mut()
+        if let Some(studio) = self.board_mut()
             && let Some(canvas) = studio.canvas.as_mut()
             && studio.page == Page::View
             && studio.pending.is_none()
@@ -647,7 +815,7 @@ impl Workspace {
         }
     }
     fn clear_board_column(&mut self, dataset: usize, column: usize, cx: &mut Context<Self>) {
-        if let Some(studio) = self.board.as_mut()
+        if let Some(studio) = self.board_mut()
             && studio.page == Page::View
             && studio.pending.is_none()
             && let Some(canvas) = studio.canvas.as_mut()
@@ -659,7 +827,7 @@ impl Workspace {
     }
 
     fn navigate_board(&mut self, forward: bool, cx: &mut Context<Self>) {
-        if let Some(studio) = self.board.as_mut()
+        if let Some(studio) = self.board_mut()
             && studio.page == Page::View
             && studio.pending.is_none()
             && let Some(canvas) = studio.canvas.as_mut()
@@ -671,18 +839,37 @@ impl Workspace {
         }
     }
 
+    pub(super) fn review_board_refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.board().is_some_and(|studio| {
+            studio.page == Page::View
+                && studio
+                    .canvas
+                    .as_ref()
+                    .is_some_and(|c| c.board.refresh.is_some())
+        }) {
+            self.board_action(Action::Page(Page::Refresh), window, cx);
+        }
+    }
+
     fn board_action(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(studio) = self
-            .board
-            .as_mut()
-            .filter(|studio| studio.pending.is_none())
-        else {
+        if matches!(action, Action::Page(Page::Library)) {
+            self.open_board_library(window, cx);
+            return;
+        }
+        let library = self
+            .profile()
+            .filter(|_| matches!(action, Action::Page(Page::Save)))
+            .map(Library::load);
+        let Some(studio) = self.board_mut().filter(|studio| studio.pending.is_none()) else {
             return;
         };
         studio.feedback = None;
         let result = (|| -> Result<(), String> {
             match action {
                 Action::Page(page) => {
+                    if let Some(library) = library {
+                        studio.library = Some(library?);
+                    }
                     if page == Page::Edit
                         && let Some(canvas) = studio.canvas.as_ref()
                     {
@@ -708,25 +895,27 @@ impl Workspace {
                             .collect();
                     }
                     studio.page = page;
+                    studio.page_id = Rc::new(());
                 }
                 Action::Load(i) => {
-                    if let Some(board) = studio.library.boards.get(i) {
+                    if let Some(board) = studio.library.as_ref().and_then(|l| l.boards.get(i)) {
                         studio.canvas = Some(Canvas::new(board.clone())?);
+                        studio.library = None;
                         studio.page = Page::View;
                     }
                 }
                 Action::Remove(i) => {
-                    if let Some(board) = studio.library.boards.get(i) {
+                    if studio.page == Page::Remove(i)
+                        && let Some(library) = &mut studio.library
+                        && let Some(board) = library.boards.get(i)
+                    {
                         let name = board.name.clone();
-                        studio.library.remove(&name)?;
+                        library.remove(&name)?;
                         studio.page = Page::Library;
                     }
                 }
                 Action::Save(linked) => studio.save(linked)?,
-                Action::Apply => {
-                    studio.apply(cx)?;
-                    self.dialog_focus.focus(window, cx);
-                }
+                Action::Apply => studio.apply(cx)?,
                 Action::Sample => {
                     cx.write_to_clipboard(ClipboardItem::new_string(
                         visual::LUA_EXAMPLE.to_owned(),
@@ -749,16 +938,25 @@ impl Workspace {
             }
             Ok(())
         })();
+        let refocus = result.is_ok()
+            && matches!(
+                action,
+                Action::Apply
+                    | Action::Save(_)
+                    | Action::Page(Page::Save | Page::Refresh | Page::Remove(_))
+            );
         if let Err(error) = result {
             studio.feedback = Some(Err(error));
         }
         studio.mount_range(cx);
+        if refocus {
+            self.refocus_front();
+        }
         cx.notify();
     }
     fn start_board_refresh(&mut self, cx: &mut Context<Self>) {
         let Some(studio) = self
-            .board
-            .as_mut()
+            .board_mut()
             .filter(|s| s.page == Page::Refresh && s.pending.is_none())
         else {
             return;
@@ -772,6 +970,7 @@ impl Workspace {
         studio.editor = None;
         studio.queries.clear();
         studio.page = Page::View;
+        self.refocus_front();
         cx.notify();
         self.refresh_board(source, revision, cx);
     }
@@ -789,17 +988,37 @@ enum Action {
     Columns(usize, usize),
 }
 
-fn action(
-    id: &'static str,
-    label: &'static str,
-    tone: Tone,
-    action: Action,
-    t: Theme,
-    cx: &Context<Workspace>,
-) -> gpui_component::button::Button {
-    button(id, label, tone, Control::Standard, t)
-        .debug_selector(move || id.into())
-        .on_click(cx.listener(move |w, _, window, cx| w.board_action(action, window, cx)))
+impl Studio {
+    /// Approval and close clicks belong to the page that drew them. A
+    /// dashboard from chat can take the front between drawing and dispatch.
+    pub(super) fn still_in_front(&self) -> impl Fn(&Workspace) -> bool + use<> {
+        let page = self.page;
+        let token = self.page_id.clone();
+        move |workspace| {
+            workspace
+                .board()
+                .is_some_and(|studio| studio.page == page && Rc::ptr_eq(&studio.page_id, &token))
+        }
+    }
+
+    fn action(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        tone: Tone,
+        run: impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static,
+        t: Theme,
+        cx: &Context<Workspace>,
+    ) -> gpui_component::button::Button {
+        let in_front = self.still_in_front();
+        button(id, label, tone, Control::Standard, t)
+            .debug_selector(move || id.into())
+            .on_click(cx.listener(move |w, _, window, cx| {
+                if in_front(w) {
+                    run(w, window, cx)
+                }
+            }))
+    }
 }
 
 fn line(text: impl Into<SharedString>) -> gpui::Div {
@@ -859,71 +1078,98 @@ fn category_menu(
         .into_any_element()
 }
 
+fn control_id(id: &str, dataset: usize) -> String {
+    if dataset == 0 {
+        id.to_owned()
+    } else {
+        format!("{id}-dataset-{dataset}")
+    }
+}
+
 impl Canvas {
+    fn filter_label(&self, dataset: usize, column: usize) -> String {
+        let name = short(&self.sets[dataset].data.columns[column].name);
+        if self.sets.len() == 1 {
+            name
+        } else {
+            format!("D{dataset} · {name}")
+        }
+    }
+
     fn has_filters(&self) -> bool {
-        !self.selections.is_empty() || self.range.as_ref().is_some_and(OrderedRange::active)
+        !self.selections.is_empty()
+            || self
+                .sets
+                .iter()
+                .any(|s| s.range.as_ref().is_some_and(OrderedRange::active))
     }
 
     fn filters(&self, busy: bool, t: Theme, cx: &Context<Workspace>) -> gpui::Div {
-        let data = &self.board.data;
         let mut row = strip().flex_wrap();
-        if let Some(column) = self.spec.filter {
+        let mut shown = Vec::new();
+        for (dataset, set) in self.sets.iter().enumerate() {
+            let Some(column) = set.filter else { continue };
+
             let all = !self
                 .selections
                 .iter()
-                .any(|&s| self.primary_column(s) == Some(column));
+                .any(|&s| self.linked_column(s, dataset) == Some(column));
             row = row
-                .child(line(short(&data.columns[column].name)).font_weight(FontWeight::MEDIUM))
+                .child(line(self.filter_label(dataset, column)).font_weight(FontWeight::MEDIUM))
                 .child(
-                    choice_button("board-filter-all", "All", all, t, cx)
-                        .debug_selector(|| "board-filter-all".into())
+                    choice_button(("board-filter-all", dataset), "All", all, t, cx)
+                        .debug_selector(move || control_id("board-filter-all", dataset))
                         .disabled(busy)
                         .on_click(cx.listener(move |w, _, _, cx| {
                             if !all {
-                                w.clear_board_column(0, column, cx);
+                                w.clear_board_column(dataset, column, cx);
                             }
                         })),
                 );
-        }
-        let mut shown = false;
-        for (i, category) in self.filters.iter().take(5).enumerate() {
-            let key = category.key;
-            let selected = self.selected(key);
-            shown |= selected;
-            row = row.child(
-                choice_button(
-                    ("board-filter", i),
-                    if selected {
-                        format!("{}   ×", category.label)
-                    } else {
-                        category.label.clone()
-                    },
-                    selected,
-                    t,
+            for (i, category) in set.filters.iter().take(5).enumerate() {
+                let key = category.key;
+                let selected = self.selected(key);
+                if selected {
+                    shown.push((dataset, column));
+                }
+                row = row.child(
+                    choice_button(
+                        ("board-filter", dataset * 5 + i),
+                        if selected {
+                            format!("{}   ×", category.label)
+                        } else {
+                            category.label.clone()
+                        },
+                        selected,
+                        t,
+                        cx,
+                    )
+                    .debug_selector(move || control_id(&format!("board-filter-{i}"), dataset))
+                    .disabled(busy)
+                    .on_click(cx.listener(move |w, _, _, cx| {
+                        if selected {
+                            w.clear_board_column(key.dataset, key.column, cx)
+                        } else {
+                            w.board_select(Some(key), cx)
+                        }
+                    })),
+                );
+            }
+            if set.filters.len() > 5 {
+                row = row.child(category_menu(
+                    choice_button(("more-filter", dataset), "More  ▾", false, t, cx)
+                        .debug_selector(move || control_id("board-filter-more", dataset)),
+                    &set.filters,
+                    busy,
                     cx,
-                )
-                .debug_selector(move || format!("board-filter-{i}"))
-                .disabled(busy)
-                .on_click(cx.listener(move |w, _, _, cx| {
-                    if selected {
-                        w.clear_board_column(key.dataset, key.column, cx)
-                    } else {
-                        w.board_select(Some(key), cx)
-                    }
-                })),
-            );
-        }
-        if self.filters.len() > 5 {
-            row = row.child(category_menu(
-                choice_button("more-filter", "More  ▾", false, t, cx)
-                    .debug_selector(|| "board-filter-more".into()),
-                &self.filters,
-                busy,
-                cx,
-            ));
+                ));
+            }
         }
         for &s in &self.selections {
-            if shown && self.primary_column(s) == self.spec.filter {
+            if shown
+                .iter()
+                .any(|&(dataset, col)| self.linked_column(s, dataset) == Some(col))
+            {
                 continue;
             }
             let data = &self.sets[s.dataset].data;
@@ -954,8 +1200,11 @@ impl Canvas {
                 ),
             );
         }
-        if let Some(range) = &self.range {
-            row = row.child(range.render(data, busy, t, cx));
+        for (dataset, set) in self.sets.iter().enumerate() {
+            if let Some(range) = &set.range {
+                row =
+                    row.child(range.render(self.filter_label(dataset, range.column), busy, t, cx));
+            }
         }
         row = row.child(div().flex_1());
         for (i, set) in self.sets.iter().enumerate() {
@@ -997,7 +1246,8 @@ impl Canvas {
                 row = div().flex().flex_wrap().gap(px(14.));
             }
             last = Some(kpi);
-            let color = [t.accent, t.success, t.syntax_function][i % 3];
+            let t = card.tone.unwrap_or(self.spec.tone).apply(t);
+            let color = t.accent;
             let mut item = panel(t)
                 .debug_selector(move || format!("board-card-{i}"))
                 .min_w_0()
@@ -1054,7 +1304,19 @@ impl Canvas {
                     ));
                     item = item
                         .child(head)
-                        .child(div().h(px(190.)).child(plot.plot_in(i + 100, color.into())));
+                        .child(div().h(px(190.)).child(plot.plot_in(i + 100, t)));
+                }
+                Content::Scatter(points) => {
+                    item = item
+                        .child(head)
+                        .child(div().h(px(190.)).child(points.plot(i + 100, t)));
+                }
+                Content::Lines(lines) => {
+                    item = item.child(head).child(lines.render(i, busy, t, cx));
+                }
+                Content::Map(map) => {
+                    let set = &self.sets[card.dataset];
+                    item = item.child(head).child(map.render(set, t));
                 }
                 Content::Ranking(ranking) => {
                     item = item.child(head).child(ranking.render(i, color, t, cx));
@@ -1102,20 +1364,22 @@ impl Studio {
     pub(super) fn visible_in(&self, dataset: usize) -> usize {
         self.canvas.as_ref().unwrap().sets[dataset].rows.len()
     }
-    fn library(&self, t: Theme, cx: &Context<Workspace>) -> AnyElement {
+    fn library(&self, library: &Library, t: Theme, cx: &Context<Workspace>) -> AnyElement {
         let mut body = div()
             .id("board-list")
             .flex_1()
             .min_h_0()
             .overflow_y_scroll();
-        if self.library.boards.is_empty() {
+        if library.boards.is_empty() {
             body = body.child(
                 panel(t)
                     .child(title("No saved boards"))
                     .child("Choose New board in a chart to get started."),
             );
         }
-        for (i, board) in self.library.boards.iter().enumerate() {
+        for (i, board) in library.boards.iter().enumerate() {
+            let remove = self.still_in_front();
+            let load = self.still_in_front();
             let source = if board.refresh.is_some() {
                 "Refreshable"
             } else {
@@ -1145,7 +1409,9 @@ impl Studio {
                             )
                             .on_click(cx.listener(
                                 move |w, _, window, cx| {
-                                    w.board_action(Action::Page(Page::Remove(i)), window, cx)
+                                    if remove(w) {
+                                        w.board_action(Action::Page(Page::Remove(i)), window, cx)
+                                    }
                                 },
                             )),
                         )
@@ -1159,7 +1425,11 @@ impl Studio {
                             )
                             .debug_selector(move || format!("board-load-{i}"))
                             .on_click(cx.listener(
-                                move |w, _, window, cx| w.board_action(Action::Load(i), window, cx),
+                                move |w, _, window, cx| {
+                                    if load(w) {
+                                        w.board_action(Action::Load(i), window, cx)
+                                    }
+                                },
                             )),
                         ),
                 ),
@@ -1172,7 +1442,7 @@ impl Studio {
         let mut columns = div()
             .id("board-columns")
             .flex_1()
-            .min_h_0()
+            .min_h(px(100.))
             .overflow_y_scroll();
         for (dataset, data) in canvas.board.datasets().enumerate() {
             if canvas.sets.len() > 1 {
@@ -1192,25 +1462,91 @@ impl Studio {
                 );
             }
         }
-        div().flex().flex_1().min_h_0().gap(px(14.))
-            .child(panel(t).flex_1().min_w_0().child(strip().child(title("JSON or Luau").flex_1())
-                .child(action("board-apply","Apply changes",Tone::Primary,Action::Apply,t,cx)))
-                .child(div().debug_selector(||"board-editor".into()).min_h_0().flex_1().child(Textarea::new(input).h(gpui::relative(1.)).appearance(false).aria_label("Board source"))))
-            .child(panel(t).w(px(290.)).child(title("Columns")).child(columns).when(canvas.sets.len()>1, |d| d.child("Set dataset on each card. Filters link unique, matching column names across reads."))
-                .child("Use column numbers for x, y, filter and range. A range follows result order. A heatmap needs group. Change the title to save a separate board.")
-                .child("Cards · kpi, bar, line, area, ranking, heatmap, table")
-                .child("Aggregates · sum, avg, count, min, max, none. For KPI, ranking and heatmap, ratio divides the sum of y by the sum of denominator using complete pairs.")
-                .child("KPI, ranking and heatmap formats · number, usd, eur, gbp, compact, percent")
-                .child(action("board-example","Copy Luau example",Tone::Quiet,Action::Sample,t,cx))).into_any_element()
+        let source = panel(t)
+            .flex_1()
+            .min_w_0()
+            .child(
+                strip()
+                    .flex_wrap()
+                    .child(title("JSON or Luau").flex_1())
+                    .child(self.action(
+                        "board-apply",
+                        "Apply changes",
+                        Tone::Primary,
+                        |w, window, cx| w.board_action(Action::Apply, window, cx),
+                        t,
+                        cx,
+                    )),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "board-editor".into())
+                    .min_h_0()
+                    .flex_1()
+                    .child(
+                        Textarea::new(input)
+                            .h(gpui::relative(1.))
+                            .appearance(false)
+                            .aria_label("Board source"),
+                    ),
+            );
+        let guide = panel(t)
+            .id("board-guide")
+            .w(px(290.))
+            .max_w(gpui::relative(0.42))
+            .overflow_y_scroll()
+            .child(title("Columns").flex_shrink_0())
+            .child(columns)
+            .when(canvas.sets.len() > 1, |d| d.child("Set dataset on each card. Filters link unique, matching column names across reads."))
+            .child("Use exact column names or zero-based indexes. A range follows result order. A heatmap needs group. Change the title to save a separate board.")
+            .child("Cards · kpi, bar, line, area, scatter, map, ranking, heatmap, table")
+            .child("Set group on lines for separate series. Maps take x as WKT, or x as longitude and y as latitude.")
+            .child("Board and card tones · accent, positive, warning, danger")
+            .child("Aggregates · sum, avg, count, min, max, none. For KPI, ranking and heatmap, ratio divides the sum of y by the sum of denominator using complete pairs.")
+            .child("KPI, ranking and heatmap formats · number, usd, eur, gbp, compact, percent")
+            .child(self.action("board-example", "Copy Luau example", Tone::Quiet, |w, window, cx| w.board_action(Action::Sample, window, cx), t, cx));
+        div()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .gap(px(14.))
+            .child(source)
+            .child(guide)
+            .into_any_element()
     }
 }
 
-impl Workspace {
-    pub(super) fn render_boards(&self, cx: &Context<Self>) -> Option<AnyElement> {
-        let studio = self.board.as_ref()?;
-        let t = *theme(cx);
-        let current = studio.canvas.as_ref();
-        let name = match studio.page {
+impl Studio {
+    pub(crate) fn render_board(
+        &self,
+        connection: &str,
+        mirrored: bool,
+        cx: &Context<Workspace>,
+    ) -> Option<AnyElement> {
+        let current = self.canvas.as_ref();
+        let app = *theme(cx);
+        // The editor, SQL previews and sliders hold their own focus or
+        // measured bounds. Only mount them in one pane for a shared tab.
+        if mirrored && let Some(canvas) = current {
+            let t = canvas.spec.tone.apply(app);
+            return Some(
+                div()
+                    .size_full()
+                    .bg(t.panel)
+                    .text_color(t.text)
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.))
+                    .p(px(16.))
+                    .child(title(self.title().to_owned()))
+                    .child(canvas.grid(true, app, cx))
+                    .into_any_element(),
+            );
+        }
+        let t = current
+            .filter(|_| self.page == Page::View)
+            .map_or(app, |c| c.spec.tone.apply(app));
+        let name = match self.page {
             Page::Library => "Saved boards",
             Page::Remove(_) => "Remove board",
             Page::Edit => "Edit board",
@@ -1221,11 +1557,11 @@ impl Workspace {
         let mut header = strip()
             .flex_wrap()
             .child(icon(icon::CHART).size(px(20.)).text_color(t.accent))
-            .child(title(name.to_owned()).flex_1());
-        if studio.page == Page::View {
+            .child(title(name.to_owned()).flex_1().min_w(px(100.)));
+        if self.page == Page::View {
             let canvas = current?;
             let linked = canvas.board.refresh.is_some();
-            let busy = studio.pending.is_some();
+            let busy = self.pending.is_some();
             let filter_button = |id: &'static str, path, label: &'static str, available: bool| {
                 let enabled = !busy && available;
                 let ink = if enabled {
@@ -1272,6 +1608,7 @@ impl Workspace {
                 ("board-refresh", icon::REFRESH, "Refresh", Page::Refresh),
                 ("board-save", icon::SAVE, "Save", Page::Save),
             ] {
+                let in_front = self.still_in_front();
                 let mut control = icon_label_button(
                     id,
                     path,
@@ -1287,7 +1624,9 @@ impl Workspace {
                 .debug_selector(move || id.into())
                 .disabled(busy || (page == Page::Refresh && !linked))
                 .on_click(cx.listener(move |w, _, window, cx| {
-                    w.board_action(Action::Page(page), window, cx)
+                    if in_front(w) {
+                        w.board_action(Action::Page(page), window, cx)
+                    }
                 }));
                 if page == Page::Refresh && !linked {
                     control = control.tooltip("This snapshot has no refresh query");
@@ -1295,22 +1634,33 @@ impl Workspace {
                 header = header.child(control);
             }
         }
+        let in_front = self.still_in_front();
         header = header.child(
             icon_button(
                 "board-close",
-                icon::CLOSE,
+                if self.can_go_back() {
+                    icon::CHEVRON_LEFT
+                } else {
+                    icon::CLOSE
+                },
                 Tone::Quiet,
                 Control::Standard,
                 t,
             )
             .debug_selector(|| "board-close".into())
-            .tooltip("Close")
-            .on_click(cx.listener(|w, _, window, cx| w.close_board(window, cx))),
+            .tooltip(if self.can_go_back() {
+                "Back"
+            } else {
+                "Close tab"
+            })
+            .on_click(cx.listener(move |w, _, window, cx| {
+                if in_front(w) {
+                    w.close_board(window, cx)
+                }
+            })),
         );
         let mut body = div()
-            .absolute()
-            .inset_0()
-            .occlude()
+            .size_full()
             .debug_selector(|| "board".into())
             .bg(t.panel)
             .text_color(t.text)
@@ -1320,33 +1670,39 @@ impl Workspace {
             .p(px(20.))
             .overflow_hidden()
             .child(header);
-        if let Some(message) = &studio.feedback {
+        if let Some(message) = &self.feedback {
             let (text, color) = match message {
                 Ok(s) => (s, t.success),
                 Err(e) => (e, t.danger),
             };
             body = body.child(div().text_color(color).child(text.clone()));
         }
-        if studio.pending.is_some() {
+        if self.pending.is_some() {
             body = body.child("Refreshing rows…");
         }
-        let content = match studio.page {
+        let content = match self.page {
             Page::View => {
                 let canvas = current?;
-                let busy = studio.pending.is_some();
-                body = body.child(canvas.filters(busy, t, cx));
-                canvas.grid(busy, t, cx)
+                let busy = self.pending.is_some();
+                body = body.child(
+                    div()
+                        .id("board-filters")
+                        .max_h(gpui::relative(0.35))
+                        .overflow_y_scroll()
+                        .child(canvas.filters(busy, t, cx)),
+                );
+                canvas.grid(busy, app, cx)
             }
-            Page::Edit => studio.editor(current?, t, cx),
-            Page::Library => studio.library(t, cx),
+            Page::Edit => self.editor(current?, t, cx),
+            Page::Library => self.library(self.library.as_ref()?, t, cx),
             Page::Remove(i) => panel(t)
-                .child(title(studio.library.boards.get(i)?.name.clone()))
+                .child(title(self.library.as_ref()?.boards.get(i)?.name.clone()))
                 .child("Remove this board and its saved rows from this connection?")
-                .child(strip().child(action(
+                .child(strip().child(self.action(
                     "board-remove-confirm",
                     "Remove",
                     Tone::Danger,
-                    Action::Remove(i),
+                    move |w, window, cx| w.board_action(Action::Remove(i), window, cx),
                     t,
                     cx,
                 )))
@@ -1354,9 +1710,15 @@ impl Workspace {
             Page::Save | Page::Refresh => {
                 let board = &current?.board;
                 let mut review = panel(t).max_h_full().child(title(board.name.clone()));
-                let mut actions = strip();
-                if studio.page == Page::Save {
-                    if studio.library.boards.iter().any(|b| b.name == board.name) {
+                let mut actions = strip().flex_wrap().flex_shrink_0();
+                if self.page == Page::Save {
+                    if self
+                        .library
+                        .as_ref()?
+                        .boards
+                        .iter()
+                        .any(|b| b.name == board.name)
+                    {
                         review = review.child(div().text_color(t.danger).child(
                             "This replaces the saved board with the same name. Edit the title to keep both.",
                         ));
@@ -1367,16 +1729,16 @@ impl Workspace {
                     ));
                     if board.refresh.is_some() {
                         review=review.child("Saving with refresh also stores this SQL locally. Check for sensitive values.");
-                        actions = actions.child(action(
+                        actions = actions.child(self.action(
                             "board-save-snapshot",
                             "Save without SQL",
                             Tone::Quiet,
-                            Action::Save(false),
+                            |w, window, cx| w.board_action(Action::Save(false), window, cx),
                             t,
                             cx,
                         ));
                     }
-                    actions = actions.child(action(
+                    actions = actions.child(self.action(
                         "board-save-confirm",
                         if board.refresh.is_some() {
                             "Save with refresh"
@@ -1384,33 +1746,30 @@ impl Workspace {
                             "Save locally"
                         },
                         Tone::Primary,
-                        Action::Save(true),
+                        |w, window, cx| w.board_action(Action::Save(true), window, cx),
                         t,
                         cx,
                     ));
                 } else {
                     review = review.child(format!(
                         "Run {} on {}. Replace rows only if all reads succeed. The board holds up to {} rows across all reads.",
-                        if board.extra.is_empty() {"this query".into()} else {format!("{} queries", board.extra.len()+1)}, self.profile()?.name, group_thousands(board_data::LIMIT as u64)
+                        if board.extra.is_empty() {"this query".into()} else {format!("{} queries", board.extra.len()+1)}, connection, group_thousands(board_data::LIMIT as u64)
                     ));
-                    actions = actions.child(
-                        button(
-                            "board-refresh-confirm",
-                            if board.extra.is_empty() {
-                                "Run query"
-                            } else {
-                                "Run all queries"
-                            },
-                            Tone::Primary,
-                            Control::Standard,
-                            t,
-                        )
-                        .debug_selector(|| "board-refresh-confirm".into())
-                        .on_click(cx.listener(|w, _, _, cx| w.start_board_refresh(cx))),
-                    );
+                    actions = actions.child(self.action(
+                        "board-refresh-confirm",
+                        if board.extra.is_empty() {
+                            "Run query"
+                        } else {
+                            "Run all queries"
+                        },
+                        Tone::Primary,
+                        |w, _, cx| w.start_board_refresh(cx),
+                        t,
+                        cx,
+                    ));
                 }
-                for (index, sql) in studio.queries.iter().enumerate() {
-                    if studio.queries.len() > 1 {
+                for (index, sql) in self.queries.iter().enumerate() {
+                    if self.queries.len() > 1 {
                         review = review.child(
                             line(format!("Dataset {index}")).font_weight(FontWeight::MEDIUM),
                         );
@@ -1420,7 +1779,7 @@ impl Workspace {
                             .id(("board-sql", index))
                             .debug_selector(move || format!("board-sql-{index}"))
                             .min_h_0()
-                            .h(px(if studio.queries.len() > 1 { 130. } else { 260. }))
+                            .h(px(if self.queries.len() > 1 { 130. } else { 260. }))
                             .p(px(12.))
                             .bg(t.panel)
                             .child(
@@ -1560,7 +1919,7 @@ mod tests {
             refresh: None,
         })
         .unwrap();
-        canvas.select(Some(canvas.filters[1].key));
+        canvas.select(Some(canvas.sets[0].filters[1].key));
         let Content::Plot(_, choices) = &canvas.views[3].content else {
             panic!()
         };
@@ -1575,7 +1934,7 @@ mod tests {
             panic!()
         };
         assert_eq!(total, "90");
-        canvas.select(Some(canvas.filters[0].key));
+        canvas.select(Some(canvas.sets[0].filters[0].key));
         assert_eq!(canvas.sets[0].rows, [0]);
         canvas.clear_column(0, 2);
         assert_eq!(canvas.sets[0].rows, [0, 2]);
@@ -1604,7 +1963,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(
-            canvas
+            canvas.sets[0]
                 .filters
                 .iter()
                 .map(|f| &f.label)
@@ -1612,9 +1971,9 @@ mod tests {
                 .len(),
             4
         );
-        canvas.select(Some(canvas.filters[0].key));
+        canvas.select(Some(canvas.sets[0].filters[0].key));
         assert_eq!(canvas.sets[0].rows, [0, 2]);
-        canvas.select(Some(canvas.filters[3].key));
+        canvas.select(Some(canvas.sets[0].filters[3].key));
         assert_eq!(canvas.sets[0].rows, [4]);
     }
     #[test]

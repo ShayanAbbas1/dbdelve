@@ -139,10 +139,10 @@ InterSystems IRIS, Microsoft Access and more. See
   ![The ER diagram of the public schema: accounts in focus, joined to orders by a one-to-many edge, the rest of the tables dimmed, and a minimap in the corner](assets/screenshots/diagram.png)
 
 - **Chart the result on screen.** Open **Chart** on a table preview or a
-  query result. Pick a bar, line or area chart, then save snapshots together on
+  query result. Pick a bar, line, area or scatter chart, then save snapshots together on
   the connection's dashboard. Charts use up to the first 256 fetched rows.
-  Choose **New board** for linked filters, KPIs, drill-down and manual
-  refresh. [Define a dashboard in JSON or Luau](docs/visualizations.md).
+  Choose **New board** to open a dashboard tab with linked filters, KPIs,
+  multi-series lines, heatmaps and maps. [Define a dashboard in JSON or Luau](docs/visualizations.md).
 
 - **Ask your own agent to build a dashboard.** With AI Features enabled,
   press **Cmd+I** on macOS or **Ctrl+I** elsewhere to open the
@@ -152,7 +152,9 @@ InterSystems IRIS, Microsoft Access and more. See
   account before you send a message.
   Attach a result’s column names and types, describe the charts you want and
   review the proposed layout. DBDelve draws it locally from the fetched rows.
-  Your installed agent handles sign-in, model choice and billing.
+  Choose a model before sending. With database tools on, native Codex and
+  Claude Code can follow your existing approval policy automatically.
+  Your installed agent handles sign-in and billing.
 
 - **See spatial data on a map.** A PostGIS `geometry` or `geography` value
   draws on a map in the row panel, and the Map view draws a column's every

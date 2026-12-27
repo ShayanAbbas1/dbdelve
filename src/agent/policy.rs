@@ -91,8 +91,9 @@ impl PolicyRow {
         match tool {
             Tool::ExecuteSql => None,
             Tool::ReadQueryTab => Some(Self::ReadQueryTab),
-            Tool::OpenQueryTab | Tool::OpenTable => Some(Self::OpenTabs),
-            Tool::ListConnections
+            Tool::OpenQueryTab | Tool::OpenTable | Tool::RenderDashboard => Some(Self::OpenTabs),
+            Tool::GetTheme
+            | Tool::ListConnections
             | Tool::ListDatabases
             | Tool::ListSchemas
             | Tool::ListTables

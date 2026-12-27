@@ -224,6 +224,9 @@ pub(super) struct Permission {
 pub(super) enum Event {
     Text(String),
     Tool(String),
+    // Only the two native transports can identify our private MCP shim.
+    // A third-party ACP tool's title or reported server name is insufficient.
+    DbDelve(Permission),
     Permission(Permission),
     Done(bool),
     Failed(&'static str),
@@ -243,12 +246,24 @@ pub(super) fn session_key() -> Reply<String> {
     Ok(hex::encode(key))
 }
 
+pub(super) fn valid_model(id: &str) -> bool {
+    id.len() <= 128
+        && id.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-+:/[]".contains(&b))
+}
+
 pub(super) fn connect(
     adapter: Adapter,
     source: Source,
     mcp: Option<String>,
     expected_email: Option<String>,
+    model: Option<String>,
 ) -> Result<Connection, &'static str> {
+    if model.as_deref().is_some_and(|id| !valid_model(id)) {
+        return Err("Invalid model ID. Choose another model.");
+    }
     let (prompts, requests) = mpsc::channel(1);
     let (events, rx) = mpsc::channel(32);
     std::thread::Builder::new()
@@ -265,7 +280,7 @@ pub(super) fn connect(
                 tokio::select! {
                     biased;
                     _ = events.closed() => {},
-                    result = run(adapter, source, mcp, expected_email, requests, &events) => {
+                    result = run(adapter, source, mcp, expected_email, model, requests, &events) => {
                         if let Err(reason) = result {
                             _ = events.send(Event::Failed(reason)).await;
                         }
@@ -334,6 +349,7 @@ async fn run(
     source: Source,
     mcp: Option<String>,
     expected_email: Option<String>,
+    model: Option<String>,
     requests: mpsc::Receiver<String>,
     events: &mpsc::Sender<Event>,
 ) -> Reply<()> {
@@ -342,9 +358,11 @@ async fn run(
     let dirs = search_dirs();
     let mut command = match source {
         Source::Codex | Source::CodexApiKey => adapter.codex_command(&dirs)?,
-        Source::Claude | Source::ClaudeApiKey => {
-            claude::configure(adapter.claude_command(&dirs)?, mcp.is_some())
-        }
+        Source::Claude | Source::ClaudeApiKey => claude::configure(
+            adapter.claude_command(&dirs)?,
+            mcp.is_some(),
+            model.as_deref(),
+        ),
         Source::External => adapter.command_in(&dirs)?,
     };
     #[cfg(unix)]
@@ -373,6 +391,7 @@ async fn run(
         BufReader::new(child.stdout.take().ok_or(ENDED)?),
         events,
     );
+    peer.model = model;
     match source {
         Source::Codex | Source::CodexApiKey => {
             peer.codex(
@@ -503,8 +522,54 @@ impl AnnouncedTools {
     }
 }
 
+const MODEL_REJECTED: &str = "The agent couldn’t select that model. Start a new chat and choose a supported model ID or the default.";
+
+fn model_option(setup: &Value) -> Option<&Value> {
+    setup["configOptions"].as_array()?.iter().find(|option| {
+        (option["category"] == "model" || (option["category"].is_null() && option["id"] == "model"))
+            && option["type"] == "select"
+    })
+}
+
+// Prefer the standard ACP select option. Older adapters advertise only
+// session/set_model. Never send the question on an unsupported selection.
+fn model_request(setup: &Value, session: &str, model: &str) -> Reply<(&'static str, Value)> {
+    if let Some(config) = model_option(setup) {
+        let id = config["id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .ok_or(MODEL_REJECTED)?;
+        let offered = config["options"].as_array().is_some_and(|items| {
+            items.iter().any(|item| {
+                item["value"] == model
+                    || item["options"]
+                        .as_array()
+                        .is_some_and(|group| group.iter().any(|entry| entry["value"] == model))
+            })
+        });
+        if offered {
+            return Ok((
+                "session/set_config_option",
+                json!({
+                    "sessionId":session, "configId":id, "value":model
+                }),
+            ));
+        }
+    } else if setup["models"]["availableModels"]
+        .as_array()
+        .is_some_and(|options| options.iter().any(|item| item["modelId"] == model))
+    {
+        return Ok((
+            "session/set_model",
+            json!({"sessionId":session, "modelId":model}),
+        ));
+    }
+    Err(MODEL_REJECTED)
+}
+
 struct Peer<'a, W, R> {
     adapter: Adapter,
+    model: Option<String>,
     io_limit: Duration,
     input: W,
     output: R,
@@ -515,6 +580,7 @@ impl<'a, W: AsyncWrite + Unpin, R: AsyncBufRead + Unpin> Peer<'a, W, R> {
     fn new(adapter: Adapter, input: W, output: R, events: &'a mpsc::Sender<Event>) -> Self {
         Self {
             adapter,
+            model: None,
             io_limit: IO_LIMIT,
             input,
             output,
@@ -528,7 +594,7 @@ impl<'a, W: AsyncWrite + Unpin, R: AsyncBufRead + Unpin> Peer<'a, W, R> {
         mcp: Option<&str>,
         mut requests: mpsc::Receiver<String>,
     ) -> Reply<()> {
-        let session = timeout(Duration::from_secs(60), async {
+        let setup = timeout(Duration::from_secs(60), async {
             let init = self
                 .call(
                     1,
@@ -543,11 +609,21 @@ impl<'a, W: AsyncWrite + Unpin, R: AsyncBufRead + Unpin> Peer<'a, W, R> {
         })
         .await
         .map_err(|_| "Adapter did not start within a minute. Check its sign-in.")??;
-        let session = session["sessionId"]
+        let session = setup["sessionId"]
             .as_str()
             .filter(|id| !id.is_empty())
             .ok_or(INVALID)?;
         let mut id = 2;
+        if let Some(model) = self.model.take() {
+            id += 1;
+            let (method, params) = model_request(&setup, session, &model)?;
+            let response = self.call(id, method, params).await?;
+            if method == "session/set_config_option"
+                && model_option(&response).is_none_or(|config| config["currentValue"] != model)
+            {
+                return Err(MODEL_REJECTED);
+            }
+        }
         while let Some(prompt) = requests.recv().await {
             id += 1;
             let params = json!({"sessionId":session,"prompt":[{"type":"text","text":prompt}]});
@@ -676,6 +752,7 @@ impl<'a, W: AsyncWrite + Unpin, R: AsyncBufRead + Unpin> Peer<'a, W, R> {
                             "session/new" => {
                                 "The adapter rejected session setup. Check sign-in and the agent configuration."
                             }
+                            "session/set_model" | "session/set_config_option" => MODEL_REJECTED,
                             _ => {
                                 "The agent rejected this prompt. Check your model and usage limits before starting a new chat."
                             }
@@ -686,6 +763,39 @@ impl<'a, W: AsyncWrite + Unpin, R: AsyncBufRead + Unpin> Peer<'a, W, R> {
                 _ => {}
             }
         }
+    }
+
+    // This grant covers forwarding once to DBDelve. Every call still passes
+    // through the window's current visibility, policy, SQL gate and audit.
+    async fn forward_dbdelve(&self, name: &str, args: &Value) -> Reply<bool> {
+        use crate::agent::tools::Tool;
+        let Some(tool) = Tool::from_name(name) else {
+            return Ok(false);
+        };
+        if !args.is_object() {
+            return Ok(false);
+        }
+        let details = format!("{name}\n{args}");
+        // A valid 16 KiB layout grows when escaped inside the tool arguments.
+        // Keep room for those escapes and the receipt list up to the wire cap.
+        let limit = if tool == Tool::RenderDashboard {
+            64 * 1024
+        } else {
+            16 * 1024
+        };
+        if details.len() > limit {
+            return Ok(false);
+        }
+        let (answer, reply) = oneshot::channel();
+        self.events
+            .send(Event::DbDelve(Permission {
+                scope: "Allow this DBDelve tool call".into(),
+                details,
+                answer,
+            }))
+            .await
+            .map_err(|_| ENDED)?;
+        Ok(reply.await.unwrap_or(false))
     }
 
     async fn permission<'p>(
@@ -751,6 +861,108 @@ impl<'a, W: AsyncWrite + Unpin, R: AsyncBufRead + Unpin> Peer<'a, W, R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn escaped_layouts_fit_the_native_review_and_still_require_a_decision() {
+        let (events, mut updates) = mpsc::channel(1);
+        let peer = Peer::new(Adapter::default(), Vec::new(), tokio::io::empty(), &events);
+        let args = json!({"layout": "\"".repeat(16 * 1024)});
+        assert!(!peer.forward_dbdelve("execute_sql", &args).await.unwrap());
+        let review = async {
+            let Some(Event::DbDelve(request)) = updates.recv().await else {
+                panic!("missing DBDelve review");
+            };
+            assert!(request.details.starts_with("render_dashboard\n"));
+            request.answer.send(false).unwrap();
+        };
+        let (sent, ()) = timeout(Duration::from_secs(2), async {
+            tokio::join!(peer.forward_dbdelve("render_dashboard", &args), review)
+        })
+        .await
+        .unwrap();
+        assert!(!sent.unwrap());
+    }
+
+    #[test]
+    fn model_ids_allow_provider_names_and_aliases_but_never_flags_or_arguments() {
+        for valid in [
+            "sonnet[1m]",
+            "vendor/name-v1.0:latest",
+            "gpt-5",
+            "claude_opus",
+        ] {
+            assert!(valid_model(valid));
+        }
+        for invalid in [
+            "",
+            "--help",
+            "bad id",
+            "bad\nname",
+            "id\0",
+            &"a".repeat(129),
+        ] {
+            assert!(!valid_model(invalid));
+        }
+    }
+
+    #[tokio::test]
+    async fn acp_selects_only_an_offered_model_before_sending_the_prompt() {
+        let option = |current| {
+            json!({
+                "category":"model","type":"select","id":"provider","currentValue":current,
+                "options":[{"name":"vendor","options":[{"value":"v/small"}]}]
+            })
+        };
+        let setup = json!({"sessionId":"ours","configOptions":[option("default")]});
+        let legacy = json!({"models":{"availableModels":[{"modelId":"v/small"}]}});
+        assert_eq!(
+            model_request(&legacy, "ours", "v/small").unwrap(),
+            (
+                "session/set_model",
+                json!({"sessionId":"ours","modelId":"v/small"})
+            )
+        );
+        assert_eq!(
+            model_request(&setup, "ours", "unknown"),
+            Err(MODEL_REJECTED)
+        );
+        for selected in ["v/small", "other"] {
+            let wire = [
+                json!({"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}),
+                json!({"jsonrpc":"2.0","id":2,"result":setup}),
+                json!({"jsonrpc":"2.0","id":3,"result":{"configOptions":[option(selected)]}}),
+                json!({"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}),
+            ]
+            .iter()
+            .map(|msg| format!("{msg}\n"))
+            .collect::<String>();
+            let mut written = Vec::new();
+            let (events, _updates) = mpsc::channel(1);
+            let mut peer = Peer::new(Adapter::ALL[2], &mut written, wire.as_bytes(), &events);
+            peer.model = Some("v/small".into());
+            let (tx, rx) = mpsc::channel(1);
+            tx.try_send("private question".to_owned()).unwrap();
+            drop(tx);
+            let cwd = working_directory().unwrap();
+            let result = peer.converse(cwd.path(), None, rx).await;
+            let sent = String::from_utf8(written).unwrap();
+            let choice: Value = serde_json::from_str(sent.lines().nth(2).unwrap()).unwrap();
+            assert_eq!(choice["method"], "session/set_config_option");
+            assert_eq!(
+                choice["params"],
+                json!({"sessionId":"ours","configId":"provider","value":"v/small"})
+            );
+            assert_eq!(sent.contains("private question"), selected == "v/small");
+            assert_eq!(
+                result,
+                if selected == "v/small" {
+                    Ok(())
+                } else {
+                    Err(MODEL_REJECTED)
+                }
+            );
+        }
+    }
 
     pub(super) fn install_stub(dir: &Path, name: &str) -> PathBuf {
         let file = dir.join(name).with_extension(env::consts::EXE_EXTENSION);

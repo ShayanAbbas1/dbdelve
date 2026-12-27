@@ -677,9 +677,10 @@ pub(super) fn table_of(engine: Engine, result: &QueryResult) -> result::Table {
 fn shaped(
     engine: Engine,
     result: &QueryResult,
-    capture: Option<Box<chat_result::ResultSet>>,
+    outcome: Option<Result<Box<chat_result::ResultSet>, String>>,
+    preview: bool,
 ) -> Shaped {
-    let table = table_of(engine, result);
+    let mut table = table_of(engine, result);
     let total = table.total;
     let more = match total {
         result::Total::Exact(total) => total > table.rows.len(),
@@ -690,8 +691,35 @@ fn shaped(
          it with your own LIMIT and OFFSET.",
     );
     // The rows the byte budget dropped were not sent, so they are not counted.
-    let (text, shown) = match &capture {
-        Some(read) => result::chat_text(table, note, &read.receipt()),
+    let summary;
+    let rows = table.rows.len();
+    let note = if preview && rows > 5 {
+        table.rows.truncate(5);
+        summary = format!(
+            "Preview only. {} {rows} fetched rows{}.",
+            if matches!(outcome, Some(Ok(_))) {
+                "Dashboard has"
+            } else {
+                "Showing up to five of"
+            },
+            if more { " (capped)" } else { "" }
+        );
+        Some(summary.as_str())
+    } else {
+        note
+    };
+    let mut capture = None;
+    let (text, shown) = match outcome {
+        Some(Ok(read)) => {
+            let receipt = read.receipt();
+            capture = Some(read);
+            result::chat_text(table, note, &receipt)
+        }
+        Some(Err(reason)) => result::chat_text(
+            table,
+            note,
+            &format!("DBDelve result_id: none ({reason})\n"),
+        ),
         None => result::text_shown(&[table], result.rest.len(), note),
     };
     Shaped {
@@ -922,7 +950,7 @@ impl Workspace {
             .agent
             .chat_reads
             .get(&id.0)
-            .is_some_and(|tag| self.chat_read_allowed(tag, profile_id));
+            .map(|tag| (self.chat_read_issue(tag, profile_id), tag.preview));
         let sent = work.sql();
         let approved = work.approved();
         if approved.is_none() {
@@ -963,7 +991,12 @@ impl Workspace {
                     }
                     let (ran, lost) = spawn_blocking(cx.background_executor(), {
                         let (work, cancel) = (work.clone(), cancel.clone());
-                        let origin = capture.then(|| (profile_id.clone(), config.clone()));
+                        let origin = capture.map(|(unavailable, preview)| ChatRead {
+                            id: profile_id.clone(),
+                            config: config.clone(),
+                            unavailable,
+                            preview,
+                        });
                         move || {
                             let ran = run_work(work, connection, hidden, &cancel, engine, origin);
                             // Asked only of a connection that sat idle between
@@ -1258,7 +1291,7 @@ impl Workspace {
             let mut text = text;
             let pending = capture.and_then(|read| {
                 if let Some(tag) = self.agent.chat_reads.get(&id.0)
-                    && self.chat_read_allowed(tag, &profile_id)
+                    && self.chat_read_issue(tag, &profile_id).is_none()
                     && self.profile().is_some_and(|profile| read.matches(profile))
                 {
                     return Some((id, tag.clone(), *read));
@@ -1267,6 +1300,7 @@ impl Workspace {
                 // read. The agent still gets the admitted rows, no receipt.
                 if let Some(rows) = text.strip_suffix(&read.receipt()) {
                     text.truncate(rows.len());
+                    text.push_str("DBDelve result_id: none (chat or connection changed)\n");
                 }
                 None
             });
@@ -1405,6 +1439,13 @@ pub(super) fn audited_open_error(message: &str, hidden: &[String]) -> String {
     audited_error(&scrubbed(crate::db::loggable_error(message), hidden))
 }
 
+struct ChatRead {
+    id: String,
+    config: ConnectionConfig,
+    unavailable: Option<&'static str>,
+    preview: bool,
+}
+
 /// The blocking half of any call: what `work` asks, on `connection`.
 fn run_work(
     work: AgentWork,
@@ -1412,7 +1453,7 @@ fn run_work(
     hidden: Vec<String>,
     cancel: &CancelToken,
     engine: Engine,
-    origin: Option<(String, ConnectionConfig)>,
+    origin: Option<ChatRead>,
 ) -> Ran {
     match work {
         AgentWork::Query { sql, .. } => read_on(connection, hidden, &sql, cancel, engine, origin),
@@ -1470,7 +1511,7 @@ fn read_on(
     sql: &str,
     cancel: &CancelToken,
     engine: Engine,
-    origin: Option<(String, ConnectionConfig)>,
+    origin: Option<ChatRead>,
 ) -> Ran {
     let result = connection.query(
         sql,
@@ -1484,11 +1525,15 @@ fn read_on(
     );
     let result = result
         .map(|result| {
-            let capture = origin.and_then(|(id, config)| {
-                chat_result::ResultSet::capture(&id, &config, &connection, sql, &result)
+            let preview = origin.as_ref().is_some_and(|o| o.preview);
+            let outcome = origin.map(|o| {
+                if let Some(reason) = o.unavailable {
+                    return Err(reason.into());
+                }
+                chat_result::ResultSet::capture(&o.id, &o.config, &connection, sql, &result)
                     .map(Box::new)
             });
-            shaped(engine, &result, capture)
+            shaped(engine, &result, outcome, preview)
         })
         .map_err(|error| with_similar_tables(&connection, error, cancel));
     Ran::Done {
@@ -3256,6 +3301,34 @@ mod tests {
         assert_eq!(
             audited_open_error("no route to db.internal", &["db.internal".to_string()]),
             "no route to [hidden]"
+        );
+    }
+
+    #[test]
+    fn requested_preview_stays_small_when_snapshot_capture_fails() {
+        let result = db::result(
+            &["amount"],
+            &[
+                &[Some("1")],
+                &[Some("2")],
+                &[Some("3")],
+                &[Some("4")],
+                &[Some("5")],
+                &[Some("private-sixth-row")],
+            ],
+        );
+        let preview = shaped(
+            Engine::Sqlite,
+            &result,
+            Some(Err("unavailable".into())),
+            true,
+        );
+        assert_eq!(preview.rows, Some((5, result::Total::Exact(6))));
+        assert!(!preview.text.contains("private-sixth-row"));
+        assert!(
+            preview
+                .text
+                .ends_with("DBDelve result_id: none (unavailable)\n")
         );
     }
 

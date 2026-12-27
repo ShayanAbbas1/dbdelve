@@ -1151,8 +1151,8 @@ impl Profile {
             .session
             .objects
             .iter()
-            // Users and roles is read again from the server, not restored.
-            .filter(|tab| !matches!(tab.body, ObjectBody::Users { .. }))
+            // Boards are saved explicitly, and Users and roles is read afresh.
+            .filter(|tab| !matches!(tab.body, ObjectBody::Users { .. } | ObjectBody::Board(_)))
             .map(|tab| store::StoredObject {
                 active: active == Tab::Object(tab.id),
                 ..tab.stored(engine, cx)
@@ -2506,6 +2506,7 @@ impl Session {
                 ObjectBody::Relation { query, .. } | ObjectBody::Users { query, .. } => Some(query),
                 ObjectBody::Routine(_)
                 | ObjectBody::Structure { .. }
+                | ObjectBody::Board(_)
                 | ObjectBody::Diagram { .. } => None,
             },
         }
@@ -2525,6 +2526,7 @@ impl Session {
                 ObjectBody::Relation { results, .. } => Some(results),
                 ObjectBody::Routine(_)
                 | ObjectBody::Structure { .. }
+                | ObjectBody::Board(_)
                 | ObjectBody::Diagram { .. }
                 | ObjectBody::Users { .. } => None,
             },
@@ -2693,6 +2695,7 @@ impl Session {
                 ObjectBody::Relation { results, .. } => Some(results),
                 ObjectBody::Routine(_)
                 | ObjectBody::Structure { .. }
+                | ObjectBody::Board(_)
                 | ObjectBody::Diagram { .. }
                 | ObjectBody::Users { .. } => None,
             },
@@ -2734,6 +2737,7 @@ impl Session {
                     }
                     ObjectBody::Routine(_)
                     | ObjectBody::Structure { .. }
+                    | ObjectBody::Board(_)
                     | ObjectBody::Diagram { .. } => None,
                 }),
         };
@@ -2748,6 +2752,7 @@ impl Session {
                 ObjectBody::Relation { sorting, .. } => Some(sorting),
                 ObjectBody::Routine(_)
                 | ObjectBody::Structure { .. }
+                | ObjectBody::Board(_)
                 | ObjectBody::Diagram { .. }
                 | ObjectBody::Users { .. } => None,
             },
@@ -2761,6 +2766,7 @@ impl Session {
                 ObjectBody::Relation { sorting, .. } => Some(sorting),
                 ObjectBody::Routine(_)
                 | ObjectBody::Structure { .. }
+                | ObjectBody::Board(_)
                 | ObjectBody::Diagram { .. }
                 | ObjectBody::Users { .. } => None,
             },
@@ -2820,6 +2826,7 @@ impl Session {
                 ObjectBody::Relation { edit_mode, .. } => Some(edit_mode),
                 ObjectBody::Routine(_)
                 | ObjectBody::Structure { .. }
+                | ObjectBody::Board(_)
                 | ObjectBody::Diagram { .. }
                 | ObjectBody::Users { .. } => None,
             },
@@ -2841,6 +2848,7 @@ impl Session {
                 ObjectBody::Relation { results, .. } => Some(results),
                 ObjectBody::Routine(_)
                 | ObjectBody::Structure { .. }
+                | ObjectBody::Board(_)
                 | ObjectBody::Diagram { .. }
                 | ObjectBody::Users { .. } => None,
             }))
@@ -2863,6 +2871,7 @@ impl Session {
                 | ObjectBody::Users { query, results, .. } => Some((query, results.clone())),
                 ObjectBody::Routine(_)
                 | ObjectBody::Structure { .. }
+                | ObjectBody::Board(_)
                 | ObjectBody::Diagram { .. } => None,
             },
         }
@@ -3124,6 +3133,7 @@ pub(crate) enum Focus {
     KeyTree(gpui::FocusHandle),
     Structure(Entity<TableState<StructureGrid>>),
     Diagram(gpui::FocusHandle),
+    BoardEditor(gpui::FocusHandle),
     /// The Users and roles list, which takes its own keys.
     Users(gpui::FocusHandle),
     /// The window itself, for a surface with nothing in it to type into. Not a
@@ -4986,6 +4996,7 @@ impl ObjectTab {
     /// a diagram's schema, since a diagram's own name is kept blank.
     pub(crate) fn label(&self) -> &str {
         match &self.body {
+            ObjectBody::Board(board) => board.title(),
             ObjectBody::Diagram { .. } => &self.schema,
             ObjectBody::Relation { .. }
             | ObjectBody::Routine(_)
@@ -5002,6 +5013,7 @@ impl ObjectTab {
             ObjectBody::Relation { filter, .. } => filter,
             ObjectBody::Routine(_)
             | ObjectBody::Structure { .. }
+            | ObjectBody::Board(_)
             | ObjectBody::Diagram { .. }
             | ObjectBody::Users { .. } => "",
         }
@@ -5017,6 +5029,7 @@ impl ObjectTab {
                 .collect(),
             ObjectBody::Routine(_)
             | ObjectBody::Structure { .. }
+            | ObjectBody::Board(_)
             | ObjectBody::Diagram { .. }
             | ObjectBody::Users { .. } => Vec::new(),
         }
@@ -5025,7 +5038,8 @@ impl ObjectTab {
     pub(crate) fn stored(&self, engine: Engine, cx: &gpui::App) -> store::StoredObject {
         let diagram_view = match &self.body {
             ObjectBody::Diagram { view, .. } => Some(view.read(cx).stored()),
-            ObjectBody::Relation { .. }
+            ObjectBody::Board(_)
+            | ObjectBody::Relation { .. }
             | ObjectBody::Routine(_)
             | ObjectBody::Structure { .. }
             | ObjectBody::Users { .. } => None,
@@ -5040,6 +5054,7 @@ impl ObjectTab {
                 ObjectBody::Structure { origin, .. } => origin.clone(),
                 ObjectBody::Relation { .. }
                 | ObjectBody::Routine(_)
+                | ObjectBody::Board(_)
                 | ObjectBody::Diagram { .. }
                 | ObjectBody::Users { .. } => None,
             },
@@ -5329,6 +5344,9 @@ pub(crate) enum ObjectBody {
         origin: Option<String>,
     },
     Routine(OpenRoutine),
+    /// A bounded snapshot with its own filters and layout editor. Only explicit
+    /// saves go into the board library, never the restored catalog tabs.
+    Board(Box<crate::workspace::Studio>),
     /// A schema's ER diagram. One per schema: the table in focus and where
     /// the cards are are the view's state, not the tab's identity.
     Diagram {

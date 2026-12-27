@@ -10,7 +10,7 @@ const ACCOUNT: &str =
 const MCP: &str = "Claude Code could not connect to DBDelve. Check shared connections or start a chat without database tools.";
 const TOOL: &str = "mcp__dbdelve__";
 
-pub(super) fn configure(mut command: Command, mcp: bool) -> Command {
+pub(super) fn configure(mut command: Command, mcp: bool, model: Option<&str>) -> Command {
     // --bare would disable the user's normal OAuth and keychain login.
     command.args([
         "--print",
@@ -31,6 +31,9 @@ pub(super) fn configure(mut command: Command, mcp: bool) -> Command {
         "--restricted",
         "--no-chrome",
     ]);
+    if let Some(model) = model {
+        command.args(["--model", model]);
+    }
     if mcp {
         // Safe mode drops even explicit MCP servers. Restrict settings and
         // hooks here, and pass our single server over stdin, never argv.
@@ -215,26 +218,11 @@ impl<W: AsyncWrite + Unpin, R: AsyncBufRead + Unpin> Peer<'_, W, R> {
         if mcp
             && request["mcp_server"]["name"] == "dbdelve"
             && request["mcp_server"]["source"] == "dynamic"
-            && let Some(name) = name.filter(|s| {
-                !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-            })
-            && input.is_object()
-            && let details = format!("{name}\n{input}")
-            && details.len() <= 16 * 1024
+            && let Some(name) = name
+            && self.forward_dbdelve(name, input).await?
         {
-            let (answer, reply) = oneshot::channel();
-            self.events
-                .send(Event::Permission(Permission {
-                    scope: "Allow this DBDelve tool call".into(),
-                    details,
-                    answer,
-                }))
-                .await
-                .map_err(|_| ENDED)?;
-            if reply.await.unwrap_or(false) {
-                // No permission_suggestions: never change future grants.
-                decision = json!({"behavior":"allow","updatedInput":input});
-            }
+            // No permission_suggestions: never change future grants.
+            decision = json!({"behavior":"allow","updatedInput":input});
         }
         self.write(json!({"type":"control_response","response":{
             "subtype":"success","request_id":id,"response":decision
@@ -317,8 +305,9 @@ mod tests {
 
     #[tokio::test]
     async fn one_stream_keeps_two_turns_without_duplicate_text_or_local_tools() {
-        let command = configure(Command::new("claude"), false);
+        let command = configure(Command::new("claude"), false, None);
         let args: Vec<_> = command.as_std().get_args().collect();
+        assert!(!args.contains(&OsStr::new("--model")));
         for flag in [
             "--safe-mode",
             "--no-session-persistence",
@@ -376,8 +365,12 @@ mod tests {
             servers["dbdelve"]["env"]["DBDELVE_CHAT_SESSION"],
             "private-key"
         );
-        let command = configure(Command::new("claude"), true);
+        let command = configure(Command::new("claude"), true, Some("sonnet"));
         let args: Vec<_> = command.as_std().get_args().collect();
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == [OsStr::new("--model"), OsStr::new("sonnet")])
+        );
         assert!(args.contains(&OsStr::new("--await-initialize")));
         assert!(!args.contains(&OsStr::new("--mcp-config")));
         let (events, mut updates) = mpsc::channel(1);
@@ -391,12 +384,15 @@ mod tests {
         shell["request"]["tool_name"] = json!("Bash");
         let mut foreign = request.clone();
         foreign["request"]["mcp_server"]["source"] = json!("project");
+        let mut unknown = request.clone();
+        unknown["request"]["tool_name"] = json!("mcp__dbdelve__shell");
         let mut large = request.clone();
         large["request"]["input"]["sql"] = json!("X".repeat(16384));
         for (msg, enabled) in [
             (&request, false),
             (&shell, true),
             (&foreign, true),
+            (&unknown, true),
             (&large, true),
         ] {
             timeout(Duration::from_secs(1), peer.claude_permission(msg, enabled))
@@ -406,7 +402,7 @@ mod tests {
             assert!(updates.try_recv().is_err());
         }
         let review = async {
-            let Some(Event::Permission(approval)) = updates.recv().await else {
+            let Some(Event::DbDelve(approval)) = updates.recv().await else {
                 panic!("missing review")
             };
             assert!(approval.details.contains("SELECT 42"));
@@ -423,14 +419,14 @@ mod tests {
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
-        assert_eq!(frames.len(), 5);
+        assert_eq!(frames.len(), 6);
         assert!(
-            frames[..4]
+            frames[..5]
                 .iter()
                 .all(|f| f["response"]["response"]["behavior"] == "deny")
         );
         assert_eq!(
-            frames[4]["response"]["response"],
+            frames[5]["response"]["response"],
             json!({"behavior":"allow","updatedInput":{"sql":"SELECT 42"}})
         );
     }

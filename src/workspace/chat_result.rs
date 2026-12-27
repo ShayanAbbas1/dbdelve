@@ -25,23 +25,33 @@ impl ResultSet {
         connection: &db::Connection,
         sql: &str,
         result: &db::QueryResult,
-    ) -> Option<Self> {
-        if connection.unpicked().is_some()
-            || sql.len() > 128 * 1024
-            || sql.contains('\0')
-            || !sql::snapshot_read(config.engine(), sql)
-            || !result.rest.is_empty()
-            || result.stopped == Some(db::Stopped::Cancelled)
-            || result.rows.is_empty()
-            || result.rows.len() > agent_read::AGENT_ROWS
-        {
-            return None;
+    ) -> Result<Self, String> {
+        if connection.unpicked().is_some() {
+            return Err("no database selected".into());
         }
-        let data = board_data::bounded(result).ok()?;
+        if sql.len() > 128 * 1024 || sql.contains('\0') {
+            return Err("statement exceeds 128 KiB or contains a NUL".into());
+        }
+        sql::snapshot_read_check(config.engine(), sql)?;
+        if !result.rest.is_empty() {
+            return Err("multiple result sets".into());
+        }
+        if result.stopped == Some(db::Stopped::Cancelled) {
+            return Err("read cancelled".into());
+        }
+        if result.rows.is_empty() {
+            return Err("zero rows".into());
+        }
+        if result.rows.len() > agent_read::AGENT_ROWS {
+            return Err("row limit exceeded".into());
+        }
+        let data = board_data::bounded(result)?;
         let mut nonce = [0_u8; 16];
-        SystemRandom::new().fill(&mut nonce).ok()?;
+        SystemRandom::new()
+            .fill(&mut nonce)
+            .map_err(|_| "could not allocate a result ID")?;
         let (database, schema) = board_data::read_scope(config, connection);
-        Some(Self {
+        Ok(Self {
             id: hex::encode(nonce),
             data,
             sql: sql.to_owned(),
@@ -71,24 +81,50 @@ impl ResultSet {
 pub(super) struct Tag {
     session: String,
     turn: usize,
+    pub(super) preview: bool,
+    unavailable: Option<&'static str>,
 }
 
 impl Workspace {
-    pub(super) fn chat_read_tag(&self, session: String, profile_id: &str) -> Option<Tag> {
-        let tag = Tag {
+    pub(super) fn chat_read_tag(
+        &self,
+        session: String,
+        profile_id: &str,
+        unavailable: Option<&'static str>,
+        preview: bool,
+    ) -> Option<Tag> {
+        let mut tag = Tag {
             session,
             turn: self.chat_read_turn()?,
+            preview,
+            unavailable,
         };
-        self.chat_read_allowed(&tag, profile_id).then_some(tag)
+        tag.unavailable = self.chat_read_issue(&tag, profile_id);
+        Some(tag)
     }
 
-    pub(super) fn chat_read_allowed(&self, tag: &Tag, profile_id: &str) -> bool {
-        self.chat_read_session() == Some(tag.session.as_str())
-            && self.chat_read_turn() == Some(tag.turn)
-            && self
-                .profile()
-                .is_some_and(|p| p.id == profile_id && p.agent_visible)
-            && self.sole_profile(profile_id).is_some()
+    // Check both when admitted and when leaving the read queue. A change
+    // of active tab must never make an ineligible read eligible later.
+    pub(super) fn chat_read_issue(&self, tag: &Tag, profile_id: &str) -> Option<&'static str> {
+        if let Some(reason) = tag.unavailable {
+            return Some(reason);
+        }
+        if self.chat_turn_has_grid() {
+            return Some("this message uses an attached grid instead of query results");
+        }
+        if self.chat_read_session() != Some(tag.session.as_str())
+            || self.chat_read_turn() != Some(tag.turn)
+        {
+            return Some("chat or read permission changed");
+        }
+        if self
+            .profile()
+            .is_none_or(|p| p.id != profile_id || !p.agent_visible)
+            || self.sole_profile(profile_id).is_none()
+        {
+            return Some("the queried connection must be active and shared");
+        }
+        None
     }
 
     // ACP and the socket writer wake separate GPUI tasks. If the final
@@ -115,10 +151,10 @@ impl Workspace {
             .position(|(call, _, _)| *call == id)
             && let Some((_, tag, data)) = self.agent.pending_chat.remove(index)
             && delivered
-            && self.chat_read_allowed(&tag, &data.profile_id)
+            && tag.unavailable.is_none()
             && self.profile().is_some_and(|p| data.matches(p))
         {
-            self.remember_chat_result(data);
+            self.remember_chat_result(&tag.session, data);
         }
     }
 }
@@ -157,13 +193,17 @@ mod tests {
             "SELECT 1; SELECT 2",
             "EXPLAIN SELECT 1",
         ] {
-            assert!(capture(rejected, &result).is_none());
+            assert!(capture(rejected, &result).is_err());
         }
+        assert_eq!(
+            capture("SELECT not_a_builtin(1)", &result).err().as_deref(),
+            Some("a function is outside this engine’s snapshot allowlist")
+        );
         result.stopped = Some(db::Stopped::Cancelled);
-        assert!(capture(sql, &result).is_none());
+        assert!(capture(sql, &result).is_err());
         result.stopped = Some(db::Stopped::AtLimit);
         assert_eq!(capture(sql, &result).unwrap().data.stopped, result.stopped);
         result.rows.clear();
-        assert!(capture(sql, &result).is_none());
+        assert!(capture(sql, &result).is_err());
     }
 }

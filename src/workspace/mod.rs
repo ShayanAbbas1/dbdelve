@@ -29,6 +29,7 @@ pub(crate) use folders::DragLabel;
 mod acp;
 mod board_data;
 mod boards;
+pub(crate) use boards::Studio;
 mod chat;
 mod chat_result;
 mod forms;
@@ -570,7 +571,6 @@ pub(crate) struct Workspace {
     /// opens it and only its own close and `escape` end it.
     pub(crate) agent_audit_open: bool,
     dashboard: Option<result_chart::Dashboard>,
-    board: Option<boards::Studio>,
     chat: Option<chat::Chat>,
     chat_open: bool,
     /// Whether the titlebar MCP popover is open.
@@ -851,7 +851,6 @@ impl Workspace {
             agent_visibility_blocks_commits: None,
             agent_audit_open: false,
             dashboard: None,
-            board: None,
             chat: None,
             chat_open: false,
             agent_popover_open: false,
@@ -2293,6 +2292,7 @@ impl Render for Workspace {
                     Some(ObjectBody::Users { view, .. }) => {
                         Focus::Users(view.read(cx).focus_handle().clone())
                     }
+                    Some(ObjectBody::Board(board)) => board.focus_target(cx),
                     Some(ObjectBody::Routine(_)) | None => Focus::Window,
                 },
             };
@@ -2345,6 +2345,7 @@ impl Render for Workspace {
             Some(
                 Focus::KeyTree(handle)
                 | Focus::Diagram(handle)
+                | Focus::BoardEditor(handle)
                 | Focus::Users(handle)
                 | Focus::ViewSwitch(handle),
             ) => handle.focus(window, cx),
@@ -3361,8 +3362,7 @@ impl Render for Workspace {
         } else {
             main_pane
         };
-        let tab_exposed =
-            profile.session.import_rows.is_none() && !self.settings_open && self.board.is_none();
+        let tab_exposed = profile.session.import_rows.is_none() && !self.settings_open;
         div()
             .id("workspace")
             .key_context("Workspace")
@@ -3387,7 +3387,7 @@ impl Render for Workspace {
             )
             .on_action(cx.listener(Self::show_editor))
             .on_action(cx.listener(Self::select_theme))
-            .when(!self.settings_open && self.board.is_none(), |root| {
+            .when(!self.settings_open, |root| {
                 root.on_action(cx.listener(Self::select_database))
                     .on_action(cx.listener(Self::new_query))
                     .on_action(cx.listener(Self::next_profile))
@@ -3413,14 +3413,9 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::zoom_editor_in))
             .on_action(cx.listener(Self::zoom_editor_out))
             .on_action(cx.listener(Self::reset_editor_zoom))
-            // Each palette can switch to Commands, where Run or Format
-            // would act on the covered query without going through the
-            // keyboard handlers below.
-            .when(self.board.is_none(), |root| {
-                root.on_action(cx.listener(Self::fuzzy_open))
-                    .on_action(cx.listener(Self::command_palette))
-                    .on_action(cx.listener(Self::search_everything))
-            })
+            .on_action(cx.listener(Self::fuzzy_open))
+            .on_action(cx.listener(Self::command_palette))
+            .on_action(cx.listener(Self::search_everything))
             .on_action(cx.listener(Self::quit))
             .on_action(cx.listener(Self::disconnect_agents_action))
             .on_action(cx.listener(Self::show_agent_activity_action))
@@ -3434,10 +3429,9 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::show_about))
             .on_action(cx.listener(Self::open_sql_files_action))
             // Settings uses this same action for the default row limit.
-            .when(
-                profile.session.import_rows.is_none() && self.board.is_none(),
-                |root| root.on_action(cx.listener(Self::custom_row_limit)),
-            )
+            .when(profile.session.import_rows.is_none(), |root| {
+                root.on_action(cx.listener(Self::custom_row_limit))
+            })
             // An unscoped shortcut still reaches the workspace under a modal.
             // Disable actions on the covered tab and grey their menu items.
             .when(tab_exposed, |root| {
@@ -3675,8 +3669,7 @@ impl Render for Workspace {
                     .child(div().flex_1().min_h_0().overflow_hidden().child(main_pane))
                     .children(self.dialog_layer(
                         [
-                            ("board", self.render_boards(cx)),
-                            // Above boards but below other prompts, so an
+                            // Below other prompts, so an
                             // agent's unsolicited approval never covers one the user is
                             // already answering, and `escape` reaches it last.
                             ("agent-approval", self.render_agent_approval(cx)),

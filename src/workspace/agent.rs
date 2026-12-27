@@ -705,6 +705,14 @@ pub(crate) fn tool_approval_args(tool: Tool, args: &CallArgs) -> Vec<(&'static s
     if tool == Tool::DescribeTable && args.ddl == Some(true) {
         rows.push(("ddl", "true".to_string()));
     }
+    if tool == Tool::RenderDashboard {
+        if let Some(ids) = &args.result_ids {
+            rows.push(("result_ids", ids.join(" ")));
+        }
+        if let Some(layout) = &args.layout {
+            rows.push(("layout", layout.clone()));
+        }
+    }
     if tool == Tool::OpenTable {
         rows.push(("view", args.view.unwrap_or_default().name().to_string()));
     }
@@ -722,6 +730,19 @@ pub(crate) fn tool_approval_source(tool: Tool, args: &CallArgs) -> String {
         out.push_str(&value);
     }
     out
+}
+
+// A successful execution after approval still need not be a plain read.
+fn snapshot_refusal(engine: Engine, sql: &str, verdict: &AgentVerdict) -> Option<&'static str> {
+    match verdict {
+        AgentVerdict::Run => None,
+        AgentVerdict::Approve(held, _) => Some(match approval_kind(engine, sql, held) {
+            ApprovalKind::EgressRead => "reads outside the database cannot supply a snapshot",
+            ApprovalKind::UnlistedCall => "the engine could not verify a function as built-in",
+            ApprovalKind::Write => "writes cannot supply a snapshot",
+        }),
+        AgentVerdict::Refuse(_) => Some("read refused"),
+    }
 }
 
 fn schema_tool_work(tool: Tool, args: CallArgs) -> AgentWork {
@@ -1524,19 +1545,16 @@ impl Workspace {
                     self.finish_approval(was_in_front, cx);
                     return;
                 }
-                if tool == Tool::ListConnections {
+                if matches!(tool, Tool::ListConnections | Tool::GetTheme) {
                     self.adopt_saved_visibility(cx);
-                    let text = self.connections_json();
+                    let answer = self.agent_metadata(tool, &approval.args, cx);
                     self.agent_answered(
                         id,
-                        Tool::ListConnections,
+                        tool,
                         None,
                         None,
                         &reply,
-                        Reply {
-                            status: Status::Executed,
-                            text,
-                        },
+                        answer,
                         CallFacts {
                             elapsed_ms: elapsed_ms(arrived),
                             decision: Some(Decision::Approved),
@@ -2200,6 +2218,32 @@ impl Workspace {
         })
     }
 
+    fn agent_metadata(&self, tool: Tool, args: &CallArgs, cx: &App) -> Reply {
+        if tool == Tool::ListConnections {
+            return Reply {
+                status: Status::Executed,
+                text: self.connections_json(),
+            };
+        }
+        if !self.chat_session_matches(args) {
+            return Reply {
+                status: Status::RefusedByGate,
+                text: "This tool requires the active DBDelve chat.".into(),
+            };
+        }
+        let t = crate::theme::theme(cx);
+        Reply {
+            status: Status::Executed,
+            text: serde_json::json!({
+                "active":t.name, "appearance":t.appearance.name(), "glass":t.is_glass,
+                "follow_system":self.settings.match_system_appearance,
+                "light":self.settings.light_theme, "dark":self.settings.dark_theme,
+                "tones":["accent","positive","warning","danger"]
+            })
+            .to_string(),
+        }
+    }
+
     /// What an agent asked for. Opens no connection and starts no database
     /// work: the answer is read from the profile list as it stands.
     pub(crate) fn on_agent_message(&mut self, message: Inbound, cx: &mut Context<Self>) {
@@ -2234,6 +2278,33 @@ impl Workspace {
             );
             return;
         }
+        if let Inbound::Call {
+            id,
+            tool,
+            args,
+            reply,
+            ..
+        } = &message
+            && (Tool::CHAT.contains(tool) || args.preview.is_some())
+            && !self.chat_session_matches(args)
+        {
+            self.agent_answered(
+                *id,
+                *tool,
+                None,
+                None,
+                reply,
+                Reply {
+                    status: Status::RefusedByGate,
+                    text: "Use the active shared connection in this DBDelve chat.".into(),
+                },
+                CallFacts {
+                    elapsed_ms: elapsed_ms(arrived),
+                    ..CallFacts::default()
+                },
+            );
+            return;
+        }
         match message {
             Inbound::PresenceOpened { conn } => {
                 self.agent.presence.push(conn);
@@ -2244,7 +2315,8 @@ impl Workspace {
                 cx.notify();
             }
             Inbound::Call {
-                tool: Tool::ListConnections,
+                tool: tool @ (Tool::ListConnections | Tool::GetTheme),
+                args,
                 id,
                 reply,
                 gone,
@@ -2254,13 +2326,13 @@ impl Workspace {
                     PolicyLevel::Deny => {
                         self.agent_answered(
                             id,
-                            Tool::ListConnections,
+                            tool,
                             None,
                             None,
                             &reply,
                             Reply {
                                 status: Status::RefusedByPolicy,
-                                text: tool_denied_text(Tool::ListConnections),
+                                text: tool_denied_text(tool),
                             },
                             CallFacts {
                                 elapsed_ms: elapsed_ms(arrived),
@@ -2273,13 +2345,13 @@ impl Workspace {
                         let expiry = self.expiry_of(id, cx);
                         self.agent.calls.push(PendingCall {
                             id,
-                            tool: Tool::ListConnections,
+                            tool,
                             profile_id: None,
                             profile_name: None,
                             reply,
                             arrived,
                             approval: Approval::Tool(ToolApproval {
-                                args: CallArgs::default(),
+                                args,
                                 config: None,
                                 server_version: None,
                                 gone,
@@ -2292,18 +2364,14 @@ impl Workspace {
                     PolicyLevel::Auto => {}
                 }
                 self.adopt_saved_visibility(cx);
-                let text = self.connections_json();
-                // The caller may have hung up, and then nobody reads this.
-                let _ = reply.send(Reply {
-                    status: Status::Executed,
-                    text,
-                });
-                self.agent.record(
+                let answer = self.agent_metadata(tool, &args, cx);
+                self.agent_answered(
                     id,
-                    Tool::ListConnections,
+                    tool,
                     None,
                     None,
-                    Status::Executed,
+                    &reply,
+                    answer,
                     CallFacts {
                         elapsed_ms: elapsed_ms(arrived),
                         ..CallFacts::default()
@@ -2347,6 +2415,7 @@ impl Workspace {
                 };
                 // The schema requires a statement, so only an injected call
                 // has none; it is the empty statement.
+                let chat_call = self.chat_session_matches(&args);
                 let reason = args.reason.filter(|reason| !reason.trim().is_empty());
                 let client = args.client.map(|client| {
                     client
@@ -2367,9 +2436,14 @@ impl Workspace {
                 );
                 // Only ordinary reads may supply local chat data. Policy still
                 // decides whether they run automatically, wait or are denied.
-                if verdict == AgentVerdict::Run
+                if chat_call
                     && let Some(session) = args.chat_session
-                    && let Some(tag) = self.chat_read_tag(session, &resolved.id)
+                    && let Some(tag) = self.chat_read_tag(
+                        session,
+                        &resolved.id,
+                        snapshot_refusal(engine, &sql, &verdict),
+                        args.preview == Some(true),
+                    )
                 {
                     self.agent.chat_reads.insert(id.0, tag);
                 }
@@ -2761,7 +2835,11 @@ impl Workspace {
             }
             Inbound::Call {
                 tool:
-                    tool @ (Tool::ListTabs | Tool::ReadQueryTab | Tool::OpenQueryTab | Tool::OpenTable),
+                    tool @ (Tool::ListTabs
+                    | Tool::ReadQueryTab
+                    | Tool::OpenQueryTab
+                    | Tool::OpenTable
+                    | Tool::RenderDashboard),
                 id,
                 connection,
                 args,
@@ -2818,6 +2896,36 @@ impl Workspace {
                         return;
                     }
                 };
+                // Reject stale IDs and invalid layouts before asking to open a tab.
+                if tool == Tool::RenderDashboard
+                    && let Err(text) =
+                        self.dashboard_request(&resolved.id, &args)
+                            .and_then(|results| {
+                                let columns: Vec<_> =
+                                    results.iter().map(|r| r.data.columns.as_slice()).collect();
+                                visual::parse_columns(
+                                    args.layout.as_deref().unwrap_or_default(),
+                                    &columns,
+                                )
+                            })
+                {
+                    self.agent_answered(
+                        id,
+                        tool,
+                        Some(resolved.name),
+                        None,
+                        &reply,
+                        Reply {
+                            status: Status::Failed,
+                            text,
+                        },
+                        CallFacts {
+                            elapsed_ms: elapsed_ms(arrived),
+                            ..CallFacts::default()
+                        },
+                    );
+                    return;
+                }
                 if policy == PolicyLevel::Ask {
                     let expiry = self.expiry_of(id, cx);
                     self.agent.calls.push(PendingCall {
@@ -3238,6 +3346,22 @@ mod tests {
             ("", ""),
         ] {
             assert_eq!(audited_error(server), kept, "{server}");
+        }
+    }
+
+    #[test]
+    fn snapshot_reasons_distinguish_unknown_functions_from_external_reads() {
+        for (engine, sql, reason) in [
+            (Engine::Postgres, "SELECT least(1, 2)", None),
+            (Engine::Postgres, "SELECT my_udf(1)", Some("function")),
+            (Engine::DuckDb, "SELECT * FROM 'a.csv'", Some("outside")),
+        ] {
+            let verdict = agent_gate(engine, sql, Mode::ReadWrite);
+            let actual = snapshot_refusal(engine, sql, &verdict);
+            assert_eq!(actual.is_some(), reason.is_some(), "{sql}");
+            if let Some(reason) = reason {
+                assert!(actual.unwrap().contains(reason), "{sql}: {actual:?}");
+            }
         }
     }
 

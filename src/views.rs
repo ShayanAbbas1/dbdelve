@@ -532,6 +532,7 @@ fn inactive_preview(body: AnyElement, pane: usize, cx: &mut Context<Workspace>) 
 fn object_glyph(object: &ObjectTab) -> &'static str {
     match object.body {
         ObjectBody::Structure { .. } => icon::STRUCTURE,
+        ObjectBody::Board(_) => icon::CHART,
         ObjectBody::Diagram { .. } => icon::DIAGRAM,
         ObjectBody::Users { .. } => icon::USERS,
         _ => object.kind.map_or(icon::TABLE, object_icon),
@@ -1529,6 +1530,14 @@ fn render_object(
     // Scopes this tab's scroll state to its own id -- see the same line in
     // `render_query_surface`.
     let scope = Tab::Object(tab.id).scroll_scope(&profile.id);
+    if let ObjectBody::Board(studio) = &tab.body {
+        return div()
+            .id(SharedString::from(scope))
+            .size_full()
+            .overflow_hidden()
+            .children(studio.render_board(&profile.name, mirrored && row_panel.is_none(), cx))
+            .into_any_element();
+    }
     if let ObjectBody::Diagram { view, .. } = &tab.body {
         view.update(cx, |view, cx| {
             if view.set_window_corners(bottom_corners) {

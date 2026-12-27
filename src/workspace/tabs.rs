@@ -2210,10 +2210,6 @@ impl Workspace {
             cx.notify();
             return;
         }
-        if self.dialog_in_front.get() == Some("board") {
-            self.close_board(window, cx);
-            return;
-        }
         // Settings covers the workspace, including unfinished edits underneath.
         if self.dialog_in_front.get() == Some("settings") {
             // The default row limit's Custom… field is put away alone, as a
@@ -2405,6 +2401,10 @@ impl Workspace {
             cx.notify();
             return;
         }
+        if self.board().is_some_and(Studio::can_go_back) && !self.chat_input_focused(window, cx) {
+            self.close_board(window, cx);
+            return;
+        }
         // From the rows back to the statement above them. The grid itself, not
         // a cell's open input, which is a descendant of it and whose `escape`
         // cancels the edit.
@@ -2485,6 +2485,7 @@ impl Workspace {
             Focus::Structure(grid) => grid.focus_handle(cx).focus(window, cx),
             Focus::KeyTree(handle)
             | Focus::Diagram(handle)
+            | Focus::BoardEditor(handle)
             | Focus::Users(handle)
             | Focus::ViewSwitch(handle) => handle.focus(window, cx),
             Focus::Buffer(editor) | Focus::Json(editor) => {
@@ -2556,7 +2557,7 @@ impl Workspace {
             ObjectBody::Diagram { view, .. } => {
                 Some(Focus::Diagram(view.read(cx).focus_handle().clone()))
             }
-            ObjectBody::Routine(_) | ObjectBody::Users { .. } => None,
+            ObjectBody::Board(_) | ObjectBody::Routine(_) | ObjectBody::Users { .. } => None,
         }
     }
 

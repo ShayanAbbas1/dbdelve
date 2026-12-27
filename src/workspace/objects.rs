@@ -338,6 +338,10 @@ impl Workspace {
         else {
             return;
         };
+        // Returning to a snapshot must never reconnect an idle profile.
+        if matches!(tab.body, ObjectBody::Board(_)) {
+            return;
+        }
         // The connect's completion runs the tab in front, and switching back to
         // the profile runs it if the connect landed behind another one. Run
         // now, it would only fail on the connection still opening -- over the
@@ -377,6 +381,7 @@ impl Workspace {
                 }
                 return;
             }
+            ObjectBody::Board(_) => return,
             ObjectBody::Diagram { .. } => {
                 self.load_diagram(id, cx);
                 return;
@@ -453,6 +458,7 @@ impl Workspace {
                     } => Some((filter.clone(), sort.clone(), *limit, *offset)),
                     ObjectBody::Routine(_)
                     | ObjectBody::Structure { .. }
+                    | ObjectBody::Board(_)
                     | ObjectBody::Diagram { .. }
                     | ObjectBody::Users { .. } => None,
                 }
@@ -1798,6 +1804,7 @@ impl Workspace {
                             *structure = loaded(result);
                         }
                         ObjectBody::Routine(_)
+                        | ObjectBody::Board(_)
                         | ObjectBody::Diagram { .. }
                         | ObjectBody::Users { .. } => {}
                     }
@@ -3327,6 +3334,11 @@ impl Workspace {
             return;
         };
         let front = profile.session.active;
+        // Leaving a board must not recreate a connection removed in another
+        // window. A close picks its neighbour after removing the object.
+        let closing_object = matches!(front, Tab::Object(_)) && !profile.session.is_open(front);
+        let board_owner = (self.board().is_some() || closing_object)
+            .then(|| board_data::Owner::new(&profile.id, &profile.config));
         let current = self.active_pane;
         if self
             .split
@@ -3388,7 +3400,20 @@ impl Workspace {
             self.load_relation(id, cx);
         }
         self.select_front_row(cx);
-        self.remember_profiles(cx);
+        // Boards themselves are transient. A new query opened from a board
+        // still needs to be restored when this connection is saved.
+        if self.board().is_none()
+            && let Err(error) = self.remember_profiles_after(
+                |_| {
+                    board_owner
+                        .as_ref()
+                        .map_or(Ok(()), board_data::Owner::check_saved)
+                },
+                cx,
+            )
+        {
+            self.note(error, cx);
+        }
         cx.notify();
     }
 
@@ -3421,6 +3446,7 @@ impl Workspace {
         self.cancel_count(id, cx);
         self.cancel_diagram(id, cx);
         let mut in_front = None;
+        let mut dashboard = false;
         if let Some(profile) = self.profile_mut() {
             if profile.session.active == Tab::Object(id) {
                 in_front = Some(profile.session.fallback(Tab::Object(id)));
@@ -3430,11 +3456,10 @@ impl Workspace {
             // afterwards. Only a relation tab writes a snapshot: a structure
             // tab's key, filterless, is its unfiltered data tab's, whose rows
             // are not this tab's to throw away.
-            let snapshot = profile
-                .session
-                .objects
-                .iter()
-                .find(|tab| tab.id == id && matches!(tab.body, ObjectBody::Relation { .. }))
+            let closing = profile.session.objects.iter().find(|tab| tab.id == id);
+            dashboard = closing.is_some_and(|tab| matches!(tab.body, ObjectBody::Board(_)));
+            let snapshot = closing
+                .filter(|tab| matches!(tab.body, ObjectBody::Relation { .. }))
                 .map(|tab| {
                     store::object_grid_key_in(
                         tab.database.as_deref(),
@@ -3452,7 +3477,9 @@ impl Workspace {
             }
         }
         self.retire_tab(Tab::Object(id), in_front, window, cx);
-        self.remember_profiles(cx);
+        if !dashboard {
+            self.remember_profiles(cx);
+        }
         cx.notify();
     }
 
