@@ -55391,6 +55391,51 @@ fn chat_respects_ai_features_and_hands_focus_back_to_the_query(cx: &mut TestAppC
 }
 
 #[gpui::test]
+fn chat_checks_another_windows_ai_switch_before_discovery_or_sign_in(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_connections(
+            cx,
+            BIRDS,
+            "ai_features = true",
+            &sqlite_profile("birds", "Birds", ""),
+        );
+        front_saved_sqlite(&workspace, cx);
+        resize_to(&workspace, cx, 1060., false);
+        let disable_elsewhere = || {
+            let mut list = store::peek_profiles(&[]).unwrap();
+            list.settings
+                .get_or_insert_with(Default::default)
+                .ai_features = Some(false);
+            store::save_profiles(&list).unwrap();
+        };
+        assert!(editor_has_keyboard(&workspace, cx));
+        disable_elsewhere();
+        cx.simulate_keystrokes("secondary-i");
+        settle(cx);
+        assert!(workspace.read_with(cx, |w, _| !w.settings.ai_features
+            && !w.chat_open
+            && w.chat.is_none()));
+        assert!(editor_has_keyboard(&workspace, cx));
+        assert!(cx.debug_bounds("agent-chat").is_none());
+
+        workspace.update(cx, |w, cx| {
+            cx.set_global(InstalledAgents {
+                codex: Some(super::acp::discovery::Login::SignedOut),
+                ..Default::default()
+            });
+            w.set_ai_features(true, cx);
+        });
+        settle(cx);
+        click_selector(cx, "agent-chat");
+        disable_elsewhere();
+        click_selector(cx, "sign-in");
+        assert!(cx.update(|_, cx| cx.try_global::<BrowserLogin>().is_none()));
+        assert!(workspace.read_with(cx, |w, _| w.chat.is_none()));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn chat_prefers_signed_in_codex_and_reports_all_local_agents(cx: &mut TestAppContext) {
     use super::acp::discovery::Login;
     store::tests::with_home(|| {

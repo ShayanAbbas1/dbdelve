@@ -199,6 +199,16 @@ impl Turn {
 }
 
 impl Workspace {
+    fn chat_enabled(&mut self, cx: &mut Context<Self>) -> bool {
+        // Before the first opening there's no chat or bridge to stop, so the
+        // return value alone cannot tell us another window turned off AI.
+        let stopped = self.adopt_saved_visibility(cx);
+        if !self.settings.ai_features {
+            cx.notify();
+        }
+        !stopped && self.settings.ai_features
+    }
+
     pub(super) fn toggle_chat(
         &mut self,
         _: &ToggleAgentPanel,
@@ -208,8 +218,7 @@ impl Workspace {
         if self.palette.is_some()
             || self.dialog_in_front.get().is_some()
             || self.form.is_some()
-            || !self.settings.ai_features
-            || (!self.chat_open && self.adopt_saved_visibility(cx))
+            || (!self.chat_open && !self.chat_enabled(cx))
         {
             return;
         }
@@ -925,7 +934,7 @@ impl Chat {
                         .on_click(move |_, window, cx| {
                             _ = workspace.update(cx, |w, cx| {
                                 if w.chat_open
-                                    && w.settings.ai_features
+                                    && w.chat_enabled(cx)
                                     && let Some(chat) = w.chat.as_mut()
                                     && chat.turns.is_empty()
                                     && !chat.busy
@@ -999,7 +1008,7 @@ impl Chat {
                             .accessibility_label(label)
                             .debug_selector(|| "reset-chat".into())
                             .on_click(cx.listener(|w, _, window, cx| {
-                                if let Some(chat) = &mut w.chat {
+                                if w.chat_enabled(cx) && let Some(chat) = &mut w.chat {
                                     if chat.busy {
                                         chat.session = None;
                                         chat.mcp_session = None;
@@ -1139,7 +1148,8 @@ impl Chat {
                             .tooltip("Restore question in a new chat without sending")
                             .on_click(cx.listener(
                                 |w, _, window, cx| {
-                                    if let Some(chat) = &mut w.chat
+                                    if w.chat_enabled(cx)
+                                        && let Some(chat) = &mut w.chat
                                         && chat.error.is_some()
                                         && !chat.busy
                                         && chat.input.read(cx).text().len() == 0

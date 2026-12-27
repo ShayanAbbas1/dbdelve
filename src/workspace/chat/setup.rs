@@ -259,7 +259,9 @@ impl Chat {
         _: &mut Window,
         cx: &mut Context<Workspace>,
     ) {
-        if let Some(chat) = w.chat.as_mut()
+        if w.chat_open
+            && w.chat_enabled(cx)
+            && let Some(chat) = w.chat.as_mut()
             && (chat.turns.is_empty() || chat.availability.missing())
             && chat.probe.is_none()
         {
@@ -274,10 +276,11 @@ impl Chat {
         _: &mut Window,
         cx: &mut Context<Workspace>,
     ) {
+        if !w.chat_open || !w.chat_enabled(cx) {
+            return;
+        }
         let Some(chat) = &mut w.chat else { return };
-        if !w.chat_open
-            || !w.settings.ai_features
-            || !chat.turns.is_empty()
+        if !chat.turns.is_empty()
             || chat.login != Some(Login::SignedOut)
             || !matches!(chat.adapter, CODEX | CLAUDE)
         {
@@ -311,7 +314,8 @@ impl Chat {
                     chat.probe = Some(cx.spawn(async move |workspace, cx| {
                         let success = ended.await.unwrap_or(false);
                         _ = workspace.update(cx, |w, cx| {
-                            if let Some(chat) = &mut w.chat
+                            if w.chat_enabled(cx)
+                                && let Some(chat) = &mut w.chat
                                 && chat.adapter == adapter
                                 && chat.availability == Availability::SigningIn
                             {
