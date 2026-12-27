@@ -30,7 +30,7 @@ use gpui::{
     WeakEntity, Window, div, prelude::FluentBuilder, px, size,
 };
 use gpui_component::{
-    VirtualListScrollHandle,
+    Side, VirtualListScrollHandle,
     input::{InputEvent, InputState},
     menu::{PopupMenu, PopupMenuItem},
     v_virtual_list,
@@ -3219,7 +3219,10 @@ fn action_menu(
     let t = popup_theme(cx);
     // PopupMenu reserves a scrollbar even when every item fits.
     let limit = (window.viewport_size().height * 0.5).min(px(450.));
-    menu = menu.scrollable(px(layout::CONTROL_HEIGHT * items.len() as f32) > limit);
+    menu = menu
+        .scrollable(px(layout::CONTROL_HEIGHT * items.len() as f32) > limit)
+        // On the left, a row's icon is drawn in place of its check.
+        .check_side(Side::Right);
     let mut group = None;
     for item in items {
         if group
