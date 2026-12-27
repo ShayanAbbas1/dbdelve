@@ -682,8 +682,15 @@ fn render_editor_surface(
                         .menu("Toggle Line Comment", Box::new(ToggleComment))
                 }),
         );
+    // Leave the full resize band clear of the toolbar and header buttons.
+    let gutter = if t.is_glass && bottom.is_some() {
+        layout::SPACE_XS
+    } else {
+        0.
+    };
     let top = div()
         .size_full()
+        .pb(px(gutter))
         .flex()
         .flex_col()
         .children(banner)
@@ -705,8 +712,47 @@ fn render_editor_surface(
 
     // The panel holds the toolbar as well, so its bounds grow by the bar and
     // the buffer keeps the room the constants were tuned for.
-    let bar = layout::chrome(layout::TAB_HEIGHT);
-    v_resizable((split, if expanded { "expanded" } else { "compact" }))
+    let bar = layout::chrome(layout::TAB_HEIGHT) + gutter;
+    let bottom = if t.is_glass {
+        div()
+            .size_full()
+            .pt(px(gutter))
+            .child(bottom)
+            .into_any_element()
+    } else {
+        bottom
+    };
+    let mut panes = v_resizable((split, if expanded { "expanded" } else { "compact" }));
+    if t.is_glass {
+        panes = panes.with_handle_appearance(Rc::new(move |handle, _, _| {
+            use gpui_base::ResizeHandleState::*;
+            let (width, ink) = match handle.state() {
+                Idle => (32., t.text.alpha(0.32)),
+                Hovered => (40., t.accent.alpha(0.8)),
+                Pressed | Dragging => (48., t.accent.alpha(1.)),
+            };
+            Some(
+                div()
+                    .debug_selector(|| "query-split-grip".into())
+                    .flex_none()
+                    .w_full()
+                    .h(px(1.))
+                    .flex()
+                    .justify_center()
+                    .items_start()
+                    .child(
+                        div()
+                            .mt(px(-1.))
+                            .w(px(width))
+                            .h(px(3.))
+                            .rounded_full()
+                            .bg(ink),
+                    )
+                    .into_any_element(),
+            )
+        }));
+    }
+    panes
         .child(
             resizable_panel()
                 .size(px(editor_height + bar))
@@ -718,7 +764,7 @@ fn render_editor_surface(
         .child(
             resizable_panel()
                 .size(px(results_height))
-                .size_range(px(layout::RESULTS_MIN_HEIGHT)..gpui::Pixels::MAX)
+                .size_range(px(layout::RESULTS_MIN_HEIGHT + gutter)..gpui::Pixels::MAX)
                 .child(bottom),
         )
         .into_any_element()
@@ -1583,12 +1629,7 @@ fn render_object(
         .flex()
         .flex_col()
         .child(render_filter_bar(
-            filters,
-            results.read(cx).delegate().columns(),
-            engine,
-            *next_join,
-            controls,
-            t,
+            filters, results, engine, *next_join, controls, t,
         ))
         .child(div().flex_1().min_h_0().child(render_results(
             pane,
@@ -1622,17 +1663,12 @@ fn render_object(
 /// or the user's own SQL where the column dropdown says so (spec §2.4).
 fn render_filter_bar(
     filters: &[FilterRow],
-    columns: &[db::Column],
+    results: &Entity<TableState<ResultGrid>>,
     engine: Engine,
     next_join: Conjunction,
     controls: AnyElement,
     t: Theme,
 ) -> AnyElement {
-    let names: Vec<SharedString> = columns
-        .iter()
-        .filter(|column| crate::filter::filters_on(engine, &column.name))
-        .map(|column| SharedString::from(column.name.clone()))
-        .collect();
     div()
         .w_full()
         .flex_shrink_0()
@@ -1641,9 +1677,76 @@ fn render_filter_bar(
         // Between the filters and the headers of the grid under them.
         .border_b_1()
         .border_color(t.border)
+        .when(!filters.is_empty(), |bar| {
+            bar.child(filter_conditions(filters, results, engine, t))
+        })
+        .child(
+            control_row()
+                .when(t.is_glass && !filters.is_empty(), |line| {
+                    line.pl(px(2. * layout::SPACE_SM))
+                })
+                // The joiner the next bar will carry, so it is chosen where the
+                // bar is added rather than after it lands.
+                .children((!filters.is_empty()).then(|| {
+                    join_button("next-join", next_join, t).on_click(|_, window, cx| {
+                        window.dispatch_action(Box::new(ToggleNextJoin), cx);
+                    })
+                }))
+                .child(
+                    icon_label_button(
+                        "add-filter",
+                        icon::PLUS,
+                        "Add filter",
+                        Tone::Quiet,
+                        Control::Compact,
+                        t,
+                    )
+                    .debug_selector(|| "add-filter".into())
+                    .on_click(|_, window, cx| {
+                        window.dispatch_action(Box::new(AddFilter), cx);
+                    }),
+                )
+                .child(div().flex_1())
+                .child(controls),
+        )
+        .into_any_element()
+}
+
+// Keep the column pickers in place when a join switches between AND and OR.
+const FILTER_JOIN_WIDTH: f32 = 44.;
+
+fn filter_conditions(
+    filters: &[FilterRow],
+    results: &Entity<TableState<ResultGrid>>,
+    engine: Engine,
+    t: Theme,
+) -> Div {
+    div()
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .when(t.is_glass, |group| {
+            group
+                .mx(px(layout::SPACE_SM))
+                .mt(px(layout::SPACE_SM))
+                .rounded(px(layout::RADIUS_PANEL))
+                .border_1()
+                .border_color(t.border)
+                .bg(t.element_hover)
+        })
         .children(filters.iter().enumerate().map(|(row, filter)| {
             control_row()
+                .when(t.is_glass && row > 0, |line| {
+                    line.border_t_1().border_color(t.border)
+                })
                 // The first bar joins to nothing above it.
+                .when(row == 0 && filters.len() > 1, |line| {
+                    line.child(
+                        div()
+                            .flex_shrink_0()
+                            .w(px(layout::chrome(FILTER_JOIN_WIDTH))),
+                    )
+                })
                 .children((row > 0).then(|| {
                     join_button(("filter-join", row), filter.conjunction, t).on_click(
                         move |_, window, cx| {
@@ -1678,21 +1781,26 @@ fn render_filter_bar(
                     // dbdelve's `SELECT *` and a header is the server's word for
                     // the column rather than an alias.
                     .dropdown_menu({
-                        let names = names.clone();
+                        let results = results.clone();
                         let chosen = filter.column.clone();
                         let raw = filter.raw;
-                        move |menu, _, _| {
-                            names
+                        move |menu, _, cx| {
+                            results
+                                .read(cx)
+                                .delegate()
+                                .columns()
                                 .iter()
+                                .filter(|column| crate::filter::filters_on(engine, &column.name))
+                                .map(|column| &column.name)
                                 .fold(
                                     menu.scrollable(true).max_h(px(layout::MENU_MAX_HEIGHT)),
                                     |menu, name| {
                                         menu.menu_with_check(
                                             name.clone(),
-                                            !raw && chosen.as_deref() == Some(name.as_ref()),
+                                            !raw && chosen.as_ref() == Some(name),
                                             Box::new(SetFilterColumn {
                                                 row,
-                                                column: name.to_string(),
+                                                column: name.clone(),
                                             }),
                                         )
                                     },
@@ -1751,6 +1859,7 @@ fn render_filter_bar(
                     editor: filter.value.clone(),
                     raw: filter.raw,
                 }))
+                .when(!filter.shows_value(), |line| line.child(div().flex_1()))
                 .child(
                     icon_button(
                         ("remove-filter", row),
@@ -1766,32 +1875,17 @@ fn render_filter_bar(
                     }),
                 )
         }))
-        .child(
-            control_row()
-                // The joiner the next bar will carry, so it is chosen where the
-                // bar is added rather than after it lands.
-                .children((!filters.is_empty()).then(|| {
-                    join_button("next-join", next_join, t).on_click(|_, window, cx| {
-                        window.dispatch_action(Box::new(ToggleNextJoin), cx);
-                    })
-                }))
-                .child(
-                    button("add-filter", "Add filter", Tone::Quiet, Control::Compact, t)
-                        .debug_selector(|| "add-filter".into())
-                        .on_click(|_, window, cx| {
-                            window.dispatch_action(Box::new(AddFilter), cx);
-                        }),
-                )
-                .child(div().flex_1())
-                .child(controls),
-        )
-        .into_any_element()
 }
 
 /// `AND` or `OR`, as the two-state button it is. A dropdown of two rows is a
 /// menu to open for something a click already says.
 fn join_button(id: impl Into<gpui::ElementId>, conjunction: Conjunction, t: Theme) -> Button {
-    button(id, conjunction.as_str(), Tone::Quiet, Control::Compact, t).tooltip("AND or OR")
+    button(id, conjunction.as_str(), Tone::Quiet, Control::Compact, t)
+        .min_w(px(layout::chrome(FILTER_JOIN_WIDTH)))
+        .tooltip(match conjunction {
+            Conjunction::And => "Switch to OR",
+            Conjunction::Or => "Switch to AND",
+        })
 }
 
 /// A filter bar's value box: a code editor, dressed as the small one-line
@@ -1810,6 +1904,7 @@ struct FilterValue {
 impl RenderOnce for FilterValue {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let focused = self.editor.read(cx).focus_handle(cx).is_focused(window);
+        let t = *theme(cx);
         let font = match self.raw {
             true => fonts(cx).editor.clone(),
             false => fonts(cx).chrome.clone(),
@@ -1841,6 +1936,9 @@ impl RenderOnce for FilterValue {
                     .h(height)
                     .overflow_hidden()
                     .bg(cx.theme().input_background())
+                    .when(t.is_glass, |field| {
+                        field.bg(t.element_active).border_color(t.border_strong)
+                    })
                     .when(focused, |this| this.border_color(cx.theme().ring))
                     .font_family(font)
                     .text_sm()
@@ -4892,10 +4990,8 @@ pub(crate) fn render_transaction(
 
 /// The tab strip. It sits directly above the tab's surface and starts where the
 /// editor's text does, so a tab labels the surface under it rather than the
-/// window. No tab has a fill: every toggle under the strip is a pill, and a
-/// tab drawn as one more pill would read as one more toggle. The tab in front
-/// is its name at full ink over a rail on the strip's hairline; the rest are
-/// muted names that show a faint rail under the pointer.
+/// window. The active tab sits over a rail on the strip's hairline. Glass
+/// adds a tint to keep the active label legible against the backdrop.
 #[allow(clippy::too_many_arguments)]
 fn render_tab_strip(
     front: &Profile,
@@ -4937,10 +5033,17 @@ fn render_tab_strip(
             .pl(px(layout::SPACE_SM))
             .pr(px(layout::SPACE_XS))
             .map(|tab| match active {
-                true => tab.text_color(t.text),
-                false => tab
-                    .text_color(t.text_muted)
-                    .hover(|style| style.text_color(t.text)),
+                true => tab.text_color(t.text).when(t.is_glass, |tab| {
+                    tab.bg(t.element_active).font_weight(FontWeight::MEDIUM)
+                }),
+                false => tab.text_color(t.text_muted).hover(|style| {
+                    let style = style.text_color(t.text);
+                    if t.is_glass {
+                        style.bg(t.element_hover)
+                    } else {
+                        style
+                    }
+                }),
             })
     };
     // Colour marks the one tab that matters: behind it, every icon is the
@@ -5690,6 +5793,7 @@ fn render_query_toolbar(
         .gap(px(layout::SPACE_SM))
         .id("query-toolbar")
         .overflow_x_scroll()
+        .when(t.is_glass, |bar| bar.bg(t.surface.alpha(0.42)).border_b_1())
         // Between the buffer and this bar; the split's handle is under it.
         .border_t_1()
         .border_color(t.border)
@@ -5726,7 +5830,14 @@ fn query_actions(
     // Tab ids repeat across connections. Never run a different buffer
     // if the target changed between pointer down and release.
     let owns_buffer = move |workspace: &Workspace| workspace.owns_query_editor(editor);
-    let run = if split {
+    let run = if t.is_glass {
+        let enabled = !split || !matches!(tab.query, QueryState::Running { .. });
+        crate::ui::accent_button("run-query", "Run", enabled, Control::Compact, t, cx).child(
+            icon(icon::RUN)
+                .size(px(layout::chrome(layout::TEXT_SM)))
+                .text_color(t.on_accent),
+        )
+    } else if split {
         icon_label_button(
             "run-query",
             icon::RUN,
@@ -6429,6 +6540,7 @@ mod tests {
         cx.update(|cx| {
             gpui_component::init(cx);
             cx.set_global(crate::theme::Fonts::default());
+            cx.set_global(crate::theme::Theme::glass());
             cx.bind_keys(crate::keybindings::build_bindings(&overrides));
         });
         cx.add_window_view(|window, cx| {
