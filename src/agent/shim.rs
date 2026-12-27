@@ -310,17 +310,17 @@ impl ServerHandler for Shim {
             .map(|info| info.client_info.name.clone());
         for (_, args) in &mut calls {
             args.client = client.clone();
-            if tool == Tool::ExecuteSql || tool.is_dashboard() {
-                if let Some(session) = &self.chat_session {
-                    args.chat_session = Some(session.clone());
-                } else if tool.is_dashboard() || args.preview == Some(true) {
-                    args.mcp_session = Some(self.mcp_session.clone().ok_or_else(|| {
-                        ErrorData::internal_error("Could not start a dashboard session.", None)
-                    })?);
-                } else {
-                    // Preserve the ordinary standalone SQL request and reply.
-                    args.preview = None;
-                }
+            // A chat shim can outlive its conversation. Every call, including
+            // each table in a batch, must still belong to that conversation.
+            if let Some(session) = &self.chat_session {
+                args.chat_session = Some(session.clone());
+            } else if tool.is_dashboard() || args.preview == Some(true) {
+                args.mcp_session = Some(self.mcp_session.clone().ok_or_else(|| {
+                    ErrorData::internal_error("Could not start a dashboard session.", None)
+                })?);
+            } else {
+                // Preserve the ordinary standalone SQL request and reply.
+                args.preview = None;
             }
         }
         // Encoded before anything is opened, because the app drops a first
@@ -522,10 +522,24 @@ async fn read_reply(stream: &mut UnixStream, tool: Tool) -> Option<Reply> {
     Some(reply)
 }
 
+// Only an absent tag denotes a standalone client. A malformed one must
+// never turn a chat process into an independent client.
+#[cfg(unix)]
+fn chat_session(value: Result<String, std::env::VarError>) -> Result<Option<String>, ()> {
+    match value {
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Ok(key) if wire::session_key(&key) => Ok(Some(key)),
+        _ => Err(()),
+    }
+}
+
 /// Serve MCP on stdio until the client closes it. The exit code is the
 /// process's.
 #[cfg(unix)]
 pub(crate) fn run() -> i32 {
+    let Ok(session) = chat_session(std::env::var("DBDELVE_CHAT_SESSION")) else {
+        return 1;
+    };
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -538,9 +552,7 @@ pub(crate) fn run() -> i32 {
     };
     runtime.block_on(async {
         let mut shim = Shim::new(super::socket_path());
-        shim.chat_session = std::env::var("DBDELVE_CHAT_SESSION")
-            .ok()
-            .filter(|tag| wire::session_key(tag));
+        shim.chat_session = session;
         shim.keep_presence();
         let service = match shim.serve(stdio()).await {
             Ok(service) => service,
@@ -1084,6 +1096,18 @@ mod tests {
     use crate::agent::{CallId, ConnId, Inbound, Listener, tests::short_socket_path};
 
     #[test]
+    fn malformed_chat_origins_cannot_start_a_standalone_shim() {
+        use std::env::VarError;
+        assert_eq!(chat_session(Err(VarError::NotPresent)), Ok(None));
+        let key = "a".repeat(32);
+        assert_eq!(chat_session(Ok(key.clone())), Ok(Some(key)));
+        assert!(chat_session(Err(VarError::NotUnicode("invalid".into()))).is_err());
+        for bad in [String::new(), "b".repeat(31), "z".repeat(32)] {
+            assert!(chat_session(Ok(bad)).is_err());
+        }
+    }
+
+    #[test]
     fn neither_private_session_is_a_tool_argument() {
         let plain = serde_json::to_value(CallArgs::default()).unwrap();
         for key in ["chat_session", "mcp_session"] {
@@ -1455,6 +1479,29 @@ mod tests {
                 }
                 if !chat {
                     sessions.push(tag.unwrap());
+                }
+                for (name, args, count) in [
+                    ("list_connections", json!({}), 1),
+                    ("list_tabs", json!({"connection":"db"}), 1),
+                    (
+                        "describe_table",
+                        json!({"connection":"db","schema":"public","tables":["sales","orders"]}),
+                        2,
+                    ),
+                ] {
+                    let reply = client.call(name, args).await;
+                    assert_eq!(reply["result"]["isError"], false, "{reply}");
+                    for _ in 0..count {
+                        let line = capture.written.recv_timeout(PATIENCE).unwrap();
+                        let wire::Hello::Call { tool, args, .. } =
+                            wire::decode_hello(line.trim_end()).unwrap()
+                        else {
+                            panic!()
+                        };
+                        assert_eq!(tool.name(), name);
+                        assert_eq!(args.chat_session, chat.then(|| "a".repeat(32)));
+                        assert!(args.mcp_session.is_none());
+                    }
                 }
             }
             assert_ne!(sessions[0], sessions[1]);

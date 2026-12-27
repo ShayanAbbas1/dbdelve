@@ -227,7 +227,10 @@ impl Workspace {
                 text: tool_denied_text(call.tool),
             });
         }
+        // The same chat session can start another turn while this edit
+        // is on the worker. Only the admitting turn may commit it.
         if call.session != self.agent.session
+            || (call.args.chat_session.is_some() && !self.agent.chat_calls.contains(&call.id.0))
             || !self.dashboard_session_matches(&call.args)
             || self
                 .profile()

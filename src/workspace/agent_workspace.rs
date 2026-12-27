@@ -436,18 +436,21 @@ impl Workspace {
                     status: Status::Failed,
                     text: busy.to_string(),
                 },
-                Tool::RenderDashboard
-                    if self.settings.agent_policy.tool_level(tool).is_none_or(
-                        |level| match level {
-                            crate::agent::policy::PolicyLevel::Deny => true,
-                            crate::agent::policy::PolicyLevel::Ask => decision.is_none(),
-                            crate::agent::policy::PolicyLevel::Auto => false,
-                        },
-                    ) =>
+                // The user can tighten Open tabs while the action is waiting
+                // for a window. Only an explicit approval survives Auto → Ask.
+                _ if self.settings.agent_policy.tool_level(tool).is_none_or(
+                    |level| match level {
+                        crate::agent::policy::PolicyLevel::Deny => true,
+                        crate::agent::policy::PolicyLevel::Ask => {
+                            decision != Some(Decision::Approved)
+                        }
+                        crate::agent::policy::PolicyLevel::Auto => false,
+                    },
+                ) =>
                 {
                     Reply {
                         status: Status::RefusedByPolicy,
-                        text: "Open tabs permission changed. Request this dashboard again.".into(),
+                        text: "Open tabs permission changed. Request this tab again.".into(),
                     }
                 }
                 Tool::RenderDashboard

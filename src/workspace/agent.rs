@@ -86,6 +86,10 @@ pub(crate) struct AgentState {
     pub(crate) visibility_stamp: Option<(std::time::SystemTime, u64)>,
     /// The agent's own connections, by profile id: never the user's.
     pub(crate) lanes: HashMap<String, agent_read::Lane>,
+    /// Unfinished requests from the panel's current turn, including requests
+    /// for approval and edits being validated off-thread. External MCP calls
+    /// are independent of the panel.
+    pub(super) chat_calls: HashSet<u64>,
     /// Per-call session tags, retained only until the call is recorded.
     pub(super) chat_reads: HashMap<u64, chat_result::Tag>,
     /// Recent replies awaiting confirmation from their socket writers.
@@ -355,6 +359,7 @@ impl AgentState {
         status: Status,
         facts: CallFacts,
     ) {
+        self.chat_calls.remove(&id.0);
         self.chat_reads.remove(&id.0);
         // What the in-memory log keeps of the statement and of an error that
         // may echo it, cut so the dialog stays cheap to draw.
@@ -2119,6 +2124,7 @@ impl Workspace {
     pub(crate) fn drop_bridge(&mut self) {
         self.end_chat();
         self.revoke_dashboard_access(None);
+        self.agent.chat_calls.clear();
         self.agent.chat_reads.clear();
         self.agent.pending_chat.clear();
         self.agent.bridge = None;
@@ -2257,6 +2263,28 @@ impl Workspace {
         }
     }
 
+    fn track_chat_call(&mut self, id: CallId, args: &CallArgs) {
+        if args.chat_session.is_some() {
+            self.agent.chat_calls.insert(id.0);
+        }
+    }
+
+    /// A stopped or completed turn can no longer authorize a queued request.
+    /// Withdraw the waiting calls first, since cancelling a running read
+    /// advances its queue. Writes already sent keep their normal audit path.
+    pub(super) fn end_chat_turn(&mut self, cx: &mut Context<Self>) {
+        let mut calls: Vec<_> = self.agent.chat_calls.drain().map(CallId).collect();
+        calls.sort_unstable_by_key(|id| {
+            self.agent
+                .lanes
+                .values()
+                .any(|lane| lane.running.as_ref().is_some_and(|read| read.id == *id))
+        });
+        for id in calls {
+            self.finish_call(id, Status::Rejected, "This chat turn has ended.".into(), cx);
+        }
+    }
+
     /// What an agent asked for. Opens no connection and starts no database
     /// work: the answer is read from the profile list as it stands.
     pub(crate) fn on_agent_message(&mut self, message: Inbound, cx: &mut Context<Self>) {
@@ -2298,25 +2326,28 @@ impl Workspace {
             reply,
             ..
         } = &message
-            && (tool.is_dashboard() || args.preview == Some(true))
-            && !self.dashboard_session_matches(args)
         {
-            self.agent_answered(
-                *id,
-                *tool,
-                None,
-                None,
-                reply,
-                Reply {
-                    status: Status::RefusedByGate,
-                    text: "Use the active shared connection in this DBDelve agent session.".into(),
-                },
-                CallFacts {
-                    elapsed_ms: elapsed_ms(arrived),
-                    ..CallFacts::default()
-                },
-            );
-            return;
+            if (args.chat_session.is_some() || tool.is_dashboard() || args.preview == Some(true))
+                && !self.dashboard_session_matches(args)
+            {
+                self.agent_answered(
+                    *id,
+                    *tool,
+                    None,
+                    None,
+                    reply,
+                    Reply {
+                        status: Status::RefusedByGate,
+                        text: "This tool requires an active DBDelve agent session.".into(),
+                    },
+                    CallFacts {
+                        elapsed_ms: elapsed_ms(arrived),
+                        ..CallFacts::default()
+                    },
+                );
+                return;
+            }
+            self.track_chat_call(*id, args);
         }
         match message {
             Inbound::PresenceOpened { conn } => {

@@ -13,7 +13,9 @@ use super::{
 
 /// The version the first frame must carry. A frame from another one is
 /// refused rather than read as if it meant what this build's frames mean.
-pub(super) const PROTOCOL_VERSION: u32 = 7;
+// Version 7 chat shims omit the origin of schema and workspace calls,
+// making them indistinguishable from standalone requests after revocation.
+pub(super) const PROTOCOL_VERSION: u32 = 8;
 
 // ponytail: a first frame is a tool name, a profile name and now an agent's
 // statement, so 64 KiB is beyond any statement worth reading back as rows; the
@@ -161,7 +163,7 @@ pub(super) fn decode_hello(line: &str) -> Result<Hello, String> {
                 && !tool.is_dashboard()
                 && !(*tool == Tool::ExecuteSql && args.preview == Some(true)))
         {
-            return Err("Invalid dashboard session.".into());
+            return Err("Invalid agent session.".into());
         }
         if tool.is_dashboard() {
             if chat.or(mcp).is_none() {
@@ -259,7 +261,8 @@ mod tests {
             r#"{"v":4,"kind":"call","tool":"list_connections"}"#.to_string(),
             r#"{"v":5,"kind":"call","tool":"list_connections"}"#.to_string(),
             r#"{"v":6,"kind":"call","tool":"list_connections"}"#.to_string(),
-            r#"{"v":8,"kind":"call","tool":"list_connections"}"#.to_string(),
+            r#"{"v":7,"kind":"call","tool":"list_connections"}"#.to_string(),
+            r#"{"v":9,"kind":"call","tool":"list_connections"}"#.to_string(),
             call(r#""tool":"execute_sql","args":{"sql":"SELECT 1","limit":1}"#),
             frame(r#""kind":"shout","tool":"list_connections""#),
             call(r#""tool":"drop_everything""#),
@@ -271,7 +274,8 @@ mod tests {
         assert!(decode_hello(&call(r#""tool":"list_connections""#)).is_ok());
         assert!(decode_hello(&frame(r#""kind":"presence""#)).is_ok());
         assert!(decode_hello(r#"{"v":3,"kind":"presence"}"#).is_err());
-        assert!(decode_hello(r#"{"v":8,"kind":"presence"}"#).is_err());
+        assert!(decode_hello(r#"{"v":7,"kind":"presence"}"#).is_err());
+        assert!(decode_hello(r#"{"v":9,"kind":"presence"}"#).is_err());
         assert_eq!(
             decode_hello(&call(
                 r#""tool":"execute_sql","connection":"Orders","args":{"sql":"SELECT 1"}"#

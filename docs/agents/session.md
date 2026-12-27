@@ -427,10 +427,14 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   (`start_next`): one whose profile was hidden, here or in another window's
   saved file, one admitted for a target the profile no longer reaches, and one
   whose gate verdict changed with the mode are answered and never sent; a
-  running read is left to finish. The wire speaks version 7, a call's
-  arguments nested under `args` as `CallArgs`; a shim already running from an
-  older build keeps speaking an earlier version until its agent restarts it, and is
-  refused. AI Features is gated by `Settings::ai_features` (default false, with
+  running read is left to finish. Wire version 8 nests each call’s
+  arguments under `args` as `CallArgs`. The chat shim tags every request,
+  including every member of a schema batch, with the private chat session.
+  Only an active turn may use it. Ending the turn withdraws pending approvals,
+  queued actions and reads from that turn and prevents late dashboard edits
+  from landing. Already dispatched writes still finish and are audited.
+  Standalone MCP calls are independent. Restart older shims after updating
+  because the bridge refuses older wire versions. AI Features is gated by `Settings::ai_features` (default false, with
   no migration from `agent_access`) and configured in Settings tab "05 · AI
   FEATURES" (master switch, MCP server On/Off button pair mapping to
   `agent_access`, reachable connections with per-connection switch/remove/add,

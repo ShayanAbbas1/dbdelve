@@ -805,7 +805,11 @@ Use bar, line, area or scatter. Use distinct exact names or zero-based indexes f
         {
             cx.notify();
         }
-        chat.session.is_some()
+        let listening = chat.session.is_some();
+        if !chat.busy {
+            self.end_chat_turn(cx);
+        }
+        listening
     }
 
     pub(super) fn render_chat(&self, cx: &Context<Self>) -> Option<AnyElement> {
@@ -1167,6 +1171,7 @@ impl Chat {
                                         chat.permission = None;
                                         chat.busy = false;
                                         chat.error = Some("Stopped. Start a new chat to continue.");
+                                        w.end_chat_turn(cx);
                                     } else {
                                         chat.clear_session();
                                         chat.probe_agent(Probe::Selected, cx);

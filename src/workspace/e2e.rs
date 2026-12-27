@@ -27136,33 +27136,50 @@ fn a_queued_tab_open_is_refused_once_access_is_found_turned_off(cx: &mut TestApp
         };
         let before = tabs(cx);
 
-        // Queued for the window, and drained when the update ends; another
-        // window turns access off in between.
-        let (reply, answers) = std::sync::mpsc::sync_channel(1);
-        let call = crate::agent::Inbound::Call {
-            id: crate::agent::CallId(u64::MAX),
-            tool: Tool::OpenQueryTab,
-            connection: Some("Orders".to_string()),
-            args: CallArgs {
-                sql: Some("SELECT 1;".to_string()),
-                ..Default::default()
-            },
-            reply,
-            gone: Default::default(),
-        };
-        workspace.update(cx, |workspace, cx| {
+        // Drained only once this update ends. Tighten policy or turn
+        // access off while the approved-by-policy action is still queued.
+        let queue_open = |workspace: &mut Workspace, cx: &mut gpui::Context<Workspace>, id| {
+            let (reply, answers) = std::sync::mpsc::sync_channel(1);
+            let call = crate::agent::Inbound::Call {
+                id: crate::agent::CallId(id),
+                tool: Tool::OpenQueryTab,
+                connection: Some("Orders".to_string()),
+                args: CallArgs {
+                    sql: Some("SELECT 1;".to_string()),
+                    ..Default::default()
+                },
+                reply,
+                gone: Default::default(),
+            };
             workspace.on_agent_message(call, cx);
             assert_eq!(
                 workspace.agent.pending_ui_actions.len(),
                 1,
                 "the open is queued"
             );
+            answers
+        };
+        for (id, level) in [(1, PolicyLevel::Ask), (2, PolicyLevel::Deny)] {
+            let answers = workspace.update(cx, |workspace, cx| {
+                workspace.set_agent_policy(PolicyRow::OpenTabs, PolicyLevel::Auto, cx);
+                let answers = queue_open(workspace, cx, id);
+                workspace.set_agent_policy(PolicyRow::OpenTabs, level, cx);
+                answers
+            });
+            settle(cx);
+            assert_eq!(answer_of(cx, &answers).status, Status::RefusedByPolicy);
+            assert_eq!(tabs(cx), before, "no tab was opened");
+        }
+        let answers = workspace.update(cx, |workspace, cx| {
+            workspace.set_agent_policy(PolicyRow::OpenTabs, PolicyLevel::Auto, cx);
+            let answers = queue_open(workspace, cx, 3);
             save_as_another_window(|saved| {
                 saved["settings"]
                     .as_table_mut()
                     .expect("settings are saved")
                     .remove("ai_features");
             });
+            answers
         });
         settle(cx);
         assert_eq!(
@@ -56988,7 +57005,7 @@ fn exercise_dashboard_tool(cx: &mut TestAppContext, auto_scripts: bool) {
         }
         assert!(
             render(cx, "0123456789abcdef0123456789abcdef", layout, false)
-                .contains("active shared connection")
+                .starts_with("status: refused_by_gate")
         );
         assert!(
             render(cx, &session, &layout.replace("amount", "missing"), false)
@@ -57344,6 +57361,33 @@ fn exercise_live_dashboard(cx: &mut TestAppContext, chat: bool) {
         for private in ["private-cell", "wren", "SELECT id"] {
             assert!(!first.to_string().contains(private));
         }
+        if let Some(key) = &session {
+            // End the admitting turn before the worker can land. Keep the
+            // same session busy, as it would be during the next prompt.
+            let (_, answers) = inject_call_with(
+                &workspace,
+                cx,
+                crate::agent::tools::Tool::UpdateDashboard,
+                Some("Birds"),
+                crate::agent::CallArgs {
+                    chat_session: Some(key.clone()),
+                    dashboard_id: Some(id.clone()),
+                    revision: Some(first["revision"].as_str().unwrap().into()),
+                    layout: Some(JSON.into()),
+                    ..Default::default()
+                },
+            );
+            workspace.update(cx, |w, cx| {
+                assert!(w.agent.dashboard_jobs.contains(&id));
+                w.end_chat_turn(cx);
+                assert_eq!(w.chat_read_session(), Some(key.as_str()));
+            });
+            assert_eq!(
+                answer_of(cx, &answers).status,
+                crate::agent::Status::RefusedByGate
+            );
+            assert_eq!(parsed(&inspect(cx)), first);
+        }
         let edited = parsed(&call(
             cx,
             "update_dashboard",
@@ -57494,13 +57538,20 @@ fn exercise_mcp_board(cx: &mut TestAppContext, multi: bool) {
         assert_eq!(prompt, "Make a dashboard of the birds");
         let session = workspace.read_with(cx, |w, _| w.chat_read_session().unwrap().to_owned());
         let sql = "SELECT name, id FROM birds ORDER BY id";
-        let read = |cx: &mut VisualTestContext, session: String, sql: &str| {
-            let call = crate::agent::shim::testing::call_through_chat_shim(
-                crate::agent::socket_path().unwrap(),
-                "execute_sql",
-                serde_json::json!({ "connection": "Birds", "sql": sql }),
-                session,
-            );
+        let path = crate::agent::socket_path().unwrap();
+        let standalone = crate::agent::shim::testing::standalone_session(path.clone());
+        let read = |cx: &mut VisualTestContext, chat: bool, sql: &str| {
+            let args = serde_json::json!({ "connection": "Birds", "sql": sql });
+            let call = if chat {
+                crate::agent::shim::testing::call_through_chat_shim(
+                    path.clone(),
+                    "execute_sql",
+                    args,
+                    session.clone(),
+                )
+            } else {
+                standalone("execute_sql", args)
+            };
             drive_until(cx, |cx| {
                 call.is_finished() || !pending_calls(&workspace, cx).is_empty()
             });
@@ -57515,10 +57566,10 @@ fn exercise_mcp_board(cx: &mut TestAppContext, multi: bool) {
         };
         // An independent shim can request the very same approved read,
         // but is not allowed to attach its result to this conversation.
-        let unrelated = read(cx, super::acp::session_key().unwrap(), sql);
+        let unrelated = read(cx, false, sql);
         assert!(!unrelated.contains("result_id:"));
         let receipt = |sql: &str, cx: &mut VisualTestContext| {
-            read(cx, session.clone(), sql)
+            read(cx, true, sql)
                 .lines()
                 .last()
                 .unwrap()
@@ -58002,8 +58053,99 @@ fn board_range_tracks_labels_and_resets_without_rerunning_sql(cx: &mut TestAppCo
 
 #[cfg(unix)]
 #[gpui::test]
+fn ending_chat_withdraws_its_queued_read_and_pending_write(cx: &mut TestAppContext) {
+    use super::acp::{Connection, Event};
+    use crate::agent::{CallArgs, Inbound, Status, tools::Tool};
+    use tokio::sync::mpsc;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, r#"mode = "read-write""#);
+        cx.executor().allow_parking();
+        resize_to(&workspace, cx, 1450., false);
+        run_command(&workspace, cx, Command::TurnOnAgentAccess);
+        click_selector(cx, "agent-chat");
+        click_selector(cx, "chat-mcp");
+        let (prompts, mut sent) = mpsc::channel(1);
+        let (peer, events) = mpsc::channel(4);
+        workspace.update(cx, |w, cx| {
+            w.chat
+                .as_mut()
+                .unwrap()
+                .listen(Connection { prompts, events }, cx)
+        });
+        click_selector(cx, "agent-chat-input");
+        cx.simulate_input("Check orders");
+        click_selector(cx, "send-chat");
+        assert_eq!(sent.try_recv().unwrap(), "Check orders");
+        let key = workspace.read_with(cx, |w, _| w.chat_read_session().unwrap().to_owned());
+        let chat_call = |cx: &mut VisualTestContext, sql: &str| {
+            inject_call_with(
+                &workspace,
+                cx,
+                Tool::ExecuteSql,
+                Some("Orders"),
+                CallArgs {
+                    sql: Some(sql.into()),
+                    chat_session: Some(key.clone()),
+                    ..Default::default()
+                },
+            )
+        };
+
+        // Keep the lane occupied until the adapter has ended its turn.
+        workspace.update(cx, |w, _| {
+            w.agent.opener = Some(|executor, _, _| executor.spawn(std::future::pending()));
+        });
+        let (first, _answers) = inject_orders_read(&workspace, cx, "SELECT 1");
+        let (queued, read) = chat_call(cx, "SELECT email FROM t");
+        let (waiting, write) = chat_call(cx, UPDATE_ONE);
+        assert_eq!(pending_calls(&workspace, cx), [waiting]);
+        workspace.read_with(cx, |w, _| {
+            assert_eq!(w.agent.lanes["orders"].waiting[0].id, queued);
+        });
+        peer.try_send(Event::Done(true)).unwrap();
+        settle(cx);
+        assert!(pending_calls(&workspace, cx).is_empty());
+        workspace.update(cx, |w, cx| {
+            let lane = &w.agent.lanes["orders"];
+            assert!(lane.waiting.is_empty());
+            assert_eq!(lane.running.as_ref().unwrap().id, first);
+            w.on_agent_message(Inbound::Hangup { id: first }, cx);
+        });
+        assert_eq!(answer_of(cx, &read).status, Status::Rejected);
+        assert_eq!(answer_of(cx, &write).status, Status::Rejected);
+        assert_eq!(email_of(1).as_deref(), Some("a@x"));
+
+        // This time chat owns the lane. Stop must release it to the
+        // standalone caller without starting the other chat read.
+        click_selector(cx, "agent-chat-input");
+        cx.simulate_input("Check again");
+        click_selector(cx, "send-chat");
+        assert_eq!(sent.try_recv().unwrap(), "Check again");
+        let (running, first) = chat_call(cx, "SELECT 1");
+        let (queued, second) = chat_call(cx, "SELECT 2");
+        let (external, standalone) = inject_orders_read(&workspace, cx, "SELECT 3");
+        workspace.update(cx, |w, _| {
+            let lane = &w.agent.lanes["orders"];
+            assert_eq!(lane.running.as_ref().unwrap().id, running);
+            assert_eq!(lane.waiting[0].id, queued);
+            assert_eq!(lane.waiting[1].id, external);
+            w.agent.opener = None;
+        });
+        click_selector(cx, "reset-chat");
+        assert_eq!(answer_of(cx, &first).status, Status::Rejected);
+        assert_eq!(answer_of(cx, &second).status, Status::Rejected);
+        assert_eq!(answer_of(cx, &standalone).status, Status::Executed);
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
 fn database_tools_stay_scoped_to_the_selected_chat_and_provider(cx: &mut TestAppContext) {
     use super::acp::{Connection, Event};
+    use crate::agent::shim::testing::{call_through_chat_shim, call_through_the_shim};
+    use serde_json::json;
     use tokio::sync::mpsc;
 
     store::tests::with_home(|| {
@@ -58077,6 +58219,23 @@ fn database_tools_stay_scoped_to_the_selected_chat_and_provider(cx: &mut TestApp
         click_selector(cx, "send-chat");
         assert!(sent.try_recv().unwrap().starts_with("Keep it plain"));
         let key = session(cx).unwrap();
+        let path = crate::agent::socket_path().unwrap();
+        let tools = [
+            (
+                "execute_sql",
+                json!({"connection":"Birds","sql":"SELECT name FROM birds"}),
+            ),
+            ("list_connections", json!({})),
+            ("list_tabs", json!({"connection":"Birds"})),
+        ];
+        let chat_call = |cx: &mut VisualTestContext, tool: &str, args| {
+            let task = call_through_chat_shim(path.clone(), tool, args, key.clone());
+            dashboard_mcp_reply(&workspace, cx, task)
+        };
+        for (tool, args) in &tools {
+            let reply = chat_call(cx, tool, args.clone());
+            assert!(reply.starts_with("status: executed"), "{tool}: {reply}");
+        }
         peer.try_send(Event::Done(true)).unwrap();
         settle(cx);
         click_selector(cx, "reset-chat");
@@ -58088,6 +58247,24 @@ fn database_tools_stay_scoped_to_the_selected_chat_and_provider(cx: &mut TestApp
         send(cx, "Show sales");
         assert_eq!(sent.try_recv().unwrap(), "Show sales");
         assert_ne!(session(cx).unwrap(), key);
+        // A lingering provider shim is bound to its own chat, even while
+        // a new conversation has tools and the standalone bridge is open.
+        for (tool, args) in tools {
+            let reply = chat_call(cx, tool, args.clone());
+            assert!(
+                reply.starts_with("status: refused_by_gate"),
+                "{tool}: {reply}"
+            );
+            let task = call_through_the_shim(path.clone(), tool, args);
+            let reply = dashboard_mcp_reply(&workspace, cx, task);
+            assert!(reply.starts_with("status: executed"), "{tool}: {reply}");
+        }
+        let reply = chat_call(
+            cx,
+            "open_query_tab",
+            json!({"connection":"Birds","sql":"SELECT 1"}),
+        );
+        assert!(reply.starts_with("status: refused_by_gate"), "{reply}");
         workspace.update(cx, |w, cx| w.disconnect_agents(cx));
         settle(cx);
         assert!(session(cx).is_none());

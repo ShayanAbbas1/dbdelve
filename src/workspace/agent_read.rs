@@ -1226,6 +1226,7 @@ impl Workspace {
                         std::mem::take(&mut ended),
                     ),
                     stop.filter(|_| early),
+                    true,
                 ));
             }
             let place = lane.waiting.iter().position(|waiting| waiting.id == id)?;
@@ -1242,9 +1243,10 @@ impl Workspace {
                     std::mem::take(&mut ended),
                 ),
                 None,
+                false,
             ))
         });
-        let Some((profile_id, tool, name, reply, mut facts, stop)) = found else {
+        let Some((profile_id, tool, name, reply, mut facts, stop, was_running)) = found else {
             return false;
         };
         // Only a hangup ends a read `Cancelled`: a deadline fails it and a
@@ -1314,7 +1316,11 @@ impl Workspace {
             }
         }
         self.agent.record(id, tool, Some(name), None, status, facts);
-        self.start_next(&profile_id, cx);
+        // Withdrawing a waiter never frees a lane. Its running read (or
+        // pending server cancellation) is responsible for advancing it.
+        if was_running {
+            self.start_next(&profile_id, cx);
+        }
         cx.notify();
         true
     }
