@@ -10,16 +10,16 @@ use std::path::Path;
 
 // Combined across datasets to bound repeated filter scans and card projections.
 pub(super) const LIMIT: usize = 2_000;
-// Limit the number of saved snapshots loaded and checked for one connection.
+// A hard limit per file on read and across both files when saving a board.
 pub(super) const MAX_BOARDS: usize = 24;
 // A refresh must preserve and display each complete, reviewable statement.
 const MAX_SQL_BYTES: usize = 128 * 1024;
 // A few large cells may exhaust memory even in a tiny result.
-const MAX_DATA: usize = 4 * 1024 * 1024;
-// A library is read and atomically replaced as a unit, including its sources.
+pub(super) const MAX_DATA: usize = 4 * 1024 * 1024;
+// Apply the same rule to encoded size, including saved query sources.
 const MAX_LIBRARY: usize = 16 * 1024 * 1024;
 // Very wide rows multiply schema lookups, widget counts and edit metadata.
-const MAX_COLUMNS: usize = 512;
+pub(super) const MAX_COLUMNS: usize = 512;
 const INVALID: &str = "The saved boards could not be read. The file was left unchanged.";
 const LARGE: &str = "Select fewer columns or rows. A board holds up to 2,000 rows, 512 columns and 4 MiB across all results.";
 const CHANGED: &str =
@@ -598,18 +598,45 @@ impl Workspace {
     }
 }
 
-pub(super) struct Library {
-    pub(super) boards: Vec<Board>,
-    path: PathBuf,
-    owner: Owner,
-    revision: Option<String>,
+// Older builds reject an entire array if even one board exceeds the old
+// limits. Never append new boards to that array, even when they would fit.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SavedBoards {
+    version: u32,
+    boards: Vec<Board>,
 }
 
-fn read(path: &Path) -> Result<Option<String>, String> {
-    if std::fs::metadata(path).is_ok_and(|meta| meta.len() > MAX_LIBRARY as u64) {
-        return Err(INVALID.into());
-    }
-    store::read_file(path)
+pub(super) struct Library {
+    pub(super) boards: Vec<Board>,
+    // The tail of boards comes from the old file. Preserve those original
+    // names separately so temporary labels never rename unrelated entries.
+    legacy_names: Vec<String>,
+    path: PathBuf,
+    legacy_path: PathBuf,
+    owner: Owner,
+    revision: [Option<String>; 2],
+}
+
+fn read_libraries(path: &Path, legacy: &Path) -> Result<[Option<String>; 2], String> {
+    // An older app can independently refill its file. A crash between
+    // renames can also leave both copies. Bound each input independently
+    // so users can still inspect both versions and remove unwanted boards.
+    let read = |path: &Path| {
+        if std::fs::metadata(path).is_ok_and(|meta| meta.len() > MAX_LIBRARY as u64) {
+            return Err(INVALID.to_owned());
+        }
+        let text = store::read_file(path)?;
+        if text.as_ref().is_some_and(|s| s.len() > MAX_LIBRARY) {
+            return Err(INVALID.to_owned());
+        }
+        Ok(text)
+    };
+    Ok([read(path)?, read(legacy)?])
+}
+
+fn revision(files: &[Option<String>; 2]) -> [Option<String>; 2] {
+    files.each_ref().map(|text| text.as_deref().map(digest))
 }
 
 fn digest(text: &str) -> String {
@@ -623,29 +650,80 @@ impl Library {
 
     fn open(id: &str, config: &ConnectionConfig) -> Result<Self, String> {
         let owner = Owner::new(id, config);
-        let path = store::query_directory(id)?.join(format!(".boards-{}.json", owner.target));
-        let text = read(&path)?;
-        let revision = text.as_deref().map(digest);
-        let boards: Vec<Board> = match text {
-            Some(text) => serde_json::from_str(&text).map_err(|_| INVALID)?,
-            None => vec![],
+        let directory = store::query_directory(id)?;
+        let path = directory.join(format!(".boards-v2-{}.json", owner.target));
+        let legacy_path = directory.join(format!(".boards-{}.json", owner.target));
+        let files = {
+            // A replacement may move a board between the two files.
+            let _lock = store::lock_profiles()?;
+            read_libraries(&path, &legacy_path)?
         };
-        let library = Self {
-            boards,
+        let current = match &files[0] {
+            Some(text) => {
+                let saved: SavedBoards = serde_json::from_str(text).map_err(|_| INVALID)?;
+                if saved.version != 2 {
+                    return Err(INVALID.into());
+                }
+                saved.boards
+            }
+            None => Vec::new(),
+        };
+        let legacy: Vec<Board> = match &files[1] {
+            Some(text) => serde_json::from_str(text).map_err(|_| INVALID)?,
+            None => Vec::new(),
+        };
+        let mut library = Self {
+            boards: Vec::new(),
+            legacy_names: Vec::new(),
             path,
+            legacy_path,
             owner,
-            revision,
+            revision: revision(&files),
         };
-        let mut names = HashSet::new();
-        if library.boards.len() > MAX_BOARDS
-            || library
-                .boards
-                .iter()
-                .any(|b| !names.insert(&b.name) || !library.valid(b))
-        {
-            return Err(INVALID.into());
+        for boards in [&current, &legacy] {
+            let mut names = HashSet::new();
+            if boards.len() > MAX_BOARDS
+                || boards
+                    .iter()
+                    .any(|b| !names.insert(&b.name) || !library.valid(b))
+            {
+                return Err(INVALID.into());
+            }
         }
+        library.merge(current, legacy);
         Ok(library)
+    }
+
+    fn merge(&mut self, mut current: Vec<Board>, mut legacy: Vec<Board>) {
+        // An older app can independently save a name used by a new board.
+        // Show both, reserving all real names before choosing unique labels.
+        let mut names: HashSet<_> = current
+            .iter()
+            .chain(&legacy)
+            .map(|b| b.name.clone())
+            .collect();
+        self.legacy_names = legacy.iter().map(|b| b.name.clone()).collect();
+        for board in &mut legacy {
+            if current.iter().any(|b| b.name == board.name) {
+                let mut i = 1;
+                loop {
+                    let suffix = if i == 1 {
+                        " (older version)".into()
+                    } else {
+                        format!(" (older version {i})")
+                    };
+                    let mut label: String = board.name.chars().take(100 - suffix.len()).collect();
+                    label.push_str(&suffix);
+                    if names.insert(label.clone()) {
+                        board.name = label;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+        }
+        current.extend(legacy);
+        self.boards = current;
     }
 
     fn valid(&self, board: &Board) -> bool {
@@ -674,41 +752,103 @@ impl Library {
         if !self.valid(&board) {
             return Err("Check the board name, source and data size before saving.".into());
         }
-        let mut boards = self.boards.clone();
-        boards.retain(|b| b.name != board.name);
-        if boards.len() >= MAX_BOARDS {
-            return Err("This connection holds 24 boards. Remove one to save another.".into());
-        }
-        boards.insert(0, board);
-        self.replace(boards)
+        let name = board.name.clone();
+        self.replace(&name, Some(board), store::write_file)
     }
 
     pub(super) fn remove(&mut self, name: &str) -> Result<(), String> {
-        let mut boards = self.boards.clone();
-        boards.retain(|b| b.name != name);
-        if boards.len() == self.boards.len() {
-            return Err("This board is no longer available.".into());
-        }
-        self.replace(boards)
+        self.replace(name, None, store::write_file)
     }
 
-    fn replace(&mut self, boards: Vec<Board>) -> Result<(), String> {
-        let text = serde_json::to_string(&boards).map_err(|_| "Could not save this board.")?;
-        if text.len() > MAX_LIBRARY {
+    fn replace(
+        &mut self,
+        name: &str,
+        board: Option<Board>,
+        write: impl Fn(&Path, &str) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let index = self.boards.iter().position(|b| b.name == name);
+        let removing = board.is_none();
+        if removing && index.is_none() {
+            return Err("This board is no longer available.".into());
+        }
+        if !removing && self.boards.len() + usize::from(index.is_none()) > MAX_BOARDS {
+            return Err("Remove saved boards to fit this connection’s limit of 24.".into());
+        }
+        let split = self.boards.len() - self.legacy_names.len();
+        let mut current = self.boards.clone();
+        let mut legacy = current.split_off(split);
+        for (b, original) in legacy.iter_mut().zip(&self.legacy_names) {
+            b.name.clone_from(original);
+        }
+        let change_legacy = index.is_some_and(|i| i >= split);
+        let change_current = board.is_some() || !change_legacy;
+        if let Some(i) = index {
+            if change_legacy {
+                legacy.remove(i - split);
+            } else {
+                current.remove(i);
+            }
+        }
+        if let Some(board) = board {
+            current.insert(0, board);
+        }
+        let saved = SavedBoards {
+            version: 2,
+            boards: current,
+        };
+        let update = change_current
+            .then(|| serde_json::to_string(&saved))
+            .transpose()
+            .map_err(|_| "Could not save this board.")?;
+        let update_legacy = change_legacy
+            .then(|| serde_json::to_string(&legacy))
+            .transpose()
+            .map_err(|_| "Could not save this board.")?;
+
+        // Old and new builds share this profile lock. Recheck ownership and
+        // both files before changing either, even for a single-file edit.
+        let _lock = self.owner.lock()?;
+        let previous = read_libraries(&self.path, &self.legacy_path)?;
+        if revision(&previous) != self.revision {
+            return Err("Saved boards changed in another tab or window. Reopen the review.".into());
+        }
+        let [previous, previous_legacy] = previous;
+        let next = [
+            update.as_ref().or(previous.as_ref()),
+            update_legacy.as_ref().or(previous_legacy.as_ref()),
+        ];
+        // A removal may need several steps to restore the shared budget.
+        // Never emit an oversized individual file, even during recovery.
+        let sizes = next.map(|file| file.map_or(0, String::len));
+        if sizes.iter().any(|&size| size > MAX_LIBRARY)
+            || (!removing && sizes.iter().sum::<usize>() > MAX_LIBRARY)
+        {
             return Err(
                 "This connection’s boards exceed 16 MiB. Save fewer rows or remove another board."
                     .into(),
             );
         }
-        // Compare under the same lock held through atomic replacement so a
-        // second window cannot silently overwrite a newer board or deletion.
-        let _lock = self.owner.lock()?;
-        if read(&self.path)?.as_deref().map(digest) != self.revision {
-            return Err("Saved boards changed in another tab or window. Reopen the review.".into());
+        if let Some(text) = &update {
+            write(&self.path, text)?;
         }
-        store::write_file(&self.path, &text)?;
-        self.revision = Some(digest(&text));
-        self.boards = boards;
+        // Install an explicitly replaced board before removing its old copy.
+        // A crash between renames leaves two recoverable entries, never zero.
+        if let Some(text) = &update_legacy
+            && let Err(error) = write(&self.legacy_path, text)
+        {
+            if update.is_some() {
+                let undo = match &previous {
+                    Some(text) => store::write_file(&self.path, text),
+                    None => std::fs::remove_file(&self.path).map_err(|e| e.to_string()),
+                };
+                if undo.is_err() {
+                    return Err("Could not complete or undo the replacement. Both copies may remain. Reopen saved boards.".into());
+                }
+            }
+            return Err(error);
+        }
+        self.revision = revision(&[update.or(previous), update_legacy.or(previous_legacy)]);
+        self.merge(saved.boards, legacy);
         Ok(())
     }
 }
@@ -739,6 +879,302 @@ mod tests {
                 columns: vec!["region".into(), "amount".into()],
             }),
         }
+    }
+
+    fn legacy_library(boards: &[Board]) -> String {
+        assert!(
+            boards
+                .iter()
+                .all(|b| b.source.len() <= 16 * 1024 && b.extra.len() < 3)
+        );
+        serde_json::to_string_pretty(boards).unwrap()
+    }
+
+    #[test]
+    fn large_saves_leave_old_builds_readable_and_replacements_remove_old_data() {
+        store::tests::with_home(|| {
+            let config = save_dashboard_profile("shop", "shop.sqlite");
+            let open = || Library::open("shop", &config).unwrap();
+            let mut old = board(&config);
+            let original = legacy_library(std::slice::from_ref(&old));
+            let legacy = open().legacy_path;
+            store::write_file(&legacy, &original).unwrap();
+            let mut library = open();
+            assert_eq!(library.boards[0].name, old.name);
+            assert!(!library.path.exists());
+
+            let mut large = old.clone();
+            large.name = "Eight datasets".into();
+            large.source.push_str(&" ".repeat(16 * 1024));
+            large.refresh = None;
+            large.data =
+                bounded(&db::result(&["region", "amount"], &[&[Some("East"), None]])).unwrap();
+            large.extra = vec![
+                Dataset {
+                    data: large.data.clone(),
+                    refresh: None
+                };
+                7
+            ];
+            library.save(large.clone()).unwrap();
+            assert_eq!(std::fs::read_to_string(&legacy).unwrap(), original);
+            let reloaded = open();
+            assert_eq!(reloaded.boards.len(), 2);
+            assert_eq!(reloaded.boards[0].datasets().count(), 8);
+            assert_eq!(reloaded.boards[0].source, large.source);
+
+            // Save without SQL over a legacy linked board. Its old rows and
+            // query must go away, even if an older build subsequently opens.
+            old.refresh = None;
+            old.data = large.data;
+            library.save(old.clone()).unwrap();
+            assert_eq!(std::fs::read_to_string(&legacy).unwrap(), "[]");
+            let current = std::fs::read_to_string(&library.path).unwrap();
+            assert!(!current.contains("West") && !current.contains("SELECT"));
+            assert_eq!(open().boards.len(), 2);
+            library.remove(&old.name).unwrap();
+            assert_eq!(open().boards.len(), 1);
+            assert_eq!(open().boards[0].name, large.name);
+            library.remove(&large.name).unwrap();
+            assert!(open().boards.is_empty());
+            assert!(
+                !std::fs::read_to_string(&library.path)
+                    .unwrap()
+                    .contains("East")
+            );
+        });
+    }
+
+    #[test]
+    fn conflicting_old_and_new_saves_remain_individually_addressable() {
+        store::tests::with_home(|| {
+            let config = save_dashboard_profile("shop", "shop.sqlite");
+            let open = || Library::open("shop", &config).unwrap();
+            let mut library = open();
+            let mut old = board(&config);
+            old.name = "日".repeat(100);
+            let mut current = old.clone();
+            current.refresh = None;
+            library.save(current).unwrap();
+            let new_text = std::fs::read_to_string(&library.path).unwrap();
+            let mut reserved = old.clone();
+            reserved.name = format!("{} (older version)", "日".repeat(84));
+            let legacy = legacy_library(&[old.clone(), reserved.clone()]);
+            store::write_file(&library.legacy_path, &legacy).unwrap();
+
+            // An old app wrote v1 after this tab loaded v2.
+            assert!(library.remove(&old.name).is_err());
+            assert_eq!(std::fs::read_to_string(&library.path).unwrap(), new_text);
+            let mut library = open();
+            assert_eq!(library.boards.len(), 3);
+            let alias = library.boards[1].name.clone();
+            assert_eq!(alias.chars().count(), 100);
+            assert!(alias.ends_with(" (older version 2)"));
+            assert!(library.boards[1].refresh.is_some());
+            let mut stale = open();
+            library.remove(&alias).unwrap();
+            assert_eq!(std::fs::read_to_string(&library.path).unwrap(), new_text);
+            let legacy = std::fs::read_to_string(&library.legacy_path).unwrap();
+            let remaining: Vec<Board> = serde_json::from_str(&legacy).unwrap();
+            assert_eq!(remaining.len(), 1);
+            assert_eq!(remaining[0].name, reserved.name);
+            assert!(stale.remove(&reserved.name).is_err());
+            let mut stale = open();
+            library.remove(&old.name).unwrap();
+            assert!(stale.remove(&reserved.name).is_err());
+            assert_eq!(
+                std::fs::read_to_string(&library.legacy_path).unwrap(),
+                legacy
+            );
+            assert_eq!(open().boards[0].name, reserved.name);
+        });
+    }
+
+    #[test]
+    fn a_failed_migration_restores_both_files_and_the_in_memory_library() {
+        store::tests::with_home(|| {
+            let config = save_dashboard_profile("shop", "shop.sqlite");
+            let open = || Library::open("shop", &config).unwrap();
+            let old = board(&config);
+            let legacy = open().legacy_path;
+            let original = legacy_library(std::slice::from_ref(&old));
+            store::write_file(&legacy, &original).unwrap();
+            let mut library = open();
+            let mut snapshot = old.clone();
+            snapshot.refresh = None;
+            for existing in [false, true] {
+                if existing {
+                    let mut unrelated = old.clone();
+                    unrelated.name = "Another board".into();
+                    library.save(unrelated).unwrap();
+                }
+                let previous = store::read_file(&library.path).unwrap();
+                let err = library
+                    .replace(&old.name, Some(snapshot.clone()), |path, text| {
+                        if path == legacy {
+                            Err("legacy write failed".into())
+                        } else {
+                            store::write_file(path, text)
+                        }
+                    })
+                    .unwrap_err();
+                assert_eq!(err, "legacy write failed");
+                assert_eq!(store::read_file(&library.path).unwrap(), previous);
+                assert_eq!(std::fs::read_to_string(&legacy).unwrap(), original);
+                assert!(library.boards.last().unwrap().refresh.is_some());
+                assert_eq!(library.boards.len(), open().boards.len());
+            }
+            library.save(snapshot).unwrap();
+            assert!(open().boards[0].refresh.is_none());
+        });
+    }
+
+    #[test]
+    fn mixed_libraries_allow_removals_until_the_shared_board_limit_is_restored() {
+        store::tests::with_home(|| {
+            let config = save_dashboard_profile("shop", "shop.sqlite");
+            let open = || Library::open("shop", &config);
+            let mut old: Vec<_> = (0..MAX_BOARDS)
+                .map(|i| Board {
+                    name: i.to_string(),
+                    ..board(&config)
+                })
+                .collect();
+            let legacy = legacy_library(&old);
+            store::write_file(&open().unwrap().legacy_path, &legacy).unwrap();
+            let mut library = open().unwrap();
+            assert!(library.save(board(&config)).is_err());
+            library.save(old[0].clone()).unwrap();
+            library.save(old[1].clone()).unwrap();
+            assert_eq!(open().unwrap().boards.len(), MAX_BOARDS);
+
+            // An older build can independently refill its quota, or a
+            // replacement can leave copies of a board in both files.
+            store::write_file(&library.legacy_path, &legacy).unwrap();
+            assert!(library.remove("0").is_err(), "stale review");
+            let mut library = open().unwrap();
+            assert_eq!(library.boards.len(), MAX_BOARDS + 2);
+            assert!(library.save(old[0].clone()).is_err());
+            assert!(library.save(board(&config)).is_err());
+            library.remove("0 (older version)").unwrap();
+            let mut library = open().unwrap();
+            assert_eq!(library.boards.len(), MAX_BOARDS + 1);
+            assert!(library.save(old[1].clone()).is_err());
+            library.remove("1 (older version)").unwrap();
+            assert_eq!(open().unwrap().boards.len(), MAX_BOARDS);
+            library.save(old[0].clone()).unwrap();
+            library.remove("1").unwrap();
+            library.save(board(&config)).unwrap();
+            assert_eq!(open().unwrap().boards.len(), MAX_BOARDS);
+
+            // A single file may never exceed its own quota.
+            old.push(board(&config));
+            store::write_file(&library.legacy_path, &legacy_library(&old)).unwrap();
+            assert!(open().is_err());
+            store::write_file(&library.legacy_path, "[]").unwrap();
+            let current = SavedBoards {
+                version: 2,
+                boards: old,
+            };
+            store::write_file(&library.path, &serde_json::to_string(&current).unwrap()).unwrap();
+            assert!(open().is_err());
+        });
+    }
+
+    #[test]
+    fn mixed_libraries_allow_removals_until_the_shared_byte_limit_is_restored() {
+        store::tests::with_home(|| {
+            let config = save_dashboard_profile("shop", "shop.sqlite");
+            let open = || Library::open("shop", &config);
+            let mut library = open().unwrap();
+            let saved = board(&config);
+            library.save(saved.clone()).unwrap();
+            library
+                .save(Board {
+                    name: "Second".into(),
+                    ..saved.clone()
+                })
+                .unwrap();
+
+            // Pad a valid old library to the individual limit with JSON
+            // whitespace. Both files can be inspected during recovery.
+            let mut full = legacy_library(&[Board {
+                name: "Older".into(),
+                ..saved.clone()
+            }]);
+            full.extend(std::iter::repeat_n(' ', MAX_LIBRARY - full.len()));
+            store::write_file(&library.legacy_path, &full).unwrap();
+            let mut library = open().unwrap();
+            assert_eq!(library.boards.len(), 3);
+            assert!(library.save(saved.clone()).unwrap_err().contains("16 MiB"));
+            library.remove("Second").unwrap();
+            let mut library = open().unwrap();
+            assert_eq!(library.boards.len(), 2);
+            assert_eq!(std::fs::read_to_string(&library.legacy_path).unwrap(), full);
+            assert!(library.save(saved.clone()).unwrap_err().contains("16 MiB"));
+            library.remove("Older").unwrap();
+            library.save(saved).unwrap();
+            assert_eq!(open().unwrap().boards.len(), 1);
+
+            full.push(' ');
+            store::write_file(&library.legacy_path, &full).unwrap();
+            assert!(open().is_err());
+            store::write_file(&library.legacy_path, "[]").unwrap();
+            let mut oversized = std::fs::read_to_string(&library.path).unwrap();
+            oversized.extend(std::iter::repeat_n(' ', MAX_LIBRARY + 1 - oversized.len()));
+            store::write_file(&library.path, &oversized).unwrap();
+            assert!(open().is_err());
+        });
+    }
+
+    #[test]
+    fn mixed_libraries_reject_corrupt_or_future_files() {
+        store::tests::with_home(|| {
+            let config = save_dashboard_profile("shop", "shop.sqlite");
+            let open = || Library::open("shop", &config);
+            let mut library = open().unwrap();
+            let saved = board(&config);
+            library.save(saved.clone()).unwrap();
+            for bad in ["[broken", &legacy_library(&[saved.clone(), saved.clone()])] {
+                store::write_file(&library.legacy_path, bad).unwrap();
+                assert!(open().is_err());
+                assert!(library.remove(&saved.name).is_err());
+                assert_eq!(std::fs::read_to_string(&library.legacy_path).unwrap(), bad);
+            }
+            store::write_file(&library.legacy_path, "[]").unwrap();
+            for bad in [r#"{"version":3,"boards":[]}"#, "[broken", "[]"] {
+                store::write_file(&library.path, bad).unwrap();
+                assert!(open().is_err());
+                assert_eq!(std::fs::read_to_string(&library.path).unwrap(), bad);
+            }
+        });
+    }
+
+    #[test]
+    fn removing_a_profile_clears_both_board_files_and_blocks_stale_saves() {
+        store::tests::with_home(|| {
+            let config = save_dashboard_profile("shop", "shop.sqlite");
+            let open = || Library::open("shop", &config).unwrap();
+            let old = board(&config);
+            store::write_file(
+                &open().legacy_path,
+                &legacy_library(std::slice::from_ref(&old)),
+            )
+            .unwrap();
+            let mut library = open();
+            let mut current = old.clone();
+            current.name = "New board".into();
+            library.save(current).unwrap();
+            assert!(library.path.exists() && library.legacy_path.exists());
+            let mut list = store::peek_profiles(&[]).unwrap();
+            list.profiles.clear();
+            list.active = None;
+            store::save_profiles(&list).unwrap();
+            store::delete_queries("shop").unwrap();
+            assert_eq!(library.save(old).unwrap_err(), NO_OWNER);
+            assert!(!library.path.exists() && !library.legacy_path.exists());
+            assert!(open().boards.is_empty());
+        });
     }
 
     #[test]
