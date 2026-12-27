@@ -345,13 +345,60 @@ runs SQL because a script or an agent supplied a visualization.
 ## Agent conversations
 
 Enable **Settings → AI Features** and open **Agent conversation** in the titlebar.
-Install your preferred CLI or adapter and sign in through the agent first.
-The executable must be on the app's PATH. Choose it from the provider menu at the top of the panel.
+Choose an agent at the top of the panel. If DBDelve can't find it, the
+panel shows setup steps for that agent.
+
+### Connect Codex or Claude Code
+
+Even if you already use Codex or Claude Code, DBDelve needs a connector
+to talk to it using the Agent Client Protocol (ACP). The current npm
+packages include a command-line app for sign-in.
+
+Open Terminal (Command Prompt on Windows). Run `node --version`. If it
+fails or the version is below 22, install [Node.js LTS](https://nodejs.org/)
+and open a new terminal. Run the commands for your agent, one line at a
+time. Skip the last line if you're already signed in to that agent's CLI.
+
+**Codex** — choose **Sign in with ChatGPT** to use your subscription.
+
+```sh
+npm install -g @agentclientprotocol/codex-acp
+codex-acp --version
+codex-acp cli login
+```
+
+**Claude Code** — follow the browser prompt to sign in to Claude.
+
+```sh
+npm install -g @agentclientprotocol/claude-agent-acp
+claude-agent-acp --version
+claude-agent-acp --cli auth login
+```
+
+The version check should print a version number. If you're using an older
+connector with a separate CLI, use `codex login` or `claude auth login`.
+Return to the panel and choose **Check again**. This checks for the
+connector. Your first message starts the agent.
+
+**Works in Terminal but still missing on Mac?** Apps opened from the Dock
+can have a different command search path. DBDelve also checks
+`/opt/homebrew/bin`, `/usr/local/bin` and `~/.local/bin`. If
+`command -v codex-acp` or `command -v claude-agent-acp` prints another
+location (common with Node version managers), quit DBDelve and
+start it from that same terminal. For the standard installation, run
+`/Applications/DBDelve.app/Contents/MacOS/DBDelve`. Keep Terminal open
+while you work.
+
+### Provider commands
+
+DBDelve looks for the selected command in the absolute directories on its
+`PATH`. On Windows, it can launch a native `.exe` or run the two npm
+connectors above directly with `node.exe`. It never runs a `.cmd` file.
 
 | Agent | Installation or ACP reference | Command DBDelve runs | Sign in from a terminal |
 | --- | --- | --- | --- |
-| Codex | [@agentclientprotocol/codex-acp](https://www.npmjs.com/package/@agentclientprotocol/codex-acp) | `codex-acp` | `codex login` |
-| Claude Code | [@agentclientprotocol/claude-agent-acp](https://www.npmjs.com/package/@agentclientprotocol/claude-agent-acp) | `claude-agent-acp` | `claude auth login` |
+| Codex | [@agentclientprotocol/codex-acp](https://www.npmjs.com/package/@agentclientprotocol/codex-acp) | `codex-acp` | `codex-acp cli login` |
+| Claude Code | [@agentclientprotocol/claude-agent-acp](https://www.npmjs.com/package/@agentclientprotocol/claude-agent-acp) | `claude-agent-acp` | `claude-agent-acp --cli auth login` |
 | OpenCode | [OpenCode CLI](https://opencode.ai/docs/acp/) | `opencode acp` | `opencode auth login` |
 | Antigravity | [Google Antigravity CLI](https://github.com/google-antigravity/antigravity-cli) | `agy acp --process-per-session` | `agy acp --login` |
 | Cursor | [Cursor CLI](https://cursor.com/docs/cli/acp) | `cursor-agent acp` | `cursor-agent login` |
@@ -360,6 +407,8 @@ Codex and Claude Code use separate ACP adapters. The sign-in commands use
 their respective CLIs. OpenCode, Antigravity and Cursor include ACP in their
 CLIs. DBDelve launches the selected command directly. It never installs an
 adapter, runs a login command or switches agents automatically.
+
+### Start a conversation
 
 The adapter starts on your first message and keeps the conversation across
 turns. Your harness controls sign-in, model availability, usage limits and
@@ -405,10 +454,10 @@ Prompts, attachments and tool results can reach its provider.
 
 ### If a conversation stops
 
-- **Adapter missing or blocked.** Check the executable name, permissions
-  and the PATH inherited by DBDelve. A desktop launcher can have a different
-  PATH from your terminal. Shell aliases and Windows installations that
-  provide only a `.cmd` wrapper may need a native executable on PATH.
+- **Adapter missing or blocked.** Check that the [provider command](#provider-commands)
+  names a file you can run. Shell aliases only work in your shell. For
+  [Codex or Claude Code](#connect-codex-or-claude-code), follow the
+  connector checks above.
 - **Sign-in or session setup failed.** Check the agent’s account from the
   terminal. Try a new chat with the database icon off to isolate MCP
   configuration issues.
