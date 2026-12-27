@@ -55742,6 +55742,63 @@ fn board_history_restores_ranges_and_two_axis_filters_without_sql(cx: &mut TestA
 }
 
 #[gpui::test]
+fn board_filter_menus_stay_closed_during_refresh_and_recover_on_failure(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        run_in_front(
+            &workspace,
+            cx,
+            "SELECT 'A' AS store, 'Jan' AS month
+             UNION ALL SELECT 'B','Jan' UNION ALL SELECT 'C','Jan'
+             UNION ALL SELECT 'D','Feb' UNION ALL SELECT 'E','Feb'
+             UNION ALL SELECT 'F','Feb'",
+        );
+        resize_to(&workspace, cx, 1180., false);
+        let history = history_sql(&workspace, cx);
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_board(
+                r#"{"title":"Orders","filter":0,"cards":[
+                    {"kind":"bar","title":"By month","x":1,"aggregate":"count"}
+                ]}"#
+                .into(),
+                window,
+                cx,
+            );
+            w.board.as_mut().unwrap().hold_refresh(1);
+            cx.notify();
+        });
+        settle(cx);
+        let rows = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |w, _| w.board.as_ref().unwrap().visible_rows())
+        };
+        // A disabled button alone does not stop its dropdown wrapper opening.
+        for trigger in ["board-filter-more", "board-drill-0"] {
+            click_selector(cx, trigger);
+            assert!(!menu_is_up(cx), "{trigger} opened during refresh");
+        }
+        assert_eq!(rows(cx), 6);
+        workspace.update(cx, |w, cx| {
+            w.board_refreshed(1, Err("Read failed".into()), cx)
+        });
+        settle(cx);
+        click_selector(cx, "board-filter-more");
+        assert!(menu_is_up(cx));
+        cx.simulate_keystrokes("up");
+        press(cx, "enter");
+        assert_eq!(rows(cx), 1);
+        click_selector(cx, "board-back");
+        assert_eq!(rows(cx), 6);
+        click_selector(cx, "board-drill-0");
+        assert!(menu_is_up(cx));
+        cx.simulate_keystrokes("down");
+        press(cx, "enter");
+        assert_eq!(rows(cx), 3);
+        assert_eq!(history_sql(&workspace, cx), history);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn board_range_tracks_labels_and_resets_without_rerunning_sql(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite_holding(

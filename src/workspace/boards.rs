@@ -855,21 +855,32 @@ fn title(text: impl Into<SharedString>) -> gpui::Div {
         .text_size(px(layout::chrome(18.)))
 }
 
-fn menu_choices(
-    choices: Arc<Vec<Category>>,
-    workspace: gpui::WeakEntity<Workspace>,
-    mut menu: PopupMenu,
-) -> PopupMenu {
-    for category in choices.iter() {
-        let key = category.key;
-        let workspace = workspace.clone();
-        menu = menu.item(
-            PopupMenuItem::new(category.label.clone()).on_click(move |_, _, cx| {
-                _ = workspace.update(cx, |w, cx| w.board_select(Some(key), cx));
-            }),
-        );
+fn category_menu(
+    trigger: gpui_component::button::Button,
+    choices: &Arc<Vec<Category>>,
+    busy: bool,
+    cx: &Context<Workspace>,
+) -> AnyElement {
+    // The dropdown wrapper can open even when its button is disabled.
+    if busy || choices.is_empty() {
+        return trigger.disabled(true).into_any_element();
     }
-    menu
+    let choices = choices.clone();
+    let workspace = cx.weak_entity();
+    trigger
+        .dropdown_menu(move |mut menu, _, _| {
+            for category in choices.iter() {
+                let key = category.key;
+                let workspace = workspace.clone();
+                menu = menu.item(PopupMenuItem::new(category.label.clone()).on_click(
+                    move |_, _, cx| {
+                        _ = workspace.update(cx, |w, cx| w.board_select(Some(key), cx));
+                    },
+                ));
+            }
+            menu
+        })
+        .into_any_element()
 }
 
 impl Canvas {
@@ -927,15 +938,13 @@ impl Canvas {
             );
         }
         if self.filters.len() > 5 {
-            let choices = self.filters.clone();
-            let workspace = cx.weak_entity();
-            row = row.child(
+            row = row.child(category_menu(
                 choice_button("more-filter", "More  ▾", false, t, cx)
-                    .disabled(busy)
-                    .dropdown_menu(move |menu, _, _| {
-                        menu_choices(choices.clone(), workspace.clone(), menu)
-                    }),
-            );
+                    .debug_selector(|| "board-filter-more".into()),
+                &self.filters,
+                busy,
+                cx,
+            ));
         }
         for &s in &self.selections {
             if shown && self.primary_column(s) == self.spec.filter {
@@ -995,7 +1004,7 @@ impl Canvas {
         row
     }
 
-    fn grid(&self, t: Theme, cx: &Context<Workspace>) -> AnyElement {
+    fn grid(&self, busy: bool, t: Theme, cx: &Context<Workspace>) -> AnyElement {
         let mut body = div()
             .id("board-cards")
             .flex_1()
@@ -1060,16 +1069,13 @@ impl Canvas {
                         .child(line(view.caption.clone()).text_color(t.text_muted));
                 }
                 Content::Plot(plot, choices) => {
-                    let choices = choices.clone();
-                    let workspace = cx.weak_entity();
-                    head = head.child(
+                    head = head.child(category_menu(
                         choice_button(("board-drill", i), "Drill down  ▾", false, t, cx)
-                            .debug_selector(move || format!("board-drill-{i}"))
-                            .disabled(choices.is_empty())
-                            .dropdown_menu(move |menu, _, _| {
-                                menu_choices(choices.clone(), workspace.clone(), menu)
-                            }),
-                    );
+                            .debug_selector(move || format!("board-drill-{i}")),
+                        choices,
+                        busy,
+                        cx,
+                    ));
                     item = item
                         .child(head)
                         .child(div().h(px(190.)).child(plot.plot_in(i + 100, color.into())));
@@ -1351,8 +1357,9 @@ impl Workspace {
         let content = match studio.page {
             Page::View => {
                 let canvas = current?;
-                body = body.child(canvas.filters(studio.pending.is_some(), t, cx));
-                canvas.grid(t, cx)
+                let busy = studio.pending.is_some();
+                body = body.child(canvas.filters(busy, t, cx));
+                canvas.grid(busy, t, cx)
             }
             Page::Edit => studio.editor(current?, t, cx),
             Page::Library => studio.library(t, cx),
