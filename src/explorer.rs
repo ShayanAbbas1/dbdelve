@@ -1088,6 +1088,14 @@ pub fn landing(
     }
 }
 
+/// The same validity and case folding on restore as on creation or rename.
+pub(crate) fn folder_name_key(name: &str) -> Result<String, &'static str> {
+    if name.is_empty() {
+        return Err("A folder needs a name.");
+    }
+    Ok(name.to_lowercase())
+}
+
 /// Why `name` cannot be a folder's, if it cannot. `keeping` is the folder's
 /// own name on a rename, which it may keep in another case.
 pub fn folder_name_refusal(
@@ -1095,16 +1103,17 @@ pub fn folder_name_refusal(
     keeping: Option<&str>,
     folders: &[Folder],
 ) -> Option<String> {
-    if name.is_empty() {
-        return Some("A folder needs a name.".to_string());
-    }
+    let key = match folder_name_key(name) {
+        Ok(key) => key,
+        Err(reason) => return Some(reason.into()),
+    };
     // Any case, as saved queries are: two folders that differ only by case
     // sort as one and read as one.
     folders
         .iter()
         .find(|folder| {
             Some(folder.name.as_str()) != keeping
-                && folder.name.to_lowercase() == name.to_lowercase()
+                && folder_name_key(&folder.name).is_ok_and(|held| held == key)
         })
         .map(|folder| format!("A folder named {} already exists.", folder.name))
 }

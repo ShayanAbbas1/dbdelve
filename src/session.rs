@@ -39,7 +39,7 @@ use crate::{
     explain::{self, Plan, analysis::Analysis},
     explorer::{
         ExplorerLeaf, Folder, Member, ObjectKind, ObjectRef, Pin, Shortcut, ShortcutDatabase,
-        Shortcuts,
+        Shortcuts, folder_name_key,
     },
     filter::{
         Conjunction, FilterBar, FilterRow, applied_filters, filter_bars, restored_filter,
@@ -1331,6 +1331,31 @@ fn restored_member(stored: &store::StoredShortcut) -> Option<Member> {
     }))
 }
 
+fn unique_shortcuts<T: Eq + std::hash::Hash>(
+    stored: &[store::StoredShortcut],
+    restore: impl Fn(&store::StoredShortcut) -> Option<T>,
+) -> Vec<T> {
+    let mut items = Vec::with_capacity(stored.len());
+    // A small folder costs less to scan than to index.
+    if stored.len() <= 32 {
+        for item in stored.iter().filter_map(restore) {
+            if !items.contains(&item) {
+                items.push(item);
+            }
+        }
+        return items;
+    }
+
+    // Borrow the restored entries instead of cloning every object name
+    // into the index. Release the borrows before compacting the vector.
+    items.extend(stored.iter().filter_map(restore));
+    let mut seen = HashSet::with_capacity(items.len());
+    let keep: Vec<_> = items.iter().map(|item| seen.insert(item)).collect();
+    let mut keep = keep.into_iter();
+    items.retain(|_| keep.next().expect("one decision per shortcut"));
+    items
+}
+
 /// A profile's folders and pins as read back, less any entry this build
 /// cannot read and any that repeats one before it, which a hand-edited file
 /// can hold and the tree cannot: an id may be in it once.
@@ -1345,36 +1370,23 @@ pub(crate) fn restored_shortcuts(
     let mut spellings = HashSet::new();
     for folder in folders {
         let name = folder.name.trim();
-        if name.is_empty() || !names.insert(name.to_lowercase()) {
+        let Ok(key) = folder_name_key(name) else {
+            continue;
+        };
+        if !names.insert(key) {
             continue;
         }
         spellings.insert(name);
-        let mut seen = HashSet::new();
-        let members = folder
-            .members
-            .iter()
-            .filter_map(restored_member)
-            .filter(|member| seen.insert(member.clone()))
-            .collect();
         shortcuts.folders.push(Folder {
             name: name.to_string(),
-            members,
+            members: unique_shortcuts(&folder.members, restored_member),
         });
     }
-    let mut seen = HashSet::new();
-    for stored in pins {
-        let pin = match &stored.folder {
-            Some(name) if spellings.contains(name.trim()) => Pin::Folder(name.trim().to_string()),
-            Some(_) => continue,
-            None => match restored_member(stored) {
-                Some(member) => Pin::Member(member),
-                None => continue,
-            },
-        };
-        if seen.insert(pin.clone()) {
-            shortcuts.pins.push(pin);
-        }
-    }
+    shortcuts.pins = unique_shortcuts(pins, |stored| match &stored.folder {
+        Some(name) if spellings.contains(name.trim()) => Some(Pin::Folder(name.trim().to_string())),
+        Some(_) => None,
+        None => restored_member(stored).map(Pin::Member),
+    });
     shortcuts
 }
 
@@ -6453,6 +6465,24 @@ mod tests {
             explorer_opens_on(Target::built_in(Engine::SqlServer), None, database),
             None
         );
+    }
+
+    #[test]
+    fn large_pin_lists_keep_the_first_occurrence_in_saved_order() {
+        let pins: Vec<_> = (0..40)
+            .rev()
+            .cycle()
+            .take(100)
+            .map(|n| store::StoredShortcut {
+                query: Some(n.to_string()),
+                ..Default::default()
+            })
+            .collect();
+        let expected: Vec<_> = (0..40)
+            .rev()
+            .map(|n| Pin::Member(Member::Query(n.to_string())))
+            .collect();
+        assert_eq!(restored_shortcuts(&[], &pins).pins, expected);
     }
 
     #[test]
