@@ -40,20 +40,7 @@ impl ResultSet {
         let data = board_data::bounded(result).ok()?;
         let mut nonce = [0_u8; 16];
         SystemRandom::new().fill(&mut nonce).ok()?;
-        // Mirror Profile's database/schema precedence on the agent lane.
-        let database = connection
-            .spelled_database()
-            .map(str::to_owned)
-            .or_else(|| config.database_name())
-            .or_else(|| connection.current_database().map(str::to_owned));
-        let schema = if config.target().picks_schema() {
-            config
-                .schema()
-                .or_else(|| connection.current_schema())
-                .map(str::to_owned)
-        } else {
-            None
-        };
+        let (database, schema) = board_data::read_scope(config, connection);
         Some(Self {
             id: hex::encode(nonce),
             data,

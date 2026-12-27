@@ -3,17 +3,35 @@
 
 use super::*;
 use crate::theme::color::{Srgb, contrast_ratio};
-use gpui::relative;
+use gpui::{RenderOnce, relative};
+use gpui_base::{Transition, transition};
 use gpui_component::tooltip::Tooltip;
+use std::time::Duration;
 
 const RANKS: usize = 6;
 const COLUMNS: usize = 12;
 const ROWS: usize = 8;
 
+// Count only groups that occurred in the data. A sparse heatmap can
+// contain many unobserved combinations, which are not failed calculations.
+fn note_undefined(caption: &mut String, totals: &[Measure], card: &Card) {
+    if card.aggregate == Aggregate::Ratio {
+        let missing = totals
+            .iter()
+            .filter(|total| total.populated && total.result(card).is_none())
+            .count();
+        if missing > 0 {
+            caption.insert_str(0, &format!("{missing} undefined · "));
+        }
+    }
+}
+
 pub(super) struct Ranking {
     entries: Vec<(Category, f64, String)>,
     zero: f32,
+    peak: f64,
     span: f64,
+    motion: Option<u64>,
 }
 
 impl Ranking {
@@ -23,11 +41,12 @@ impl Ranking {
         card: &Card,
         caption: &mut String,
     ) -> Self {
+        note_undefined(caption, &totals, card);
         let mut entries: Vec<_> = groups
             .into_iter()
             .zip(totals)
             .filter_map(|(group, total)| {
-                let value = total.result(card.aggregate)?;
+                let value = total.result(card).filter(|v| v.is_finite())?;
                 Some((group, value))
             })
             .collect();
@@ -40,16 +59,65 @@ impl Ranking {
         }
         let lo = entries.last().map_or(0., |e| e.1.min(0.));
         let hi = entries.first().map_or(0., |e| e.1.max(0.));
-        let span = if hi == lo { 1. } else { hi - lo };
+        // Normalize before subtraction. Two finite endpoints can have
+        // an infinite difference, collapsing both halves of a signed bar.
+        let peak = hi.max(-lo);
+        let peak = if peak == 0. { 1. } else { peak };
+        let span = (hi / peak - lo / peak).max(1.);
         let entries = entries
             .into_iter()
             .map(|(group, value)| (group, value, card.format.display(value)))
             .collect();
         Self {
             entries,
-            zero: (-lo / span) as f32,
+            zero: (-lo / peak / span) as f32,
+            peak,
             span,
+            motion: None,
         }
+    }
+
+    fn width(&self, value: f64) -> f32 {
+        (value.abs() / self.peak / self.span) as f32
+    }
+
+    pub(super) fn animate(
+        &mut self,
+        previous: Option<&View>,
+        data: &db::QueryResult,
+        aggregate: Aggregate,
+    ) {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let same_rank = |(a, av, _): &(Category, f64, String),
+                         (b, bv, _): &(Category, f64, String)| {
+            let (a, b) = (a.key, b.key);
+            // A group can have a different first row after filtering. Compare
+            // its original cell, never the shortened and disambiguated label.
+            av.partial_cmp(&0.) == bv.partial_cmp(&0.)
+                && a.dataset == b.dataset
+                && a.column == b.column
+                && (a.row == b.row
+                    || (aggregate != Aggregate::None
+                        && data.rows[a.row].get(a.column) == data.rows[b.row].get(b.column)))
+        };
+        let previous = previous.and_then(|view| match &view.content {
+            Content::Ranking(old)
+                if self.zero == old.zero
+                    && self.entries.len() == old.entries.len()
+                    && self
+                        .entries
+                        .iter()
+                        .zip(&old.entries)
+                        .all(|(a, b)| same_rank(a, b)) =>
+            {
+                old.motion
+            }
+            _ => None,
+        });
+        // Reserve one key per displayed position together. A new key snaps
+        // the entire ranking when even one position changes meaning.
+        self.motion =
+            Some(previous.unwrap_or_else(|| NEXT.fetch_add(RANKS as u64, Ordering::Relaxed)));
     }
 
     pub(super) fn render(
@@ -70,13 +138,11 @@ impl Ranking {
             .gap(px(3.));
         for (i, (group, value, label)) in self.entries.iter().enumerate() {
             let key = group.key;
-            let width = (value.abs() / self.span) as f32;
-            let (left, tint) = if *value < 0. {
-                ((self.zero - width).max(0.), t.danger)
-            } else {
-                (self.zero, color)
-            };
-            let tip = format!("{}  ·  {label}  ·  Filter board", group.label);
+            let negative = *value < 0.;
+            let tip = format!(
+                "{}  ·  {label}  ·  Scaled to visible values and zero  ·  Filter board",
+                group.label
+            );
             let track = div()
                 .relative()
                 .flex_1()
@@ -84,16 +150,14 @@ impl Ranking {
                 .h(px(13.))
                 .rounded(px(3.))
                 .bg(t.text.alpha(0.07))
-                .when(width > 0., |d| {
-                    d.child(
-                        div()
-                            .absolute()
-                            .left(relative(left))
-                            .w(relative(width))
-                            .h_full()
-                            .rounded(px(3.))
-                            .bg(tint),
-                    )
+                .child(Fill {
+                    card: id,
+                    position: i,
+                    key: self.motion.map(|base| base + i as u64),
+                    width: self.width(*value),
+                    zero: self.zero,
+                    negative,
+                    tint: if negative { t.danger } else { color },
                 })
                 .when(self.zero > 0. && self.zero < 1., |d| {
                     d.child(
@@ -138,19 +202,83 @@ impl Ranking {
     }
 }
 
+const DURATION: Duration = Duration::from_millis(250);
+
+#[derive(IntoElement)]
+struct Fill {
+    card: usize,
+    position: usize,
+    key: Option<u64>,
+    width: f32,
+    zero: f32,
+    negative: bool,
+    tint: Srgb,
+}
+
+impl Fill {
+    fn sample(&self, window: &mut Window, cx: &mut App) -> f32 {
+        let width = match self.key {
+            Some(key) => transition(
+                gpui::ElementId::from(("board-rank-fill", key)),
+                self.width,
+                Transition::new(DURATION),
+                window,
+                cx,
+            ),
+            None => self.width,
+        };
+        width.clamp(
+            0.,
+            if self.negative {
+                self.zero
+            } else {
+                1. - self.zero
+            },
+        )
+    }
+}
+
+impl RenderOnce for Fill {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let width = self.sample(window, cx);
+        let left = if self.negative {
+            self.zero - width
+        } else {
+            self.zero
+        };
+        div()
+            .debug_selector(move || format!("board-rank-fill-{}-{}", self.card, self.position))
+            .absolute()
+            .left(relative(left))
+            .w(relative(width))
+            .h_full()
+            .rounded(px(3.))
+            .bg(self.tint)
+    }
+}
+
 pub(super) struct Heatmap {
     x: Vec<Category>,
     groups: Vec<Category>,
     cells: Vec<Option<(f64, String)>>,
+    floor: f64,
     peak: f64,
+    legend: Option<Legend>,
     axis: String,
+}
+
+struct Legend {
+    low: Option<SharedString>,
+    high: SharedString,
+    negative: bool,
+    nonnegative: bool,
 }
 
 pub(super) fn heatmap(data: &db::QueryResult, card: &Card, rows: &[usize]) -> View {
     let column = card.x.expect("validated heatmap x");
     let group = card.group.expect("validated heatmap group");
-    let (mut x, xs) = categories(data, rows, column, true);
-    let (mut groups, ys) = categories(data, rows, group, true);
+    let (mut x, xs) = categories(data, rows, card.dataset, column, true);
+    let (mut groups, ys) = categories(data, rows, card.dataset, group, true);
     let (width, height) = (x.len(), groups.len());
     // Bound the matrix *before* allocating. Two high-cardinality dimensions
     // can otherwise turn a small result into millions of empty cells.
@@ -162,13 +290,16 @@ pub(super) fn heatmap(data: &db::QueryResult, card: &Card, rows: &[usize]) -> Vi
         if i >= x.len() || j >= groups.len() {
             continue;
         }
-        if let Some(value) = amount(data, row, card) {
-            totals[j * x.len() + i].push(card.aggregate, value);
-        } else {
+        if !totals[j * x.len() + i].push(data, row, card) {
             skipped += 1;
         }
     }
+    let mut caption = caption(data, card, skipped);
+    note_undefined(&mut caption, &totals, card);
+    let mut floor = f64::INFINITY;
     let mut peak = 0_f64;
+    let mut negative = false;
+    let mut nonnegative = false;
     let cells = totals
         .into_iter()
         .map(|total| {
@@ -176,12 +307,14 @@ pub(super) fn heatmap(data: &db::QueryResult, card: &Card, rows: &[usize]) -> Vi
             if total.count == 0 {
                 return None;
             }
-            let value = total.result(card.aggregate)?;
+            let value = total.result(card).filter(|v| v.is_finite())?;
+            floor = floor.min(value.abs());
             peak = peak.max(value.abs());
+            negative |= value < 0.;
+            nonnegative |= value >= 0.;
             Some((value, card.format.display(value)))
         })
         .collect();
-    let mut caption = caption(data, card, skipped);
     caption.push_str(&format!(
         " · {} across {}",
         short(&data.columns[group].name),
@@ -197,11 +330,33 @@ pub(super) fn heatmap(data: &db::QueryResult, card: &Card, rows: &[usize]) -> Vi
             ),
         );
     }
+    let legend = (card.relative && floor.is_finite()).then(|| {
+        let low = card.format.display(floor);
+        let high = card.format.display(peak);
+        let distinct = low != high;
+        Legend {
+            low: distinct.then(|| low.into()),
+            high: if !distinct && floor < peak {
+                format!("≈{high}").into()
+            } else {
+                high.into()
+            },
+            negative,
+            nonnegative,
+        }
+    });
     let matrix = Heatmap {
         x,
         groups,
         cells,
+        // Don't amplify differences too small to see at the chosen precision.
+        floor: if legend.as_ref().is_some_and(|key| key.low.is_some()) {
+            floor
+        } else {
+            0.
+        },
         peak,
+        legend,
         axis: short(&data.columns[group].name),
     };
     View {
@@ -220,7 +375,59 @@ fn ink(t: Theme, bg: Srgb) -> Srgb {
     }
 }
 
+fn shade(t: Theme, tint: Srgb, strength: f32) -> Srgb {
+    tint.over(t.bg, 0.08 + 0.87 * strength)
+}
+
 impl Heatmap {
+    fn strength(&self, value: f64) -> f32 {
+        if self.peak == 0. {
+            return 0.;
+        }
+        ((value.abs() - self.floor) / (self.peak - self.floor)) as f32
+    }
+
+    pub(super) fn legend(&self, id: usize, t: Theme) -> Option<gpui::Div> {
+        let key = self.legend.as_ref()?;
+        let mut label = strip()
+            .debug_selector(move || format!("board-heat-legend-{id}"))
+            .max_w(relative(1.))
+            .text_color(t.text_muted);
+        label = label.child(line("Magnitude"));
+        if let Some(low) = &key.low {
+            label = label.child(line(low.clone()));
+        }
+        // Stack the two signs to show that both use the same endpoints.
+        let mut ramp = div().flex().flex_col().gap(px(1.)).flex_shrink_0();
+        let height = if key.negative && key.nonnegative {
+            5.
+        } else {
+            10.
+        };
+        for tint in [
+            key.nonnegative.then_some(t.accent),
+            key.negative.then_some(t.danger),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let swatch = |strength| {
+                div()
+                    .w(px(12.))
+                    .h(px(height))
+                    .rounded(px(2.))
+                    .bg(shade(t, tint, strength))
+            };
+            let band = strip().gap(px(2.));
+            ramp = ramp.child(if key.low.is_some() {
+                band.children((0..=4).map(|step| swatch(step as f32 / 4.)))
+            } else {
+                band.child(swatch(self.strength(self.peak)))
+            });
+        }
+        Some(label.child(ramp).child(line(key.high.clone())))
+    }
+
     pub(super) fn render(&self, id: usize, t: Theme, cx: &Context<Workspace>) -> gpui::Div {
         if self.x.is_empty() {
             return line("No rows to display").text_color(t.text_muted);
@@ -267,12 +474,7 @@ impl Heatmap {
                     continue;
                 };
                 let tint = if *value < 0. { t.danger } else { t.accent };
-                let strength = if self.peak == 0. {
-                    0.
-                } else {
-                    (value.abs() / self.peak) as f32
-                };
-                let bg = tint.over(t.bg, 0.08 + 0.87 * strength);
+                let bg = shade(t, tint, self.strength(*value));
                 let keys = [x.key, group.key];
                 let tip = format!(
                     "{}  ·  {}  ·  {text}  ·  Filter board",
@@ -305,7 +507,7 @@ mod tests {
     use super::*;
 
     fn sample(rows: &[&[Option<&str>]]) -> Canvas {
-        Canvas::new(Board {
+        Canvas::new(Board {extra:vec![],
             name: "Test".into(),
             source: r#"{"title":"Test","cards":[
                 {"kind":"heatmap","title":"Totals","x":0,"group":1,"y":2,"aggregate":"sum","format":"usd"},
@@ -314,6 +516,67 @@ mod tests {
             data: Arc::new(db::result(&["month","region","amount"], rows)),
             refresh: None,
         }).unwrap()
+    }
+
+    #[test]
+    fn grouped_ratios_use_complete_pairs_and_exclude_only_undefined_groups() {
+        let mut canvas = Canvas::new(Board {
+            extra: vec![],
+            name: "Rates".into(),
+            source: r#"{"title":"Rates","animate":true,"cards":[
+                {"kind":"ranking","title":"Rank","x":1,"y":2,"denominator":3,"aggregate":"ratio","format":"percent"},
+                {"kind":"heatmap","title":"Grid","x":0,"group":1,"y":2,"denominator":3,"aggregate":"ratio","format":"percent"}
+            ]}"#.into(),
+            data: Arc::new(db::result(&["month","market","won","attempted"], &[
+                &[Some("Jan"),Some("A"),Some("1"),Some("1")],
+                &[Some("Jan"),Some("A"),Some("1"),Some("9")],
+                &[Some("Jan"),Some("A"),None,Some("100")],
+                &[Some("Feb"),Some("B"),Some("3"),Some("1")],
+                &[Some("Feb"),Some("B"),Some("1"),Some("-1")],
+                &[Some("Jan"),Some("C"),Some("0"),Some("5")],
+                &[Some("Feb"),Some("D"),Some("NaN"),Some("2")],
+                &[Some("Jan"),Some("E"),Some("-1"),Some("2")],
+                &[Some("Jan"),Some("A"),Some("100"),Some("inf")],
+            ])), refresh:None,
+        }).unwrap();
+        for view in &canvas.views {
+            assert!(view.caption.starts_with("2 undefined"));
+            assert!(view.caption.contains("3 skipped"));
+        }
+        let Content::Ranking(ranking) = &canvas.views[0].content else {
+            panic!()
+        };
+        assert!(ranking.motion.is_some());
+        assert_eq!(
+            ranking
+                .entries
+                .iter()
+                .map(|(g, _, label)| (g.label.as_str(), label.as_str()))
+                .collect::<Vec<_>>(),
+            [("A", "20%"), ("C", "0%"), ("E", "-50%")]
+        );
+        let negative = ranking.entries[2].0.key;
+        let Content::Heatmap(matrix) = &canvas.views[1].content else {
+            panic!()
+        };
+        assert_eq!(
+            matrix.cells,
+            [
+                Some((0.2, "20%".into())),
+                None,
+                None,
+                None,
+                Some((0., "0%".into())),
+                None,
+                None,
+                None,
+                Some((-0.5, "-50%".into())),
+                None,
+            ]
+        );
+        canvas.select(Some(negative));
+        assert_eq!(canvas.sets[0].rows, [7]);
+        assert!(!canvas.views[0].caption.contains("undefined"));
     }
 
     #[test]
@@ -346,9 +609,53 @@ mod tests {
         assert_eq!(ranks.entries[1].2, "-150%");
         assert_eq!(ranks.zero, 1.);
         canvas.select_keys(&keys);
-        assert_eq!(canvas.rows, [0, 2]);
-        canvas.clear_column(1);
-        assert_eq!(canvas.rows, [0, 2, 3]);
+        assert_eq!(canvas.sets[0].rows, [0, 2]);
+        canvas.clear_column(0, 1);
+        assert_eq!(canvas.sets[0].rows, [0, 2, 3]);
+    }
+
+    #[test]
+    fn relative_heatmaps_share_magnitudes_across_signs_and_rescale_after_filtering() {
+        let canvas = sample(&[
+            &[Some("Jan"), Some("A"), Some("-90")],
+            &[Some("Feb"), Some("B"), Some("95")],
+            &[Some("Mar"), Some("B"), Some("100")],
+            &[Some("Apr"), Some("B"), None],
+            &[Some("May"), Some("A"), Some("90")],
+            &[Some("Jun"), Some("A"), Some("0")],
+            &[Some("Jul"), Some("A"), Some("90.001")],
+        ]);
+        let mut card = canvas.spec.cards[0].clone();
+        let build = |card: &Card, rows: &[usize]| {
+            let Content::Heatmap(matrix) = heatmap(&canvas.sets[0].data, card, rows).content else {
+                panic!()
+            };
+            matrix
+        };
+        let original = build(&card, &[0, 1, 2, 3]);
+        assert!(original.legend.is_none());
+        assert_eq!(original.strength(-90.), 0.9);
+        card.relative = true;
+        let matrix = build(&card, &[0, 1, 2, 3]);
+        assert_eq!(original.cells, matrix.cells);
+        assert_eq!(matrix.strength(-90.), 0.);
+        assert_eq!(matrix.strength(95.), 0.5);
+        assert_eq!(matrix.strength(100.), 1.);
+        let key = matrix.legend.as_ref().unwrap();
+        assert!(key.negative && key.nonnegative);
+        assert_eq!(key.low.as_deref(), Some("$90.00"));
+        assert_eq!(key.high.as_str(), "$100.00");
+        let filtered = build(&card, &[1, 2]);
+        assert_eq!(filtered.strength(95.), 0.);
+        assert!(!filtered.legend.unwrap().negative);
+        let constant = build(&card, &[0, 4]);
+        assert_eq!(constant.strength(-90.), 1.);
+        assert!(constant.legend.unwrap().low.is_none());
+        let rounded = build(&card, &[4, 6]);
+        assert_eq!(rounded.floor, 0.);
+        assert_eq!(rounded.legend.unwrap().high.as_str(), "≈$90.00");
+        assert_eq!(build(&card, &[5]).strength(0.), 0.);
+        assert!(build(&card, &[3]).legend.is_none());
     }
 
     #[test]
@@ -367,6 +674,133 @@ mod tests {
         assert_eq!(ranking.entries.len(), RANKS);
         assert_eq!(ranking.entries[0].0.key.row, 49);
         assert_eq!(ranking.entries[0].2, "4,900%");
+    }
+
+    #[test]
+    fn ranking_widths_normalize_before_subtracting_extreme_values() {
+        let canvas = sample(&[]);
+        let card = &canvas.spec.cards[1];
+        for magnitude in [f64::MAX, f64::MIN_POSITIVE, 0.] {
+            let data = db::result(&["category"], &[&[Some("A")], &[Some("B")]]);
+            let groups = categories(&data, &[0, 1], 0, 0, true).0;
+            let totals = [magnitude, -magnitude].map(|value| Measure {
+                value,
+                count: 1,
+                ..Default::default()
+            });
+            let rank = Ranking::new(groups, totals.into(), card, &mut String::new());
+            let expected = if magnitude == 0. { 0. } else { 0.5 };
+            assert_eq!(rank.zero, expected);
+            assert_eq!(rank.width(magnitude), expected);
+            assert_eq!(rank.width(-magnitude), expected);
+            assert!(rank.motion.is_none());
+        }
+    }
+
+    #[test]
+    fn only_an_unchanged_ranking_identity_order_baseline_and_sign_can_tween() {
+        let data = db::result(
+            &["group"],
+            &[
+                &[Some("A")],
+                &[None],
+                &[Some("A")],
+                &[Some("NULL")],
+                &[Some("C")],
+            ],
+        );
+        let canvas = sample(&[]);
+        let card = &canvas.spec.cards[1];
+        let ranking = |rows: &[usize], values: &[f64]| {
+            let groups = categories(&data, rows, 0, 0, false).0;
+            let totals = values
+                .iter()
+                .map(|&value| Measure {
+                    value,
+                    count: 1,
+                    ..Default::default()
+                })
+                .collect();
+            Ranking::new(groups, totals, card, &mut String::new())
+        };
+        let mut first = ranking(&[0, 1, 4], &[4., 2., -4.]);
+        first.animate(None, &data, Aggregate::Sum);
+        let key = first.motion.unwrap();
+        let old = View {
+            content: Content::Ranking(first),
+            caption: String::new(),
+        };
+        let key_for = |mut rank: Ranking, aggregate| {
+            rank.animate(Some(&old), &data, aggregate);
+            rank.motion.unwrap()
+        };
+        assert_eq!(
+            key_for(ranking(&[2, 1, 4], &[8., 2., -8.]), Aggregate::Sum),
+            key
+        );
+        assert_ne!(
+            key_for(ranking(&[2, 1, 4], &[8., 2., -8.]), Aggregate::None),
+            key
+        );
+        for rank in [
+            ranking(&[0, 3, 4], &[4., 2., -4.]),
+            ranking(&[0, 1, 4], &[2., 4., -4.]),
+            ranking(&[0, 4], &[4., -4.]),
+            ranking(&[0, 1, 4], &[8., 2., -4.]),
+            ranking(&[0, 1, 4], &[4., -2., -4.]),
+            ranking(&[0, 1, 4], &[4., 0., -4.]),
+        ] {
+            assert_ne!(key_for(rank, Aggregate::Sum), key);
+        }
+    }
+
+    #[gpui::test]
+    fn ranking_motion_retargets_and_respects_reduced_motion(cx: &mut gpui::TestAppContext) {
+        use std::{cell::Cell, rc::Rc};
+        struct Probe {
+            target: Rc<Cell<f32>>,
+            width: Rc<Cell<f32>>,
+        }
+        impl gpui::Render for Probe {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let fill = Fill {
+                    key: Some(42),
+                    card: 0,
+                    position: 0,
+                    width: self.target.get(),
+                    zero: 0.5,
+                    negative: true,
+                    tint: Theme::dark().danger,
+                };
+                self.width.set(fill.sample(window, cx));
+                gpui::Empty
+            }
+        }
+        cx.update(|cx| cx.set_reduce_motion(false));
+        let target = Rc::new(Cell::new(0.1));
+        let width = Rc::new(Cell::new(0.));
+        let probe = Probe {
+            target: target.clone(),
+            width: width.clone(),
+        };
+        let window = cx.open_window(gpui::size(px(300.), px(100.)), move |_, _| probe);
+        cx.run_until_parked();
+        let render = |cx: &mut gpui::TestAppContext, value| {
+            target.set(value);
+            window.update(cx, |_, window, _| window.refresh()).unwrap();
+            cx.run_until_parked();
+            width.get()
+        };
+        assert_eq!(render(cx, 0.5), 0.1);
+        cx.executor().advance_clock(DURATION / 2);
+        let mid = render(cx, 0.5);
+        assert!(mid > 0.1 && mid < 0.5);
+        assert_eq!(render(cx, 0.2), mid);
+        cx.executor().advance_clock(DURATION);
+        assert_eq!(render(cx, 0.2), 0.2);
+        cx.update(|cx| cx.set_reduce_motion(true));
+        assert_eq!(render(cx, 0.4), 0.4);
+        assert_eq!(render(cx, 0.9), 0.5);
     }
 
     #[test]

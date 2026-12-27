@@ -32,34 +32,82 @@ pub(super) struct Spec {
 
 impl Spec {
     pub(super) fn valid(self, columns: usize) -> bool {
-        self.x < columns && self.y.is_none_or(|i| i < columns)
+        self.x < columns && self.y.is_none_or(|i| i < columns && i != self.x)
     }
 
     fn suggest(result: &db::QueryResult) -> Self {
-        let numeric = |i| {
-            result
-                .rows
-                .iter()
-                .take(12)
-                .any(|r| number(r.get(i)).is_some())
-        };
-        let y = (1..result.columns.len())
-            .find(|&i| numeric(i))
-            .or_else(|| numeric(0).then_some(0));
+        let (x, mut y, _) = suggested_columns(result);
+        // Showing hundreds of individually numbered bars for a handful
+        // of repeated categories obscures the distribution.
+        let rows = &result.rows[..result.rows.len().min(LIMIT)];
+        if y.is_some() && rows.len() > 32 {
+            let keys = rows.iter().map(|row| row.get(x));
+            if keys.clone().flatten().all(|k| k.len() <= MAX_KEY_BYTES)
+                && keys.collect::<HashSet<_>>().len() <= 16
+            {
+                y = None;
+            }
+        }
         Self {
             kind: Kind::Bar,
-            x: usize::from(y == Some(0) && result.columns.len() > 1),
+            x,
             y,
         }
     }
 }
 
-pub(super) fn number(value: Option<&str>) -> Option<f64> {
+// The chart and starter board share dimensions and measures. Identifier
+// columns can label rows, but summing them seldom makes sense.
+pub(super) fn suggested_columns(result: &db::QueryResult) -> (usize, Option<usize>, Option<usize>) {
+    let numeric = |i| {
+        let mut values = result
+            .rows
+            .iter()
+            .take(32)
+            .filter_map(|r| r.get(i))
+            .peekable();
+        values.peek().is_some() && values.all(|v| number(Some(v)).is_some())
+    };
+    let identifier = |i: usize| {
+        result.columns[i]
+            .name
+            .rsplit('_')
+            .next()
+            .is_some_and(|s| s.eq_ignore_ascii_case("id"))
+    };
+    let columns = 0..result.columns.len();
+    let x = columns
+        .clone()
+        .find(|&i| !numeric(i))
+        .or_else(|| columns.clone().find(|&i| identifier(i)))
+        .unwrap_or(0);
+    let mut measures = columns.filter(|&i| i != x && !identifier(i) && numeric(i));
+    (x, measures.next(), measures.next())
+}
+
+pub(super) fn operand(value: Option<&str>) -> Option<f64> {
     let value = value?;
     if value.len() > 128 {
         return None;
     }
-    value.trim().parse::<f64>().ok().filter(|n| plottable(*n))
+    let text = value.trim();
+    let value = text.parse::<f64>().ok()?;
+    // An underflowed nonzero decimal isn't a measured zero.
+    if !value.is_finite()
+        || (value == 0.
+            && text
+                .split(['e', 'E'])
+                .next()?
+                .bytes()
+                .any(|b| matches!(b, b'1'..=b'9')))
+    {
+        return None;
+    }
+    Some(value)
+}
+
+pub(super) fn number(value: Option<&str>) -> Option<f64> {
+    operand(value).filter(|n| plottable(*n))
 }
 
 // The plotting library maps a domain to f32 pixels. Leave enough range
@@ -278,12 +326,8 @@ impl Snapshot {
             points.push((label, value));
             used += 1;
         }
-        let name = |i: usize| short(&result.columns[i].name);
-        let title = format!(
-            "{} by {}",
-            spec.y.map(name).unwrap_or_else(|| "Row count".into()),
-            name(spec.x)
-        );
+        let [x, y] = axis_names(result, spec);
+        let title = format!("{y} by {x}");
         let total = result.rows.len();
         let mut coverage = row_readout(used, total.min(LIMIT));
         if total > LIMIT {
@@ -407,6 +451,19 @@ impl Snapshot {
     }
 }
 
+fn axis_names(result: &db::QueryResult, spec: Spec) -> [String; 2] {
+    let name = |i: usize| short(&result.columns[i].name);
+    let mut x = name(spec.x);
+    let mut y = spec.y.map(name).unwrap_or_else(|| "Row count".into());
+    if x == y {
+        x = format!("{} · {x}", spec.x + 1);
+        if let Some(i) = spec.y {
+            y = format!("{} · {y}", i + 1);
+        }
+    }
+    [x, y]
+}
+
 impl Workspace {
     pub(super) fn choose_chart(
         &mut self,
@@ -471,27 +528,34 @@ pub(crate) fn render_chart(
         .gap(px(layout::SPACE_SM))
         .flex_wrap()
         .child(kinds);
-    for (axis, selected) in [("X", Some(spec.x)), ("Y", spec.y)] {
-        let header = selected
-            .map(|i| short(&result.columns[i].name))
-            .unwrap_or_else(|| "Row count".into());
+    let [x, y] = axis_names(result, spec);
+    for (axis, header) in [("X", x), ("Y", y)] {
         let workspace = cx.weak_entity();
         let source = grid.shared_result();
         controls = controls.child(
             choice_button(axis, format!("{axis}  ·  {header}  ▾"), false, t, cx).dropdown_menu(
                 move |mut menu, _, _| {
+                    menu = menu.scrollable(true);
                     let item = |label: String, choice: Spec| {
                         let workspace = workspace.clone();
-                        PopupMenuItem::new(label).on_click(move |_, _, cx| {
-                            _ = workspace.update(cx, |w, cx| w.choose_chart(revision, choice, cx));
-                        })
+                        PopupMenuItem::new(label)
+                            .checked(choice == spec)
+                            .disabled(!choice.valid(source.columns.len()))
+                            .on_click(move |_, _, cx| {
+                                _ = workspace
+                                    .update(cx, |w, cx| w.choose_chart(revision, choice, cx));
+                            })
                     };
                     if axis == "Y" {
                         menu = menu.item(item("Row count".into(), Spec { y: None, ..spec }));
                     }
                     for (i, col) in source.columns.iter().enumerate() {
                         let choice = if axis == "X" {
-                            Spec { x: i, ..spec }
+                            Spec {
+                                x: i,
+                                y: spec.y.filter(|&y| y != i),
+                                ..spec
+                            }
                         } else {
                             Spec { y: Some(i), ..spec }
                         };
@@ -777,12 +841,9 @@ impl Workspace {
         }
         Some(
             div()
-                .w(px(400.))
-                .h_full()
+                .size_full()
                 .flex()
                 .flex_col()
-                .border_l_1()
-                .border_color(t.border)
                 .p(px(layout::SPACE_MD))
                 .gap(px(layout::SPACE_SM))
                 .child(
@@ -888,6 +949,57 @@ mod tests {
     }
 
     #[test]
+    fn chart_defaults_count_repeated_categories_instead_of_plotting_identifiers() {
+        let columns = ["id", "account_ID", "kind", "amount", "occurred_at"];
+        let click = &[
+            Some("1"),
+            Some("4"),
+            Some("click"),
+            Some("1.20"),
+            Some("2026-01-01"),
+        ][..];
+        let view = &[
+            Some("2"),
+            Some("3"),
+            Some("view"),
+            Some("2.30"),
+            Some("2026-01-02"),
+        ][..];
+        let result = db::result(&columns, &[click, view]);
+        assert_eq!(suggested_columns(&result), (2, Some(3), None));
+        let chart = Spec::suggest(&result);
+        assert_eq!(chart.y, Some(3));
+        let result = db::result(&columns, &[click, view].repeat(128));
+        let counts = Snapshot::project(&result, Spec::suggest(&result));
+        assert_eq!(counts.title, "Row count by kind");
+        assert_eq!(
+            counts.points,
+            [("click".into(), 128.), ("view".into(), 128.)]
+        );
+        assert_eq!(Snapshot::project(&result, chart).points.len(), LIMIT);
+    }
+
+    #[test]
+    fn axes_cannot_name_the_same_column_and_identical_headers_keep_their_ordinals() {
+        let single = db::result(&["amount"], &[&[Some("2")]]);
+        let spec = Spec::suggest(&single);
+        assert_eq!(spec.y, None);
+        assert!(spec.valid(1));
+        assert!(
+            !Spec {
+                y: Some(spec.x),
+                ..spec
+            }
+            .valid(1)
+        );
+        let result = db::result(&["amount", "amount"], &[&[Some("1"), Some("2")]]);
+        assert_eq!(
+            axis_names(&result, Spec::suggest(&result)),
+            ["1 · amount", "2 · amount"]
+        );
+    }
+
+    #[test]
     fn chart_ticks_use_round_steps_and_keep_precise_tooltips() {
         for (kind, max, step, expected) in [
             (Kind::Line, 583., 150., "150"),
@@ -963,7 +1075,7 @@ mod tests {
         let mut result = db::result(&["region", "orders"], &vec![row.as_slice(); LIMIT + 1]);
         result.capped_from = Some(10000);
         let card = Snapshot::project(&result, Spec::suggest(&result));
-        assert_eq!(card.points.len(), LIMIT);
+        assert_eq!(card.points, [("APAC".into(), LIMIT as f64)]);
         assert!(card.coverage.contains("first 256 of 257 fetched"));
         assert!(card.coverage.contains("partial result"));
     }

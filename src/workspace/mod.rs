@@ -412,8 +412,7 @@ pub(crate) struct Workspace {
     /// What the settings search finds, worked out as it is typed into rather
     /// than every frame. `None` while it is empty.
     pub(crate) settings_matches: Option<Vec<SettingMatch>>,
-    /// The panel's own focus, so zoom can tell the panel being read from the
-    /// pane beside it.
+    /// Shortcut capture is active only while focus stays inside Settings.
     pub(crate) settings_focus: FocusHandle,
     pub(crate) settings_search_needs_focus: bool,
     /// Whether the palette was opened from inside the settings panel -- a
@@ -431,6 +430,7 @@ pub(crate) struct Workspace {
     pub(crate) editor_zoom: u32,
     pub(crate) grid_zoom: u32,
     pub(crate) shell_split: Entity<ResizableState>,
+    right_split: Entity<ResizableState>,
     pub(crate) split: Option<crate::session::TabSplit>,
     pub(crate) active_pane: usize,
     pub(crate) next_pane: usize,
@@ -785,6 +785,7 @@ impl Workspace {
             editor_zoom: 100,
             grid_zoom: 100,
             shell_split: cx.new(|_| ResizableState::default()),
+            right_split: cx.new(|_| ResizableState::default()),
             split: None,
             active_pane: 0,
             next_pane: 1,
@@ -1521,12 +1522,7 @@ impl Workspace {
     /// one holds focus, a cell being edited included, and the chrome
     /// everywhere else.
     fn zoom_target(&self, window: &Window, cx: &App) -> FontSlot {
-        // The palette floats over the panes, and what is being read then is
-        // it, whichever pane kept focus underneath. The settings panel sits
-        // beside them, and counts only while it holds the keyboard.
-        if self.palette.is_some()
-            || (self.settings_open && self.settings_focus.contains_focused(window, cx))
-        {
+        if self.palette.is_some() || self.settings_open {
             return FontSlot::Chrome;
         }
         let Some(session) = self.profile().map(|profile| &profile.session) else {
@@ -2018,35 +2014,6 @@ impl Workspace {
         });
     }
 
-    /// The surface under the titlebar, with the settings panel docked beside
-    /// it while open. Beside rather than over: the surface narrows, so a
-    /// setting is changed with what it changes still in view. The sidebar
-    /// keeps its width through that: its panel is `flex_none`, so the content
-    /// beside it is what gives way, and `settle_sidebar` puts it back at
-    /// `sidebar_width` if a squeeze ever moved it, and on a window too narrow
-    /// for both what does not fit is cut off rather than drawn under the
-    /// panel's frost.
-    fn beside_settings(&self, surface: AnyElement, cx: &mut Context<Self>) -> AnyElement {
-        div()
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .overflow_hidden()
-                    .child(surface),
-            )
-            .when(!self.settings_open, |pane| {
-                pane.children(self.render_dashboard(cx))
-                    .children(self.render_chat(cx))
-            })
-            .children(self.settings_open.then(|| render_settings_panel(self, cx)))
-            .into_any_element()
-    }
-
     /// The agent mark for a titlebar, or nothing while AI Features is off or no
     /// bridge runs. Hover shows a compact status preview; click toggles the
     /// full MCP popover.
@@ -2146,14 +2113,7 @@ impl Render for Workspace {
             } else {
                 gpui::px(0.)
             },
-            // Settings sits beside the content, so the content's right edge is
-            // internal while it is open; the window corner belongs to the
-            // surface behind the panel.
-            bottom_right: if self.settings_open {
-                gpui::px(0.)
-            } else {
-                window_radii.bottom_right
-            },
+            bottom_right: window_radii.bottom_right,
         };
         let imports_rows = self.importable_object(cx).is_some();
         if imports_rows != self.menu_imports_rows {
@@ -2536,13 +2496,20 @@ impl Render for Workspace {
                 ))
                 .children(self.render_cleanup_notice(t, cx))
                 .children(self.render_queries_notice(t, cx))
-                .child(self.beside_settings(self.render_welcome(window, cx).into_any_element(), cx))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_hidden()
+                        .child(self.render_welcome(window, cx)),
+                )
                 .children(self.dialog_layer(
                     [
                         // Home lists the connections, so an agent's call on a
                         // visible one and the visibility dialog its row opens
                         // both arrive here as well as in front of a profile.
                         ("agent-approval", self.render_agent_approval(cx)),
+                        ("settings", render_settings_panel(self, window, cx)),
                         ("agent-audit", self.render_agent_audit(cx)),
                         // App-wide options, set with no connection open too;
                         // stacked as in front of a profile.
@@ -3004,14 +2971,16 @@ impl Render for Workspace {
                         .children(transaction)
                         .children(view_sorting)
                         .children(hidden_columns)
+                        .children(count_control)
                         .children(left_stats.map(|stats| {
                             div()
-                                .flex_shrink_0()
+                                .min_w_0()
+                                .overflow_hidden()
                                 .whitespace_nowrap()
+                                .text_ellipsis()
                                 .text_color(t.text_faint)
                                 .child(stats)
-                        }))
-                        .children(count_control),
+                        })),
                 )
                 // Between two sides that share the free space equally, so
                 // it sits at the middle of the bar whatever either holds.
@@ -3034,11 +3003,19 @@ impl Render for Workspace {
                         .gap(px(layout::SPACE_SM))
                         .children(query_status.map(|query_status| {
                             div()
-                                .debug_selector(|| "query-readout".into())
+                                .id("query-stats")
+                                .debug_selector(|| "query-stats".into())
                                 .min_w_0()
                                 .overflow_hidden()
                                 .whitespace_nowrap()
                                 .text_ellipsis()
+                                .tooltip({
+                                    let full = query_status.clone();
+                                    move |window, cx| {
+                                        gpui_component::tooltip::Tooltip::new(full.clone())
+                                            .build(window, cx)
+                                    }
+                                })
                                 .text_color(match stale_buffer {
                                     true => t.text_muted,
                                     false => t.text_faint,
@@ -3088,17 +3065,6 @@ impl Render for Workspace {
                                 offered: export_offered,
                                 shown: export_shown_as,
                             };
-                            // Keep the row count visible beside a chart or agent panel.
-                            // The adjacent Export button already names the action.
-                            let label = export_label(export_shown_as, &self.settings.csv_export);
-                            let compact = !self.settings_open
-                                && (self.dashboard.is_some()
-                                    || (self.chat_open && self.settings.ai_features));
-                            let format_label = if compact {
-                                label
-                            } else {
-                                format!("Export as: {label}")
-                            };
                             div()
                                 .flex()
                                 .items_center()
@@ -3106,11 +3072,12 @@ impl Render for Workspace {
                                 .child(
                                     button(
                                         "export-format",
-                                        format_label,
+                                        export_label(export_shown_as, &self.settings.csv_export),
                                         Tone::Quiet,
                                         Control::Compact,
                                         t,
                                     )
+                                    .tooltip("Export format")
                                     .debug_selector(|| "export-format".into())
                                     .child(
                                         icon(icon::CHEVRON_DOWN)
@@ -3367,7 +3334,32 @@ impl Render for Workspace {
                 .into_any_element()
         };
 
-        let tab_actions = profile.session.import_rows.is_none() && self.board.is_none();
+        // Snapshot cards and chat share the same edge. Keep the split's state
+        // while hidden so a user's drag survives switching or reopening either.
+        let right = self.render_chat(cx).or_else(|| self.render_dashboard(cx));
+        let main_pane = if let Some(panel) = right {
+            let min = px(layout::AGENT_PANEL_MIN_WIDTH);
+            let max = (window.viewport_size().width / 2.).max(min);
+            h_resizable("workspace-right-split")
+                .with_state(&self.right_split)
+                .child(
+                    resizable_panel()
+                        .size_range(max..gpui::Pixels::MAX)
+                        .child(div().size_full().overflow_hidden().child(main_pane)),
+                )
+                .child(
+                    resizable_panel()
+                        .size(px(layout::AGENT_PANEL_WIDTH))
+                        .fixed()
+                        .size_range(min..max)
+                        .child(panel),
+                )
+                .into_any_element()
+        } else {
+            main_pane
+        };
+        let tab_exposed =
+            profile.session.import_rows.is_none() && !self.settings_open && self.board.is_none();
         div()
             .id("workspace")
             .key_context("Workspace")
@@ -3392,14 +3384,26 @@ impl Render for Workspace {
             )
             .on_action(cx.listener(Self::show_editor))
             .on_action(cx.listener(Self::select_theme))
-            .on_action(cx.listener(Self::select_database))
-            .on_action(cx.listener(Self::new_query))
-            .on_action(cx.listener(Self::next_profile))
-            .on_action(cx.listener(Self::previous_profile))
-            .on_action(cx.listener(Self::next_tab))
-            .on_action(cx.listener(Self::previous_tab))
-            .on_action(cx.listener(Self::move_tab_left))
-            .on_action(cx.listener(Self::move_tab_right))
+            .when(!self.settings_open && self.board.is_none(), |root| {
+                root.on_action(cx.listener(Self::select_database))
+                    .on_action(cx.listener(Self::new_query))
+                    .on_action(cx.listener(Self::next_profile))
+                    .on_action(cx.listener(Self::previous_profile))
+                    .on_action(cx.listener(Self::next_tab))
+                    .on_action(cx.listener(Self::previous_tab))
+                    .on_action(cx.listener(Self::move_tab_left))
+                    .on_action(cx.listener(Self::move_tab_right))
+                    .on_action(cx.listener(Self::cycle_mode))
+                    .on_action(cx.listener(Self::toggle_auto_commit))
+                    .on_action(cx.listener(Self::commit_transaction))
+                    .on_action(cx.listener(Self::rollback_transaction))
+                    .on_action(cx.listener(Self::switch_connection))
+                    .on_action(cx.listener(Self::disconnect))
+                    .on_action(cx.listener(Self::toggle_sidebar))
+            })
+            .when(tab_exposed && self.settings.ai_features, |root| {
+                root.on_action(cx.listener(Self::toggle_chat))
+            })
             .on_action(cx.listener(Self::open_connection_form))
             .on_action(cx.listener(Self::new_project))
             .on_action(cx.listener(Self::import_from))
@@ -3409,14 +3413,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::fuzzy_open))
             .on_action(cx.listener(Self::command_palette))
             .on_action(cx.listener(Self::search_everything))
-            .on_action(cx.listener(Self::cycle_mode))
-            .on_action(cx.listener(Self::toggle_auto_commit))
             .on_action(cx.listener(Self::quit))
-            .on_action(cx.listener(Self::commit_transaction))
-            .on_action(cx.listener(Self::rollback_transaction))
-            .on_action(cx.listener(Self::switch_connection))
-            .on_action(cx.listener(Self::disconnect))
-            .on_action(cx.listener(Self::toggle_sidebar))
             .on_action(cx.listener(Self::disconnect_agents_action))
             .on_action(cx.listener(Self::show_agent_activity_action))
             .on_action(cx.listener(Self::focus_sidebar))
@@ -3428,9 +3425,14 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::check_now))
             .on_action(cx.listener(Self::show_about))
             .on_action(cx.listener(Self::open_sql_files_action))
-            // Neither the import dialog nor a dashboard should let a shortcut
-            // run or change the query underneath it.
-            .when(tab_actions, |root| {
+            // Settings uses this same action for the default row limit.
+            .when(
+                profile.session.import_rows.is_none() && self.board.is_none(),
+                |root| root.on_action(cx.listener(Self::custom_row_limit)),
+            )
+            // An unscoped shortcut still reaches the workspace under a modal.
+            // Disable actions on the covered tab and grey their menu items.
+            .when(tab_exposed, |root| {
                 root.on_action(cx.listener(Self::run_query))
                     .on_action(cx.listener(Self::explain_query))
                     .on_action(cx.listener(Self::format_query))
@@ -3450,7 +3452,6 @@ impl Render for Workspace {
                     .on_action(cx.listener(Self::query_menu))
                     .on_action(cx.listener(Self::set_query_limit))
                     .on_action(cx.listener(Self::pick_edit_mode))
-                    .on_action(cx.listener(Self::custom_row_limit))
                     .on_action(cx.listener(Self::refresh_active_relation))
                     .on_action(cx.listener(Self::next_page))
                     .on_action(cx.listener(Self::previous_page))
@@ -3573,7 +3574,7 @@ impl Render for Workspace {
                             let label = if pending {
                                 "Review agent permission request"
                             } else {
-                                "Agent conversation"
+                                "Toggle Agent Panel"
                             };
                             icon_button(
                                 "agent-chat",
@@ -3591,8 +3592,10 @@ impl Render for Workspace {
                                 .into()
                             })
                             .accessibility_label(label)
-                            .tooltip(label)
-                            .on_click(cx.listener(|w, _, window, cx| w.toggle_chat(window, cx)))
+                            .tooltip_with_action(label, &ToggleAgentPanel, None)
+                            .on_click(cx.listener(|w, _, window, cx| {
+                                w.toggle_chat(&ToggleAgentPanel, window, cx)
+                            }))
                             .into_any_element()
                         }))
                         .chain(self.render_agent_mark(cx))
@@ -3659,7 +3662,7 @@ impl Render for Workspace {
                     .min_h_0()
                     .flex()
                     .flex_col()
-                    .child(self.beside_settings(main_pane, cx))
+                    .child(div().flex_1().min_h_0().overflow_hidden().child(main_pane))
                     .children(self.dialog_layer(
                         [
                             ("board", self.render_boards(cx)),
@@ -3667,6 +3670,7 @@ impl Render for Workspace {
                             // agent's unsolicited approval never covers one the user is
                             // already answering, and `escape` reaches it last.
                             ("agent-approval", self.render_agent_approval(cx)),
+                            ("settings", render_settings_panel(self, window, cx)),
                             ("agent-audit", self.render_agent_audit(cx)),
                             ("show-ddl", self.render_show_ddl(cx)),
                             ("filter-picker", self.render_filter_picker(window, cx)),

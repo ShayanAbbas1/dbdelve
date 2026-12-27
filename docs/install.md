@@ -344,37 +344,84 @@ runs SQL because a script or an agent supplied a visualization.
 
 ## Agent conversations
 
-Enable **Settings → AI Features** and open **Agent conversation** in the titlebar.
-Install your preferred CLI or adapter and sign in through the agent first.
-The executable must be on the app's PATH. Pick it from the **Agent** menu.
+Enable **Settings → AI Features**. Open or hide the agent panel from the
+titlebar or with **Cmd+I** on macOS and **Ctrl+I** elsewhere. To change
+the shortcut, look for **Toggle Agent Panel** in Settings. Drag the left
+edge of the panel to resize it. Choose an agent at the top of the panel.
+
+### Connect Codex or Claude Code
+
+These agents use a connector for the Agent Client Protocol (ACP). If
+DBDelve already finds your connector, you can start a chat right away.
+Otherwise, you can install it from the panel.
+
+1. Make sure you have [Node.js LTS](https://nodejs.org/) (22 or newer)
+   with npm. If you just installed Node.js, reopen DBDelve.
+2. Review the npm package and version shown for your agent. Choose
+   **Install for DBDelve** to download that package and its dependencies
+   from your configured npm registry. DBDelve disables npm install scripts.
+   It keeps the connector in a versioned folder under `connectors` in
+   DBDelve’s data directory. No global install or change to your `PATH`
+   is needed.
+3. Already signed in to your CLI? Send a message. Otherwise, open **Agent
+   setup and privacy**, choose **Copy sign-in command** and run it in a
+   terminal (PowerShell on Windows). Follow the prompts for your account.
+   For Codex, choose **Sign in with ChatGPT** to use your subscription.
+
+Opening the panel and choosing **Check again** only look for installed
+commands. Installation never sends a draft or signs you in. DBDelve runs
+a managed connector directly with Node.js on your first message. Future
+chats can reuse it without npm. If a new version is required, the panel
+offers installation again. To remove a managed connector, quit DBDelve
+and delete its versioned folder under `connectors`.
+
+### Provider commands
+
+DBDelve prefers existing commands in absolute directories on its `PATH`.
+It also checks common desktop install locations, including Homebrew on
+macOS and `~/.local/bin`, Volta and nvm on macOS and Linux. On Windows,
+it can launch a native `.exe` or run the two npm connectors directly with
+`node.exe`. It never runs a `.cmd` file. The commands below are for
+separately installed providers. If DBDelve manages your connector, use
+the copy buttons in **Agent setup and privacy** instead.
 
 | Agent | Installation or ACP reference | Command DBDelve runs | Sign in from a terminal |
 | --- | --- | --- | --- |
-| Codex | [@agentclientprotocol/codex-acp](https://www.npmjs.com/package/@agentclientprotocol/codex-acp) | `codex-acp` | `codex login` |
-| Claude Code | [@agentclientprotocol/claude-agent-acp](https://www.npmjs.com/package/@agentclientprotocol/claude-agent-acp) | `claude-agent-acp` | `claude auth login` |
+| Codex | [@agentclientprotocol/codex-acp](https://www.npmjs.com/package/@agentclientprotocol/codex-acp) | `codex-acp` | `codex-acp cli login` |
+| Claude Code | [@agentclientprotocol/claude-agent-acp](https://www.npmjs.com/package/@agentclientprotocol/claude-agent-acp) | `claude-agent-acp` | `claude-agent-acp --cli auth login` |
 | OpenCode | [OpenCode CLI](https://opencode.ai/docs/acp/) | `opencode acp` | `opencode auth login` |
 | Antigravity | [Google Antigravity CLI](https://github.com/google-antigravity/antigravity-cli) | `agy acp --process-per-session` | `agy acp --login` |
 | Cursor | [Cursor CLI](https://cursor.com/docs/cli/acp) | `cursor-agent acp` | `cursor-agent login` |
 
-Codex and Claude Code use separate ACP adapters. The sign-in commands use
-their respective CLIs. OpenCode, Antigravity and Cursor include ACP in their
-CLIs. DBDelve launches the selected command directly. It never installs an
-adapter, runs a login command or switches agents automatically.
+OpenCode, Antigravity and Cursor include ACP in their CLIs. Use the
+installation guide for the agent you selected, then choose **Check again**.
+DBDelve never runs a login command or switches agents automatically.
+
+### Start a conversation
 
 The adapter starts on your first message and keeps the conversation across
 turns. Your harness controls sign-in, model availability, usage limits and
 billing. Check which credentials and tools it uses before sending data.
 Prompts, attachments and tool results can reach its provider.
 
-- **Insert example prompt** puts a suggestion into an empty composer.
-  Edit it before sending. The example changes when you attach a result or
-  enable MCP.
-- **DBDelve MCP** requests this window’s database tools for a new conversation
-  on macOS or Linux. Support for session-provided MCP servers varies by agent.
-  First enable the MCP server, choose visible connections and review tool
-  permissions as described below. Skip external registration when using the
-  panel. The harness can also have tools or servers configured independently.
-- **Attach columns** shares column names and types for one message on a
+- Open **Agent setup and privacy** with the info icon to review the
+  selected agent’s launch command and copy it.
+- Choose a starter to draft a dashboard, data exploration or SQL question.
+  Suggestions adapt to available tools and attached columns. They only fill
+  an empty draft. Edit it, then press **Enter** to send or **Shift+Enter**
+  for a new line.
+- Database tools start off. Before sending your first message, select
+  **Use shared connections** (the database icon) to grant this conversation
+  access to **all shared connections** under your existing permissions,
+  including automatic reads or writes if allowed. Starting a chat never
+  enables the server or shares a connection. A harness can still have its
+  own tools and servers.
+- To set up database tools on macOS or Linux, follow steps 1–3 under
+  [Connecting an agent](#connecting-an-agent). Skip external registration.
+  Support for session-provided MCP servers varies by agent. Starting the
+  server does not add tools to an existing conversation. Choose **New chat**
+  and switch on the database icon if needed.
+- The table icon (**Attach columns**) shares column names and types for one message on a
   visible connection when schema access is allowed. The agent can retain
   these names and types in its conversation context. Try “Plot revenue by
   month as a line chart.” Keep the attached result selected until the reply
@@ -389,18 +436,19 @@ Prompts, attachments and tool results can reach its provider.
   Use **Show earlier messages** and **Show newer messages** to page through
   longer chats.
   **Stop agent** ends the session. **New chat** clears the panel history and lets
-  you switch agents. After switching, check your MCP and attachment choices
-  before sending.
+  you switch agents. Each chat with database tools gets a fresh session ID.
+  Switching agents keeps your unsent draft. A new chat, switching agents or
+  restoring a question clears attached columns and turns database tools off.
 
 ### If a conversation stops
 
-- **Adapter missing or blocked.** Check the executable name, permissions
-  and the PATH inherited by DBDelve. A desktop launcher can have a different
-  PATH from your terminal. Shell aliases and Windows installations that
-  provide only a `.cmd` wrapper may need a native executable on PATH.
+- **Adapter missing or blocked.** Check that the [provider command](#provider-commands)
+  names a file you can run. Shell aliases only work in your shell. For
+  [Codex or Claude Code](#connect-codex-or-claude-code), follow the
+  connector checks above.
 - **Sign-in or session setup failed.** Check the agent’s account from the
-  terminal. If you enabled **DBDelve MCP**, try a new chat with it off to
-  isolate MCP configuration issues.
+  terminal. Try a new chat with the database icon off to isolate MCP
+  configuration issues.
 - **No response.** Startup has a one-minute limit. During a turn, DBDelve
   allows five minutes to send each message or receive the next complete ACP
   message. Time spent reviewing a permission does not count. Each complete
@@ -408,7 +456,7 @@ Prompts, attachments and tool results can reach its provider.
   text and 128 tool calls.
 - **Restore question** starts a new conversation with your last question
   in the composer. Clear any existing draft first. Review the question,
-  reattach columns or enable MCP if needed, then send it yourself.
+  check the database icon and reattach columns if needed, then send it yourself.
 
 ## Connecting an agent
 

@@ -144,8 +144,10 @@ InterSystems IRIS, Microsoft Access and more. See
   Choose **New board** for linked filters, KPIs, drill-down and manual
   refresh. [Define a dashboard in JSON or Luau](docs/visualizations.md).
 
-- **Ask your own agent to build a dashboard.** Choose Codex, Claude Code,
-  OpenCode, Antigravity or Cursor in the [agent panel](docs/install.md#agent-conversations).
+- **Ask your own agent to build a dashboard.** With AI Features enabled,
+  press **Cmd+I** on macOS or **Ctrl+I** elsewhere to open the
+  [agent panel](docs/install.md#agent-conversations). Drag its left edge to
+  resize it. Choose Codex, Claude Code, OpenCode, Antigravity or Cursor.
   Attach a result’s column names and types, describe the charts you want and
   review the proposed layout. DBDelve draws it locally from the fetched rows.
   Your installed agent handles sign-in, model choice and billing.
@@ -264,7 +266,7 @@ hold hostnames, database names and anything a database driver logs.
 Copyright (C) 2026 Shayan Abbas and contributors, licensed under the
 [GPL-3.0](LICENSE). Code contributed before the switch was released under the
 [MIT License](licenses/MIT-dbdelve.txt), and that notice still applies to it.
-Third-party font and theme licenses are in [NOTICES.md](NOTICES.md).
+Third-party font, theme and icon licenses are in [NOTICES.md](NOTICES.md).
 
 ## Sponsors
 

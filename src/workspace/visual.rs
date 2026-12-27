@@ -13,6 +13,7 @@ use std::{
 };
 
 pub(super) const MAX_SOURCE: usize = 16 * 1024;
+pub(super) const MAX_DATASETS: usize = 3;
 const MAX_CARDS: usize = 12;
 const MAX_TITLE: usize = 100;
 
@@ -32,6 +33,10 @@ pub(super) struct Board {
     pub title: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub filter: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub range: Option<usize>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub animate: bool,
     pub cards: Vec<Card>,
 }
 
@@ -40,16 +45,22 @@ pub(super) struct Board {
 pub(super) struct Card {
     pub title: String,
     pub kind: Kind,
+    #[serde(default, skip_serializing_if = "is_primary")]
+    pub dataset: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub x: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub y: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub denominator: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub group: Option<usize>,
     #[serde(default, skip_serializing_if = "Format::is_default")]
     pub format: Format,
     #[serde(default)]
     pub aggregate: Aggregate,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub relative: bool,
     #[serde(default)]
     pub wide: bool,
 }
@@ -74,6 +85,7 @@ pub(super) enum Aggregate {
     Count,
     Min,
     Max,
+    Ratio,
     #[default]
     None,
 }
@@ -146,6 +158,10 @@ impl Format {
     }
 }
 
+fn is_primary(dataset: &usize) -> bool {
+    *dataset == 0
+}
+
 fn title_ok(title: &str) -> bool {
     !title.is_empty()
         && title.trim() == title
@@ -158,19 +174,31 @@ impl Card {
         if !title_ok(&self.title) {
             return Err("Use a single-line title of 1–100 characters.");
         }
-        if [self.x, self.y, self.group]
+        if [self.x, self.y, self.group, self.denominator]
             .into_iter()
             .flatten()
             .any(|i| i >= columns)
         {
             return Err("Column index outside this result. The first column is 0.");
         }
+        let measure = matches!(self.kind, Kind::Kpi | Kind::Ranking | Kind::Heatmap);
+        if self.aggregate == Aggregate::Ratio {
+            if !measure {
+                return Err("Use a ratio on a KPI, ranking or heatmap.");
+            }
+            if self.y.is_none() || self.denominator.is_none() {
+                return Err("A ratio needs y and denominator columns.");
+            }
+        } else if self.denominator.is_some() {
+            return Err("Only a ratio uses a denominator column.");
+        }
         if self.kind != Kind::Heatmap && self.group.is_some() {
             return Err("Only a heatmap uses a group column.");
         }
-        if !matches!(self.kind, Kind::Kpi | Kind::Ranking | Kind::Heatmap)
-            && self.format != Format::Number
-        {
+        if self.kind != Kind::Heatmap && self.relative {
+            return Err("Only a heatmap supports relative shading.");
+        }
+        if !measure && self.format != Format::Number {
             return Err("Use a number format on a KPI, ranking or heatmap.");
         }
         match self.kind {
@@ -207,6 +235,13 @@ impl Card {
 }
 
 pub(super) fn parse(source: &str, columns: usize) -> Result<Board, String> {
+    parse_multi(source, &[columns])
+}
+
+pub(super) fn parse_multi(source: &str, widths: &[usize]) -> Result<Board, String> {
+    if !(1..=MAX_DATASETS).contains(&widths.len()) {
+        return Err(format!("A dashboard needs 1–{MAX_DATASETS} datasets."));
+    }
     if source.len() > MAX_SOURCE {
         return Err("Use a dashboard source of at most 16 KiB.".into());
     }
@@ -237,12 +272,23 @@ pub(super) fn parse(source: &str, columns: usize) -> Result<Board, String> {
     if !(1..=MAX_CARDS).contains(&board.cards.len()) {
         return Err(format!("Include 1–{MAX_CARDS} cards."));
     }
+    let columns = widths[0];
     if board.filter.is_some_and(|i| i >= columns) {
         return Err("Choose a filter column in this result.".into());
     }
+    if board.range.is_some_and(|i| i >= columns) {
+        return Err("Choose a range column in this result.".into());
+    }
     for (index, card) in board.cards.iter().enumerate() {
-        card.validate(columns)
-            .map_err(|e| format!("Card {} · {e}", index + 1))?;
+        let Some(&width) = widths.get(card.dataset) else {
+            return Err(format!(
+                "Card {} · Choose a dataset from 0 to {}.",
+                index + 1,
+                widths.len() - 1
+            ));
+        };
+        card.validate(width)
+            .map_err(|e| format!("Card {} · Dataset {} · {e}", index + 1, card.dataset))?;
     }
     Ok(board)
 }
@@ -301,13 +347,16 @@ fn run_luau(source: &str) -> mlua::Result<Json> {
 // Traverse only the three expected levels. A generic recursive conversion
 // would expand aliases or loop on a cyclic table before checking its shape.
 fn object(table: Table, board: bool) -> mlua::Result<Json> {
+    // Bound extraction before serde checks the field names. Card constructors
+    // also add kind, so a fully specified ratio heatmap has eleven fields.
+    let max_fields = if board { 5 } else { 11 };
     let mut map = Map::new();
     for pair in table.pairs::<Value, Value>() {
         let (key, value) = pair?;
         let Value::String(name) = key else {
             return Err(Error::runtime("Expected a named field."));
         };
-        if name.as_bytes().len() > 32 || map.len() >= 8 {
+        if name.as_bytes().len() > 32 || map.len() >= max_fields {
             return Err(Error::runtime("Unexpected field."));
         }
         let key = name.to_str()?.to_string();
@@ -350,18 +399,183 @@ mod tests {
     #[test]
     fn documented_json_and_luau_examples_render_the_same_layout() {
         let guide = include_str!("../../docs/visualizations.md");
-        let example = |fence: &str| {
-            guide
-                .split_once(fence)
-                .unwrap()
-                .1
-                .split_once("```")
-                .unwrap()
-                .0
+        let example = |fence: &str, index| {
+            let block = guide.split(fence).nth(index).unwrap();
+            parse(block.split_once("```").unwrap().0, 4).unwrap()
         };
-        let json = parse(example("```json"), 3).unwrap();
-        let luau = parse(example("```lua"), 3).unwrap();
+        let json = example("```json", 1);
+        let luau = example("```lua", 1);
+        let rates = example("```json", 2);
+        assert_eq!(rates.cards.len(), 3);
+        assert!(
+            rates
+                .cards
+                .iter()
+                .all(|card| card.aggregate == Aggregate::Ratio)
+        );
         assert_eq!(json, luau);
+        assert_eq!(json.range, Some(0));
+        assert!(json.animate);
+        assert!(
+            json.cards
+                .iter()
+                .any(|card| card.aggregate == Aggregate::Ratio && card.denominator == Some(3))
+        );
+    }
+
+    #[test]
+    fn animation_is_an_opt_in_boolean_in_both_languages() {
+        let default = parse(LUA_EXAMPLE, 1).unwrap();
+        assert!(!default.animate);
+        assert!(!serde_json::to_string(&default).unwrap().contains("animate"));
+        let lua = LUA_EXAMPLE.replace("filter = 0", "filter = 0, animate = true");
+        let enabled = parse(&lua, 1).unwrap();
+        assert!(enabled.animate);
+        let json = serde_json::to_string(&enabled).unwrap();
+        assert_eq!(parse(&json, 1).unwrap(), enabled);
+        assert!(parse(&lua.replace("animate = true", "animate = 1"), 1).is_err());
+        assert!(parse(&json.replace("true", r#""yes""#), 1).is_err());
+    }
+
+    #[test]
+    fn cards_use_only_columns_in_their_own_dataset() {
+        let source = r#"return dashboard { title="Sales", filter=0, range=0, cards={
+            data_table {title="Regions"},
+            ranking {title="Sales", dataset=1, x=1, y=0, aggregate="sum"},
+            kpi {title="Rate", dataset=2, y=1, denominator=2, aggregate="ratio"}
+        }}"#;
+        let widths = [1, 2, 3];
+        let board = parse_multi(source, &widths).unwrap();
+        assert_eq!(board.cards[0].dataset, 0);
+        let json = serde_json::to_string(&board).unwrap();
+        assert!(!json.contains(r#""dataset":0"#));
+        assert_eq!(parse_multi(&json, &widths).unwrap(), board);
+        assert!(parse(&json, 3).is_err());
+        for wrong in [&[][..], &[1, 2], &[1, 2, 3, 4], &[1, 1, 3], &[1, 2, 2]] {
+            assert!(parse_multi(source, wrong).is_err());
+        }
+        for bad in [
+            source.replace("filter=0", "filter=1"),
+            source.replace("range=0", "range=1"),
+            source.replace("dataset=1", "dataset=3"),
+            source.replace("dataset=1", "dataset=0"),
+            source.replace("dataset=1", "dataset=-1"),
+            source.replace("dataset=1", "dataset=1.5"),
+            json.replace(r#""dataset":1"#, r#""dataset":null"#),
+        ] {
+            assert!(parse_multi(&bad, &widths).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn ordered_ranges_and_ratio_operands_bind_only_to_result_columns() {
+        let source = r#"return dashboard { title="Funnel", filter=0, range=0, cards={
+            kpi {title="Conversion", aggregate="ratio", y=1, denominator=2, format="percent"}
+        }}"#;
+        let board = parse(source, 3).unwrap();
+        assert_eq!(board.range, board.filter);
+        assert_eq!(board.cards[0].format, Format::Percent);
+        let json = serde_json::to_string(&board).unwrap();
+        assert_eq!(parse(&json, 3).unwrap(), board);
+        for invalid in [
+            source.replace("range=0", "range=3"),
+            source.replace("range=0", "range=-1"),
+            source.replace("range=0", "range=1.5"),
+            source.replace("denominator=2", "denominator=3"),
+            source.replace("denominator=2,", ""),
+            source.replace("y=1,", ""),
+            source.replace("y=1", "y=3"),
+            source.replace("y=1", "x=0, y=1"),
+            source.replace("ratio", "sum"),
+            source.replace("kpi {", "ranking {"),
+            source.replace("kpi {", "heatmap {x=0, group=0,"),
+            json.replace("\"range\":0", "\"range\":true"),
+            json.replace("\"denominator\":2", "\"denominator\":null"),
+        ] {
+            assert!(parse(&invalid, 3).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn wide_formatted_ratio_heatmaps_accept_every_card_field_and_no_extras() {
+        let lua = r#"return dashboard {title="Sales", filter=0, range=0, animate=true, cards={
+            heatmap {title="Revenue per order", dataset=1, x=0, group=4, y=1,
+                     denominator=2, aggregate="ratio", format="usd", wide=true, relative=true}
+        }}"#;
+        let json = r#"{"title":"Sales","filter":0,"range":0,"animate":true,"cards":[
+            {"kind":"heatmap","title":"Revenue per order","dataset":1,"x":0,"group":4,
+             "y":1,"denominator":2,"aggregate":"ratio","format":"usd","wide":true,"relative":true}
+        ]}"#;
+        let widths = [1, 5];
+        let board = parse_multi(lua, &widths).unwrap();
+        assert_eq!(board, parse_multi(json, &widths).unwrap());
+        assert!(board.cards[0].wide && board.cards[0].relative);
+        let primary = lua.replace("dataset=1,", "");
+        assert_eq!(parse(&primary, 5).unwrap().cards[0].dataset, 0);
+        for invalid in [
+            lua.replace("wide=true", "wide=true, extra=true"),
+            primary.replace("wide=true", "wide=true, extra=true"),
+            json.replace(r#""wide":true"#, r#""wide":true,"extra":true"#),
+        ] {
+            assert!(parse_multi(&invalid, &[5, 5]).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn relative_shading_is_opt_in_and_only_for_heatmaps() {
+        let source = r#"return dashboard {title="Sales", cards={
+            heatmap {title="Orders", x=0, group=1, aggregate="count"}
+        }}"#;
+        let board = parse(source, 2).unwrap();
+        assert!(!board.cards[0].relative);
+        let json = serde_json::to_string(&board).unwrap();
+        assert!(!json.contains("relative"));
+        for invalid in [
+            source
+                .replace("group=1", "relative=true")
+                .replace("heatmap", "ranking"),
+            source.replace("group=1", "group=1, relative=1"),
+            json.replace(r#""group":1"#, r#""relative":true"#)
+                .replace("heatmap", "bar"),
+            json.replace(r#""group":1"#, r#""group":1,"relative":"true""#),
+        ] {
+            assert!(parse(&invalid, 2).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn grouped_ratios_require_both_operands_in_the_cards_dataset() {
+        let source = r#"return dashboard { title="Refunds", cards={
+            ranking {title="Regions", dataset=1, x=0, y=2, denominator=3, aggregate="ratio"},
+            heatmap {title="Months", x=1, group=0, y=2, denominator=3, aggregate="ratio"}
+        }}"#;
+        let board = parse_multi(source, &[4, 4]).unwrap();
+        let json = serde_json::to_string(&board).unwrap();
+        assert_eq!(parse_multi(&json, &[4, 4]).unwrap(), board);
+        for widths in [[4, 3], [3, 4]] {
+            assert!(parse_multi(&json, &widths).is_err());
+        }
+        for invalid in [
+            source.replace("ranking", "bar"),
+            source.replace("ranking", "line"),
+            source.replace("ranking", "area"),
+            source.replace("ranking", "data_table"),
+            source.replace("x=1, group=0,", "x=1,"),
+            source.replace("x=0, y=2,", "x=0,"),
+            source.replace("group=0, y=2, denominator=3,", "group=0, y=2,"),
+            source.replace("ratio", "avg"),
+        ] {
+            assert!(parse_multi(&invalid, &[4, 4]).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn legacy_sources_omit_range_and_denominator_after_a_round_trip() {
+        let board = parse(LUA_EXAMPLE, 1).unwrap();
+        assert!(board.range.is_none());
+        let saved = serde_json::to_string(&board).unwrap();
+        assert!(!saved.contains("range") && !saved.contains("denominator"));
+        assert_eq!(parse(&saved, 1).unwrap(), board);
     }
 
     #[test]

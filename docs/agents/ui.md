@@ -84,9 +84,11 @@ Filter Tables (a schema row's menu entry, the database row's where it holds the 
 
 It also does **not** ship the icons its `IconName` names: those are Lucide file
 paths with no files behind them. `src/icons.rs` is DBDelve's `AssetSource`: it
-serves the same paths from `icondata_lu` in memory, so nothing is vendored and
-the library's own widgets get their icons from it too. Add a row to `ICONS`
-when something needs one; an unlisted path draws nothing.
+serves Lucide paths from `icondata_lu` in memory, including those used by
+the library's own widgets. Add a row to `ICONS` for a new Lucide path.
+The provider picker and MCP setup use product SVGs from `assets/agents`,
+embedded through `HARNESSES`. Keep their source and license in `NOTICES.md`.
+An unlisted path draws nothing.
 
 Its `Button` is worth using for the mechanism (tooltip, focus ring, disabled
 gate) and nothing else. **Never construct one directly**: go through
@@ -457,6 +459,34 @@ moves it.
   row holds the keyboard, as it does for Table, so the window's chords
   (`secondary-shift-m` back to Table among them) keep working.
 
+## Agent panel and snapshots
+
+The agent panel and saved chart snapshots share the workspace's right split.
+Keep its `ResizableState` on the workspace so a drag survives closing either
+panel. The agent panel inherits the window frost like the sidebar. Paint the
+composer and code samples with the data tint only, since another background
+on the whole panel would obscure the user's opacity setting.
+
+With AI Features enabled, Toggle Agent Panel (`secondary-i`) opens the
+composer or returns to the active tab. A confirmed palette row normally
+requests editor focus, so opening the panel cancels that request. The
+composer consumes Run, Explain, Format and Apply Edits to keep its shortcuts
+from operating on the query beside it.
+
+Database tools start off for each conversation. A provider change, retry or
+new chat clears the grant together with its session. Hiding the panel keeps
+the conversation and its scope. The database icon grants the current chat
+access to all shared connections under the existing policy.
+
+## Dashboard navigation
+
+Filter history belongs to the current board canvas because selections refer
+to rows in its result snapshots. The header arrows restore selections and
+range endpoints together, using the same local projections as a new filter.
+Keep the two arrows together when the header wraps. Disable unavailable
+directions so the controls stay in the same place while stepping through
+history.
+
 ## Animation hazards
 
 The redraw hazard, the one that costs CPU, is in `AGENTS.md`, "GPUI hazards". The rest:
@@ -471,27 +501,41 @@ The redraw hazard, the one that costs CPU, is in `AGENTS.md`, "GPUI hazards". Th
   fade plus translate.
 - **`translateY` is a relative-position inset** applied after layout, so siblings
   do not shift.
-- **`.hover()` snaps with no transition**, so hover states are instant
-  everywhere. A colour fade would have to be hand-driven from a wall clock.
+- **`.hover()` snaps with no transition.** Components can animate their
+  own pointer feedback separately. The dashboard range slider uses
+  gpui-component's `ThumbRing` spring on hover and press, independently
+  of the board's `animate` setting.
 
 ## Animation
 
-There is no motion system of DBDelve's own: no transitions, no shared easing
-curves, and hover states are instant. These things move:
+DBDelve has no shared throttled clock for repeating animations.
 
-- **The query-in-flight `Spinner`** (gpui-component's, built in `views.rs`),
-  shown while a query runs beside a live **Cancel** button. It is
-  `Animation::new(speed).repeat()` internally, which makes it exactly the first
-  hazard under "GPUI hazards" in `AGENTS.md`, and **the throttled-clock remedy is not in place**: one spinner
-  per running tab, mounted while `QueryState::Running` and dropped when the
-  result lands. Tolerable because it is transient and few tabs run at once, but
-  an unmeasured ceiling, not a solved problem. One case is not transient: a
-  preview tab in `QueryState::Idle` shows the same spinner, so a preview that
-  never runs spins forever.
+- **Query progress** in the results pane and status bar uses the same elapsed
+  clock and Cancel button (`views::render_running`). The clock updates once a
+  second while the statement runs. An idle preview shows static text, since it
+  can wait indefinitely. Neither asks for animation frames.
+- **Schema refresh and the initial import from DBDelve** use the library's
+  repeating `Spinner` while the operation runs. These still carry the redraw
+  hazard in `AGENTS.md`.
 - **The map** (`map_view.rs`) animates nothing: a frame is drawn when a gesture or
   an arriving tile notifies it.
 - **The row panel's "copied" check** fades in once over 150ms. It does not
   repeat, so it is not the redraw hazard in `AGENTS.md`.
+- **Dashboard KPIs and rankings** (`workspace/boards/motion.rs` and
+  `rich.rs`) change instantly by default. With `"animate": true` in JSON
+  or `animate = true` in Luau, changing a filter can start a GPUI
+  transition of up to 250 ms. A drag retargets from the visible value.
+  Numeric KPIs keep their key across redraws and counts stay integral.
+  Ratio cards divide paired sums for the current selection, category or
+  heatmap cell before rendering. An undefined ratio removes a ranking
+  entry or leaves a dash on a KPI or heatmap. A dash has no click target.
+  Ranking bars interpolate widths only when the same categories keep
+  their positions, signs and baseline. Compare original cell values for
+  groups and source rows for ungrouped data. Changes to order, labels,
+  tooltips and click targets take effect immediately. First values
+  and values after gaps also appear immediately. With `reduce_motion`,
+  all changes are immediate. No transition repeats or runs SQL or Luau
+  per frame.
 - **The welcome surface's entrance** (`workspace/welcome.rs`), approved for
   that screen alone. The mark, the title, the card and the engine tiles fade
   and rise a few pixels into place (opacity and a relative `top`, never

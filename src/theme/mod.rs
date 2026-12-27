@@ -128,6 +128,8 @@ pub mod layout {
     pub const SIDEBAR_DEFAULT_WIDTH: f32 = 220.0;
     pub const SIDEBAR_MIN_WIDTH: f32 = 180.0;
     pub const SIDEBAR_MAX_WIDTH: f32 = 480.0;
+    pub const AGENT_PANEL_WIDTH: f32 = 380.0;
+    pub const AGENT_PANEL_MIN_WIDTH: f32 = 280.0;
     pub const DIALOG_WIDTH: f32 = 420.0;
     /// The export dialog's, wide enough for its three buttons in a row.
     pub const EXPORT_CHOICE_DIALOG_WIDTH: f32 = 560.0;
@@ -173,8 +175,6 @@ pub mod layout {
     pub const PALETTE_TILE_SIZE: f32 = 26.0;
     pub const PALETTE_ACCENT_BAR_WIDTH: f32 = 3.0;
     pub const PALETTE_ACCENT_BAR_HEIGHT: f32 = 16.0;
-    /// The settings panel, docked at the window's right edge. Not scaled with
-    /// the chrome: a row too narrow for its control puts it under the text.
     /// The welcome surface. Its card is narrower than the palette's: it holds
     /// a grid of short engine names, not long labels.
     pub const WELCOME_WIDTH: f32 = 520.0;
@@ -228,14 +228,10 @@ pub mod layout {
     /// A keycap on the accent: its ink, faint.
     pub const KEYCAP_ON_ACCENT: f32 = 0.16;
 
-    pub const SETTINGS_PANEL_WIDTH: f32 = 440.0;
-    /// The most of a narrow window's width the panel takes, so the window's
-    /// own edge never cuts it off.
-    pub const SETTINGS_PANEL_MAX_SHARE: f32 = 0.6;
-    pub const SETTINGS_HEADER_HEIGHT: f32 = 52.0;
+    pub const SETTINGS_PANEL_WIDTH: f32 = 840.0;
+    pub const SETTINGS_NAV_WIDTH: f32 = 202.0;
+    pub const SETTINGS_HEADER_HEIGHT: f32 = 46.0;
     pub const SETTINGS_TAB_SIZE: f32 = 32.0;
-    pub const SETTINGS_TAB_UNDERLINE_WIDTH: f32 = 16.0;
-    pub const SETTINGS_TAB_UNDERLINE_HEIGHT: f32 = 2.0;
     pub const SETTINGS_ROW_HEIGHT: f32 = 56.0;
     /// Between a settings row's title and the description under it.
     pub const SETTINGS_DESCRIPTION_GAP: f32 = 2.0;
@@ -1263,9 +1259,11 @@ impl Theme {
             component.colors.list_hover = self.element_hover.into();
             component.colors.list_active = self.selection.into();
             component.colors.list_active_border = self.accent.into();
-            component.colors.scrollbar = self.panel.into();
-            component.colors.scrollbar_thumb = self.border_strong.into();
-            component.colors.scrollbar_thumb_hover = self.element_active.into();
+            // The editor lays its track over text. An opaque track also
+            // cuts a solid strip through the glass in the table gutters.
+            component.colors.scrollbar = TRANSPARENT.into();
+            component.colors.scrollbar_thumb = self.scrollbar_thumb().into();
+            component.colors.scrollbar_thumb_hover = self.text.alpha(0.8).into();
             // The results pane already paints `data_glass` behind the grid, and a
             // second tint over it would only stack toward opaque.
             component.colors.table = TRANSPARENT.into();
@@ -1281,6 +1279,25 @@ impl Theme {
             component.colors.table_row_border = self.border.into();
             component.highlight_theme = self.highlight_theme();
         });
+
+        // Theme::update rebuilds Base's styles. Slim the paint after that
+        // projection, leaving the full track for picking and dragging.
+        let bar = &mut gpui_base::Theme::global_mut(cx).scrollbar;
+        let styles = bar
+            .styles()
+            .clone()
+            .track_active(|track| track.border_color(TRANSPARENT.into()))
+            .thumb(|thumb| thumb.width(gpui::px(layout::SPACE_XS)))
+            .thumb_hover(|thumb| thumb.width(gpui::px(layout::SPACE_SM)))
+            .thumb_active(|thumb| thumb.width(gpui::px(layout::SPACE_SM)));
+        *bar = bar.clone().with_styles(styles);
+    }
+
+    fn scrollbar_thumb(self) -> Rgba {
+        self.text.alpha(match self.appearance {
+            Appearance::Dark => 0.50,
+            Appearance::Light => 0.62,
+        })
     }
 
     /// Built through serde because `ThemeStyle`'s fields are private and it has
@@ -2393,6 +2410,21 @@ mod tests {
                 engine.label(),
                 worst(logo)
             );
+        }
+    }
+
+    #[test]
+    fn the_scrollbar_thumb_reads_on_every_plane() {
+        for t in Theme::all() {
+            for plane in [t.bg, t.panel, t.surface, t.overlay] {
+                check(
+                    t,
+                    "scrollbar thumb",
+                    t.scrollbar_thumb().flatten(plane),
+                    plane,
+                    AA_LARGE,
+                );
+            }
         }
     }
 

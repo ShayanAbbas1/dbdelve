@@ -618,7 +618,24 @@ impl Workspace {
             self.note("Choose where the imported connections go first.".into(), cx);
             return;
         }
-        self.palette_from_settings = from_settings;
+        // A workspace command must reveal its target. Theme and font pickers
+        // stay over Settings and hand focus back to its search.
+        if from_settings
+            && searching
+            && !matches!(
+                command,
+                Command::OpenSettings | Command::SelectTheme | Command::PickFont(_)
+            )
+        {
+            self.drop_settings(window, cx);
+            // Focus commands run before dialog_layer draws again. Only an
+            // agent approval can sit beneath Settings, and it still owns focus.
+            if self.dialog_in_front.get() == Some("settings") && self.front_approval_id().is_none()
+            {
+                self.dialog_in_front.set(None);
+            }
+        }
+        self.palette_from_settings = from_settings && self.settings_open;
         let from_search = searching && self.form.is_none();
         if let Command::DuplicateConnection(index) = command {
             // The form is created only after the background Keychain read.
@@ -770,19 +787,15 @@ impl Workspace {
             self.opacity_input
                 .update(cx, |input, cx| input.set_value(percent, window, cx));
             self.settings_open = true;
+        } else {
+            self.settings_search_needs_focus = true;
         }
-        self.settings_search_needs_focus = true;
         cx.notify();
     }
 
     pub(crate) fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if !self.settings_open {
             return false;
-        }
-        // Left alone when the panel never had it: `cmd+,` from the explorer's
-        // filter puts the panel away without moving the caret out of it.
-        if self.settings_focus.contains_focused(window, cx) {
-            self.refocus_front();
         }
         self.drop_settings(window, cx);
         cx.notify();
@@ -965,7 +978,7 @@ impl Workspace {
             Command::QueryHistory => {
                 self.open_palette(PaletteMode::Search(Scope::History), window, cx)
             }
-            Command::RecallStatement(sql) => self.recall_statement(sql, window, cx),
+            Command::RecallStatement(sql) => self.recall_statement(sql.to_string(), window, cx),
             Command::ShowStructure(structure) => self.show_structure(structure, window, cx),
             Command::ToggleKeyTree(enabled) => self.toggle_key_tree(enabled, window, cx),
             Command::ShowDiagram {
@@ -1156,6 +1169,7 @@ impl Workspace {
             Command::PickFont(slot) => self.open_palette(PaletteMode::Font(slot), window, cx),
             Command::SetFont(slot, family) => self.set_font(slot, family, cx),
             Command::ToggleSidebar => self.toggle_sidebar(&ToggleSidebar, window, cx),
+            Command::ToggleAgentPanel => self.toggle_chat(&ToggleAgentPanel, window, cx),
             Command::FocusSidebar => self.focus_sidebar(&FocusSidebar, window, cx),
             Command::ExpandAllSchemas => self.expand_all_schemas(&ExpandAllSchemas, window, cx),
             Command::CollapseAllSchemas => {

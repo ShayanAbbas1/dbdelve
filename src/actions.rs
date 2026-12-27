@@ -280,6 +280,7 @@ actions!(
         CloseTab,
         CloseAllTabs,
         ToggleSidebar,
+        ToggleAgentPanel,
         DisconnectAgents,
         ShowAgentActivity,
         ToggleResults,

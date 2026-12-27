@@ -69,8 +69,17 @@ impl Workspace {
         let width = layout::FORM_WIDTH
             .min(viewport.width.as_f32() - 2. * layout::SPACE_LG)
             .max(0.);
-        let tallest =
-            (viewport.height.as_f32() - layout::TITLEBAR_HEIGHT - 2. * layout::FORM_TOP).max(0.);
+        // On short windows reclaim the outer margins before a long error
+        // can crowd out the fields or push the action row below the card.
+        let available = viewport.height.as_f32() - layout::TITLEBAR_HEIGHT;
+        let compact =
+            available - 2. * layout::FORM_TOP < layout::chrome(6. * layout::FORM_ROW_HEIGHT);
+        let top = if compact {
+            layout::SPACE_SM
+        } else {
+            layout::FORM_TOP
+        };
+        let tallest = (available - 2. * top).max(0.);
         let elapsed = if cx.reduce_motion() {
             f32::INFINITY
         } else {
@@ -99,10 +108,11 @@ impl Workspace {
                     .flex()
                     .flex_col()
                     .items_center()
-                    .pt(px(layout::FORM_TOP))
+                    .pt(px(top))
                     .child(
                         welcome::posed(div().relative(), welcome::pose(Part::Form, false, elapsed))
                             .flex_shrink_0()
+                            .debug_selector(|| "connection-card".into())
                             .w(px(width))
                             .max_h(px(tallest))
                             .flex()
@@ -115,7 +125,6 @@ impl Workspace {
                             .map(|card| ui::raised_card(card, t))
                             .overflow_hidden()
                             .child(self.render_form_header(t, cx))
-                            .children(self.driver_prompt(form.target(), None, t, cx))
                             // The header and the footer stay put; only the
                             // sections scroll, once the window is too short for
                             // them.
@@ -130,9 +139,10 @@ impl Workspace {
                                         scope,
                                         cx,
                                     ))
+                                    .children(self.driver_prompt(form.target(), None, t, cx))
                                     .child(self.render_form_sections(t, window, cx)),
                             )
-                            .child(self.render_form_footer(t, cx)),
+                            .child(self.render_form_footer(compact, t, cx)),
                     ),
             )
     }
@@ -212,6 +222,7 @@ impl Workspace {
                     .border_1()
                     .border_color(t.border)
                     .tooltip("Change engine")
+                    .accessibility_label(format!("Change engine ({})", target.label()))
                     .child(
                         div()
                             .flex()
@@ -239,6 +250,7 @@ impl Workspace {
             .child(
                 icon_button("close-form", icon::CLOSE, Tone::Quiet, Control::Standard, t)
                     .debug_selector(|| "close-connection".into())
+                    .accessibility_label("Close connection form")
                     .tooltip(close)
                     .on_click(cx.listener(|workspace, _, _, cx| workspace.close_form(cx))),
             )
@@ -1525,8 +1537,14 @@ impl Workspace {
     }
 
     /// Test and what it last said, then the way out and the way in.
-    fn render_form_footer(&self, t: Theme, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_form_footer(
+        &self,
+        compact: bool,
+        t: Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let form = self.form.as_ref().expect("drawn only on the form");
+        let status_rows = if compact { 1. } else { 2. };
         let status = footer_status(
             form.notice.as_ref(),
             form.error.as_ref(),
@@ -1539,49 +1557,21 @@ impl Workspace {
         } else {
             "Connect"
         };
-        div()
+        let actions = div()
             .flex_shrink_0()
             .flex()
             .items_center()
             .gap(px(layout::SPACE_SM))
-            .px(px(layout::FORM_PADDING))
-            .py(px(layout::SPACE_MD))
-            .border_t_1()
-            .border_color(t.border)
             .child(
                 button("test-connection", "Test", Tone::Quiet, Control::Standard, t)
+                    .accessibility_label("Test connection")
+                    .tooltip("Test these details without saving the connection")
                     .border_1()
                     .border_color(t.border)
                     .disabled(missing)
                     .on_click(cx.listener(Self::test_connection)),
             )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(layout::SPACE_SM))
-                    .children(status.map(|(status, text)| {
-                        div()
-                            .min_w_0()
-                            .flex()
-                            .items_center()
-                            .gap(px(layout::SPACE_SM))
-                            .child(ui::status_dot(t, status))
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .text_size(px(layout::chrome(layout::TEXT_SM)))
-                                    .text_color(if status == Status::Failed {
-                                        t.danger
-                                    } else {
-                                        t.text_muted
-                                    })
-                                    .children(ui::lines(&text)),
-                            )
-                    })),
-            )
+            .child(div().flex_1())
             .child(
                 button("cancel", "Cancel", Tone::Quiet, Control::Standard, t)
                     .debug_selector(|| "cancel-connection".into())
@@ -1589,12 +1579,51 @@ impl Workspace {
             )
             .child(
                 ui::accent_button("connect", commit, can_commit, Control::Standard, t, cx)
+                    .accessibility_label(commit)
                     .children(
                         ui::chord_for("submit_connection", &self.settings.custom_keybindings)
                             .map(|chord| ui::keycaps_on_accent(&chord, t)),
                     )
                     .on_click(cx.listener(Self::connect)),
-            )
+            );
+        div()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap(px(layout::SPACE_MD))
+            .px(px(layout::FORM_PADDING))
+            .py(px(layout::SPACE_MD))
+            .border_t_1()
+            .border_color(t.border)
+            // A server error can span many lines. Give it the whole width
+            // and keep the actions reachable even on a short display.
+            .children(status.map(|(status, text)| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(layout::SPACE_SM))
+                    .px(px(layout::SPACE_MD))
+                    .py(px(layout::SPACE_SM))
+                    .rounded(px(layout::RADIUS_CONTROL))
+                    .bg(t.element_hover)
+                    .child(ui::status_dot(t, status))
+                    .child(
+                        div()
+                            .id("connection-status")
+                            .flex_1()
+                            .min_w_0()
+                            .max_h(px(layout::chrome(status_rows * layout::FORM_ROW_HEIGHT)))
+                            .overflow_y_scroll()
+                            .text_size(px(layout::chrome(layout::TEXT_SM)))
+                            .text_color(if status == Status::Failed {
+                                t.danger
+                            } else {
+                                t.text
+                            })
+                            .children(ui::lines(&text)),
+                    )
+            }))
+            .child(actions)
     }
 
     fn sslmode_dropdown(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -2768,7 +2797,11 @@ impl Workspace {
         // a dialog another has just gone up over, or come down off with the
         // focused button in it.
         if self.palette.is_none() && (raised || !self.dialogs_hold_keyboard(window, cx)) {
-            self.dialog_focus.focus(window, cx);
+            if front == Some("settings") {
+                self.settings_search.focus_handle(cx).focus(window, cx);
+            } else {
+                self.dialog_focus.focus(window, cx);
+            }
         }
         Some(
             Self::dialog_steps(div(), cx)
@@ -2847,7 +2880,7 @@ impl Workspace {
             // The role form's Tab reaches its buttons (`step_role_form`).
             Some(
                 "board" | "import-rows" | "schema-export" | "csv-options" | "filter-picker"
-                | "role-form",
+                | "role-form" | "settings",
             )
             | None => 0,
             Some("show-grants") => 1,
@@ -2893,8 +2926,23 @@ impl Workspace {
     /// Whether the keyboard is somewhere the dialogs' Tab order reaches: in
     /// the dialogs, or in a cleanup notice shown above them.
     fn dialogs_hold_keyboard(&self, window: &Window, cx: &App) -> bool {
+        if self.cleanup_focus.contains_focused(window, cx) {
+            return true;
+        }
+        // A dialog stacked over Settings shares the layer but has its own Tab order.
+        if self.settings_open {
+            let in_settings = self.settings_focus.contains_focused(window, cx);
+            if self.dialog_in_front.get() == Some("settings") {
+                // A newly focused Custom field isn't in the previous frame's focus tree yet.
+                return in_settings
+                    || matches!(&self.custom_limit, Some((LimitTarget::Default, input))
+                        if input.focus_handle(cx).is_focused(window));
+            }
+            if in_settings {
+                return false;
+            }
+        }
         self.dialog_focus.contains_focused(window, cx)
-            || self.cleanup_focus.contains_focused(window, cx)
     }
 
     /// `tab` and `shift-tab` through the dialogs, on anything in their Tab order.
@@ -4313,8 +4361,16 @@ impl Workspace {
                                             Control::Compact,
                                             t,
                                         )
+                                        .debug_selector(|| "agent-popover-review".into())
                                         .on_click(
-                                            cx.listener(|workspace, _, _, cx| {
+                                            cx.listener(|workspace, _, window, cx| {
+                                                // Review can reveal a waiting call, but an
+                                                // expired call must not dismiss Settings.
+                                                if workspace.dialog_in_front.get() == Some("settings")
+                                                    && workspace.front_approval_id().is_some()
+                                                {
+                                                    workspace.close_settings(window, cx);
+                                                }
                                                 workspace.close_agent_popover(cx);
                                             }),
                                         ),
@@ -6166,7 +6222,7 @@ impl Workspace {
         let tree = explorer_drawn(profile).then(|| {
             render_tree(
                 &profile.session.explorer_tree,
-                move |index, entry, _, _, cx| {
+                move |index, entry, selected, _, cx| {
                     let t = *theme(cx);
                     let id = entry.item().id.as_str();
                     let leaf = leaves.get(id).copied();
@@ -6246,8 +6302,7 @@ impl Workspace {
                         (None, _) => (
                             StyledText::new(label.to_uppercase()),
                             ListItem::new(index)
-                                .text_color(t.text_faint)
-                                .text_size(px(layout::chrome(layout::TEXT_XS)))
+                                .text_color(t.text_muted)
                                 .font_weight(FontWeight::MEDIUM),
                         ),
                     };
@@ -6297,6 +6352,12 @@ impl Workspace {
                                 .gap(px(layout::SPACE_SM))
                                 .min_w_0()
                                 .flex_1()
+                                .children(super::sidebar::tree_marker(
+                                    t,
+                                    selected,
+                                    entry.depth(),
+                                    layout::SPACE_MD,
+                                ))
                                 .child(match missing || file_missing {
                                     true => {
                                         row_icon_tinted(t, row_icon_path, None).into_any_element()
@@ -6307,13 +6368,6 @@ impl Workspace {
                                 .child(match rename {
                                     Some((_, input, error)) => {
                                         rename_field(label, input, error.clone(), t)
-                                    }
-                                    // The tree gives every row the height of its
-                                    // first, which this is once anything is pinned:
-                                    // the empty text keeps it a line tall rather
-                                    // than an icon tall.
-                                    None if pinned_group => {
-                                        div().flex_1().flex().items_center().child("\u{200B}")
                                     }
                                     None => div()
                                         .flex_1()
@@ -6393,6 +6447,9 @@ impl Workspace {
                                 }),
                         )
                         .debug_selector(move || format!("explorer-row-{index}"))
+                        .when_some(leaf.filter(|_| !hidden && rename.is_none()), |row, leaf| {
+                            super::sidebar::leaf_tip(row, entry.item(), leaf)
+                        })
                         .when_some(file.clone(), |row, path| {
                             row.tooltip(move |window, cx| {
                                 Tooltip::new(path.display().to_string()).build(window, cx)
@@ -6542,6 +6599,14 @@ impl Workspace {
             .size_full()
             .flex()
             .flex_col()
+            .when(message.is_none(), |column| {
+                column.children(super::sidebar::empty_filter(
+                    &profile.session.explorer_tree,
+                    &profile.session.explorer_filter,
+                    t,
+                    cx,
+                ))
+            })
             .children(message.map(|(message, color)| {
                 div()
                     .p(px(layout::SPACE_MD))
@@ -6566,35 +6631,15 @@ impl Workspace {
             // No border of its own: the resizable split's handle already
             // paints the one hairline this edge gets.
             .child(
-                // A quiet filter row rather than a boxed field: on chrome, an
-                // outlined input is the loudest thing in the column, and the
-                // filter is the least interesting thing in it.
-                div()
-                    .w_full()
-                    .h(px(layout::chrome(layout::TAB_HEIGHT)))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(layout::SPACE_XS))
-                    .px(px(layout::SPACE_SM))
-                    .border_b_1()
-                    .border_color(t.border)
-                    .child(row_icon(t, icon::SEARCH))
-                    // Clipped by a box of its own: the input lays its placeholder
-                    // out at its full width and ellipsises it against that,
-                    // so without a clip the text runs on past the row.
-                    .child(
-                        div().flex_1().min_w_0().overflow_hidden().child(
-                            Input::new(&profile.session.explorer_filter)
-                                .w_full()
-                                .min_w_0()
-                                .appearance(false),
-                        ),
-                    )
-                    .when(lists_schemas, |row| {
-                        row.child(self.render_fold_schemas(true, t))
-                            .child(self.render_fold_schemas(false, t))
-                    }),
+                ui::sidebar_filter(
+                    &profile.session.explorer_filter,
+                    "Filter queries and objects",
+                    t,
+                )
+                .when(lists_schemas, |row| {
+                    row.child(self.render_fold_schemas(true, t))
+                        .child(self.render_fold_schemas(false, t))
+                }),
             )
             .child(div().flex_1().min_h_0().child(content))
     }

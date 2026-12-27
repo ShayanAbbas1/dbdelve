@@ -38,6 +38,9 @@ fn launch(cx: &mut TestAppContext) -> (Entity<Workspace>, &mut VisualTestContext
     launch_with(cx, Vec::new())
 }
 
+pub(super) struct InstalledAgent(pub(super) bool);
+impl gpui::Global for InstalledAgent {}
+
 /// `launch` with these plugins discovered.
 fn launch_with<'a>(
     cx: &'a mut TestAppContext,
@@ -54,6 +57,7 @@ fn launch_with<'a>(
             .expect("bundled fonts must be loadable");
         gpui_component::init(cx);
         cx.set_global(Fonts::default());
+        cx.set_global(InstalledAgent(true));
         theme::user::reload();
         let theme = theme::starting_theme(theme::Appearance::of_system(cx.window_appearance()));
         theme.apply_to_components(cx);
@@ -1379,6 +1383,21 @@ fn a_query_typed_and_run_from_the_keyboard_lands_its_rows(cx: &mut TestAppContex
             _ => panic!("the query never completed"),
         });
 
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn idle_results_open_history_and_return_to_the_editor(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        settle(cx);
+        click_selector(cx, "idle-history");
+        settle(cx);
+        assert!(palette_mode(&workspace, cx) == Some(PaletteMode::Search(Scope::History)));
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        assert!(editor_has_keyboard(&workspace, cx));
         quit(workspace, cx);
     });
 }
@@ -2942,6 +2961,36 @@ fn text_typed_in_an_open_cell_keeps_its_tab_open_for_the_discard_question(cx: &m
             assert_eq!(discard.tab, session.active);
             assert!(discard.also.is_empty());
         });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn clearing_a_palette_search_keeps_the_field_ready_for_typing(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_keystrokes("secondary-shift-p");
+        settle(cx);
+        cx.simulate_input("zzzzzzzz");
+        settle(cx);
+        assert_palette_matches(&workspace, cx, &[]);
+        for key in ["up", "down", "enter"] {
+            cx.simulate_keystrokes(key);
+            settle(cx);
+            workspace.read_with(cx, |workspace, cx| {
+                let palette = workspace.palette.as_ref().expect("the palette stays open");
+                assert_eq!(palette.read(cx).selected_row(), None, "after {key}");
+            });
+        }
+        assert_palette_matches(&workspace, cx, &[]);
+
+        click_selector(cx, "palette-clear");
+        assert!(cx.debug_bounds("palette-clear").is_none());
+        cx.simulate_input("^Settings$");
+        settle(cx);
+        assert_palette_matches(&workspace, cx, &["Settings"]);
+        cx.simulate_keystrokes("escape");
+        settle(cx);
         quit(workspace, cx);
     });
 }
@@ -7944,8 +7993,19 @@ fn typing_in_the_connections_filter_never_connects_or_loads_anything(cx: &mut Te
         assert_eq!(profile_state(&workspace, cx, "b"), "idle");
         assert_eq!(state(cx), untouched);
 
+        type_in("zzzzzz", cx);
+        assert!(cx.debug_bounds("sidebar-no-matches").is_some());
+
         // Cleared, the tree is the user's again: every fold as it was.
-        type_in("", cx);
+        // The button must restore focus even if the field has already lost it.
+        cx.update(|window, cx| window.blur(cx));
+        click_selector(cx, "sidebar-clear-filter");
+        cx.update(|window, cx| {
+            let filter = &workspace.read(cx).connections.filter;
+            assert!(filter.read(cx).value().is_empty());
+            assert!(filter.focus_handle(cx).is_focused(window));
+        });
+        assert!(cx.debug_bounds("sidebar-no-matches").is_none());
         assert_eq!(shown(cx), before);
         assert_eq!(profile_state(&workspace, cx, "b"), "idle");
         assert_eq!(state(cx), untouched);
@@ -9138,7 +9198,7 @@ fn the_street_map_answer_is_saved_once_given_from_the_map_or_settings(cx: &mut T
             workspace.show_settings(window, cx)
         });
         settle(cx);
-        click_selector(cx, "street-map");
+        click_setting(cx, "street-map");
         assert_eq!(saved().as_deref(), Some("allowed"));
 
         quit(workspace, cx);
@@ -9754,29 +9814,271 @@ fn references_listed_for_one_key_never_open_from_another(cx: &mut TestAppContext
 fn escape_closes_the_reference_arrows_list(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite(cx);
-        workspace.update(cx, |workspace, cx| {
-            workspace.reference_popup = Some(super::ReferencePopup {
-                at: Some(gpui::point(gpui::px(10.), gpui::px(10.))),
-                source: super::ReferenceSource {
-                    profile: String::new(),
-                    tab: 0,
-                    column: String::new(),
-                    value: String::new(),
-                    referenced_by: Vec::new(),
-                },
-                choices: Some(Vec::new()),
-                check: 0,
+        for over_settings in [false, true] {
+            workspace.update(cx, |workspace, cx| {
+                workspace.reference_popup = Some(super::ReferencePopup {
+                    at: Some(gpui::point(gpui::px(10.), gpui::px(10.))),
+                    source: super::ReferenceSource {
+                        profile: String::new(),
+                        tab: 0,
+                        column: String::new(),
+                        value: String::new(),
+                        referenced_by: Vec::new(),
+                    },
+                    choices: Some(Vec::new()),
+                    check: 0,
+                });
+                cx.notify();
             });
+            settle(cx);
+            if over_settings {
+                cx.simulate_keystrokes("secondary-,");
+                settle(cx);
+                assert!(workspace.read_with(cx, |w, _| w.reference_popup.is_some()));
+            }
+            cx.simulate_keystrokes("escape");
+            settle(cx);
+            workspace.read_with(cx, |workspace, _| {
+                assert!(workspace.reference_popup.is_none())
+            });
+            if over_settings {
+                assert_eq!(front_dialog(&workspace, cx), Some("settings"));
+                cx.simulate_keystrokes("escape");
+                settle(cx);
+            }
+            assert!(editor_has_keyboard(&workspace, cx));
+        }
+
+        quit(workspace, cx);
+    });
+}
+
+/// The scrollable body can lay out controls below the modal's bottom edge.
+fn click_setting(cx: &mut VisualTestContext, selector: &'static str) {
+    let body = cx.debug_bounds("settings-body").expect("settings list");
+    let control = cx.debug_bounds(selector).expect("setting");
+    if !body.contains(&control.center()) {
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position: body.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(
+                gpui::px(0.),
+                body.center().y - control.center().y,
+            )),
+            modifiers: gpui::Modifiers::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+        });
+        settle(cx);
+    }
+    assert!(body.contains(&cx.debug_bounds(selector).unwrap().center()));
+    click_selector(cx, selector);
+}
+
+#[gpui::test]
+fn palette_focus_commands_reach_the_workspace_from_settings(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, "create table birds (name text);");
+        let focus = |command: &str, cx: &mut VisualTestContext| {
+            cx.simulate_keystrokes("secondary-,");
+            settle(cx);
+            assert_eq!(front_dialog(&workspace, cx), Some("settings"));
+            cx.simulate_keystrokes("secondary-shift-p");
+            settle(cx);
+            cx.simulate_input(command);
+            settle(cx);
+            cx.simulate_keystrokes("enter");
+            settle(cx);
+            assert_eq!(front_dialog(&workspace, cx), None);
+        };
+        focus("Focus sidebar", cx);
+        assert!(sidebar_has_keyboard(&workspace, cx));
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        cx.simulate_input("select 1");
+        cx.simulate_keystrokes("secondary-enter");
+        settle(cx);
+        focus("Focus results", cx);
+        assert!(grid_has_keyboard(&workspace, cx));
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        let first = strip_chips(&workspace, cx)[0].1;
+        cx.simulate_keystrokes("secondary-k right");
+        settle(cx);
+        focus("Focus pane left", cx);
+        workspace.read_with(cx, |w, _| assert_eq!(w.pane().unwrap().selected.tab, first));
+        assert!(editor_has_keyboard(&workspace, cx));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn settings_centers_over_the_editor_and_returns_focus_on_dismissal(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_input("select 1");
+        cx.simulate_keystrokes("secondary-k s");
+        settle(cx);
+        let sibling = cx.debug_bounds("focus-other-pane").expect("split pane");
+        assert!(editor_has_keyboard(&workspace, cx));
+        cx.simulate_keystrokes("secondary-,");
+        settle(cx);
+        let scrim = cx.debug_bounds("settings-scrim").expect("modal backdrop");
+        let panel = cx.debug_bounds("settings-panel").expect("settings card");
+        assert!(panel.size.width <= gpui::px(840.));
+        assert!(panel.size.height >= scrim.size.height * 0.8);
+        assert!(panel.size.height < scrim.size.height);
+        assert!((panel.center().x - scrim.center().x).abs() <= gpui::px(1.));
+        assert!((panel.center().y - scrim.center().y).abs() <= gpui::px(1.));
+
+        // Unscoped shortcuts must not run a covered query or hide its sibling.
+        cx.simulate_keystrokes("secondary-enter secondary-k s");
+        settle(cx);
+        assert_eq!(cx.debug_bounds("focus-other-pane"), Some(sibling));
+        query_tab(&workspace, cx, |tab, _, _| {
+            assert!(matches!(tab.query, QueryState::Idle));
+        });
+
+        cx.simulate_input("sorting");
+        settle(cx);
+        assert!(workspace.read_with(cx, |w, _| w.settings_matches.is_some()));
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("settings"));
+        assert!(workspace.read_with(cx, |w, _| w.settings_matches.is_none()));
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        assert!(editor_has_keyboard(&workspace, cx));
+
+        cx.simulate_keystrokes("secondary-,");
+        settle(cx);
+        cx.simulate_click(
+            gpui::point(scrim.origin.x + gpui::px(2.), scrim.center().y),
+            gpui::Modifiers::default(),
+        );
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), None);
+        assert!(editor_has_keyboard(&workspace, cx));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn settings_moves_navigation_above_the_content_on_narrow_windows(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_resize(gpui::size(gpui::px(1500.), gpui::px(960.)));
+        cx.simulate_keystrokes("secondary-,");
+        settle(cx);
+        let nav = cx.debug_bounds("settings-navigation").expect("sidebar");
+        let body = cx.debug_bounds("settings-body").unwrap();
+        assert!(nav.right() <= body.left());
+        assert!(body.size.height > gpui::px(650.));
+        cx.simulate_input("sorting");
+        settle(cx);
+
+        cx.simulate_resize(gpui::size(gpui::px(620.), gpui::px(520.)));
+        settle(cx);
+        assert!(cx.debug_bounds("settings-navigation").is_none());
+        let panel = cx.debug_bounds("settings-panel").unwrap();
+        let body = cx.debug_bounds("settings-body").unwrap();
+        assert!(panel.size.width < gpui::px(620.));
+        assert!(body.size.height > gpui::px(200.));
+        assert!(workspace.read_with(cx, |w, _| w.settings_matches.is_some()));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn settings_on_home_keeps_its_search_when_the_palette_closes(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        workspace.update(cx, |workspace, cx| {
+            workspace.active = None;
+            workspace.welcome_needs_focus = true;
             cx.notify();
         });
         settle(cx);
+        cx.simulate_keystrokes("secondary-,");
+        settle(cx);
+        cx.simulate_input("font");
+        settle(cx);
+        cx.simulate_keystrokes("secondary-shift-p");
+        settle(cx);
+        assert!(workspace.read_with(cx, |w, _| w.palette.is_some()));
         cx.simulate_keystrokes("escape");
         settle(cx);
-        workspace.read_with(cx, |workspace, _| {
-            assert!(workspace.reference_popup.is_none())
+        assert_eq!(front_dialog(&workspace, cx), Some("settings"));
+        cx.update(|window, cx| {
+            let search = &workspace.read(cx).settings_search;
+            assert!(search.focus_handle(cx).is_focused(window));
+            assert_eq!(search.read(cx).value().as_ref(), "font");
         });
-        assert!(editor_has_keyboard(&workspace, cx));
+        cx.simulate_keystrokes("secondary-,");
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), None);
+        quit(workspace, cx);
+    });
+}
 
+#[gpui::test]
+fn settings_custom_row_limit_accepts_typing_immediately(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_keystrokes("secondary-,");
+        settle(cx);
+        cx.dispatch_action(crate::actions::CustomRowLimit {
+            target: crate::actions::LimitTarget::Default,
+        });
+        settle(cx);
+        cx.simulate_input("173");
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("settings"));
+        assert_eq!(
+            workspace.read_with(cx, |w, _| w.settings.row_limit),
+            Some(173)
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn tab_reaches_the_cleanup_notice_from_settings(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        workspace.update(cx, |w, _| {
+            w.cleanup.add(cleanup_result(
+                crate::db::ssm::cleanup::Outcome::Unconfirmed,
+                Some("tabbed"),
+            ));
+        });
+        cx.simulate_keystrokes("secondary-,");
+        settle(cx);
+        cx.simulate_input("Default sorting");
+        settle(cx);
+        let in_notice = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                workspace
+                    .read(cx)
+                    .cleanup_focus
+                    .contains_focused(window, cx)
+            })
+        };
+        for _ in 0..10 {
+            cx.simulate_keystrokes("tab");
+            settle(cx);
+            if in_notice(cx) {
+                break;
+            }
+        }
+        assert!(in_notice(cx));
+        cx.simulate_keystrokes("shift-tab");
+        settle(cx);
+        assert!(cx.update(|window, cx| {
+            workspace
+                .read(cx)
+                .settings_focus
+                .contains_focused(window, cx)
+        }));
         quit(workspace, cx);
     });
 }
@@ -16008,6 +16310,58 @@ fn form_error(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Opti
     })
 }
 
+#[gpui::test]
+fn welcome_urls_for_manual_connections_explain_what_to_enter(cx: &mut TestAppContext) {
+    crate::IGNORE_ENVIRONMENT.set(true);
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        for url in [
+            "snowflake://user:dummy-secret@account",
+            "databricks://user:dummy-secret@workspace",
+        ] {
+            workspace.update_in(cx, |w, window, cx| {
+                w.welcome_url
+                    .update(cx, |input, cx| input.set_value(url, window, cx));
+                w.submit_welcome_url(window, cx);
+            });
+            settle(cx);
+            workspace.update(cx, |w, cx| {
+                assert!(w.welcome_url.read(cx).value().is_empty());
+                let form = w.form.as_mut().unwrap();
+                let guidance = form.error.as_ref().unwrap();
+                assert_eq!(guidance, &ConnectionConfig::from_url(url).unwrap_err());
+                assert!(!guidance.contains("dummy-secret"));
+                assert!(form.url.read(cx).value().is_empty());
+                assert!(form.last_url.is_empty());
+                form.set_target(crate::db::Target::built_in(Engine::Postgres));
+                assert!(form.url.read(cx).value().is_empty());
+                assert!(form.last_url.is_empty());
+                w.close_form(cx);
+            });
+        }
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn long_connection_errors_keep_the_actions_visible_on_short_windows(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        cx.simulate_resize(gpui::size(gpui::px(600.), gpui::px(320.)));
+        workspace.update_in(cx, |w, window, cx| {
+            w.new_connection_in(None, window, cx);
+            w.form.as_mut().unwrap().error = Some("Connection error\n".repeat(20));
+        });
+        settle(cx);
+        let cancel = cx.debug_bounds("cancel-connection").unwrap();
+        let card = cx.debug_bounds("connection-card").unwrap();
+        assert!(cancel.bottom() <= card.bottom() && cancel.bottom() <= gpui::px(320.));
+        click_selector(cx, "cancel-connection");
+        assert!(workspace.update(cx, |w, _| w.form.is_none()));
+        quit(workspace, cx);
+    });
+}
+
 /// A pasted URL that asks for AWS IAM selects it, since the picker reads the
 /// Options field. While it is selected the form sends neither user nor
 /// password, and keeps both for the switch back.
@@ -16827,6 +17181,34 @@ fn hovering_the_idle_horizontal_track_lets_a_mouse_reach_more_columns(cx: &mut T
         cx.simulate_click(at, gpui::Modifiers::default());
         settle(cx);
         assert!(scroll.offset().x < gpui::px(0.));
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn glass_shows_the_resize_grip_only_between_visible_panes(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.set_match_system_appearance(false, window, cx);
+            workspace.set_theme(None, theme::Theme::glass(), window, cx);
+        });
+        settle(cx);
+        let grip = cx.debug_bounds("query-split-grip").expect("resize grip");
+        cx.simulate_keystrokes("secondary-j");
+        settle(cx);
+        assert!(cx.debug_bounds("query-split-grip").is_none());
+        cx.simulate_keystrokes("secondary-j");
+        settle(cx);
+        assert_eq!(cx.debug_bounds("query-split-grip"), Some(grip));
+        // A second tab also exercises the inactive tab's hover styling.
+        cx.dispatch_action(crate::actions::NewQuery);
+        settle(cx);
+        assert_eq!(
+            workspace.read_with(cx, |w, _| w.profile().unwrap().session.queries.len()),
+            2
+        );
         quit(workspace, cx);
     });
 }
@@ -18613,7 +18995,7 @@ fn agent_access_rows(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) 
     workspace.read_with(cx, |workspace, _| {
         crate::palette::agent_items(workspace)
             .into_iter()
-            .map(|item| item.label)
+            .map(|item| item.label.to_string())
             .filter(|label| label != "Copy Claude Code registration")
             .collect()
     })
@@ -19577,7 +19959,7 @@ fn csv_options_are_set_from_the_keyboard_and_escape_keeps_the_ones_in_force(
             ..Delimited::default()
         };
         assert_eq!(in_force(cx), applied);
-        // What the selector's button reads, `Export as: …`; the label is read
+        // The selector's format label is read
         // off the workspace because the test platform draws no text to read.
         assert!(cx.debug_bounds("export-format").is_some());
         assert_eq!(label(cx), "CSV ; •");
@@ -23422,6 +23804,35 @@ fn the_agent_popover_turns_access_off(cx: &mut TestAppContext) {
         assert!(workspace.read_with(cx, |workspace, _| workspace.agent.presence.is_empty()));
         assert!(!agent_mark_drawn(cx));
         assert_eq!(saved_agent_access(), Some(false));
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn reviewing_a_pending_call_from_settings_reveals_it_without_answering(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) =
+            launch_with_profiles(cx, &sqlite_profile("orders", "Orders", VISIBLE_RW));
+        cx.executor().allow_parking();
+        workspace.update(cx, |workspace, cx| workspace.activate(0, cx));
+        settle(cx);
+        run_command(&workspace, cx, Command::TurnOnAgentAccess);
+        cx.simulate_keystrokes("secondary-,");
+        settle(cx);
+        let (id, answers) = inject_update(&workspace, cx, Some("Orders"));
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("settings"));
+
+        click_selector(cx, "agent-mark-connected");
+        click_selector(cx, "agent-popover-review");
+        assert!(cx.debug_bounds("agent-popover").is_none());
+        assert_eq!(front_dialog(&workspace, cx), Some("agent-approval"));
+        assert_eq!(pending_calls(&workspace, cx), [id]);
+        assert_eq!(
+            answers.try_recv().err(),
+            Some(std::sync::mpsc::TryRecvError::Empty)
+        );
         quit(workspace, cx);
     });
 }
@@ -30990,32 +31401,24 @@ fn switching_the_view_mode_moves_no_tab_and_no_connection(cx: &mut TestAppContex
 fn the_every_connection_switch_flips_the_sidebar_and_persists(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = zoo_and_a(cx, "");
-        // Tall enough to draw the General tab's rows, which are drawn only
-        // while in view.
-        cx.simulate_resize(gpui::size(gpui::px(1024.), gpui::px(2000.)));
         workspace.update_in(cx, |workspace, window, cx| {
             workspace.show_settings(window, cx)
         });
         settle(cx);
-        let click = |selector: &'static str, cx: &mut VisualTestContext| {
-            let bounds = cx.debug_bounds(selector).expect("the switch is drawn");
-            cx.simulate_click(bounds.center(), gpui::Modifiers::default());
-            settle(cx);
-        };
         let saved = || {
             store::peek_profiles(&[])
                 .and_then(|list| list.settings)
                 .expect("the settings are saved")
         };
 
-        click("sidebar-every-connection", cx);
+        click_setting(cx, "sidebar-every-connection");
         assert_eq!(view_mode_in_effect(&workspace, cx), ViewMode::Complex);
         assert_eq!(saved().view_mode.as_deref(), Some("complex"));
-        click("sidebar-every-connection", cx);
+        click_setting(cx, "sidebar-every-connection");
         assert_eq!(view_mode_in_effect(&workspace, cx), ViewMode::Simple);
         assert_eq!(saved().view_mode.as_deref(), Some("simple"));
 
-        click("sidebar-current-project", cx);
+        click_setting(cx, "sidebar-current-project");
         assert_eq!(
             workspace.read_with(cx, |workspace, _| workspace.listing_scope()),
             ListingScope::Current
@@ -37501,7 +37904,7 @@ fn history_sql(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec
             .session
             .history
             .iter()
-            .map(|entry| entry.sql.clone())
+            .map(|entry| entry.sql.to_string())
             .collect()
     })
 }
@@ -37528,7 +37931,7 @@ fn a_row_send_is_recorded_in_history(cx: &mut TestAppContext) {
         assert!(held[1].contains("'robin'"), "{held:?}");
         let on_file: Vec<String> = store::history("e2e")
             .into_iter()
-            .map(|entry| entry.sql)
+            .map(|entry| entry.sql.to_string())
             .collect();
         assert_eq!(on_file, held, "newest first, as the file reads back");
         let notice = shown_notice(&workspace, cx).expect("the last send is on the status line");
@@ -52843,11 +53246,7 @@ fn the_ai_settings_tab_sets_what_agents_may_do(cx: &mut TestAppContext) {
                 assert!(cx.debug_bounds(selector).is_some(), "{selector}");
             }
         }
-        let deny = cx
-            .debug_bounds("settings-policy-open_tabs-deny")
-            .expect("the Open tabs row offers Deny");
-        cx.simulate_click(deny.center(), gpui::Modifiers::default());
-        settle(cx);
+        click_setting(cx, "settings-policy-open_tabs-deny");
         workspace.read_with(cx, |workspace, _| {
             assert_eq!(
                 workspace.settings.agent_policy.get(PolicyRow::OpenTabs),
@@ -54842,6 +55241,71 @@ fn a_chart_and_its_dashboard_never_rerun_the_query(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn the_agent_shortcut_opens_a_resizable_panel_and_keeps_sql_shortcuts_out(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        resize_to(&workspace, cx, 1400., false);
+        cx.simulate_keystrokes("secondary-i");
+        settle(cx);
+        assert!(cx.debug_bounds("agent-panel").is_none());
+        workspace.update(cx, |w, cx| w.set_ai_features(true, cx));
+        settle(cx);
+        cx.simulate_input("select 42");
+        let before = history_sql(&workspace, cx);
+        cx.simulate_keystrokes("secondary-i");
+        settle(cx);
+        assert!(!editor_has_keyboard(&workspace, cx));
+        cx.simulate_keystrokes("secondary-enter");
+        settle(cx);
+        assert_eq!(history_sql(&workspace, cx), before);
+        cx.simulate_input("Draft question");
+        let panel = cx.debug_bounds("agent-panel").unwrap();
+        let edge = gpui::point(panel.left(), panel.center().y);
+        drag(cx, edge, edge - gpui::point(gpui::px(95.), gpui::px(0.)));
+        let wider = cx.debug_bounds("agent-panel").unwrap();
+        assert!(
+            wider.size.width > panel.size.width,
+            "{panel:?} to {wider:?}"
+        );
+        cx.simulate_keystrokes("secondary-i");
+        settle(cx);
+        assert!(cx.debug_bounds("agent-panel").is_none());
+        assert!(editor_has_keyboard(&workspace, cx));
+        cx.simulate_keystrokes("secondary-, secondary-i");
+        settle(cx);
+        assert!(cx.debug_bounds("agent-panel").is_none());
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        cx.simulate_keystrokes("secondary-shift-p");
+        cx.simulate_input("Toggle agent panel");
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        assert_eq!(
+            cx.debug_bounds("agent-panel").unwrap().size.width,
+            wider.size.width
+        );
+        cx.simulate_keystrokes("secondary-a secondary-c");
+        assert_eq!(
+            cx.read_from_clipboard().unwrap().text().unwrap(),
+            "Draft question"
+        );
+        resize_to(&workspace, cx, 700., false);
+        let narrow = cx.debug_bounds("agent-panel").unwrap();
+        assert!(narrow.size.width <= gpui::px(350.));
+        for selector in ["hide-chat", "send-chat"] {
+            let button = cx.debug_bounds(selector).unwrap();
+            assert_eq!(button.intersect(&narrow), button);
+        }
+        resize_to(&workspace, cx, 1400., false);
+        assert_eq!(
+            cx.debug_bounds("agent-panel").unwrap().size.width,
+            wider.size.width
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn chat_respects_ai_features_and_hands_focus_back_to_the_query(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite(cx);
@@ -54866,6 +55330,60 @@ fn chat_respects_ai_features_and_hands_focus_back_to_the_query(cx: &mut TestAppC
 }
 
 #[gpui::test]
+fn chat_checks_the_selected_agent_without_sending_or_losing_a_draft(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_resize(gpui::size(gpui::px(1060.), gpui::px(790.)));
+        workspace.update(cx, |w, cx| {
+            cx.set_global(InstalledAgent(false));
+            w.set_ai_features(true, cx);
+        });
+        settle(cx);
+        click_selector(cx, "agent-chat");
+        let panel = cx.debug_bounds("agent-panel").unwrap();
+        assert!(cx.debug_bounds("chat-example").is_none());
+        let install = cx.debug_bounds("install-connector").unwrap();
+        assert_eq!(install.intersect(&panel), install);
+        click_selector(cx, "agent-chat-input");
+        cx.simulate_input("A private draft");
+        press(cx, "enter");
+        click_selector(cx, "send-chat");
+        assert_eq!(workspace.read_with(cx, |w, _| w.chat_read_turn()), Some(0));
+        click_selector(cx, "check-agent");
+        assert!(cx.debug_bounds("agent-still-missing").is_some());
+        click_selector(cx, "install-connector");
+        assert!(cx.debug_bounds("agent-installation").is_none());
+        assert!(cx.debug_bounds("chat-example").is_some());
+        click_selector(cx, "copy-sign-in");
+        let login = cx.read_from_clipboard().unwrap().text().unwrap();
+        assert!(login.starts_with("node '") && login.ends_with("' cli login"));
+        assert!(login.contains("codex-acp") && login.contains("connectors"));
+        assert_eq!(workspace.read_with(cx, |w, _| w.chat_read_turn()), Some(0));
+        click_selector(cx, "chat-adapter");
+        click_selector(cx, "chat-option-2");
+        assert!(cx.debug_bounds("install-connector").is_none());
+        assert!(cx.debug_bounds("agent-still-missing").is_none());
+        click_selector(cx, "copy-sign-in");
+        assert_eq!(
+            cx.read_from_clipboard().unwrap().text().unwrap(),
+            "opencode auth login"
+        );
+        cx.update(|_, cx| cx.set_global(InstalledAgent(true)));
+        click_selector(cx, "check-agent");
+        assert!(cx.debug_bounds("agent-installation").is_none());
+        assert!(cx.debug_bounds("chat-example").is_some());
+        click_selector(cx, "agent-chat-input");
+        cx.simulate_keystrokes("secondary-a secondary-c");
+        assert_eq!(
+            cx.read_from_clipboard().unwrap().text().unwrap(),
+            "A private draft"
+        );
+        assert_eq!(workspace.read_with(cx, |w, _| w.chat_read_turn()), Some(0));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn chat_picker_fits_a_narrow_panel_and_switching_keeps_only_the_draft(cx: &mut TestAppContext) {
     use super::acp::{Adapter, Connection, Event};
     use crate::agent::policy::{PolicyLevel, PolicyRow};
@@ -54883,37 +55401,100 @@ fn chat_picker_fits_a_narrow_panel_and_switching_keeps_only_the_draft(cx: &mut T
         settle(cx);
         run_in_front(&workspace, cx, "select 42 as secret");
         click_selector(cx, "agent-chat");
+        let panel = cx.debug_bounds("agent-panel").unwrap();
+        let header = cx.debug_bounds("chat-header").unwrap();
+        let hero = cx.debug_bounds("chat-welcome-mark").unwrap();
+        let small = cx.debug_bounds("chat-provider-mark").unwrap();
+        assert!(hero.size.width > small.size.width && hero.top() > header.bottom());
+        assert_eq!(hero.intersect(&panel), hero);
+        assert!(cx.debug_bounds("copy-agent-command").is_none());
+        let mut bottom = hero.bottom();
+        for (selector, phrase) in [
+            ("chat-example", "dashboard"),
+            ("chat-explore", "duplicate"),
+            ("chat-sql", "SQL query"),
+        ] {
+            let bounds = cx.debug_bounds(selector).unwrap();
+            assert_eq!(bounds.intersect(&panel), bounds);
+            assert!(
+                bounds.top() >= bottom,
+                "{selector} overlaps another starter"
+            );
+            bottom = bounds.bottom();
+            click_selector(cx, selector);
+            // The first click focuses the editable draft. A second starter
+            // cannot replace it, even before the user starts typing.
+            click_selector(
+                cx,
+                if selector == "chat-sql" {
+                    "chat-example"
+                } else {
+                    "chat-sql"
+                },
+            );
+            cx.simulate_keystrokes("secondary-a secondary-c");
+            assert!(
+                cx.read_from_clipboard()
+                    .unwrap()
+                    .text()
+                    .unwrap()
+                    .contains(phrase)
+            );
+            cx.simulate_keystrokes("backspace");
+            settle(cx);
+        }
         cx.simulate_input("Draft question");
         click_selector(cx, "chat-columns");
-        let panel = cx.debug_bounds("agent-panel").unwrap();
-        let trigger = cx.debug_bounds("chat-adapter").unwrap();
-        assert!(trigger.left() >= panel.left() && trigger.right() <= panel.right());
         // GPUI's debug_bounds takes a static selector. Keep the picker test
         // in sync with the catalog as the adapter list changes.
-        let options: Vec<(&'static str, &'static str)> = Adapter::ALL
+        let options: Vec<(&'static str, &'static str, &'static str)> = Adapter::ALL
             .iter()
             .enumerate()
             .map(|(i, adapter)| {
                 let row: &'static str = format!("chat-option-{i}").leak();
                 let current: &'static str = format!("chat-current-{}", adapter.label()).leak();
-                (row, current)
+                let mark: &'static str = format!("chat-option-mark-{i}").leak();
+                (row, current, mark)
             })
             .collect();
         click_selector(cx, "chat-adapter");
         press(cx, "escape");
         assert!(!menu_is_up(cx));
-        for (i, &(row, selected)) in options.iter().enumerate() {
+        for (i, &(row, selected, _)) in options.iter().enumerate() {
             click_selector(cx, "chat-adapter");
-            for &(option, _) in &options {
-                assert!(cx.debug_bounds(option).is_some(), "{option}");
+            for &(option, _, mark) in &options {
+                let bounds = cx.debug_bounds(option).unwrap();
+                let logo = cx.debug_bounds(mark).unwrap();
+                assert!(logo.size.width > gpui::px(0.) && logo.size.width == logo.size.height);
+                assert_eq!(logo.intersect(&bounds), logo, "{mark} clipped in {option}");
             }
             click_selector(cx, row);
-            assert!(cx.debug_bounds(selected).is_some(), "{selected}");
+            let mut right = header.left();
+            for selector in ["chat-adapter", "chat-setup", "reset-chat", "hide-chat"] {
+                let button = cx.debug_bounds(selector).unwrap();
+                assert_eq!(button.intersect(&header), button, "{selector} clipped");
+                assert!(button.left() >= right, "{selector} overlaps its neighbor");
+                right = button.right();
+            }
+            let trigger = cx.debug_bounds("chat-adapter").unwrap();
+            let logo = cx.debug_bounds("chat-provider-mark").unwrap();
+            assert_eq!(logo.intersect(&trigger), logo);
+            assert!(
+                logo.right() <= cx.debug_bounds(selected).unwrap().left(),
+                "{selected}"
+            );
+            click_selector(cx, "chat-setup");
+            let details = cx.debug_bounds("chat-setup-details").unwrap();
+            let copy = cx.debug_bounds("copy-agent-command").unwrap();
+            assert_eq!(details.intersect(&panel), details);
+            assert_eq!(copy.intersect(&details), copy);
             click_selector(cx, "copy-agent-command");
             assert_eq!(
                 cx.read_from_clipboard().unwrap().text().unwrap(),
                 Adapter::ALL[i].command_label()
             );
+            click_selector(cx, "chat-setup");
+            assert!(cx.debug_bounds("copy-agent-command").is_none());
         }
         let (prompts, mut sent) = mpsc::channel(1);
         let (adapter, events) = mpsc::channel(4);
@@ -54926,9 +55507,11 @@ fn chat_picker_fits_a_narrow_panel_and_switching_keeps_only_the_draft(cx: &mut T
         click_selector(cx, "send-chat");
         assert_eq!(sent.try_recv().unwrap(), "Draft question");
         assert!(cx.debug_bounds("chat-adapter").is_none());
+        assert!(cx.debug_bounds("chat-provider-mark").is_some());
         adapter.try_send(Event::Done(true)).unwrap();
         settle(cx);
         assert!(cx.debug_bounds("chat-adapter").is_none());
+        assert!(cx.debug_bounds("chat-provider-mark").is_some());
         click_selector(cx, "reset-chat");
         assert!(adapter.is_closed());
         click_selector(cx, "chat-adapter");
@@ -54977,8 +55560,15 @@ fn chat_recovers_only_an_explicit_draft_after_a_hidden_request_disconnects(
                 "{selector} {button:?} clipped by {panel:?}"
             );
         };
-        for selector in ["chat-example", "copy-agent-command", "send-chat"] {
+        for selector in ["chat-example", "chat-setup", "send-chat"] {
             assert_visible(cx, selector);
+        }
+        let composer = cx.debug_bounds("chat-composer").unwrap();
+        let input = cx.debug_bounds("agent-chat-input").unwrap();
+        for selector in ["chat-mcp", "chat-columns", "send-chat"] {
+            let control = cx.debug_bounds(selector).unwrap();
+            assert_eq!(control.intersect(&composer), control, "{selector}");
+            assert!(input.bottom() <= control.top(), "{selector}");
         }
         click_selector(cx, "chat-example");
         assert!(sent.try_recv().is_err());
@@ -54987,6 +55577,7 @@ fn chat_recovers_only_an_explicit_draft_after_a_hidden_request_disconnects(
         assert!(prompt.contains("orders"));
         let question = prompt.lines().next().unwrap();
         assert!(question.contains("dashboard"));
+        assert_visible(cx, "chat-working");
         click_selector(cx, "hide-chat");
         let (answer, mut decision) = oneshot::channel();
         adapter
@@ -54999,6 +55590,16 @@ fn chat_recovers_only_an_explicit_draft_after_a_hidden_request_disconnects(
         settle(cx);
         click_selector(cx, "agent-chat-pending");
         assert!(cx.debug_bounds("chat-permission").is_some());
+        assert!(cx.debug_bounds("chat-working").is_none());
+        for selector in [
+            "chat-permission-scope",
+            "chat-permission-allow",
+            "chat-permission-deny",
+            "chat-composer",
+            "send-chat",
+        ] {
+            assert_visible(cx, selector);
+        }
         drop(adapter);
         settle(cx);
         assert!(cx.debug_bounds("chat-permission").is_none());
@@ -55151,7 +55752,7 @@ fn a_dashboard_keeps_the_readout_clear_of_table_paging(cx: &mut TestAppContext) 
         click_selector(cx, "dashboard");
         // debug_bounds gives the layout rectangle before the right
         // cluster clips its children. Check what can actually be painted.
-        let readout = cx.debug_bounds("query-readout").unwrap();
+        let readout = cx.debug_bounds("query-stats").unwrap();
         let paging = cx.debug_bounds("table-paging").unwrap();
         let right = cx.debug_bounds("status-right").unwrap();
         let visible = readout.intersect(&right);
@@ -55265,6 +55866,17 @@ fn chat_proposes_luau_without_opening_a_board_until_clicked(cx: &mut TestAppCont
 fn an_mcp_read_opens_a_board_without_a_grid_and_refreshes_only_on_confirmation(
     cx: &mut TestAppContext,
 ) {
+    exercise_mcp_board(cx, false)
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn approved_mcp_results_filter_and_refresh_together(cx: &mut TestAppContext) {
+    exercise_mcp_board(cx, true)
+}
+
+#[cfg(unix)]
+fn exercise_mcp_board(cx: &mut TestAppContext, multi: bool) {
     use super::acp::{Connection, Event};
     use crate::agent::policy::{PolicyLevel, PolicyRow};
     use tokio::sync::mpsc;
@@ -55287,7 +55899,9 @@ fn an_mcp_read_opens_a_board_without_a_grid_and_refreshes_only_on_confirmation(
             w.profile().unwrap().session.offers_result_views(cx)
         }));
         click_selector(cx, "agent-chat");
+        assert!(cx.debug_bounds("chat-tools-off").is_some());
         click_selector(cx, "chat-mcp");
+        assert!(cx.debug_bounds("chat-tools-on").is_some());
         let (prompts, mut sent) = mpsc::channel(1);
         let (adapter, events) = mpsc::channel(4);
         workspace.update(cx, |w, cx| {
@@ -55303,7 +55917,7 @@ fn an_mcp_read_opens_a_board_without_a_grid_and_refreshes_only_on_confirmation(
         assert!(prompt.contains("execute_sql") && prompt.contains("dbdelve-dashboard"));
         let session = workspace.read_with(cx, |w, _| w.chat_read_session().unwrap().to_owned());
         let sql = "SELECT name, id FROM birds ORDER BY id";
-        let read = |cx: &mut VisualTestContext, session: String| {
+        let read = |cx: &mut VisualTestContext, session: String, sql: &str| {
             let call = crate::agent::shim::testing::call_through_chat_shim(
                 crate::agent::socket_path().unwrap(),
                 "execute_sql",
@@ -55324,15 +55938,25 @@ fn an_mcp_read_opens_a_board_without_a_grid_and_refreshes_only_on_confirmation(
         };
         // An independent shim can request the very same approved read,
         // but is not allowed to attach its result to this conversation.
-        let unrelated = read(cx, super::acp::session_key().unwrap());
+        let unrelated = read(cx, super::acp::session_key().unwrap(), sql);
         assert!(!unrelated.contains("result_id:"));
-        let text = read(cx, session);
-        let id = text
-            .lines()
-            .last()
-            .unwrap()
-            .strip_prefix("DBDelve result_id: ")
-            .expect("read receipt");
+        let receipt = |sql: &str, cx: &mut VisualTestContext| {
+            read(cx, session.clone(), sql)
+                .lines()
+                .last()
+                .unwrap()
+                .strip_prefix("DBDelve result_id: ")
+                .expect("read receipt")
+                .to_owned()
+        };
+        let mut id = receipt(sql, cx);
+        if multi {
+            id.push(' ');
+            id.push_str(&receipt(
+                "SELECT id * 10 AS score, name FROM birds ORDER BY id DESC",
+                cx,
+            ));
+        }
         settle(cx);
 
         // A third row appears before the board even exists. Opening and
@@ -55346,6 +55970,14 @@ fn an_mcp_read_opens_a_board_without_a_grid_and_refreshes_only_on_confirmation(
             {"kind":"ranking","title":"By name","x":0,"aggregate":"count"},
             {"kind":"heatmap","title":"Sightings","x":0,"group":1,"aggregate":"count"}
         ]}"#;
+        let source = if multi {
+            source.replace(
+                r#""x":0,"aggregate":"count""#,
+                r#""dataset":1,"x":1,"y":0,"aggregate":"sum""#,
+            )
+        } else {
+            source.to_owned()
+        };
         adapter
             .try_send(Event::Text(format!(
                 "```dbdelve-dashboard\nresult_id: {id}\n{source}\n```"
@@ -55354,20 +55986,47 @@ fn an_mcp_read_opens_a_board_without_a_grid_and_refreshes_only_on_confirmation(
         adapter.try_send(Event::Done(true)).unwrap();
         settle(cx);
         assert_eq!(front_dialog(&workspace, cx), None);
+        assert!(cx.debug_bounds("chat-dashboard-source").is_some());
         assert!(cx.debug_bounds("chat-dashboard-sql").is_some());
+        if multi {
+            assert!(cx.debug_bounds("chat-dashboard-sql-1").is_some());
+        }
         click_selector(cx, "open-chat-dashboard");
         assert_eq!(front_dialog(&workspace, cx), Some("board"));
         let rows = |cx: &mut VisualTestContext| {
-            workspace.read_with(cx, |w, _| w.board.as_ref().unwrap().visible_rows())
+            workspace.read_with(cx, |w, _| {
+                let board = w.board.as_ref().unwrap();
+                let n = board.visible_rows();
+                if multi {
+                    assert_eq!(board.visible_in(1), n);
+                }
+                n
+            })
         };
         assert_eq!(rows(cx), 2);
+        if multi {
+            assert!(cx.debug_bounds("board-card-0-dataset-1").is_some());
+            assert!(cx.debug_bounds("board-card-1-dataset-0").is_some());
+        }
         click_selector(cx, "board-rank-0-0");
         assert_eq!(rows(cx), 1);
-        click_selector(cx, "board-clear");
+        click_selector(cx, "board-back");
+        assert_eq!(rows(cx), 2, "restore both original result snapshots");
+        click_selector(cx, "board-forward");
+        assert_eq!(rows(cx), 1);
+        click_selector(cx, "board-filter-all");
+        assert_eq!(rows(cx), 2, "clear the name even when ranked in dataset 1");
         assert!(cx.debug_bounds("board-heat-1-0-1").is_none());
         click_selector(cx, "board-heat-1-1-1");
         assert_eq!(rows(cx), 1);
-        click_selector(cx, "board-selection-1");
+        click_selector(
+            cx,
+            if multi {
+                "board-selection-0-1"
+            } else {
+                "board-selection-1"
+            },
+        );
         assert_eq!(rows(cx), 1, "the name filter remains");
         click_selector(cx, "board-filter-1");
         assert_eq!(rows(cx), 2);
@@ -55375,9 +56034,14 @@ fn an_mcp_read_opens_a_board_without_a_grid_and_refreshes_only_on_confirmation(
         press(cx, "escape");
         assert_eq!(rows(cx), 2);
         click_selector(cx, "board-refresh");
+        if multi {
+            assert!(cx.debug_bounds("board-sql-1").is_some());
+        }
         click_selector(cx, "board-refresh-confirm");
         settle(cx);
         assert_eq!(rows(cx), 3);
+        click_selector(cx, "board-back");
+        assert_eq!(rows(cx), 3, "old filters cannot reach refreshed rows");
         assert!(sent.try_recv().is_err(), "refresh never prompts the agent");
         click_selector(cx, "board-save");
         click_selector(cx, "board-save-snapshot");
@@ -55386,6 +56050,14 @@ fn an_mcp_read_opens_a_board_without_a_grid_and_refreshes_only_on_confirmation(
         });
         assert_eq!(saved.boards[0].data.rows.len(), 3);
         assert!(saved.boards[0].refresh.is_none());
+        if multi {
+            assert_eq!(saved.boards[0].extra[0].data.rows.len(), 3);
+            assert!(saved.boards[0].extra[0].refresh.is_none());
+            click_selector(cx, "board-library");
+            click_selector(cx, "board-load-0");
+            click_selector(cx, "board-filter-1");
+            assert_eq!(rows(cx), 1);
+        }
         click_selector(cx, "board-close");
         assert!(!workspace.read_with(cx, |w, cx| {
             w.profile().unwrap().session.offers_result_views(cx)
@@ -55415,6 +56087,414 @@ fn a_wide_board_table_pages_through_every_column(cx: &mut TestAppContext) {
         click_selector(cx, "board-prev-columns-0");
         assert!(cx.debug_bounds("board-column-0-0").is_some());
         click_selector(cx, "board-close");
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn grouped_ratios_rank_weighted_totals_and_filter_local_rows(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        run_in_front(
+            &workspace,
+            cx,
+            "SELECT 'Jan' AS month, 'West' AS region, 9 AS amount, 1 AS items
+             UNION ALL SELECT 'Jan','West',1,9 UNION ALL SELECT 'Feb','West',10,10
+             UNION ALL SELECT 'Jan','East',2,1 UNION ALL SELECT 'Feb','North',3,0",
+        );
+        resize_to(&workspace, cx, 1350., false);
+        let history = history_sql(&workspace, cx);
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_board(
+                r#"return dashboard { title="Refund per item", cards={
+                    ranking {title="Regions", x=1, y=2, denominator=3, aggregate="ratio"},
+                    heatmap {title="Months", x=0, group=1, y=2, denominator=3, aggregate="ratio", relative=true}
+                } }"#
+                    .into(),
+                window,
+                cx,
+            )
+        });
+        settle(cx);
+        let rows = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |w, _| w.board.as_ref().unwrap().visible_rows())
+        };
+        assert_eq!(rows(cx), 5);
+        let card = cx.debug_bounds("board-card-1").unwrap();
+        let legend = cx.debug_bounds("board-heat-legend-1").unwrap();
+        assert!(legend.size.width > gpui::px(0.) && legend.size.height > gpui::px(0.));
+        assert!(legend.left() >= card.left() && legend.right() <= card.right());
+        assert!(legend.bottom() <= cx.debug_bounds("board-heat-1-0-0").unwrap().top());
+        // North has no defined rate and cannot be clicked.
+        assert!(cx.debug_bounds("board-rank-0-2").is_none());
+        assert!(cx.debug_bounds("board-heat-1-2-1").is_none());
+        // West ranks second at 20/20, behind East at 2/1. Averaging
+        // individual rates would put West first.
+        click_selector(cx, "board-rank-0-1");
+        assert_eq!(rows(cx), 3);
+        assert!(cx.debug_bounds("board-heat-1-1-0").is_none());
+        click_selector(cx, "board-heat-1-0-0");
+        assert_eq!(rows(cx), 2);
+        click_selector(cx, "board-clear");
+        assert_eq!(rows(cx), 5);
+        assert_eq!(history_sql(&workspace, cx), history);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn ranking_widths_interpolate_only_while_the_same_categories_hold_rank(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.update(|_, cx| cx.set_reduce_motion(false));
+        run_in_front(
+            &workspace,
+            cx,
+            "SELECT 'Jan' AS month, 'West' AS region, 10 AS sales
+             UNION ALL SELECT 'Jan','East',2 UNION ALL SELECT 'Feb','West',2
+             UNION ALL SELECT 'Feb','East',6",
+        );
+        let history = history_sql(&workspace, cx);
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_board(
+                r#"return dashboard { title="Sales", filter=0, animate=true, cards={
+                    ranking { title="Regions", x=1, y=2, aggregate="sum" }
+                } }"#
+                    .into(),
+                window,
+                cx,
+            )
+        });
+        settle(cx);
+        let width =
+            |cx: &mut VisualTestContext| cx.debug_bounds("board-rank-fill-0-1").unwrap().size.width;
+        let advance = |cx: &mut VisualTestContext| {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(125));
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            width(cx)
+        };
+        // East moves from 8/12 to 2/10 of the leading bar.
+        let initial = width(cx);
+        click_selector(cx, "board-filter-0");
+        let midway = advance(cx);
+        let january = advance(cx);
+        assert!(initial > midway && midway > january);
+        // February puts West in second place. Never reuse East's width.
+        click_selector(cx, "board-filter-1");
+        let february = width(cx);
+        assert!(february > january && february < initial);
+        assert_eq!(advance(cx), february);
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        click_selector(cx, "board-clear");
+        assert_eq!(width(cx), initial);
+        click_selector(cx, "board-filter-0");
+        assert_eq!(width(cx), january);
+        assert_eq!(history_sql(&workspace, cx), history);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn board_history_restores_ranges_and_two_axis_filters_without_sql(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        run_in_front(
+            &workspace,
+            cx,
+            "SELECT 'Jan' AS month, 'West' AS region
+             UNION ALL SELECT 'Jan','East' UNION ALL SELECT 'Feb','West'
+             UNION ALL SELECT 'Feb','East' UNION ALL SELECT 'Mar','West'
+             UNION ALL SELECT 'Mar','East'",
+        );
+        resize_to(&workspace, cx, 1180., false);
+        let history = history_sql(&workspace, cx);
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_board(
+                r#"return dashboard {title="Orders", range=0, filter=1, cards={
+                    heatmap {title="Counts", x=0, group=1, aggregate="count", wide=true}
+                }}"#
+                .into(),
+                window,
+                cx,
+            )
+        });
+        settle(cx);
+        let rows = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |w, _| w.board.as_ref().unwrap().visible_rows())
+        };
+        click_selector(cx, "board-range-start");
+        click_selector(cx, "board-range-start-1");
+        assert_eq!(rows(cx), 4);
+        click_selector(cx, "board-heat-0-1-1");
+        assert_eq!(rows(cx), 1);
+        click_selector(cx, "board-back");
+        assert_eq!(rows(cx), 4, "one step removes both dimensions");
+        click_selector(cx, "board-back");
+        assert_eq!(rows(cx), 6);
+        click_selector(cx, "board-forward");
+        assert_eq!(rows(cx), 4);
+        click_selector(cx, "board-forward");
+        assert_eq!(rows(cx), 1);
+        click_selector(cx, "board-filter-all");
+        assert_eq!(rows(cx), 2, "both regions in the selected month");
+        click_selector(cx, "board-selection-0");
+        assert_eq!(rows(cx), 4, "the date range still applies");
+        click_selector(cx, "board-back");
+        assert_eq!(rows(cx), 2);
+        click_selector(cx, "board-back");
+        assert_eq!(rows(cx), 1, "restore the region in one step");
+        click_selector(cx, "board-clear");
+        assert_eq!(rows(cx), 6);
+        click_selector(cx, "board-back");
+        assert_eq!(rows(cx), 1);
+        click_selector(cx, "board-selection-0");
+        assert_eq!(rows(cx), 2, "the restored range and region still apply");
+        click_selector(cx, "board-forward");
+        assert_eq!(rows(cx), 2, "a new selection replaces the forward path");
+        click_selector(cx, "board-range-reset");
+        assert_eq!(rows(cx), 3);
+        click_selector(cx, "board-back");
+        assert_eq!(rows(cx), 2);
+        assert_eq!(history_sql(&workspace, cx), history);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn board_filter_menus_stay_closed_during_refresh_and_recover_on_failure(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        run_in_front(
+            &workspace,
+            cx,
+            "SELECT 'A' AS store, 'Jan' AS month
+             UNION ALL SELECT 'B','Jan' UNION ALL SELECT 'C','Jan'
+             UNION ALL SELECT 'D','Feb' UNION ALL SELECT 'E','Feb'
+             UNION ALL SELECT 'F','Feb'",
+        );
+        resize_to(&workspace, cx, 1180., false);
+        let history = history_sql(&workspace, cx);
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_board(
+                r#"{"title":"Orders","filter":0,"cards":[
+                    {"kind":"bar","title":"By month","x":1,"aggregate":"count"}
+                ]}"#
+                .into(),
+                window,
+                cx,
+            );
+            w.board.as_mut().unwrap().hold_refresh(1);
+            cx.notify();
+        });
+        settle(cx);
+        let rows = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |w, _| w.board.as_ref().unwrap().visible_rows())
+        };
+        // A disabled button alone does not stop its dropdown wrapper opening.
+        for trigger in ["board-filter-more", "board-drill-0"] {
+            click_selector(cx, trigger);
+            assert!(!menu_is_up(cx), "{trigger} opened during refresh");
+        }
+        assert_eq!(rows(cx), 6);
+        workspace.update(cx, |w, cx| {
+            w.board_refreshed(1, Err("Read failed".into()), cx)
+        });
+        settle(cx);
+        click_selector(cx, "board-filter-more");
+        assert!(menu_is_up(cx));
+        cx.simulate_keystrokes("up");
+        press(cx, "enter");
+        assert_eq!(rows(cx), 1);
+        click_selector(cx, "board-back");
+        assert_eq!(rows(cx), 6);
+        click_selector(cx, "board-drill-0");
+        assert!(menu_is_up(cx));
+        cx.simulate_keystrokes("down");
+        press(cx, "enter");
+        assert_eq!(rows(cx), 3);
+        assert_eq!(history_sql(&workspace, cx), history);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn board_range_tracks_labels_and_resets_without_rerunning_sql(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(
+            cx,
+            "CREATE TABLE traffic (month TEXT, region TEXT, orders INTEGER, visits INTEGER);
+             INSERT INTO traffic VALUES
+                ('Jan','West',5,20), ('Jan','East',5,20),
+                ('Feb','West',5,20), ('Feb','East',5,20),
+                ('Mar','West',5,20), ('Mar','East',5,20),
+                ('Apr','West',5,20), ('Apr','East',5,20),
+                ('May','West',5,20), ('May','East',5,20);",
+        );
+        run_in_front(
+            &workspace,
+            cx,
+            "SELECT month, region, orders, visits FROM traffic ORDER BY rowid",
+        );
+        resize_to(&workspace, cx, 1180., false);
+        let history = history_sql(&workspace, cx);
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_board(
+                r#"{"title":"Rates","filter":1,"range":0,"cards":[
+                    {"kind":"kpi","title":"Rate","aggregate":"ratio","y":2,"denominator":3,"format":"percent"},
+                    {"kind":"table","title":"Records"}
+                ]}"#.into(), window, cx)
+        });
+        settle(cx);
+        let rows = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |w, _| w.board.as_ref().unwrap().visible_rows())
+        };
+        assert_eq!(rows(cx), 10);
+        click_selector(cx, "board-range-end");
+        click_selector(cx, "board-range-end-2");
+        assert_eq!(rows(cx), 6);
+        click_selector(cx, "board-filter-0");
+        assert_eq!(rows(cx), 3);
+        click_selector(cx, "board-range-start");
+        click_selector(cx, "board-range-start-1");
+        assert_eq!(rows(cx), 2);
+        click_selector(cx, "board-back");
+        assert_eq!(rows(cx), 3);
+        // Hold the refresh across clicks without racing a real SQLite query.
+        workspace.update(cx, |w, cx| {
+            w.board.as_mut().unwrap().hold_refresh(1);
+            cx.notify();
+        });
+        settle(cx);
+        click_selector(cx, "board-range-start");
+        assert!(cx.debug_bounds("board-range-start-1").is_none());
+        click_selector(cx, "board-range-end");
+        assert!(cx.debug_bounds("board-range-end-2").is_none());
+        click_selector(cx, "board-range-reset");
+        assert_eq!(rows(cx), 3);
+        let click_april = |cx: &mut VisualTestContext| {
+            let track = cx.debug_bounds("board-range-track").unwrap();
+            let mut point = track.center();
+            point.x = track.left() + track.size.width * 0.75;
+            cx.simulate_click(point, gpui::Modifiers::default());
+            settle(cx);
+        };
+        click_april(cx);
+        assert_eq!(rows(cx), 3);
+        workspace.update(cx, |w, cx| {
+            w.board_refreshed(1, Err("Read failed".into()), cx)
+        });
+        settle(cx);
+        click_selector(cx, "board-forward");
+        assert_eq!(rows(cx), 2, "failed refresh preserves the forward path");
+        click_selector(cx, "board-range-reset");
+        assert_eq!(rows(cx), 5, "reset keeps the selected region");
+        click_april(cx);
+        assert_eq!(rows(cx), 4);
+        click_selector(cx, "board-back");
+        assert_eq!(rows(cx), 5);
+        click_selector(cx, "board-forward");
+        assert_eq!(rows(cx), 4);
+        click_selector(cx, "board-clear");
+        assert_eq!(rows(cx), 10);
+        click_selector(cx, "board-close");
+        assert_eq!(history_sql(&workspace, cx), history);
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn database_tools_stay_scoped_to_the_selected_chat_and_provider(cx: &mut TestAppContext) {
+    use super::acp::{Connection, Event};
+    use tokio::sync::mpsc;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_connections(
+            cx,
+            BIRDS,
+            "ai_features = true",
+            &sqlite_profile("birds", "Birds", "agent_visible = true"),
+        );
+        cx.executor().allow_parking();
+        front_saved_sqlite(&workspace, cx);
+        resize_to(&workspace, cx, 1450., false);
+        let connect = |cx: &mut VisualTestContext| {
+            let (prompts, sent) = mpsc::channel(4);
+            let (peer, events) = mpsc::channel(4);
+            workspace.update(cx, |w, cx| {
+                w.chat
+                    .as_mut()
+                    .unwrap()
+                    .listen(Connection { prompts, events }, cx)
+            });
+            (peer, sent)
+        };
+        let send = |cx: &mut VisualTestContext, text: &str| {
+            click_selector(cx, "agent-chat-input");
+            cx.simulate_input(text);
+            click_selector(cx, "send-chat");
+        };
+        let session = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |w, _| w.chat_read_session().map(str::to_owned))
+        };
+        click_selector(cx, "agent-chat");
+        assert!(cx.debug_bounds("chat-tools-off").is_some());
+        let (plain, mut sent) = connect(cx);
+        send(cx, "Explain GROUP BY");
+        assert_eq!(sent.try_recv().unwrap(), "Explain GROUP BY");
+        assert_eq!(agent_mark_state(&workspace, cx), None);
+        plain.try_send(Event::Done(true)).unwrap();
+        settle(cx);
+
+        // Existing sessions never gain tools, even after the user starts
+        // serving agents and the current profile is already shared.
+        workspace.update(cx, |w, cx| w.turn_on_agent_access(cx));
+        settle(cx);
+        assert!(agent_mark_state(&workspace, cx).is_some());
+        assert!(cx.debug_bounds("chat-tools-off").is_some());
+        send(cx, "Show an example");
+        assert_eq!(sent.try_recv().unwrap(), "Show an example");
+        assert!(session(cx).is_none());
+        plain.try_send(Event::Done(true)).unwrap();
+        settle(cx);
+        click_selector(cx, "reset-chat");
+
+        click_selector(cx, "chat-mcp");
+        assert!(cx.debug_bounds("chat-tools-on").is_some());
+        click_selector(cx, "chat-adapter");
+        click_selector(cx, "chat-option-1");
+        assert!(cx.debug_bounds("chat-tools-off").is_some());
+        let (peer, mut sent) = connect(cx);
+        send(cx, "Keep it plain");
+        assert_eq!(sent.try_recv().unwrap(), "Keep it plain");
+        assert!(session(cx).is_none());
+        peer.try_send(Event::Failed("Disconnected")).unwrap();
+        settle(cx);
+        click_selector(cx, "restore-chat");
+        assert!(cx.debug_bounds("chat-tools-off").is_some());
+        assert!(agent_mark_state(&workspace, cx).is_some());
+
+        click_selector(cx, "chat-mcp");
+        let (peer, mut sent) = connect(cx);
+        click_selector(cx, "send-chat");
+        assert!(sent.try_recv().unwrap().starts_with("Keep it plain"));
+        let key = session(cx).unwrap();
+        peer.try_send(Event::Done(true)).unwrap();
+        settle(cx);
+        click_selector(cx, "reset-chat");
+        assert!(cx.debug_bounds("chat-tools-off").is_some());
+        click_selector(cx, "chat-adapter");
+        click_selector(cx, "chat-option-0");
+        click_selector(cx, "chat-mcp");
+        let (_peer, mut sent) = connect(cx);
+        send(cx, "Show sales");
+        assert!(sent.try_recv().unwrap().contains("execute_sql"));
+        assert_ne!(session(cx).unwrap(), key);
+        workspace.update(cx, |w, cx| w.disconnect_agents(cx));
+        settle(cx);
+        assert!(session(cx).is_none());
+        assert!(cx.debug_bounds("agent-panel").is_none());
         quit(workspace, cx);
     });
 }

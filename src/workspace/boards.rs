@@ -2,7 +2,7 @@
 //! never touch SQL, a result tab's sort order or its pending edits.
 
 use super::board_data::{self, Board, Library, Source};
-use super::result_chart::{self as chart, Snapshot, number, short};
+use super::result_chart::{self as chart, Snapshot, number, operand, short};
 use super::visual::{self, Aggregate, Card, Kind};
 use super::*;
 use crate::ui::{choice_button, icon_label_button};
@@ -13,43 +13,57 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
+mod datasets;
+mod history;
+mod motion;
+mod range;
+mod table;
+use datasets::Projection;
 mod rich;
+use range::OrderedRange;
 
 const PAGE: usize = 6;
 const TABLE_COLUMNS: usize = 12;
 
+fn dataset_summary(board: &Board) -> String {
+    let rows = board.datasets().map(|d| d.rows.len()).sum::<usize>();
+    let count = board.extra.len() + 1;
+    if count == 1 {
+        format!("{rows} rows")
+    } else {
+        format!("{rows} rows across {count} datasets")
+    }
+}
+
 fn starter(data: &db::QueryResult) -> String {
-    let numeric = |i| {
-        data.rows
-            .iter()
-            .take(32)
-            .any(|r| number(r.get(i)).is_some())
-    };
-    let x = (0..data.columns.len()).find(|&i| !numeric(i)).unwrap_or(0);
-    let mut measures = (0..data.columns.len()).filter(|&i| i != x && numeric(i));
-    let y = measures.next();
-    let second = measures.next();
+    let (x, y, second) = chart::suggested_columns(data);
     let name = |i: usize| short(&data.columns[i].name);
     let mut cards = vec![Card {
+        dataset: 0,
         group: None,
+        denominator: None,
         format: Default::default(),
         title: "Rows".into(),
         kind: Kind::Kpi,
         x: None,
         y: None,
         aggregate: Aggregate::Count,
+        relative: false,
         wide: false,
     }];
     if let Some(i) = y {
         for (title, aggregate) in [("Total", Aggregate::Sum), ("Average", Aggregate::Avg)] {
             cards.push(Card {
+                dataset: 0,
                 group: None,
+                denominator: None,
                 format: Default::default(),
                 title: format!("{title} {}", name(i)),
                 kind: Kind::Kpi,
                 x: None,
                 y: Some(i),
                 aggregate,
+                relative: false,
                 wide: false,
             });
         }
@@ -62,7 +76,9 @@ fn starter(data: &db::QueryResult) -> String {
         )
     };
     cards.push(Card {
+        dataset: 0,
         group: None,
+        denominator: None,
         format: Default::default(),
         title: title(y),
         kind: Kind::Bar,
@@ -73,11 +89,14 @@ fn starter(data: &db::QueryResult) -> String {
         } else {
             Aggregate::Count
         },
+        relative: false,
         wide: y.is_none(),
     });
     if let Some(i) = y {
         cards.push(Card {
+            dataset: 0,
             group: None,
+            denominator: None,
             format: Default::default(),
             title: second
                 .map(|j| title(Some(j)))
@@ -90,22 +109,28 @@ fn starter(data: &db::QueryResult) -> String {
             } else {
                 Aggregate::Avg
             },
+            relative: false,
             wide: false,
         });
     }
     cards.push(Card {
+        dataset: 0,
         group: None,
+        denominator: None,
         format: Default::default(),
         title: "Records".into(),
         kind: Kind::Table,
         x: None,
         y: None,
         aggregate: Aggregate::None,
+        relative: false,
         wide: true,
     });
     serde_json::to_string_pretty(&visual::Board {
         title: format!("{} overview", y.map(name).unwrap_or_else(|| name(x))),
         filter: Some(x),
+        animate: false,
+        range: None,
         cards,
     })
     .expect("board fields are JSON values")
@@ -113,6 +138,7 @@ fn starter(data: &db::QueryResult) -> String {
 
 #[derive(Clone, Copy, PartialEq)]
 struct Selection {
+    dataset: usize,
     column: usize,
     row: usize,
 }
@@ -125,6 +151,7 @@ struct Category {
 fn categories(
     data: &db::QueryResult,
     rows: &[usize],
+    dataset: usize,
     column: usize,
     group: bool,
 ) -> (Vec<Category>, Vec<usize>) {
@@ -157,40 +184,101 @@ fn categories(
         }
         choices.push(Category {
             label,
-            key: Selection { column, row },
+            key: Selection {
+                dataset,
+                column,
+                row,
+            },
         });
     }
     (choices, slots)
 }
 
+// Preserve small contributions when large positive and negative amounts
+// cancel (Neumaier summation). An overflowing sum remains undefined.
+fn add_compensated(value: &mut f64, correction: &mut f64, term: f64) {
+    let sum = *value + term;
+    *correction += if value.abs() >= term.abs() {
+        (*value - sum) + term
+    } else {
+        (term - sum) + *value
+    };
+    *value = sum;
+}
+
 #[derive(Clone, Default)]
 struct Measure {
     value: f64,
+    denominator: f64,
+    corrections: [f64; 2],
     count: usize,
+    populated: bool,
 }
+
 impl Measure {
-    fn push(&mut self, aggregate: Aggregate, value: f64) {
-        self.value = match aggregate {
-            Aggregate::Min if self.count > 0 => self.value.min(value),
-            Aggregate::Max if self.count > 0 => self.value.max(value),
-            _ => self.value + value,
-        };
+    fn push(&mut self, data: &db::QueryResult, row: usize, card: &Card) -> bool {
+        self.populated = true;
+        let cell = |column| data.rows[row].get(column);
+        if card.aggregate == Aggregate::Ratio {
+            // Both sums must describe the same set of rows.
+            let (Some(top), Some(bottom)) = (
+                operand(card.y.and_then(cell)),
+                operand(card.denominator.and_then(cell)),
+            ) else {
+                return false;
+            };
+            add_compensated(&mut self.value, &mut self.corrections[0], top);
+            add_compensated(&mut self.denominator, &mut self.corrections[1], bottom);
+        } else {
+            let value = if card.aggregate == Aggregate::Count {
+                1.
+            } else if let Some(value) = number(card.y.and_then(cell)) {
+                value
+            } else {
+                return false;
+            };
+            match card.aggregate {
+                Aggregate::Sum | Aggregate::Avg => {
+                    add_compensated(&mut self.value, &mut self.corrections[0], value)
+                }
+                Aggregate::Min if self.count > 0 => self.value = self.value.min(value),
+                Aggregate::Max if self.count > 0 => self.value = self.value.max(value),
+                _ => self.value += value,
+            }
+        }
         self.count += 1;
+        true
     }
-    fn result(&self, aggregate: Aggregate) -> Option<f64> {
-        if self.count == 0 && aggregate != Aggregate::Count {
+
+    fn denominator(&self) -> f64 {
+        self.denominator + self.corrections[1]
+    }
+
+    fn result(&self, card: &Card) -> Option<f64> {
+        if self.count == 0 && card.aggregate != Aggregate::Count {
             return None;
         }
-        Some(if aggregate == Aggregate::Avg {
-            self.value / self.count as f64
-        } else {
-            self.value
-        })
+        let top = self.value + self.corrections[0];
+        match card.aggregate {
+            Aggregate::Avg => Some(top / self.count as f64),
+            Aggregate::Ratio => {
+                let bottom = self.denominator();
+                if bottom == 0. || !bottom.is_finite() || !top.is_finite() {
+                    return None;
+                }
+                let ratio = top / bottom;
+                (ratio.is_finite()
+                    && (ratio != 0. || top == 0.)
+                    && (card.format != visual::Format::Percent || (100. * ratio).is_finite()))
+                .then_some(ratio)
+            }
+            _ => Some(top),
+        }
     }
 }
 
 enum Content {
-    Kpi(String),
+    Kpi(String, Option<f64>),
     Plot(Snapshot, Arc<Vec<Category>>),
     Ranking(rich::Ranking),
     Heatmap(rich::Heatmap),
@@ -201,17 +289,10 @@ struct View {
     caption: String,
 }
 
-fn amount(data: &db::QueryResult, row: usize, card: &Card) -> Option<f64> {
-    if card.aggregate == Aggregate::Count {
-        Some(1.)
-    } else {
-        card.y.and_then(|y| number(data.rows[row].get(y)))
-    }
-}
-
 fn caption(data: &db::QueryResult, card: &Card, skipped: usize) -> String {
     let mut caption = match card.aggregate {
         Aggregate::Count => "Row count",
+        Aggregate::Ratio => "Ratio",
         Aggregate::Sum => "Sum",
         Aggregate::Avg => "Average",
         Aggregate::Min => "Minimum",
@@ -222,10 +303,22 @@ fn caption(data: &db::QueryResult, card: &Card, skipped: usize) -> String {
     if let Some(y) = card.y {
         caption.push_str(&format!(" · {}", short(&data.columns[y].name)));
     }
+    if let Some(column) = card.denominator {
+        caption.push_str(&format!(" / {}", short(&data.columns[column].name)));
+    }
     if skipped > 0 {
         caption.push_str(&format!(" · {skipped} skipped"));
     }
     caption
+}
+
+fn kpi(card: &Card, value: Option<f64>) -> Content {
+    Content::Kpi(
+        value
+            .map(|n| card.format.display(n))
+            .unwrap_or_else(|| "—".into()),
+        value,
+    )
 }
 
 fn project(data: &db::QueryResult, card: &Card, rows: &[usize]) -> View {
@@ -241,25 +334,22 @@ fn project(data: &db::QueryResult, card: &Card, rows: &[usize]) -> View {
     let aggregate = card.aggregate;
     let (groups, slots) = card
         .x
-        .map(|x| categories(data, rows, x, aggregate != Aggregate::None))
+        .map(|x| categories(data, rows, card.dataset, x, aggregate != Aggregate::None))
         .unwrap_or_default();
     let mut totals = vec![Measure::default(); groups.len().max(1)];
     let mut skipped = 0;
     for (i, &row) in rows.iter().enumerate() {
-        if let Some(value) = amount(data, row, card) {
-            totals[slots.get(i).copied().unwrap_or(0)].push(aggregate, value);
-        } else {
+        if !totals[slots.get(i).copied().unwrap_or(0)].push(data, row, card) {
             skipped += 1;
         }
     }
     let mut caption = caption(data, card, skipped);
     let content = if card.kind == Kind::Kpi {
-        Content::Kpi(
-            totals[0]
-                .result(aggregate)
-                .map(|v| card.format.display(v))
-                .unwrap_or_else(|| "—".into()),
-        )
+        let total = &totals[0];
+        if aggregate == Aggregate::Ratio && total.count != 0 && total.denominator() == 0. {
+            caption.push_str(" · Zero denominator");
+        }
+        kpi(card, total.result(card))
     } else if card.kind == Kind::Ranking {
         Content::Ranking(rich::Ranking::new(groups, totals, card, &mut caption))
     } else {
@@ -267,7 +357,7 @@ fn project(data: &db::QueryResult, card: &Card, rows: &[usize]) -> View {
         let mut choices = vec![];
         let mut omitted = 0;
         for (group, total) in groups.into_iter().zip(totals) {
-            if let Some(v) = total.result(aggregate) {
+            if let Some(v) = total.result(card) {
                 if points.len() >= chart::LIMIT || !chart::plottable(v) {
                     omitted += 1;
                     continue;
@@ -298,82 +388,15 @@ fn project(data: &db::QueryResult, card: &Card, rows: &[usize]) -> View {
 }
 
 struct Canvas {
+    history: history::FilterHistory,
+    motion: motion::Motion,
     board: Board,
     spec: visual::Board,
     filters: Arc<Vec<Category>>,
     selections: Vec<Selection>,
-    rows: Vec<usize>,
+    range: Option<OrderedRange>,
+    sets: Vec<Projection>,
     views: Vec<View>,
-    page: usize,
-    column_page: usize,
-}
-
-impl Canvas {
-    fn new(board: Board) -> Result<Self, String> {
-        let spec = visual::parse(&board.source, board.data.columns.len())?;
-        let all: Vec<_> = (0..board.data.rows.len()).collect();
-        let filters = Arc::new(
-            spec.filter
-                .map(|x| categories(&board.data, &all, x, true).0)
-                .unwrap_or_default(),
-        );
-        let mut canvas = Self {
-            board,
-            spec,
-            filters,
-            selections: vec![],
-            rows: vec![],
-            views: vec![],
-            page: 0,
-            column_page: 0,
-        };
-        canvas.select(None);
-        Ok(canvas)
-    }
-    fn selected(&self, key: Selection) -> bool {
-        let rows = &self.board.data.rows;
-        self.selections.iter().any(|s| {
-            s.column == key.column && rows[s.row].get(s.column) == rows[key.row].get(key.column)
-        })
-    }
-
-    fn select(&mut self, selection: Option<Selection>) {
-        self.select_keys(selection.as_slice());
-    }
-
-    fn select_keys(&mut self, keys: &[Selection]) {
-        if keys.is_empty() {
-            self.selections.clear();
-        }
-        for &key in keys {
-            self.selections.retain(|s| s.column != key.column);
-            self.selections.push(key);
-        }
-        self.recompute();
-    }
-
-    fn clear_column(&mut self, column: usize) {
-        self.selections.retain(|s| s.column != column);
-        self.recompute();
-    }
-
-    fn recompute(&mut self) {
-        let data = &self.board.data;
-        self.rows = (0..data.rows.len())
-            .filter(|&i| {
-                self.selections
-                    .iter()
-                    .all(|s| data.rows[i].get(s.column) == data.rows[s.row].get(s.column))
-            })
-            .collect();
-        self.views = self
-            .spec
-            .cards
-            .iter()
-            .map(|card| project(data, card, &self.rows))
-            .collect();
-        self.page = 0;
-    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -393,6 +416,7 @@ pub(super) struct Studio {
     page: Page,
     feedback: Option<Result<String, String>>,
     pending: Option<u64>,
+    queries: Vec<Entity<TextareaState>>,
 }
 
 impl Studio {
@@ -409,6 +433,7 @@ impl Studio {
             editor: None,
             feedback: None,
             pending: None,
+            queries: vec![],
         }
     }
     fn from_bounded(
@@ -416,6 +441,7 @@ impl Studio {
         data: Arc<db::QueryResult>,
         source: String,
         refresh: Option<Source>,
+        extra: Vec<board_data::Dataset>,
     ) -> Result<Self, String> {
         let source = if source.is_empty() {
             starter(&data)
@@ -427,6 +453,7 @@ impl Studio {
             data,
             source,
             refresh,
+            extra,
         })?;
         canvas.board.name = canvas.spec.title.trim().to_owned();
         Ok(Self::new(Library::load(profile)?, Some(canvas)))
@@ -451,8 +478,12 @@ impl Studio {
         let mut board = canvas.board.clone();
         if !linked {
             board.refresh = None;
+            for dataset in &mut board.extra {
+                dataset.refresh = None;
+            }
         }
         self.library.save(board.clone())?;
+        self.queries.clear();
         canvas.board = board;
         self.editor = None;
         self.page = Page::View;
@@ -479,16 +510,16 @@ impl Workspace {
             return;
         }
         let studio = board_data::bounded(grid.result()).and_then(|data| {
-            Studio::from_bounded(profile, data, source, Source::capture(profile, cx))
+            Studio::from_bounded(profile, data, source, Source::capture(profile, cx), vec![])
         });
         self.show_studio(studio, window, cx);
     }
 
     /// Recheck the target on click. Never fall back to a tab's data or SQL
     /// when a proposal names a specific MCP result.
-    pub(super) fn open_agent_board(
+    pub(super) fn open_agent_boards(
         &mut self,
-        result: &chat_result::ResultSet,
+        results: &[&chat_result::ResultSet],
         source: String,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -496,10 +527,14 @@ impl Workspace {
         if self.adopt_saved_visibility_for_read(cx) || self.agent_mark_state().is_none() {
             return;
         }
-        let Some(profile) = self
-            .profile()
-            .filter(|p| result.matches(p) && self.sole_profile(&p.id).is_some())
-        else {
+        let Some((&result, rest)) = results.split_first() else {
+            return;
+        };
+        let Some(profile) = self.profile().filter(|p| {
+            results.len() <= visual::MAX_DATASETS
+                && results.iter().all(|r| r.matches(p))
+                && self.sole_profile(&p.id).is_some()
+        }) else {
             self.note(
                 "Select the original shared connection to open this board.".into(),
                 cx,
@@ -507,12 +542,22 @@ impl Workspace {
             return;
         };
         // The receipt already passed board_data::bounded on the query worker.
-        let studio = Studio::from_bounded(
-            profile,
-            result.data.clone(),
-            source,
-            Source::from_agent(profile, result),
-        );
+        let mut refresh = Source::from_agent(profile, result);
+        let mut extra: Vec<_> = rest
+            .iter()
+            .map(|read| board_data::Dataset {
+                data: read.data.clone(),
+                refresh: Source::from_agent(profile, read),
+            })
+            .collect();
+        // Saving a partially refreshable set could blend old and new data.
+        if refresh.is_none() || extra.iter().any(|d| d.refresh.is_none()) {
+            refresh = None;
+            for dataset in &mut extra {
+                dataset.refresh = None;
+            }
+        }
+        let studio = Studio::from_bounded(profile, result.data.clone(), source, refresh, extra);
         self.show_studio(studio, window, cx);
     }
 
@@ -533,7 +578,8 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         match board {
-            Ok(board) => {
+            Ok(mut board) => {
+                board.mount_range(cx);
                 self.close_settings(window, cx);
                 self.board = Some(board);
                 cx.notify();
@@ -553,6 +599,7 @@ impl Workspace {
             _ => {
                 studio.page = Page::View;
                 studio.editor = None;
+                studio.queries.clear();
                 self.dialog_focus.focus(window, cx);
             }
         }
@@ -561,7 +608,7 @@ impl Workspace {
     pub(super) fn board_refreshed(
         &mut self,
         revision: u64,
-        data: Result<Arc<db::QueryResult>, String>,
+        data: Result<Vec<Arc<db::QueryResult>>, String>,
         cx: &mut Context<Self>,
     ) {
         let Some(studio) = self.board.as_mut().filter(|s| s.refreshing(revision)) else {
@@ -570,21 +617,12 @@ impl Workspace {
         studio.pending = None;
         if let Some(canvas) = studio.canvas.as_mut() {
             studio.feedback = Some(data.and_then(|data| {
-                if !data.columns.iter().map(|c| &c.name).eq(canvas
-                    .board
-                    .data
-                    .columns
-                    .iter()
-                    .map(|c| &c.name))
-                {
-                    return Err("Columns changed. Start a new board from the latest result.".into());
-                }
-                let mut board = canvas.board.clone();
-                board.data = data;
+                let board = canvas.updated(data)?;
                 *canvas = Canvas::new(board)?;
                 Ok("Updated rows · Save to keep this refresh".into())
             }));
         }
+        studio.mount_range(cx);
         cx.notify();
     }
     fn board_select(&mut self, choice: Option<Selection>, cx: &mut Context<Self>) {
@@ -593,20 +631,41 @@ impl Workspace {
     fn board_select_keys(&mut self, keys: &[Selection], cx: &mut Context<Self>) {
         if let Some(studio) = self.board.as_mut()
             && let Some(canvas) = studio.canvas.as_mut()
+            && studio.page == Page::View
+            && studio.pending.is_none()
+            && (!keys.is_empty() || canvas.has_filters())
             && keys.iter().all(|s| {
-                s.column < canvas.board.data.columns.len() && s.row < canvas.board.data.rows.len()
+                canvas.sets.get(s.dataset).is_some_and(|set| {
+                    s.column < set.data.columns.len() && s.row < set.data.rows.len()
+                })
             })
         {
             canvas.select_keys(keys);
+            studio.mount_range(cx);
             studio.feedback = None;
             cx.notify();
         }
     }
-    fn clear_board_column(&mut self, column: usize, cx: &mut Context<Self>) {
+    fn clear_board_column(&mut self, dataset: usize, column: usize, cx: &mut Context<Self>) {
         if let Some(studio) = self.board.as_mut()
+            && studio.page == Page::View
+            && studio.pending.is_none()
             && let Some(canvas) = studio.canvas.as_mut()
         {
-            canvas.clear_column(column);
+            canvas.clear_column(dataset, column);
+            studio.feedback = None;
+            cx.notify();
+        }
+    }
+
+    fn navigate_board(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if let Some(studio) = self.board.as_mut()
+            && studio.page == Page::View
+            && studio.pending.is_none()
+            && let Some(canvas) = studio.canvas.as_mut()
+            && canvas.navigate(forward)
+        {
+            studio.mount_range(cx);
             studio.feedback = None;
             cx.notify();
         }
@@ -634,16 +693,19 @@ impl Workspace {
                         input.focus_handle(cx).focus(window, cx);
                         studio.editor = Some(input);
                     } else if matches!(page, Page::Save | Page::Refresh) {
-                        studio.editor = studio
+                        studio.queries = studio
                             .canvas
                             .as_ref()
-                            .and_then(|c| c.board.refresh.as_ref())
+                            .and_then(|c| c.board.sources())
+                            .unwrap_or_default()
+                            .iter()
                             .map(|source| {
                                 cx.new(|cx| {
                                     TextareaState::new(window, cx)
                                         .default_value(source.description())
                                 })
-                            });
+                            })
+                            .collect();
                     }
                     studio.page = page;
                 }
@@ -671,15 +733,17 @@ impl Workspace {
                     ));
                     studio.feedback = Some(Ok("Luau example copied".into()));
                 }
-                Action::Columns(page) => {
-                    if let Some(canvas) = studio.canvas.as_mut() {
-                        canvas.column_page = page
-                            .min(canvas.board.data.columns.len().saturating_sub(1) / TABLE_COLUMNS);
+                Action::Columns(dataset, page) => {
+                    if let Some(set) = studio.canvas.as_mut().and_then(|c| c.sets.get_mut(dataset))
+                    {
+                        set.column_page =
+                            page.min(set.data.columns.len().saturating_sub(1) / TABLE_COLUMNS);
                     }
                 }
-                Action::Rows(page) => {
-                    if let Some(canvas) = studio.canvas.as_mut() {
-                        canvas.page = page.min(canvas.rows.len().saturating_sub(1) / PAGE);
+                Action::Rows(dataset, page) => {
+                    if let Some(set) = studio.canvas.as_mut().and_then(|c| c.sets.get_mut(dataset))
+                    {
+                        set.page = page.min(set.rows.len().saturating_sub(1) / PAGE);
                     }
                 }
             }
@@ -688,6 +752,7 @@ impl Workspace {
         if let Err(error) = result {
             studio.feedback = Some(Err(error));
         }
+        studio.mount_range(cx);
         cx.notify();
     }
     fn start_board_refresh(&mut self, cx: &mut Context<Self>) {
@@ -698,13 +763,14 @@ impl Workspace {
         else {
             return;
         };
-        let Some(source) = studio.canvas.as_ref().and_then(|c| c.board.refresh.clone()) else {
+        let Some(source) = studio.canvas.as_ref().and_then(|c| c.board.sources()) else {
             return;
         };
         static REVISION: AtomicU64 = AtomicU64::new(1);
         let revision = REVISION.fetch_add(1, Ordering::Relaxed);
         studio.pending = Some(revision);
         studio.editor = None;
+        studio.queries.clear();
         studio.page = Page::View;
         cx.notify();
         self.refresh_board(source, revision, cx);
@@ -719,8 +785,8 @@ enum Action {
     Save(bool),
     Apply,
     Sample,
-    Rows(usize),
-    Columns(usize),
+    Rows(usize, usize),
+    Columns(usize, usize),
 }
 
 fn action(
@@ -764,37 +830,60 @@ fn title(text: impl Into<SharedString>) -> gpui::Div {
         .text_size(px(layout::chrome(18.)))
 }
 
-fn menu_choices(
-    choices: Arc<Vec<Category>>,
-    workspace: gpui::WeakEntity<Workspace>,
-    mut menu: PopupMenu,
-) -> PopupMenu {
-    for category in choices.iter() {
-        let key = category.key;
-        let workspace = workspace.clone();
-        menu = menu.item(
-            PopupMenuItem::new(category.label.clone()).on_click(move |_, _, cx| {
-                _ = workspace.update(cx, |w, cx| w.board_select(Some(key), cx));
-            }),
-        );
+fn category_menu(
+    trigger: gpui_component::button::Button,
+    choices: &Arc<Vec<Category>>,
+    busy: bool,
+    cx: &Context<Workspace>,
+) -> AnyElement {
+    // The dropdown wrapper can open even when its button is disabled.
+    if busy || choices.is_empty() {
+        return trigger.disabled(true).into_any_element();
     }
-    menu
+    let choices = choices.clone();
+    let workspace = cx.weak_entity();
+    trigger
+        .dropdown_menu(move |mut menu, _, _| {
+            menu = menu.scrollable(true);
+            for category in choices.iter() {
+                let key = category.key;
+                let workspace = workspace.clone();
+                menu = menu.item(PopupMenuItem::new(category.label.clone()).on_click(
+                    move |_, _, cx| {
+                        _ = workspace.update(cx, |w, cx| w.board_select(Some(key), cx));
+                    },
+                ));
+            }
+            menu
+        })
+        .into_any_element()
 }
 
 impl Canvas {
-    fn filters(&self, t: Theme, cx: &Context<Workspace>) -> gpui::Div {
+    fn has_filters(&self) -> bool {
+        !self.selections.is_empty() || self.range.as_ref().is_some_and(OrderedRange::active)
+    }
+
+    fn filters(&self, busy: bool, t: Theme, cx: &Context<Workspace>) -> gpui::Div {
         let data = &self.board.data;
         let mut row = strip().flex_wrap();
         if let Some(column) = self.spec.filter {
-            row =
-                row.child(line(short(&data.columns[column].name)).font_weight(FontWeight::MEDIUM));
-        }
-        if self.spec.filter.is_some() || !self.selections.is_empty() {
-            row = row.child(
-                choice_button("board-clear", "All", self.selections.is_empty(), t, cx)
-                    .debug_selector(|| "board-clear".into())
-                    .on_click(cx.listener(|w, _, _, cx| w.board_select(None, cx))),
-            );
+            let all = !self
+                .selections
+                .iter()
+                .any(|&s| self.primary_column(s) == Some(column));
+            row = row
+                .child(line(short(&data.columns[column].name)).font_weight(FontWeight::MEDIUM))
+                .child(
+                    choice_button("board-filter-all", "All", all, t, cx)
+                        .debug_selector(|| "board-filter-all".into())
+                        .disabled(busy)
+                        .on_click(cx.listener(move |w, _, _, cx| {
+                            if !all {
+                                w.clear_board_column(0, column, cx);
+                            }
+                        })),
+                );
         }
         let mut shown = false;
         for (i, category) in self.filters.iter().take(5).enumerate() {
@@ -814,9 +903,10 @@ impl Canvas {
                     cx,
                 )
                 .debug_selector(move || format!("board-filter-{i}"))
+                .disabled(busy)
                 .on_click(cx.listener(move |w, _, _, cx| {
                     if selected {
-                        w.clear_board_column(key.column, cx)
+                        w.clear_board_column(key.dataset, key.column, cx)
                     } else {
                         w.board_select(Some(key), cx)
                     }
@@ -824,21 +914,27 @@ impl Canvas {
             );
         }
         if self.filters.len() > 5 {
-            let choices = self.filters.clone();
-            let workspace = cx.weak_entity();
-            row = row.child(
-                choice_button("more-filter", "More  ▾", false, t, cx).dropdown_menu(
-                    move |menu, _, _| menu_choices(choices.clone(), workspace.clone(), menu),
-                ),
-            );
+            row = row.child(category_menu(
+                choice_button("more-filter", "More  ▾", false, t, cx)
+                    .debug_selector(|| "board-filter-more".into()),
+                &self.filters,
+                busy,
+                cx,
+            ));
         }
         for &s in &self.selections {
-            if shown && Some(s.column) == self.spec.filter {
+            if shown && self.primary_column(s) == self.spec.filter {
                 continue;
             }
+            let data = &self.sets[s.dataset].data;
+            let selector = if self.sets.len() == 1 {
+                format!("board-selection-{}", s.column)
+            } else {
+                format!("board-selection-{}-{}", s.dataset, s.column)
+            };
             row = row.child(
                 choice_button(
-                    ("board-selection", s.column),
+                    selector.clone(),
                     format!(
                         "{}  ·  {}   ×",
                         short(&data.columns[s.column].name),
@@ -851,158 +947,40 @@ impl Canvas {
                     t,
                     cx,
                 )
-                .debug_selector(move || format!("board-selection-{}", s.column))
-                .on_click(cx.listener(move |w, _, _, cx| w.clear_board_column(s.column, cx))),
+                .debug_selector(move || selector.clone())
+                .disabled(busy)
+                .on_click(
+                    cx.listener(move |w, _, _, cx| w.clear_board_column(s.dataset, s.column, cx)),
+                ),
             );
         }
-        let partial = if data.capped_from.is_some() || data.stopped.is_some() {
-            " · Partial result"
-        } else {
-            ""
-        };
-        row.child(div().flex_1()).child(
-            line(format!(
-                "{} of {} rows{partial}",
-                group_thousands(self.rows.len() as u64),
-                group_thousands(data.rows.len() as u64)
-            ))
-            .text_color(t.text_muted),
-        )
-    }
-
-    // Bound the number of mounted cells even for a 512-column result.
-    // A new page gets its own scroll context, starting at its first column.
-    fn column_range(&self) -> std::ops::Range<usize> {
-        let start = self.column_page * TABLE_COLUMNS;
-        start..(start + TABLE_COLUMNS).min(self.board.data.columns.len())
-    }
-
-    fn table(&self, id: usize, t: Theme, cx: &Context<Workspace>) -> gpui::Div {
-        let data = &self.board.data;
-        let columns = self.column_range();
-        let mut body = div()
-            .id(format!("board-table-{id}-{}", self.column_page))
-            .overflow_x_scroll()
-            .w_full();
-        let start = self.page * PAGE;
-        let end = (start + PAGE).min(self.rows.len());
-        for index in std::iter::once(None).chain(self.rows[start..end].iter().copied().map(Some)) {
-            let mut row = div()
-                .flex()
-                .items_center()
-                .min_w(px(140. * columns.len() as f32))
-                .h(px(layout::chrome(30.)))
-                .when(index.is_none(), |d| {
-                    d.bg(t.panel)
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(t.text_muted)
-                })
-                .when(index.is_some(), |d| {
-                    d.border_b_1()
-                        .border_color(t.border)
-                        .hover(|d| d.bg(t.element_hover))
-                });
-            for j in columns.clone() {
-                let text = match index {
-                    None => data.columns[j].name.as_str(),
-                    Some(i) => data.rows[i].get(j).unwrap_or("NULL"),
-                };
-                row = row.child(
-                    line(short(text))
-                        .flex_1()
-                        .px(px(8.))
-                        .when(index.is_none(), |header| {
-                            header.debug_selector(move || format!("board-column-{id}-{j}"))
-                        }),
-                );
-            }
-            body = body.child(row);
+        if let Some(range) = &self.range {
+            row = row.child(range.render(data, busy, t, cx));
         }
-        let mut footer = strip().flex_wrap();
-        if data.columns.len() > TABLE_COLUMNS {
-            footer = footer.child(
-                line(format!(
-                    "Columns {}–{} of {}",
-                    columns.start + 1,
-                    columns.end,
-                    data.columns.len()
-                ))
-                .text_color(t.text_muted),
-            );
-            for (name, path, tip, disabled, page) in [
-                (
-                    "prev-columns",
-                    icon::CHEVRON_LEFT,
-                    "Previous columns",
-                    columns.start == 0,
-                    self.column_page.saturating_sub(1),
-                ),
-                (
-                    "next-columns",
-                    icon::CHEVRON_RIGHT,
-                    "Next columns",
-                    columns.end == data.columns.len(),
-                    self.column_page + 1,
-                ),
-            ] {
-                footer = footer.child(
-                    icon_button((name, id), path, Tone::Quiet, Control::Compact, t)
-                        .debug_selector(move || format!("board-{name}-{id}"))
-                        .tooltip(tip)
-                        .accessibility_label(tip)
-                        .disabled(disabled)
-                        .on_click(cx.listener(move |w, _, window, cx| {
-                            w.board_action(Action::Columns(page), window, cx)
-                        })),
-                );
-            }
-        }
-        div().flex().flex_col().gap(px(8.)).child(body).child(
-            footer
-                .child(div().flex_1())
-                .child(
-                    line(format!(
-                        "Rows {}–{} of {}",
-                        usize::from(end > 0) + start,
-                        end,
-                        self.rows.len()
-                    ))
+        row = row.child(div().flex_1());
+        for (i, set) in self.sets.iter().enumerate() {
+            let partial = if set.data.capped_from.is_some() || set.data.stopped.is_some() {
+                " · Partial result"
+            } else {
+                ""
+            };
+            let shown = group_thousands(set.rows.len() as u64);
+            let total = group_thousands(set.data.rows.len() as u64);
+            let text = if self.sets.len() == 1 {
+                format!("{shown} of {total} rows{partial}")
+            } else {
+                format!("D{i}  {shown}/{total}{partial}")
+            };
+            row = row.child(
+                line(text)
+                    .debug_selector(move || format!("board-count-{i}"))
                     .text_color(t.text_muted),
-                )
-                .child(
-                    icon_button(
-                        ("prev", id),
-                        icon::CHEVRON_LEFT,
-                        Tone::Quiet,
-                        Control::Compact,
-                        t,
-                    )
-                    .tooltip("Previous rows")
-                    .disabled(start == 0)
-                    .on_click(cx.listener({
-                        let page = self.page.saturating_sub(1);
-                        move |w, _, window, cx| w.board_action(Action::Rows(page), window, cx)
-                    })),
-                )
-                .child(
-                    icon_button(
-                        ("next", id),
-                        icon::CHEVRON_RIGHT,
-                        Tone::Quiet,
-                        Control::Compact,
-                        t,
-                    )
-                    .tooltip("Next rows")
-                    .disabled(end >= self.rows.len())
-                    .on_click(cx.listener({
-                        let page = self.page + 1;
-                        move |w, _, window, cx| w.board_action(Action::Rows(page), window, cx)
-                    })),
-                ),
-        )
+            );
+        }
+        row
     }
 
-    fn grid(&self, t: Theme, cx: &Context<Workspace>) -> AnyElement {
+    fn grid(&self, busy: bool, t: Theme, cx: &Context<Workspace>) -> AnyElement {
         let mut body = div()
             .id("board-cards")
             .flex_1()
@@ -1039,6 +1017,19 @@ impl Canvas {
                         .text_size(px(layout::chrome(14.))),
                 );
             let mut head = strip().flex_wrap().child(heading);
+            if self.sets.len() > 1 {
+                let dataset = card.dataset;
+                head = head.child(
+                    line(format!("D{dataset}"))
+                        .debug_selector(move || format!("board-card-{i}-dataset-{dataset}"))
+                        .px(px(6.))
+                        .py(px(2.))
+                        .rounded(px(4.))
+                        .text_color(t.text_muted)
+                        .bg(t.panel)
+                        .font_weight(FontWeight::MEDIUM),
+                );
+            }
             if !kpi && !view.caption.is_empty() {
                 head = head.child(
                     line(view.caption.clone())
@@ -1047,27 +1038,20 @@ impl Canvas {
                 );
             }
             match &view.content {
-                Content::Kpi(value) => {
+                Content::Kpi(value, _) => {
                     item = item
                         .child(head)
-                        .child(
-                            line(value.clone())
-                                .text_size(px(layout::chrome(27.)))
-                                .font_weight(FontWeight::SEMIBOLD),
-                        )
+                        .child(self.motion.value(i, card, value))
                         .child(line(view.caption.clone()).text_color(t.text_muted));
                 }
                 Content::Plot(plot, choices) => {
-                    let choices = choices.clone();
-                    let workspace = cx.weak_entity();
-                    head = head.child(
+                    head = head.child(category_menu(
                         choice_button(("board-drill", i), "Drill down  ▾", false, t, cx)
-                            .debug_selector(move || format!("board-drill-{i}"))
-                            .disabled(choices.is_empty())
-                            .dropdown_menu(move |menu, _, _| {
-                                menu_choices(choices.clone(), workspace.clone(), menu)
-                            }),
-                    );
+                            .debug_selector(move || format!("board-drill-{i}")),
+                        choices,
+                        busy,
+                        cx,
+                    ));
                     item = item
                         .child(head)
                         .child(div().h(px(190.)).child(plot.plot_in(i + 100, color.into())));
@@ -1076,9 +1060,17 @@ impl Canvas {
                     item = item.child(head).child(ranking.render(i, color, t, cx));
                 }
                 Content::Heatmap(matrix) => {
+                    head = head.children(matrix.legend(i, t));
                     item = item.child(head).child(matrix.render(i, t, cx));
                 }
-                Content::Table => item = item.child(head).child(self.table(i, t, cx)),
+                Content::Table => {
+                    item = item.child(head).child(self.sets[card.dataset].table(
+                        card.dataset,
+                        i,
+                        t,
+                        cx,
+                    ))
+                }
             }
             row = row.child(item);
         }
@@ -1092,14 +1084,23 @@ impl Studio {
     }
 
     #[cfg(test)]
+    pub(super) fn hold_refresh(&mut self, revision: u64) {
+        self.pending = Some(revision);
+    }
+
+    #[cfg(test)]
     pub(super) fn row_count(&self) -> usize {
         self.canvas
             .as_ref()
             .map_or(0, |canvas| canvas.board.data.rows.len())
     }
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     pub(super) fn visible_rows(&self) -> usize {
-        self.canvas.as_ref().unwrap().rows.len()
+        self.visible_in(0)
+    }
+    #[cfg(test)]
+    pub(super) fn visible_in(&self, dataset: usize) -> usize {
+        self.canvas.as_ref().unwrap().sets[dataset].rows.len()
     }
     fn library(&self, t: Theme, cx: &Context<Workspace>) -> AnyElement {
         let mut body = div()
@@ -1130,7 +1131,7 @@ impl Studio {
                                 .min_w_0()
                                 .child(title(board.name.clone()))
                                 .child(
-                                    line(format!("{source}   ·   {} rows", board.data.rows.len()))
+                                    line(format!("{source}   ·   {}", dataset_summary(board)))
                                         .text_color(t.text_muted),
                                 ),
                         )
@@ -1173,22 +1174,32 @@ impl Studio {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll();
-        for (i, column) in canvas.board.data.columns.iter().enumerate() {
-            columns = columns.child(
-                strip()
-                    .py(px(4.))
-                    .child(line(format!("{i:02}")).text_color(t.text_faint))
-                    .child(line(short(&column.name)).font_weight(FontWeight::MEDIUM)),
-            );
+        for (dataset, data) in canvas.board.datasets().enumerate() {
+            if canvas.sets.len() > 1 {
+                columns = columns.child(
+                    line(format!("Dataset {dataset}  ·  {} rows", data.rows.len()))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .py(px(6.))
+                        .text_color(t.accent),
+                );
+            }
+            for (i, column) in data.columns.iter().enumerate() {
+                columns = columns.child(
+                    strip()
+                        .py(px(4.))
+                        .child(line(format!("{i:02}")).text_color(t.text_faint))
+                        .child(line(short(&column.name)).font_weight(FontWeight::MEDIUM)),
+                );
+            }
         }
         div().flex().flex_1().min_h_0().gap(px(14.))
             .child(panel(t).flex_1().min_w_0().child(strip().child(title("JSON or Luau").flex_1())
                 .child(action("board-apply","Apply changes",Tone::Primary,Action::Apply,t,cx)))
                 .child(div().debug_selector(||"board-editor".into()).min_h_0().flex_1().child(Textarea::new(input).h(gpui::relative(1.)).appearance(false).aria_label("Board source"))))
-            .child(panel(t).w(px(290.)).child(title("Columns")).child(columns)
-                .child("Use column numbers for x, y and filter. A heatmap also needs a group column. Change the title to save a separate board.")
+            .child(panel(t).w(px(290.)).child(title("Columns")).child(columns).when(canvas.sets.len()>1, |d| d.child("Set dataset on each card. Filters link unique, matching column names across reads."))
+                .child("Use column numbers for x, y, filter and range. A range follows result order. A heatmap needs group. Change the title to save a separate board.")
                 .child("Cards · kpi, bar, line, area, ranking, heatmap, table")
-                .child("Aggregates · sum, avg, count, min, max, none")
+                .child("Aggregates · sum, avg, count, min, max, none. For KPI, ranking and heatmap, ratio divides the sum of y by the sum of denominator using complete pairs.")
                 .child("KPI, ranking and heatmap formats · number, usd, eur, gbp, compact, percent")
                 .child(action("board-example","Copy Luau example",Tone::Quiet,Action::Sample,t,cx))).into_any_element()
     }
@@ -1212,8 +1223,49 @@ impl Workspace {
             .child(icon(icon::CHART).size(px(20.)).text_color(t.accent))
             .child(title(name.to_owned()).flex_1());
         if studio.page == Page::View {
-            let linked = current?.board.refresh.is_some();
+            let canvas = current?;
+            let linked = canvas.board.refresh.is_some();
             let busy = studio.pending.is_some();
+            let filter_button = |id: &'static str, path, label: &'static str, available: bool| {
+                let enabled = !busy && available;
+                let ink = if enabled {
+                    t.text.alpha(1.)
+                } else {
+                    t.text_faint.alpha(0.55)
+                };
+                ui::control(id, Tone::Quiet, Control::Standard)
+                    .w(px(Control::Standard.height()))
+                    .p_0()
+                    .child(
+                        icon(path)
+                            .size(px(layout::chrome(layout::ICON_SIZE)))
+                            .text_color(ink),
+                    )
+                    .debug_selector(move || id.into())
+                    .tooltip(label)
+                    .accessibility_label(label)
+                    .disabled(!enabled)
+            };
+            let mut navigation = strip().gap(px(2.)).flex_none();
+            for (id, path, label, forward) in [
+                ("board-back", icon::CHEVRON_LEFT, "Previous filters", false),
+                ("board-forward", icon::CHEVRON_RIGHT, "Next filters", true),
+            ] {
+                navigation = navigation.child(
+                    filter_button(id, path, label, canvas.can_navigate(forward))
+                        .on_click(cx.listener(move |w, _, _, cx| w.navigate_board(forward, cx))),
+                );
+            }
+            navigation = navigation.child(
+                filter_button(
+                    "board-clear",
+                    icon::CLEAR_FILTERS,
+                    "Clear all filters",
+                    canvas.has_filters(),
+                )
+                .on_click(cx.listener(|w, _, _, cx| w.board_select(None, cx))),
+            );
+            header = header.child(navigation);
             for (id, path, label, page) in [
                 ("board-library", icon::FOLDER, "Saved boards", Page::Library),
                 ("board-edit", icon::EDIT, "Edit", Page::Edit),
@@ -1281,8 +1333,9 @@ impl Workspace {
         let content = match studio.page {
             Page::View => {
                 let canvas = current?;
-                body = body.child(canvas.filters(t, cx));
-                canvas.grid(t, cx)
+                let busy = studio.pending.is_some();
+                body = body.child(canvas.filters(busy, t, cx));
+                canvas.grid(busy, t, cx)
             }
             Page::Edit => studio.editor(current?, t, cx),
             Page::Library => studio.library(t, cx),
@@ -1309,8 +1362,8 @@ impl Workspace {
                         ));
                     }
                     review = review.child(format!(
-                        "Save the definition and all {} board rows locally on this connection, including filtered-out rows.",
-                        board.data.rows.len()
+                        "Save the definition and all {} locally on this connection, including filtered-out rows.",
+                        dataset_summary(board)
                     ));
                     if board.refresh.is_some() {
                         review=review.child("Saving with refresh also stores this SQL locally. Check for sensitive values.");
@@ -1337,13 +1390,17 @@ impl Workspace {
                     ));
                 } else {
                     review = review.child(format!(
-                        "Run this query on {} and replace the board’s rows in memory. The board keeps up to {} rows.",
-                        self.profile()?.name, group_thousands(board_data::LIMIT as u64)
+                        "Run {} on {}. Replace rows only if all reads succeed. The board holds up to {} rows across all reads.",
+                        if board.extra.is_empty() {"this query".into()} else {format!("{} queries", board.extra.len()+1)}, self.profile()?.name, group_thousands(board_data::LIMIT as u64)
                     ));
                     actions = actions.child(
                         button(
                             "board-refresh-confirm",
-                            "Run query",
+                            if board.extra.is_empty() {
+                                "Run query"
+                            } else {
+                                "Run all queries"
+                            },
                             Tone::Primary,
                             Control::Standard,
                             t,
@@ -1352,12 +1409,18 @@ impl Workspace {
                         .on_click(cx.listener(|w, _, _, cx| w.start_board_refresh(cx))),
                     );
                 }
-                if let Some(sql) = &studio.editor {
+                for (index, sql) in studio.queries.iter().enumerate() {
+                    if studio.queries.len() > 1 {
+                        review = review.child(
+                            line(format!("Dataset {index}")).font_weight(FontWeight::MEDIUM),
+                        );
+                    }
                     review = review.child(
                         div()
-                            .id("board-sql")
+                            .id(("board-sql", index))
+                            .debug_selector(move || format!("board-sql-{index}"))
                             .min_h_0()
-                            .h(px(260.))
+                            .h(px(if studio.queries.len() > 1 { 130. } else { 260. }))
                             .p(px(12.))
                             .bg(t.panel)
                             .child(
@@ -1390,6 +1453,7 @@ mod tests {
             ],
         ));
         Canvas::new(Board {
+            extra: vec![],
             name: String::new(),
             source: starter(&data),
             data,
@@ -1397,6 +1461,59 @@ mod tests {
         })
         .unwrap()
     }
+    #[test]
+    fn starter_ignores_identifier_measures_and_preserves_small_contributions() {
+        let data = db::result(
+            &["id", "account_id", "kind", "amount"],
+            &[
+                &[Some("1"), Some("4"), Some("fee"), Some("1e20")],
+                &[Some("2"), Some("4"), Some("fee"), Some("3")],
+                &[Some("3"), Some("4"), Some("fee"), Some("-1e20")],
+            ],
+        );
+        let board = visual::parse(&starter(&data), 4).unwrap();
+        assert_eq!(board.filter, Some(2));
+        for (card, expected) in board.cards[1..3].iter().zip([3., 1.]) {
+            assert_eq!(card.y, Some(3));
+            let Content::Kpi(_, value) = project(&data, card, &[0, 1, 2]).content else {
+                panic!()
+            };
+            assert_eq!(value, Some(expected));
+        }
+        assert_eq!(number(Some("1e-500")), None);
+        assert_eq!(number(Some("0e-500")), Some(0.));
+    }
+
+    #[test]
+    fn ratios_never_turn_unrepresentable_values_into_measured_zero() {
+        let spec = visual::parse(r#"{"title":"Rates","cards":[{"kind":"kpi","title":"Rate","y":0,"denominator":1,"aggregate":"ratio"}]}"#, 2).unwrap();
+        let rate = |rows: &[&[Option<&str>]]| {
+            let data = db::result(&["won", "attempted"], rows);
+            let view = project(&data, &spec.cards[0], &(0..rows.len()).collect::<Vec<_>>());
+            let Content::Kpi(_, value) = view.content else {
+                panic!()
+            };
+            value
+        };
+        assert_eq!(rate(&[&[Some("1e300"), Some("2e300")]]), Some(0.5));
+        assert_eq!(rate(&[&[Some("1e-300"), Some("1e300")]]), None);
+        assert_eq!(rate(&[&[Some("1e300"), Some("1e-300")]]), None);
+        assert_eq!(rate(&[&[Some("1e-500"), Some("1")]]), None);
+        assert_eq!(rate(&[&[Some("0e-500"), Some("1")]]), Some(0.));
+        assert_eq!(
+            rate(&[&[Some("1"), Some("1e308")], &[Some("1"), Some("1e308")]]),
+            None
+        );
+        assert_eq!(
+            rate(&[
+                &[Some("1e100"), Some("1")],
+                &[Some("3"), Some("1")],
+                &[Some("-1e100"), Some("1")],
+            ]),
+            Some(1.)
+        );
+    }
+
     #[test]
     fn linked_filter_recomputes_every_card_from_the_full_result() {
         let mut canvas = example();
@@ -1408,9 +1525,9 @@ mod tests {
             vec![("Jan".into(), 1500.), ("Feb".into(), 900.)]
         );
         canvas.select(Some(choices[0].key));
-        assert_eq!(canvas.rows, [0, 2, 3]);
+        assert_eq!(canvas.sets[0].rows, [0, 2, 3]);
         for (view, expected) in canvas.views.iter().zip(["3", "1,500", "750"]) {
-            let Content::Kpi(value) = &view.content else {
+            let Content::Kpi(value, _) = &view.content else {
                 panic!()
             };
             assert_eq!(value, expected);
@@ -1421,7 +1538,7 @@ mod tests {
         };
         assert_eq!(orders.points, [("Jan".into(), 13.)]);
         canvas.select(None);
-        assert_eq!(canvas.rows, [0, 1, 2, 3]);
+        assert_eq!(canvas.sets[0].rows, [0, 1, 2, 3]);
     }
     #[test]
     fn drill_down_keeps_other_filters_and_each_can_be_removed() {
@@ -1436,6 +1553,7 @@ mod tests {
         let mut spec = visual::parse(&starter(&data), 3).unwrap();
         spec.filter = Some(2);
         let mut canvas = Canvas::new(Board {
+            extra: vec![],
             name: String::new(),
             source: serde_json::to_string(&spec).unwrap(),
             data,
@@ -1447,18 +1565,22 @@ mod tests {
             panic!()
         };
         canvas.select(Some(choices[1].key));
-        assert_eq!(canvas.rows, [2]);
-        assert!(canvas.selected(Selection { column: 0, row: 0 }));
-        let Content::Kpi(total) = &canvas.views[1].content else {
+        assert_eq!(canvas.sets[0].rows, [2]);
+        assert!(canvas.selected(Selection {
+            dataset: 0,
+            column: 0,
+            row: 0
+        }));
+        let Content::Kpi(total, _) = &canvas.views[1].content else {
             panic!()
         };
         assert_eq!(total, "90");
         canvas.select(Some(canvas.filters[0].key));
-        assert_eq!(canvas.rows, [0]);
-        canvas.clear_column(2);
-        assert_eq!(canvas.rows, [0, 2]);
+        assert_eq!(canvas.sets[0].rows, [0]);
+        canvas.clear_column(0, 2);
+        assert_eq!(canvas.sets[0].rows, [0, 2]);
         canvas.select(None);
-        assert_eq!(canvas.rows, [0, 1, 2]);
+        assert_eq!(canvas.sets[0].rows, [0, 1, 2]);
     }
 
     #[test]
@@ -1474,6 +1596,7 @@ mod tests {
             ],
         ));
         let mut canvas = Canvas::new(Board {
+            extra: vec![],
             name: String::new(),
             source: starter(&data),
             data,
@@ -1490,16 +1613,16 @@ mod tests {
             4
         );
         canvas.select(Some(canvas.filters[0].key));
-        assert_eq!(canvas.rows, [0, 2]);
+        assert_eq!(canvas.sets[0].rows, [0, 2]);
         canvas.select(Some(canvas.filters[3].key));
-        assert_eq!(canvas.rows, [4]);
+        assert_eq!(canvas.sets[0].rows, [4]);
     }
     #[test]
     fn individual_values_do_not_collapse_or_include_invalid_cells() {
         let canvas = example();
         let mut card = canvas.spec.cards[3].clone();
         card.aggregate = Aggregate::None;
-        let view = project(&canvas.board.data, &card, &canvas.rows);
+        let view = project(&canvas.board.data, &card, &canvas.sets[0].rows);
         let Content::Plot(snapshot, _) = view.content else {
             panic!()
         };
@@ -1512,7 +1635,7 @@ mod tests {
         ] {
             card.aggregate = aggregate;
             let Content::Plot(snapshot, _) =
-                project(&canvas.board.data, &card, &canvas.rows).content
+                project(&canvas.board.data, &card, &canvas.sets[0].rows).content
             else {
                 panic!()
             };

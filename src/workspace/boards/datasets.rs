@@ -1,0 +1,492 @@
+//! A selection is a cell in one of the original reads. Link columns by
+//! exact, unambiguous names, never by index across two different schemas.
+//! No join is performed. Each dataset keeps its own grain and row order.
+
+use super::*;
+
+pub(super) struct Projection {
+    pub(super) data: Arc<db::QueryResult>,
+    pub(super) rows: Vec<usize>,
+    pub(super) page: usize,
+    pub(super) column_page: usize,
+    // Unlinked datasets ignore the range. An unmatched row in a linked
+    // dataset returns only when the entire range is visible.
+    range_rows: Option<Vec<Option<usize>>>,
+}
+
+impl Projection {
+    fn new(data: &Arc<db::QueryResult>) -> Self {
+        Self {
+            data: data.clone(),
+            rows: vec![],
+            page: 0,
+            column_page: 0,
+            range_rows: None,
+        }
+    }
+}
+
+fn unique(data: &db::QueryResult, name: &str) -> Option<usize> {
+    let mut matches = data
+        .columns
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.name == name);
+    let (column, _) = matches.next()?;
+    matches.next().is_none().then_some(column)
+}
+
+fn linked(sets: &[Projection], from: usize, column: usize, to: usize) -> Option<usize> {
+    if from == to {
+        return Some(column);
+    }
+    let data = &sets[from].data;
+    let name = &data.columns[column].name;
+    if name.trim().is_empty() || unique(data, name).is_none() {
+        return None;
+    }
+    unique(&sets[to].data, name)
+}
+
+impl Canvas {
+    pub(super) fn new(board: Board) -> Result<Self, String> {
+        board.validate_size()?;
+        let columns: Vec<_> = board.datasets().map(|d| d.columns.len()).collect();
+        let spec = visual::parse_multi(&board.source, &columns)?;
+        let all: Vec<_> = (0..board.data.rows.len()).collect();
+        let filters = Arc::new(
+            spec.filter
+                .map(|x| categories(&board.data, &all, 0, x, true).0)
+                .unwrap_or_default(),
+        );
+        let range = spec
+            .range
+            .and_then(|column| OrderedRange::new(&board.data, &all, column));
+        let mut sets: Vec<_> = board.datasets().map(Projection::new).collect();
+        if let Some(r) = &range
+            && sets.len() > 1
+        {
+            // Every occurrence of a period shares one slider slot, so any
+            // primary row with that exact value can stand in for the others.
+            let periods: HashMap<_, _> = board
+                .data
+                .rows
+                .iter()
+                .enumerate()
+                .map(|(i, row)| (row.get(r.column), i))
+                .collect();
+            for i in 1..sets.len() {
+                if let Some(column) = linked(&sets, 0, r.column, i) {
+                    let set = &mut sets[i];
+                    set.range_rows = Some(
+                        set.data
+                            .rows
+                            .iter()
+                            .map(|row| periods.get(&row.get(column)).copied())
+                            .collect(),
+                    );
+                }
+            }
+        }
+        let mut canvas = Self {
+            history: Default::default(),
+            motion: Default::default(),
+            sets,
+            board,
+            spec,
+            filters,
+            range,
+            selections: vec![],
+            views: vec![],
+        };
+        canvas.remember_filters();
+        canvas.recompute();
+        Ok(canvas)
+    }
+
+    pub(super) fn updated(&self, data: Vec<Arc<db::QueryResult>>) -> Result<Board, String> {
+        if data.len() != self.sets.len()
+            || self.board.datasets().zip(&data).any(|(a, b)| {
+                !a.columns
+                    .iter()
+                    .map(|c| &c.name)
+                    .eq(b.columns.iter().map(|c| &c.name))
+            })
+        {
+            return Err("Columns changed. Start a new board from the latest result.".into());
+        }
+        let mut board = self.board.clone();
+        board.data = data[0].clone();
+        for (dataset, rows) in board.extra.iter_mut().zip(data.into_iter().skip(1)) {
+            dataset.data = rows;
+        }
+        Ok(board)
+    }
+
+    pub(super) fn selected(&self, key: Selection) -> bool {
+        let rows = &self.sets[key.dataset].data.rows;
+        self.selections.iter().any(|s| {
+            linked(&self.sets, s.dataset, s.column, key.dataset) == Some(key.column)
+                && self.sets[s.dataset].data.rows[s.row].get(s.column)
+                    == rows[key.row].get(key.column)
+        })
+    }
+
+    pub(super) fn primary_column(&self, key: Selection) -> Option<usize> {
+        linked(&self.sets, key.dataset, key.column, 0)
+    }
+
+    #[cfg(test)]
+    pub(super) fn select(&mut self, selection: Option<Selection>) {
+        self.select_keys(selection.as_slice());
+    }
+
+    pub(super) fn select_keys(&mut self, keys: &[Selection]) {
+        if keys.is_empty() {
+            self.selections.clear();
+            if let Some(range) = self.range.as_mut() {
+                range.reset();
+            }
+        }
+        for &key in keys {
+            // A linked dataset can express the same filter with a different
+            // source row. Keep its original key and position in the chip row.
+            if self.selected(key) {
+                continue;
+            }
+            self.forget(key.dataset, key.column);
+            self.selections.push(key);
+        }
+        self.remember_filters();
+        self.recompute();
+    }
+
+    fn forget(&mut self, dataset: usize, column: usize) {
+        self.selections
+            .retain(|s| linked(&self.sets, s.dataset, s.column, dataset) != Some(column));
+    }
+
+    pub(super) fn clear_column(&mut self, dataset: usize, column: usize) {
+        self.forget(dataset, column);
+        self.remember_filters();
+        self.recompute();
+    }
+
+    fn filtered(&self, dataset: usize) -> Vec<usize> {
+        let rows = &self.sets[dataset].data.rows;
+        let filters: Vec<_> = self
+            .selections
+            .iter()
+            .filter_map(|s| {
+                let column = linked(&self.sets, s.dataset, s.column, dataset)?;
+                Some((column, self.sets[s.dataset].data.rows[s.row].get(s.column)))
+            })
+            .collect();
+        let range = self.range.as_ref().filter(|r| r.active());
+        let shared = self.sets[dataset].range_rows.as_ref();
+        (0..rows.len())
+            .filter(|&i| {
+                range.is_none_or(|r| {
+                    if dataset == 0 {
+                        r.contains(i)
+                    } else {
+                        shared.is_none_or(|rows| rows[i].is_some_and(|row| r.contains(row)))
+                    }
+                }) && filters
+                    .iter()
+                    .all(|&(column, value)| rows[i].get(column) == value)
+            })
+            .collect()
+    }
+
+    pub(super) fn recompute(&mut self) {
+        for i in 0..self.sets.len() {
+            self.sets[i].rows = self.filtered(i);
+            self.sets[i].page = 0;
+        }
+        self.views = self
+            .spec
+            .cards
+            .iter()
+            .enumerate()
+            .map(|(index, card)| {
+                let set = &self.sets[card.dataset];
+                let mut view = project(&set.data, card, &set.rows);
+                if self.spec.animate
+                    && let Content::Ranking(rank) = &mut view.content
+                {
+                    rank.animate(self.views.get(index), &set.data, card.aggregate);
+                }
+                view
+            })
+            .collect();
+        if self.spec.animate {
+            self.motion.update(&self.views);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use board_data::Dataset;
+
+    fn example() -> Canvas {
+        Canvas::new(Board {
+            name: "Pipeline".into(),
+            source: r#"{"title":"Pipeline","filter":0,"range":1,"cards":[
+                {"kind":"kpi","title":"Events","aggregate":"count"},
+                {"kind":"kpi","title":"Cost","dataset":1,"y":0,"aggregate":"sum"},
+                {"kind":"table","title":"Inventory","dataset":2}
+            ]}"#
+            .into(),
+            data: Arc::new(db::result(
+                &["region", "month"],
+                &[
+                    &[Some("West"), Some("Jan")],
+                    &[Some("East"), Some("Feb")],
+                    &[None, Some("Mar")],
+                ],
+            )),
+            refresh: None,
+            extra: vec![
+                Dataset {
+                    data: Arc::new(db::result(
+                        &["cost", "month", "region"],
+                        &[
+                            &[Some("9"), Some("Feb"), Some("East")],
+                            &[Some("3"), Some("Apr"), Some("East")],
+                            &[Some("7"), Some("Jan"), Some("West")],
+                            &[Some("5"), Some("Jan"), None],
+                            &[Some("6"), Some("Jan"), Some("NULL")],
+                        ],
+                    )),
+                    refresh: None,
+                },
+                Dataset {
+                    data: Arc::new(db::result(
+                        &["region", "region", "Month"],
+                        &[&[Some("East"), Some("West"), Some("Apr")]],
+                    )),
+                    refresh: None,
+                },
+            ],
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn matching_columns_link_in_both_directions_without_joining_or_guessing() {
+        let mut c = example();
+        c.select(Some(Selection {
+            dataset: 1,
+            column: 2,
+            row: 1,
+        }));
+        assert!(c.selected(c.filters[1].key));
+        assert_eq!(c.sets[0].rows, [1]);
+        assert_eq!(c.sets[1].rows, [0, 1]);
+        assert_eq!(c.sets[2].rows, [0]);
+        assert!(matches!(c.views[1].content, Content::Kpi(_, Some(12.))));
+        c.select(Some(c.filters[2].key));
+        assert_eq!(c.selections.len(), 1);
+        assert_eq!(c.sets[1].rows, [3]);
+        c.clear_column(1, 2);
+        assert!(c.selections.is_empty());
+        c.select(Some(Selection {
+            dataset: 2,
+            column: 1,
+            row: 0,
+        }));
+        assert_eq!(c.sets[0].rows.len(), 3);
+        assert_eq!(c.sets[1].rows.len(), 5);
+    }
+
+    #[test]
+    fn linked_filters_navigate_as_one_step_without_recording_equivalent_keys() {
+        let mut c = example();
+        let east = c.filters[1].key;
+        let linked_east = Selection {
+            dataset: 1,
+            column: 2,
+            row: 1,
+        };
+        let feb = Selection {
+            dataset: 1,
+            column: 1,
+            row: 0,
+        };
+        c.select_keys(&[linked_east, feb]);
+        assert_eq!(c.sets[1].rows, [0]);
+        c.clear_column(1, 1);
+        assert_eq!(c.sets[1].rows, [0, 1]);
+        assert!(c.navigate(false));
+        c.select(Some(east));
+        assert!(c.navigate(true));
+        assert_eq!(c.sets[1].rows, [0, 1]);
+        assert!(c.navigate(false));
+        assert!(c.navigate(false));
+        assert!(!c.navigate(false));
+        assert_eq!(c.sets[1].rows.len(), 5);
+        c.select(None);
+        assert!(c.can_navigate(true));
+        c.select(Some(c.filters[2].key));
+        assert!(!c.navigate(true));
+        assert_eq!(c.sets[1].rows, [3]);
+        let fresh = Canvas::new(c.board.clone()).unwrap();
+        assert!(!fresh.can_navigate(false) && !fresh.can_navigate(true));
+    }
+
+    #[test]
+    fn history_caps_both_directions_and_restores_range_with_selection() {
+        let mut c = example();
+        for i in 0..40 {
+            c.select(Some(c.filters[i % 2].key));
+        }
+        for _ in 0..32 {
+            assert!(c.navigate(false));
+        }
+        assert!(!c.navigate(false));
+        for _ in 0..32 {
+            assert!(c.navigate(true));
+        }
+        assert!(!c.navigate(true));
+        c.range.as_mut().unwrap().last = 1;
+        c.remember_filters();
+        c.select(None);
+        assert_eq!(c.sets[1].rows.len(), 5);
+        assert!(c.navigate(false));
+        assert_eq!(c.sets[1].rows, [0]);
+        assert!(c.navigate(false));
+        assert_eq!(c.sets[1].rows, [0, 1]);
+    }
+
+    #[test]
+    fn restricted_range_compares_values_instead_of_row_positions() {
+        let mut c = example();
+        c.range.as_mut().unwrap().last = 1;
+        c.recompute();
+        assert_eq!(c.sets[0].rows, [0, 1]);
+        assert_eq!(c.sets[1].rows, [0, 2, 3, 4]);
+        assert_eq!(c.sets[2].rows, [0]);
+        c.select(Some(c.filters[1].key));
+        assert_eq!(c.sets[1].rows, [0]);
+        c.select(None);
+        assert_eq!(c.sets[1].rows.len(), 5);
+    }
+
+    // The original secondary range filter, independent of cached row links.
+    fn by_value(c: &Canvas, dataset: usize) -> Vec<usize> {
+        let rows = &c.sets[dataset].data.rows;
+        let Some(r) = c.range.as_ref().filter(|r| r.active()) else {
+            return (0..rows.len()).collect();
+        };
+        let Some(column) = linked(&c.sets, 0, r.column, dataset) else {
+            return (0..rows.len()).collect();
+        };
+        let names: HashSet<_> = c
+            .board
+            .data
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| r.contains(*i))
+            .map(|(_, row)| row.get(r.column))
+            .collect();
+        (0..rows.len())
+            .filter(|&i| names.contains(&rows[i].get(column)))
+            .collect()
+    }
+
+    #[test]
+    fn linked_periods_match_raw_values_at_every_endpoint_and_after_refresh() {
+        let mut b = example().board;
+        b.data = Arc::new(db::result(
+            &["region", "month"],
+            &[
+                &[Some("West"), None],
+                &[Some("East"), Some("NULL")],
+                &[Some("West"), Some("")],
+                &[Some("West"), None],
+            ],
+        ));
+        b.extra[0].data = Arc::new(db::result(
+            &["cost", "region", "month"],
+            &[
+                &[Some("1"), None, Some("")],
+                &[Some("2"), None, None],
+                &[Some("3"), None, Some("NULL")],
+                &[Some("4"), None, Some("Apr")],
+                &[Some("5"), None, None],
+            ],
+        ));
+        b.extra[1].data = Arc::new(db::result(&["month", "month"], &[&[Some("Apr"), None]]));
+        let mut c = Canvas::new(b).unwrap();
+        let end = c.range.as_ref().unwrap().last;
+        for first in 0..=end {
+            for last in first..=end {
+                let r = c.range.as_mut().unwrap();
+                r.first = first;
+                r.last = last;
+                assert_eq!(c.filtered(1), by_value(&c, 1));
+                assert_eq!(c.filtered(2), [0]);
+            }
+        }
+        c.select(None);
+        assert_eq!(c.sets[1].rows, [0, 1, 2, 3, 4]);
+        let mut next: Vec<_> = c.board.datasets().cloned().collect();
+        next[0] = Arc::new(db::result(
+            &["region", "month"],
+            &[&[Some("West"), Some("Apr")], &[Some("East"), None]],
+        ));
+        let mut refreshed = Canvas::new(c.updated(next).unwrap()).unwrap();
+        refreshed.range.as_mut().unwrap().last = 0;
+        assert_eq!(refreshed.filtered(1), [3]);
+    }
+
+    #[test]
+    #[ignore = "local timing comparison, run with --ignored --nocapture"]
+    fn benchmark_linked_range_filter() {
+        use std::{hint::black_box, time::Instant};
+        let mut b = example().board;
+        let periods: Vec<_> = (0..1000).map(|i| format!("Period {i:04}")).collect();
+        let rows: Vec<_> = periods
+            .iter()
+            .map(|p| [Some("1"), Some(p.as_str())])
+            .collect();
+        let mut refs: Vec<_> = rows.iter().map(|row| row.as_slice()).collect();
+        b.data = Arc::new(db::result(&["region", "month"], &refs));
+        refs.reverse();
+        b.extra[0].data = Arc::new(db::result(&["cost", "month"], &refs));
+        b.extra[1].data = Arc::new(db::result(&["item"], &[]));
+        let mut c = Canvas::new(b).unwrap();
+        c.range.as_mut().unwrap().last = 499;
+        assert_eq!(c.filtered(1), by_value(&c, 1));
+        let mut time = |filter: fn(&Canvas, usize) -> Vec<usize>| {
+            let start = Instant::now();
+            for i in 0..1000 {
+                let r = c.range.as_mut().unwrap();
+                r.first = i % 500;
+                r.last = r.first + 499;
+                black_box(filter(black_box(&c), 1));
+            }
+            start.elapsed()
+        };
+        println!(
+            "1,000 secondary filters over 2,000 total rows. By value {:?}, cached {:?}",
+            time(by_value),
+            time(Canvas::filtered)
+        );
+    }
+
+    #[test]
+    fn a_changed_or_missing_secondary_schema_rejects_the_entire_update() {
+        let c = example();
+        let mut next: Vec<_> = c.board.datasets().cloned().collect();
+        assert!(c.updated(next.clone()).is_ok());
+        next[1] = next[0].clone();
+        assert!(c.updated(next).is_err());
+        assert!(c.updated(vec![]).is_err());
+        assert_eq!(c.sets[1].rows.len(), 5);
+    }
+}
