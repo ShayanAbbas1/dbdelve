@@ -4,6 +4,19 @@
 
 A cropped view of the real Codex session with a scripted local model. Europe is the middle heatmap row.
 
+## Two queries on one dashboard
+
+[Watch the 39-second walkthrough](https://raw.githubusercontent.com/ShayanAbbas1/dbdelve/codex/dashboard-demos/linked.mp4) · [Luau source](linked.luau) · [Dark theme](linked.png) · [Glass theme](linked-glass.png) · [Decisions and alternatives](decisions.md)
+
+![Linked sales and refunds in glass](linked-glass.png)
+
+OpenCode and Codex each used a scripted local model to request two separate SQLite reads over MCP. The dark walkthrough shows OpenCode. The glass screenshot shows the Codex result. The video trims waits and intermediate animation frames to show settled values.
+
+![Selecting Europe in the refunds ranking also filters sales](europe.png)
+
+July through September in Europe yields $28,920 in revenue and $1,075 in refunds for 13 items. After saving and reopening, the board shows the original year totals until both queries are approved for refresh. With externally updated test rows, revenue rises from $377,200 to $377,700 and refunds from $15,577 to $15,602.
+
+
 ## Month ranges and revenue per order
 
 [Watch both handles move and combine with a ranking selection](https://raw.githubusercontent.com/ShayanAbbas1/dbdelve/codex/dashboard-demos/range.mp4) · [Luau source](range.luau)

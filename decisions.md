@@ -1,0 +1,101 @@
+# Native dashboards from agent queries
+
+| Choice | Why | Alternatives considered |
+|---|---|---|
+| Let chat start with an empty editor | Users can ask for an analysis before they know which columns matter. An explicit attachment still takes precedence. | Require an open grid, or insert generated SQL into the editor. |
+| Let the harness use DBDelve MCP | The user chooses the harness and the connections it may see. DBDelve remains responsible for its own database rules. | Give every agent a database driver or run our own model loop. |
+| Bind the layout to a local result ID | The agent chooses the presentation. The app supplies the actual values and original SQL, scoped to that conversation, turn and target. | Accept inline rows, rerun SQL from prose, or reuse whichever query ran last. |
+| Limit agent reads to 100 rows and encourage SQL aggregation | Small grouped results keep chat context and local memory predictable. | Send the whole database result or silently sample arbitrary rows. |
+| Keep a review step before opening and before refreshing | Opening a proposal uses local data. The user decides when another read is worth running. | Automatically run on receipt, or disallow future refreshes. |
+| Add horizontal rankings | Labels stay next to descending values. The top six are calculated across the result, with the omitted count clear. | A pie chart, a vertical bar per category, or a scrollable leaderboard. |
+| Put two dimensions in a heatmap | One click can select a region and month together and update the entire board. Missing intersections remain distinct from zero. | A separate picker per axis, or one chart per region. |
+| Use a bounded matrix | A grid of up to twelve columns and eight rows keeps cells clickable. Data order controls the axis order. | Sort strings alphabetically, or shrink all cells until everything fits. |
+| Opt in to currency and compact numbers per card | Revenue and counts can use different units without changing the source data. | Guess units from SQL aliases or use one format for the dashboard. |
+| Page wide source tables | Keep native cells and their column labels large enough to read while limiting the work each frame. | Draw every column off-screen, or omit later columns. |
+| Limit the performance advice to explicit SQLite query plans | A scan can be cheaper than an index for a small table. The plan gives a concrete starting point for investigation. | Flag everything crossing a fixed time threshold, infer missing indexes from SQL text, or automatically create indexes. |
+| Resolve Codex approvals from the same live tool call | A sparse permission request can show the exact previously announced input when its ID matches. Unmatched or updated calls stay blocked. | Reject all abbreviated requests or guess based on the last SQL call. |
+| Bring chart captions onto the title line when space allows | The first desktop capture cut off the third region. Wrapping the header on narrower windows keeps the chart readable. | Shrink plot labels, remove aggregation details, or require scrolling on every display. |
+| Give ranking bars room and match their heading accent | Larger click targets make it easier to compare and select adjacent ranks. | Keep tightly stacked bars or assign an unrelated color to each category. |
+| Keep text on approval, refresh and save choices | Users can distinguish saving rows alone from saving the exact SQL locally. Repeated navigation and paging use icons. | Icon-only confirmations, or always show a label on every toolbar item. |
+
+# DBDelve dashboard design decisions
+
+| Decision | Chosen approach and reason | Other options considered |
+| --- | --- | --- |
+| Workspace | Give an interactive board the full database area so charts can sit side by side. Keep the existing sidebar for quick comparisons. | Expand the existing snapshot rail, or open a separate native window. |
+| Starting point | Generate an editable board from the visible result so the first click has useful data. | Start with a blank canvas, or ask for a template first. |
+| Authoring | JSON and Luau both produce one typed dashboard description. This keeps manual and agent-created boards interchangeable. | A script-only format, separate formats for agents and users, or arbitrary GPUI callbacks. |
+| Script capabilities | Give Luau constructors, loops and expressions. Rust handles aggregates and rendering, keeping rows and OS access outside the VM. | Expose raw rows to scripts, or let scripts open database connections and supply their own widgets. |
+| Field references | Use zero-based positions with a numbered column list, which disambiguates duplicate SQL aliases. | Field names only, or a separate mapping using generated identifiers. |
+| Agent workflow | Show the proposed source and require a click before evaluating it against the original result. | Render every response automatically, or require copying code into a separate editor. |
+| Layout | Use ordered tiles, compact KPI rows and optional full-width cards. Let the data table span the width so columns stay readable. | Freeform placement, an always-single-column feed, or a fixed grid regardless of card type. |
+| Exploration | Filters combine across fields. Selecting December after Europe preserves Europe. Each chip can be removed separately. | The first prototype replaced the region with the month. GUI testing showed that this broadened the result unexpectedly. We also considered independent per-card filters. |
+| Refresh | Show saved rows immediately. A confirmed refresh reads the original query on a separate connection. This keeps opening a board predictable and isolates active transactions. | Refresh on open, run periodic background queries, or use the current editor text. |
+| Persistence | Store named boards locally per database target with optional SQL. Users can keep only a data copy. Refuse stale writes. | A central catalog across connections, cloud sync, or saving SQL alone and requiring a live connection. |
+| Limits | Bound the result and chart point count and report partial data. This keeps native rendering and local storage predictable. | Unbounded in-memory processing or silently changing the user's SQL to pre-aggregate. |
+| Keyboard | Treat the board as a focused layer. Escape backs out one step, and query shortcuts cannot run the covered editor. | Leave editor shortcuts active behind the board, or close the whole board on any Escape. |
+| Theming | Derive plot accents, text and surfaces from the active GPUI theme. Reuse the same colors for each card's marker and plotted marks so they stay connected. | A hard-coded series palette across themes, or a single accent color on every chart. |
+| Visual hierarchy | Give KPI values the largest type, keep their measures and aggregation visible underneath, and use lighter labels for secondary controls. | Equally weighted card text, or hiding aggregation behind tooltips. |
+| Drill-down | Pair a labeled menu with the plot so narrow bars and closely spaced points remain selectable. | Click-only points, a separate detail page, or applying a new SQL filter. |
+| Saving changes | Use the dashboard title as the local save name. Warn before replacing a matching title. Saving after a refresh is explicit. | Separate naming dialogs, automatic replacement, or continuous autosave. |
+| Snapshot compatibility | Keep original chart snapshots and the new interactive board library side by side, because older snapshots contain plotted points and lack a safe refresh source. | Guess the original query from history, or discard existing snapshots on migration. |
+| Single-point plots | Draw a point when a drill leaves only one value. An area needs at least two points to be legible. | An empty plot or an artificial baseline segment that suggests nonexistent data. |
+| Editing | Keep invalid drafts and show validation feedback. Applying a valid definition replaces the preview. Show the available fields beside the code. | Rebuild on each keystroke, or allow editing only through a raw file outside the app. |
+| Reviewing refresh | Show the original SQL in a scrollable read-only field. Keep it outside the dashboard script. | Editable SQL in the refresh prompt, or hiding it behind a generic confirmation. |
+| Demo data | Reuse the same 36 synthetic sales rows across themes. The refresh demonstration then adds one row to make the change verifiable. | Use different datasets for each theme, or show a refresh with unchanged values. |
+
+# Agent picker decisions
+
+| Choice | Reason | Alternatives considered |
+| --- | --- | --- |
+| One full-width menu with a checkmark | All five names remain legible in a narrow sidebar. | Five tabs, wrapping chips, a separate settings page |
+| Show the launch command with each agent | People can identify the exact executable to install and diagnose a missing command. | Logo-only tiles, names alone, a tooltip |
+| Keep Codex first, followed by Claude Code and the three new agents | Preserve the existing default and order. | Alphabetical ordering, auto-detection, remembering the last agent across workspaces |
+| Keep a conversation with one harness until New chat | Switching during a conversation risks sharing history with another provider. | Replay the thread automatically, maintain five concurrent sessions |
+| Preserve the unsent draft when changing agents | The user can compare agents without retyping. No draft is sent by selecting a provider. | Clear the draft or save a separate draft per provider |
+| Clear attachments and the MCP choice on a switch | Each provider gets a fresh sharing decision. | Carry over the previous provider’s context |
+| Use installed CLIs with fixed arguments | The displayed command matches the launched process. Credentials stay under each harness’s control. | Generic shell command, auto-installation or an embedded login |
+| Use agy and cursor-agent | These names identify the intended CLI. | Launch the Antigravity desktop application or try a generic executable named agent |
+| Interpret the ACP authentication error by code | A provider can change or translate its message. | Match one exact English error string |
+
+# Agent panel design review
+
+The first pass established the five agent commands and the second pass looked at usability, failure recovery and streaming costs.
+
+| Decision | Chosen approach and reason | Other options considered |
+| --- | --- | --- |
+| Choosing an agent | A single checked menu gives names room to breathe and scales to more providers. | Five horizontal tabs or a separate settings pane |
+| Order | Keep Codex first and Claude Code second to preserve the existing default and grouping. | Alphabetical order or the last used agent from any workspace |
+| CLI visibility | Display the exact command alongside each agent so users can identify what to install. | Brand logos alone or a command hidden in a tooltip |
+| Conversation ownership | Keep each conversation with one agent until a new chat starts. | Forward history to another service or keep five sessions open |
+| Drafts | Keep unsent text when switching, so people can change their mind without retyping. | Drop the draft or keep separate drafts for each harness |
+| Data access | Clear attachment and MCP choices on provider change. Each new provider gets a separate sharing decision. | Reuse settings from the last provider |
+| Launching | Invoke a locally installed CLI directly with fixed arguments. Authentication stays with its provider. | Shell strings, automatic installs or in-app credentials |
+| Executable names | Pick agy and cursor-agent to avoid invoking a desktop application or unrelated program called agent. | Fall back to a generic executable |
+| Authentication | Interpret ACP’s authentication code independently of the wording of a provider’s error. | Match English messages verbatim |
+| Architecture | Keep the provider name, program and arguments together. Use the same data to drive the picker and process. | Separate dispatch tables, one integration class per provider or a plugin runtime |
+| Discoverability | Use icons with tooltips and accessible names for frequent actions. Retain text for authorization and what will be shared. | Label every small button or make every action icon-only |
+| Recovery | Let the user restore a failed question for editing. Require an explicit choice before any new send. | Automatic replay, which risks repeating tool calls, or asking the user to retype the question |
+| Waiting | Limit silent transport stalls and preserve time for the user to read a permission prompt. | A single deadline for the entire conversation or waiting forever |
+| Streaming | Apply queued events together so rapid output costs fewer workspace updates. | Update on every token or hold the reply until the whole turn finishes |
+| Glass readability | Give the conversation an opaque theme surface. This keeps background window text from showing through instructions. | Depend on the OS blur effect, or turn off glass for the whole workspace |
+| Setup | Show the launch command with a copy control on both the introduction and the error screen. | Hide the command in documentation or launch installers from chat |
+| First prompt | Offer an editable example based on attached columns or the MCP setting. Inserting it requires an empty composer and never sends it. | Static sample text, automatic submission or replacing the draft |
+| History | Mount at most 12 turns with paging arrows and a range. Older replies remain available in the current conversation. | Rebuild every message per frame, silently evict history or implement variable-height virtualization immediately |
+| Following output | Follow output near the bottom of the conversation. Preserve the reader’s place when they scroll up. | Force scrolling on every chunk or disable automatic following entirely |
+| Hidden approvals | Highlight the toolbar icon while a request waits for the user. | Force the panel open, animate the button or allow the request to be missed |
+
+# Linked dashboards and motion
+
+| Decision | Why | Alternatives considered |
+|---|---|---|
+| Offer JSON and Luau for the same typed dashboard | JSON is easy to generate and inspect. Luau can build repeated cards and compute layout choices. Both share GPUI rendering and validation. | One script language for everyone, JSON templates, or custom drawing callbacks |
+| Keep the current board library for this release | Bounded files preserve compatibility with existing snapshots. SQLite is a candidate when search, transactions or larger libraries warrant migration. | Move dashboards to SQLite immediately or store them with TOML preferences |
+| Use the first query’s distinct values in display order for the range | A financial quarter or custom reporting period can be ordered in SQL. Endpoint menus complement dragging. | Guess dates, sort lexically, or require a timestamp |
+| Divide sums over complete numeric pairs | Large groups have the correct weight. Missing values and zero denominators can display a dash. | Average individual ratios, substitute zero, or compute in separate SQL per selection |
+| Use up to three reads from one turn and retain up to three results across completed proposals | Bound memory while supporting separate metrics and detail tables. | Unlimited query retention, global result history, or one SQL join |
+| Link dimensions by unique exact names | Cards can have different column orders. SQL aliases let authors identify shared dimensions. Unmatched cards keep their own scope. | Match by position, infer joins, or require a relationship editor |
+| Publish a refresh only when all results validate | A failed read leaves a usable previous board. Separate reads can observe different database instants. | Partial updates with per-card status, or requiring a database transaction |
+| Opt into a 250 ms KPI transition | GPUI retargets changes and respects reduced motion. The script runs once to describe the board. | Always animate, expose a frame callback in Luau, or use a longer entrance effect |
+| Keep demonstrations outside application history on a media branch | Direct MP4 links and portrait framing work on a phone. | Desktop-only captures, release bundles, or ZIP archives |
+| Stack changes by dependency | Review foundations, analysis and linked datasets separately. SQLite plan advice can land independently. | One large PR or duplicating dependencies across parallel PRs |
