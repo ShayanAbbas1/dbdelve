@@ -18,6 +18,8 @@ const INVALID: &str = "The saved boards could not be read. The file was left unc
 const LARGE: &str = "Select fewer columns or rows. A board holds up to 2,000 rows, 512 columns and 4 MiB across all results.";
 const CHANGED: &str =
     "The connection, database or schema changed. Reopen the original connection to refresh.";
+const NO_OWNER: &str =
+    "The saved connection is missing, ambiguous or changed. Reopen it before saving or refreshing.";
 const REFUSED: &str =
     "Each result needs a single verified read to refresh. Run the query in the editor instead.";
 
@@ -206,6 +208,46 @@ fn target(id: &str, config: &ConnectionConfig) -> String {
     // password, tunnel settings or connection strings enter the board file.
     let key = format!("{}:{}", config.snapshot_key(), id);
     hex::encode(ring::digest::digest(&ring::digest::SHA256, key.as_bytes()))
+}
+
+/// A window can retain a connection removed in another window. A missing
+/// snapshot file alone cannot distinguish that case from a first save.
+pub(super) struct Owner {
+    pub(super) id: String,
+    target: String,
+    plugin: Option<&'static db::Plugin>,
+}
+
+impl Owner {
+    pub(super) fn new(id: &str, config: &ConnectionConfig) -> Self {
+        Self {
+            id: id.to_owned(),
+            target: target(id, config),
+            plugin: match config {
+                ConnectionConfig::External(external) => Some(external.plugin),
+                _ => None,
+            },
+        }
+    }
+
+    fn saved(&self) -> bool {
+        let plugins = self.plugin.as_slice();
+        let Some(list) = store::peek_profiles(plugins) else {
+            return false;
+        };
+        let mut matches = list.profiles.iter().filter(|p| p.id == self.id);
+        let (Some(stored), None) = (matches.next(), matches.next()) else {
+            return false;
+        };
+        !list.unavailable.iter().any(|p| p.id == self.id)
+            && profiles::stored_target(stored, plugins)
+                .is_some_and(|config| target(&self.id, &config) == self.target)
+    }
+
+    pub(super) fn lock(&self) -> Result<std::fs::File, String> {
+        let lock = store::lock_profiles()?;
+        self.saved().then_some(lock).ok_or_else(|| NO_OWNER.into())
+    }
 }
 
 // Receipts and refreshes must agree on the database and schema of a fresh
@@ -440,6 +482,11 @@ impl Workspace {
             return;
         };
         let config = profile.config.clone();
+        let owner = Owner::new(&profile.id, &config);
+        if !owner.saved() {
+            self.board_refreshed(revision, Err(NO_OWNER.into()), cx);
+            return;
+        }
         let version = profile.connection().and_then(|c| c.server_version());
         if !sources.iter().all(|s| allowed(&config, &s.sql, version)) {
             self.board_refreshed(revision, Err(REFUSED.into()), cx);
@@ -453,6 +500,7 @@ impl Workspace {
                 w.board.as_ref().is_some_and(|b| b.refreshing(revision))
                     && w.profile()
                         .is_some_and(|p| p.generation == generation && sources[0].matches(p))
+                    && owner.saved()
             };
             // Recheck between reads in case the board closed or the user
             // switched connections. Never publish an intermediate result.
@@ -498,7 +546,7 @@ impl Workspace {
 pub(super) struct Library {
     pub(super) boards: Vec<Board>,
     path: PathBuf,
-    target: String,
+    owner: Owner,
     revision: Option<String>,
 }
 
@@ -519,8 +567,8 @@ impl Library {
     }
 
     fn open(id: &str, config: &ConnectionConfig) -> Result<Self, String> {
-        let target = target(id, config);
-        let path = store::query_directory(id)?.join(format!(".boards-{target}.json"));
+        let owner = Owner::new(id, config);
+        let path = store::query_directory(id)?.join(format!(".boards-{}.json", owner.target));
         let text = read(&path)?;
         let revision = text.as_deref().map(digest);
         let boards: Vec<Board> = match text {
@@ -530,7 +578,7 @@ impl Library {
         let library = Self {
             boards,
             path,
-            target,
+            owner,
             revision,
         };
         let mut names = HashSet::new();
@@ -558,7 +606,7 @@ impl Library {
                 .all(|(data, source)| match (board.refresh.as_ref(), source) {
                     (None, None) => true,
                     (Some(primary), Some(r)) => {
-                        r.target == self.target
+                        r.target == self.owner.target
                             && r.same_scope(primary)
                             && r.sql.len() <= MAX_SQL_BYTES
                             && r.same_columns(data)
@@ -599,7 +647,7 @@ impl Library {
         }
         // Compare under the same lock held through atomic replacement so a
         // second window cannot silently overwrite a newer board or deletion.
-        let _lock = store::lock_profiles()?;
+        let _lock = self.owner.lock()?;
         if read(&self.path)?.as_deref().map(digest) != self.revision {
             return Err("Boards changed in another window. Reopen them before saving.".into());
         }
@@ -613,6 +661,7 @@ impl Library {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::workspace::e2e::save_dashboard_profile;
 
     fn sqlite(path: &str) -> ConnectionConfig {
         ConnectionConfig::Sqlite {
@@ -751,9 +800,26 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_ownership_requires_one_saved_profile_on_the_same_target() {
+        store::tests::with_home(|| {
+            let config = save_dashboard_profile("shop", "sales.sqlite");
+            let owner = Owner::new("shop", &config);
+            assert!(owner.saved());
+            assert!(!Owner::new("shop", &sqlite("other.sqlite")).saved());
+            let mut list = store::peek_profiles(&[]).unwrap();
+            list.profiles.push(list.profiles[0].clone());
+            store::save_profiles(&list).unwrap();
+            assert!(!owner.saved());
+            list.profiles.clear();
+            store::save_profiles(&list).unwrap();
+            assert!(!owner.saved());
+        });
+    }
+
+    #[test]
     fn linked_results_round_trip_in_order_or_reject_the_whole_change() {
         store::tests::with_home(|| {
-            let config = sqlite("sales.sqlite");
+            let config = save_dashboard_profile("shop", "sales.sqlite");
             let mut library = Library::open("shop", &config).unwrap();
             let mut saved = board(&config);
             library.save(saved.clone()).unwrap();
@@ -828,7 +894,7 @@ mod tests {
     #[test]
     fn named_boards_round_trip_per_target_and_reject_concurrent_edits() {
         store::tests::with_home(|| {
-            let config = sqlite("private-file.sqlite");
+            let config = save_dashboard_profile("shop", "private-file.sqlite");
             let open = || Library::open("shop", &config).unwrap();
             let mut library = open();
             let mut stale = open();

@@ -260,6 +260,10 @@ that file as sensitive. Saving under the same title replaces the previous
 board. Edit the title to keep a separate copy. The library holds up to
 24 boards and 16 MiB per connection.
 
+Saving a chart or board and refreshing a board require a matching saved
+connection. If another window removed or changed that connection, you
+can still view the rows already open in this window.
+
 When every dataset came from an eligible read, **Save with refresh**
 also stores each query, including any literal values. Review all SQL
 first or choose **Save without SQL**. Reopen saved data through **Dashboard** →

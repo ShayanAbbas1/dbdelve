@@ -259,7 +259,7 @@ impl Workspace {
         self.adopt_saved_visibility(cx);
         change(self)?;
         self.refresh_driver_setup();
-        self.write_profiles(cx)?;
+        self.write_profiles(cx, |_| {})?;
         self.profiles_unsaved = false;
         Ok(())
     }
@@ -290,14 +290,18 @@ impl Workspace {
         // window's choice.
         let _held = store::lock_profiles()?;
         self.read_saved_visibility();
-        self.write_profiles(cx)
+        self.write_profiles(cx, |_| {})
     }
 
     /// The write both saves end in, with the visibility flags as the caller
     /// last read them. This window's own pending choices, of visibility and of
     /// access, are let go only once the file holds them: a failed write
     /// leaves them for the next save to retry, so a hide is never lost to it.
-    fn write_profiles(&mut self, cx: &App) -> Result<(), String> {
+    fn write_profiles(
+        &mut self,
+        cx: &App,
+        prepare: impl FnOnce(&mut store::ProfileList),
+    ) -> Result<(), String> {
         // The file we could not read at startup is still the user's, and what
         // this session holds is not what they have -- so it must not flatten
         // it. The notice said nothing would be saved.
@@ -376,14 +380,17 @@ impl Workspace {
             csv_export: stored_csv_export(&self.settings.csv_export),
             agent_policy: self.settings.agent_policy.to_stored(),
         };
-        store::save_profiles(&store::ProfileList {
+        let mut list = store::ProfileList {
             profiles,
             active,
             fonts: Some(fonts),
             settings: Some(settings),
             projects: self.projects.clone(),
             unavailable: self.unavailable.clone(),
-        })?;
+        };
+        prepare(&mut list);
+        store::save_profiles(&list)?;
+        self.projects = list.projects;
         self.agent.visibility_choices.clear();
         self.agent.access_choice = None;
         self.agent.ai_features_choice = None;
@@ -4483,6 +4490,48 @@ impl Workspace {
         self.cycle_profile(-1, cx);
     }
 
+    // Stage removal in the file's copy, so a refused write leaves the
+    // running connection, split views and project memberships intact.
+    // Keep the lock through cleanup: another window can reuse the same ID.
+    fn commit_removal(
+        &mut self,
+        id: &str,
+        name: &str,
+        remove: impl FnOnce(&mut store::ProfileList),
+        cx: &mut Context<Self>,
+    ) -> Result<(std::fs::File, String), String> {
+        if self.store_unreadable {
+            return Err(format!(
+                "Cannot remove {name} while profiles.toml is unreadable."
+            ));
+        }
+        let held = store::lock_profiles()?;
+        self.adopt_saved_visibility(cx);
+        let mut shared = false;
+        self.write_profiles(cx, |list| {
+            remove(list);
+            shared = list.profiles.iter().any(|profile| profile.id == id)
+                || held_by_unavailable(id, &list.unavailable);
+            if !shared {
+                for project in &mut list.projects {
+                    project.connections.retain(|member| member != id);
+                }
+            }
+        })?;
+        self.profiles_unsaved = false;
+        let note = if shared {
+            removal_note(name, 0, None)
+        } else {
+            let queries = store::saved_queries(id).len();
+            store::delete_secrets(id);
+            let removed_queries = store::delete_queries(id);
+            let _ = store::delete_grids(id);
+            let _ = store::delete_diagrams(id);
+            removal_note(name, queries, removed_queries.err())
+        };
+        Ok((held, note))
+    }
+
     /// Asked about first, in the palette's confirmation (`Mode::Confirm`).
     pub(crate) fn remove_profile(
         &mut self,
@@ -4502,17 +4551,19 @@ impl Workspace {
             return;
         }
 
-        // An unavailable profile under the same id owns everything filed
-        // under it, and gets it back in a build that can read it.
-        let shared = held_by_unavailable(&id, &self.unavailable);
-        // Counted before the directory goes, because afterwards there is
-        // nothing left to count and the number is what the note reports.
-        let queries = if shared {
-            0
-        } else {
-            store::saved_queries(&id).len()
+        let next = active_after_removal(self.active, index, self.profiles.len() - 1);
+        let (held, note) = match self.commit_removal(
+            &id,
+            &name,
+            |list| {
+                list.profiles.remove(index);
+                list.active = next.map(|at| list.profiles[at].id.clone());
+            },
+            cx,
+        ) {
+            Ok(saved) => saved,
+            Err(message) => return self.note(message, cx),
         };
-
         let stopped = self.abandon_import(&id, cx);
 
         self.dashboard = None;
@@ -4538,27 +4589,20 @@ impl Workspace {
         {
             let _ = std::fs::remove_file(key);
         }
-        let removed_queries = if shared {
-            Ok(())
-        } else {
-            store::delete_secrets(&id);
-            let removed_queries = store::delete_queries(&id);
-            let _ = store::delete_grids(&id);
-            let _ = store::delete_diagrams(&id);
-            for project in &mut self.projects {
-                project.connections.retain(|member| member != &id);
-            }
-            removed_queries
-        };
-        self.active = active_after_removal(self.active, index, self.profiles.len());
+        drop(held);
+        self.active = next;
+        let was_split = self.split.is_some();
         self.leave_connection(&id, window, cx);
-        self.remember_profiles(cx);
+        if was_split {
+            // Closing a pane can also change the surviving selection and tab order.
+            self.remember_profiles_soon(cx);
+        }
+        self.refresh_driver_setup();
         self.rebuild_connections(cx);
         if self.profile().is_none() {
             self.refocus_front();
         }
         self.connect_active(cx);
-        let note = removal_note(&name, queries, removed_queries.err());
         self.note(
             match stopped {
                 Some(stopped) => format!("{note} {stopped}"),
@@ -4571,28 +4615,22 @@ impl Workspace {
     /// Removes a profile this build cannot open, asked about first like
     /// [`Self::remove_profile`].
     pub(crate) fn remove_unavailable(&mut self, at: usize, cx: &mut Context<Self>) {
-        if at >= self.unavailable.len() {
+        let Some(profile) = self.unavailable.get(at) else {
             return;
-        }
-        let removed = self.unavailable.remove(at);
-        // Ids are not unique in a hand-edited file, and what is filed under
-        // one belongs to every profile holding it.
-        let shared = self.profiles.iter().any(|profile| profile.id == removed.id)
-            || held_by_unavailable(&removed.id, &self.unavailable);
-        let note = if shared {
-            removal_note(&removed.name, 0, None)
-        } else {
-            let queries = store::saved_queries(&removed.id).len();
-            store::delete_secrets(&removed.id);
-            let removed_queries = store::delete_queries(&removed.id);
-            let _ = store::delete_grids(&removed.id);
-            let _ = store::delete_diagrams(&removed.id);
-            for project in &mut self.projects {
-                project.connections.retain(|member| member != &removed.id);
-            }
-            removal_note(&removed.name, queries, removed_queries.err())
         };
-        self.remember_profiles(cx);
+        let (id, name) = (profile.id.clone(), profile.name.clone());
+        let note = match self.commit_removal(
+            &id,
+            &name,
+            |list| {
+                list.unavailable.remove(at);
+            },
+            cx,
+        ) {
+            Ok((_, note)) => note,
+            Err(message) => return self.note(message, cx),
+        };
+        self.unavailable.remove(at);
         if self.profile().is_none() {
             self.refocus_front();
         }

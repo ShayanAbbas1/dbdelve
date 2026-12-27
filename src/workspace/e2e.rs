@@ -56243,6 +56243,52 @@ fn dashboard_refresh_requires_a_confirmed_schema_throughout_the_read(cx: &mut Te
     });
 }
 
+pub(super) fn save_dashboard_profile(id: &str, path: &str) -> ConnectionConfig {
+    let text = sqlite_profile(id, id, "").replace("DB_PATH", &format!("{path:?}"));
+    let list = store::decode_profiles(&text, &[]).unwrap();
+    store::save_profiles(&list).unwrap();
+    super::profiles::stored_target(&list.profiles[0], &[]).unwrap()
+}
+
+#[gpui::test]
+fn a_removed_connection_cannot_refresh_or_recreate_dashboard_files(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        resize_to(&workspace, cx, 1350., false);
+        run_in_front(&workspace, cx, "select name, id from birds order by id");
+        click_selector(cx, "chart-results");
+        click_selector(cx, "new-board");
+        // Another window removes the profile before this board's first save.
+        let mut list = store::peek_profiles(&[]).unwrap();
+        list.profiles.clear();
+        list.active = None;
+        store::save_profiles(&list).unwrap();
+        store::delete_queries("e2e").unwrap();
+        let directory = store::query_directory("e2e").unwrap();
+        let database = store::dbdelve_directory().unwrap().join("e2e.db");
+        rusqlite::Connection::open(database)
+            .unwrap()
+            .execute_batch("insert into birds values(3,'robin')")
+            .unwrap();
+        click_selector(cx, "board-refresh");
+        click_selector(cx, "board-refresh-confirm");
+        workspace.read_with(cx, |w, _| {
+            assert_eq!(w.board.as_ref().unwrap().row_count(), 2)
+        });
+        click_selector(cx, "board-save");
+        click_selector(cx, "board-save-confirm");
+        assert!(!directory.exists());
+        click_selector(cx, "board-save-snapshot");
+        assert!(!directory.exists());
+        press(cx, "escape");
+        click_selector(cx, "board-close");
+        click_selector(cx, "pin-chart");
+        assert!(!directory.exists());
+        assert!(cx.debug_bounds("dashboard-card-0").is_none());
+        quit(workspace, cx);
+    });
+}
+
 #[gpui::test]
 fn a_live_board_opens_saved_rows_and_refreshes_only_after_review(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
@@ -56991,6 +57037,62 @@ fn database_tools_stay_scoped_to_the_selected_chat_and_provider(cx: &mut TestApp
         settle(cx);
         assert!(session(cx).is_none());
         assert!(cx.debug_bounds("agent-panel").is_none());
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn failed_profile_removal_preserves_the_connection_and_its_snapshots(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let profiles = format!(
+            "[[projects]]\nname = \"Lab\"\nconnections = [\"dev\", \"future\"]\n{}\
+             [[profiles]]\nid = \"future\"\nname = \"Future\"\nengine = \"future\"\n",
+            sqlite_profile("dev", "Dev", "")
+        );
+        let (workspace, cx) = launch_connections(cx, "", "", &profiles);
+        front_saved_sqlite(&workspace, cx);
+        let active = workspace.read_with(cx, |w, _| w.active.unwrap());
+        let folders = ["dev", "future"].map(|id| store::query_directory(id).unwrap());
+        let files = ["report.sql", ".dashboard-test.json", ".boards-test.json"];
+        for folder in &folders {
+            std::fs::create_dir_all(folder).unwrap();
+            for file in files {
+                std::fs::write(folder.join(file), "saved").unwrap();
+            }
+        }
+        let path = store::dbdelve_directory().unwrap().join("profiles.toml");
+        let backup = path.with_extension("backup");
+        std::fs::rename(&path, &backup).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let remove = |cx: &mut VisualTestContext| {
+            workspace.update_in(cx, |w, window, cx| {
+                w.remove_unavailable(0, cx);
+                w.remove_profile(active, window, cx);
+            });
+        };
+        remove(cx);
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(&backup, &path).unwrap();
+        // The ordinary save path treats this intentional skip as success.
+        workspace.update(cx, |w, _| w.store_unreadable = true);
+        remove(cx);
+        workspace.update(cx, |w, _| {
+            w.store_unreadable = false;
+            assert_eq!(w.profile().unwrap().id, "dev");
+            assert_eq!(w.unavailable[0].id, "future");
+            assert_eq!(w.projects[0].connections, ["dev", "future"]);
+        });
+        for folder in &folders {
+            for file in files {
+                assert_eq!(std::fs::read_to_string(folder.join(file)).unwrap(), "saved");
+            }
+        }
+        remove(cx);
+        let saved = store::peek_profiles(&[]).unwrap();
+        assert!(saved.profiles.iter().all(|profile| profile.id != "dev"));
+        assert!(saved.unavailable.is_empty());
+        assert!(saved.projects[0].connections.is_empty());
+        assert!(folders.iter().all(|folder| !folder.exists()));
         quit(workspace, cx);
     });
 }

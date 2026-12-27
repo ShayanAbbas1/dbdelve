@@ -3,6 +3,7 @@
 
 use std::{cell::RefCell, path::PathBuf, rc::Rc};
 
+use super::board_data::Owner;
 use super::*;
 use crate::ui::choice_button;
 use gpui_component::chart::{AreaChart, BarChart, LineChart};
@@ -668,17 +669,17 @@ pub(crate) fn render_chart(
 }
 
 pub(super) struct Dashboard {
-    owner: String,
+    owner: Owner,
     path: PathBuf,
     cards: Vec<Snapshot>,
     removing: Option<usize>,
 }
 
 impl Dashboard {
-    fn load(owner: String, path: PathBuf, add: Option<Snapshot>) -> Result<Self, String> {
+    fn load(owner: Owner, path: PathBuf, add: Option<Snapshot>) -> Result<Self, String> {
         // A second window can pin to this same board. Read its latest
         // revision under the same lock we hold through atomic replacement.
-        let _lock = add.as_ref().map(|_| store::lock_profiles()).transpose()?;
+        let _lock = add.as_ref().map(|_| owner.lock()).transpose()?;
         let mut cards = read_cards(&path)?;
         if let Some(card) = add {
             if cards.len() >= MAX_CARDS {
@@ -701,7 +702,7 @@ impl Dashboard {
         if index >= self.cards.len() {
             return Ok(());
         }
-        let _lock = store::lock_profiles()?;
+        let _lock = self.owner.lock()?;
         let mut saved = read_cards(&self.path)?;
         if saved != self.cards {
             return Err("Dashboard changed. Reopen it before removing a snapshot.".into());
@@ -724,8 +725,9 @@ impl Workspace {
         let Some(profile) = self.profile() else {
             return;
         };
+        let owner = Owner::new(&profile.id, &profile.config);
         let result = store::dashboard_path(&profile.id, &profile.config)
-            .and_then(|path| Dashboard::load(profile.id.clone(), path, add));
+            .and_then(|path| Dashboard::load(owner, path, add));
         match result {
             Ok(board) => {
                 self.close_settings(window, cx);
@@ -743,7 +745,7 @@ impl Workspace {
     pub(super) fn render_dashboard(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let board = self.dashboard.as_ref()?;
         let profile = self.profile()?;
-        if board.owner != profile.id
+        if board.owner.id != profile.id
             || board.path != store::dashboard_path(&profile.id, &profile.config).ok()?
         {
             return None;
@@ -939,6 +941,7 @@ fn save_cards(path: &std::path::Path, cards: &[Snapshot]) -> Result<(), String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::workspace::e2e::save_dashboard_profile;
 
     fn project(rows: &[&[Option<&str>]], y: Option<usize>) -> Snapshot {
         Snapshot::project(
@@ -1086,6 +1089,7 @@ mod tests {
     #[test]
     fn a_malformed_dashboard_is_never_overwritten() {
         store::tests::with_home(|| {
+            let config = save_dashboard_profile("test", "sales.sqlite");
             let path = store::query_directory("test").unwrap().join("board.json");
             let card = project(&[&[Some(" "), Some("2")]], Some(1));
             assert_eq!(card.points[0].0, "(blank)");
@@ -1094,7 +1098,8 @@ mod tests {
                 r#"[{"kind":"bar","title":"X","coverage":"Y","points":[["a",1e300]]}]"#,
             ] {
                 store::write_file(&path, invalid).unwrap();
-                assert!(Dashboard::load("test".into(), path.clone(), Some(card.clone())).is_err());
+                let owner = Owner::new("test", &config);
+                assert!(Dashboard::load(owner, path.clone(), Some(card.clone())).is_err());
                 assert_eq!(store::read_file(&path).unwrap().as_deref(), Some(invalid));
             }
         })
@@ -1103,6 +1108,8 @@ mod tests {
     #[test]
     fn dashboard_files_follow_the_connection_and_protect_concurrent_changes() {
         store::tests::with_home(|| {
+            let config = save_dashboard_profile("sales", "first");
+            let owner = || Owner::new("sales", &config);
             let path = |name: &str| {
                 store::dashboard_path(
                     "sales",
@@ -1116,11 +1123,9 @@ mod tests {
             let first = path("first");
             let second = path("second");
             let card = project(&[&[Some("A"), Some("2")]], Some(1));
-            let mut stale =
-                Dashboard::load("sales".into(), first.clone(), Some(card.clone())).unwrap();
+            let mut stale = Dashboard::load(owner(), first.clone(), Some(card.clone())).unwrap();
             assert!(read_cards(&second).unwrap().is_empty());
-            let mut current =
-                Dashboard::load("sales".into(), first.clone(), Some(card.clone())).unwrap();
+            let mut current = Dashboard::load(owner(), first.clone(), Some(card.clone())).unwrap();
             assert!(stale.remove(0).is_err());
             assert_eq!(read_cards(&first).unwrap().len(), 2);
             current.remove(0).unwrap();
