@@ -16306,6 +16306,58 @@ fn form_error(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Opti
     })
 }
 
+#[gpui::test]
+fn welcome_urls_for_manual_connections_explain_what_to_enter(cx: &mut TestAppContext) {
+    crate::IGNORE_ENVIRONMENT.set(true);
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        for url in [
+            "snowflake://user:dummy-secret@account",
+            "databricks://user:dummy-secret@workspace",
+        ] {
+            workspace.update_in(cx, |w, window, cx| {
+                w.welcome_url
+                    .update(cx, |input, cx| input.set_value(url, window, cx));
+                w.submit_welcome_url(window, cx);
+            });
+            settle(cx);
+            workspace.update(cx, |w, cx| {
+                assert!(w.welcome_url.read(cx).value().is_empty());
+                let form = w.form.as_mut().unwrap();
+                let guidance = form.error.as_ref().unwrap();
+                assert_eq!(guidance, &ConnectionConfig::from_url(url).unwrap_err());
+                assert!(!guidance.contains("dummy-secret"));
+                assert!(form.url.read(cx).value().is_empty());
+                assert!(form.last_url.is_empty());
+                form.set_target(crate::db::Target::built_in(Engine::Postgres));
+                assert!(form.url.read(cx).value().is_empty());
+                assert!(form.last_url.is_empty());
+                w.close_form(cx);
+            });
+        }
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn long_connection_errors_keep_the_actions_visible_on_short_windows(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        cx.simulate_resize(gpui::size(gpui::px(600.), gpui::px(320.)));
+        workspace.update_in(cx, |w, window, cx| {
+            w.new_connection_in(None, window, cx);
+            w.form.as_mut().unwrap().error = Some("Connection error\n".repeat(20));
+        });
+        settle(cx);
+        let cancel = cx.debug_bounds("cancel-connection").unwrap();
+        let card = cx.debug_bounds("connection-card").unwrap();
+        assert!(cancel.bottom() <= card.bottom() && cancel.bottom() <= gpui::px(320.));
+        click_selector(cx, "cancel-connection");
+        assert!(workspace.update(cx, |w, _| w.form.is_none()));
+        quit(workspace, cx);
+    });
+}
+
 /// A pasted URL that asks for AWS IAM selects it, since the picker reads the
 /// Options field. While it is selected the form sends neither user nor
 /// password, and keeps both for the switch back.

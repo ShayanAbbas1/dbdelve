@@ -69,8 +69,17 @@ impl Workspace {
         let width = layout::FORM_WIDTH
             .min(viewport.width.as_f32() - 2. * layout::SPACE_LG)
             .max(0.);
-        let tallest =
-            (viewport.height.as_f32() - layout::TITLEBAR_HEIGHT - 2. * layout::FORM_TOP).max(0.);
+        // On short windows reclaim the outer margins before a long error
+        // can crowd out the fields or push the action row below the card.
+        let available = viewport.height.as_f32() - layout::TITLEBAR_HEIGHT;
+        let compact =
+            available - 2. * layout::FORM_TOP < layout::chrome(6. * layout::FORM_ROW_HEIGHT);
+        let top = if compact {
+            layout::SPACE_SM
+        } else {
+            layout::FORM_TOP
+        };
+        let tallest = (available - 2. * top).max(0.);
         let elapsed = if cx.reduce_motion() {
             f32::INFINITY
         } else {
@@ -99,10 +108,11 @@ impl Workspace {
                     .flex()
                     .flex_col()
                     .items_center()
-                    .pt(px(layout::FORM_TOP))
+                    .pt(px(top))
                     .child(
                         welcome::posed(div().relative(), welcome::pose(Part::Form, false, elapsed))
                             .flex_shrink_0()
+                            .debug_selector(|| "connection-card".into())
                             .w(px(width))
                             .max_h(px(tallest))
                             .flex()
@@ -115,7 +125,6 @@ impl Workspace {
                             .map(|card| ui::raised_card(card, t))
                             .overflow_hidden()
                             .child(self.render_form_header(t, cx))
-                            .children(self.driver_prompt(form.target(), None, t, cx))
                             // The header and the footer stay put; only the
                             // sections scroll, once the window is too short for
                             // them.
@@ -130,9 +139,10 @@ impl Workspace {
                                         scope,
                                         cx,
                                     ))
+                                    .children(self.driver_prompt(form.target(), None, t, cx))
                                     .child(self.render_form_sections(t, window, cx)),
                             )
-                            .child(self.render_form_footer(t, cx)),
+                            .child(self.render_form_footer(compact, t, cx)),
                     ),
             )
     }
@@ -212,6 +222,7 @@ impl Workspace {
                     .border_1()
                     .border_color(t.border)
                     .tooltip("Change engine")
+                    .accessibility_label(format!("Change engine ({})", target.label()))
                     .child(
                         div()
                             .flex()
@@ -239,6 +250,7 @@ impl Workspace {
             .child(
                 icon_button("close-form", icon::CLOSE, Tone::Quiet, Control::Standard, t)
                     .debug_selector(|| "close-connection".into())
+                    .accessibility_label("Close connection form")
                     .tooltip(close)
                     .on_click(cx.listener(|workspace, _, _, cx| workspace.close_form(cx))),
             )
@@ -1525,8 +1537,14 @@ impl Workspace {
     }
 
     /// Test and what it last said, then the way out and the way in.
-    fn render_form_footer(&self, t: Theme, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_form_footer(
+        &self,
+        compact: bool,
+        t: Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let form = self.form.as_ref().expect("drawn only on the form");
+        let status_rows = if compact { 1. } else { 2. };
         let status = footer_status(
             form.notice.as_ref(),
             form.error.as_ref(),
@@ -1539,49 +1557,21 @@ impl Workspace {
         } else {
             "Connect"
         };
-        div()
+        let actions = div()
             .flex_shrink_0()
             .flex()
             .items_center()
             .gap(px(layout::SPACE_SM))
-            .px(px(layout::FORM_PADDING))
-            .py(px(layout::SPACE_MD))
-            .border_t_1()
-            .border_color(t.border)
             .child(
                 button("test-connection", "Test", Tone::Quiet, Control::Standard, t)
+                    .accessibility_label("Test connection")
+                    .tooltip("Test these details without saving the connection")
                     .border_1()
                     .border_color(t.border)
                     .disabled(missing)
                     .on_click(cx.listener(Self::test_connection)),
             )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(layout::SPACE_SM))
-                    .children(status.map(|(status, text)| {
-                        div()
-                            .min_w_0()
-                            .flex()
-                            .items_center()
-                            .gap(px(layout::SPACE_SM))
-                            .child(ui::status_dot(t, status))
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .text_size(px(layout::chrome(layout::TEXT_SM)))
-                                    .text_color(if status == Status::Failed {
-                                        t.danger
-                                    } else {
-                                        t.text_muted
-                                    })
-                                    .children(ui::lines(&text)),
-                            )
-                    })),
-            )
+            .child(div().flex_1())
             .child(
                 button("cancel", "Cancel", Tone::Quiet, Control::Standard, t)
                     .debug_selector(|| "cancel-connection".into())
@@ -1589,12 +1579,51 @@ impl Workspace {
             )
             .child(
                 ui::accent_button("connect", commit, can_commit, Control::Standard, t, cx)
+                    .accessibility_label(commit)
                     .children(
                         ui::chord_for("submit_connection", &self.settings.custom_keybindings)
                             .map(|chord| ui::keycaps_on_accent(&chord, t)),
                     )
                     .on_click(cx.listener(Self::connect)),
-            )
+            );
+        div()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap(px(layout::SPACE_MD))
+            .px(px(layout::FORM_PADDING))
+            .py(px(layout::SPACE_MD))
+            .border_t_1()
+            .border_color(t.border)
+            // A server error can span many lines. Give it the whole width
+            // and keep the actions reachable even on a short display.
+            .children(status.map(|(status, text)| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(layout::SPACE_SM))
+                    .px(px(layout::SPACE_MD))
+                    .py(px(layout::SPACE_SM))
+                    .rounded(px(layout::RADIUS_CONTROL))
+                    .bg(t.element_hover)
+                    .child(ui::status_dot(t, status))
+                    .child(
+                        div()
+                            .id("connection-status")
+                            .flex_1()
+                            .min_w_0()
+                            .max_h(px(layout::chrome(status_rows * layout::FORM_ROW_HEIGHT)))
+                            .overflow_y_scroll()
+                            .text_size(px(layout::chrome(layout::TEXT_SM)))
+                            .text_color(if status == Status::Failed {
+                                t.danger
+                            } else {
+                                t.text
+                            })
+                            .children(ui::lines(&text)),
+                    )
+            }))
+            .child(actions)
     }
 
     fn sslmode_dropdown(&self, cx: &mut Context<Self>) -> AnyElement {
