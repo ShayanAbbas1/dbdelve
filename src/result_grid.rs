@@ -4881,6 +4881,12 @@ impl ResultGrid {
                 follow_choices(&input, cx);
                 self.editing.as_mut()?.input.as_mut()?.choices = Some(choices);
             }
+            // And under a list the result's type opened, which then learns
+            // the keywords the column takes.
+            let (null, default) = (self.offers_null(col), self.offers_default(col));
+            if let Some(choices) = &mut self.editing.as_mut()?.input.as_mut()?.choices {
+                choices.offer(null, default);
+            }
             return Some(input);
         }
 

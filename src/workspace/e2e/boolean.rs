@@ -115,3 +115,76 @@ fn a_boolean_that_takes_no_null_is_not_offered_it(cx: &mut TestAppContext) {
         quit(workspace, cx);
     });
 }
+
+/// A boolean's list can open on the result's type, before the structure says
+/// which keywords the column takes. Once it does, an open list offers those
+/// alone, in the cell and in the row panel, and one put away stays away.
+#[gpui::test]
+fn an_open_booleans_keywords_follow_the_structure_landing_late(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(
+            cx,
+            "create table tasks (id integer primary key, done boolean not null); \
+             insert into tasks values (1, 0);",
+        );
+        let id = open_own_table(&workspace, cx, "tasks");
+        let grid = relation_grid(&workspace, cx, id);
+        let forget = |cx: &mut VisualTestContext| {
+            grid.update(cx, |table, cx| {
+                table.delegate_mut().mark_columns(&[], &[]);
+                table.delegate_mut().mark_booleans(&[]);
+                cx.notify();
+            });
+            settle(cx);
+        };
+        let land = |cx: &mut VisualTestContext| {
+            workspace.update(cx, |workspace, cx| {
+                let profile = workspace.profile().expect("a profile is in front");
+                let (profile_id, generation) = (profile.id.clone(), profile.generation);
+                workspace.mark_columns(&profile_id, generation, id, cx);
+            });
+            settle(cx);
+        };
+        let follows = |cx: &mut VisualTestContext| {
+            cx.simulate_keystrokes("secondary-a");
+            cx.simulate_input("nu");
+            settle(cx);
+            assert!(cx.debug_bounds("choice-NULL").is_some(), "not known yet");
+            land(cx);
+            assert!(cx.debug_bounds("choice-NULL").is_none());
+            cx.simulate_keystrokes("backspace backspace");
+            settle(cx);
+            assert!(cx.debug_bounds("choice-1").is_some());
+            assert!(cx.debug_bounds("choice-NULL").is_none());
+        };
+        let edit = |cx: &mut VisualTestContext| {
+            forget(cx);
+            focus_grid(&grid, cx);
+            ring_on(&grid, cx, 0, 1);
+            cx.dispatch_action(crate::actions::EditCell);
+            settle(cx);
+            assert!(cx.debug_bounds("choice-NULL").is_some());
+        };
+
+        edit(cx);
+        follows(cx);
+        press(cx, "escape");
+        press(cx, "escape");
+
+        edit(cx);
+        press(cx, "escape");
+        land(cx);
+        assert!(cx.debug_bounds("choice-1").is_none(), "put away");
+        press(cx, "escape");
+
+        forget(cx);
+        cx.simulate_keystrokes("secondary-k r");
+        settle(cx);
+        press(cx, "secondary-shift-e");
+        let input = row_panel_input(&workspace, cx, 1);
+        cx.update(|window, cx| input.update(cx, |input, cx| input.focus(window, cx)));
+        settle(cx);
+        follows(cx);
+        quit(workspace, cx);
+    });
+}

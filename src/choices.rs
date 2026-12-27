@@ -94,8 +94,7 @@ impl Choices {
         if entries.is_empty() {
             return None;
         }
-        entries.extend(null.then_some(Choice::Null));
-        entries.extend(default.then_some(Choice::Default));
+        entries.extend(keywords(null, default));
         let mut choices = Self {
             entries,
             boolean: false,
@@ -131,6 +130,33 @@ impl Choices {
         })
     }
 
+    /// Offer `NULL` and `DEFAULT` as the column is now known to take them: a
+    /// boolean's list can open on the result's type, before the structure
+    /// says. What is highlighted stays so by value, and a list put away stays
+    /// away.
+    pub fn offer(&mut self, null: bool, default: bool) {
+        let values = self
+            .entries
+            .iter()
+            .take_while(|entry| matches!(entry, Choice::Value(_)))
+            .count();
+        if keywords(null, default).eq(self.entries[values..].iter().cloned()) {
+            return;
+        }
+        let (picked, closed) = (self.picked().cloned(), self.closed);
+        self.entries.truncate(values);
+        self.entries.extend(keywords(null, default));
+        self.show(&self.narrowed_by.clone());
+        let kept = self
+            .shown
+            .iter()
+            .copied()
+            .find(|&i| picked.as_ref() == Some(&self.entries[i]));
+        self.highlight = kept.or(self.highlight);
+        self.closed = closed;
+        self.reveal();
+    }
+
     /// Show the whole list again, for an input that now holds `text`.
     pub fn open(&mut self, text: SharedString) {
         self.shown = (0..self.entries.len()).collect();
@@ -155,9 +181,12 @@ impl Choices {
     /// Nothing is highlighted when the text is empty either: that matches
     /// everything, and Enter on a cleared input would write the first value.
     pub fn narrow(&mut self, text: &str) {
-        if *self.narrowed_by == *text {
-            return;
+        if *self.narrowed_by != *text {
+            self.show(text);
         }
+    }
+
+    fn show(&mut self, text: &str) {
         if *self.seed == *text {
             return self.open(self.seed.clone());
         }
@@ -277,6 +306,12 @@ impl Choices {
             None => self.scroll.scroll_to_item(0, ScrollStrategy::Top),
         }
     }
+}
+
+/// The entries after the values, where the column takes them.
+fn keywords(null: bool, default: bool) -> impl Iterator<Item = Choice> {
+    let null = null.then_some(Choice::Null);
+    null.into_iter().chain(default.then_some(Choice::Default))
 }
 
 /// Whether a word of `label` starts with `typed`, whatever the case. A word
@@ -698,5 +733,38 @@ mod tests {
     fn a_column_with_no_values_offers_no_list() {
         assert!(Choices::new(&[], true, true, "".into()).is_none());
         assert!(Choices::new(&["".into()], true, true, "".into()).is_none());
+    }
+
+    /// The structure can land under an open list.
+    #[test]
+    fn a_list_offers_the_keywords_the_column_turns_out_to_take() {
+        let open = |typed: &str| {
+            let mut choices = Choices::boolean(["t", "f"], true, false, "t".into()).unwrap();
+            choices.narrow(typed);
+            choices
+        };
+
+        let mut choices = open("nu");
+        assert_eq!(choices.picked(), Some(&Choice::Null));
+        choices.offer(false, true);
+        assert_eq!(choices.picked(), None);
+        assert!(!choices.is_shown());
+
+        let mut choices = open("def");
+        assert_eq!(choices.picked(), None);
+        choices.offer(false, true);
+        assert_eq!(choices.picked(), Some(&Choice::Default));
+
+        // The entry the arrows are on, whatever the text spells.
+        let mut choices = open("t");
+        choices.step(1);
+        assert_eq!(choices.picked(), Some(&Choice::Value("f".into())));
+        choices.offer(false, true);
+        assert_eq!(choices.picked(), Some(&Choice::Value("f".into())));
+
+        let mut choices = open("t");
+        choices.close("t".into());
+        choices.offer(false, true);
+        assert!(!choices.is_shown());
     }
 }

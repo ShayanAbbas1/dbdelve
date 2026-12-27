@@ -711,7 +711,11 @@ impl Workspace {
         {
             let text = field.input.read(cx).value();
             match &mut field.choices {
-                Some(choices) if was_typing == Some(col) => choices.narrow(&text),
+                Some(choices) if was_typing == Some(col) => {
+                    let grid = results.read(cx).delegate();
+                    choices.offer(grid.offers_null(col), grid.offers_default(col));
+                    choices.narrow(&text);
+                }
                 choices => {
                     // Landed late, under text already typed: opened on what
                     // the field held before that, and narrowed to the text.
