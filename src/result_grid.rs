@@ -1492,6 +1492,26 @@ impl ResultGrid {
     /// What a later result keeps of this one's hidden, pinned and parsed
     /// columns, by name, so a refresh or the next page does not undo them.
     pub fn column_view(&self) -> ColumnView {
+        // For a few keys, scanning prefixes is cheaper than indexing every
+        // name. For many keys, count duplicate names once in fetch order.
+        let keys = self.hidden_columns() + self.pinned + self.binary_forms.len();
+        let occurrences = (keys > 32).then(|| {
+            let mut counts = std::collections::HashMap::new();
+            self.result
+                .columns
+                .iter()
+                .map(|column| {
+                    let count = counts.entry(column.name.as_str()).or_insert(0);
+                    let earlier = *count;
+                    *count += 1;
+                    earlier
+                })
+                .collect::<Vec<_>>()
+        });
+        let key = |col: usize| match &occurrences {
+            Some(earlier) => (self.result.columns[col].name.clone(), earlier[col]),
+            None => self.column_key(col),
+        };
         // Pins can put the view out of order. Mark it once instead of
         // searching it for every column on the frame thread.
         let mut hidden = Vec::with_capacity(self.hidden_columns());
@@ -1502,7 +1522,7 @@ impl ResultGrid {
             }
             for (col, shown) in visible.into_iter().enumerate() {
                 if !shown {
-                    hidden.push(self.column_key(col));
+                    hidden.push(key(col));
                 }
             }
         }
@@ -1510,12 +1530,12 @@ impl ResultGrid {
             hidden,
             pinned: self.view[..self.pinned]
                 .iter()
-                .map(|&col| self.column_key(col))
+                .map(|&col| key(col))
                 .collect(),
             parsed: self
                 .binary_forms
                 .iter()
-                .map(|&(col, form)| (self.column_key(col), form))
+                .map(|&(col, form)| (key(col), form))
                 .collect(),
         }
     }
@@ -9817,6 +9837,21 @@ mod tests {
             },
             Mode::default(),
         )
+    }
+
+    #[test]
+    fn many_customized_columns_number_duplicates_in_fetch_order() {
+        let mut grid = filled(&["x"; 40]);
+        grid.toggle_pinned(39);
+        for col in 0..33 {
+            grid.hide_column(col);
+        }
+        let view = grid.column_view();
+        assert_eq!(view.pinned, [("x".into(), 39)]);
+        assert_eq!(
+            view.hidden,
+            (0..33).map(|i| ("x".into(), i)).collect::<Vec<_>>()
+        );
     }
 
     #[test]
