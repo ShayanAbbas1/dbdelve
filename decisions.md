@@ -129,3 +129,13 @@ The first pass established the five agent commands and the second pass looked at
 | Match categories using the original value | Different values can have identical shortened labels, and a filter can change the first row in a group. Raw rows retain their own identity. | Key by visible label, row index for grouped data, or rank alone |
 | Snap when the order, membership, sign or zero position changes | The previous width could otherwise belong to a different category or the opposite side of zero. | Animate through a reorder or keep the original order after filtering |
 | Scale against visible values and zero | Small groups stay readable after filtering. The tooltip explains the changing scale. Normalizing before subtraction also protects extreme signed values. | Fix the scale at the full snapshot’s maximum, or subtract the raw extremes directly |
+
+# Grouped rates
+
+| Decision | Why | Alternatives considered |
+|---|---|---|
+| Use the same ratio of sums for a KPI, each ranking category and each heatmap cell | Regions with different volumes get the right weight. In the demo, dividing all refunds by all items gives $82.20. Averaging the 36 individual rates would give $110.92. | Average each row's rate or ask the agent to precompute rates in SQL |
+| Keep both operands in one dataset and use only complete numeric pairs | A missing divisor cannot leave an unmatched amount in the numerator. Two independent result sets may have unrelated rows. | Treat missing values as zero or match datasets by row position |
+| Keep real zeros and distinguish undefined rates | Undefined rates have no rank. A disabled dash keeps the matrix aligned. The caption counts undefined groups without counting absent combinations. | Display zero, let undefined categories compete for a rank, or hide a whole month |
+| Use compensated sums and reject unrepresentable results | Small adjustments survive large offsetting entries. Overflow cannot silently turn a rate into zero. | Plain floating-point sums or a new decimal dependency |
+| Reuse the existing ratio fields in JSON and Luau | Agents and people can change the view without rewriting the measure. Filters run locally on the same snapshots. | Add a separate formula language or new card types |

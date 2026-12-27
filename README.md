@@ -1,5 +1,17 @@
 # DBDelve desktop demos
 
+## Revenue per order and refunds per item
+
+[Watch the portrait walkthrough](https://raw.githubusercontent.com/ShayanAbbas1/dbdelve/codex/dashboard-demos/ratios.mp4) · [Dark](ratios-dark.png) · [Tokyo Night Glass](ratios-glass.png) · [Luau source](ratios.luau) · [Design choices](decisions.md#grouped-rates)
+
+The ranking divides each region's total refunds by the number of refunded items. The heatmap divides revenue by order count in each month and region. Both use the same ratio calculation as the summary cards. Clicking a mark filters both results locally.
+
+| Full year | October to December |
+| --- | --- |
+| ![Dark dashboard](ratios-dark.png) | ![Glass dashboard](ratios-glass.png) |
+
+The desktop runs use synthetic SQLite tables, real DBDelve MCP calls, installed ACP adapters and scripted local model responses.
+
 ## Regional rankings
 
 [Watch the 24-second portrait walkthrough](https://raw.githubusercontent.com/ShayanAbbas1/dbdelve/codex/dashboard-demos/ranking.mp4) · [Dark in Q3](ranking-dark.png) · [Tokyo Night Glass in Q4](ranking-glass.png) · [Luau source](linked.luau) · [Design choices](decisions.md#motion-in-rankings)
