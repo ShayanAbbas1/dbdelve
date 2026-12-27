@@ -417,18 +417,9 @@ impl Workspace {
     /// wait for their subtree to load. `held` is what the tree has a say over.
     /// The rows are written out with the profile at its next save.
     fn capture_rows(&mut self, roots: &[&TreeItem], held: &HashMap<String, bool>) {
-        let open: Vec<Vec<String>> = self
-            .profiles
-            .iter()
-            .map(|profile| {
-                roots
-                    .iter()
-                    .map(|root| model::open_rows_of(std::slice::from_ref(*root), &profile.id))
-                    .find(|rows| !rows.is_empty())
-                    .unwrap_or_default()
-            })
-            .collect();
-        for (profile, open) in self.profiles.iter_mut().zip(open) {
+        let connections = model::connection_rows(roots);
+        for profile in &mut self.profiles {
+            let open = model::open_rows_of(&connections, &profile.id);
             profile.open_rows = model::remembered_rows(open, &profile.open_rows, held);
         }
     }

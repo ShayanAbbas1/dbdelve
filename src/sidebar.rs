@@ -729,25 +729,43 @@ pub(crate) fn selection_header(kinds: &[NodeKind]) -> String {
 /// a cap that counts folds at each depth.
 pub(crate) const OPEN_ROWS_CAP: usize = 500;
 
+/// A rebuild during restore sees all earlier connections. Index their rows
+/// once so each profile need not search the entire tree on every rebuild.
+pub(crate) fn connection_rows<'a>(roots: &[&'a TreeItem]) -> HashMap<&'a str, Vec<&'a TreeItem>> {
+    let mut rows = HashMap::<_, Vec<_>>::with_capacity(roots.len());
+    for &root in roots {
+        if profile_of_row(&root.id).is_some() {
+            rows.entry(root.id.as_str()).or_default().push(root);
+        } else {
+            // Even a hand-edited file with duplicate ids gets the first
+            // matching connection in each project, in project order.
+            let mut seen = HashSet::new();
+            for child in &root.children {
+                if seen.insert(child.id.as_str()) {
+                    rows.entry(child.id.as_str()).or_default().push(child);
+                }
+            }
+        }
+    }
+    rows
+}
+
 /// The ids of the open folders under `profile`'s connection row, the row
 /// itself included, in tree order, at most [`OPEN_ROWS_CAP`]. A folder inside a
 /// folded one is as open as it was left: an item keeps its rows until the
 /// next build.
-pub(crate) fn open_rows_of(items: &[TreeItem], profile: &str) -> Vec<String> {
-    let id = connection_row(profile);
-    // A connection is a root, or a row of the group that is.
-    let connection = items
-        .iter()
-        .find(|item| item.id.as_str() == id)
-        .or_else(|| {
-            items
-                .iter()
-                .flat_map(|group| &group.children)
-                .find(|item| item.id.as_str() == id)
-        });
+pub(crate) fn open_rows_of(
+    connections: &HashMap<&str, Vec<&TreeItem>>,
+    profile: &str,
+) -> Vec<String> {
     let mut rows = Vec::new();
-    if let Some(connection) = connection {
-        collect_open(connection, &mut rows);
+    if let Some(matches) = connections.get(connection_row(profile).as_str()) {
+        for connection in matches {
+            collect_open(connection, &mut rows);
+            if !rows.is_empty() {
+                break;
+            }
+        }
     }
     rows
 }
@@ -3848,18 +3866,19 @@ mod tests {
             ],
             &folds,
         );
+        let connections = connection_rows(&tree.items.iter().collect::<Vec<_>>());
         assert_eq!(
-            open_rows_of(&tree.items, "a"),
+            open_rows_of(&connections, "a"),
             [connection_row("a"), schema, category],
             "open folders under that connection, its own row first, in tree order"
         );
         assert_eq!(
-            open_rows_of(&tree.items, "b"),
+            open_rows_of(&connections, "b"),
             [connection_row("b"), scoped_row("b", None, "schema-main")],
             "and none of another's"
         );
         assert!(
-            open_rows_of(&tree.items, "missing").is_empty(),
+            open_rows_of(&connections, "missing").is_empty(),
             "a profile the tree does not list has no rows"
         );
 
@@ -3870,15 +3889,30 @@ mod tests {
                     .child(TreeItem::new(format!("leaf-{at}"), "l"))
             })
             .collect();
-        let items = vec![
-            TreeItem::new(connection_row("c"), "c")
-                .expanded(true)
-                .children(many),
-        ];
-        let rows = open_rows_of(&items, "c");
+        let item = TreeItem::new(connection_row("c"), "c")
+            .expanded(true)
+            .children(many);
+        let rows = open_rows_of(&connection_rows(&[&item]), "c");
         assert_eq!(rows.len(), OPEN_ROWS_CAP);
         assert_eq!(rows[0], connection_row("c"));
         assert_eq!(rows[1], "folder-0", "what is dropped is the latest");
+    }
+
+    #[test]
+    fn open_rows_keep_the_first_match_in_each_group_and_first_nonempty_result() {
+        let connection = |open, id: &str| {
+            TreeItem::new(connection_row("a/b"), "a")
+                .expanded(open)
+                .child(TreeItem::new(id.to_string(), "row"))
+        };
+        let first = TreeItem::new(project_row("one"), "one")
+            .children(vec![connection(false, "first"), connection(true, "second")]);
+        let second = connection(true, "third");
+        assert!(open_rows_of(&connection_rows(&[&first]), "a/b").is_empty());
+        assert_eq!(
+            open_rows_of(&connection_rows(&[&first, &second]), "a/b"),
+            [connection_row("a/b")]
+        );
     }
 
     #[test]
