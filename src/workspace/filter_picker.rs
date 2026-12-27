@@ -346,10 +346,7 @@ fn tables_shown(entries: &[String], names: &[String]) -> usize {
         ..Include::default()
     }
     .resolve(Levels::DatabaseHoldsObjects, None, None);
-    names
-        .iter()
-        .filter(|name| shown.shows_database(name))
-        .count()
+    shown.count_databases(names)
 }
 
 /// The line naming the patterns that admit none of the listed `names`: the
@@ -1837,6 +1834,8 @@ mod tests {
             .map(String::from)
             .to_vec();
         let entries = |list: &[&str]| list.iter().map(|e| e.to_string()).collect::<Vec<_>>();
+        assert_eq!(tables_shown(&[], &names), names.len());
+        assert_eq!(tables_shown(&entries(&[" ", ""]), &names), names.len());
         assert_eq!(tables_shown(&entries(&["orders"]), &names), 1);
         assert_eq!(tables_shown(&entries(&["orders*", "users"]), &names), 3);
         assert_eq!(tables_shown(&entries(&["nothing"]), &names), 0);
