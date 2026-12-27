@@ -2561,9 +2561,14 @@ fn split_screen_drag_another_connection_then_disconnect_it(cx: &mut TestAppConte
             Some(connection_row("b"))
         );
         assert!(buffer(&workspace, cx).is_empty());
+        click_selector(cx, "dashboard");
+        assert!(cx.debug_bounds("dashboard-close").is_some());
         cx.dispatch_action(crate::actions::Disconnect);
         settle(cx);
         assert_eq!(front_profile(&workspace, cx), "a");
+        workspace.read_with(cx, |w, _| {
+            assert!(w.dashboard.is_none() && w.board.is_none());
+        });
         assert_eq!(
             selected_connections_row(&workspace, cx),
             Some(connection_row("a"))
@@ -26530,6 +26535,23 @@ fn a_hide_adopted_from_another_window_ends_the_running_read(cx: &mut TestAppCont
         let (_, listed) = inject_call(&workspace, cx, Tool::ListConnections, None);
         assert!(listed.try_recv().is_ok());
         assert_eq!(answers.try_recv().ok(), Some(swept()));
+        assert!(no_lane_for(&workspace, cx, "orders"));
+        assert_eq!(logged(&workspace, cx, id), [crate::agent::Status::Rejected]);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_read_cannot_deliver_rows_after_another_window_hides_the_profile(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = orders_and_billing(cx, ORDERS_SCHEMA);
+        cx.executor().allow_parking();
+        let (id, answers) = inject_read(&workspace, cx, "Orders", "SELECT 42");
+        assert!(!no_lane_for(&workspace, cx, "orders"));
+
+        // No follow-up call or settings action to observe the saved hide.
+        save_visibility_as_another_window("orders", false);
+        assert_eq!(answer_of(cx, &answers), swept());
         assert!(no_lane_for(&workspace, cx, "orders"));
         assert_eq!(logged(&workspace, cx, id), [crate::agent::Status::Rejected]);
         quit(workspace, cx);
@@ -55306,6 +55328,34 @@ fn the_agent_shortcut_opens_a_resizable_panel_and_keeps_sql_shortcuts_out(cx: &m
 }
 
 #[gpui::test]
+fn transaction_shortcuts_in_chat_leave_the_open_transaction_alone(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_a_writable_t(cx);
+        workspace.update(cx, |w, cx| w.set_ai_features(true, cx));
+        settle(cx);
+        run_in_front(&workspace, cx, "BEGIN");
+        let before = transaction_state(&workspace, cx);
+        assert!(before.0 && before.1);
+        let sql = buffer(&workspace, cx);
+        let history = history_sql(&workspace, cx);
+        cx.simulate_keystrokes("secondary-i");
+        settle(cx);
+        assert!(!editor_has_keyboard(&workspace, cx));
+
+        // These actions can be rebound even though they have no default chord.
+        toggle_auto_commit(cx);
+        cx.dispatch_action(crate::actions::CommitTransaction);
+        settle(cx);
+        cx.dispatch_action(crate::actions::RollbackTransaction);
+        settle(cx);
+        assert_eq!(transaction_state(&workspace, cx), before);
+        assert_eq!(buffer(&workspace, cx), sql);
+        assert_eq!(history_sql(&workspace, cx), history);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn chat_respects_ai_features_and_hands_focus_back_to_the_query(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite(cx);
@@ -55775,6 +55825,9 @@ fn a_live_board_opens_saved_rows_and_refreshes_only_after_review(cx: &mut TestAp
         click_selector(cx, "chart-results");
         click_selector(cx, "new-board");
         assert_eq!(front_dialog(&workspace, cx), Some("board"));
+        cx.simulate_keystrokes("secondary-shift-p");
+        settle(cx);
+        assert!(workspace.read_with(cx, |w, _| w.palette.is_none()));
         cx.dispatch_action(crate::actions::RunQuery);
         settle(cx);
         assert_eq!(history_sql(&workspace, cx), history);

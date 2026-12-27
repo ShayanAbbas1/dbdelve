@@ -64,6 +64,7 @@ use std::collections::{HashMap, HashSet};
 pub(crate) const THEME_RECHECK: std::time::Duration = std::time::Duration::from_secs(1);
 
 use crate::export::{Delimited, ExportFormat, InsertTarget, LineEnd, Quoting};
+use gpui_component::Selectable as _;
 use gpui_component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
 
 pub(crate) use comparison::{Comparison, render_comparison};
@@ -2997,7 +2998,9 @@ impl Render for Workspace {
                         .min_w_0()
                         .debug_selector(|| "status-right".into())
                         .justify_end()
-                        .overflow_hidden()
+                        .when(self.chat_open || self.dashboard.is_some(), |side| {
+                            side.overflow_hidden()
+                        })
                         .flex()
                         .items_center()
                         .gap(px(layout::SPACE_SM))
@@ -3338,8 +3341,8 @@ impl Render for Workspace {
         // while hidden so a user's drag survives switching or reopening either.
         let right = self.render_chat(cx).or_else(|| self.render_dashboard(cx));
         let main_pane = if let Some(panel) = right {
-            let min = px(layout::AGENT_PANEL_MIN_WIDTH);
-            let max = (window.viewport_size().width / 2.).max(min);
+            let max = window.viewport_size().width / 2.;
+            let min = px(layout::AGENT_PANEL_MIN_WIDTH).min(max);
             h_resizable("workspace-right-split")
                 .with_state(&self.right_split)
                 .child(
@@ -3410,9 +3413,14 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::zoom_editor_in))
             .on_action(cx.listener(Self::zoom_editor_out))
             .on_action(cx.listener(Self::reset_editor_zoom))
-            .on_action(cx.listener(Self::fuzzy_open))
-            .on_action(cx.listener(Self::command_palette))
-            .on_action(cx.listener(Self::search_everything))
+            // Each palette can switch to Commands, where Run or Format
+            // would act on the covered query without going through the
+            // keyboard handlers below.
+            .when(self.board.is_none(), |root| {
+                root.on_action(cx.listener(Self::fuzzy_open))
+                    .on_action(cx.listener(Self::command_palette))
+                    .on_action(cx.listener(Self::search_everything))
+            })
             .on_action(cx.listener(Self::quit))
             .on_action(cx.listener(Self::disconnect_agents_action))
             .on_action(cx.listener(Self::show_agent_activity_action))
@@ -3592,6 +3600,8 @@ impl Render for Workspace {
                                 .into()
                             })
                             .accessibility_label(label)
+                            .selected(self.chat_open)
+                            .toggled(self.chat_open)
                             .tooltip_with_action(label, &ToggleAgentPanel, None)
                             .on_click(cx.listener(|w, _, window, cx| {
                                 w.toggle_chat(&ToggleAgentPanel, window, cx)

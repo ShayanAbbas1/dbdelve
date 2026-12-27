@@ -2274,6 +2274,10 @@ impl Workspace {
         let name = profile.name.clone();
         let departing = profile.id.clone();
         let was_split = self.split.is_some();
+        // A surviving split pane can become active directly, without
+        // activate_profile clearing the departing connection's snapshots.
+        self.dashboard = None;
+        self.board = None;
         self.active = None;
         self.leave_connection(&departing, window, cx);
         self.remember_profiles(cx);
@@ -4404,6 +4408,7 @@ impl Workspace {
             self.note(message, cx);
         }
         if self.active != Some(index) {
+            self.dashboard = None;
             self.board = None;
         }
         self.active = Some(index);

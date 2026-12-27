@@ -343,7 +343,17 @@ impl Drop for Group {
     }
 }
 
-fn working_directory() -> Reply<tempfile::TempDir> {
+#[cfg(windows)]
+fn process_job(child: &tokio::process::Child) -> Reply<std::os::windows::io::OwnedHandle> {
+    use std::os::windows::io::BorrowedHandle;
+    let handle = child.raw_handle().ok_or(ENDED)?;
+    // SAFETY: child owns the handle until we wait on it. The borrowed handle
+    // lives only for the assignment and the job owns its own handle.
+    let process = unsafe { BorrowedHandle::borrow_raw(handle) };
+    crate::db::kill_on_close_job(&process).map_err(|_| "Could not supervise the agent process.")
+}
+
+fn private_directory() -> tempfile::Builder<'static, 'static> {
     let mut builder = tempfile::Builder::new();
     builder.prefix("dbdelve-acp-");
     #[cfg(unix)]
@@ -352,6 +362,10 @@ fn working_directory() -> Reply<tempfile::TempDir> {
         builder.permissions(std::fs::Permissions::from_mode(0o700));
     }
     builder
+}
+
+fn working_directory() -> Reply<tempfile::TempDir> {
+    private_directory()
         .tempdir()
         .map_err(|_| "Cannot create a private working directory.")
 }
@@ -372,6 +386,8 @@ async fn run(
     };
     #[cfg(unix)]
     command.process_group(0);
+    #[cfg(windows)]
+    command.creation_flags(0x08000000); // CREATE_NO_WINDOW
     let mut child = command
         .current_dir(&cwd)
         .stdin(Stdio::piped())
@@ -380,6 +396,8 @@ async fn run(
         .kill_on_drop(true)
         .spawn()
         .map_err(|error| adapter.launch_error(error.kind()))?;
+    #[cfg(windows)]
+    let _job = process_job(&child)?;
     #[cfg(unix)]
     let _group = Group(
         child
@@ -438,6 +456,30 @@ fn session_params(cwd: &std::path::Path, mcp: Option<&str>) -> Reply<Value> {
 #[derive(Default)]
 struct AnnouncedTools(std::collections::HashMap<String, Option<String>>);
 
+fn tool_details(tool: &Value, mcp: bool) -> Option<String> {
+    let title = tool["title"].as_str()?.trim();
+    if title.is_empty() {
+        return None;
+    }
+    // A partial MCP override invalidates the announcement. Don't let its
+    // title alone become an approval for arguments the user can't inspect.
+    let raw = &tool["rawInput"];
+    if mcp
+        && (!raw["arguments"].is_object()
+            || !["server", "tool"]
+                .iter()
+                .all(|field| raw[*field].as_str().is_some_and(|s| !s.trim().is_empty())))
+    {
+        return None;
+    }
+    let input = if raw.is_null() { &tool["content"] } else { raw };
+    Some(if input.is_null() {
+        title.to_owned()
+    } else {
+        format!("{title}\n{input}")
+    })
+}
+
 impl AnnouncedTools {
     fn observe(&mut self, update: &Value) {
         let Some(id) = update["toolCallId"]
@@ -457,18 +499,8 @@ impl AnnouncedTools {
             && update["_meta"]["is_mcp_tool_call"] == true
             && update["kind"] == "execute"
             && update["status"] == "in_progress"
-            && ["server", "tool"].iter().all(|field| {
-                update["rawInput"][*field]
-                    .as_str()
-                    .is_some_and(|s| !s.trim().is_empty())
-            })
-            && update["rawInput"]["arguments"].is_object()
         {
-            update["title"]
-                .as_str()
-                .filter(|s| !s.trim().is_empty())
-                .map(|title| format!("{title}\n{}", update["rawInput"]))
-                .filter(|s| s.len() <= 16 * 1024)
+            tool_details(update, true).filter(|s| s.len() <= 16 * 1024)
         } else {
             None
         };
@@ -682,7 +714,10 @@ impl<'a, W: AsyncWrite + Unpin, R: AsyncBufRead + Unpin> Peer<'a, W, R> {
         let Some(choice) = options.iter().find(|o| o["kind"] == "allow_once") else {
             return Ok(None);
         };
-        let Some(option) = choice["optionId"].as_str().filter(|id| !id.is_empty()) else {
+        let Some(option) = choice["optionId"]
+            .as_str()
+            .filter(|id| !id.trim().is_empty())
+        else {
             return Ok(None);
         };
         if options.iter().filter(|o| o["optionId"] == option).count() != 1 {
@@ -695,16 +730,9 @@ impl<'a, W: AsyncWrite + Unpin, R: AsyncBufRead + Unpin> Peer<'a, W, R> {
             .unwrap_or("Allow this request")
             .trim();
         let tool = &params["toolCall"];
-        let details = if let Some(title) = tool["title"].as_str() {
-            let input = if tool["rawInput"].is_null() {
-                &tool["content"]
-            } else {
-                &tool["rawInput"]
-            };
-            format!("{title}\n{input}")
-        } else if let Some(details) = announced {
-            details
-        } else {
+        let mcp = params["_meta"]["is_mcp_tool_approval"] == true
+            || tool["_meta"]["is_mcp_tool_call"] == true;
+        let Some(details) = announced.or_else(|| tool_details(tool, mcp)) else {
             return Ok(None);
         };
         if details.len() > 16 * 1024
@@ -737,7 +765,7 @@ impl<'a, W: AsyncWrite + Unpin, R: AsyncBufRead + Unpin> Peer<'a, W, R> {
 mod tests {
     use super::*;
 
-    fn install_stub(dir: &Path, name: &str) -> PathBuf {
+    pub(super) fn install_stub(dir: &Path, name: &str) -> PathBuf {
         let file = dir.join(name).with_extension(env::consts::EXE_EXTENSION);
         std::fs::write(&file, b"").unwrap();
         #[cfg(unix)]
@@ -1022,6 +1050,41 @@ mod tests {
         let mut tools = AnnouncedTools::default();
         tools.observe(&call);
         assert!(tools.take(&changed).is_none());
+    }
+
+    #[tokio::test]
+    async fn blank_and_partially_overridden_permissions_have_no_allow_button() {
+        let (events, mut updates) = mpsc::channel(1);
+        let peer = Peer::new(
+            Adapter::default(),
+            tokio::io::sink(),
+            tokio::io::empty(),
+            &events,
+        );
+        let call = json!({"sessionUpdate":"tool_call","toolCallId":"call","kind":"execute","title":"Read","status":"in_progress","rawInput":{"server":"dbdelve","tool":"execute_sql","arguments":{"sql":"SELECT 42"}},"_meta":{"is_mcp_tool_call":true}});
+        for (title, mcp, input) in [
+            ("", false, Value::Null),
+            ("  ", false, json!({"sql":"SELECT 42"})),
+            ("Read", true, Value::Null),
+            (
+                "Read",
+                true,
+                json!({"tool":"execute_sql","server":"dbdelve"}),
+            ),
+        ] {
+            let mut tools = AnnouncedTools::default();
+            tools.observe(&call);
+            let params = json!({"toolCall":{"toolCallId":"call","kind":"execute","status":"pending","title":title,"rawInput":input},"_meta":{"is_mcp_tool_approval":mcp},"options":[{"kind":"allow_once","optionId":"once"}]});
+            let denied = timeout(
+                Duration::from_secs(1),
+                peer.permission(&params, tools.take(&params)),
+            )
+            .await
+            .unwrap();
+            assert_eq!(denied.unwrap(), None);
+            assert!(updates.try_recv().is_err());
+        }
+        assert!(tool_details(&call, true).unwrap().contains("SELECT 42"));
     }
 
     #[tokio::test]

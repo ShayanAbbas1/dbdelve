@@ -633,11 +633,13 @@ pub(crate) fn render_chart(
         .child(
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap(px(layout::SPACE_SM))
                 .child(
                     div()
-                        .flex_1()
+                        .flex_grow(1.)
+                        .flex_basis(px(160.))
                         .min_w_0()
                         .overflow_hidden()
                         .text_ellipsis()
@@ -655,6 +657,7 @@ pub(crate) fn render_chart(
                 }))
                 .child(
                     div()
+                        .min_w_0()
                         .text_size(px(layout::chrome(layout::TEXT_SM)))
                         .text_color(t.text_muted)
                         .child(coverage),

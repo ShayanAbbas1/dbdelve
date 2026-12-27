@@ -1051,6 +1051,9 @@ impl Workspace {
     /// whose call ended meanwhile finds nothing running under its id, and what
     /// it came back with is dropped.
     fn land_agent_read(&mut self, id: CallId, profile_id: &str, ran: Ran, cx: &mut Context<Self>) {
+        // Another window may have withdrawn access during this read, with
+        // no further calls to pick up the change before we deliver the rows.
+        self.adopt_saved_visibility_for_read(cx);
         let Some(lane) = self.agent.lanes.get_mut(profile_id) else {
             return;
         };

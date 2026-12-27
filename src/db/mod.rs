@@ -95,6 +95,8 @@ pub(crate) use snowflake::mock as snowflake_mock;
 #[cfg(test)]
 pub(crate) use sqlite::tests::COMMIT_ANSWER_LOST as SQLITE_COMMIT_ANSWER_LOST;
 pub use ssh::askpass;
+#[cfg(windows)]
+pub(crate) use ssh::kill_on_close_job;
 
 pub use aws::aws_profiles;
 pub use databricks::{DatabricksConfig, normalize_host as databricks_host};

@@ -16,6 +16,7 @@ use tokio::sync::mpsc;
 
 pub(super) const RECENT_RESULTS: usize = visual::MAX_DATASETS;
 const MAX_REPLY: usize = 128 * 1024;
+const MAX_COLUMNS_BYTES: usize = 64 * 1024;
 
 struct Turn {
     question: String,
@@ -54,6 +55,21 @@ pub(super) struct Chat {
 
 fn has_message(input: &TextareaState) -> bool {
     input.text().chars().any(|c| !c.is_whitespace())
+}
+
+// Serialize directly into a bounded slice. Even a single column alias can
+// be huge, and escaping it can take more bytes than its source.
+fn attached_columns(columns: &[db::Column]) -> Option<String> {
+    use serde::Serializer;
+
+    let mut bytes = vec![0; MAX_COLUMNS_BYTES];
+    let mut out = std::io::Cursor::new(bytes.as_mut_slice());
+    serde_json::Serializer::new(&mut out)
+        .collect_seq(columns.iter().map(|c| (&c.name, &c.data_type)))
+        .ok()?;
+    let len = out.position() as usize;
+    bytes.truncate(len);
+    String::from_utf8(bytes).ok()
 }
 
 fn chart_spec(text: &str, columns: usize) -> Option<Spec> {
@@ -304,7 +320,12 @@ impl Workspace {
         if chat.busy || chat.error.is_some() || !chat.installed() {
             return;
         }
-        let question = chat.input.read(cx).value().trim().to_owned();
+        let input = chat.input.read(cx);
+        if input.text().len() > MAX_REPLY {
+            self.note("Shorten your message to 128 KiB or less.".into(), cx);
+            return;
+        }
+        let question = input.value().trim().to_owned();
         if question.is_empty() {
             return;
         }
@@ -325,18 +346,10 @@ impl Workspace {
                 );
                 return;
             };
-            let columns = grid
-                .columns()
-                .iter()
-                .map(|c| (&c.name, &c.data_type))
-                .collect::<Vec<_>>();
-            let Ok(names) = serde_json::to_string(&columns) else {
+            let Some(names) = attached_columns(grid.columns()) else {
+                self.note("Column names and types exceed 64 KiB.".into(), cx);
                 return;
             };
-            if names.len() > 65536 {
-                self.note("Too many columns to attach.".into(), cx);
-                return;
-            }
 
             prompt.push_str(&format!(r#"
 
@@ -345,7 +358,7 @@ For a requested chart of this result, end with one fenced block like
 ```dbdelve-chart
 {{"kind":"bar","x":0,"y":1}}
 ```
-Use bar, line or area. Use zero-based column indexes and y:null for counts grouped by x. The app plots up to the first {LIMIT} fetched rows locally."#));
+Use bar, line or area. Use distinct zero-based column indexes for x and y, or y:null for counts grouped by x. The app plots up to the first {LIMIT} fetched rows locally."#));
             dashboard_instructions(&mut prompt, false);
         } else if chat.mcp && self.chat_dashboard_available() {
             dashboard_instructions(&mut prompt, true);
@@ -673,6 +686,9 @@ Use bar, line or area. Use zero-based column indexes and y:null for counts group
             .on_action(|_: &ExplainQuery, _, _| {})
             .on_action(|_: &ApplyEdits, _, _| {})
             .on_action(|_: &FormatQuery, _, _| {})
+            .on_action(|_: &ToggleAutoCommit, _, _| {})
+            .on_action(|_: &CommitTransaction, _, _| {})
+            .on_action(|_: &RollbackTransaction, _, _| {})
             .size_full()
             .flex()
             .flex_col()
@@ -1015,13 +1031,16 @@ impl Chat {
                         .gap(px(layout::SPACE_XS))
                         .text_size(px(layout::chrome(layout::TEXT_SM)))
                         .whitespace_normal()
-                        .child(if self.availability == Availability::Ready(acp::Source::Managed) {
-                            format!("Installed for DBDelve. Already signed in? You’re ready to chat. Otherwise, run the copied sign-in command in {}.", if cfg!(windows) { "PowerShell" } else { "a terminal" })
-                        } else {
-                            format!("Run “{}” in a terminal to sign in. DBDelve starts {} automatically on your first message.",
-                                self.adapter.sign_in_command, self.adapter.label())
+                        .when(self.installed(), |details| {
+                            let instructions = if self.availability == Availability::Ready(acp::Source::Managed) {
+                                let terminal = if cfg!(windows) { "PowerShell" } else { "a terminal" };
+                                format!("Installed for DBDelve. If you need to sign in, run the copied command in {terminal}.")
+                            } else {
+                                format!("Run “{}” in a terminal to sign in. DBDelve starts {} on your first message.",
+                                    self.adapter.sign_in_command, self.adapter.label())
+                            };
+                            details.child(instructions).child(self.command(t))
                         })
-                        .child(self.command(t))
                         .child(div().text_color(t.text_muted).child(
                             "The agent’s own tools can send prompts and results to its provider. DBDelve permissions apply only to DBDelve tools.",
                         )),
@@ -1837,7 +1856,7 @@ fn permission_review(request: &acp::Permission, t: Theme, cx: &Context<Workspace
             div()
                 .debug_selector(|| "chat-permission-scope".into())
                 .font_weight(FontWeight::MEDIUM)
-                .child(request.scope.clone()),
+                .child(ui::visible(&request.scope).display),
         )
         .child(
             div()
@@ -1850,7 +1869,7 @@ fn permission_review(request: &acp::Permission, t: Theme, cx: &Context<Workspace
                 .text_size(px(layout::chrome(layout::TEXT_SM)))
                 .max_h(px(140.))
                 .overflow_scroll()
-                .child(request.details.clone()),
+                .child(ui::visible(&request.details).display),
         )
         .child(answers)
 }
@@ -1876,6 +1895,21 @@ async fn receive_batch(events: &mut mpsc::Receiver<Event>, batch: &mut Vec<Event
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn attachments_bound_encoded_names_and_types_without_truncation() {
+        let mut col = db::Column {
+            name: "price".into(),
+            data_type: Some("decimal".into()),
+        };
+        let encode = |col: &db::Column| attached_columns(std::slice::from_ref(col));
+        assert_eq!(encode(&col).as_deref(), Some(r#"[["price","decimal"]]"#));
+        col.name = "\n".repeat(MAX_COLUMNS_BYTES / 2);
+        assert!(encode(&col).is_none());
+        col.name.clear();
+        col.data_type = Some("x".repeat(MAX_COLUMNS_BYTES));
+        assert!(encode(&col).is_none());
+    }
+
     #[test]
     fn query_receipts_are_exact_and_exclusive_to_fenced_mcp_proposals() {
         let id = "0123456789abcdef0123456789abcdef";
@@ -2001,6 +2035,7 @@ mod tests {
         let parse = |data: &str| chart_spec(&format!("Here\n```dbdelve-chart\n{data}\n```"), 2);
         assert!(parse(r#"{"kind":"line","x":0,"y":1}"#).is_some());
         assert!(parse(r#"{"kind":"bar","x":0,"y":null}"#).is_some());
+        assert!(parse(r#"{"kind":"bar","x":0,"y":0}"#).is_none());
         assert!(parse(r#"{"kind":"bar","x":0,"y":2}"#).is_none());
         assert!(parse(r#"{"kind":"bar","x":0,"sql":"select 1"}"#).is_none());
     }
