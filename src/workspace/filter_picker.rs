@@ -226,11 +226,20 @@ impl PickerSection {
     /// ignoring case dropped.
     fn entries(&self) -> Vec<String> {
         let ticked: Vec<String> = match &self.listing {
-            Listing::Loaded(names) => names
-                .iter()
-                .filter(|name| self.ticked.contains(name))
-                .cloned()
-                .collect(),
+            Listing::Loaded(names) => {
+                // Select Names can tick thousands of rows. Keep exact spelling
+                // here so a differently cased row cannot replace a tick.
+                let selected =
+                    (self.ticked.len() > 8).then(|| self.ticked.iter().collect::<HashSet<_>>());
+                names
+                    .iter()
+                    .filter(|name| match &selected {
+                        Some(set) => set.contains(*name),
+                        None => self.ticked.contains(name),
+                    })
+                    .cloned()
+                    .collect()
+            }
             _ => self.ticked.clone(),
         };
         written_entries(&ticked, &self.patterns.join(","))
@@ -270,9 +279,13 @@ impl PickerSection {
 /// `entries` in the order given, trimmed, blanks dropped and a repeat ignoring
 /// case dropped.
 fn merged<'a>(entries: impl Iterator<Item = &'a str>) -> Vec<String> {
-    let mut kept: Vec<String> = Vec::new();
-    for entry in entries.map(str::trim) {
-        if !entry.is_empty() && !kept.iter().any(|known| same_name(known, entry)) {
+    let mut kept = Vec::new();
+    let mut seen = HashSet::new();
+    for entry in entries.map(str::trim).filter(|entry| !entry.is_empty()) {
+        // Match same_name character by character. Lowercasing the whole
+        // string instead would change the treatment of a final sigma.
+        let key: String = entry.chars().flat_map(char::to_lowercase).collect();
+        if seen.insert(key) {
             kept.push(entry.to_string());
         }
     }
@@ -1867,6 +1880,12 @@ mod tests {
             None,
             "a full list fits"
         );
+    }
+
+    #[test]
+    fn merged_entries_keep_first_spelling_under_the_include_rules() {
+        let entries = [" ΟΣ ", "οσ", "ος", "", "İ", "i\u{307}", "ΟΣ", "last"];
+        assert_eq!(merged(entries.into_iter()), ["ΟΣ", "ος", "İ", "last"]);
     }
 
     #[test]
