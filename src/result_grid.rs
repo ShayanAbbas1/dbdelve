@@ -1492,11 +1492,22 @@ impl ResultGrid {
     /// What a later result keeps of this one's hidden, pinned and parsed
     /// columns, by name, so a refresh or the next page does not undo them.
     pub fn column_view(&self) -> ColumnView {
+        // Pins can put the view out of order. Mark it once instead of
+        // searching it for every column on the frame thread.
+        let mut hidden = Vec::with_capacity(self.hidden_columns());
+        if self.hidden_columns() != 0 {
+            let mut visible = vec![false; self.columns.len()];
+            for &col in &self.view {
+                visible[col] = true;
+            }
+            for (col, shown) in visible.into_iter().enumerate() {
+                if !shown {
+                    hidden.push(self.column_key(col));
+                }
+            }
+        }
         ColumnView {
-            hidden: (0..self.columns.len())
-                .filter(|&col| self.position_of(col).is_none())
-                .map(|col| self.column_key(col))
-                .collect(),
+            hidden,
             pinned: self.view[..self.pinned]
                 .iter()
                 .map(|&col| self.column_key(col))
@@ -9806,6 +9817,18 @@ mod tests {
             },
             Mode::default(),
         )
+    }
+
+    #[test]
+    fn hidden_columns_keep_fetch_order_even_when_duplicates_are_pinned() {
+        let mut grid = filled(&["x", "y", "x", "x"]);
+        grid.toggle_pinned(2);
+        assert!(grid.column_view().hidden.is_empty());
+        grid.hide_column(3);
+        grid.hide_column(0);
+        let view = grid.column_view();
+        assert_eq!(view.hidden, [("x".into(), 0), ("x".into(), 2)]);
+        assert_eq!(view.pinned, [("x".into(), 1)]);
     }
 
     #[test]
