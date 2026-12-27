@@ -1,5 +1,17 @@
 # DBDelve desktop demos
 
+## Scoped dashboard filters
+
+[Watch the portrait walkthrough](https://raw.githubusercontent.com/ShayanAbbas1/dbdelve/codex/dashboard-demos/scope.mp4) · [Dark](scope-dark.png) · [Tokyo Night Glass](scope-glass.png) · [Luau source](scale.luau) · [Design choices](decisions.md#scoped-dashboard-filters)
+
+Narrow the date range to Q4 and choose October in Asia Pacific. Revenue is $6,528. Click **All** beside region to compare October across all three regions ($40,800). The **Clear all filters** icon restores the full year ($377,200). Click **Back** to revisit October.
+
+| DBDelve Dark | Tokyo Night Glass |
+| --- | --- |
+| ![Dark dashboard](scope-dark.png) | ![Glass dashboard](scope-glass.png) |
+
+These desktop runs used synthetic SQLite data, DBDelve MCP and scripted local model responses.
+
 ## Relative heatmaps
 
 [Watch the portrait walkthrough](https://raw.githubusercontent.com/ShayanAbbas1/dbdelve/codex/dashboard-demos/scale.mp4) · [Dark](scale-dark.png) · [Tokyo Night Glass](scale-glass.png) · [Luau source](scale.luau) · [Design choices](decisions.md#relative-heatmaps)

@@ -160,3 +160,12 @@ The first pass established the five agent commands and the second pass looked at
 | Put formatted endpoints and five color samples beside the title | The scale stays visible when filtering. The samples illustrate the continuous gradient without taking a row from the data. | Show the key only on hover, below the matrix, or in a sidebar |
 | Recalculate the key when filters change | Differences within a quarter stay visible. Compare the printed numbers when moving between views. | Lock the scale to the annual range |
 | Use a single sample when the endpoint labels match | A tiny rounding difference should not turn two matching dollar amounts into opposite shades. An approximation sign distinguishes rounded endpoints from an exact tie. | Show extra decimal places or stretch every nonzero difference |
+
+# Scoped dashboard filters
+
+| Decision | Why | Alternatives considered |
+|---|---|---|
+| Let **All** clear only the column beside it | A regional comparison should keep the month and date range the user chose. This works even when the region came from a second dataset. | Clear the whole dashboard or make the user find the selected value and click its × |
+| Put a separate **Clear all filters** icon beside Back and Forward | The global reset stays in the header as the filter row changes. A tooltip and an accessible label explain its scope. | Include a text button in the filter row or bury the action in a menu |
+| Keep the global reset visible and dim it when unavailable | The controls stay in place even when the board has no active filters. | Hide the icon or allow repeated resets |
+| Treat a reset as one step in filter history | Back restores the complete previous view without rerunning the queries. | Ask for confirmation or record a separate history entry for each cleared filter |
