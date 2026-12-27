@@ -1,5 +1,17 @@
 # DBDelve desktop demos
 
+## Dashboard filter history
+
+[Watch the portrait walkthrough](https://raw.githubusercontent.com/ShayanAbbas1/dbdelve/codex/dashboard-demos/history.mp4) · [Dark](history-dark.png) · [Tokyo Night Glass](history-glass.png) · [Luau source](ratios.luau) · [Design choices](decisions.md#dashboard-filter-history)
+
+Drag the date range to Q4 and click the October cell for Asia Pacific. Back restores the quarter for all three regions. Forward selects the same month and region again. The arrows use local results and keep up to 32 changes on this board.
+
+| DBDelve Dark | Tokyo Night Glass |
+| --- | --- |
+| ![Dark dashboard](history-dark.png) | ![Glass dashboard](history-glass.png) |
+
+The desktop runs used synthetic SQLite data and real DBDelve MCP calls with scripted local model responses.
+
 ## Revenue per order and refunds per item
 
 [Watch the portrait walkthrough](https://raw.githubusercontent.com/ShayanAbbas1/dbdelve/codex/dashboard-demos/ratios.mp4) · [Dark](ratios-dark.png) · [Tokyo Night Glass](ratios-glass.png) · [Luau source](ratios.luau) · [Design choices](decisions.md#grouped-rates)

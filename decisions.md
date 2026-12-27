@@ -139,3 +139,14 @@ The first pass established the five agent commands and the second pass looked at
 | Keep real zeros and distinguish undefined rates | Undefined rates have no rank. A disabled dash keeps the matrix aligned. The caption counts undefined groups without counting absent combinations. | Display zero, let undefined categories compete for a rank, or hide a whole month |
 | Use compensated sums and reject unrepresentable results | Small adjustments survive large offsetting entries. Overflow cannot silently turn a rate into zero. | Plain floating-point sums or a new decimal dependency |
 | Reuse the existing ratio fields in JSON and Luau | Agents and people can change the view without rewriting the measure. Filters run locally on the same snapshots. | Add a separate formula language or new card types |
+
+# Dashboard filter history
+
+| Decision | Why | Alternatives considered |
+|---|---|---|
+| Group Back and Forward arrows in the dashboard header | The arrows stay together as filter chips change. Tooltips and accessible labels explain that they navigate filters. | Text buttons, floating controls, or a separate history pane |
+| Keep both arrows visible when unavailable | Their positions stay predictable, including at the first and last step. | Hide unavailable actions or show a single Undo button |
+| Treat a range drag or a heatmap click as one step | A single gesture can change several months or two dimensions. One click returns to the previous view. | Record each pointer movement or each filter column separately |
+| Keep up to 32 changes on the current dashboard | Restoring local selections and range endpoints avoids copying result rows or repeating queries. A fresh result starts a new history. | Save a history in the database, store whole result snapshots, or rerun SQL |
+| Clear the forward path after a new choice | The next step always belongs to the current path. | Retain a branching history or clear everything after going back |
+| Use the theme's main text color for available arrows and a dimmer icon for unavailable ones | The standard quiet icon button looked identical in both states during desktop testing. Tinting the icon keeps availability visible without moving the controls. | Disable clicks alone, add a filled background, or remove unavailable arrows |
