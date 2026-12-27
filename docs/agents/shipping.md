@@ -333,10 +333,15 @@ DBDELVE_WORKER_DIR="$PWD/target/workers" cargo test --locked --no-default-featur
 The Python smoke tests use disposable data. Ubuntu then runs the release
 comparison in `dev/check-driver-parity.py` before signing. A smoke-test pass
 alone cannot publish a driver. Both Rust test executables come from this
-checkout, one with the default features and one with only `desktop`. They
-run the same live cases serially against the same disposable fixtures. The
-script checks the case names and execution counts, then compares the actual
-results, capabilities and costs of matched reads. Inspect the
+checkout, one with the default features and one with only `desktop`.
+The two `parity-build` jobs compile alongside the workers, each with a
+separate dependency cache saved only on main. The host downloads both
+test executables from the same run and reuses them for every rebuilt
+driver. Only the host needs fixture credentials. Locally the script builds
+both executables unless given `--binaries DIR` with `bundled` and `desktop`
+from `--build-only`. Both run the same live cases serially against the same
+disposable fixtures. The script checks the case names and execution counts,
+then compares the actual results, capabilities and costs of matched reads. Inspect the
 `driver-parity` artifact, including the worker digests and raw measurements,
 before shipping. Rehearsals and publish runs use the same gates for rebuilt workers.
 
@@ -361,6 +366,11 @@ Compose volumes keep their previous initialization scripts’ results.
 
 `dev/driver-benchmark.py` measures two pairs of fresh processes in reversed
 order, with twenty warm reads and three timed 100,000-row reads per process.
+If only timings exceed the budgets, it repeats that sequence twice on the
+same runner. It keeps the initial verdict in `initial` and checks all twelve
+processes together, including the original samples. Each mode then has 120
+warm reads and 18 large reads. After each group a result, capability or
+peak memory failure blocks release and stops further sampling.
 The initial guardrails allow the greater of a percentage and a fixed margin.
 Opening allows 20% or 50 ms. Warm median, p95 and time to first row allow
 15% or 1 ms. Total read time allows 15% or 5 ms. Peak aggregate resident

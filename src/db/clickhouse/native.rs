@@ -1595,10 +1595,10 @@ fn collect<R: BufRead>(
                 sets.push(open());
             }
             Next::Row => {
-                let row = builder.finish()?;
                 let first = sets.len() == 1;
                 returned += 1;
                 if fetch.limit.is_some_and(|limit| kept >= limit) {
+                    builder.finish_with(|_, _| ())?;
                     if first && fetch.reads_only {
                         at_limit = true;
                         break;
@@ -1611,18 +1611,12 @@ fn collect<R: BufRead>(
                     continue;
                 }
                 kept += 1;
-                if first && fetch.limit == Some(kept) {
+                let just_filled = first && fetch.limit == Some(kept);
+                if just_filled {
                     filled = Some(started.elapsed());
-                    if let Some(feed) = fetch.feed {
-                        feed.fill();
-                    }
                 }
                 let set = sets.last_mut().expect("a set is open");
-                set.bytes += row.text_len();
-                match fetch.feed.filter(|_| first) {
-                    Some(feed) => feed.push(row),
-                    None => set.rows.push(row),
-                }
+                builder.finish_into(fetch.feed.filter(|_| first), set, just_filled)?;
             }
         }
     }
@@ -3637,6 +3631,9 @@ ORDER BY database, name"#;
             .unwrap();
         assert_eq!(result.capped_from, Some(4));
         assert!(result.rows.is_empty());
+        assert_eq!(result.bytes, 4);
+        assert_eq!(result.rest[0].bytes, 4);
+        assert_eq!(result.rest[0].rows[0].get(0), Some("10"));
         let fed = feed.take();
         assert_eq!(fed.rows.len(), 2);
         assert!(fed.filled.is_some());

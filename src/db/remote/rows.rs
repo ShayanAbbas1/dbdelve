@@ -16,16 +16,16 @@ pub(super) struct Batch {
 
 #[cfg(any(test, driver_worker))]
 impl Batch {
-    pub fn push(&mut self, row: Row) {
+    pub fn push(&mut self, text: &str, ends: &[u32]) {
         if self.count == 0 {
             self.data.extend_from_slice(&[0; 4]);
         }
         self.data
-            .extend_from_slice(&(row.len() as u32).to_le_bytes());
-        for offset in &row.ends {
+            .extend_from_slice(&(ends.len() as u32).to_le_bytes());
+        for offset in ends {
             self.data.extend_from_slice(&offset.to_le_bytes());
         }
-        self.data.extend_from_slice(row.text.as_bytes());
+        self.data.extend_from_slice(text.as_bytes());
         self.count += 1;
     }
 
@@ -104,11 +104,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn streaming_can_reuse_the_builder_before_the_batch_is_sent() {
+        let mut batch = Batch::default();
+        let mut builder = RowBuilder::default();
+        for value in [Some("λ"), None, Some(""), Some("🚲")] {
+            builder.push(value);
+            builder.push(Some("x"));
+            builder
+                .finish_with(|text, ends| batch.push(text, ends))
+                .unwrap();
+        }
+        let mut rows = Vec::new();
+        batch.flush(|data| {
+            unpack(data, &mut rows).unwrap();
+        });
+        let expected = [Some("λ"), None, Some(""), Some("🚲")]
+            .map(|value| Row::new([value, Some("x")]).unwrap());
+        assert_eq!(rows, expected);
+    }
+
+    #[test]
     fn batches_preserve_nulls_empty_cells_document_types_and_utf8() {
         let row = Row::new([Some("λ"), None, Some(""), Some("🚲")]).unwrap();
         let mut batch = Batch::default();
         for i in 0..512 {
-            batch.push(row.clone());
+            batch.push(&row.text, &row.ends);
             batch
                 .tags
                 .0
@@ -122,7 +142,7 @@ mod tests {
             assert_eq!(tags.0[511][1], "null");
             assert_eq!(rows, vec![row.clone(); 512]);
         });
-        batch.push(row);
+        batch.push(&row.text, &row.ends);
         batch.flush(|data| {
             for end in 0..data.len() {
                 assert!(unpack(&data[..end], &mut Vec::new()).is_err());
