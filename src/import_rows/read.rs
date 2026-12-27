@@ -437,7 +437,7 @@ impl<'de> Deserialize<'de> for Fields {
                 let mut fields: Vec<(String, Json)> = Vec::new();
                 // Most objects have only a few fields. Index the first
                 // position of each key only when a scan becomes costly.
-                let mut positions = HashMap::new();
+                let mut positions = None;
                 while let Some((key, value)) = map.next_entry::<String, Json>()? {
                     if fields.len() < 32 {
                         match fields.iter_mut().find(|(k, _)| *k == key) {
@@ -446,11 +446,13 @@ impl<'de> Deserialize<'de> for Fields {
                         }
                         continue;
                     }
-                    if positions.is_empty() {
-                        for (at, (name, _)) in fields.iter().enumerate() {
-                            positions.insert(name.clone(), at);
-                        }
-                    }
+                    let positions = positions.get_or_insert_with(|| {
+                        fields
+                            .iter()
+                            .enumerate()
+                            .map(|(at, (name, _))| (name.clone(), at))
+                            .collect::<HashMap<_, _>>()
+                    });
                     let at = *positions.entry(key.clone()).or_insert(fields.len());
                     if at == fields.len() {
                         fields.push((key, value));
@@ -669,8 +671,9 @@ fn read_json(text: &str) -> Result<Table, String> {
     let mut seen = HashSet::new();
     for (_, value) in &records {
         if let Json::Object(fields) = value {
-            for (key, _) in fields {
-                if seen.insert(key.as_str()) {
+            // Records usually repeat their keys in the same order.
+            for (at, (key, _)) in fields.iter().enumerate() {
+                if columns.get(at) != Some(key) && seen.insert(key.as_str()) {
                     columns.push(key.clone());
                 }
             }
@@ -685,6 +688,10 @@ fn read_json(text: &str) -> Result<Table, String> {
     };
     for (n, (line, value)) in records.into_iter().enumerate() {
         let cells = match value {
+            Json::Object(fields) if fields.iter().map(|(key, _)| key).eq(&table.columns) => fields
+                .into_iter()
+                .map(|(_, value)| Cell::Json(value))
+                .collect(),
             Json::Object(fields) => {
                 let mut fields: HashMap<String, Json> = fields.into_iter().collect();
                 table
@@ -1014,6 +1021,13 @@ mod tests {
             lines.rows.iter().map(|r| r.line).collect::<Vec<_>>(),
             [1, 2]
         );
+    }
+
+    #[test]
+    fn equally_wide_json_rows_follow_the_first_rows_key_order() {
+        let table = read_json(r#"[{"a":1,"b":2},{"b":2,"a":1}]"#).unwrap();
+        assert_eq!(table.columns, ["a", "b"]);
+        assert_eq!(table.rows[0].cells, table.rows[1].cells);
     }
 
     #[test]
