@@ -3336,8 +3336,10 @@ impl Workspace {
         let front = profile.session.active;
         // Leaving a board must not recreate a connection removed in another
         // window. A close picks its neighbour after removing the object.
+        // Across connections the old pane may already show its fallback,
+        // leaving no sign of the board that just closed.
         let closing_object = matches!(front, Tab::Object(_)) && !profile.session.is_open(front);
-        let board_owner = (self.board().is_some() || closing_object)
+        let board_owner = (self.board().is_some() || closing_object || self.active != Some(index))
             .then(|| board_data::Owner::new(&profile.id, &profile.config));
         let current = self.active_pane;
         if self
@@ -3387,7 +3389,7 @@ impl Workspace {
         }
         self.profiles[index].session.active = tab;
         if self.active != Some(index) {
-            self.activate_profile(index, false, cx);
+            self.activate_profile(index, false, board_owner.as_ref(), cx);
         } else if let Some(profile) = self.profile_mut() {
             profile.session.clear_prompts();
             profile.session.editor_needs_focus = true;
@@ -3402,17 +3404,8 @@ impl Workspace {
         self.select_front_row(cx);
         // Boards themselves are transient. A new query opened from a board
         // still needs to be restored when this connection is saved.
-        if self.board().is_none()
-            && let Err(error) = self.remember_profiles_after(
-                |_| {
-                    board_owner
-                        .as_ref()
-                        .map_or(Ok(()), board_data::Owner::check_saved)
-                },
-                cx,
-            )
-        {
-            self.note(error, cx);
+        if self.board().is_none() {
+            self.remember_after_switch(board_owner.as_ref(), cx);
         }
         cx.notify();
     }

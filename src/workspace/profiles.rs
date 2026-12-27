@@ -221,6 +221,11 @@ const TRANSACTION_BLOCKS_SAVE: &str = "A transaction is open on this connection,
 const TRANSACTION_BLOCKS_SWITCH: &str = "The database was not switched: a transaction is open on \
      this connection. Commit or roll it back first.";
 
+enum Removal {
+    Profile(usize),
+    Unavailable(usize),
+}
+
 impl Workspace {
     /// Whether nothing failed, which includes a save [`Self::save_profiles`]
     /// skipped on purpose; a failure is noted.
@@ -259,7 +264,7 @@ impl Workspace {
         self.adopt_saved_visibility(cx);
         change(self)?;
         self.refresh_driver_setup();
-        self.write_profiles(cx, |_| {})?;
+        self.write_profiles(cx)?;
         self.profiles_unsaved = false;
         Ok(())
     }
@@ -290,18 +295,14 @@ impl Workspace {
         // window's choice.
         let _held = store::lock_profiles()?;
         self.read_saved_visibility();
-        self.write_profiles(cx, |_| {})
+        self.write_profiles(cx)
     }
 
     /// The write both saves end in, with the visibility flags as the caller
     /// last read them. This window's own pending choices, of visibility and of
     /// access, are let go only once the file holds them: a failed write
     /// leaves them for the next save to retry, so a hide is never lost to it.
-    fn write_profiles(
-        &mut self,
-        cx: &App,
-        prepare: impl FnOnce(&mut store::ProfileList),
-    ) -> Result<(), String> {
+    fn write_profiles(&mut self, cx: &App) -> Result<(), String> {
         // The file we could not read at startup is still the user's, and what
         // this session holds is not what they have -- so it must not flatten
         // it. The notice said nothing would be saved.
@@ -380,7 +381,7 @@ impl Workspace {
             csv_export: stored_csv_export(&self.settings.csv_export),
             agent_policy: self.settings.agent_policy.to_stored(),
         };
-        let mut list = store::ProfileList {
+        let list = store::ProfileList {
             profiles,
             active,
             fonts: Some(fonts),
@@ -388,9 +389,12 @@ impl Workspace {
             projects: self.projects.clone(),
             unavailable: self.unavailable.clone(),
         };
-        prepare(&mut list);
         store::save_profiles(&list)?;
-        self.projects = list.projects;
+        self.profile_choices_saved();
+        Ok(())
+    }
+
+    fn profile_choices_saved(&mut self) {
         self.agent.visibility_choices.clear();
         self.agent.access_choice = None;
         self.agent.ai_features_choice = None;
@@ -406,7 +410,6 @@ impl Workspace {
         }
         self.agent.mode_choices.clear();
         self.csv_export_choice = None;
-        Ok(())
     }
 
     pub(crate) fn restore_profile(
@@ -4410,9 +4413,41 @@ impl Workspace {
             }
             self.show_connection(index);
         }
-        self.activate_profile(index, true, cx);
+        let owner = self
+            .profile()
+            .filter(|_| self.board().is_some())
+            .map(|profile| board_data::Owner::new(&profile.id, &profile.config));
+        self.activate_profile(index, true, owner.as_ref(), cx);
         if self.split.is_some() {
             self.select_front_row(cx);
+        }
+    }
+
+    // A board can outlive its saved connection. Recheck it under the
+    // profile lock before a switch writes the whole list back.
+    pub(super) fn remember_after_switch(
+        &mut self,
+        owner: Option<&board_data::Owner>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(error) = self.remember_profiles_after(
+            |workspace| {
+                if let Some(owner) = owner {
+                    owner.check_saved()?;
+                }
+                // Picking a connection can also bring its stale board
+                // back to the front without going through switch_view.
+                if workspace.board().is_some()
+                    && let Some(profile) = workspace.profile()
+                    && owner.is_none_or(|old| old.id != profile.id)
+                {
+                    board_data::Owner::new(&profile.id, &profile.config).check_saved()?;
+                }
+                Ok(())
+            },
+            cx,
+        ) {
+            self.note(error, cx);
         }
     }
 
@@ -4421,12 +4456,17 @@ impl Workspace {
         &mut self,
         index: usize,
         explicit: bool,
+        owner: Option<&board_data::Owner>,
         cx: &mut Context<Self>,
     ) {
         if index >= self.profiles.len() {
             return;
         }
-        if let Err(message) = self.persist_buffer(cx) {
+        let persisted = owner
+            .map(board_data::Owner::lock)
+            .transpose()
+            .and_then(|_held| self.persist_buffer(cx));
+        if let Err(message) = persisted {
             self.note(message, cx);
         }
         if self.active != Some(index) {
@@ -4435,9 +4475,11 @@ impl Workspace {
         self.active = Some(index);
         self.crumb_picker = None;
         self.form = None;
-        // Written here rather than at quit, so the profile in front survives a
-        // crash as well as a close.
-        self.remember_profiles(cx);
+        // A pane switch saves once in switch_view, after restoring the
+        // new tab and checking the outgoing board (even if just closed).
+        if explicit {
+            self.remember_after_switch(owner, cx);
+        }
         // The connection in front decides the sidebar, the listing and the
         // group that starts open.
         self.rebuild_connections(cx);
@@ -4491,46 +4533,253 @@ impl Workspace {
         self.cycle_profile(-1, cx);
     }
 
-    // Stage removal in the file's copy, so a refused write leaves the
-    // running connection, split views and project memberships intact.
-    // Keep the lock through cleanup: another window can reuse the same ID.
+    // Removal is also the next save for a pending hide or kill switch.
+    // Fold in deferred view state here: a later timer or quit would otherwise
+    // write this window’s entire stale profile list over the surviving owners.
+    fn save_removal(&mut self, saved: &mut store::ProfileList, cx: &App) -> Result<(), String> {
+        if self.profiles_unsaved
+            || self.agent.access_choice.is_some()
+            || self.agent.ai_features_choice.is_some()
+            || !self.agent.policy_choices.is_empty()
+            || !self.agent.visibility_choices.is_empty()
+            || !self.agent.mode_choices.is_empty()
+            || self.csv_export_choice.is_some()
+        {
+            self.merge_pending_choices(saved, cx);
+        }
+        store::save_profiles(saved)?;
+        self.profile_choices_saved();
+        self.profiles_unsaved = false;
+        Ok(())
+    }
+
+    fn merge_pending_choices(&self, saved: &mut store::ProfileList, cx: &App) {
+        let settings = saved.settings.get_or_insert_default();
+        if let Some(access) = self.agent.access_choice {
+            settings.agent_access = Some(access);
+        }
+        if let Some(enabled) = self.agent.ai_features_choice {
+            settings.ai_features = enabled.then_some(true);
+        }
+        if !self.agent.policy_choices.is_empty() {
+            settings.agent_policy = self.settings.agent_policy.to_stored();
+        }
+        if let Some(csv) = &self.csv_export_choice {
+            settings.csv_export = stored_csv_export(csv);
+        }
+        if self.profiles_unsaved {
+            settings.theme = Some(
+                self.theme_before_preview
+                    .unwrap_or(*theme(cx))
+                    .name
+                    .to_string(),
+            );
+        }
+        let mut owners = HashMap::<String, usize>::new();
+        for id in saved
+            .profiles
+            .iter()
+            .map(|p| &p.id)
+            .chain(saved.unavailable.iter().map(|p| &p.id))
+        {
+            *owners.entry(id.clone()).or_default() += 1;
+        }
+        for stored in &mut saved.profiles {
+            if owners[&stored.id] != 1 {
+                continue;
+            }
+            let Some(profile) = self.sole_profile(&stored.id) else {
+                continue;
+            };
+            if stored_target(stored, &self.plugins)
+                .is_none_or(|target| profile.config.retargets(&target))
+            {
+                continue;
+            }
+            if self.agent.visibility_choices.contains(&stored.id) {
+                stored.agent_visible = profile.agent_visible;
+            }
+            if self.agent.mode_choices.contains(&stored.id) {
+                stored.mode = Some(profile.effective_mode().slug().into());
+            }
+            if !self.profiles_unsaved || stored.name != profile.name {
+                continue;
+            }
+            let local = profile.stored(cx);
+            stored.open_rows = local.open_rows;
+            stored.selected_rows = local.selected_rows;
+            stored.folds = local.folds;
+            stored.recent_files = local.recent_files;
+            stored.recent_added = local.recent_added;
+            for tab in &mut stored.open_queries {
+                if let Some(current) = local
+                    .open_queries
+                    .iter()
+                    .find(|t| t.id == tab.id && t.path == tab.path)
+                {
+                    tab.saved_hash.clone_from(&current.saved_hash);
+                    tab.kept_mine = current.kept_mine;
+                    tab.asking = current.asking;
+                }
+            }
+            for object in stored.open_objects.iter_mut().filter(|o| o.diagram) {
+                if let Some(current) = local.open_objects.iter().find(|o| {
+                    o.diagram && o.schema == object.schema && o.database == object.database
+                }) {
+                    object.diagram_view.clone_from(&current.diagram_view);
+                }
+            }
+        }
+    }
+
+    // Work from the file under the lock: a window can outlive the owner
+    // it shows, and a new connection can already be using the same id.
+    // Hold the lock while deleting local files and queuing keychain cleanup.
     fn commit_removal(
         &mut self,
         id: &str,
         name: &str,
-        remove: impl FnOnce(&mut store::ProfileList),
+        removal: Removal,
         cx: &mut Context<Self>,
-    ) -> Result<(std::fs::File, String), String> {
+    ) -> Result<String, String> {
+        let unreadable = || format!("Cannot remove {name} while profiles.toml is unreadable.");
         if self.store_unreadable {
-            return Err(format!(
-                "Cannot remove {name} while profiles.toml is unreadable."
-            ));
+            return Err(unreadable());
         }
-        let held = store::lock_profiles()?;
+        let _held = store::lock_profiles()?;
         self.adopt_saved_visibility(cx);
-        let mut shared = false;
-        self.write_profiles(cx, |list| {
-            remove(list);
-            shared = list.profiles.iter().any(|profile| profile.id == id)
-                || held_by_unavailable(id, &list.unavailable);
-            if !shared {
-                for project in &mut list.projects {
-                    project.connections.retain(|member| member != id);
-                }
+        let mut saved = store::peek_profiles(&self.plugins).ok_or_else(unreadable)?;
+        let owners = saved.profiles.iter().filter(|p| p.id == id).count()
+            + saved.unavailable.iter().filter(|p| p.id == id).count();
+        let local = self.profiles.iter().filter(|p| p.id == id).count()
+            + self.unavailable.iter().filter(|p| p.id == id).count();
+        let forget = |projects: &mut Vec<store::StoredProject>| {
+            for project in projects {
+                project.connections.retain(|member| member != id);
             }
-        })?;
-        self.profiles_unsaved = false;
-        let note = if shared {
-            removal_note(name, 0, None)
-        } else {
-            let queries = store::saved_queries(id).len();
-            store::delete_secrets(id);
-            let removed_queries = store::delete_queries(id);
-            let _ = store::delete_grids(id);
-            let _ = store::delete_diagrams(id);
-            removal_note(name, queries, removed_queries.err())
         };
-        Ok((held, note))
+        if owners == 0 {
+            // A first save that failed, or already removed elsewhere. There
+            // is no saved owner to authorize deleting anything for this id.
+            self.save_removal(&mut saved, cx)?;
+            if local == 1 {
+                forget(&mut self.projects);
+            }
+            return Ok(removal_note(name, 0, None));
+        }
+        let changed = || {
+            format!("Cannot remove {name}. The saved connection changed. Reopen DBDelve to see it.")
+        };
+        if owners != local {
+            return Err(changed());
+        }
+        // Restore can hold a decoded profile back as unavailable, which
+        // shifts the indexes of every supported profile after it. Only a
+        // repeated id needs its original slot to distinguish the owners.
+        let saved_profile = saved.profiles.iter().position(|p| p.id == id);
+        let imported_key = match removal {
+            Removal::Profile(index) => {
+                let profile = &self.profiles[index];
+                let at = if owners == 1 {
+                    saved_profile.ok_or_else(changed)?
+                } else {
+                    index
+                };
+                let stored = saved.profiles.get(at).ok_or_else(changed)?;
+                if stored.id != id
+                    || stored.name != name
+                    || stored_target(stored, &self.plugins)
+                        .is_none_or(|target| profile.config.retargets(&target))
+                {
+                    return Err(changed());
+                }
+                if self.active == Some(index) && owners == 1 {
+                    self.persist_buffer(cx)?;
+                }
+                let removed = saved.profiles.remove(at);
+                if saved.active.as_deref() == Some(id) {
+                    saved.active = active_after_removal(Some(at), at, saved.profiles.len())
+                        .map(|at| saved.profiles[at].id.clone());
+                }
+                removed.ssh.and_then(|ssh| ssh.identity_file)
+            }
+            Removal::Unavailable(index) => {
+                let profile = &self.unavailable[index];
+                let at = if owners == 1 {
+                    saved.unavailable.iter().position(|p| p.id == id)
+                } else {
+                    Some(index)
+                };
+                if let Some(at) = at {
+                    if !saved
+                        .unavailable
+                        .get(at)
+                        .is_some_and(|p| profile.same_entry(p))
+                    {
+                        return Err(changed());
+                    }
+                    saved.unavailable.remove(at);
+                } else {
+                    let at = saved_profile.ok_or_else(changed)?;
+                    let held = store::UnavailableProfile::held_back(
+                        &saved.profiles[at],
+                        std::iter::empty(),
+                    )?;
+                    if !profile.same_entry(&held) {
+                        return Err(changed());
+                    }
+                    saved.profiles.remove(at);
+                }
+                if owners == 1 && saved.active.as_deref() == Some(id) {
+                    saved.active = None;
+                }
+                None
+            }
+        };
+        if owners == 1 {
+            forget(&mut saved.projects);
+        }
+        self.save_removal(&mut saved, cx)?;
+        if owners > 1 {
+            return Ok(removal_note(name, 0, None));
+        }
+        forget(&mut self.projects);
+        let queries = store::saved_queries(id).len();
+        store::delete_secrets(id);
+        let removed_queries = store::delete_queries(id);
+        let _ = store::delete_grids(id);
+        let _ = store::delete_diagrams(id);
+        if let Some(key) = imported_key
+            && let Ok(directory) = store::ssh_key_directory()
+            && is_unshared_imported_key(
+                &key,
+                &directory,
+                saved
+                    .profiles
+                    .iter()
+                    .filter_map(|p| p.ssh.as_ref()?.identity_file.as_deref())
+                    .chain(
+                        saved
+                            .unavailable
+                            .iter()
+                            .filter_map(store::UnavailableProfile::identity_file),
+                    )
+                    .chain(
+                        self.profiles
+                            .iter()
+                            .filter(|p| p.id != id)
+                            .filter_map(|p| identity_file(&p.config)),
+                    )
+                    .chain(
+                        self.unavailable
+                            .iter()
+                            .filter_map(store::UnavailableProfile::identity_file),
+                    ),
+            )
+        {
+            let _ = std::fs::remove_file(key);
+        }
+        Ok(removal_note(name, queries, removed_queries.err()))
     }
 
     /// Asked about first, in the palette's confirmation (`Mode::Confirm`).
@@ -4545,24 +4794,9 @@ impl Workspace {
         };
         let id = profile.id.clone();
         let name = profile.name.clone();
-        if self.active == Some(index)
-            && let Err(message) = self.persist_buffer(cx)
-        {
-            self.note(message, cx);
-            return;
-        }
-
         let next = active_after_removal(self.active, index, self.profiles.len() - 1);
-        let (held, note) = match self.commit_removal(
-            &id,
-            &name,
-            |list| {
-                list.profiles.remove(index);
-                list.active = next.map(|at| list.profiles[at].id.clone());
-            },
-            cx,
-        ) {
-            Ok(saved) => saved,
+        let note = match self.commit_removal(&id, &name, Removal::Profile(index), cx) {
+            Ok(note) => note,
             Err(message) => return self.note(message, cx),
         };
         let stopped = self.abandon_import(&id, cx);
@@ -4572,31 +4806,11 @@ impl Workspace {
         // Removal does not pass through `set_agent_visible`, so it sweeps here
         // too: a call waiting on this profile has nothing left to be about.
         self.reject_calls_for(&removed.id, cx);
-        if let Some(key) = identity_file(&removed.config)
-            && let Ok(directory) = store::ssh_key_directory()
-            && is_unshared_imported_key(
-                key,
-                &directory,
-                self.profiles
-                    .iter()
-                    .filter_map(|profile| identity_file(&profile.config))
-                    .chain(
-                        self.unavailable
-                            .iter()
-                            .filter_map(store::UnavailableProfile::identity_file),
-                    ),
-            )
-        {
-            let _ = std::fs::remove_file(key);
-        }
-        drop(held);
         self.active = next;
-        let was_split = self.split.is_some();
+        // The file already has a surviving selection. A deferred save
+        // after closing split panes would write this window's stale list
+        // over connections the locked removal just preserved.
         self.leave_connection(&id, window, cx);
-        if was_split {
-            // Closing a pane can also change the surviving selection and tab order.
-            self.remember_profiles_soon(cx);
-        }
         self.refresh_driver_setup();
         self.rebuild_connections(cx);
         if self.profile().is_none() {
@@ -4619,15 +4833,8 @@ impl Workspace {
             return;
         };
         let (id, name) = (profile.id.clone(), profile.name.clone());
-        let note = match self.commit_removal(
-            &id,
-            &name,
-            |list| {
-                list.unavailable.remove(at);
-            },
-            cx,
-        ) {
-            Ok((_, note)) => note,
+        let note = match self.commit_removal(&id, &name, Removal::Unavailable(at), cx) {
+            Ok(note) => note,
             Err(message) => return self.note(message, cx),
         };
         self.unavailable.remove(at);

@@ -359,13 +359,21 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   profile as Postgres, because this build cannot read its engine, hides it for
   the same reason; `Workspace::new` saves that hide once every profile and
   project is in, so it waits in `AgentState::visibility_choices` until then.
-  Profiles are saved whole by
-  whichever window saves, so a window's flags are the file's
+  Ordinary saves write the window’s whole list of profiles. A window's
+  flags are the file's
   (`Workspace::adopt_saved_visibility`, on every save and every agent call)
   except where it made a choice of its own that no save has written yet
   (`AgentState::visibility_choices`): a grant made in one window's dialog, or a
   hide, is neither undone by another window's save nor missed by the window
   serving agents.
+- **Connection removal starts from the saved list.** Under the profile
+  lock, verify the selected entry, target and number of owners before
+  removing it. Restore can move an unsupported transport to the unavailable
+  list, so a displayed index alone cannot identify an entry on disk.
+  `save_removal` also commits pending policy choices and deferred view
+  changes for matching owners. Only after the save succeeds may the last
+  owner’s local files be deleted and keychain cleanup queued. Never schedule
+  a second whole-list save just because a split pane closed.
 - **An agent's call reaches the window only through the pump, and ends
   through one of three doors.** The socket's threads send `Inbound` messages
   on a channel and a foreground task hands each to

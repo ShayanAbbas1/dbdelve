@@ -1160,6 +1160,18 @@ pub struct UnavailableProfile {
 }
 
 impl UnavailableProfile {
+    /// Removing a preceding profile can move this entry without changing
+    /// it. Compare everything it stores, including keys we cannot read.
+    pub(crate) fn same_entry(&self, other: &Self) -> bool {
+        // Saving a legacy transport can add its downgrade guard to
+        // `engine`. Compare the two tables as they would be saved now.
+        self.table == other.table
+            || matches!(
+                (toml::Table::try_from(self), toml::Table::try_from(other)),
+                (Ok(a), Ok(b)) if a == b
+            )
+    }
+
     fn from_table(table: toml::Table, follows: Vec<(String, usize)>) -> Result<Self, String> {
         let text = |key: &str| {
             table
@@ -5739,6 +5751,8 @@ folder = "Hot"
         let unavailable = decode_profiles(&text, &[]).unwrap();
         assert!(unavailable.profiles.is_empty());
         let saved = encode_profiles(&unavailable).unwrap();
+        let guarded = decode_profiles(&saved, &[]).unwrap();
+        assert!(unavailable.unavailable[0].same_entry(&guarded.unavailable[0]));
         let original: toml::Table = toml::from_str(&text).unwrap();
         let written: toml::Table = toml::from_str(&saved).unwrap();
         let mut guarded = written["profiles"][0].as_table().unwrap().clone();
@@ -5892,6 +5906,8 @@ folder = "Hot"
         let unavailable = decode_profiles(&text, &[]).unwrap();
         assert!(unavailable.profiles.is_empty());
         let saved = encode_profiles(&unavailable).unwrap();
+        let guarded = decode_profiles(&saved, &[]).unwrap();
+        assert!(unavailable.unavailable[0].same_entry(&guarded.unavailable[0]));
         let written: toml::Table = toml::from_str(&saved).unwrap();
         assert!(written["profiles"][0]["engine"]["proxy"].is_table());
         let plugins = [odbc_plugin()];

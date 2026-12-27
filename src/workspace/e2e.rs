@@ -17975,9 +17975,22 @@ fn a_grant_saved_for_another_target_is_not_taken_on(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn a_failed_save_keeps_the_hide_and_the_kill_switch_for_the_next(cx: &mut TestAppContext) {
+    retry_agent_choices(cx, false);
+}
+
+#[gpui::test]
+fn a_removal_also_retries_pending_agent_revocations(cx: &mut TestAppContext) {
+    retry_agent_choices(cx, true);
+}
+
+fn retry_agent_choices(cx: &mut TestAppContext, on_removal: bool) {
     store::tests::with_home(|| {
-        let (workspace, cx) =
-            launch_with_profiles(cx, &sqlite_profile("dev", "Dev", "agent_visible = true"));
+        crate::IGNORE_ENVIRONMENT.set(true);
+        let mut profiles = sqlite_profile("dev", "Dev", "agent_visible = true");
+        if on_removal {
+            profiles.push_str(&sqlite_profile("test", "Test", ""));
+        }
+        let (workspace, cx) = launch_with_profiles(cx, &profiles);
         let path = store::dbdelve_directory().unwrap().join("profiles.toml");
         let mut list = store::peek_profiles(&[]).expect("profiles.toml reads back");
         list.settings
@@ -18001,7 +18014,18 @@ fn a_failed_save_keeps_the_hide_and_the_kill_switch_for_the_next(cx: &mut TestAp
         // two choices over it rather than taking its grant back on.
         std::fs::remove_dir(&path).expect("the directory is removable");
         store::save_profiles(&list).expect("the file is writable again");
-        workspace.update(cx, |workspace, cx| workspace.remember_profiles(cx));
+        if on_removal {
+            workspace.update_in(cx, |w, window, cx| {
+                w.profiles[0].folds.insert("tables".into(), true);
+                w.remember_profiles_soon(cx);
+                w.remove_profile(1, window, cx);
+            });
+            let saved = store::peek_profiles(&[]).unwrap();
+            assert_eq!(saved.profiles.len(), 1);
+            assert_eq!(saved.profiles[0].folds.get("tables"), Some(&true));
+        } else {
+            workspace.update(cx, |workspace, cx| workspace.remember_profiles(cx));
+        }
         assert!(!agent_visible(&workspace, cx, "dev"));
         assert!(!saved_visible("dev"));
         let saved = store::peek_profiles(&[]).expect("profiles.toml reads back");
@@ -56462,6 +56486,165 @@ pub(super) fn save_dashboard_profile(id: &str, path: &str) -> ConnectionConfig {
     let list = store::decode_profiles(&text, &[]).unwrap();
     store::save_profiles(&list).unwrap();
     super::profiles::stored_target(&list.profiles[0], &[]).unwrap()
+}
+
+#[gpui::test]
+fn switching_panes_from_a_dashboard_does_not_restore_a_removed_connection(cx: &mut TestAppContext) {
+    leave_removed_dashboard(cx, true);
+}
+
+#[gpui::test]
+fn switching_profiles_from_a_dashboard_does_not_restore_a_removed_connection(
+    cx: &mut TestAppContext,
+) {
+    leave_removed_dashboard(cx, false);
+}
+
+fn leave_removed_dashboard(cx: &mut TestAppContext, split: bool) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = a_in_front_of_b(cx, "");
+        resize_to(&workspace, cx, 1800., false);
+        if split {
+            click_selector(cx, "split-menu");
+            click_selector(cx, "split-right");
+        }
+        activate_by_id(&workspace, cx, "b");
+        run_in_front(&workspace, cx, "select 'wren' as name, 1 as id");
+        workspace.update_in(cx, |w, window, cx| w.open_board(String::new(), window, cx));
+        settle(cx);
+        assert!(workspace.read_with(cx, |w, _| w.board().is_some()));
+        let mut saved = store::peek_profiles(&[]).unwrap();
+        saved.profiles.retain(|p| p.id != "b");
+        saved.active = Some("a".into());
+        store::save_profiles(&saved).unwrap();
+        store::delete_queries("b").unwrap();
+        if split {
+            click_selector(cx, "focus-other-pane");
+        } else {
+            activate_by_id(&workspace, cx, "a");
+        }
+        assert_eq!(front_profile(&workspace, cx), "a");
+        assert_eq!(store::peek_profiles(&[]).unwrap(), saved);
+        // Explicitly picking the old connection should not bring it
+        // back in the file either, even when leaving a normal query.
+        activate_by_id(&workspace, cx, "b");
+        assert!(workspace.read_with(cx, |w, _| w.board().is_some()));
+        assert!(!store::query_directory("b").unwrap().exists());
+        quit(workspace, cx);
+        assert_eq!(store::peek_profiles(&[]).unwrap(), saved);
+    });
+}
+
+#[gpui::test]
+fn removal_finds_profiles_held_back_at_restore_and_the_connections_after_them(
+    cx: &mut TestAppContext,
+) {
+    store::tests::with_home(|| {
+        crate::IGNORE_ENVIRONMENT.set(true);
+        // The file reader accepts this transport, but restore cannot use
+        // a proxy for SQLite. The saved and displayed indexes then differ.
+        let profiles = sqlite_profile(
+            "held",
+            "Held",
+            "proxy = { kind = 'socks5', host = 'proxy.example.test', port = 1080 }",
+        ) + &sqlite_profile("birds", "Birds", "");
+        let (workspace, cx) = launch_connections(cx, "", "", &profiles);
+        let saved = store::peek_profiles(&[]).unwrap();
+        assert_eq!(saved.profiles[0].id, "held");
+        assert_eq!(saved.profiles[1].id, "birds");
+        workspace.update_in(cx, |w, window, cx| {
+            assert_eq!(w.unavailable[0].id, "held");
+            assert_eq!(w.profiles[0].id, "birds");
+            w.remove_profile(0, window, cx);
+            assert!(w.profiles.is_empty());
+        });
+        let mut saved = store::peek_profiles(&[]).unwrap();
+        assert_eq!(saved.profiles.len(), 1);
+        assert_eq!(saved.profiles[0].id, "held");
+
+        // A different file under the same id must still be protected.
+        let path = saved.profiles[0].path.replace("/other/held.db".into());
+        store::save_profiles(&saved).unwrap();
+        workspace.update(cx, |w, cx| {
+            w.remove_unavailable(0, cx);
+            assert_eq!(w.unavailable.len(), 1);
+        });
+        saved.profiles[0].path = path;
+        store::save_profiles(&saved).unwrap();
+        workspace.update(cx, |w, cx| {
+            w.remove_unavailable(0, cx);
+            assert!(w.unavailable.is_empty());
+        });
+        let saved = store::peek_profiles(&[]).unwrap();
+        assert!(saved.profiles.is_empty());
+        assert!(saved.active.is_none());
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn stale_removal_protects_a_replacement_connections_queries_and_dashboards(
+    cx: &mut TestAppContext,
+) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = a_in_front_of_b(cx, "");
+        let mut saved = store::peek_profiles(&[]).unwrap();
+        let directory = store::query_directory("a").unwrap();
+        std::fs::create_dir_all(&directory).unwrap();
+        let files = ["report.sql", ".boards-saved.json", ".dashboard-saved.json"];
+        for file in files {
+            std::fs::write(directory.join(file), "replacement").unwrap();
+        }
+        let remove = |cx: &mut VisualTestContext, saved: &store::ProfileList| {
+            store::save_profiles(saved).unwrap();
+            let before = saved_profiles_text();
+            workspace.update_in(cx, |w, window, cx| w.remove_profile(0, window, cx));
+            assert_eq!(front_profile(&workspace, cx), "a");
+            assert_eq!(saved_profiles_text(), before);
+            for file in files {
+                assert_eq!(
+                    std::fs::read_to_string(directory.join(file)).unwrap(),
+                    "replacement"
+                );
+            }
+        };
+        // A second owner blocks cleanup, even when the original still matches.
+        saved.profiles.push(saved.profiles[0].clone());
+        remove(cx, &saved);
+        saved.profiles.pop();
+        // The name-derived id now belongs to a different SQLite database.
+        saved.profiles[0].path = Some("/other/birds.db".into());
+        remove(cx, &saved);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn removal_preserves_another_windows_connections_and_active_profile(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = a_in_front_of_b(cx, "");
+        // Closing a split pane must not queue a second, stale write for
+        // the next timer or quit.
+        click_selector(cx, "split-menu");
+        click_selector(cx, "split-right");
+        let mut saved = store::peek_profiles(&[]).unwrap();
+        saved.profiles[1].name = "Renamed".into();
+        let mut added = saved.profiles[1].clone();
+        added.id = "new".into();
+        added.name = "New".into();
+        saved.active = Some(added.id.clone());
+        saved.profiles.push(added);
+        store::save_profiles(&saved).unwrap();
+        workspace.update_in(cx, |w, window, cx| {
+            w.remember_profiles_soon(cx);
+            w.remove_profile(0, window, cx);
+            assert!(!w.profiles_unsaved);
+        });
+        assert_eq!(front_profile(&workspace, cx), "b");
+        saved.profiles.remove(0);
+        quit(workspace, cx);
+        assert_eq!(store::peek_profiles(&[]).unwrap(), saved);
+    });
 }
 
 #[gpui::test]

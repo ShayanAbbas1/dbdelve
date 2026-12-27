@@ -470,11 +470,15 @@ rename the saved board.
 
 Saving a chart or board and refreshing a board require a matching saved
 connection. If another window removed or changed that connection, you
-can still view the rows already open in this window.
+can still view the rows already open in this window. If another window
+reuses the connection name for a different target, **Remove connection**
+in the old window checks the saved target and refuses to delete the
+replacement or its saved queries and dashboards.
 
 When every dataset came from an eligible read, **Save with refresh**
 also stores each query, including any literal values. Review all SQL
-first or choose **Save without SQL**. Reopen saved data through **Dashboard** →
+first or choose **Save without SQL**. Scroll through the numbered
+datasets to review each statement. Reopen saved data through **Dashboard** →
 **Interactive boards**. Opening the layout does not contact the database.
 If a startup script ran when you connected, boards created from your grid
 save snapshots only. A separate refresh connection would omit that script
