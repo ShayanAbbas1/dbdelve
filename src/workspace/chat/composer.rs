@@ -289,7 +289,11 @@ impl Chat {
         let trigger = ui::control("chat-model", Tone::Quiet, Control::Compact)
             .min_w_0()
             .max_w_full()
-            .px(px(layout::SPACE_XS))
+            .rounded(px(layout::RADIUS_WELL))
+            .border_1()
+            .border_color(t.border)
+            .bg(t.element_hover)
+            .px(px(layout::SPACE_SM))
             .child(
                 div()
                     .w_full()
@@ -497,28 +501,39 @@ impl Chat {
                     .text_color(if ready { t.on_accent } else { t.text_muted }),
             )
             .on_click(cx.listener(|w, _, window, cx| w.send_chat(window, cx)));
-        let context = div()
-            .flex()
-            .min_w_0()
-            .items_center()
-            .gap(px(layout::SPACE_XS))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(self.database_picker(workspace, profiles, t, cx)),
-            )
-            .when(self.native_tools() && access, |row| {
-                row.child(self.approval_picker(t, cx))
-            });
-        let mut controls = div()
-            .flex()
-            .min_w_0()
-            .items_center()
-            .gap(px(layout::SPACE_XS))
-            .child(div().flex_1().min_w_0().when(self.installed(), |slot| {
-                slot.child(self.model_picker(t, cx))
-            }));
+        // Give approvals and attached columns their full labels even in a
+        // narrow panel. Otherwise the draft needs just one row of controls.
+        let approval = self.native_tools() && access;
+        let separate = approval || attached;
+        let row = || {
+            div()
+                .flex()
+                .min_w_0()
+                .items_center()
+                .gap(px(layout::SPACE_XS))
+        };
+        let database = || {
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(self.database_picker(workspace, profiles, t, cx))
+        };
+        let mut controls = row()
+            .when(separate || self.installed(), |row| {
+                row.child(
+                    div()
+                        .min_w_0()
+                        .when_else(
+                            separate,
+                            |slot| slot.flex_1(),
+                            |slot| slot.max_w(gpui::relative(0.42)),
+                        )
+                        .when(self.installed(), |slot| {
+                            slot.child(self.model_picker(t, cx))
+                        }),
+                )
+            })
+            .when(!separate, |row| row.child(database()));
         if attached || grid.is_some() {
             let label: String = match (attached, grid) {
                 (true, Some(grid)) if !stale => match grid.columns().len() {
@@ -536,14 +551,18 @@ impl Chat {
             controls = controls.child(
                 ui::control("chat-columns", Tone::Quiet, Control::Compact)
                     .debug_selector(|| "chat-columns".into())
-                    .accessibility_label(tip)
+                    .accessibility_label(format!("{label}. {tip}"))
                     .tooltip(tip)
-                    .px(px(layout::SPACE_XS))
-                    .min_w_0()
-                    .flex_shrink(1.)
+                    .when_else(
+                        separate,
+                        |b| b.px(px(layout::SPACE_XS)).min_w_0().flex_shrink(1.),
+                        |b| b.p_0().w(px(Control::Compact.height())).flex_shrink_0(),
+                    )
                     .when(attached, |b| b.bg(t.element_active))
                     .child(ui::row_icon(t, icon::TABLE))
-                    .child(ui::button_label(label, Tone::Quiet, Control::Compact, t))
+                    .when(separate, |b| {
+                        b.child(ui::button_label(label, Tone::Quiet, Control::Compact, t))
+                    })
                     .when(attached, |b| b.child(ui::row_icon(t, icon::CLOSE)))
                     .on_click(cx.listener(|w, _, window, cx| {
                         w.toggle_chat_columns(window, cx);
@@ -591,19 +610,21 @@ impl Chat {
         };
         let mut pane = div()
             .debug_selector(|| "chat-composer".into())
-            .p(px(layout::SPACE_SM))
             .min_w_0()
+            .px(px(layout::SPACE_MD))
+            .pt(px(layout::SPACE_MD))
+            .pb(px(layout::SPACE_SM))
             .flex()
             .flex_col()
-            .gap(px(layout::SPACE_XS))
+            .gap(px(layout::SPACE_SM))
             .border_1()
             .border_color(if stale || !access {
                 t.danger.alpha(0.7)
             } else {
-                t.border_strong
+                t.border
             })
-            .rounded(px(layout::RADIUS_CARD))
-            .bg(t.data_glass())
+            .rounded(px(layout::RADIUS_LARGE))
+            .map(|card| ui::raised_card(card, t))
             .child(
                 div()
                     .debug_selector(|| "agent-chat-input".into())
@@ -614,7 +635,13 @@ impl Chat {
                             .aria_label("Message to agent"),
                     ),
             )
-            .child(context);
+            .when(separate, |card| {
+                card.child(
+                    row()
+                        .child(database())
+                        .when(approval, |row| row.child(self.approval_picker(t, cx))),
+                )
+            });
         if let setup::Model::Custom(input) = &self.model
             && !self.locked()
             && self.installed()
@@ -624,7 +651,9 @@ impl Chat {
             ));
         }
         div()
-            .p(px(layout::SPACE_MD))
+            .px(px(layout::SPACE_MD))
+            .pt(px(layout::SPACE_SM))
+            .pb(px(layout::SPACE_LG))
             .min_w_0()
             .flex_shrink_0()
             .child(

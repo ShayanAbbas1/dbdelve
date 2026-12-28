@@ -302,7 +302,7 @@ impl Workspace {
             let chat = self.chat.get_or_insert_with(|| {
                 let input = cx.new(|cx| {
                     TextareaState::new(window, cx)
-                        .auto_grow(2, 6)
+                        .auto_grow(3, 6)
                         .submit_on_enter(true)
                         .placeholder("Ask a question…")
                 });

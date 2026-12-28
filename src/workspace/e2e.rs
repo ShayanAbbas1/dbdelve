@@ -56891,6 +56891,28 @@ fn selecting_a_model_preserves_the_draft_and_rejects_invalid_custom_ids(cx: &mut
         settle(cx);
         click_selector(cx, "agent-chat");
         cx.simulate_input("Keep this draft");
+        for width in [560., 1060.] {
+            resize_to(&workspace, cx, width, false);
+            let panel = cx.debug_bounds("agent-panel").unwrap();
+            let card = cx.debug_bounds("chat-composer").unwrap();
+            let input = cx.debug_bounds("agent-chat-input").unwrap();
+            assert!(card.left() > panel.left() && card.right() < panel.right());
+            assert!(card.bottom() < panel.bottom() && card.top() < input.top());
+            let send = cx.debug_bounds("send-chat").unwrap();
+            let mut left = card.left();
+            for id in ["chat-model", "chat-mcp", "send-chat"] {
+                let b = cx.debug_bounds(id).unwrap();
+                assert!(
+                    b.left() >= left && b.size.width > gpui::px(0.),
+                    "{id}: {b:?}"
+                );
+                assert!(
+                    input.bottom() <= b.top() && b.top() < send.bottom() && b.bottom() > send.top()
+                );
+                assert_eq!(b.intersect(&card), b, "{id} clipped in {card:?}");
+                left = b.right();
+            }
+        }
         click_selector(cx, "chat-mcp");
         assert!(cx.debug_bounds("chat-connection-0").is_none());
         click_selector(cx, "chat-manage-access");
