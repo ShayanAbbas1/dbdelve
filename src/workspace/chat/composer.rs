@@ -501,8 +501,8 @@ impl Chat {
                     .text_color(if ready { t.on_accent } else { t.text_muted }),
             )
             .on_click(cx.listener(|w, _, window, cx| w.send_chat(window, cx)));
-        // Give approvals and attached columns their full labels even in a
-        // narrow panel. Otherwise use one row whenever the controls fit.
+        // Keep the database and its policy together. A full column label
+        // also needs the room on the model row.
         let approval = self.native_tools() && access;
         let separate = approval || attached;
         let row = || {
@@ -512,15 +512,21 @@ impl Chat {
                 .items_center()
                 .gap(px(layout::SPACE_XS))
         };
-        let database = || self.database_picker(workspace, profiles, t, cx);
+        // The popup's own wrapper is unconstrained. Bound it to a line
+        // so a long name truncates inside its picker, clear of the actions.
+        let slot = || div().min_w_0().max_w_full().flex_shrink_0();
+        let database = || slot().child(self.database_picker(workspace, profiles, t, cx));
         // Let the pickers wrap at their own widths before either label
         // gets squeezed out by the fixed attachment and send buttons.
-        let pickers = row()
+        let mut pickers = row()
             .flex_1()
+            .min_h(side)
             .flex_wrap()
-            .when(self.installed(), |r| r.child(self.model_picker(t, cx)))
+            .when(self.installed(), |r| {
+                r.child(slot().child(self.model_picker(t, cx)))
+            })
             .when(!separate, |r| r.child(database()));
-        let mut controls = row().child(pickers);
+        let mut actions = row().flex_shrink_0();
         if attached || grid.is_some() {
             let label: String = match (attached, grid) {
                 (true, Some(grid)) if !stale => match grid.columns().len() {
@@ -535,28 +541,31 @@ impl Chat {
             } else {
                 "Share only the column names and types of this result with your next message"
             };
-            controls = controls.child(
-                ui::control("chat-columns", Tone::Quiet, Control::Compact)
-                    .debug_selector(|| "chat-columns".into())
-                    .accessibility_label(format!("{label}. {tip}"))
-                    .tooltip(tip)
-                    .when_else(
-                        separate,
-                        |b| b.px(px(layout::SPACE_XS)).min_w_0().flex_shrink(1.),
-                        |b| b.p_0().w(px(Control::Compact.height())).flex_shrink_0(),
-                    )
-                    .when(attached, |b| b.bg(t.element_active))
-                    .child(ui::row_icon(t, icon::TABLE))
-                    .when(separate, |b| {
-                        b.child(ui::button_label(label, Tone::Quiet, Control::Compact, t))
-                    })
-                    .when(attached, |b| b.child(ui::row_icon(t, icon::CLOSE)))
-                    .on_click(cx.listener(|w, _, window, cx| {
-                        w.toggle_chat_columns(window, cx);
-                    })),
-            );
+            let columns = ui::control("chat-columns", Tone::Quiet, Control::Compact)
+                .debug_selector(|| "chat-columns".into())
+                .accessibility_label(format!("{label}. {tip}"))
+                .tooltip(tip)
+                .when_else(
+                    separate,
+                    |b| b.px(px(layout::SPACE_XS)).min_w_0().max_w_full(),
+                    |b| b.p_0().w(px(Control::Compact.height())).flex_shrink_0(),
+                )
+                .when(attached, |b| b.bg(t.element_active))
+                .child(ui::row_icon(t, icon::TABLE))
+                .when(separate, |b| {
+                    b.child(ui::button_label(label, Tone::Quiet, Control::Compact, t))
+                })
+                .when(attached, |b| b.child(ui::row_icon(t, icon::CLOSE)))
+                .on_click(cx.listener(|w, _, window, cx| {
+                    w.toggle_chat_columns(window, cx);
+                }));
+            if separate {
+                pickers = pickers.child(columns);
+            } else {
+                actions = actions.child(columns);
+            }
         }
-        let controls = controls.when_else(
+        let actions = actions.when_else(
             self.busy,
             |row| {
                 row.child(
@@ -588,6 +597,7 @@ impl Chat {
             },
             |row| row.child(send),
         );
+        let controls = row().items_end().child(pickers).child(actions);
         let warning = if !access {
             Some(self.access_hint())
         } else if stale {
@@ -611,7 +621,11 @@ impl Chat {
                 t.border
             })
             .rounded(px(layout::RADIUS_LARGE))
-            .map(|card| ui::raised_card(card, t))
+            .when_else(
+                t.is_glass,
+                |card| card.bg(t.data_glass()),
+                |card| ui::raised_card(card, t),
+            )
             .child(
                 div()
                     .debug_selector(|| "agent-chat-input".into())
@@ -625,7 +639,9 @@ impl Chat {
             .when(separate, |card| {
                 card.child(
                     row()
-                        .child(div().flex_1().min_w_0().child(database()))
+                        .flex_wrap()
+                        .justify_between()
+                        .child(database())
                         .when(approval, |row| row.child(self.approval_picker(t, cx))),
                 )
             });

@@ -481,9 +481,11 @@ moves it.
 
 The agent panel and saved chart snapshots share the workspace's right split.
 Keep its `ResizableState` on the workspace so a drag survives closing either
-panel. The agent panel inherits the window frost like the sidebar. Paint the
-composer and code samples with the data tint only, since another background
-on the whole panel would obscure the user's opacity setting.
+panel. The agent panel inherits the window frost like the sidebar. Keep
+the data tint on code samples and on the composer in glass themes to
+preserve the user's opacity setting. On opaque themes, use a raised card
+for the composer. Let the picker labels wrap onto another row before
+they crowd the send or stop button.
 
 The panel uses GPUI Base’s Markdown view for replies. Its code block
 renderer shares the editor grammars and shows invisible characters.

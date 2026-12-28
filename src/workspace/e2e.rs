@@ -58013,30 +58013,6 @@ fn chat_recovers_only_an_explicit_draft_after_a_hidden_request_disconnects(
                 .unwrap()
                 .listen(Connection { prompts, events }, cx)
         });
-        // With a result ready to attach, the four controls no longer
-        // fit side by side on a narrow panel. Keep both picker labels.
-        for size in [17., 13.] {
-            workspace.update(cx, |w, cx| {
-                w.set_font_size(super::FontSlot::Chrome, size, cx)
-            });
-            resize_to(&workspace, cx, 1180., false);
-            let ids = ["chat-model", "chat-mcp", "chat-columns", "send-chat"];
-            let widths = ids.map(|id| cx.debug_bounds(id).unwrap().size.width);
-            resize_to(&workspace, cx, 560., true);
-            let card = cx.debug_bounds("chat-composer").unwrap();
-            let input = cx.debug_bounds("agent-chat-input").unwrap();
-            let controls = ids.map(|id| cx.debug_bounds(id).unwrap());
-            for (i, b) in controls.iter().enumerate() {
-                assert_eq!(b.intersect(&card), *b, "{} clipped in {card:?}", ids[i]);
-                assert!(
-                    b.top() >= input.bottom() && b.size.width >= widths[i] - gpui::px(1.),
-                    "{} squeezed: {b:?} vs {widths:?}",
-                    ids[i]
-                );
-                assert!(!controls[..i].iter().any(|other| b.intersects(other)));
-            }
-        }
-        resize_to(&workspace, cx, 1180., false);
         click_selector(cx, "chat-columns");
         let assert_visible = |cx: &mut VisualTestContext, selector: &'static str| {
             let panel = cx.debug_bounds("agent-panel").unwrap();
@@ -58166,10 +58142,43 @@ fn chat_attachments_stay_on_the_chosen_result_and_stop_cancels_permission(cx: &m
                 .listen(Connection { prompts, events }, cx);
         });
         cx.simulate_input("Chart this result");
+        // Check the compact attach icon, column count and stale attachment
+        // label at the minimum panel width, including enlarged UI text.
+        let check_toolbar = |cx: &mut VisualTestContext| {
+            for size in [17., 13.] {
+                workspace.update(cx, |w, cx| {
+                    w.set_font_size(super::FontSlot::Chrome, size, cx)
+                });
+                resize_to(&workspace, cx, 1500., false);
+                let ids = ["chat-model", "chat-mcp", "chat-columns", "send-chat"];
+                let widths = ids.map(|id| cx.debug_bounds(id).unwrap().size.width);
+                resize_to(&workspace, cx, 560., true);
+                let card = cx.debug_bounds("chat-composer").unwrap();
+                let input = cx.debug_bounds("agent-chat-input").unwrap();
+                let controls = ids.map(|id| cx.debug_bounds(id).unwrap());
+                for (i, b) in controls.iter().enumerate() {
+                    assert_eq!(b.intersect(&card), *b, "{} clipped in {card:?}", ids[i]);
+                    assert!(
+                        b.top() >= input.bottom() && b.size.width >= widths[i] - gpui::px(1.),
+                        "{} squeezed at {size}: {controls:?} vs {widths:?}",
+                        ids[i]
+                    );
+                    assert!(
+                        !controls[..i].iter().any(|other| b.intersects(other)),
+                        "{} overlaps another control at {size}: {controls:?}",
+                        ids[i]
+                    );
+                }
+            }
+            resize_to(&workspace, cx, 1500., false);
+        };
+        check_toolbar(cx);
         click_selector(cx, "chat-columns");
+        check_toolbar(cx);
         workspace.update_in(cx, |w, window, cx| w.open_query_tab(None, window, cx));
         settle(cx);
         run_in_front(&workspace, cx, "select 10 as salary");
+        check_toolbar(cx);
         // Enter tests the send path even with the stale attachment's button disabled.
         click_selector(cx, "agent-chat-input");
         press(cx, "enter");
