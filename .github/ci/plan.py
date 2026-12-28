@@ -37,6 +37,10 @@ PRESENTATION = {
 # as the only values sent to cargo, regardless of the paths in a PR.
 DRIVERS = {"clickhouse", "databricks", "mongodb", "oracle", "redis", "snowflake", "turso"}
 MODULES = {"mongo" if driver == "mongodb" else driver: driver for driver in DRIVERS}
+BUILD_INPUTS = {
+    "Cargo.toml", "Cargo.lock", "build.rs", "rust-toolchain.toml",
+    ".github/workflows/ci.yml", ".github/workflows/drivers.yml",
+}
 
 
 class Plan(NamedTuple):
@@ -70,10 +74,8 @@ def workers(path):
         "src/db/mysql_roles.rs", "src/db/remote/release.rs", "src/db/xlsx.rs",
     }:
         return set()
-    if path.startswith(("src/db/", "src/sql/", ".cargo/", ".github/ci/")) or path in {
+    if path.startswith(("src/db/", "src/sql/", ".cargo/", ".github/ci/")) or path in BUILD_INPUTS or path in {
         "src/sql.rs", "src/tls.rs", "src/main.rs", "src/drivers.rs",
-        "Cargo.toml", "Cargo.lock", "build.rs", "rust-toolchain.toml",
-        ".github/workflows/ci.yml", ".github/workflows/drivers.yml",
         "dev/test-native-drivers.py", "dev/check-driver-parity.py", "dev/driver-benchmark.py",
     }:
         return DRIVERS
@@ -232,10 +234,9 @@ def plan(event, base, force=False, draft=False):
             drivers.update(affected)
             # Only the packaged host launches downloadable drivers. Exercise
             # its OS-specific paths without a second build for every UI edit.
-            if path.startswith(("src/db/remote/", ".github/ci/", ".cargo/")) or path in {
+            if path in BUILD_INPUTS or path.startswith(("src/db/remote/", ".github/ci/", ".cargo/")) or path in {
                 "src/db/remote.rs", "src/drivers.rs", "src/store/driver_migrations.rs",
-                "src/workspace/driver_manager.rs", "Cargo.toml", "build.rs",
-                ".github/workflows/ci.yml", ".github/workflows/drivers.yml",
+                "src/workspace/driver_manager.rs",
             }:
                 native_host = True
             if path.startswith(("src/db/conformance/", "src/palette/")) or path in {

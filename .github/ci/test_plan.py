@@ -131,7 +131,8 @@ class Selection(unittest.TestCase):
     def test_native_packaged_host_is_targeted(self):
         for path in ("src/workspace/driver_manager.rs", "src/store/driver_migrations.rs",
                      "src/drivers.rs", "src/db/remote/host.rs", "src/db/remote.rs",
-                     ".github/workflows/ci.yml", "Cargo.toml"):
+                     ".github/workflows/ci.yml", "Cargo.toml", "Cargo.lock",
+                     "rust-toolchain.toml", "build.rs"):
             selected = self.selection(path)
             self.assertTrue(selected.native_host and selected.packaged, path)
             self.assertTrue(DESKTOP <= selected.suites, path)
@@ -168,7 +169,8 @@ class Selection(unittest.TestCase):
         parity = self.selection("src/db/conformance/oracle.rs")
         self.assertFalse(parity.workers)
         self.assertTrue(parity.packaged)
-        for path in ("src/db/remote.rs", "src/db/remote/worker.rs", "Cargo.toml",
+        for path in ("src/db/remote.rs", "src/db/remote/worker.rs", "Cargo.toml", "Cargo.lock",
+                     "rust-toolchain.toml",
                      ".github/workflows/drivers.yml", "build.rs", "src/sql.rs"):
             self.assertEqual(self.selection(path).workers, DRIVERS)
         self.assertEqual(self.selection("src/db/turso.rs", event="push").workers, {"turso"})
