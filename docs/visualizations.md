@@ -249,7 +249,7 @@ use the same compensated addition as dashboard totals.
 | `group_by(rows(0), "sensor", "temperature_c", "avg")` | Two columns named `key` and `value`, in first-seen order. Accepts `sum`, `avg`, `count`, `min` or `max`. SQL NULL keys form their own group. Omit the measure to count all rows in each group. |
 | `running_total(s)` | First column and cumulative sum of the second. |
 | `moving_average(s, n)` | Average over the last n positions, skipping missing numbers. |
-| `period_change(s)` | Fractional change from the previous value. Missing or zero baselines give a null. |
+| `period_change(s)` | Fractional change, `(current - previous) / abs(previous)`. A rise from −10 to −5 gives +0.5. Missing or zero baselines give a null. |
 | `top_n(s, n)` | Largest n values in descending order, then an Other row summing the remainder. If an input already uses that name, the remainder uses the first available label starting at Other (2). |
 
 ### Draw a card

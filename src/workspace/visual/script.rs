@@ -120,7 +120,10 @@ local function transform(input, op, window)
     for i = 1, #values do
         local n, result = num(values[i][2]), nil
         if op == "change" then
-            if n and previous and previous ~= 0 then result = (n - previous) / previous end
+            if n and previous and previous ~= 0 then
+                local base = previous < 0 and -previous or previous
+                result = (n - previous) / base
+            end
             previous = n
         elseif op == "avg" then
             if i > window then
@@ -820,6 +823,20 @@ mod tests {
         for table in &output.computed {
             assert_eq!(table.rows.last().unwrap().get(1), Some("1"));
         }
+    }
+
+    #[test]
+    fn change_uses_the_magnitude_of_the_previous_value() {
+        let output = run(
+            r#"local s = series({"k","v"},{{1,-10},{2,-5},{3,-10},{4,0},{5,5}})
+            return {title="Change", cards={data_table{title="Delta", data=period_change(s)}}}"#,
+            &[sales()],
+        )
+        .unwrap();
+        assert_eq!(
+            values(&output.computed[0], 1),
+            [None, Some("0.5"), Some("-1"), Some("1"), None]
+        );
     }
 
     #[test]
