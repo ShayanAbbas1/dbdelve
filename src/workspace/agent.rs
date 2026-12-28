@@ -1946,6 +1946,16 @@ impl Workspace {
             .iter()
             .map(|stored| (stored.id.clone(), profiles::stored_mode(stored)))
             .collect();
+        let mut by_id = HashMap::with_capacity(saved.profiles.len());
+        for entry in &saved.profiles {
+            by_id
+                .entry(entry.id.as_str())
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(entry));
+        }
+        for unavailable in &saved.unavailable {
+            by_id.remove(unavailable.id.as_str());
+        }
         let mut hidden = Vec::new();
         for profile in &mut self.profiles {
             if self.agent.visibility_choices.contains(&profile.id) {
@@ -1957,14 +1967,7 @@ impl Workspace {
             // one's list, but nothing granted it any more. A grant is for the
             // target it was given on, so one saved for a target this window's
             // copy does not reach is not taken on either.
-            let mut same = saved
-                .profiles
-                .iter()
-                .filter(|stored| stored.id == profile.id);
-            let sole = match (same.next(), same.next()) {
-                (Some(stored), None) => Some(stored),
-                _ => None,
-            };
+            let sole = by_id.get(profile.id.as_str()).copied().flatten();
             let visible = sole.is_some_and(|stored| {
                 (if profile.config.session_only_visibility() {
                     profile.agent_accessible()
@@ -2006,6 +2009,16 @@ impl Workspace {
             return false;
         }
         self.adopt_saved_visibility(cx)
+    }
+
+    // Write refusals also apply to profiles configured for writes. Keep the
+    // configured mode for the SQL gate's stricter checks on unlisted calls.
+    pub(super) fn agent_access_label(&self, profile: &Profile) -> &'static str {
+        if profile.config.agent_write_refusal().is_some() {
+            Mode::ReadOnly.label()
+        } else {
+            self.agent_mode(profile).label()
+        }
     }
 
     /// File grants are always read-only. Otherwise take the lower of the

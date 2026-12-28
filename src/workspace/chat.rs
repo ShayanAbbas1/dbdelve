@@ -97,24 +97,43 @@ fn attached_columns(columns: &[db::Column]) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
+const CHART: &str = "```dbdelve-chart";
+const DASHBOARD: &str = "```dbdelve-dashboard";
+
+// A literal triple backtick in a title or a Luau string is not a closing fence.
+fn split_proposal(block: &str) -> Option<(&str, &str)> {
+    if !block.starts_with(['\r', '\n']) {
+        return None;
+    }
+    let mut offset = 0;
+    for line in block.split_inclusive('\n') {
+        if line.trim() == "```" {
+            return Some((
+                block[..offset].trim(),
+                &block[offset + line.trim_end().len()..],
+            ));
+        }
+        offset += line.len();
+    }
+    None
+}
+
 fn chart_spec(text: &str, columns: &[db::Column]) -> Option<Spec> {
-    let json = text.rsplit_once("```dbdelve-chart")?.1.split_once("```")?.0;
-    let mut object = visual::chart_fields(json.trim()).ok()?;
+    let (json, _) = split_proposal(text.rsplit_once(CHART)?.1)?;
+    let mut object = visual::chart_fields(json).ok()?;
     visual::resolve_columns(&mut object, &["x", "y"], columns).ok()?;
     let spec: Spec = serde_json::from_value(object).ok()?;
     spec.valid(columns.len()).then_some(spec)
 }
 
-const DASHBOARD: &str = "```dbdelve-dashboard";
-
-fn dashboard_prose(text: &str) -> String {
+fn proposal_prose(text: &str, marker: &str) -> String {
     let mut prose = String::new();
     let mut tail = text;
-    while let Some((before, block)) = tail.split_once(DASHBOARD) {
-        prose.push_str(before);
-        let Some((_, after)) = block.split_once("```") else {
+    while let Some((before, block)) = tail.split_once(marker) {
+        let Some((_, after)) = split_proposal(block) else {
             break;
         };
+        prose.push_str(before);
         tail = after;
     }
     prose.push_str(tail);
@@ -123,11 +142,10 @@ fn dashboard_prose(text: &str) -> String {
 
 fn dashboard_block(text: &str) -> Option<&str> {
     let (prefix, fenced) = text.rsplit_once(DASHBOARD)?;
-    if prefix.contains("```dbdelve-chart") || !fenced.starts_with(['\r', '\n']) {
+    if prefix.contains(CHART) {
         return None;
     }
-    let (source, _) = fenced.split_once("```")?;
-    Some(source.trim())
+    Some(split_proposal(fenced)?.0)
 }
 
 // Fenced Luau stays inert until the user opens the proposal.
@@ -890,14 +908,12 @@ Use bar, line, area or scatter. Use distinct exact names or zero-based indexes f
                                 "\nCannot open this dashboard. Check the proposal and active result.",
                             );
                         }
-                    } else if turn.source.is_some() && turn.text.contains("```dbdelve-chart") {
+                    } else if turn.source.is_some() && turn.text.contains(CHART) {
                         if let Some(grid) =
                             grid.filter(|g| Some(g.fetched_revision()) == turn.source)
                             && let Some(spec) = chart_spec(&turn.text, grid.columns())
                         {
                             turn.chart = Some((spec, Snapshot::project(grid.result(), spec)));
-                            turn.text
-                                .truncate(turn.text.rfind("```dbdelve-chart").unwrap());
                         } else {
                             turn.text.push_str(
                                 "\nCannot plot this chart. Check the columns and active result.",
@@ -973,7 +989,11 @@ Use bar, line, area or scatter. Use distinct exact names or zero-based indexes f
             );
         }
         let grid = self.shared_grid(cx);
-        let profiles = self.chat_profiles();
+        let profiles = if chat.connections.is_empty() {
+            Vec::new()
+        } else {
+            self.chat_profiles()
+        };
         let selected = profiles
             .iter()
             .filter(|(p, reason)| reason.is_none() && chat.connections.contains(&p.id))
@@ -1630,10 +1650,13 @@ impl Turn {
         t: Theme,
         cx: &Context<Workspace>,
     ) -> gpui::Div {
-        let prose = self
-            .dashboard
-            .is_some()
-            .then(|| dashboard_prose(&self.text));
+        let prose = if self.dashboard.is_some() {
+            Some(proposal_prose(&self.text, DASHBOARD))
+        } else {
+            self.chart
+                .as_ref()
+                .map(|_| proposal_prose(&self.text, CHART))
+        };
         let answer = prose.as_deref().unwrap_or(&self.text);
         let mut entry = div()
             .min_w_0()
@@ -2111,7 +2134,7 @@ mod tests {
         let earlier = answer.replace(id, &"a".repeat(32));
         let multiple = format!("{earlier}\n{answer}\nDone.");
         assert_eq!(query_layout(&multiple), Some((vec![id], json)));
-        let prose = dashboard_prose(&multiple);
+        let prose = proposal_prose(&multiple, DASHBOARD);
         assert!(prose.ends_with("Done.") && !prose.contains(id));
         assert_eq!(prose.matches("A dashboard").count(), 2);
         assert!(query_layout(&format!("{earlier}\n{DASHBOARD}\nbad")).is_none());
@@ -2303,6 +2326,22 @@ mod tests {
         assert_eq!(
             dashboard_proposal(&text.replace(json, program), &columns(1)),
             Some(program)
+        );
+    }
+
+    #[test]
+    fn proposals_keep_trailing_examples_and_literal_backticks() {
+        let layout = r#"{"title":"```","cards":[{"kind":"table","title":"Rows"}]}"#;
+        let reply = format!("Here\n{DASHBOARD}\r\n{layout}\r\n```\r\nCheck totals.");
+        assert_eq!(dashboard_block(&reply), Some(layout));
+        assert_eq!(proposal_prose(&reply, DASHBOARD), "Here\n\r\nCheck totals.");
+        let open = format!("Draft\n{DASHBOARD}\n{layout}");
+        assert_eq!(proposal_prose(&open, DASHBOARD), open);
+        assert!(dashboard_block(&open).is_none());
+        let chart = format!("{CHART}\n{{}}\n```\nWarning\n```sql\nSELECT 42;\n```");
+        assert_eq!(
+            proposal_prose(&chart, CHART),
+            "Warning\n```sql\nSELECT 42;\n```"
         );
     }
 

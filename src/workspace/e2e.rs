@@ -58100,10 +58100,12 @@ fn chat_attachments_stay_on_the_chosen_result_and_stop_cancels_permission(cx: &m
         assert!(prompt.contains("orders"));
         assert!(!prompt.contains("private row"));
         assert!(!prompt.contains("salary"));
-        let chart = "Here\n```dbdelve-chart\n{\"kind\":\"bar\",\"x\":0,\"y\":1}\n```";
+        let chart = "Here\n```dbdelve-chart\n{\"kind\":\"bar\",\"x\":0,\"y\":1}\n```\nCheck the source.\n```sql\nSELECT 42;\n```";
         adapter.try_send(Event::Text(chart.into())).unwrap();
         adapter.try_send(Event::Done(true)).unwrap();
         settle(cx);
+        click_selector(cx, "copy-response-0");
+        assert_eq!(clipboard_text(cx), chart);
         click_selector(cx, "edit-chat-chart");
         assert!(cx.debug_bounds("pin-chart").is_some());
 
@@ -59899,6 +59901,7 @@ fn dashboard_mcp_reply(
 #[cfg(unix)]
 #[gpui::test]
 fn dashboard_preview_keeps_the_full_local_page_and_sends_only_five_rows(cx: &mut TestAppContext) {
+    use crate::agent::shim::testing::standalone_session;
     use serde_json::json;
     store::tests::with_home(|| {
         let (workspace, cx) = launch_connections(

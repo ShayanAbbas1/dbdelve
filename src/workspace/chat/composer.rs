@@ -74,7 +74,6 @@ impl Chat {
         let locked = self.locked();
         let installed = self.installed();
         let enabled = !selected.is_empty();
-        let active = workspace.profile().map(|p| &p.id);
         let name = |p: &Profile| one_line(&ui::visible(&p.name).display);
         let chosen = profiles
             .iter()
@@ -101,27 +100,6 @@ impl Chat {
             "Choose which databases this chat can access.".into()
         };
         let server = workspace.chat_tools_available();
-        let rows = profiles
-            .iter()
-            .filter(|(p, _)| !locked || selected.contains(&p.id))
-            .map(|(p, reason)| {
-                let current = if Some(&p.id) == active {
-                    " · Current tab"
-                } else {
-                    ""
-                };
-                (
-                    p.id.clone(),
-                    name(p),
-                    format!(
-                        "{} · {}{current}",
-                        p.config.engine().label(),
-                        workspace.agent_mode(p).label()
-                    ),
-                    *reason,
-                )
-            })
-            .collect::<Vec<_>>();
         let selected = selected.clone();
         let owner = cx.weak_entity();
         let adapter = self.adapter;
@@ -165,17 +143,16 @@ impl Chat {
                     .child(ui::row_icon(t, icon::CHEVRON_DOWN)),
             )
             .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, cx| {
-                let mut rows = rows.clone();
-                if let Some(workspace) = owner.upgrade() {
-                    let workspace = workspace.read(cx);
-                    for (id, _, _, reason) in &mut rows {
-                        *reason = reason.or_else(|| {
-                            workspace
-                                .sole_profile(id)
-                                .and_then(Profile::checked_agent_refusal)
-                        });
-                    }
-                }
+                let Some(entity) = owner.upgrade() else {
+                    return menu;
+                };
+                let workspace = entity.read(cx);
+                let active = workspace.profile().map(|p| &p.id);
+                let rows = workspace
+                    .chat_profiles()
+                    .into_iter()
+                    .filter(|(p, _)| !locked || selected.contains(&p.id))
+                    .collect::<Vec<_>>();
                 let option =
                     |selector: String, title: String, detail: String, ids: HashSet<String>| {
                         let owner = owner.clone();
@@ -222,25 +199,30 @@ impl Chat {
                         menu = menu.separator();
                     }
                     let mut available = HashSet::new();
-                    for (index, (id, title, detail, reason)) in rows.iter().enumerate() {
-                        if let Some(reason) = reason {
-                            menu = menu.item(
-                                choice(
-                                    format!("chat-connection-{index}"),
-                                    title.clone(),
-                                    (*reason).into(),
-                                    false,
-                                )
-                                .disabled(true),
-                            );
+                    for (index, (profile, reason)) in rows.iter().enumerate() {
+                        let selector = format!("chat-connection-{index}");
+                        let title = name(profile);
+                        if let Some(reason) = reason.or_else(|| profile.checked_agent_refusal()) {
+                            menu = menu
+                                .item(choice(selector, title, reason.into(), false).disabled(true));
                             continue;
                         }
-                        available.insert(id.clone());
+                        let current = if Some(&profile.id) == active {
+                            " · Current tab"
+                        } else {
+                            ""
+                        };
+                        let detail = format!(
+                            "{} · {}{current}",
+                            profile.config.engine().label(),
+                            workspace.agent_access_label(profile)
+                        );
+                        available.insert(profile.id.clone());
                         menu = menu.item(option(
-                            format!("chat-connection-{index}"),
-                            title.clone(),
-                            detail.clone(),
-                            HashSet::from([id.clone()]),
+                            selector,
+                            title,
+                            detail,
+                            HashSet::from([profile.id.clone()]),
                         ));
                     }
                     if !locked && available.len() > 1 {

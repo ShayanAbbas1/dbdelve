@@ -539,7 +539,7 @@ impl Workspace {
                 ConnectionSummary {
                     name: profile.name.clone(),
                     engine: profile.config.engine().as_str(),
-                    mode: self.agent_mode(profile).label(),
+                    mode: self.agent_access_label(profile),
                     state: if reason.is_some() {
                         "unavailable"
                     } else {
