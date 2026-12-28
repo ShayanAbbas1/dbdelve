@@ -1,6 +1,6 @@
 //! `dbdelve mcp`: the process Claude Code starts, speaking MCP on its stdio.
 //!
-//! This is the only file that names rmcp or tokio's sockets. It answers
+//! This is the only file that names rmcp. It answers
 //! `initialize` and `server/discover` itself, answers `tools/list` from the
 //! static table in [`super::tools`] without connecting anywhere, and carries
 //! each `tools/call` to the app over one connection of its own. The shim never
@@ -11,14 +11,12 @@
 //! Nothing here is remembered between calls about the app: whether it is
 //! running is decided at each call, by whether its socket takes a connection.
 
-#[cfg(unix)]
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
 
-#[cfg(unix)]
 use rmcp::{
     ErrorData, RoleServer, ServerHandler, ServiceExt,
     model::{
@@ -31,47 +29,59 @@ use rmcp::{
 };
 // The library's `Tool` is spelled the same as the agent's, which is the one
 // this file means by `Tool`.
-#[cfg(unix)]
 use rmcp::model::Tool as McpTool;
-#[cfg(unix)]
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::UnixStream,
     sync::Mutex,
     time::{Instant, MissedTickBehavior, interval, interval_at},
 };
 
+#[cfg(windows)]
+use super::ipc::connect_own;
 #[cfg(unix)]
+use tokio::io::AsyncReadExt;
+#[cfg(any(test, unix))]
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+#[cfg(unix)]
+use tokio::net::UnixStream;
+
 use super::{CallArgs, Reply, Status, tools::Tool, wire};
 
 /// What the client puts in front of the model once, before any tool: how the
 /// tools fit together and what every answer's first line means. What one tool
 /// does is its description's; this is what no single description can say.
-#[cfg(unix)]
 const INSTRUCTIONS: &str = include_str!("instructions.md");
 
 /// What an agent is told when it cannot reach the app. The shim cannot tell an
 /// app that is closed from one with its agent access off, so it says both, and
 /// what the user does about either.
-#[cfg(unix)]
 const NOT_RUNNING: &str = "DBDelve is not running, or its agent access is off. Ask the user \
      to open DBDelve and turn on its MCP server in Settings, AI Features.";
 
 // ponytail: Claude Code gives up on a call that stays silent for 30 seconds,
 // and a person answering an approval takes longer, so a waiting call says it is
 // still alive every 10: margin for a late tick, no setting.
-#[cfg(unix)]
 const PROGRESS_EVERY: Duration = Duration::from_secs(10);
 
 // ponytail: while DBDelve is closed or its agent access is off, an idle shim
 // makes one local connect every 2 seconds, so the window's mark lights within
 // that of access being turned on. The upgrade path is a watch on the socket's
 // directory instead of a poll.
-#[cfg(unix)]
 const PRESENCE_RETRY: Duration = Duration::from_secs(2);
 
+// A replacement listener can be ready before the old presence reader
+// wakes up. The Windows pipe name identifies that particular listener.
+struct Presence {
+    endpoint: PathBuf,
+    reader: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Presence {
+    fn drop(&mut self) {
+        self.reader.abort();
+    }
+}
+
 /// What the shim serves.
-#[cfg(unix)]
 pub(crate) struct Shim {
     /// Where the app's socket is, or why that could not be worked out. Taken
     /// as it comes: a path that cannot be derived is the answer to every call,
@@ -85,10 +95,9 @@ pub(crate) struct Shim {
     /// Whether this shim's one presence connection is open. A lock rather than
     /// a flag because the check, the connect and marking it open are one step:
     /// the idle retry and a call must not each open one.
-    presence: Arc<Mutex<bool>>,
+    presence: Arc<Mutex<Option<Presence>>>,
 }
 
-#[cfg(unix)]
 impl Shim {
     pub(crate) fn new(socket: Result<PathBuf, String>) -> Self {
         let profiles = crate::store::dbdelve_directory()
@@ -99,7 +108,7 @@ impl Shim {
             profiles,
             progress_every: PROGRESS_EVERY,
             presence_retry: PRESENCE_RETRY,
-            presence: Arc::new(Mutex::new(false)),
+            presence: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -125,12 +134,23 @@ impl Shim {
     /// app that an agent is attached, though it may ask nothing. A failed
     /// connect is silent and leaves it down; a call reports what it finds for
     /// itself.
-    async fn ensure_presence(path: &Path, presence: &Arc<Mutex<bool>>) {
+    async fn ensure_presence(path: &Path, presence: &Mutex<Option<Presence>>) {
         let mut open = presence.lock().await;
-        if *open {
+        #[cfg(windows)]
+        let Ok(endpoint) = super::ipc::endpoint(path) else {
+            *open = None;
+            return;
+        };
+        #[cfg(unix)]
+        let endpoint = path.to_owned();
+        if open
+            .as_ref()
+            .is_some_and(|current| current.endpoint == endpoint && !current.reader.is_finished())
+        {
             return;
         }
-        let Ok(mut stream) = connect_own(path).await else {
+        *open = None;
+        let Ok(mut stream) = connect_own(&endpoint).await else {
             return;
         };
         let hello = wire::encode(&wire::Hello::Presence {
@@ -139,19 +159,11 @@ impl Shim {
         if stream.write_all(hello.as_bytes()).await.is_err() {
             return;
         }
-        *open = true;
-        let presence = presence.clone();
-        tokio::spawn(async move {
-            // The app writes nothing on a presence, so any end of the read,
-            // an end of stream or an error, is the app having let it go.
-            let mut unread = [0u8; 64];
-            while let Ok(read) = stream.read(&mut unread).await {
-                if read == 0 {
-                    break;
-                }
-            }
-            *presence.lock().await = false;
+        let reader = tokio::spawn(async move {
+            // A presence has no reply. This read ends when the app closes it.
+            let _ = read_reply(&mut stream).await;
         });
+        *open = Some(Presence { endpoint, reader });
     }
 
     /// Keep the presence connection open for as long as this runtime lives:
@@ -188,12 +200,29 @@ impl Shim {
             Ok(path) => path,
             Err(text) => return Ok((Status::AppNotRunning, text.clone())),
         };
-        let mut stream = match connect_own(path).await {
-            Ok(stream) => stream,
+        #[cfg(windows)]
+        let path = match super::ipc::endpoint(path) {
+            Ok(endpoint) => endpoint,
             Err(error) => return Ok((Status::AppNotRunning, failed_connect_text(&error))),
         };
-        if stream.write_all(hello.as_bytes()).await.is_err() {
-            return Ok(closed_without_answering());
+        // A busy Windows pipe can take several retries. Honour cancellation
+        // before the first byte of a call can reach an automatic approval.
+        let mut stream = tokio::select! {
+            biased;
+            _ = context.ct.cancelled() => return Err(ErrorData::internal_error("cancelled", None)),
+            connected = connect_own(path.as_path()) => match connected {
+                Ok(stream) => stream,
+                Err(error) => return Ok((Status::AppNotRunning, failed_connect_text(&error))),
+            },
+        };
+        tokio::select! {
+            biased;
+            _ = context.ct.cancelled() => return Err(ErrorData::internal_error("cancelled", None)),
+            written = stream.write_all(hello.as_bytes()) => {
+                if written.is_err() {
+                    return Ok(closed_without_answering());
+                }
+            }
         }
         // The token is on the context: the request's own `_meta` has already
         // been moved there by the time the handler runs.
@@ -235,7 +264,6 @@ impl Shim {
     }
 }
 
-#[cfg(unix)]
 impl ServerHandler for Shim {
     fn get_info(&self) -> ServerConfig {
         let capabilities = ServerCapabilities::builder().enable_tools().build();
@@ -319,7 +347,11 @@ impl ServerHandler for Shim {
             hellos.push((table, hello));
         }
         if let Ok(path) = &self.socket {
-            Self::ensure_presence(path, &self.presence).await;
+            tokio::select! {
+                biased;
+                _ = context.ct.cancelled() => return Err(ErrorData::internal_error("cancelled", None)),
+                _ = Self::ensure_presence(path, &self.presence) => {}
+            }
         }
         // One table is one call to the app; several are one each, in order,
         // so each is gated, audited and answered as if asked alone.
@@ -343,7 +375,6 @@ impl ServerHandler for Shim {
 /// with its table. An unknown tool or an argument the tool does not take is a
 /// protocol error answered here, not a tool result, and it never reaches the
 /// app.
-#[cfg(unix)]
 #[allow(clippy::type_complexity, reason = "one tuple, read once by call_tool")]
 fn resolve(
     request: &CallToolRequestParams,
@@ -384,7 +415,6 @@ fn resolve(
 /// own status where it did not run. The result's status is `executed` when
 /// any table was described, and the first table's otherwise, so one name
 /// spelled wrong does not hide the rest.
-#[cfg(unix)]
 fn described_together(answers: &[(String, (Status, String))]) -> CallToolResult {
     let status = if answers
         .iter()
@@ -413,7 +443,6 @@ fn described_together(answers: &[(String, (Status, String))]) -> CallToolResult 
 
 /// A tool's result: its status first, then one sentence or the app's own text.
 /// Only `executed` is not an error.
-#[cfg(unix)]
 fn answer(status: Status, text: &str) -> CallToolResult {
     let content = vec![ContentBlock::text(format!(
         "status: {}\n{text}",
@@ -453,7 +482,6 @@ fn served_by(stream: &UnixStream, expected: u32) -> bool {
 /// The call reached DBDelve and no answer came back: the app quit, or crashed,
 /// with it in hand. A write may have run, so the agent is told to look before
 /// it sends one again rather than that the app is not running.
-#[cfg(unix)]
 fn closed_without_answering() -> (Status, String) {
     (Status::NoAnswer, NO_ANSWER.to_string())
 }
@@ -463,7 +491,6 @@ const NO_ANSWER: &str = "DBDelve closed the connection after the call was sent a
 
 /// What a failed connect is reported as: the app's absence in the two ways a
 /// socket path can say it, and for any other failure only what was observed.
-#[cfg(unix)]
 fn failed_connect_text(error: &std::io::Error) -> String {
     match error.kind() {
         std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused => {
@@ -491,9 +518,13 @@ async fn read_reply(stream: &mut UnixStream) -> Option<Reply> {
     serde_json::from_slice(&line).ok()
 }
 
+#[cfg(windows)]
+async fn read_reply(stream: &mut super::ipc::Client) -> Option<Reply> {
+    serde_json::from_str(&stream.read_frame().await?).ok()
+}
+
 /// Serve MCP on stdio until the client closes it. The exit code is the
 /// process's.
-#[cfg(unix)]
 pub(crate) fn run() -> i32 {
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -525,11 +556,15 @@ pub(crate) fn run() -> i32 {
     })
 }
 
-/// Release Windows builds have no console, so the exit code is the contract.
-#[cfg(not(unix))]
-pub(crate) fn run() -> i32 {
-    eprintln!("{}", crate::agent::UNAVAILABLE);
-    1
+pub(crate) fn appimage_path() -> Option<std::ffi::OsString> {
+    #[cfg(target_os = "linux")]
+    {
+        std::env::var_os("APPIMAGE")
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
 }
 
 /// The line that registers this DBDelve with Claude Code, for the user to paste
@@ -625,6 +660,9 @@ impl AgentClient {
     }
 
     pub(crate) fn note(self) -> &'static str {
+        if cfg!(windows) && self != Self::AntigravityApp {
+            return "Run this command once in PowerShell.";
+        }
         match self {
             Self::ClaudeCode => {
                 "DBDelve cannot register an agent for you. Run this once in your terminal."
@@ -764,13 +802,28 @@ pub(crate) fn registration_snippet(
 /// `text` as one shell word whose every character is literal: a single quote
 /// cannot be written inside single quotes, so it closes them, is escaped, and
 /// opens them again.
+#[cfg(unix)]
 fn single_quoted(text: &str) -> String {
     format!("'{}'", text.replace('\'', r"'\''"))
 }
 
+/// PowerShell also treats typographic apostrophes as quote delimiters.
+#[cfg(windows)]
+fn single_quoted(text: &str) -> String {
+    let mut word = String::from("'");
+    for ch in text.chars() {
+        if matches!(ch, '\'' | '‘'..='‛') {
+            word.push(ch);
+        }
+        word.push(ch);
+    }
+    word.push('\'');
+    word
+}
+
 /// Drivers that run the real [`Shim`] over a duplex, shared with the tests of
 /// the plans that build on this one, so the library stays named here alone.
-#[cfg(all(test, unix))]
+#[cfg(test)]
 pub(crate) mod testing {
     use std::{
         sync::Arc,
@@ -984,17 +1037,17 @@ pub(crate) mod testing {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::{
         os::unix::net::UnixListener,
         sync::{
             Arc,
             atomic::{AtomicBool, Ordering},
-            mpsc,
         },
-        thread,
     };
+    use std::{sync::mpsc, thread};
 
     use serde_json::{Value, json};
 
@@ -1129,6 +1182,7 @@ mod tests {
     /// The app side as raw wire: a plain socket that hands the test each call
     /// frame exactly as the shim wrote it, and answers it. Presence frames are
     /// not calls, so they are read and let go.
+    #[cfg(unix)]
     struct FrameCapture {
         path: PathBuf,
         written: mpsc::Receiver<String>,
@@ -1136,6 +1190,7 @@ mod tests {
         worker: Option<thread::JoinHandle<()>>,
     }
 
+    #[cfg(unix)]
     impl FrameCapture {
         fn bound() -> Self {
             use std::io::{BufRead, BufReader, Write};
@@ -1173,6 +1228,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     impl Drop for FrameCapture {
         fn drop(&mut self) {
             self.stop.store(true, Ordering::Release);
@@ -1307,6 +1363,9 @@ mod tests {
         let stale = short_socket_path();
         std::fs::create_dir_all(stale.parent().expect("the path has a directory"))
             .expect("the directory is made");
+        #[cfg(windows)]
+        std::fs::write(&stale, "0".repeat(32)).expect("the stale name is written");
+        #[cfg(unix)]
         drop(UnixListener::bind(&stale).expect("the socket binds"));
         assert!(stale.exists());
 
@@ -1452,6 +1511,44 @@ mod tests {
                 answered["result"]["content"][0]["text"],
                 "status: executed\ndone"
             );
+        });
+    }
+
+    #[test]
+    fn cancelling_during_presence_setup_never_sends_the_statement() {
+        let app = App::answering(executed("[]"));
+        block_on(async {
+            let shim = Shim::new(Ok(app.path.clone()));
+            let presence = shim.presence.clone();
+            let blocked = presence.lock().await;
+            let mut client = Client::serve(shim);
+            client.initialize().await;
+            let waiting = client
+                .start(
+                    "tools/call",
+                    json!({
+                        "name": "execute_sql",
+                        "arguments": {"connection": "Orders", "sql": "UPDATE t SET a = 1"}
+                    }),
+                )
+                .await;
+            client
+                .send(json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/cancelled",
+                    "params": {"requestId": waiting}
+                }))
+                .await;
+            client.request("ping", json!({})).await;
+            drop(blocked);
+            client.call("list_connections", json!({})).await;
+            let heard = app.collect(PATIENCE, |heard| called(heard) > 0).await;
+            assert!(
+                heard
+                    .iter()
+                    .any(|e| matches!(e, Seen::Call(_, Tool::ListConnections)))
+            );
+            assert_eq!(called(&heard), 1, "{heard:?}");
         });
     }
 
@@ -1645,6 +1742,7 @@ mod tests {
         });
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_call_reaches_the_app_only_as_its_schema_allows_and_carries_its_arguments_nested() {
         // The app side reads the frame as the wire carries it, so the test
@@ -1736,6 +1834,7 @@ mod tests {
         });
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_shim_writes_only_to_a_listener_of_its_own_user() {
         block_on(async {
@@ -1776,12 +1875,19 @@ mod tests {
         );
 
         // `$` stays literal in single quotes, and a quote closes and reopens them.
+        #[cfg(unix)]
         assert_eq!(
             registration_line(Path::new("/tmp/it's $HOME/dbdelve"), None, None),
             Some(
                 r"claude mcp add --scope user dbdelve -- '/tmp/it'\''s $HOME/dbdelve' mcp"
                     .to_string()
             )
+        );
+
+        #[cfg(windows)]
+        assert_eq!(
+            codex_line(Path::new(r"C:\Sam's O’Brien Apps\DBDelve.exe"), None, None).as_deref(),
+            Some(r"codex mcp add dbdelve -- 'C:\Sam''s O’’Brien Apps\DBDelve.exe' mcp")
         );
 
         let appimage = OsStr::new("/home/a/Apps/DBDelve.AppImage");
@@ -1923,7 +2029,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn list_tools_omits_tools_denied_by_saved_policy() {
         let dir = std::env::temp_dir().join(format!("dbdelve-shim-policy-{}", std::process::id()));
@@ -1953,15 +2058,5 @@ mod tests {
             assert_eq!(names.len(), Tool::ALL.len() - 2);
         });
         let _ = std::fs::remove_dir_all(&dir);
-    }
-}
-
-#[cfg(all(test, not(unix)))]
-mod tests {
-    use super::run;
-
-    #[test]
-    fn the_agent_command_exits_non_zero_on_windows() {
-        assert_eq!(run(), 1);
     }
 }

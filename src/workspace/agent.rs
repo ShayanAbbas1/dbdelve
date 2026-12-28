@@ -120,7 +120,6 @@ pub(crate) struct AgentState {
     /// id is the counter of its connection, which starts again each run.
     pub(crate) session: u64,
     /// The file approved statements are recorded in.
-    #[cfg(unix)]
     audit: store::AuditLog,
 }
 
@@ -454,17 +453,10 @@ impl AgentState {
 
     /// Write one line to the audit file. The one door to it, so the writes of
     /// the two phases cannot disagree about the file.
-    #[cfg(unix)]
     pub(super) fn persist(&mut self, line: &AuditLine) -> Result<(), String> {
         let json = serde_json::to_string(line)
             .map_err(|error| format!("Could not encode the audit line: {error}"))?;
         self.audit.append(&json)
-    }
-
-    /// No agent call reaches a window here: the bridge listens only on Unix.
-    #[cfg(not(unix))]
-    pub(super) fn persist(&mut self, _line: &AuditLine) -> Result<(), String> {
-        Ok(())
     }
 }
 
@@ -2033,7 +2025,7 @@ impl Workspace {
     /// The registration command or config snippet for the selected agent client.
     pub(crate) fn agent_registration_command(&self) -> Option<String> {
         let executable = std::env::current_exe().ok()?;
-        let appimage = std::env::var_os("APPIMAGE");
+        let appimage = crate::agent::shim::appimage_path();
         let variant = std::env::var("DBDELVE_VARIANT").ok();
         crate::agent::shim::registration_snippet(
             self.agent_client,
@@ -3287,7 +3279,6 @@ mod tests {
         });
     }
 
-    #[cfg(unix)]
     #[test]
     fn an_outcome_names_the_session_its_call_was_accepted_in() {
         crate::store::tests::with_home(|| {

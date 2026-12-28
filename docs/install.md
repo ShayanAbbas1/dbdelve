@@ -313,10 +313,10 @@ copies them and never writes to DBDelve's data.
 
 ## Connecting an agent
 
-On macOS and Linux, an agent such as Claude Code, Codex or Antigravity reaches a
-running DBDelve through `dbdelve mcp`, a small process the agent starts and
-DBDelve answers over a socket only your user can open. It is registered once,
-with one line:
+On macOS, Linux and Windows, agents such as Claude Code, Codex and Antigravity
+start `dbdelve mcp` to reach the running app. DBDelve answers over a local
+connection restricted to your user account.
+Windows uses a named pipe. macOS and Linux use a Unix socket.
 
 1. In DBDelve, open Settings, **AI Features**, and turn on **AI Features** and
    **MCP server**.
@@ -325,7 +325,9 @@ with one line:
 3. Under **What agents may do**, set each kind of call to **Auto**, **Ask** or
    **Deny**. Ask holds the call until you approve it in DBDelve.
 4. Under **Connect an agent**, pick your agent and copy its line.
-5. Paste the line into a terminal.
+5. Paste the command into PowerShell on Windows or your terminal on macOS
+   or Linux. For Antigravity App, paste the JSON into the MCP configuration
+   file shown in Settings.
 6. In the agent, check that `list_connections` names the connections you
    made visible before asking it to query them.
 
@@ -383,8 +385,6 @@ there.
 
 With agent access off, or DBDelve closed, every tool answers that DBDelve is
 not running or its agent access is off.
-
-The agent integration is not available on Windows.
 
 ## Updating
 

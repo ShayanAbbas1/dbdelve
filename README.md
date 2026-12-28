@@ -173,7 +173,7 @@ InterSystems IRIS, Microsoft Access and more. See
   waits until you approve it in DBDelve, and you choose what agents may do in
   Settings. A `DELETE` or `DROP` is refused; the agent can open it in a query
   tab for you to run. The calls DBDelve takes go in an activity log, and one
-  switch cuts agents off. macOS and Linux; see
+  switch cuts agents off. See
   [Connecting an agent](docs/install.md#connecting-an-agent).
 - **Your SSH, not a reimplementation.** Tunnels run through your own `ssh`, so
   your config, agent and hardware keys just work.

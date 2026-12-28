@@ -4,49 +4,35 @@
 //! cancel frame. The app side is std threads and a channel, and the window
 //! reaches them only through [`Inbound`] arriving on the pump in
 //! `workspace::agent`. [`Status`], [`Reply`] and [`Inbound`] are the
-//! vocabulary both halves speak, and they build on every OS; the socket itself
-//! is Unix only.
+//! vocabulary both halves speak over a Unix socket or a Windows named pipe.
 //!
 //! `wire`, `tools`, `ipc` and the shim never name gpui, `crate::db` or the
 //! keychain: they are the part that can be read, and run, without a window and
 //! without a database.
-#![cfg_attr(
-    not(unix),
-    allow(
-        dead_code,
-        reason = "the bridge only listens on Unix, so on Windows the workspace names these types and nothing builds them"
-    )
-)]
-
 pub(crate) mod policy;
 pub(crate) mod result;
 pub(crate) mod shim;
 pub(crate) mod tools;
 
-#[cfg(unix)]
+#[cfg_attr(windows, path = "windows.rs")]
 mod ipc;
-#[cfg(unix)]
 mod server;
-#[cfg(unix)]
 mod wire;
 
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-#[cfg(unix)]
 pub(crate) use ipc::socket_path;
-#[cfg(all(unix, test))]
+#[cfg(test)]
 pub(crate) use server::listen;
-#[cfg(unix)]
 pub(crate) use server::{Listener, listen_if};
 use tools::Tool;
 
 /// Whether another window of this variant is serving agents at this build's
 /// socket. Asked of a window that is not listening itself, so a live answer
-/// can only be someone else. The probe is an unframed connection, which the
-/// serving window closes without counting (see [`Listener`]).
-#[cfg(unix)]
+/// can only be someone else. Unix probes with an unframed connection.
+/// Windows checks the serving lock.
 pub(crate) fn socket_is_live() -> bool {
     socket_path().is_ok_and(|path| ipc::is_live(&path))
 }
@@ -226,46 +212,7 @@ pub(crate) enum Declined {
     Withdrawn,
 }
 
-/// Said wherever the bridge is asked for on an OS it does not run on.
-#[cfg(not(unix))]
-pub(crate) const UNAVAILABLE: &str = "The agent integration is not available on Windows.";
-
-/// The socket is Unix only, so there is nothing to keep alive here.
-#[cfg(not(unix))]
-pub(crate) enum Listener {}
-
-/// There is no socket path.
-#[cfg(not(unix))]
-pub(crate) fn socket_path() -> Result<std::path::PathBuf, String> {
-    Err(UNAVAILABLE.to_string())
-}
-
-/// There is no socket for another window to be serving.
-#[cfg(not(unix))]
-pub(crate) fn socket_is_live() -> bool {
-    false
-}
-
-/// There is no socket to listen on.
-#[cfg(not(unix))]
-pub(crate) fn listen(
-    _path: &std::path::Path,
-    _inbound: tokio::sync::mpsc::UnboundedSender<Inbound>,
-) -> Result<Listener, Declined> {
-    Err(Declined::Failed(UNAVAILABLE.to_string()))
-}
-
-/// There is no socket to listen on, whatever is permitted.
-#[cfg(not(unix))]
-pub(crate) fn listen_if(
-    path: &std::path::Path,
-    inbound: tokio::sync::mpsc::UnboundedSender<Inbound>,
-    _permitted: impl FnOnce() -> bool,
-) -> Result<Listener, Declined> {
-    listen(path, inbound)
-}
-
-#[cfg(all(test, unix))]
+#[cfg(test)]
 pub(crate) mod tests {
     use std::{
         path::PathBuf,
@@ -305,8 +252,12 @@ pub(crate) mod tests {
     /// 104 there.
     pub(crate) fn short_socket_path() -> PathBuf {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
-        PathBuf::from(format!(
-            "/tmp/dbd-{}-{}/s",
+        #[cfg(unix)]
+        let root = PathBuf::from("/tmp");
+        #[cfg(windows)]
+        let root = std::env::temp_dir();
+        root.join(format!(
+            "dbd-{}-{}/s",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ))

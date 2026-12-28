@@ -18729,7 +18729,6 @@ const UPDATE_ONE: &str = "UPDATE t SET email = 'z@x' WHERE id = 1";
 
 /// The lines of the agent audit file as they were written. A file that does
 /// not exist reads as no lines.
-#[cfg(unix)]
 fn audit_lines() -> Vec<serde_json::Value> {
     let path = store::dbdelve_directory()
         .expect("the test home has a data directory")
@@ -19215,7 +19214,6 @@ const ALREADY_SERVED: &str = "Another DBDelve window is already serving agents."
 #[cfg(unix)]
 const STILL_SERVED: &str = "Agent access was turned off. Another DBDelve window is still serving agents; they stay connected until that window closes or its own kill switch is used.";
 
-#[cfg(unix)]
 fn listening(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> bool {
     workspace.read_with(cx, |workspace, _| workspace.agent.bridge.is_some())
 }
@@ -21476,7 +21474,6 @@ fn denied() -> crate::agent::Reply {
     }
 }
 
-#[cfg(unix)]
 #[gpui::test]
 fn an_approved_statement_waits_for_the_human_and_runs_only_after_approve(cx: &mut TestAppContext) {
     use crate::{agent::Status, session::ProfileState, sql::Mode};
@@ -23126,7 +23123,6 @@ fn removing_a_profile_rejects_its_pending_calls(cx: &mut TestAppContext) {
     });
 }
 
-#[cfg(unix)]
 fn agent_mark_state(
     workspace: &Entity<Workspace>,
     cx: &mut VisualTestContext,
@@ -23135,7 +23131,6 @@ fn agent_mark_state(
 }
 
 /// Whether the mark drew itself in the last frame, in either state.
-#[cfg(unix)]
 fn agent_mark_drawn(cx: &mut VisualTestContext) -> bool {
     cx.debug_bounds("agent-mark-listening").is_some()
         || cx.debug_bounds("agent-mark-connected").is_some()
@@ -23229,7 +23224,6 @@ fn the_agent_mark_is_in_every_titlebar(cx: &mut TestAppContext) {
     });
 }
 
-#[cfg(unix)]
 #[gpui::test]
 fn the_agent_mark_lights_when_a_running_shim_finds_access_turned_on(cx: &mut TestAppContext) {
     use std::time::Duration;
@@ -23988,7 +23982,6 @@ fn another_windows_visibility_is_answered_and_kept_and_only_this_windows_own_cho
     });
 }
 
-#[cfg(unix)]
 #[gpui::test]
 fn an_agent_reads_rows_through_the_shim_on_a_connection_of_its_own(cx: &mut TestAppContext) {
     use crate::session::ProfileState;
@@ -24062,7 +24055,6 @@ fn an_agent_reads_rows_through_the_shim_on_a_connection_of_its_own(cx: &mut Test
     });
 }
 
-#[cfg(unix)]
 #[gpui::test]
 fn an_agent_walks_a_catalog_through_the_shim(cx: &mut TestAppContext) {
     use crate::{
@@ -25346,10 +25338,6 @@ fn assert_cancelled_as_changed(
         assert!(workspace.agent.writes.is_empty(), "a write was started");
         assert!(workspace.agent.lanes.is_empty(), "a lane was opened");
     });
-    // The audit is written only where an agent can reach the app.
-    #[cfg(not(unix))]
-    let _ = id;
-    #[cfg(unix)]
     assert!(
         !audit_lines()
             .iter()
