@@ -2971,8 +2971,9 @@ fn as_grammar_reads(engine: Engine, sql: &str) -> Cow<'_, str> {
     // A semicolon inside a nested PostgreSQL comment is never a boundary.
     // Leave comment-only buffers untouched for the conservative grammar
     // cross-check in grammar_finds_more_than_comments.
-    let nested_comments = complete
-        && engine.spec().sql.parser_dialect == ParserDialect::PostgreSql
+    // An open quote later in the buffer does not invalidate a comment
+    // token the lexer already finished reading.
+    let nested_comments = engine.spec().sql.parser_dialect == ParserDialect::PostgreSql
         && sql.contains("/*")
         && tokens
             .iter()
@@ -8665,13 +8666,19 @@ mod tests {
     fn postgres_nested_comment_contents_never_become_statement_choices() {
         let first = "WITH x(y) AS (VALUES (1)) SELECT * FROM x";
         let next = "WITH t(x) AS (VALUES(1)) SELECT /* /* inner */ ; SELECT 'sample'; */ 1";
-        let sql = format!("{first}; {next}");
-        let buffer = Buffer::for_engine(Engine::Postgres, &sql);
-        assert_eq!(queued_texts(&sql, buffer.statements()), [first, next]);
-        assert_eq!(
-            &sql[buffer.statement_at(sql.find("sample").unwrap()).unwrap()],
-            next
-        );
+        for tail in ["", " WHERE a='"] {
+            let second = format!("{next}{tail}");
+            let sql = format!("{first}; {second}");
+            let buffer = Buffer::for_engine(Engine::Postgres, &sql);
+            assert_eq!(
+                queued_texts(&sql, buffer.statements()),
+                [first, second.as_str()]
+            );
+            assert_eq!(
+                &sql[buffer.statement_at(sql.find("sample").unwrap()).unwrap()],
+                second
+            );
+        }
     }
 
     #[test]
