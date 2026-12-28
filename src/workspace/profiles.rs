@@ -649,7 +649,9 @@ impl Workspace {
             session,
         });
         // The saved queries are listed before anything has connected.
-        self.refresh_explorer(&id, cx);
+        // Workspace::new builds the shared tree once the projects and the
+        // active profile are known. Only this session's tree is ready now.
+        self.rebuild_profile_tree(&id, false, None, cx);
     }
 
     // Eight, because a connection is eight things and a struct holding them for
@@ -4331,8 +4333,22 @@ impl Workspace {
         opening: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        // Once the window is live, catalog and query changes must reach
+        // both trees together.
+        if self.rebuild_profile_tree(id, keep, opening, cx) {
+            self.rebuild_connections(cx);
+        }
+    }
+
+    fn rebuild_profile_tree(
+        &mut self,
+        id: &str,
+        keep: bool,
+        opening: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(profile) = self.profiles.iter().find(|profile| profile.id == id) else {
-            return;
+            return false;
         };
         let filter = profile.session.explorer_filter.read(cx).value();
         let explorer = explorer_content(profile, &filter, self.settings.files_order);
@@ -4376,10 +4392,7 @@ impl Workspace {
                 .or_else(|| super::tabs::front_index(tree, front.as_deref(), &shortcuts));
             tree.set_selected_index(row, cx);
         });
-        // Every landing of a catalog, routines, sizes, shortcuts or queries
-        // and every connect starting comes through here, so the connections
-        // tree is rebuilt from the same moments as this one and nowhere else.
-        self.rebuild_connections(cx);
+        true
     }
 
     pub(crate) fn activate(&mut self, index: usize, cx: &mut Context<Self>) {
