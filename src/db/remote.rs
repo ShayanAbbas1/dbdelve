@@ -89,6 +89,10 @@ struct Options {
     stream: bool,
     reads_only: bool,
     skip_edit_target: bool,
+    // A signed worker can outlive the app version that installed it.
+    // Older desktops cannot decode Turso storage classes.
+    #[serde(default)]
+    typed_turso: bool,
 }
 
 // Tunnel credentials are deliberately omitted by the settings serializers.

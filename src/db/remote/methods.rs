@@ -13,7 +13,7 @@ impl FileSession {
     ) -> Result<Self, DbError> {
         let session = Session::ssh(engine, host, path, timeout, read_only)?;
         if engine == Engine::Turso {
-            session.simple::<()>("require_verified_edits", ()).map_err(|_| plain_error(
+            session.simple::<()>("require_typed_verified_edits", ()).map_err(|_| plain_error(
                 "Cannot confirm Turso editing support. Check the SSH connection and install the matching dbdelve-file-worker.".into()
             ))?;
         }
@@ -52,7 +52,7 @@ impl FileSession {
     pub fn open(path: &str, timeout: u32) -> Result<Self, DbError> {
         let session = Session::turso(path, timeout, false)?;
         // An older signed worker may still be active if an upgrade was skipped.
-        session.simple::<()>("require_verified_edits", ())?;
+        session.simple::<()>("require_typed_verified_edits", ())?;
         Ok(Self(session))
     }
     #[cfg(not(feature = "native-turso"))]
@@ -69,6 +69,8 @@ impl FileSession {
         self.0.cancel(None)
     }
     pub fn query(&self, sql: &str, fetch: Fetch) -> Result<QueryResult, DbError> {
+        let mut fetch = fetch;
+        fetch.skip_edit_target |= fetch.feed.is_some_and(|f| f.0.bound.is_some());
         self.0.query("query", (sql,), None, fetch)
     }
     pub fn catalog(&self) -> Result<Catalog, DbError> {

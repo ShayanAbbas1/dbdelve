@@ -2124,7 +2124,7 @@ pub(super) fn verified_draft_round_trip(subject: &Subject) {
             .map(|(index, column)| FetchedCell {
                 column: column.name.clone(),
                 text: row.get(index).map(str::to_string),
-                cell_type: None,
+                cell_type: result.cell_types.first().map(|tags| tags[index].to_owned()),
                 column_type: column.data_type.clone(),
             })
             .collect()

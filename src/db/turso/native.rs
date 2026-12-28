@@ -206,9 +206,11 @@ impl Connection {
         }
         let _held = fetch.hold()?;
         let mut unmatchable = Vec::new();
-        let target = (!fetch.skip_edit_target && !self.query_only)
-            .then(|| wildcard_table(Engine::Turso, sql))
-            .flatten();
+        let target = (!fetch.skip_edit_target
+            && !self.query_only
+            && !fetch.feed.is_some_and(|f| f.0.bound.is_some()))
+        .then(|| wildcard_table(Engine::Turso, sql))
+        .flatten();
         let mut result = self.run_locked(sql, fetch, target.as_ref().map(|_| &mut unmatchable))?;
         if !fetch.skip_edit_target && !self.query_only && !result.columns.is_empty() {
             result.edit = target
@@ -300,6 +302,17 @@ impl Connection {
         proceed: &dyn Fn() -> bool,
         mut execute: impl FnMut(&str) -> Result<QueryResult, DbError>,
     ) -> ApplyOutcome {
+        // Older saved grids lack storage classes. Comparing their rendered
+        // values alone could overwrite a change from a blob to its text.
+        if steps.iter().any(|step| {
+            (step.kind != crate::db::StepKind::Insert && step.before.is_empty())
+                || step.before.iter().any(|cell| cell.cell_type.is_none())
+        }) {
+            return ApplyOutcome::Failed {
+                stage: ApplyStage::Begin,
+                error: plain_error("Refresh these rows before editing. Their original Turso storage types are unavailable.".into()),
+            };
+        }
         let Ok(_running) = self.running.lock() else {
             return ApplyOutcome::Failed {
                 stage: ApplyStage::Begin,
@@ -387,6 +400,11 @@ impl Connection {
                 if let Some(feed) = fetch.feed {
                     feed.begin(columns.clone());
                 }
+                // Streamed grid rows are reunited with this metadata at
+                // completion. A bounded export must never retain all its tags.
+                let typed =
+                    !fetch.skip_edit_target && (fetch.feed.is_none() || unmatchable.is_some());
+                let mut cell_types = Vec::new();
                 let mut rows = Vec::new();
                 let mut bytes = 0;
                 let (mut returned, mut kept) = (0, 0);
@@ -418,6 +436,7 @@ impl Connection {
                             feed.fill();
                         }
                     }
+                    let mut types = Vec::new();
                     for index in 0..columns.len() {
                         let value = statement.row_value(index).map_err(query_error)?;
                         // A blob or infinity can spell the same predicate as
@@ -432,7 +451,19 @@ impl Connection {
                                 _ => false,
                             };
                         }
+                        if typed {
+                            types.push(match &value {
+                                Value::Null => "null",
+                                Value::Numeric(Numeric::Integer(_)) => "integer",
+                                Value::Numeric(Numeric::Float(_)) => "real",
+                                Value::Text(_) => "text",
+                                Value::Blob(_) => "blob",
+                            });
+                        }
                         builder.push(render(&value).as_deref());
+                    }
+                    if typed {
+                        cell_types.push(types);
                     }
                     let cells = builder.finish()?;
                     bytes += cells.text_len();
@@ -448,6 +479,7 @@ impl Connection {
                 past_limit = returned > kept;
                 result.columns = columns;
                 result.rows = rows;
+                result.cell_types = cell_types;
                 result.bytes = bytes;
                 if result.stopped.is_some() {
                     break;
@@ -1118,6 +1150,76 @@ mod tests {
     }
 
     #[test]
+    fn a_storage_change_with_the_same_display_refuses_a_streamed_edit() {
+        use crate::db::{Drift, Feed, FetchedCell, StepKind};
+        let db = memory(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, payload BLOB, note TEXT);
+                        INSERT INTO t VALUES (1, x'AB', 'initial')",
+        );
+        let feed = Feed::default();
+        let result = db
+            .query(
+                "SELECT * FROM main.t",
+                Fetch {
+                    feed: Some(&feed),
+                    ..Fetch::default()
+                },
+            )
+            .unwrap();
+        let rows = feed.take().rows;
+        assert_eq!(result.cell_types[0], ["integer", "blob", "text"]);
+        let sql = r#"UPDATE "main"."t" SET "note" = 'mine' WHERE "id" = '1'"#;
+        let mut step = VerifiedStep {
+            sql: sql.into(),
+            kind: StepKind::Update,
+            reread: crate::sql::row_reread(Engine::Turso, sql),
+            before: result
+                .columns
+                .iter()
+                .enumerate()
+                .map(|(i, column)| FetchedCell {
+                    column: column.name.clone(),
+                    text: rows[0].get(i).map(str::to_owned),
+                    cell_type: Some(result.cell_types[0][i].into()),
+                    column_type: column.data_type.clone(),
+                })
+                .collect(),
+            read_back: crate::sql::row_read(Engine::Turso, sql),
+            by_key: true,
+        };
+        let other = db.alongside().unwrap();
+        other
+            .query(
+                "UPDATE t SET payload = 'x''AB''' WHERE id = 1",
+                Fetch::default(),
+            )
+            .unwrap();
+        let apply = |step: &VerifiedStep| db.apply_verified(std::slice::from_ref(step), &|| true);
+        assert_eq!(
+            apply(&step),
+            ApplyOutcome::Drifted(vec![(0, Drift::Changed)])
+        );
+        step.before[1].cell_type = None;
+        assert!(matches!(
+            apply(&step),
+            ApplyOutcome::Failed {
+                stage: ApplyStage::Begin,
+                ..
+            }
+        ));
+        step.before.clear();
+        assert!(matches!(
+            apply(&step),
+            ApplyOutcome::Failed {
+                stage: ApplyStage::Begin,
+                ..
+            }
+        ));
+        let check = other.query("SELECT note FROM t", Fetch::default()).unwrap();
+        assert_eq!(check.rows[0].get(0), Some("initial"));
+    }
+
+    #[test]
     fn a_verified_edit_reads_back_and_refuses_a_stale_row() {
         use crate::db::{Drift, FetchedCell, StepKind};
 
@@ -1133,7 +1235,7 @@ mod tests {
             before: vec![FetchedCell {
                 column: "a".into(),
                 text: Some("old".into()),
-                cell_type: None,
+                cell_type: Some("text".into()),
                 column_type: None,
             }],
             read_back: crate::sql::row_read(Engine::Turso, sql),

@@ -152,11 +152,15 @@ impl Call {
             }))
         });
         let held = || !self.token.is_asked();
+        let skip_edit_target = opts.skip_edit_target;
+        #[cfg(feature = "native-turso")]
+        let skip_edit_target = skip_edit_target
+            || (!opts.typed_turso && matches!(&driver, turso_worker::Driver::Turso(_)));
         let fetch = Fetch {
             held: Some(&held),
             limit: opts.limit,
             reads_only: opts.reads_only,
-            skip_edit_target: opts.skip_edit_target,
+            skip_edit_target,
             feed: feed.as_ref(),
             ..Default::default()
         };

@@ -51,9 +51,11 @@ class Worker:
         self.process.stdin.flush()
 
     def call(self, method, *args, session=0, stream=False, limit=None, error=False,
-             cancel=False):
+             cancel=False, typed_turso=True):
         options = dict(stream=stream, limit=limit, reads_only=limit is not None,
                        skip_edit_target=False)
+        if typed_turso:
+            options["typed_turso"] = True
         ident = next(self.ids)
         start = time.perf_counter()
         # Databricks and Snowflake open directly from a config.
@@ -245,8 +247,11 @@ def remote_file(worker, tmp, engine):
         """)
     session = worker.call("open_file", engine, str(path), 15, False)
     if engine == "turso":
-        worker.call("require_verified_edits", session=session)
-        assert worker.call("query", "SELECT * FROM main.ITEMS", session=session)["edit"]["keys"] == [0]
+        worker.call("require_typed_verified_edits", session=session)
+        preview = "SELECT * FROM main.ITEMS"
+        legacy = worker.call("query", preview, session=session, typed_turso=False)
+        assert not legacy["cell_types"] and not legacy["edit"]
+        assert worker.call("query", preview, session=session)["edit"]["keys"] == [0]
     readonly = worker.call("open_file", engine, str(path), 15, True)
     worker.call("query", "UPDATE items SET name = 'x' WHERE id = 1", session=readonly, error=True)
     worker.send(readonly, CLOSE)
@@ -260,10 +265,11 @@ def remote_file(worker, tmp, engine):
     result = worker.call("query", read, session=session)
     assert result["rows"] == [["1", "before"]]
     assert result["edit"]["keys"] == [0]
+    types = result["cell_types"][0] if engine == "turso" else [None, None]
     step = dict(sql='UPDATE "main"."items" SET "name" = \'after\' WHERE "id" = \'1\'',
                 kind="Update", reread=read + " LIMIT 2", read_back=read, by_key=True,
-                before=[dict(column=name, text=value, cell_type=None, column_type=None)
-                        for name, value in zip(("id", "name"), result["rows"][0], strict=True)])
+                before=[dict(column=name, text=value, cell_type=tag, column_type=None)
+                        for name, value, tag in zip(("id", "name"), result["rows"][0], types, strict=True)])
     outcome = worker.call("apply_verified", [step], session=session)["Applied"]
     assert outcome["affected"] == 1
     assert outcome["read_backs"][0][1]["rows"] == [["1", "after"]]

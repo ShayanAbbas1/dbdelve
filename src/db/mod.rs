@@ -4850,7 +4850,13 @@ fn decode_cell_types<'de, D: serde::Deserializer<'de>>(
 /// The tag [`QueryResult::cell_types`] holds for `name`, for a snapshot read
 /// back from disk; `None` for a name no engine gives.
 pub fn cell_type(name: &str) -> Option<&'static str> {
-    mongo::cell_type(name).or_else(|| crate::redis_cmd::edit::cell_type(name))
+    match name {
+        "integer" => Some("integer"),
+        "real" => Some("real"),
+        "text" => Some("text"),
+        "blob" => Some("blob"),
+        _ => mongo::cell_type(name).or_else(|| crate::redis_cmd::edit::cell_type(name)),
+    }
 }
 
 /// A cell value, already formatted by the server. `None` is SQL NULL, which is
@@ -5642,8 +5648,8 @@ pub struct QueryResult {
     /// Each cell's type, row by row, where a column's type is not every one of
     /// its cells': a MongoDB field holds whatever each document put there. The
     /// server's `$type` names (`int`, `objectId`, …), and [`MISSING`] for a
-    /// field the document does not have. Empty on every SQL engine, whose
-    /// columns are typed whole ([`Column::data_type`]).
+    /// field the document does not have. Turso also retains each value’s
+    /// storage class for drift checks independently of the declared type.
     #[serde(deserialize_with = "decode_cell_types")]
     pub cell_types: Vec<Vec<&'static str>>,
     /// Where these rows can be written back to, when they can be at all.
@@ -6201,7 +6207,7 @@ pub(crate) struct FetchedCell {
     /// `None` for a NULL.
     pub text: Option<String>,
     /// The cell's own type where the result types each cell, as MongoDB's
-    /// does; `None` on every SQL engine, whose columns are typed whole.
+    /// does, or the storage class for Turso. Otherwise `None`.
     pub cell_type: Option<String>,
     /// The fetched column's [`Column::data_type`]. Never compared: an arm
     /// reads it to render a re-read's cell as the grid rendered the fetch's.

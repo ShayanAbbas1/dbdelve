@@ -46,7 +46,7 @@ mod turso_worker {
             };
         }
         match method {
-            "require_verified_edits" => encode(&()),
+            "require_typed_verified_edits" => encode(&()),
             "alongside" => encode(&ctx.branch(match driver {
                 Driver::Turso(c) => Driver::Turso(c.alongside()?),
                 Driver::Sqlite(c) => Driver::Sqlite(c.alongside()?),

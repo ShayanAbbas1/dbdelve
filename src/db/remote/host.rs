@@ -259,9 +259,10 @@ impl Session {
         read_only: bool,
     ) -> Result<Self, DbError> {
         validate_file(engine, host, path).map_err(plain_error)?;
-        let start = || Process::launch(ssh::file_worker(host)?, engine.as_str(), None, None);
-        let process = if engine == Engine::Turso {
-            Self::shared_file((Some(host.to_owned()), path.into()), start)?
+        let (command, key) = ssh::file_worker(host, engine == Engine::Turso)?;
+        let start = || Process::launch(command, engine.as_str(), None, None);
+        let process = if let Some(key) = key {
+            Self::shared_file((Some(key), path.into()), start)?
         } else {
             start()?
         };
@@ -440,6 +441,7 @@ impl Session {
             stream: fetch.feed.is_some(),
             reads_only: fetch.reads_only,
             skip_edit_target: fetch.skip_edit_target,
+            typed_turso: true,
         };
         let bytes = encode(&(self.0.id, name, opts, args))?;
         // Keep registration and the write in order with an interrupt. A
