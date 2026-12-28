@@ -399,6 +399,15 @@ fn project(data: &db::QueryResult, card: &Card, rows: &[usize]) -> View {
     } else if card.kind == Kind::Ranking {
         Content::Ranking(rich::Ranking::new(groups, totals, card, &mut caption))
     } else {
+        // Drill choices have distinct display labels even for equal values.
+        // A date axis needs the original date at each of those positions.
+        let dates = card.x.filter(|&x| {
+            card.kind == Kind::Line
+                && aggregate == Aggregate::None
+                && rows
+                    .iter()
+                    .all(|&r| data.rows[r].get(x).and_then(chart::points::date).is_some())
+        });
         let mut points = vec![];
         let mut choices = vec![];
         let mut omitted = 0;
@@ -409,7 +418,10 @@ fn project(data: &db::QueryResult, card: &Card, rows: &[usize]) -> View {
                     omitted += 1;
                     continue;
                 }
-                points.push((group.label.clone(), v));
+                let label = dates
+                    .and_then(|x| data.rows[group.key.row].get(x))
+                    .unwrap_or(&group.label);
+                points.push((label.to_owned(), v));
                 choices.push(group);
             }
         }

@@ -396,6 +396,12 @@ impl Axis {
 
 impl Snapshot {
     pub(super) fn project(result: &db::QueryResult, spec: Spec) -> Self {
+        let dated = spec.kind == Kind::Line
+            && result
+                .rows
+                .iter()
+                .take(LIMIT)
+                .all(|row| row.get(spec.x).and_then(points::date).is_some());
         let mut points = Vec::<(String, f64)>::new();
         let mut groups = HashMap::new();
         let mut labels = HashSet::new();
@@ -442,7 +448,7 @@ impl Snapshot {
             };
             let mut label = base.clone();
             let mut suffix = 2;
-            while !labels.insert(label.clone()) {
+            while !dated && !labels.insert(label.clone()) {
                 label = format!("{base} · {suffix}");
                 suffix += 1;
             }

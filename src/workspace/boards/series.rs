@@ -217,6 +217,26 @@ mod tests {
     }
 
     #[test]
+    fn repeated_dates_keep_their_time_coordinate_and_distinct_drill_keys() {
+        let data = db::result(
+            &["day", "revenue"],
+            &[
+                &[Some("2025-01-01"), Some("5")],
+                &[Some("2025-01-01"), Some("7")],
+                &[Some("2025-01-02"), Some("11")],
+            ],
+        );
+        let card: Card =
+            serde_json::from_str(r#"{"title":"Revenue","kind":"line","x":0,"y":1}"#).unwrap();
+        let Content::Plot(plot, choices) = project(&data, &card, &[0, 1, 2]).content else {
+            panic!()
+        };
+        assert_eq!(plot.points[0].0, plot.points[1].0);
+        assert_ne!(choices[0].label, choices[1].label);
+        assert_ne!(choices[0].key.row, choices[1].key.row);
+    }
+
+    #[test]
     fn grouped_lines_align_categories_preserve_gaps_and_keep_series_colors() {
         let data = db::result(
             &["month", "kind", "orders"],

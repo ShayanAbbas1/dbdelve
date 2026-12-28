@@ -49,7 +49,7 @@ pub(in crate::workspace) enum Cadence {
 
 // Accept canonical calendar dates only. Never guess whether the first
 // number is a month or day or reinterpret arbitrary numeric identifiers.
-fn date(label: &str) -> Option<time::Date> {
+pub(in crate::workspace) fn date(label: &str) -> Option<time::Date> {
     let bytes = label.as_bytes();
     if !matches!(bytes.len(), 7 | 10)
         || bytes[4] != b'-'
@@ -204,6 +204,33 @@ impl Domain {
         }
     }
 
+    // Label missing months too. Derive only the ticks that can fit,
+    // even when there are thousands of years between observations.
+    fn month_ticks(self, width: f32) -> Vec<f64> {
+        let month = |x: f64| {
+            let d = time::Date::from_julian_day(x as i32).expect("date domain");
+            d.year() * 12 + i32::from(d.month() as u8) - 1
+        };
+        let start = month(self.0);
+        let span = month(self.1) - start;
+        if span == 0 {
+            return vec![self.0];
+        }
+        let slots = ((width / 66.) as i32 - 1).clamp(1, 24);
+        let step = (span + slots - 1) / slots;
+        let mut ticks = vec![self.0];
+        let mut offset = step;
+        while offset <= span - step {
+            let index = start + offset;
+            let m = time::Month::try_from((index.rem_euclid(12) + 1) as u8).unwrap();
+            let date = time::Date::from_calendar_date(index.div_euclid(12), m, 1).unwrap();
+            ticks.push(date.to_julian_day() as f64);
+            offset += step;
+        }
+        ticks.push(self.1);
+        ticks
+    }
+
     fn ticks(self) -> Vec<f64> {
         if self.0 == self.1 {
             return vec![self.0];
@@ -303,11 +330,12 @@ impl Points {
     }
 
     fn label(&self, x: f64) -> SharedString {
-        if self.data.cadence.is_some() {
-            time::Date::from_julian_day(x as i32)
-                .expect("tick in date domain")
-                .to_string()
-                .into()
+        if let Some(cadence) = self.data.cadence {
+            let date = time::Date::from_julian_day(x as i32).expect("tick in date domain");
+            match cadence {
+                Cadence::Day => date.to_string().into(),
+                Cadence::Month => format!("{:04}-{:02}", date.year(), date.month() as u8).into(),
+            }
         } else if self.data.bands.is_empty() {
             tooltip_number(x)
         } else {
@@ -354,7 +382,11 @@ impl Plot for Points {
             size(width, height),
         );
         let yt = y.iter().map(|v| height * (1. - self.y.position(*v)));
-        let mut x = self.x.ticks();
+        let mut x = if matches!(self.data.cadence, Some(Cadence::Month)) {
+            self.x.month_ticks(width.as_f32())
+        } else {
+            self.x.ticks()
+        };
         if self.data.cadence.is_some() && x.len() == 3 {
             x[1] = x[1].round();
             x.dedup();
@@ -642,6 +674,18 @@ mod tests {
             assert!(frame.bottom().as_f32().is_finite());
             assert_eq!(frame.size.height == px(0.), value == 0.);
         }
+    }
+
+    #[test]
+    fn monthly_ticks_identify_the_missing_periods_without_filling_the_series() {
+        let x = |s| date(s).unwrap().to_julian_day() as f64;
+        let axis = Domain(x("2024-01"), x("2024-04"));
+        assert_eq!(
+            axis.month_ticks(600.),
+            vec![x("2024-01"), x("2024-02"), x("2024-03"), x("2024-04")]
+        );
+        assert!(Domain(x("0001-01"), x("9999-12")).month_ticks(600.).len() < 10);
+        assert!(date("2025-02-29").is_none());
     }
 
     #[test]
