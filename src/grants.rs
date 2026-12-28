@@ -5,8 +5,9 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::db::roles::{
-    DatabaseAccess, GrantAction, GrantBatch, GrantChange, GrantObject, HeldGrant, ObjectGrants,
-    PRIVILEGE_ORDER, Right, RoleAccess, RoleGrants, Roles, SchemaAccess, Source, grant_applies,
+    DatabaseAccess, Grant, GrantAction, GrantBatch, GrantChange, GrantObject, HeldGrant,
+    ObjectGrants, PRIVILEGE_ORDER, Right, RoleAccess, RoleGrants, Roles, SchemaAccess, Source,
+    grant_applies,
 };
 use crate::fuzzy::{Fuzzy, Query};
 
@@ -288,18 +289,50 @@ pub(crate) fn column_label(privilege: &str) -> String {
     label
 }
 
-fn who(roles: &Roles, name: &str) -> Who {
-    match roles.role(name) {
-        Some(role) if role.superuser => Who::Superuser,
-        Some(role) if role.login || role.deactivated() => Who::Login,
-        _ => Who::NoLogin,
-    }
+/// Built for one matrix. Keep the first role of each name as Roles::role
+/// does, and each grantor's entry in server order, including PUBLIC (None).
+struct ObjectIndex<'a> {
+    who: HashMap<&'a str, Who>,
+    by_grantee: HashMap<Option<&'a str>, Vec<&'a Grant>>,
 }
 
-fn kind_text(roles: &Roles, name: &str) -> &'static str {
-    match who(roles, name) {
-        Who::NoLogin => "role",
-        _ => "login",
+impl<'a> ObjectIndex<'a> {
+    fn new(grants: &'a ObjectGrants) -> Self {
+        let mut who = HashMap::new();
+        for role in &grants.roles.roles {
+            who.entry(role.name.as_str()).or_insert_with(|| {
+                if role.superuser {
+                    Who::Superuser
+                } else if role.login || role.deactivated() {
+                    Who::Login
+                } else {
+                    Who::NoLogin
+                }
+            });
+        }
+        let mut by_grantee: HashMap<_, Vec<_>> = HashMap::new();
+        for grant in &grants.grants {
+            by_grantee
+                .entry(grant.grantee.as_deref())
+                .or_default()
+                .push(grant);
+        }
+        Self { who, by_grantee }
+    }
+
+    fn who(&self, name: &str) -> Who {
+        self.who.get(name).copied().unwrap_or(Who::NoLogin)
+    }
+
+    fn held<'b>(&'b self, name: Option<&'b str>) -> &'b [&'a Grant] {
+        self.by_grantee.get(&name).map_or(&[], Vec::as_slice)
+    }
+
+    fn kind_text(&self, name: &str) -> &'static str {
+        match self.who(name) {
+            Who::NoLogin => "role",
+            _ => "login",
+        }
     }
 }
 
@@ -353,14 +386,15 @@ pub(crate) fn object_rows(
 ) -> Vec<MatrixRow> {
     let roles = &grants.roles;
     let members = Members::of(roles);
+    let index = ObjectIndex::new(grants);
     let marks_of = |grantee: Option<&str>| -> Vec<Mark> {
         (grants.privileges.iter())
             .map(|privilege| {
                 // One entry per grantor: grantable if any grantor gave it so.
-                (grants.grants.iter())
-                    .filter(|grant| {
-                        grant.grantee.as_deref() == grantee && grant.privilege == *privilege
-                    })
+                index
+                    .held(grantee)
+                    .iter()
+                    .filter(|grant| grant.privilege == *privilege)
                     .map(|grant| match grant.grantable {
                         true => Mark::Grantable,
                         false => Mark::Granted,
@@ -394,7 +428,7 @@ pub(crate) fn object_rows(
             SUPERUSER_FIXED,
         ));
     }
-    let superuser = |name: &str| roles.role(name).is_some_and(|role| role.superuser);
+    let superuser = |name: &str| index.who(name) == Who::Superuser;
     let mut grantees: Vec<&str> = (grants.grants.iter())
         .filter_map(|grant| grant.grantee.as_deref())
         .filter(|name| *name != grants.owner && !superuser(name))
@@ -421,14 +455,14 @@ pub(crate) fn object_rows(
         let via = if name == grants.owner {
             "owner".to_string()
         } else {
-            let mut via = match (who(roles, name), count) {
+            let mut via = match (index.who(name), count) {
                 (Who::NoLogin, 0) => "role, cannot log in".into(),
                 (Who::NoLogin, n) => format!("role, cannot log in · {}", plural(n, "member")),
                 _ if picked => "login · nothing granted yet".into(),
-                _ if grants_written_on(grants, name) => "login · direct".into(),
+                _ if grants_written_on(grants, index.held(Some(name))) => "login · direct".into(),
                 _ => "login".into(),
             };
-            via.push_str(&where_written(grants, name));
+            via.push_str(&where_written(grants, index.held(Some(name))));
             via
         };
         let mut marks = marks_of(Some(name));
@@ -441,12 +475,13 @@ pub(crate) fn object_rows(
                 }
             }
         }
-        let (target, edits) = object_edits(grants, edit, name, None, &marks);
+        let (target, edits) =
+            object_edits(grants, index.held(Some(name)), edit, name, None, &marks);
         let row = MatrixRow {
             key: name.to_string(),
             name: name.to_string(),
             via,
-            who: who(roles, name),
+            who: index.who(name),
             depth: 0,
             member: false,
             opened: false,
@@ -493,7 +528,7 @@ pub(crate) fn object_rows(
     for mut row in top {
         let listed = match (with_members, row.who) {
             (true, Who::Login | Who::NoLogin) => {
-                members_of(grants, edit, &members, &row.name, &row.marks)
+                members_of(grants, &index, edit, &members, &row.name, &row.marks)
             }
             _ => Vec::new(),
         };
@@ -517,21 +552,18 @@ pub(crate) fn object_rows(
 
 /// Whether `name` holds a grant of a matrix column written on the object
 /// itself.
-fn grants_written_on(grants: &ObjectGrants, name: &str) -> bool {
-    (grants.grants.iter()).any(|grant| {
-        grant.grantee.as_deref() == Some(name)
-            && grant.on.is_none()
-            && grants.privileges.contains(&grant.privilege)
-    })
+fn grants_written_on(grants: &ObjectGrants, held: &[&Grant]) -> bool {
+    held.iter()
+        .any(|grant| grant.on.is_none() && grants.privileges.contains(&grant.privilege))
 }
 
 /// What a grantee's line adds after how it holds: where its grants are
 /// written when not on the object (` · on shop.*`), and the grants no
 /// column of the matrix shows, a column grant's (` · columns: UPDATE (note)`).
-fn where_written(grants: &ObjectGrants, name: &str) -> String {
+fn where_written(grants: &ObjectGrants, held: &[&Grant]) -> String {
     let mut levels: Vec<&str> = Vec::new();
     let mut unlisted: Vec<&str> = Vec::new();
-    for grant in (grants.grants.iter()).filter(|grant| grant.grantee.as_deref() == Some(name)) {
+    for grant in held {
         if let Some(level) = grant.on.as_deref()
             && !levels.contains(&level)
         {
@@ -557,13 +589,16 @@ fn where_written(grants: &ObjectGrants, name: &str) -> String {
 /// row of its own already (not a superuser, the owner, a grantee, nor one
 /// picked before), in name order.
 pub(crate) fn grant_candidates<'a>(grants: &'a ObjectGrants, added: &[String]) -> Vec<&'a str> {
-    let listed = |name: &str| {
-        name == grants.owner
-            || added.iter().any(|added| added == name)
-            || (grants.grants.iter()).any(|grant| grant.grantee.as_deref() == Some(name))
-    };
+    let listed: HashSet<&str> = grants
+        .grants
+        .iter()
+        .filter_map(|grant| grant.grantee.as_deref())
+        .chain(added.iter().map(String::as_str))
+        .collect();
     let mut names: Vec<&str> = (grants.roles.roles.iter())
-        .filter(|role| !role.superuser && !listed(&role.name))
+        .filter(|role| {
+            !role.superuser && role.name != grants.owner && !listed.contains(role.name.as_str())
+        })
         .map(|role| role.name.as_str())
         .collect();
     names.sort_unstable();
@@ -574,6 +609,7 @@ pub(crate) fn grant_candidates<'a>(grants: &'a ObjectGrants, added: &[String]) -
 /// a member holds through `through` is one grant short of holding it itself.
 fn object_edits(
     grants: &ObjectGrants,
+    held: &[&Grant],
     edit: Option<&EditObject>,
     grantee: &str,
     through: Option<&str>,
@@ -589,9 +625,7 @@ fn object_edits(
     };
     let edits = (grants.privileges.iter().zip(marks))
         .map(|(privilege, mark)| {
-            let direct = (grants.grants.iter()).any(|grant| {
-                grant.grantee.as_deref() == Some(grantee) && grant.privilege == *privilege
-            });
+            let direct = held.iter().any(|grant| grant.privilege == *privilege);
             match (grant_applies(&object, privilege), direct) {
                 (false, _) => Edit::Inapplicable,
                 (true, true) => Edit::Revoke,
@@ -618,6 +652,7 @@ fn object_edits(
 /// through that one.
 fn members_of(
     grants: &ObjectGrants,
+    index: &ObjectIndex,
     edit: Option<&EditObject>,
     members: &Members,
     role: &str,
@@ -633,10 +668,10 @@ fn members_of(
             .collect()
     };
     let via = |name: &str, through: Option<&str>| match through {
-        None => format!("member of {role} · {}", kind_text(roles, name)),
+        None => format!("member of {role} · {}", index.kind_text(name)),
         Some(through) => format!(
             "member of {role} · {}, through {through}",
-            kind_text(roles, name)
+            index.kind_text(name)
         ),
     };
     let mut rows: Vec<MatrixRow> = Vec::new();
@@ -659,18 +694,33 @@ fn members_of(
             Some((at, already)) => {
                 *already = true;
                 rows[*at].marks = through_marks(true);
-                rows[*at].edits = object_edits(grants, edit, name, Some(role), &rows[*at].marks).1;
+                rows[*at].edits = object_edits(
+                    grants,
+                    index.held(Some(name)),
+                    edit,
+                    name,
+                    Some(role),
+                    &rows[*at].marks,
+                )
+                .1;
                 rows[*at].via = via(name, through);
             }
             None => {
                 placed.insert(name.to_string(), (rows.len(), inherits));
                 let marks = through_marks(inherits);
-                let (target, edits) = object_edits(grants, edit, name, Some(role), &marks);
+                let (target, edits) = object_edits(
+                    grants,
+                    index.held(Some(name)),
+                    edit,
+                    name,
+                    Some(role),
+                    &marks,
+                );
                 rows.push(MatrixRow {
                     key: row_key(&[role, name]),
                     name: name.to_string(),
                     via: via(name, through),
-                    who: who(roles, name),
+                    who: index.who(name),
                     depth: 0,
                     member: true,
                     opened: false,
@@ -1643,6 +1693,19 @@ mod tests {
         assert_eq!(rows[2].via, "role, cannot log in · 2 members");
         assert_eq!(rows[2].marks, [Mark::Granted, Mark::None]);
         assert_eq!(rows[3].marks, [Mark::None, Mark::None]);
+    }
+
+    #[test]
+    fn a_role_named_public_and_public_have_distinct_grants() {
+        let mut grants = orders();
+        grants.grants = vec![
+            grant(Some("PUBLIC"), "SELECT", false),
+            grant(None, "INSERT", false),
+            grant(Some("PUBLIC"), "SELECT", true),
+        ];
+        let rows = object_rows(&grants, false, "", None, &[]);
+        assert_eq!(rows[2].marks, [Mark::Grantable, Mark::None]);
+        assert_eq!(rows[3].marks, [Mark::None, Mark::Granted]);
     }
 
     #[test]
