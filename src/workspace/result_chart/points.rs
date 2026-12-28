@@ -31,7 +31,7 @@ pub(in crate::workspace) struct Mark {
     pub group: usize,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub(in crate::workspace) struct Data {
     pub marks: Vec<Mark>,
     // Empty on a numeric scatter plot. Grouped lines use shared categorical
@@ -41,7 +41,7 @@ pub(in crate::workspace) struct Data {
     pub cadence: Option<Cadence>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(in crate::workspace) enum Cadence {
     Day,
     Month,
@@ -139,10 +139,6 @@ impl Data {
             marks: pairs.map(|(x, y)| Mark { x, y, group: 0 }).collect(),
             ..Default::default()
         }
-    }
-
-    pub(in crate::workspace) fn plot(&self, id: usize, t: Theme) -> AnyElement {
-        Rc::new(self.clone()).series_plot(id, t, None)
     }
 
     // Keep long series and their labels in the projection across pointer redraws.

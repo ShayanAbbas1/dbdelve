@@ -287,6 +287,7 @@ mod tests {
         let data = db::result(
             &["day", "revenue"],
             &[
+                &[Some("unknown"), None],
                 &[Some("2025-01-01"), Some("5")],
                 &[Some("2025-01-01"), Some("7")],
                 &[Some("2025-01-02"), Some("11")],
@@ -294,7 +295,7 @@ mod tests {
         );
         let card: Card =
             serde_json::from_str(r#"{"title":"Revenue","kind":"line","x":0,"y":1}"#).unwrap();
-        let Content::Plot(plot, choices) = project(&data, &card, &[0, 1, 2]).content else {
+        let Content::Plot(plot, choices) = project(&data, &card, &[0, 1, 2, 3]).content else {
             panic!()
         };
         assert_eq!(plot.points[0].0, plot.points[1].0);

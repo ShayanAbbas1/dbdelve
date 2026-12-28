@@ -142,7 +142,8 @@ InterSystems IRIS, Microsoft Access and more. See
 
 - **Chart the result on screen.** Open **Chart** on a table preview or a
   query result. Pick a bar, line, area or scatter chart, then save snapshots together on
-  the connection's dashboard. Charts use up to the first 256 fetched rows.
+  the connection's dashboard. Charts use up to 256 points or categories
+  from the first 2,000 fetched rows.
   Choose **New board** to open a dashboard tab with linked filters, KPIs,
   multi-series lines, heatmaps and maps. [Define a dashboard in JSON or Luau](docs/visualizations.md).
 

@@ -266,7 +266,7 @@ impl Chart {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Snapshot {
     pub(super) kind: Kind,
     #[serde(default)]
@@ -274,6 +274,21 @@ pub(super) struct Snapshot {
     pub(super) title: String,
     pub(super) coverage: String,
     pub(super) points: Vec<(String, f64)>,
+    // Date parsing, sorting and numeric X conversion are independent of
+    // window size, pointer position and theme. Cache negative results too.
+    #[serde(skip)]
+    pub(super) series: std::cell::OnceCell<Option<Rc<points::Data>>>,
+}
+
+// The conflict check for removing pins compares only persisted fields.
+impl PartialEq for Snapshot {
+    fn eq(&self, other: &Self) -> bool {
+        self.kind == other.kind
+            && self.tone == other.tone
+            && self.title == other.title
+            && self.coverage == other.coverage
+            && self.points == other.points
+    }
 }
 
 pub(super) fn short(text: &str) -> String {
@@ -500,6 +515,7 @@ impl Snapshot {
             title,
             coverage,
             points,
+            series: Default::default(),
         }
     }
 
@@ -507,30 +523,64 @@ impl Snapshot {
         self.plot_in(id, self.tone.apply(t))
     }
 
+    fn prepared_series(&self) -> Option<&Rc<points::Data>> {
+        self.series
+            .get_or_init(|| {
+                if self.kind == Kind::Scatter {
+                    let numeric = self
+                        .points
+                        .iter()
+                        .filter_map(|(x, y)| Some((number(Some(x))?, *y)));
+                    return Some(Rc::new(points::Data::scatter(numeric)));
+                }
+                if self.kind != Kind::Line
+                    || !self
+                        .points
+                        .first()
+                        .is_some_and(|(label, _)| matches!(label.len(), 7 | 10))
+                {
+                    return None;
+                }
+                let mut series = points::Data {
+                    bands: self.points.iter().map(|(label, _)| label.clone()).collect(),
+                    marks: self
+                        .points
+                        .iter()
+                        .enumerate()
+                        .map(|(i, (_, y))| points::Mark {
+                            x: i as f64,
+                            y: *y,
+                            group: 0,
+                        })
+                        .collect(),
+                    ..Default::default()
+                };
+                series.use_time_axis().then(|| Rc::new(series))
+            })
+            .as_ref()
+    }
+
     pub(super) fn plot_in(&self, id: usize, t: Theme) -> AnyElement {
-        if self.kind == Kind::Line
-            && self
-                .points
-                .first()
-                .is_some_and(|(label, _)| matches!(label.len(), 7 | 10))
-        {
-            let mut series = points::Data {
-                bands: self.points.iter().map(|(label, _)| label.clone()).collect(),
-                marks: self
-                    .points
-                    .iter()
-                    .enumerate()
-                    .map(|(i, (_, y))| points::Mark {
-                        x: i as f64,
-                        y: *y,
-                        group: 0,
-                    })
-                    .collect(),
-                ..Default::default()
+        if self.points.is_empty() {
+            return div()
+                .child(if self.kind == Kind::Scatter {
+                    "No numeric pairs to plot. Choose two numeric columns."
+                } else {
+                    "No rows to plot. Choose another column or try Row count."
+                })
+                .into_any_element();
+        }
+        if let Some(series) = self.prepared_series() {
+            let plot = series.series_plot(id, t, None);
+            return if self.kind == Kind::Scatter {
+                div()
+                    .size_full()
+                    .pt(px(layout::SPACE_SM))
+                    .child(plot)
+                    .into_any_element()
+            } else {
+                plot
             };
-            if series.use_time_axis() {
-                return Rc::new(series).series_plot(id, t, None);
-            }
         }
         let color = gpui::Hsla::from(t.accent);
         // The chart reads the x scale in layout, paint and hover. Avoid
@@ -549,15 +599,6 @@ impl Snapshot {
         };
         let main = id == 0;
         let plot_id = ("result-plot", id);
-        if data.is_empty() {
-            return div()
-                .child(if self.kind == Kind::Scatter {
-                    "No numeric pairs to plot. Choose two numeric columns."
-                } else {
-                    "No rows to plot. Choose another column or try Row count."
-                })
-                .into_any_element();
-        }
         // A filter can leave one category. An area with no segment would
         // vanish, so give that point the same marker as the line chart.
         let kind = if self.kind == Kind::Area && data.len() == 1 {
@@ -569,12 +610,7 @@ impl Snapshot {
         let show_values =
             main && data.len() <= 8 && data.iter().all(|(_, v)| v.fract() == 0. && v.abs() < 1e6);
         let plot = match kind {
-            Kind::Scatter => {
-                let numeric = data
-                    .iter()
-                    .filter_map(|(x, y)| Some((number(Some(x))?, *y)));
-                points::Data::scatter(numeric).plot(id, t)
-            }
+            Kind::Scatter => unreachable!("scatter points use the numeric series renderer"),
             Kind::Bar => {
                 let bars = BarChart::new(data)
                     .id(plot_id)
@@ -1280,6 +1316,10 @@ mod tests {
             ]
         );
         let encoded = serde_json::to_string(&saved).unwrap();
+        let cached = saved.prepared_series().unwrap();
+        assert_eq!(cached.marks.len(), 2);
+        assert!(Rc::ptr_eq(cached, saved.prepared_series().unwrap()));
+        assert_eq!(serde_json::to_string(&saved).unwrap(), encoded);
         let restored: Snapshot = serde_json::from_str(&encoded).unwrap();
         assert_eq!(saved, restored);
         assert_eq!(restored.tone, visual::Tone::Warning);
@@ -1390,6 +1430,9 @@ mod tests {
         };
         let card = Snapshot::project(&data, spec);
         assert_eq!(card.points[0].0, card.points[1].0);
+        let cached = card.prepared_series().unwrap();
+        assert_eq!(cached.marks[0].x, cached.marks[1].x);
+        assert!(Rc::ptr_eq(cached, card.prepared_series().unwrap()));
     }
 
     #[test]
