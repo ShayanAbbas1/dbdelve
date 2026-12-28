@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 pub(super) mod points;
 
-// Keep the row sample and point count bounded for pinned chart snapshots.
+// Keep pins compatible with the on-disk point limit even for larger samples.
 pub(super) const LIMIT: usize = 256;
 // Pinned charts share one sidebar and are loaded together.
 const MAX_CARDS: usize = 24;
@@ -396,18 +396,26 @@ impl Axis {
 
 impl Snapshot {
     pub(super) fn project(result: &db::QueryResult, spec: Spec) -> Self {
+        // Count repeated categories across the dashboard-sized sample. Raw
+        // series still need one stored point per observation.
+        let sample = if spec.y.is_none() {
+            board_data::LIMIT
+        } else {
+            LIMIT
+        };
+        let rows = &result.rows[..result.rows.len().min(sample)];
         let dated = spec.kind == Kind::Line
-            && result
-                .rows
+            && rows
                 .iter()
-                .take(LIMIT)
                 .all(|row| row.get(spec.x).and_then(points::date).is_some());
         let mut points = Vec::<(String, f64)>::new();
-        let mut groups = HashMap::new();
+        let mut groups = HashMap::<_, usize>::new();
         let mut labels = HashSet::new();
+        let mut suffixes = HashMap::new();
         let mut used = 0;
         let mut oversized = 0;
-        for row in result.rows.iter().take(LIMIT) {
+        let mut omitted = 0;
+        for row in rows {
             let key = row.get(spec.x);
             let value = match spec.y {
                 Some(y) => {
@@ -421,12 +429,16 @@ impl Snapshot {
                         oversized += 1;
                         continue;
                     }
-                    let slot = *groups.entry(key).or_insert(points.len());
-                    if let Some(point) = points.get_mut(slot) {
-                        point.1 += 1.;
+                    if let Some(&slot) = groups.get(&key) {
+                        points[slot].1 += 1.;
                         used += 1;
                         continue;
                     }
+                    if points.len() == LIMIT {
+                        omitted += 1;
+                        continue;
+                    }
+                    groups.insert(key, points.len());
                     1.
                 }
             };
@@ -447,10 +459,15 @@ impl Snapshot {
                 Some(text) => short(text),
             };
             let mut label = base.clone();
-            let mut suffix = 2;
-            while !dated && !labels.insert(label.clone()) {
-                label = format!("{base} · {suffix}");
-                suffix += 1;
+            if !dated && !labels.insert(label.clone()) {
+                let suffix = suffixes.entry(base.clone()).or_insert(1);
+                loop {
+                    *suffix += 1;
+                    label = format!("{base} · {suffix}");
+                    if labels.insert(label.clone()) {
+                        break;
+                    }
+                }
             }
             points.push((label, value));
             used += 1;
@@ -458,12 +475,16 @@ impl Snapshot {
         let [x, y] = axis_names(result, spec);
         let title = format!("{y} by {x}");
         let total = result.rows.len();
-        let mut coverage = row_readout(used, total.min(LIMIT));
-        if total > LIMIT {
+        let mut coverage = row_readout(used, rows.len());
+        if total > sample {
             coverage.push_str(&format!(
-                " · first {LIMIT} of {} fetched",
+                " · first {} of {} fetched",
+                group_thousands(sample as u64),
                 group_thousands(total as u64)
             ));
+        }
+        if omitted > 0 {
+            coverage.push_str(&format!(" · first {LIMIT} categories · {omitted} skipped"));
         }
         if oversized > 0 {
             coverage.push_str(&format!(" · {oversized} oversized labels skipped"));
@@ -1323,13 +1344,34 @@ mod tests {
     }
 
     #[test]
+    fn row_counts_continue_after_the_last_displayed_category() {
+        let names = (0..=LIMIT)
+            .map(|i| format!("region-{i}"))
+            .collect::<Vec<_>>();
+        let mut rows = names.iter().map(|s| [Some(s.as_str())]).collect::<Vec<_>>();
+        rows.push(rows[0]);
+        let result = db::result(
+            &["region"],
+            &rows.iter().map(|r| r.as_slice()).collect::<Vec<_>>(),
+        );
+        let card = Snapshot::project(&result, Spec::suggest(&result));
+        assert_eq!(card.points.len(), LIMIT);
+        assert_eq!(card.points[0].1, 2.);
+        assert!(card.coverage.contains("257 of 258 rows"));
+        assert!(card.coverage.contains("first 256 categories · 1 skipped"));
+    }
+
+    #[test]
     fn coverage_distinguishes_the_plot_bound_from_a_partial_fetch() {
         let row = [Some("APAC"), Some("42")];
-        let mut result = db::result(&["region", "orders"], &vec![row.as_slice(); LIMIT + 1]);
+        let mut result = db::result(
+            &["region", "orders"],
+            &vec![row.as_slice(); board_data::LIMIT + 1],
+        );
         result.capped_from = Some(10000);
         let card = Snapshot::project(&result, Spec::suggest(&result));
-        assert_eq!(card.points, [("APAC".into(), LIMIT as f64)]);
-        assert!(card.coverage.contains("first 256 of 257 fetched"));
+        assert_eq!(card.points, [("APAC".into(), board_data::LIMIT as f64)]);
+        assert!(card.coverage.contains("first 2,000 of 2,001 fetched"));
         assert!(card.coverage.contains("partial result"));
     }
 

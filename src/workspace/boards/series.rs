@@ -42,24 +42,26 @@ pub(super) fn grouped(data: &db::QueryResult, card: &Card, rows: &[usize]) -> Vi
     // A category with no numeric pair must not take a slot from a
     // visible series. Compute the same eligibility for the full palette
     // and for the selection so filtering doesn't change its colors.
-    let scatter = (card.kind == Kind::Scatter).then(|| {
-        let y = card.y.expect("validated scatter y");
-        data.rows.iter().map(|r| pair(r, x, y)).collect::<Vec<_>>()
-    });
-    let mut skipped = 0;
-    let valid;
-    let rows = if let Some(pairs) = &scatter {
-        valid = rows
-            .iter()
-            .copied()
-            .filter(|&r| pairs[r].is_some())
-            .collect::<Vec<_>>();
-        skipped = rows.len() - valid.len();
-        valid.as_slice()
-    } else {
-        rows
-    };
-    let (groups, gs) = categories(data, rows, card.dataset, group, true);
+    let values: Vec<_> = data
+        .rows
+        .iter()
+        .map(|row| {
+            if card.kind == Kind::Scatter {
+                pair(row, x, card.y.expect("validated scatter y"))
+            } else if card.aggregate == Aggregate::Count {
+                Some((0., 1.))
+            } else {
+                number(card.y.and_then(|y| row.get(y))).map(|v| (0., v))
+            }
+        })
+        .collect();
+    let valid: Vec<_> = rows
+        .iter()
+        .copied()
+        .filter(|&r| values[r].is_some())
+        .collect();
+    let skipped = rows.len() - valid.len();
+    let (groups, gs) = categories(data, &valid, card.dataset, group, true);
     let mut points = Data {
         groups: vec![String::new(); SERIES],
         ..Default::default()
@@ -69,7 +71,7 @@ pub(super) fn grouped(data: &db::QueryResult, card: &Card, rows: &[usize]) -> Vi
     // outside the first palette can need a newly vacant slot.
     let mut order = HashMap::new();
     for (index, row) in data.rows.iter().enumerate() {
-        if scatter.as_ref().is_some_and(|pairs| pairs[index].is_none()) {
+        if values[index].is_none() {
             continue;
         }
         let next = order.len();
@@ -89,19 +91,34 @@ pub(super) fn grouped(data: &db::QueryResult, card: &Card, rows: &[usize]) -> Vi
         keys.push((slot, g.key));
     }
     let mut omitted = 0;
-    if let Some(pairs) = scatter {
-        for (&row, group) in rows.iter().zip(gs) {
+    if card.kind == Kind::Scatter {
+        for (&row, group) in valid.iter().zip(gs) {
             if let Some(&slot) = slots.get(group) {
-                let (x, y) = pairs[row].expect("filtered numeric pair");
+                let (x, y) = values[row].expect("filtered numeric pair");
                 points.marks.push(Mark { x, y, group: slot });
             }
         }
     } else {
-        let (bands, xs) = categories(data, rows, card.dataset, x, true);
+        // Lines keep empty intervals as gaps. Only bars with a drawable
+        // series spend a category slot, and a stack always stays together.
+        let mut visible = valid
+            .iter()
+            .copied()
+            .zip(gs)
+            .filter_map(|(row, series)| Some((row, *slots.get(series)?)))
+            .peekable();
+        let bars;
+        let axis = if card.kind == Kind::Bar {
+            bars = visible.clone().map(|(r, _)| r).collect::<Vec<_>>();
+            bars.as_slice()
+        } else {
+            rows
+        };
+        let (bands, xs) = categories(data, axis, card.dataset, x, true);
         let mut cells = vec![];
         let mut pairs = HashMap::new();
-        for ((&row, column), series) in rows.iter().zip(xs).zip(gs) {
-            let Some(&slot) = slots.get(series) else {
+        for (&row, column) in axis.iter().zip(xs) {
+            let Some((_, slot)) = visible.next_if(|&(r, _)| row == r) else {
                 continue;
             };
             let index = if card.aggregate == Aggregate::None {
@@ -112,9 +129,9 @@ pub(super) fn grouped(data: &db::QueryResult, card: &Card, rows: &[usize]) -> Vi
             if index == cells.len() {
                 cells.push((column, slot, Measure::default()));
             }
-            if !cells[index].2.push(data, row, card) {
-                skipped += 1;
-            }
+            cells[index]
+                .2
+                .add(values[row].expect("filtered measure").1, card.aggregate);
         }
         for (column, slot, total) in cells {
             let Some(v) = total.result(card) else {
@@ -442,6 +459,45 @@ mod tests {
         };
         assert_eq!(long.points.marks.len(), 2_000);
         assert_eq!(long.points.bands[1_999], "1999");
+    }
+
+    #[test]
+    fn empty_series_and_bands_do_not_hide_real_measures_or_close_line_gaps() {
+        let names = (0..=chart::LIMIT)
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>();
+        let mut rows = names
+            .iter()
+            .map(|name| [Some(name.as_str()), None, Some(name.as_str())])
+            .collect::<Vec<_>>();
+        rows.extend([
+            [Some("A"), Some("2"), Some("G")],
+            [Some("B"), None, Some("G")],
+            [Some("C"), Some("4"), Some("G")],
+        ]);
+        let data = db::result(
+            &["X", "Y", "Group"],
+            &rows.iter().map(|r| r.as_slice()).collect::<Vec<_>>(),
+        );
+        let mut card: Card = serde_json::from_str(
+            r#"{"title":"Grouped","kind":"bar","x":0,"y":1,"group":2,"aggregate":"sum"}"#,
+        )
+        .unwrap();
+        let all = (0..rows.len()).collect::<Vec<_>>();
+        let bars = project(&data, &card, &all);
+        assert_eq!(bars.skipped, names.len() + 1);
+        let Content::Series(bars) = bars.content else {
+            panic!()
+        };
+        assert_eq!(bars.points.bands, ["A", "C"]);
+        assert_eq!(bars.counts(), (2, 1));
+        card.kind = Kind::Line;
+        let Content::Series(lines) = project(&data, &card, &all).content else {
+            panic!()
+        };
+        assert_eq!(lines.counts(), (2, 1));
+        assert_eq!(lines.points.marks[1].x - lines.points.marks[0].x, 2.);
+        assert_eq!(lines.points.groups[0], "G");
     }
 
     #[test]

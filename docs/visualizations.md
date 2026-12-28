@@ -3,8 +3,10 @@
 Open **Chart** on a table or a query result. The chart suggests a label
 column for X and a different numeric column for Y. For a single column or
 many repeated categories, it can suggest **Row count** instead. Counts use
-the first 256 fetched rows at most. Select a numeric Y to see individual
-values in result order. You can select ID columns manually.
+up to 2,000 fetched rows and show the first 256 distinct categories.
+Later occurrences of those categories still count. The chart reports
+skipped rows. Select a numeric Y to plot the first 256 rows individually
+in result order. You can select ID columns manually.
 
 Choose **New board** to open a dashboard tab alongside queries and grids.
 Switching tabs keeps each dashboard’s filters, history and fetched rows.

@@ -256,24 +256,35 @@ impl Measure {
             add_compensated(&mut self.value, &mut self.corrections[0], top);
             add_compensated(&mut self.denominator, &mut self.corrections[1], bottom);
         } else {
+            let parse = match card.kind {
+                Kind::Ranking | Kind::Heatmap | Kind::Kpi => operand,
+                _ => number,
+            };
             let value = if card.aggregate == Aggregate::Count {
                 1.
-            } else if let Some(value) = number(card.y.and_then(cell)) {
+            } else if let Some(value) = parse(card.y.and_then(cell)) {
                 value
             } else {
                 return false;
             };
-            match card.aggregate {
-                Aggregate::Sum | Aggregate::Avg => {
-                    add_compensated(&mut self.value, &mut self.corrections[0], value)
-                }
-                Aggregate::Min if self.count > 0 => self.value = self.value.min(value),
-                Aggregate::Max if self.count > 0 => self.value = self.value.max(value),
-                _ => self.value += value,
-            }
+            self.add(value, card.aggregate);
+            return true;
         }
         self.count += 1;
         true
+    }
+
+    fn add(&mut self, value: f64, aggregate: Aggregate) {
+        self.populated = true;
+        match aggregate {
+            Aggregate::Sum | Aggregate::Avg => {
+                add_compensated(&mut self.value, &mut self.corrections[0], value)
+            }
+            Aggregate::Min if self.count > 0 => self.value = self.value.min(value),
+            Aggregate::Max if self.count > 0 => self.value = self.value.max(value),
+            _ => self.value += value,
+        }
+        self.count += 1;
     }
 
     fn denominator(&self) -> f64 {
@@ -285,21 +296,21 @@ impl Measure {
             return None;
         }
         let top = self.value + self.corrections[0];
-        match card.aggregate {
-            Aggregate::Avg => Some(top / self.count as f64),
+        let value = match card.aggregate {
+            Aggregate::Avg => top / self.count as f64,
             Aggregate::Ratio => {
                 let bottom = self.denominator();
-                if bottom == 0. || !bottom.is_finite() || !top.is_finite() {
+                if bottom == 0. || !bottom.is_finite() {
                     return None;
                 }
-                let ratio = top / bottom;
-                (ratio.is_finite()
-                    && (ratio != 0. || top == 0.)
-                    && (card.format != visual::Format::Percent || (100. * ratio).is_finite()))
-                .then_some(ratio)
+                top / bottom
             }
-            _ => Some(top),
-        }
+            _ => top,
+        };
+        (value.is_finite()
+            && (value != 0. || top == 0.)
+            && (card.format != visual::Format::Percent || (100. * value).is_finite()))
+        .then_some(value)
     }
 }
 
@@ -2475,6 +2486,28 @@ mod tests {
         }
         assert_eq!(number(Some("1e-500")), None);
         assert_eq!(number(Some("0e-500")), Some(0.));
+    }
+
+    #[test]
+    fn kpi_measures_keep_finite_values_outside_plot_coordinates() {
+        let mut card: Card =
+            serde_json::from_str(r#"{"title":"Total","kind":"kpi","y":0,"aggregate":"sum"}"#)
+                .unwrap();
+        let measure = |card: &Card, a: &str, b: &str| {
+            let data = db::result(&["amount"], &[&[Some(a)], &[Some(b)]]);
+            let view = project(&data, card, &[0, 1]);
+            assert_eq!(view.skipped, 0);
+            let Content::Kpi(_, value) = view.content else {
+                panic!()
+            };
+            value
+        };
+        assert_eq!(measure(&card, "1e100", "2"), Some(1e100));
+        assert_eq!(measure(&card, "1e308", "1e308"), None);
+        card.aggregate = Aggregate::Avg;
+        assert_eq!(measure(&card, "1e-100", "0"), Some(5e-101));
+        card.format = visual::Format::Percent;
+        assert_eq!(measure(&card, "1e307", "0"), None);
     }
 
     #[test]
