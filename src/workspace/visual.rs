@@ -293,10 +293,14 @@ impl Card {
             return Err("Only a ratio uses a denominator column.");
         }
         if self.group.is_some()
-            && (!matches!(self.kind, Kind::Heatmap | Kind::Line | Kind::Bar)
-                || self.x == self.group)
+            && (!matches!(
+                self.kind,
+                Kind::Heatmap | Kind::Line | Kind::Bar | Kind::Scatter
+            ) || self.x == self.group)
         {
-            return Err("A group must differ from x and requires a heatmap, bar or line.");
+            return Err(
+                "A group must differ from x and requires a heatmap, bar, line or scatter plot.",
+            );
         }
         if self.kind != Kind::Heatmap && self.relative {
             return Err("Only a heatmap supports relative shading.");

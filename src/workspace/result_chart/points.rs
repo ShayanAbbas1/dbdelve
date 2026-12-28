@@ -171,7 +171,7 @@ impl Data {
                 .map_or_else(|| Domain::of(self.marks.iter().map(|p| p.y)), |b| b.y),
             bars,
             data: self.clone(),
-            inks: if self.bands.is_empty() {
+            inks: if self.groups.is_empty() {
                 [t.accent; SERIES]
             } else {
                 palette(t)
@@ -469,12 +469,17 @@ impl Plot for Points {
                 window.paint_quad(gpui::fill(frame, gpui::Hsla::from(self.inks[mark.group])));
             }
         } else if self.data.bands.is_empty() {
+            let r = px(if self.data.marks.len() > super::LIMIT {
+                2.
+            } else {
+                4.
+            });
             for mark in &self.data.marks {
                 let centre = self.area.origin + self.local(mark);
-                let disc = Bounds::new(centre - point(px(4.), px(4.)), size(px(8.), px(8.)));
+                let disc = Bounds::new(centre - point(r, r), size(r * 2., r * 2.));
                 window.paint_quad(
-                    gpui::fill(disc, gpui::Hsla::from(self.theme.accent.alpha(0.8)))
-                        .corner_radii(px(4.)),
+                    gpui::fill(disc, gpui::Hsla::from(self.inks[mark.group].alpha(0.8)))
+                        .corner_radii(r),
                 );
             }
         } else {

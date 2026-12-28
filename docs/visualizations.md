@@ -112,7 +112,10 @@ a region and a range of months to recalculate the whole board.
 - A `ranking` supports bar chart measures and ratios. It sorts the measures
   from highest to lowest. Use `limit` for 1–36 entries (default 6). Click a bar to filter
   the board by that category.
-- A `scatter` card plots numeric `x` and `y` pairs. A `line` card can
+- A `scatter` card plots numeric `x` and `y` pairs. Use `group` to color
+  up to six series and click a legend entry to filter the board.
+  For example, use `scatter {title="Sensors", x="temperature", y="pressure", group="site"}`.
+  A `line` card can
   use `group` to split up to six series by category. Order the query by
   `x` to draw periods in order. Missing values leave gaps.
   A `bar` with `group` and an aggregate places up to six series side by
@@ -140,9 +143,9 @@ a region and a range of months to recalculate the whole board.
 - A `table` shows six rows and 12 columns per page. Use **Previous columns**
   and **Next columns** for wide results. Omit `x`, `y` and `aggregate`.
 - A board accepts one to eight datasets of up to 2,000 fetched rows each.
-  Together they can have up to 512 columns and 4 MiB of serialized data. Lines and areas use up to 2,000
+  Together they can have up to 512 columns and 4 MiB of serialized data. Lines, areas and scatter plots use up to 2,000
   observations. Single lines above 256 points omit dots. Bars show up to
-  256 categories and scatter uses the first 256 rows. Totals apply to the
+  256 categories. Dense scatter plots use smaller dots. Totals apply to the
   board rows in the current selection. For whole-table totals, aggregate in
   SQL before creating the board.
 
@@ -622,8 +625,8 @@ unrelated columns happen to have the same name.
 
 Open **Export** in the dashboard toolbar. Choose **Dashboard as HTML** for
 a single file that opens offline in a browser. Use **Jump to a card** to
-navigate, search the text or print the report. The layout adapts to narrow
-screens. The snapshot summarizes the first 12 filter selections, counts any
+navigate, search the text or print the report. On narrow cards, select
+**Enlarge chart** to read fine details and scroll horizontally. The snapshot summarizes the first 12 filter selections, counts any
 remaining selections and lists the control settings.
 It contains no scripts, refresh queries or live database connection.
 

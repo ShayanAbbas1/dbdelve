@@ -614,7 +614,7 @@ impl Panel<'_> {
                 }
                 self.chart(card, &points);
             }
-            Content::Lines(series) => self.chart(card, &series.points),
+            Content::Series(series) => self.chart(card, &series.points),
             Content::Scatter(points) => self.chart(card, points),
             Content::Map(map) => self.map(&map.layer(&set.data, &set.visible))?,
             Content::Drawing(..) => self.drawing(card),
@@ -697,7 +697,12 @@ impl Panel<'_> {
                 .unwrap();
             }
             if card.kind == Kind::Scatter || data.marks.len() <= 256 || prev.is_none() {
-                write!(out, "<circle cx='{px1}' cy='{py1}' r='3' fill='{ink}'/>").unwrap();
+                let r = if card.kind == Kind::Scatter && data.marks.len() > chart::LIMIT {
+                    2
+                } else {
+                    3
+                };
+                write!(out, "<circle cx='{px1}' cy='{py1}' r='{r}' fill='{ink}'/>").unwrap();
             }
         }
         let ticks = if matches!(data.cadence, Some(Cadence::Month)) {
@@ -765,7 +770,20 @@ impl Panel<'_> {
             let fill = if shape.fill { c } else { "none" };
             let outline = shape.stroke_tone.map_or(c, ink);
             let width = shape.stroke;
-            write!(out, "<g opacity='{}'>", shape.opacity).unwrap();
+            // GPUI draws closed paths in two passes. Preserve the overlap
+            // between a translucent fill and its independently painted edge.
+            let alpha = shape.opacity;
+            if shape.fill
+                && width > 0.
+                && !matches!(
+                    shape.geometry,
+                    Geometry::Rect { .. } | Geometry::Circle { .. }
+                )
+            {
+                write!(out, "<g fill-opacity='{alpha}' stroke-opacity='{alpha}'>").unwrap();
+            } else {
+                write!(out, "<g opacity='{alpha}'>").unwrap();
+            }
             if let Some(tip) = &shape.tooltip {
                 write!(out, "<title>{}</title>", escape(tip)).unwrap();
             }
@@ -930,6 +948,7 @@ mod tests {
             {kind="rect",x=0,y=0,w=100,h=100,stroke=12,fill=false},
             {kind="circle",x=50,y=50,r=20,stroke=4,fill=false},
             {kind="sector",x=50,y=50,r=40,inner=30,start=0,finish=360,fill=false},
+            {kind="diamond",x=10,y=10,w=30,h=40,stroke=2,opacity=0.5},
         }}}}"#;
         let input = visual::script::Input {
             data: Arc::new(db::result(&["x"], &[&[Some("1")]])),
@@ -947,7 +966,8 @@ mod tests {
         .drawing(&result.spec.cards[0]);
         assert!(out.contains("x='6' y='6' width='88' height='88'"));
         assert!(out.contains("cx='50' cy='50' r='18'"));
-        assert_eq!(out.matches("<polygon ").count(), 2);
+        assert!(out.contains("fill-opacity='0.5' stroke-opacity='0.5'"));
+        assert_eq!(out.matches("<polygon ").count(), 4);
     }
 
     #[test]

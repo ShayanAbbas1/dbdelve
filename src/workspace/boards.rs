@@ -309,8 +309,8 @@ enum Content {
     Drawing(drawing::Measurements, Arc<Vec<Category>>),
     Kpi(String, Option<f64>),
     Plot(Snapshot, Arc<Vec<Category>>),
-    Scatter(chart::points::Data),
-    Lines(series::Lines),
+    Scatter(Rc<chart::points::Data>),
+    Series(series::Series),
     Map(geography::Map),
     Ranking(rich::Ranking),
     Heatmap(rich::Heatmap),
@@ -381,8 +381,10 @@ fn project(data: &db::QueryResult, card: &Card, rows: &[usize]) -> View {
             };
         }
         Kind::Heatmap => return rich::heatmap(data, card, rows),
+        Kind::Line | Kind::Bar | Kind::Scatter if card.group.is_some() => {
+            return series::grouped(data, card, rows);
+        }
         Kind::Scatter => return series::scatter(data, card, rows),
-        Kind::Line | Kind::Bar if card.group.is_some() => return series::lines(data, card, rows),
         Kind::Map => return geography::map(data, card),
         _ => {}
     }
@@ -1771,10 +1773,14 @@ impl Canvas {
             Content::Scatter(points) => {
                 item = item
                     .child(head)
-                    .child(div().h(px(chart_height)).child(points.plot(i + 100, t)));
+                    .child(
+                        div()
+                            .h(px(chart_height))
+                            .child(points.series_plot(i + 100, t, None)),
+                    );
             }
-            Content::Lines(lines) => {
-                item = item.child(head).child(lines.render(i, busy, t, cx));
+            Content::Series(series) => {
+                item = item.child(head).child(series.render(i, busy, t, cx));
             }
             Content::Map(map) => {
                 let set = self.projection(card.dataset);

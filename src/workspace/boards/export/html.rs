@@ -31,10 +31,17 @@ strong { display:block; color:var(--ink); font-size:2rem; margin-top:8px }
 table { border-collapse:collapse; width:100%; font-size:.92rem }
 th,td { text-align:left; padding:6px 10px; min-width:7em; border-bottom:1px solid #dfe5ee }
 th { color:var(--ink) }
+article { container-type:inline-size }
+.zoom, .zoom + label { display:none }
+@container (max-width:540px) {
+  .zoom, .zoom + label { display:inline-block; margin:10px 6px 0 0; font-size:.9rem; cursor:pointer }
+  .zoom:checked + label + .scroll > svg { min-width:max(720px,var(--full)) }
+}
 @media(max-width:850px), print { article { grid-column:1/-1 } }
 @media print {
   body,header { background:white; color:#1b2c40; padding:0 }
-  nav { display:none }
+  nav, .zoom, .zoom + label { display:none }
+  article { container-type:normal }
   main { display:block }
   .scroll { overflow:visible }
   th,td { min-width:0; padding:3px }
@@ -108,7 +115,8 @@ impl Report {
                     } else {
                         460
                     };
-                    write!(out, "<div class='scroll'><svg xmlns='http://www.w3.org/2000/svg' viewBox='-4 -8 {} {}' style='--minimum:{minimum}px' role='img'><title>{}</title>", w + 8., h + 16., escape(&card.title)).unwrap();
+                    write!(out, "<input class='zoom' type='checkbox' id='zoom{i}'><label for='zoom{i}'>Enlarge chart</label>").unwrap();
+                    write!(out, "<div class='scroll'><svg xmlns='http://www.w3.org/2000/svg' viewBox='-4 -8 {} {}' style='--minimum:{minimum}px;--full:{w}px' role='img'><title>{}</title>", w + 8., h + 16., escape(&card.title)).unwrap();
                     Panel {
                         out: &mut out,
                         w,

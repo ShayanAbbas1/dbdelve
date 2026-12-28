@@ -229,7 +229,7 @@ impl Canvas {
             }
             Content::Plot(plot, _) => item["points"] = plot.points.len().into(),
             Content::Scatter(points) => item["points"] = points.marks.len().into(),
-            Content::Lines(lines) => {
+            Content::Series(lines) => {
                 let (points, series) = lines.counts();
                 item["points"] = points.into();
                 item["series"] = series.into();
@@ -293,7 +293,7 @@ mod tests {
             filtered.views[0].content,
             Content::Kpi(_, Some(2040.))
         ));
-        let Content::Lines(lines) = &filtered.views[3].content else {
+        let Content::Series(lines) = &filtered.views[3].content else {
             panic!()
         };
         assert_eq!(lines.counts(), (2, 1));

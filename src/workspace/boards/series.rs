@@ -4,44 +4,61 @@
 use super::*;
 use chart::points::{Bars, Data, Mark, SERIES, palette};
 
-pub(super) fn scatter(data: &db::QueryResult, card: &Card, rows: &[usize]) -> View {
-    let x = card.x.expect("validated scatter x");
-    let y = card.y.expect("validated scatter y");
-    let points = rows.iter().take(chart::LIMIT).filter_map(|&row| {
-        let r = &data.rows[row];
-        Some((number(r.get(x))?, number(r.get(y))?))
-    });
-    let points = Data::scatter(points);
-    let mut caption = format!(
+fn pair(row: &db::Row, x: usize, y: usize) -> Option<(f64, f64)> {
+    Some((number(row.get(x))?, number(row.get(y))?))
+}
+
+fn scatter_caption(data: &db::QueryResult, x: usize, y: usize) -> String {
+    format!(
         "{} × {}",
         short(&data.columns[x].name),
         short(&data.columns[y].name)
-    );
-    let skipped = rows.len().min(chart::LIMIT) - points.marks.len();
-    if skipped > 0 {
-        caption.push_str(&format!(" · {skipped} skipped"));
-    }
-    if rows.len() > chart::LIMIT {
-        caption.push_str(&format!(" · First {} of {} rows", chart::LIMIT, rows.len()));
-    }
+    )
+}
+
+pub(super) fn scatter(data: &db::QueryResult, card: &Card, rows: &[usize]) -> View {
+    let x = card.x.expect("validated scatter x");
+    let y = card.y.expect("validated scatter y");
+    // Dashboard inputs are already bounded. A second prefix cap hid
+    // outliers and could return an empty chart after a run of NULLs.
+    let points = Data::scatter(rows.iter().filter_map(|&r| pair(&data.rows[r], x, y)));
     View {
-        skipped,
-        content: Content::Scatter(points),
-        caption,
+        skipped: rows.len() - points.marks.len(),
+        content: Content::Scatter(Rc::new(points)),
+        caption: scatter_caption(data, x, y),
     }
 }
 
-pub(super) struct Lines {
+pub(super) struct Series {
     pub(super) points: Rc<Data>,
     bars: Option<Rc<Bars>>,
     height: f32,
     keys: Vec<(usize, Selection)>,
 }
 
-pub(super) fn lines(data: &db::QueryResult, card: &Card, rows: &[usize]) -> View {
+pub(super) fn grouped(data: &db::QueryResult, card: &Card, rows: &[usize]) -> View {
     let x = card.x.expect("validated series x");
     let group = card.group.expect("validated series group");
-    let (bands, xs) = categories(data, rows, card.dataset, x, true);
+    // A category with no numeric pair must not take a slot from a
+    // visible series. Compute the same eligibility for the full palette
+    // and for the selection so filtering doesn't change its colors.
+    let scatter = (card.kind == Kind::Scatter).then(|| {
+        let y = card.y.expect("validated scatter y");
+        data.rows.iter().map(|r| pair(r, x, y)).collect::<Vec<_>>()
+    });
+    let mut skipped = 0;
+    let valid;
+    let rows = if let Some(pairs) = &scatter {
+        valid = rows
+            .iter()
+            .copied()
+            .filter(|&r| pairs[r].is_some())
+            .collect::<Vec<_>>();
+        skipped = rows.len() - valid.len();
+        valid.as_slice()
+    } else {
+        rows
+    };
     let (groups, gs) = categories(data, rows, card.dataset, group, true);
     let mut points = Data {
         groups: vec![String::new(); SERIES],
@@ -51,7 +68,10 @@ pub(super) fn lines(data: &db::QueryResult, card: &Card, rows: &[usize]) -> View
     // Reserve each series' original color through filtering. Only a group
     // outside the first palette can need a newly vacant slot.
     let mut order = HashMap::new();
-    for row in &data.rows {
+    for (index, row) in data.rows.iter().enumerate() {
+        if scatter.as_ref().is_some_and(|pairs| pairs[index].is_none()) {
+            continue;
+        }
         let next = order.len();
         order.entry(row.get(group)).or_insert(next);
     }
@@ -68,59 +88,72 @@ pub(super) fn lines(data: &db::QueryResult, card: &Card, rows: &[usize]) -> View
         points.groups[slot] = g.label.clone();
         keys.push((slot, g.key));
     }
-    let mut skipped = 0;
-    let mut cells = vec![];
-    let mut pairs = HashMap::new();
-    for ((&row, column), series) in rows.iter().zip(xs).zip(gs) {
-        let Some(&slot) = slots.get(series) else {
-            continue;
-        };
-        let index = if card.aggregate == Aggregate::None {
-            cells.len()
-        } else {
-            *pairs.entry((column, slot)).or_insert(cells.len())
-        };
-        if index == cells.len() {
-            cells.push((column, slot, Measure::default()));
-        }
-        if !cells[index].2.push(data, row, card) {
-            skipped += 1;
-        }
-    }
     let mut omitted = 0;
-    for (column, slot, total) in cells {
-        let Some(v) = total.result(card) else {
-            continue;
-        };
-        // Keep all bounded line observations. For bars limit whole bands
-        // so an omitted observation cannot change the height of a stack.
-        if (card.kind == Kind::Bar && column >= chart::LIMIT) || !chart::plottable(v) {
-            omitted += 1;
-        } else {
-            points.marks.push(Mark {
-                x: column as f64,
-                y: v,
-                group: slot,
-            });
+    if let Some(pairs) = scatter {
+        for (&row, group) in rows.iter().zip(gs) {
+            if let Some(&slot) = slots.get(group) {
+                let (x, y) = pairs[row].expect("filtered numeric pair");
+                points.marks.push(Mark { x, y, group: slot });
+            }
+        }
+    } else {
+        let (bands, xs) = categories(data, rows, card.dataset, x, true);
+        let mut cells = vec![];
+        let mut pairs = HashMap::new();
+        for ((&row, column), series) in rows.iter().zip(xs).zip(gs) {
+            let Some(&slot) = slots.get(series) else {
+                continue;
+            };
+            let index = if card.aggregate == Aggregate::None {
+                cells.len()
+            } else {
+                *pairs.entry((column, slot)).or_insert(cells.len())
+            };
+            if index == cells.len() {
+                cells.push((column, slot, Measure::default()));
+            }
+            if !cells[index].2.push(data, row, card) {
+                skipped += 1;
+            }
+        }
+        for (column, slot, total) in cells {
+            let Some(v) = total.result(card) else {
+                continue;
+            };
+            // Keep all bounded line observations. For bars limit whole bands
+            // so an omitted observation cannot change the height of a stack.
+            if (card.kind == Kind::Bar && column >= chart::LIMIT) || !chart::plottable(v) {
+                omitted += 1;
+            } else {
+                points.marks.push(Mark {
+                    x: column as f64,
+                    y: v,
+                    group: slot,
+                });
+            }
+        }
+        points.marks.sort_by_key(|p| (p.group, p.x as usize));
+        let used = points
+            .marks
+            .iter()
+            .map(|p| p.x as usize + 1)
+            .max()
+            .unwrap_or(0);
+        points.bands = bands.into_iter().take(used).map(|b| b.label).collect();
+        if card.kind == Kind::Line {
+            points.use_time_axis();
         }
     }
-    points.marks.sort_by_key(|p| (p.group, p.x as usize));
-    let used = points
-        .marks
-        .iter()
-        .map(|p| p.x as usize + 1)
-        .max()
-        .unwrap_or(0);
-    points.bands = bands.into_iter().take(used).map(|b| b.label).collect();
-    if card.kind == Kind::Line {
-        points.use_time_axis();
-    }
-    let mut caption = caption(data, card, skipped);
-    caption.push_str(&format!(
-        " by {} · {}",
-        short(&data.columns[x].name),
-        short(&data.columns[group].name)
-    ));
+    let mut caption = if card.kind == Kind::Scatter {
+        scatter_caption(data, x, card.y.expect("validated scatter y"))
+    } else {
+        format!(
+            "{} by {}",
+            caption(data, card, skipped),
+            short(&data.columns[x].name)
+        )
+    };
+    caption.push_str(&format!(" · {}", short(&data.columns[group].name)));
     if groups.len() > SERIES {
         caption.push_str(&format!(" · First {SERIES} of {} series", groups.len()));
     }
@@ -135,7 +168,7 @@ pub(super) fn lines(data: &db::QueryResult, card: &Card, rows: &[usize]) -> View
     let height = card.height.map_or(190., |h| (h as f32 - 100.).max(120.));
     View {
         skipped,
-        content: Content::Lines(Lines {
+        content: Content::Series(Series {
             points: Rc::new(points),
             bars,
             height,
@@ -145,7 +178,7 @@ pub(super) fn lines(data: &db::QueryResult, card: &Card, rows: &[usize]) -> View
     }
 }
 
-impl Lines {
+impl Series {
     pub(super) fn counts(&self) -> (usize, usize) {
         (self.points.marks.len(), self.keys.len())
     }
@@ -205,7 +238,7 @@ mod tests {
             r#"{"title":"Revenue","kind":"line","x":0,"group":1,"y":2,"aggregate":"sum"}"#,
         )
         .unwrap();
-        let Content::Lines(lines) = project(&data, &card, &[0, 1, 2]).content else {
+        let Content::Series(lines) = project(&data, &card, &[0, 1, 2]).content else {
             panic!()
         };
         let marks = &lines.points.marks;
@@ -254,7 +287,7 @@ mod tests {
         .unwrap();
         let view = project(&data, &card, &[0, 1, 2, 3, 4]);
         assert!(view.caption.contains("1 skipped"));
-        let Content::Lines(lines) = view.content else {
+        let Content::Series(lines) = view.content else {
             panic!()
         };
         assert_eq!(lines.points.bands, ["Feb", "Jan", "Mar"]);
@@ -278,14 +311,14 @@ mod tests {
                 }
             ]
         );
-        let Content::Lines(filtered) = project(&data, &card, &[1, 3]).content else {
+        let Content::Series(filtered) = project(&data, &card, &[1, 3]).content else {
             panic!()
         };
         assert_eq!(filtered.keys[0].0, 1);
         assert_eq!(filtered.keys[0].1.row, 1);
         assert_eq!(filtered.points.groups[1], "B");
         card.aggregate = Aggregate::None;
-        let Content::Lines(raw) = project(&data, &card, &[0, 1, 2, 3, 4]).content else {
+        let Content::Series(raw) = project(&data, &card, &[0, 1, 2, 3, 4]).content else {
             panic!()
         };
         assert_eq!(raw.points.marks.len(), 4);
@@ -314,11 +347,11 @@ mod tests {
         .unwrap();
         let view = project(&data, &card, &[0, 1, 2, 3, 4, 5, 6, 7]);
         assert!(view.caption.contains("First 6 of 7 series"));
-        let Content::Lines(all) = view.content else {
+        let Content::Series(all) = view.content else {
             panic!()
         };
         assert_eq!(all.points.marks.len(), SERIES);
-        let Content::Lines(filtered) = project(&data, &card, &[1, 6, 7]).content else {
+        let Content::Series(filtered) = project(&data, &card, &[1, 6, 7]).content else {
             panic!()
         };
         assert_eq!(filtered.points.groups[1], "B");
@@ -353,7 +386,7 @@ mod tests {
             });
             let spec = visual::parse_columns(&source.to_string(), &[&data.columns]).unwrap();
             let card = &spec.cards[0];
-            let Content::Lines(bars) = project(&data, card, &[0, 1, 2, 3]).content else {
+            let Content::Series(bars) = project(&data, card, &[0, 1, 2, 3]).content else {
                 panic!()
             };
             assert!(bars.bars.is_some());
@@ -379,7 +412,7 @@ mod tests {
                     }
                 ]
             );
-            let Content::Lines(east) = project(&data, card, &[1, 2]).content else {
+            let Content::Series(east) = project(&data, card, &[1, 2]).content else {
                 panic!()
             };
             assert_eq!(east.keys[0].0, 1);
@@ -404,11 +437,43 @@ mod tests {
                 .unwrap();
         let view = project(&data, &card, &(0..2_000).collect::<Vec<_>>());
         assert!(!view.caption.contains("omitted"));
-        let Content::Lines(long) = view.content else {
+        let Content::Series(long) = view.content else {
             panic!()
         };
         assert_eq!(long.points.marks.len(), 2_000);
         assert_eq!(long.points.bands[1_999], "1999");
+    }
+
+    #[test]
+    fn empty_scatter_groups_do_not_consume_colors_or_hide_valid_points() {
+        let data = db::result(
+            &["X", "Y", "Group"],
+            &[
+                &[None, Some("0"), Some("A")],
+                &[None, Some("0"), Some("B")],
+                &[None, Some("0"), Some("C")],
+                &[None, Some("0"), Some("D")],
+                &[Some("1"), None, Some("E")],
+                &[Some("1"), Some("NaN"), Some("F")],
+                &[Some("1"), Some("4"), Some("G")],
+                &[Some("2"), Some("5"), Some("H")],
+            ],
+        );
+        let card: Card =
+            serde_json::from_str(r#"{"title":"Grouped","kind":"scatter","x":0,"y":1,"group":2}"#)
+                .unwrap();
+        let view = project(&data, &card, &[0, 1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(view.skipped, 6);
+        assert_eq!(view.caption, "X × Y · Group");
+        let Content::Series(all) = view.content else {
+            panic!()
+        };
+        assert_eq!(all.counts(), (2, 2));
+        assert_eq!(&all.points.groups[..2], ["G", "H"]);
+        let Content::Series(one) = project(&data, &card, &[1, 7]).content else {
+            panic!()
+        };
+        assert_eq!(one.points.marks, [all.points.marks[1]]);
     }
 
     #[test]
@@ -425,7 +490,7 @@ mod tests {
         let card: Card =
             serde_json::from_str(r#"{"title":"Scatter","kind":"scatter","x":0,"y":1}"#).unwrap();
         let view = project(&data, &card, &[0, 1, 2, 3]);
-        assert!(view.caption.contains("2 skipped"));
+        assert_eq!(view.skipped, 2);
         let Content::Scatter(points) = view.content else {
             panic!()
         };

@@ -59798,6 +59798,58 @@ fn failed_profile_removal_preserves_the_connection_and_its_snapshots(cx: &mut Te
 }
 
 #[gpui::test]
+fn dashboard_scatter_keeps_late_outliers_and_filters_by_series(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        resize_to(&workspace, cx, 1480., false);
+        run_in_front(
+            &workspace,
+            cx,
+            "with recursive seq(n) as (select 1 union all select n+1 from seq where n<1000)
+             select n, case when n=1000 then 5000 else n end as value,
+             case when n=1000 then 'late' else 'usual' end as class from seq order by n",
+        );
+        let history = history_sql(&workspace, cx);
+        workspace.update_in(cx, |w, win, cx| {
+            w.open_board(
+                r#"{"title":"Outliers","cards":[
+            {"kind":"scatter","title":"By class","x":"n","y":"value","group":"class","span":5},
+            {"kind":"scatter","title":"All","x":"n","y":"value"}
+        ]}"#
+                .into(),
+                win,
+                cx,
+            )
+        });
+        settle(cx);
+        let check = |cx: &mut VisualTestContext, n: usize, series: usize| {
+            let cards = workspace.read_with(cx, |w, _| w.board().unwrap().projected_cards());
+            assert_eq!(cards[0]["points"], n);
+            assert_eq!(cards[0]["series"], series);
+            assert_eq!(cards[1]["points"], n);
+        };
+        check(cx, 1000, 2);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("outliers.html");
+        click_selector(cx, "board-export");
+        cx.simulate_keystrokes("down down enter");
+        settle(cx);
+        cx.simulate_new_path_selection(|_| Some(path.clone()));
+        drive_until(cx, |_| path.exists());
+        let html = std::fs::read_to_string(path).unwrap();
+        assert_eq!(html.matches("<circle ").count(), 2000);
+        assert!(html.contains(">late</text>") && html.contains(">usual</text>"));
+        click_selector(cx, "board-series-0-1");
+        check(cx, 1, 1);
+        assert!(cx.debug_bounds("board-series-0-1").is_some());
+        click_selector(cx, "board-back");
+        check(cx, 1000, 2);
+        assert_eq!(history_sql(&workspace, cx), history);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn themed_dashboard_charts_filter_and_switch_appearance_without_sql(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite(cx);
