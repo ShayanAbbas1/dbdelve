@@ -502,7 +502,7 @@ impl Chat {
             )
             .on_click(cx.listener(|w, _, window, cx| w.send_chat(window, cx)));
         // Give approvals and attached columns their full labels even in a
-        // narrow panel. Otherwise the draft needs just one row of controls.
+        // narrow panel. Otherwise use one row whenever the controls fit.
         let approval = self.native_tools() && access;
         let separate = approval || attached;
         let row = || {
@@ -512,28 +512,15 @@ impl Chat {
                 .items_center()
                 .gap(px(layout::SPACE_XS))
         };
-        let database = || {
-            div()
-                .flex_1()
-                .min_w_0()
-                .child(self.database_picker(workspace, profiles, t, cx))
-        };
-        let mut controls = row()
-            .when(separate || self.installed(), |row| {
-                row.child(
-                    div()
-                        .min_w_0()
-                        .when_else(
-                            separate,
-                            |slot| slot.flex_1(),
-                            |slot| slot.max_w(gpui::relative(0.42)),
-                        )
-                        .when(self.installed(), |slot| {
-                            slot.child(self.model_picker(t, cx))
-                        }),
-                )
-            })
-            .when(!separate, |row| row.child(database()));
+        let database = || self.database_picker(workspace, profiles, t, cx);
+        // Let the pickers wrap at their own widths before either label
+        // gets squeezed out by the fixed attachment and send buttons.
+        let pickers = row()
+            .flex_1()
+            .flex_wrap()
+            .when(self.installed(), |r| r.child(self.model_picker(t, cx)))
+            .when(!separate, |r| r.child(database()));
+        let mut controls = row().child(pickers);
         if attached || grid.is_some() {
             let label: String = match (attached, grid) {
                 (true, Some(grid)) if !stale => match grid.columns().len() {
@@ -638,7 +625,7 @@ impl Chat {
             .when(separate, |card| {
                 card.child(
                     row()
-                        .child(database())
+                        .child(div().flex_1().min_w_0().child(database()))
                         .when(approval, |row| row.child(self.approval_picker(t, cx))),
                 )
             });

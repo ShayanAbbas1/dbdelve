@@ -56891,27 +56891,24 @@ fn selecting_a_model_preserves_the_draft_and_rejects_invalid_custom_ids(cx: &mut
         settle(cx);
         click_selector(cx, "agent-chat");
         cx.simulate_input("Keep this draft");
-        for width in [560., 1060.] {
-            resize_to(&workspace, cx, width, false);
-            let panel = cx.debug_bounds("agent-panel").unwrap();
-            let card = cx.debug_bounds("chat-composer").unwrap();
-            let input = cx.debug_bounds("agent-chat-input").unwrap();
-            assert!(card.left() > panel.left() && card.right() < panel.right());
-            assert!(card.bottom() < panel.bottom() && card.top() < input.top());
-            let send = cx.debug_bounds("send-chat").unwrap();
-            let mut left = card.left();
-            for id in ["chat-model", "chat-mcp", "send-chat"] {
-                let b = cx.debug_bounds(id).unwrap();
-                assert!(
-                    b.left() >= left && b.size.width > gpui::px(0.),
-                    "{id}: {b:?}"
-                );
-                assert!(
-                    input.bottom() <= b.top() && b.top() < send.bottom() && b.bottom() > send.top()
-                );
-                assert_eq!(b.intersect(&card), b, "{id} clipped in {card:?}");
-                left = b.right();
-            }
+        let card = cx.debug_bounds("chat-composer").unwrap();
+        let panel = cx.debug_bounds("agent-panel").unwrap();
+        let input = cx.debug_bounds("agent-chat-input").unwrap();
+        assert!(card.left() > panel.left() && card.right() < panel.right());
+        assert!(card.bottom() < panel.bottom() && card.top() < input.top());
+        let send = cx.debug_bounds("send-chat").unwrap();
+        let mut left = card.left();
+        for id in ["chat-model", "chat-mcp", "send-chat"] {
+            let b = cx.debug_bounds(id).unwrap();
+            assert!(
+                b.left() >= left && b.size.width > gpui::px(0.),
+                "{id}: {b:?}"
+            );
+            assert!(
+                input.bottom() <= b.top() && b.top() < send.bottom() && b.bottom() > send.top()
+            );
+            assert_eq!(b.intersect(&card), b, "{id} clipped in {card:?}");
+            left = b.right();
         }
         click_selector(cx, "chat-mcp");
         assert!(cx.debug_bounds("chat-connection-0").is_none());
@@ -58016,6 +58013,30 @@ fn chat_recovers_only_an_explicit_draft_after_a_hidden_request_disconnects(
                 .unwrap()
                 .listen(Connection { prompts, events }, cx)
         });
+        // With a result ready to attach, the four controls no longer
+        // fit side by side on a narrow panel. Keep both picker labels.
+        for size in [17., 13.] {
+            workspace.update(cx, |w, cx| {
+                w.set_font_size(super::FontSlot::Chrome, size, cx)
+            });
+            resize_to(&workspace, cx, 1180., false);
+            let ids = ["chat-model", "chat-mcp", "chat-columns", "send-chat"];
+            let widths = ids.map(|id| cx.debug_bounds(id).unwrap().size.width);
+            resize_to(&workspace, cx, 560., true);
+            let card = cx.debug_bounds("chat-composer").unwrap();
+            let input = cx.debug_bounds("agent-chat-input").unwrap();
+            let controls = ids.map(|id| cx.debug_bounds(id).unwrap());
+            for (i, b) in controls.iter().enumerate() {
+                assert_eq!(b.intersect(&card), *b, "{} clipped in {card:?}", ids[i]);
+                assert!(
+                    b.top() >= input.bottom() && b.size.width >= widths[i] - gpui::px(1.),
+                    "{} squeezed: {b:?} vs {widths:?}",
+                    ids[i]
+                );
+                assert!(!controls[..i].iter().any(|other| b.intersects(other)));
+            }
+        }
+        resize_to(&workspace, cx, 1180., false);
         click_selector(cx, "chat-columns");
         let assert_visible = |cx: &mut VisualTestContext, selector: &'static str| {
             let panel = cx.debug_bounds("agent-panel").unwrap();
