@@ -2,7 +2,7 @@
 //! data goes to the writer. It has neither the script nor the refresh SQL.
 use super::*;
 use crate::diagram::{png, svg::escape};
-use crate::workspace::exports::{choose_path, could_not_write, write_replacing};
+use crate::workspace::exports::{could_not_write, prompt_for_export, write_replacing};
 use chart::points::{Bars, Cadence, Data, Domain, Mark};
 use std::fmt::Write as _;
 use visual::drawing::Geometry;
@@ -142,32 +142,44 @@ impl Workspace {
             return;
         };
         let (id, generation) = (profile.id.clone(), profile.generation);
-        let chosen = choose_path(&stem, extension, cx);
+        let chosen = prompt_for_export(&format!("{stem}.{extension}"), cx);
         cx.spawn(async move |workspace, cx| {
-            let Some(path) = chosen.await else { return };
-            let result = spawn_blocking(
-                cx.background_executor(),
-                move || -> Result<String, String> {
-                    let bytes = match file {
-                        File::Csv(rows) => rows.csv(),
-                        File::Png(report) => png::render(&report.svg()?)?.bytes,
-                    };
-                    write_replacing(&path, |out| {
-                        std::io::Write::write_all(out, &bytes).map_err(could_not_write(&path))
-                    })
-                    .map_err(|e| e.notice(&path))?;
-                    Ok(format!("Exported to {}", path.display()))
-                },
-            )
-            .await;
-            _ = workspace.update(cx, |w, cx| {
-                if let Some(p) = w.issued_to(&id, generation) {
-                    p.session.notice = Some(result.unwrap_or_else(|e| e));
-                    cx.notify();
+            let result = match chosen.await {
+                Ok(None) => return,
+                Err(error) => Err(error),
+                Ok(Some(path)) => {
+                    spawn_blocking(cx.background_executor(), move || file.write(&path)).await
                 }
+            };
+            _ = workspace.update(cx, |w, cx| {
+                let Some(p) = w.issued_to(&id, generation) else {
+                    return;
+                };
+                match result {
+                    Ok(message) => {
+                        p.session.notice = Some(message.clone());
+                        w.clear_notice_later(id, generation, message, cx);
+                    }
+                    Err(error) => p.session.notice = Some(error),
+                }
+                cx.notify();
             });
         })
         .detach();
+    }
+}
+
+impl File {
+    fn write(self, path: &std::path::Path) -> Result<String, String> {
+        let bytes = match self {
+            Self::Csv(rows) => rows.csv(),
+            Self::Png(report) => png::render(&report.svg()?)?.bytes,
+        };
+        write_replacing(path, |out| {
+            std::io::Write::write_all(out, &bytes).map_err(could_not_write(path))
+        })
+        .map_err(|e| e.notice(path))?;
+        Ok(format!("Exported to {}", path.display()))
     }
 }
 

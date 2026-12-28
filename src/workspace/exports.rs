@@ -999,13 +999,22 @@ pub(super) fn choose_path(
     choose_file(&format!("{stem}.{extension}"), cx)
 }
 
-/// The save panel, with `suggested` named in it. A bare name opens it on the
-/// home directory; a path opens it on that path's folder, which is how "Go
-/// back" returns to the folder the user had picked.
 fn choose_file(
     suggested: &str,
     cx: &mut Context<Workspace>,
 ) -> impl Future<Output = Option<PathBuf>> + use<> {
+    let chosen = prompt_for_export(suggested, cx);
+    async move { chosen.await.ok().flatten() }
+}
+
+/// The save panel, with `suggested` named in it. A bare name opens it on the
+/// home directory; a path opens it on that path's folder, which is how "Go
+/// back" returns to the folder the user had picked.
+/// Keep picker failures distinct from a user cancelling the panel.
+pub(super) fn prompt_for_export(
+    suggested: &str,
+    cx: &mut Context<Workspace>,
+) -> impl Future<Output = Result<Option<PathBuf>, String>> + use<> {
     let path = Path::new(suggested);
     let folder = path
         .parent()
@@ -1021,7 +1030,29 @@ fn choose_file(
     #[cfg(test)]
     SUGGESTED_NAMES.with_borrow_mut(|names| names.push(name.clone()));
     let chosen = cx.prompt_for_new_path(&directory, Some(&name));
-    async move { chosen.await.ok()?.ok()? }
+    async move {
+        match chosen.await {
+            Ok(Ok(path)) => Ok(path),
+            Ok(Err(error)) => Err(save_dialog_error(&error.to_string())),
+            Err(_) => Ok(None),
+        }
+    }
+}
+
+fn save_dialog_error(reason: &str) -> String {
+    if reason.contains("org.freedesktop.portal.Desktop") {
+        return "Could not open the save dialog. Check that xdg-desktop-portal and a file picker for your desktop are running.".into();
+    }
+    format!("Could not open the save dialog. {reason}")
+}
+
+#[test]
+fn missing_file_chooser_names_the_desktop_service_to_check() {
+    let message = save_dialog_error(
+        "The name org.freedesktop.portal.Desktop was not provided by any .service files",
+    );
+    assert!(message.contains("xdg-desktop-portal"));
+    assert!(save_dialog_error("Permission denied").contains("Permission denied"));
 }
 
 /// The statement that fetches every row of a relation, through the gates

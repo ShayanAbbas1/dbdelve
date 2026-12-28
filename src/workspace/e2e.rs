@@ -57344,6 +57344,13 @@ fn dashboard_exports_a_png_and_only_the_filtered_card_rows(cx: &mut TestAppConte
         click_selector(cx, "board-filter-0");
         let history = history_sql(&workspace, cx);
         let dir = tempfile::tempdir().unwrap();
+        let before = profile_notice(&workspace, cx);
+        click_selector(cx, "board-export");
+        cx.simulate_keystrokes("down enter");
+        settle(cx);
+        cx.simulate_new_path_selection(|_| None);
+        settle(cx);
+        assert_eq!(profile_notice(&workspace, cx), before);
         for (file, keys) in [("orders.png", "down enter"), ("orders.csv", "up enter")] {
             let path = dir.path().join(file);
             click_selector(cx, "board-export");
