@@ -617,7 +617,7 @@ impl SchemaCompletions {
         let ctes = ctes(&code);
         // A CTE hides the table it shares a name with, and has none of its
         // keys.
-        let sources = sources(&spelled_out(&reach(&code)))
+        let sources = sources(&spelled_out(&reach(&code)), self.engine)
             .into_iter()
             .filter(|source| !source.unknown_columns)
             .filter(|source| {
@@ -730,11 +730,11 @@ impl SchemaCompletions {
         // Without the word being typed, which `FROM o` would otherwise bind
         // as a relation called `o` and cost `orders` its alias.
         let rest = code(&format!("{} {}", around.head, around.tail), self.engine);
-        let taken = sources(&rest)
+        let taken = sources(&rest, self.engine)
             .into_iter()
             .flat_map(|source| std::iter::once(source.relation).chain(source.alias))
             .collect::<Vec<_>>();
-        let here = sources(&reach(&code(around.head, self.engine)));
+        let here = sources(&reach(&code(around.head, self.engine)), self.engine);
         // A relation the statement already reaches into by name keeps it:
         // `SELECT orders.id FROM orders o` no longer has an `orders`.
         let words = tokens(&rest);
@@ -975,7 +975,7 @@ impl SchemaCompletions {
             .iter()
             .map(|query| {
                 let query = spelled_out(query);
-                (sources(&query), query)
+                (sources(&query, self.engine), query)
             })
             .collect::<Vec<_>>();
         levels.extend(scope.map(|(schema, relation)| {
@@ -2142,7 +2142,7 @@ fn enclosing(sql: &str, at: usize, engine: Engine) -> Option<Enclosing> {
             b'$' if let Some(tag) = dollar_delimiter(sql, index, engine) => {
                 if let Some(end) = dollar_end(sql, index, tag).filter(|end| *end <= at) {
                     index = end;
-                } else if routine_body(&sql[..index], engine) {
+                } else if routine_body(&code(&sql[..index], engine), engine) {
                     // Keep name completion inside a routine. `code` still
                     // shields the body from the outer statement's enum lookup.
                     index += tag.len();
@@ -2192,10 +2192,9 @@ fn enclosing(sql: &str, at: usize, engine: Engine) -> Option<Enclosing> {
     None
 }
 
-/// Only needed inside a dollar quote. Comments may separate any of
-/// the words, and `code` leaves a single-quoted language name as `''`.
-fn routine_body(before: &str, engine: Engine) -> bool {
-    let prefix = code(before, engine);
+/// Read the end of an already cleaned prefix. Comments may separate any
+/// of the words, and `code` leaves a single-quoted language name as `''`.
+fn routine_body(prefix: &str, engine: Engine) -> bool {
     let prefix = prefix.trim_end();
     if without_word(prefix, "as").is_some() || without_word(prefix, "do").is_some() {
         return true;
@@ -2640,14 +2639,8 @@ impl Around<'_> {
     /// Keep the whole statement for column completion, including grouped
     /// joins, subqueries and the SQL inside a routine.
     fn column_sources(&self, engine: Engine) -> Vec<Source> {
-        if !self.statement.contains('(') {
-            return sources(self.statement);
-        }
-        sources(&spelled_out(&code_with_routines(
-            self.statement,
-            engine,
-            true,
-        )))
+        let sql = code_with_routines(self.statement, engine, true);
+        sources(&spelled_out(&sql), engine)
     }
 
     /// The keyword the name being typed follows, past a schema typed in
@@ -3000,15 +2993,19 @@ fn code_with_routines(sql: &str, engine: Engine, keep_routines: bool) -> String 
         let (end, blank) = match bytes[index] {
             b'$' if let Some(tag) = dollar_delimiter(sql, index, engine) => {
                 let end = dollar_end(sql, index, tag);
-                if keep_routines && routine_body(&sql[..index], engine) {
+                // Reuse the prefix already scanned. Cleaning it again for
+                // every value in a multi-row INSERT would be quadratic.
+                code.push_str(&sql[copied..index]);
+                if keep_routines && routine_body(&code, engine) {
                     let body =
                         &sql[index + tag.len()..end.map_or(sql.len(), |end| end - tag.len())];
-                    code.push_str(&sql[copied..index]);
                     code.push_str(&code_with_routines(body, engine, false));
-                    (index, copied) = (end.unwrap_or(bytes.len()), end.unwrap_or(bytes.len()));
-                    continue;
+                } else {
+                    code.push_str("''");
                 }
-                (end.unwrap_or(bytes.len()), "''")
+                index = end.unwrap_or(bytes.len());
+                copied = index;
+                continue;
             }
             quote if quote == b'\'' || (quote == b'"' && spec.double_quoted_strings) => {
                 (string_end(sql, index, engine).unwrap_or(bytes.len()), "''")
@@ -3022,7 +3019,12 @@ fn code_with_routines(sql: &str, engine: Engine, keep_routines: bool) -> String 
                     code.push_str(&name.replace('.', "\0"));
                     (index, copied) = (end, end - 1);
                 } else {
+                    // A stray quote, as in [5" pipe], must not open a
+                    // quoted name again when spelled_out reads the result.
+                    code.push_str(&sql[copied..index]);
+                    code.push(' ');
                     index += 1;
+                    copied = index;
                 }
                 continue;
             }
@@ -3274,7 +3276,7 @@ struct Source {
 }
 
 /// Every relation named after a source keyword, in order.
-fn sources(statement: &str) -> Vec<Source> {
+fn sources(statement: &str, engine: Engine) -> Vec<Source> {
     let ranges = token_ranges(statement);
     let tokens = tokens(statement);
     let mut sources = Vec::new();
@@ -3302,34 +3304,43 @@ fn sources(statement: &str) -> Vec<Source> {
         let schema = segments.next().map(str::to_string);
         let database = segments.next().map(str::to_string);
 
-        // A table function's alias follows the closing parenthesis. No
-        // argument, including a column reference, can be its alias.
-        let after_name = statement[ranges[index + 1].end..].trim_start();
+        // A single table hint can follow either the name or its alias.
+        let list = |i: usize| statement[ranges[i].end..].trim_start().strip_prefix('(');
+        let changes_columns = |rest: &str| !engine.spec().sql.bare_table_hint(rest);
+        // An INSERT's list names the columns it writes.
         let into = tokens[index].eq_ignore_ascii_case("into");
-        let arguments = after_name.strip_prefix('(').filter(|_| !into);
-        let after = match arguments {
+        let arguments = list(index + 1).filter(|_| !into);
+        let function = arguments.is_some_and(changes_columns);
+        // A table function's alias follows the closing parenthesis and
+        // optional WITH ORDINALITY. No argument can be its alias.
+        let mut after = match arguments {
             Some(args) => {
                 let end = statement.len() - args.len() + reach_ahead(args).1.unwrap_or(args.len());
                 ranges.partition_point(|range| range.start < end)
             }
             None => index + 2,
         };
+        if function
+            && let Some([with, ordinality]) = tokens.get(after..after + 2)
+            && with.eq_ignore_ascii_case("with")
+            && ordinality.eq_ignore_ascii_case("ordinality")
+        {
+            after += 2;
+        }
         let named = tokens
             .get(after)
             .is_some_and(|token| token.eq_ignore_ascii_case("as"));
         let at = after + usize::from(named);
         let alias = tokens.get(at).filter(|alias| !is_keyword(alias));
-        // An `INSERT`'s list names the columns it writes.
         let doubtful = !named && alias.is_some_and(|alias| opens_clause(alias));
         let pivots = |alias: &&&str| {
             ["pivot", "unpivot"]
                 .iter()
                 .any(|word| word.eq_ignore_ascii_case(alias))
         };
-        let followed_by_list = |i: usize| statement[ranges[i].end..].trim_start().starts_with('(');
-        let renamed =
-            alias.filter(|alias| !doubtful || pivots(alias)).is_some() && followed_by_list(at);
-        let unknown_columns = arguments.is_some() || (!into && renamed);
+        let renamed = alias.filter(|alias| !doubtful || pivots(alias)).is_some()
+            && list(at).is_some_and(changes_columns);
+        let unknown_columns = function || (!into && renamed);
         sources.push(Source {
             database,
             schema,
@@ -4290,6 +4301,8 @@ mod tests {
         }
         let sql = "SELECT [5\" pipe] FROM accounts WHERE id = '3\"' AND sta|";
         assert!(labels(Engine::SqlServer, sql).contains(&"status".to_string()));
+        let sql = "SELECT [5\" pipe], count(*) FROM accounts a WHERE a.sta| = [3\" pipe]";
+        assert!(labels(Engine::SqlServer, sql).contains(&"status".to_string()));
     }
 
     #[test]
@@ -4575,12 +4588,54 @@ mod tests {
     }
 
     #[test]
+    fn only_real_sources_bind_column_names() {
+        for sql in [
+            "SELECT o.| FROM accounts WHERE note = 'from orders o'",
+            "SELECT o.| FROM accounts WHERE note = $$from orders o$$",
+            "SELECT o.| /* FROM orders o */ FROM accounts",
+            "SELECT o.| -- FROM orders o\n FROM accounts",
+        ] {
+            assert!(labels(sql).is_empty(), "{sql}");
+        }
+        let rows = "($$a$$),".repeat(4_000);
+        let sql = format!("INSERT INTO accounts(note) VALUES {rows}($$b$$)");
+        let clean = code_with_routines(&sql, Engine::Postgres, true);
+        assert_eq!(clean.matches("('')").count(), 4_001);
+    }
+
+    #[test]
+    fn a_single_table_hint_keeps_the_tables_columns() {
+        for sql in [
+            "SELECT accounts.| FROM accounts (NOLOCK)",
+            "SELECT a.| FROM accounts AS a ( readuncommitted )",
+            "SELECT a.| FROM accounts a (TABLOCK)",
+            "SELECT a.| FROM accounts a WITH (NOLOCK)",
+        ] {
+            assert!(
+                labels_on(Engine::SqlServer, sql)
+                    .iter()
+                    .any(|s| s == "email"),
+                "{sql}"
+            );
+        }
+        assert!(labels("SELECT accounts.| FROM accounts(nolock)").is_empty());
+        for sql in [
+            "SELECT accounts.| FROM accounts(1)",
+            "SELECT a.| FROM accounts a (id, address)",
+        ] {
+            assert!(labels_on(Engine::SqlServer, sql).is_empty(), "{sql}");
+        }
+    }
+
+    #[test]
     fn table_functions_do_not_inherit_columns_or_keys_from_a_table_of_the_same_name() {
         for sql in [
             "SELECT a.| FROM accounts() a",
             "SELECT accounts.| FROM accounts()",
             "SELECT orders.| FROM accounts() AS orders",
             "SELECT orders.| FROM accounts(lower('x')) AS orders",
+            "SELECT orders.| FROM accounts() WITH ORDINALITY AS orders",
+            "SELECT orders.| FROM accounts(1) WITH /* index */ ordinality orders",
             "SELECT orders.| FROM orders o JOIN LATERAL accounts(o.id) AS orders ON true",
             "SELECT orders.| FROM accounts a, accounts(1) AS orders",
             "SELECT orders.| FROM (accounts a JOIN accounts(1) AS orders ON true)",

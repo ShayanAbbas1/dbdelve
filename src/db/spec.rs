@@ -706,6 +706,38 @@ impl SqlSpec {
         matches!(self.parser_dialect, ParserDialect::MySql)
     }
 
+    /// SQL Server allows a single table hint without WITH. Read from
+    /// just after the opening parenthesis in comment-free SQL.
+    pub fn bare_table_hint(&self, rest: &str) -> bool {
+        if !matches!(self.parser_dialect, ParserDialect::MsSql) {
+            return false;
+        }
+        let Some((word, _)) = rest.split_once(')') else {
+            return false;
+        };
+        let word = word.trim();
+        [
+            "nolock",
+            "readuncommitted",
+            "updlock",
+            "repeatableread",
+            "serializable",
+            "readcommitted",
+            "tablock",
+            "tablockx",
+            "paglock",
+            "rowlock",
+            "nowait",
+            "readpast",
+            "xlock",
+            "snapshot",
+            "noexpand",
+            "holdlock",
+        ]
+        .iter()
+        .any(|hint| word.eq_ignore_ascii_case(hint))
+    }
+
     /// Whether QUALIFY can introduce a filter on the result of a window function.
     pub fn qualify_clause(&self) -> bool {
         matches!(
