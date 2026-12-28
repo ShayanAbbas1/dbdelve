@@ -2057,7 +2057,7 @@ fn ran(
                 .map_err(|error| query_error(&error, sql))?;
             while let Some(row) = stepped.next().map_err(|error| query_error(&error, sql))? {
                 returned += 1;
-                if fetch.limit.is_some_and(|limit| kept >= limit) {
+                if fetch.full(kept, bytes) {
                     // There is no server to tell: a read is stopped by
                     // stepping it no further. Dropping `stepped` resets the
                     // statement, which ends the read transaction it opened

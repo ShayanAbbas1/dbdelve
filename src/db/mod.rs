@@ -4631,6 +4631,17 @@ impl Connection {
         }
     }
 
+    /// Larger dashboard previews need a byte check as rows arrive. A remote
+    /// worker or plugin would need to enforce the budget on its own end.
+    pub(crate) fn bounds_preview_bytes(&self) -> bool {
+        match self {
+            Self::Postgres(_) | Self::MySql(_) | Self::SqlServer(_) | Self::Sqlite(_) => true,
+            #[cfg(feature = "desktop")]
+            Self::DuckDb(_) => true,
+            _ => false,
+        }
+    }
+
     /// A session-scoped agent grant needs the original live SSH transport.
     pub(crate) fn supports_session_grant(&self) -> bool {
         matches!(self, Self::SshFile(..)) && !self.is_lost()
@@ -5792,6 +5803,10 @@ pub fn applied(engine: Engine, error: &DbError) -> u64 {
 #[derive(Clone, Copy, Default)]
 pub struct Fetch<'a> {
     pub limit: Option<usize>,
+    /// On drivers with `bounds_preview_bytes`, stop keeping rows after the
+    /// first one to reach this many bytes. Keep that row so an oversized
+    /// snapshot fails validation rather than silently losing its tail.
+    pub preview_bytes: Option<usize>,
     pub feed: Option<&'a Feed>,
     /// The submission is one statement that only reads, as `sql::stoppable`
     /// judges it, so stopping it at the limit loses nothing it was going to
@@ -5813,6 +5828,11 @@ pub struct Fetch<'a> {
 }
 
 impl<'a> Fetch<'a> {
+    fn full(&self, rows: usize, bytes: usize) -> bool {
+        self.limit.is_some_and(|limit| rows >= limit)
+            || self.preview_bytes.is_some_and(|limit| bytes >= limit)
+    }
+
     /// [`Fetch::held`], as the error an engine returns before sending. What it
     /// hands back calls [`Fetch::let_go`] when dropped, so it is bound where
     /// it is dropped before the engine's lock on the connection is.

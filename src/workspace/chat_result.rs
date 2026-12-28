@@ -78,53 +78,6 @@ impl ResultSet {
         }
     }
 
-    // Called on the query worker, only for a read the gate classified Run.
-    pub(super) fn capture(
-        profile_id: &str,
-        config: &ConnectionConfig,
-        connection: &db::Connection,
-        sql: &str,
-        result: &db::QueryResult,
-    ) -> Result<Self, String> {
-        if connection.unpicked().is_some() {
-            return Err("no database selected".into());
-        }
-        if sql.len() > 128 * 1024 || sql.contains('\0') {
-            return Err("statement exceeds 128 KiB or contains a NUL".into());
-        }
-        sql::agent_snapshot_read(config, sql)?;
-        if !result.rest.is_empty() {
-            return Err("multiple result sets".into());
-        }
-        if result.stopped == Some(db::Stopped::Cancelled) {
-            return Err("read cancelled".into());
-        }
-        if result.rows.is_empty() {
-            return Err("zero rows".into());
-        }
-        if result.rows.len() > board_data::LIMIT {
-            return Err("row limit exceeded".into());
-        }
-        let (data, serialized_bytes) = board_data::bounded_with_size(result)?;
-        let mut nonce = [0_u8; 16];
-        SystemRandom::new()
-            .fill(&mut nonce)
-            .map_err(|_| "could not allocate a result ID")?;
-        let (database, schema) = board_data::read_scope(config, connection);
-        Ok(Self {
-            id: hex::encode(nonce),
-            sample: Arc::default(),
-            data,
-            serialized_bytes,
-            sql: sql.to_owned(),
-            profile_id: profile_id.to_owned(),
-            target: config.snapshot_key(),
-            configured_schema: config.schema().map(str::to_owned),
-            database,
-            schema,
-        })
-    }
-
     pub(super) fn check_combined(results: &[Self]) -> Result<(), String> {
         board_data::check_combined(
             results
@@ -144,6 +97,76 @@ impl ResultSet {
             && self.configured_schema.as_deref() == profile.config.schema()
             && self.database == profile.active_database()
             && self.schema.as_deref() == profile.active_schema()
+    }
+}
+
+// Validate once on the query worker, before deciding how many rows to fetch.
+pub(super) struct SnapshotRead<'a> {
+    profile_id: &'a str,
+    config: &'a ConnectionConfig,
+    connection: &'a db::Connection,
+    sql: &'a str,
+}
+
+impl<'a> SnapshotRead<'a> {
+    pub(super) fn check(
+        profile_id: &'a str,
+        config: &'a ConnectionConfig,
+        connection: &'a db::Connection,
+        sql: &'a str,
+    ) -> Result<Self, &'static str> {
+        if connection.unpicked().is_some() {
+            return Err("no database selected");
+        }
+        if sql.len() > 128 * 1024 || sql.contains('\0') {
+            return Err("statement exceeds 128 KiB or contains a NUL");
+        }
+        sql::agent_snapshot_read(config, sql)?;
+        Ok(Self {
+            profile_id,
+            config,
+            connection,
+            sql,
+        })
+    }
+
+    pub(super) fn capture(self, result: &db::QueryResult) -> Result<ResultSet, String> {
+        let Self {
+            profile_id,
+            config,
+            connection,
+            sql,
+        } = self;
+        if !result.rest.is_empty() {
+            return Err("multiple result sets".into());
+        }
+        if result.stopped == Some(db::Stopped::Cancelled) {
+            return Err("read cancelled".into());
+        }
+        if result.rows.is_empty() {
+            return Err("zero rows".into());
+        }
+        if result.rows.len() > board_data::LIMIT {
+            return Err("row limit exceeded".into());
+        }
+        let (data, serialized_bytes) = board_data::bounded_with_size(result)?;
+        let mut nonce = [0_u8; 16];
+        SystemRandom::new()
+            .fill(&mut nonce)
+            .map_err(|_| "could not allocate a result ID")?;
+        let (database, schema) = board_data::read_scope(config, connection);
+        Ok(ResultSet {
+            id: hex::encode(nonce),
+            sample: Arc::default(),
+            data,
+            serialized_bytes,
+            sql: sql.to_owned(),
+            profile_id: profile_id.to_owned(),
+            target: config.snapshot_key(),
+            configured_schema: config.schema().map(str::to_owned),
+            database,
+            schema,
+        })
     }
 }
 
@@ -312,7 +335,9 @@ mod tests {
             .query(sql, &db::CancelToken::default(), db::Fetch::default())
             .unwrap();
         let capture = |statement: &str, data: &db::QueryResult| {
-            ResultSet::capture("demo", &config, &connection, statement, data)
+            SnapshotRead::check("demo", &config, &connection, statement)
+                .map_err(String::from)?
+                .capture(data)
         };
         let first = capture(sql, &result).unwrap();
         assert_eq!(first.id.len(), 32);

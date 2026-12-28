@@ -498,6 +498,7 @@ impl Source {
                 &CancelToken::default(),
                 db::Fetch {
                     limit: Some(LIMIT),
+                    preview_bytes: Some(MAX_DATA),
                     reads_only: sql::stoppable(config.engine(), &self.sql),
                     skip_edit_target: true,
                     ..Default::default()

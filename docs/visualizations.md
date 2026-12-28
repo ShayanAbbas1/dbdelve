@@ -475,8 +475,11 @@ With chat database tools enabled, the last 12 eligible `execute_sql`
 reads stay available across messages. A read ends with a result ID or
 the reason a snapshot was unavailable. With `preview: true` the agent
 sees up to five sample rows. Eligible previews keep up to 2,000 rows
-locally per dataset, within the dashboard’s 4 MiB and 512-column limits.
-Ordinary agent reads fetch up to 100 rows. Aggregate larger results in SQL
+locally per dataset on built-in PostgreSQL, MySQL, MariaDB, SQL Server,
+SQLite and DuckDB connections. These drivers check the byte budget as
+rows arrive. Other drivers, including SSH files and plugins, and ordinary
+agent reads fetch up to 100 rows. Datasets must fit the dashboard’s
+4 MiB and 512-column limits. Aggregate larger results in SQL
 and check for a partial result before using a total.
 
 The agent can call `render_dashboard` with `connection`, `result_ids`

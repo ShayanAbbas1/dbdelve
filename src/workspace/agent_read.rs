@@ -1583,17 +1583,26 @@ fn read_on(
 ) -> Ran {
     let reads_only = crate::sql::stoppable(engine, sql);
     let preview = origin.as_ref().is_some_and(|o| o.preview);
-    let limit = if preview && reads_only && origin.as_ref().is_some_and(|o| o.unavailable.is_none())
-    {
-        board_data::LIMIT
-    } else {
-        AGENT_ROWS
-    };
+    let snapshot = origin.as_ref().map(|o| {
+        if let Some(reason) = o.unavailable {
+            return Err(reason);
+        }
+        chat_result::SnapshotRead::check(&o.id, &o.config, &connection, sql)
+    });
+    let extended = preview
+        && reads_only
+        && snapshot.as_ref().is_some_and(Result::is_ok)
+        && connection.bounds_preview_bytes();
     let result = connection.query(
         sql,
         cancel,
         Fetch {
-            limit: Some(limit),
+            limit: Some(if extended {
+                board_data::LIMIT
+            } else {
+                AGENT_ROWS
+            }),
+            preview_bytes: extended.then_some(board_data::MAX_DATA),
             reads_only,
             skip_edit_target: true,
             ..Fetch::default()
@@ -1601,13 +1610,8 @@ fn read_on(
     );
     let result = result
         .map(|result| {
-            let outcome = origin.map(|o| {
-                if let Some(reason) = o.unavailable {
-                    return Err(reason.into());
-                }
-                chat_result::ResultSet::capture(&o.id, &o.config, &connection, sql, &result)
-                    .map(Box::new)
-            });
+            let outcome =
+                snapshot.map(|read| read.map_err(String::from)?.capture(&result).map(Box::new));
             shaped(engine, result, outcome, preview, files)
         })
         .map_err(|error| with_similar_tables(&connection, error, cancel));

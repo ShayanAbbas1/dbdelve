@@ -59965,6 +59965,22 @@ fn dashboard_preview_keeps_the_full_local_page_and_sends_only_five_rows(cx: &mut
                 );
             });
         }
+        // Exactly 16 rows of 256 KiB reach the byte guard. JSON overhead
+        // puts the snapshot over budget, so even this prefix gets no ID.
+        let wide = dashboard_mcp_reply(
+            &workspace,
+            cx,
+            call(
+                "execute_sql",
+                json!({"connection":"Birds","preview":true,
+                "sql":"WITH RECURSIVE series(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM series WHERE i < 50) SELECT printf('%0262144d', i) AS payload FROM series"}),
+            ),
+        );
+        assert!(wide.contains("16 fetched rows (capped)"), "{wide}");
+        assert!(
+            wide.contains("result_id: none") && wide.contains("4 MiB"),
+            "{wide}"
+        );
         quit(workspace, cx);
     });
 }

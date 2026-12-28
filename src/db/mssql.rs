@@ -2405,7 +2405,7 @@ async fn collect(
                     continue;
                 };
                 returned += 1;
-                if fetch.limit.is_some_and(|limit| kept >= limit) {
+                if fetch.full(kept, result.bytes) {
                     continue;
                 }
                 kept += 1;

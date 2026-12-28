@@ -3352,7 +3352,7 @@ impl<'a> Assembly<'a> {
                 }
                 SimpleQueryMessage::Row(row) => {
                     self.returned += 1;
-                    if self.fetch.limit.is_some_and(|limit| self.kept >= limit) {
+                    if self.fetch.full(self.kept, self.result.bytes) {
                         if pause && self.returned == self.kept + 1 {
                             return Ok(true);
                         }
