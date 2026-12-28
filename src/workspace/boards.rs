@@ -1338,6 +1338,11 @@ impl Canvas {
         t: Theme,
         cx: &Context<Workspace>,
     ) -> AnyElement {
+        // Refresh preserves the bindings for Luau before the new projections
+        // are available. Old computed cards must not read the new rows.
+        if self.views.is_empty() {
+            return div().into_any_element();
+        }
         // Small boards usually fit in one viewport.
         let eager = self.views.len() <= 8
             && !self

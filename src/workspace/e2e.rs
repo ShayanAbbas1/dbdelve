@@ -58105,7 +58105,9 @@ fn exercise_mcp_board(cx: &mut TestAppContext, multi: bool) {
         settle(cx);
         assert_eq!(rows(cx), 3);
         click_selector(cx, "board-back");
-        assert_eq!(rows(cx), 3, "old filters cannot reach refreshed rows");
+        assert_eq!(rows(cx), 1, "Back restores the previous name on new rows");
+        click_selector(cx, "board-forward");
+        assert_eq!(rows(cx), 3);
         assert!(sent.try_recv().is_err(), "refresh never prompts the agent");
         click_selector(cx, "board-save");
         click_selector(cx, "board-save-snapshot");
