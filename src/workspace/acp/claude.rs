@@ -150,6 +150,7 @@ impl<W: AsyncWrite + Unpin, R: AsyncBufRead + Unpin> Peer<'_, W, R> {
     async fn claude_turn(&mut self, mcp: bool) -> Reply<bool> {
         let mut budget = 8 * 1024 * 1024;
         let mut text_seen = false;
+        let mut model_seen = false;
         loop {
             let msg = self.read_frame(&mut budget).await?;
             match msg["type"].as_str().ok_or(INVALID)? {
@@ -157,6 +158,10 @@ impl<W: AsyncWrite + Unpin, R: AsyncBufRead + Unpin> Peer<'_, W, R> {
                 "assistant" if msg["parent_tool_use_id"].is_null() => {
                     if !msg["error"].is_null() {
                         return Err(claude_error(&msg));
+                    }
+                    if !model_seen && msg["message"]["model"].is_string() {
+                        self.report_model(&msg["message"]["model"]).await?;
+                        model_seen = true;
                     }
                     for block in msg["message"]["content"].as_array().ok_or(INVALID)? {
                         let event = match block["type"].as_str() {
@@ -327,7 +332,7 @@ mod tests {
             json!({"apiProvider":"firstParty","tokenSource":"CLAUDE_CODE_OAUTH_TOKEN"}),
             false,
         );
-        let text = json!({"type":"assistant","message":{"content":[{"type":"thinking","thinking":"private"},{"type":"text","text":"hello"}]}});
+        let text = json!({"type":"assistant","message":{"model":"claude-sonnet-4-5","content":[{"type":"thinking","thinking":"private"},{"type":"text","text":"hello"}]}});
         let result = json!({"type":"result","subtype":"success","is_error":false,"result":"hello","stop_reason":"end_turn"});
         let wire = format!("{init}\n{text}\n{result}\n{result}\n");
         let (events, mut updates) = mpsc::channel(8);
@@ -346,6 +351,7 @@ mod tests {
             .collect();
         assert_eq!(frames.len(), 3);
         assert!(frames[0]["request"].get("mcpServers").is_none());
+        assert!(matches!(updates.try_recv(), Ok(Event::Model(id)) if id == "claude-sonnet-4-5"));
         for (frame, prompt) in frames[1..].iter().zip(["first", "second"]) {
             assert_eq!(frame["message"]["content"], prompt);
             assert!(matches!(updates.try_recv(),Ok(Event::Text(s)) if s=="hello"));

@@ -2241,7 +2241,7 @@ impl Workspace {
         if tool == Tool::ListConnections {
             return Reply {
                 status: Status::Executed,
-                text: self.connections_json(),
+                text: self.connections_json(args),
             };
         }
         if !self.dashboard_session_matches(args) {
@@ -2322,14 +2322,24 @@ impl Workspace {
         if let Inbound::Call {
             id,
             tool,
+            connection,
             args,
             reply,
             ..
         } = &message
         {
-            if (args.chat_session.is_some() || tool.is_dashboard() || args.preview == Some(true))
-                && !self.dashboard_session_matches(args)
-            {
+            // Check the requested name before any tool can enqueue work or
+            // reveal whether a connection outside this chat exists.
+            let expired =
+                (args.chat_session.is_some() || tool.is_dashboard() || args.preview == Some(true))
+                    && !self.dashboard_session_matches(args);
+            let outside = args.chat_session.is_some()
+                && connection.as_deref().is_some_and(|name| {
+                    !self
+                        .agent_profile(name)
+                        .is_ok_and(|p| self.in_chat_scope(args, &p.id))
+                });
+            if expired || outside {
                 self.agent_answered(
                     *id,
                     *tool,
@@ -2338,7 +2348,11 @@ impl Workspace {
                     reply,
                     Reply {
                         status: Status::RefusedByGate,
-                        text: "This tool requires an active DBDelve agent session.".into(),
+                        text: if expired {
+                            "This tool requires an active DBDelve agent session.".into()
+                        } else {
+                            AgentLookup::NotAvailable.to_string()
+                        },
                     },
                     CallFacts {
                         elapsed_ms: elapsed_ms(arrived),

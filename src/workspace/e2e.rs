@@ -55499,6 +55499,11 @@ fn selecting_a_model_preserves_the_draft_and_rejects_invalid_custom_ids(cx: &mut
         settle(cx);
         click_selector(cx, "agent-chat");
         cx.simulate_input("Keep this draft");
+        click_selector(cx, "chat-mcp");
+        assert!(cx.debug_bounds("chat-connection-0").is_none());
+        click_selector(cx, "chat-manage-access");
+        assert!(cx.debug_bounds("settings-policy-open_tabs-ask").is_some());
+        press(cx, "escape");
         click_selector(cx, "chat-model");
         click_selector(cx, "chat-model-option-1");
         assert!(!menu_is_up(cx));
@@ -55561,7 +55566,28 @@ fn chat_auto_approval_only_forwards_native_dbdelve_calls(cx: &mut TestAppContext
         click_selector(cx, "agent-chat");
         assert!(cx.debug_bounds("chat-auto").is_none());
         click_selector(cx, "chat-mcp");
+        click_selector(cx, "chat-connection-0");
         assert!(cx.debug_bounds("chat-auto").is_some());
+        for width in [560., 760., 1450.] {
+            resize_to(&workspace, cx, width, true);
+            let composer = cx.debug_bounds("chat-composer").unwrap();
+            let mut top = cx.debug_bounds("agent-chat-input").unwrap().bottom();
+            for row in [["chat-mcp", "chat-auto"], ["chat-model", "send-chat"]] {
+                let mut left = composer.left();
+                let mut bottom = top;
+                for id in row {
+                    let b = cx.debug_bounds(id).unwrap();
+                    assert!(
+                        b.size.width > gpui::px(0.) && b.left() >= left && b.top() >= top,
+                        "{id}: {b:?}"
+                    );
+                    assert_eq!(b.intersect(&composer), b, "{id} clipped in {composer:?}");
+                    left = b.right();
+                    bottom = bottom.max(b.bottom());
+                }
+                top = bottom;
+            }
+        }
         let (prompts, mut sent) = mpsc::channel(1);
         let (adapter, events) = mpsc::channel(4);
         workspace.update(cx, |w, cx| {
@@ -55585,6 +55611,7 @@ fn chat_auto_approval_only_forwards_native_dbdelve_calls(cx: &mut TestAppContext
         for automatic in [true, false] {
             if !automatic {
                 click_selector(cx, "chat-auto");
+                click_selector(cx, "chat-review-each");
                 assert!(cx.debug_bounds("chat-ask").is_some());
             }
             click_selector(cx, "agent-chat-input");
@@ -55748,8 +55775,21 @@ fn chat_finds_a_signed_in_claude_and_respects_an_explicit_provider(cx: &mut Test
         click_selector(cx, "agent-chat");
         assert!(cx.debug_bounds("chat-account").is_some());
         assert!(cx.debug_bounds("check-account").is_none());
+        peer.try_send(Event::Model("claude-sonnet-4-5".into()))
+            .unwrap();
+        peer.try_send(Event::Text(
+            "Try this.\n```sql\n  SELECT 1; -- keep this\n```".into(),
+        ))
+        .unwrap();
         peer.try_send(Event::Done(true)).unwrap();
         settle(cx);
+        assert!(cx.debug_bounds("chat-model-current").is_some());
+        click_selector(cx, "copy-chat-sql-0-0");
+        assert_eq!(
+            cx.read_from_clipboard().unwrap().text().unwrap(),
+            "  SELECT 1; -- keep this"
+        );
+        assert!(history_sql(&workspace, cx).is_empty());
         click_selector(cx, "reset-chat");
         assert!(cx.debug_bounds("chat-sign-in").is_some());
         click_selector(cx, "chat-adapter");
@@ -55976,9 +56016,9 @@ fn chat_picker_fits_a_narrow_panel_and_switching_keeps_only_the_draft(cx: &mut T
         assert!(cx.debug_bounds("copy-agent-command").is_none());
         let mut bottom = hero.bottom();
         for (selector, phrase) in [
-            ("chat-example", "dashboard"),
-            ("chat-explore", "duplicate"),
             ("chat-sql", "SQL query"),
+            ("chat-explore", "duplicate"),
+            ("chat-example", "dashboard"),
         ] {
             let bounds = cx.debug_bounds(selector).unwrap();
             assert_eq!(bounds.intersect(&panel), bounds);
@@ -56167,7 +56207,7 @@ fn chat_recovers_only_an_explicit_draft_after_a_hidden_request_disconnects(
             "chat-permission-allow",
             "chat-permission-deny",
             "chat-composer",
-            "send-chat",
+            "stop-chat",
         ] {
             assert_visible(cx, selector);
         }
@@ -56299,7 +56339,7 @@ fn chat_attachments_stay_on_the_chosen_result_and_stop_cancels_permission(cx: &m
             .unwrap();
         settle(cx);
         assert!(cx.debug_bounds("chat-permission").is_some());
-        click_selector(cx, "reset-chat");
+        click_selector(cx, "stop-chat");
         assert_eq!(
             decision.try_recv(),
             Err(oneshot::error::TryRecvError::Closed)
@@ -57178,6 +57218,7 @@ fn exercise_dashboard_tool(cx: &mut TestAppContext, auto_scripts: bool) {
         run_command(&workspace, cx, Command::TurnOnAgentAccess);
         click_selector(cx, "agent-chat");
         click_selector(cx, "chat-mcp");
+        click_selector(cx, "chat-connection-0");
         let (prompts, mut sent) = mpsc::channel(2);
         let (adapter, events) = mpsc::channel(4);
         workspace.update(cx, |w, cx| {
@@ -57622,6 +57663,7 @@ fn exercise_live_dashboard(cx: &mut TestAppContext, chat: bool) {
         let session = chat.then(|| {
             click_selector(cx, "agent-chat");
             click_selector(cx, "chat-mcp");
+            click_selector(cx, "chat-connection-0");
             workspace.update(cx, |w, cx| {
                 w.chat
                     .as_mut()
@@ -57847,6 +57889,7 @@ fn exercise_mcp_board(cx: &mut TestAppContext, multi: bool) {
         click_selector(cx, "agent-chat");
         assert!(cx.debug_bounds("chat-tools-off").is_some());
         click_selector(cx, "chat-mcp");
+        click_selector(cx, "chat-connection-0");
         assert!(cx.debug_bounds("chat-tools-on").is_some());
         let (prompts, mut sent) = mpsc::channel(1);
         let (adapter, events) = mpsc::channel(4);
@@ -58390,6 +58433,7 @@ fn ending_chat_withdraws_its_queued_read_and_pending_write(cx: &mut TestAppConte
         run_command(&workspace, cx, Command::TurnOnAgentAccess);
         click_selector(cx, "agent-chat");
         click_selector(cx, "chat-mcp");
+        click_selector(cx, "chat-connection-0");
         let (prompts, mut sent) = mpsc::channel(1);
         let (peer, events) = mpsc::channel(4);
         workspace.update(cx, |w, cx| {
@@ -58457,10 +58501,121 @@ fn ending_chat_withdraws_its_queued_read_and_pending_write(cx: &mut TestAppConte
             assert_eq!(lane.waiting[1].id, external);
             w.agent.opener = None;
         });
-        click_selector(cx, "reset-chat");
+        click_selector(cx, "stop-chat");
         assert_eq!(answer_of(cx, &first).status, Status::Rejected);
         assert_eq!(answer_of(cx, &second).status, Status::Rejected);
         assert_eq!(answer_of(cx, &standalone).status, Status::Executed);
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn chat_database_picker_limits_discovery_and_calls_to_the_chosen_connections(
+    cx: &mut TestAppContext,
+) {
+    use super::acp::{Connection, Event};
+    use crate::agent::shim::testing::{call_through_chat_shim, call_through_the_shim};
+    use serde_json::json;
+    use tokio::sync::mpsc;
+
+    store::tests::with_home(|| {
+        let profiles = sqlite_profile("birds", "Birds", "agent_visible = true")
+            + &sqlite_profile("sales", "Sales", "agent_visible = true")
+            + &sqlite_profile("private", "Private", "");
+        let (workspace, cx) = launch_connections(cx, BIRDS, "ai_features = true", &profiles);
+        cx.executor().allow_parking();
+        front_saved_sqlite(&workspace, cx);
+        resize_to(&workspace, cx, 1400., false);
+        run_command(&workspace, cx, Command::TurnOnAgentAccess);
+        click_selector(cx, "agent-chat");
+        let path = crate::agent::socket_path().unwrap();
+        for all in [false, true] {
+            assert!(cx.debug_bounds("chat-tools-off").is_some());
+            cx.simulate_input("Keep my draft");
+            click_selector(cx, "chat-mcp");
+            assert!(cx.debug_bounds("chat-connection-2").is_none());
+            click_selector(cx, "chat-connection-0");
+            click_selector(cx, "chat-mcp");
+            click_selector(cx, "chat-no-database");
+            assert!(cx.debug_bounds("chat-tools-off").is_some());
+            click_selector(cx, "chat-mcp");
+            click_selector(
+                cx,
+                if all {
+                    "chat-connections-all"
+                } else {
+                    "chat-connection-1"
+                },
+            );
+            let (prompts, mut sent) = mpsc::channel(1);
+            let (peer, events) = mpsc::channel(4);
+            workspace.update(cx, |w, cx| {
+                w.chat
+                    .as_mut()
+                    .unwrap()
+                    .listen(Connection { prompts, events }, cx);
+                if all {
+                    w.open_agent_visibility(2, cx);
+                    w.confirm_agent_visibility(cx);
+                }
+            });
+            settle(cx);
+            click_selector(cx, "send-chat");
+            assert_eq!(sent.try_recv().unwrap(), "Keep my draft");
+            let key = workspace.read_with(cx, |w, _| w.chat_read_session().unwrap().to_owned());
+            let call = |cx: &mut VisualTestContext, tool: &str, args| {
+                dashboard_mcp_reply(
+                    &workspace,
+                    cx,
+                    call_through_chat_shim(path.clone(), tool, args, key.clone()),
+                )
+            };
+            let listed = call(cx, "list_connections", json!({}));
+            assert!(
+                listed.contains("Sales") && !listed.contains("Private"),
+                "{listed}"
+            );
+            assert_eq!(listed.contains("Birds"), all, "{listed}");
+            let conn = if all { "Private" } else { "Birds" };
+            for (tool, args) in [
+                ("list_tabs", json!({"connection":conn})),
+                ("execute_sql", json!({"connection":conn,"sql":"SELECT 1"})),
+                (
+                    "open_query_tab",
+                    json!({"connection":conn,"sql":"SELECT 1"}),
+                ),
+            ] {
+                let reply = call(cx, tool, args);
+                assert!(reply.starts_with("status: refused_by_gate"), "{reply}");
+            }
+            let listed = dashboard_mcp_reply(
+                &workspace,
+                cx,
+                call_through_the_shim(path.clone(), "list_connections", json!({})),
+            );
+            assert!(listed.contains(conn), "{listed}");
+            peer.try_send(Event::Done(true)).unwrap();
+            settle(cx);
+            if all {
+                workspace.update(cx, |w, cx| w.set_agent_visible("sales", false, cx));
+                settle(cx);
+                click_selector(cx, "agent-chat-input");
+                cx.simulate_input("Keep this when access changes");
+                press(cx, "enter");
+                click_selector(cx, "send-chat");
+                assert!(sent.try_recv().is_err());
+            }
+            click_selector(cx, "reset-chat");
+            if all {
+                click_selector(cx, "agent-chat-input");
+                cx.simulate_keystrokes("secondary-a secondary-c");
+                assert_eq!(
+                    cx.read_from_clipboard().unwrap().text().unwrap(),
+                    "Keep this when access changes"
+                );
+            }
+        }
         quit(workspace, cx);
     });
 }
@@ -58525,6 +58680,7 @@ fn database_tools_stay_scoped_to_the_selected_chat_and_provider(cx: &mut TestApp
         click_selector(cx, "reset-chat");
 
         click_selector(cx, "chat-mcp");
+        click_selector(cx, "chat-connection-0");
         assert!(cx.debug_bounds("chat-tools-on").is_some());
         click_selector(cx, "chat-adapter");
         click_selector(cx, "chat-option-1");
@@ -58540,6 +58696,7 @@ fn database_tools_stay_scoped_to_the_selected_chat_and_provider(cx: &mut TestApp
         assert!(agent_mark_state(&workspace, cx).is_some());
 
         click_selector(cx, "chat-mcp");
+        click_selector(cx, "chat-connection-0");
         let (peer, mut sent) = connect(cx);
         click_selector(cx, "send-chat");
         assert!(sent.try_recv().unwrap().starts_with("Keep it plain"));
@@ -58568,6 +58725,7 @@ fn database_tools_stay_scoped_to_the_selected_chat_and_provider(cx: &mut TestApp
         click_selector(cx, "chat-adapter");
         click_selector(cx, "chat-option-0");
         click_selector(cx, "chat-mcp");
+        click_selector(cx, "chat-connection-0");
         let (_peer, mut sent) = connect(cx);
         send(cx, "Show sales");
         assert_eq!(sent.try_recv().unwrap(), "Show sales");

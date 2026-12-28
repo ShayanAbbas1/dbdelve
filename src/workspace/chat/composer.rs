@@ -1,0 +1,707 @@
+//! The settings that travel with a conversation live beside the draft.
+//! Opening a picker never starts an agent or changes profile visibility.
+
+use super::*;
+use gpui::Anchor;
+
+fn picker_menu(menu: PopupMenu, scrollable: bool) -> PopupMenu {
+    let width = px(layout::AGENT_PANEL_WIDTH - 2. * layout::SPACE_LG);
+    menu.min_w(width)
+        .max_w(width)
+        .max_h(px(10. * Control::Standard.height()))
+        .scrollable(scrollable)
+}
+
+fn choice(selector: String, title: String, detail: String, checked: bool) -> PopupMenuItem {
+    let label = if detail.is_empty() {
+        title.clone()
+    } else {
+        format!("{title}, {detail}")
+    };
+    PopupMenuItem::element(move |_, cx| {
+        let t = popup_theme(cx);
+        let selector = selector.clone();
+        div()
+            .debug_selector(move || selector.clone())
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .py(px(layout::SPACE_XS))
+            .child(
+                div()
+                    .truncate()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(title.clone()),
+            )
+            .when(!detail.is_empty(), |row| {
+                row.child(
+                    div()
+                        .min_w_0()
+                        .max_w(px(layout::AGENT_PANEL_WIDTH - 5. * layout::SPACE_LG))
+                        .whitespace_normal()
+                        .text_size(px(layout::chrome(layout::TEXT_SM)))
+                        .text_color(t.text_muted)
+                        .child(detail.clone()),
+                )
+            })
+    })
+    .element_label(label)
+    .checked(checked)
+}
+
+impl Chat {
+    fn locked(&self) -> bool {
+        !self.turns.is_empty() || self.busy || self.error.is_some()
+    }
+
+    pub(super) fn access_hint(&self) -> &'static str {
+        if self.locked() {
+            "Database access changed. Start a new chat to choose a connection."
+        } else {
+            "Database access changed. Choose a connection or select No database."
+        }
+    }
+
+    fn database_picker(
+        &self,
+        workspace: &Workspace,
+        profiles: &[&Profile],
+        t: Theme,
+        cx: &Context<Workspace>,
+    ) -> impl IntoElement {
+        let selected = &self.connections;
+        let locked = self.locked();
+        let installed = self.installed();
+        let enabled = !selected.is_empty();
+        let active = workspace.profile().map(|p| &p.id);
+        let name = |p: &Profile| one_line(&ui::visible(&p.name).display);
+        let chosen = profiles
+            .iter()
+            .filter(|p| selected.contains(&p.id))
+            .map(|p| name(p))
+            .collect::<Vec<_>>();
+        let label = if !enabled {
+            "No database".to_owned()
+        } else if chosen.len() != selected.len() {
+            "Access changed".into()
+        } else if chosen.len() == 1 {
+            chosen[0].clone()
+        } else {
+            format!("{} connections", chosen.len())
+        };
+        let policy = workspace.settings.agent_policy.summary();
+        let tip = if chosen.len() != selected.len() {
+            self.access_hint().into()
+        } else if enabled {
+            format!("{} · {policy}", chosen.join(", "))
+        } else if locked {
+            "Start a new chat to connect a database.".into()
+        } else {
+            "Choose which databases this chat can access.".into()
+        };
+        let server = workspace.chat_tools_available();
+        let rows = profiles
+            .iter()
+            .filter(|p| !locked || selected.contains(&p.id))
+            .map(|p| {
+                let current = if Some(&p.id) == active {
+                    " · Current tab"
+                } else {
+                    ""
+                };
+                (
+                    p.id.clone(),
+                    name(p),
+                    format!(
+                        "{} · {}{current}",
+                        p.config.engine().label(),
+                        workspace.agent_mode(p).label()
+                    ),
+                )
+            })
+            .collect::<Vec<_>>();
+        let selected = selected.clone();
+        let owner = cx.weak_entity();
+        let adapter = self.adapter;
+        let login = self.login.clone();
+        ui::control("chat-mcp", Tone::Quiet, Control::Compact)
+            .debug_selector(|| "chat-mcp".into())
+            .accessibility_label(format!("Database access for this chat, {label}"))
+            .tooltip(tip)
+            .min_w_0()
+            .max_w_full()
+            .px(px(layout::SPACE_XS))
+            .child(
+                div()
+                    .flex()
+                    .w_full()
+                    .min_w_0()
+                    .items_center()
+                    .gap(px(layout::SPACE_XS))
+                    .debug_selector(move || {
+                        if enabled {
+                            "chat-tools-on"
+                        } else {
+                            "chat-tools-off"
+                        }
+                        .into()
+                    })
+                    .child(
+                        icon(icon::DATABASE)
+                            .size(px(layout::chrome(layout::ICON_SIZE)))
+                            .flex_shrink_0()
+                            .text_color(if enabled { t.accent } else { t.text_muted }),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .min_w_0()
+                            .text_size(px(layout::chrome(layout::TEXT_SM)))
+                            .text_color(if enabled { t.text } else { t.text_muted })
+                            .child(label),
+                    )
+                    .child(ui::row_icon(t, icon::CHEVRON_DOWN)),
+            )
+            .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, _| {
+                let option =
+                    |selector: String, title: String, detail: String, ids: HashSet<String>| {
+                        let owner = owner.clone();
+                        let login = login.clone();
+                        let checked = ids == selected || (locked && !ids.is_empty());
+                        choice(selector, title, detail, checked)
+                            .disabled(locked || !installed)
+                            .on_click(move |_, window, cx| {
+                                _ = owner.update(cx, |w, cx| {
+                                    if !w.chat_open || !w.chat_enabled(cx) {
+                                        return;
+                                    }
+                                    let valid = w.chat_selection_valid(&ids);
+                                    if valid
+                                        && let Some(chat) = &mut w.chat
+                                        && !chat.locked()
+                                        && chat.adapter == adapter
+                                        && chat.login == login
+                                        && chat.installed()
+                                    {
+                                        chat.connections.clone_from(&ids);
+                                        chat.mcp_session = None;
+                                        chat.input.focus_handle(cx).focus(window, cx);
+                                        cx.notify();
+                                    }
+                                });
+                            })
+                    };
+                let mut menu = picker_menu(menu, rows.len() > 2).label(if locked {
+                    "Start a new chat to change access"
+                } else {
+                    "Database access for this chat"
+                });
+                if !locked || !enabled {
+                    menu = menu.item(option(
+                        "chat-no-database".into(),
+                        "No database".into(),
+                        "Chat without database tools".into(),
+                        HashSet::new(),
+                    ));
+                }
+                if !rows.is_empty() {
+                    if !locked {
+                        menu = menu.separator();
+                    }
+                    for (index, (id, title, detail)) in rows.iter().enumerate() {
+                        menu = menu.item(option(
+                            format!("chat-connection-{index}"),
+                            title.clone(),
+                            detail.clone(),
+                            HashSet::from([id.clone()]),
+                        ));
+                    }
+                    if !locked && rows.len() > 1 {
+                        menu = menu.separator().item(option(
+                            "chat-connections-all".into(),
+                            if rows.len() == 2 {
+                                "Both connections".into()
+                            } else {
+                                format!("All {} connections", rows.len())
+                            },
+                            "New connections won’t be added to this chat".into(),
+                            rows.iter().map(|(id, _, _)| id.clone()).collect(),
+                        ));
+                    }
+                }
+                let owner = owner.clone();
+                let hint = if !cfg!(unix) {
+                    "Database tools require macOS or Linux"
+                } else if !server {
+                    "Turn on the MCP server in AI Features"
+                } else if !locked && rows.is_empty() {
+                    "Share a connection in AI Features first"
+                } else if locked && rows.is_empty() {
+                    "Review connections and permissions in AI Features"
+                } else {
+                    &policy
+                };
+                menu.separator().item(
+                    choice(
+                        "chat-manage-access".into(),
+                        "Manage database access…".into(),
+                        hint.into(),
+                        false,
+                    )
+                    .on_click(move |_, window, cx| {
+                        _ = owner.update(cx, |w, cx| w.open_ai_settings(window, cx));
+                    }),
+                )
+            })
+    }
+
+    fn model_picker(&self, t: Theme, cx: &Context<Workspace>) -> AnyElement {
+        let locked = self.locked();
+        let custom = matches!(self.model, setup::Model::Custom(_));
+        let current = self.model.id(cx).unwrap_or_default();
+        let adapter = self.adapter;
+        let default = "CLI default";
+        let id = self.resolved_model.as_ref().or(current.as_ref());
+        let label = if custom && !locked {
+            "Custom model".to_owned()
+        } else if let Some(id) = id {
+            self.models
+                .iter()
+                .find(|m| &m.id == id)
+                .map(|m| model_name(&m.name))
+                .unwrap_or_else(|| model_name(id))
+        } else {
+            default.to_owned()
+        };
+        let title = match id {
+            Some(id) if id != &label => format!("{label} · {id}"),
+            _ => label.clone(),
+        };
+        let trigger = ui::control("chat-model", Tone::Quiet, Control::Compact)
+            .min_w_0()
+            .max_w_full()
+            .px(px(layout::SPACE_XS))
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(layout::SPACE_XS))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(layout::chrome(layout::TEXT_SM)))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.text)
+                            .child(label),
+                    )
+                    .when(!locked, |row| {
+                        row.child(ui::row_icon(t, icon::CHEVRON_DOWN))
+                    }),
+            );
+        if locked {
+            return trigger
+                .debug_selector(|| "chat-model-current".into())
+                .accessibility_label(format!("Model, {title}"))
+                .tooltip(format!("{title} · Start a new chat to change models."))
+                .into_any_element();
+        }
+        let models = self.models.clone();
+        let owner = cx.weak_entity();
+        let login = self.login.clone();
+        trigger
+            .debug_selector(|| "chat-model".into())
+            .accessibility_label(format!("Choose model, currently {title}"))
+            .tooltip(format!("Choose model · {title}"))
+            .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, _| {
+                let mut menu = picker_menu(menu, models.len() > 3);
+                for index in 0..=models.len() + 1 {
+                    let model = index.checked_sub(1).and_then(|i| models.get(i));
+                    let is_custom = index == models.len() + 1;
+                    let id = model.map(|m| m.id.clone());
+                    let (title, detail) = if let Some(model) = model {
+                        let name = model_name(&model.name);
+                        let detail = if model.is_default {
+                            format!("{} · Default in {}", model.id, adapter.label())
+                        } else if adapter == setup::CLAUDE && login.is_some() {
+                            format!("Alias · {}", model.id)
+                        } else if name == model.id {
+                            String::new()
+                        } else {
+                            model.id.clone()
+                        };
+                        (name, detail)
+                    } else if is_custom {
+                        (
+                            "Custom model ID…".into(),
+                            "Enter an exact model or version".into(),
+                        )
+                    } else {
+                        (
+                            default.to_owned(),
+                            format!("Follow your {} settings", adapter.label()),
+                        )
+                    };
+                    if is_custom || index == 1 {
+                        menu = menu.separator();
+                    }
+                    let checked = if custom {
+                        is_custom
+                    } else {
+                        !is_custom && current == id
+                    };
+                    let owner = owner.clone();
+                    let login = login.clone();
+                    menu = menu.item(
+                        choice(format!("chat-model-option-{index}"), title, detail, checked)
+                            .on_click(move |_, window, cx| {
+                                _ = owner.update(cx, |w, cx| {
+                                    if w.chat_open
+                                        && w.chat_enabled(cx)
+                                        && let Some(chat) = &mut w.chat
+                                        && chat.adapter == adapter
+                                        && chat.login == login
+                                        && chat.installed()
+                                        && !chat.locked()
+                                    {
+                                        chat.choose_model(id.clone(), is_custom, window, cx);
+                                    }
+                                });
+                            }),
+                    );
+                }
+                menu
+            })
+            .into_any_element()
+    }
+
+    fn approval_picker(&self, t: Theme, cx: &Context<Workspace>) -> AnyElement {
+        let auto = self.auto_dbdelve;
+        let label = if auto {
+            "Auto-approve"
+        } else {
+            "Ask each time"
+        };
+        let trigger = ui::control("chat-approval", Tone::Quiet, Control::Compact)
+            .debug_selector(move || if auto { "chat-auto" } else { "chat-ask" }.into())
+            .accessibility_label(format!("Tool approvals, {label}"))
+            .tooltip("DBDelve still enforces connection modes and AI Features permissions.")
+            .px(px(layout::SPACE_XS))
+            .child(ui::button_label(label, Tone::Quiet, Control::Compact, t));
+        if self.busy || self.error.is_some() {
+            return trigger.disabled(true).into_any_element();
+        }
+        let owner = cx.weak_entity();
+        trigger
+            .child(ui::row_icon(t, icon::CHEVRON_DOWN))
+            .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, _, _| {
+                let mut menu = picker_menu(menu, false).label("DBDelve tool calls");
+                for (value, selector, title, detail) in [
+                    (
+                        false,
+                        "chat-review-each",
+                        "Ask each time",
+                        "Review every tool call in this chat.",
+                    ),
+                    (
+                        true,
+                        "chat-use-policy",
+                        "Auto-approve",
+                        "Use AI Features permissions. Ask still prompts.",
+                    ),
+                ] {
+                    let owner = owner.clone();
+                    menu = menu.item(
+                        choice(selector.into(), title.into(), detail.into(), auto == value)
+                            .on_click(move |_, window, cx| {
+                                _ = owner.update(cx, |w, cx| {
+                                    if w.chat_open
+                                        && w.chat_enabled(cx)
+                                        && let Some(chat) = &mut w.chat
+                                        && !chat.busy
+                                        && chat.native_tools()
+                                        && chat.auto_dbdelve == auto
+                                    {
+                                        chat.auto_dbdelve = value;
+                                        chat.input.focus_handle(cx).focus(window, cx);
+                                        cx.notify();
+                                    }
+                                });
+                            }),
+                    );
+                }
+                menu
+            })
+            .into_any_element()
+    }
+
+    pub(super) fn composer(
+        &self,
+        grid: Option<&ResultGrid>,
+        workspace: &Workspace,
+        profiles: &[&Profile],
+        access: bool,
+        t: Theme,
+        cx: &Context<Workspace>,
+    ) -> gpui::Div {
+        let attached = self.attachment.is_some();
+        let stale = attached && self.attachment != grid.map(ResultGrid::fetched_revision);
+        let model = self.model.id(cx);
+        let ready = self.installed()
+            && !self.busy
+            && model.is_ok()
+            && self.error.is_none()
+            && access
+            && !stale
+            && has_message(self.input.read(cx));
+        let side = px(Control::Standard.height());
+        let send = ui::control("send-chat", Tone::Quiet, Control::Standard)
+            .w(side)
+            .rounded(side / 2.)
+            .p_0()
+            .flex_shrink_0()
+            .debug_selector(|| "send-chat".into())
+            .accessibility_label("Send message")
+            .tooltip(if self.installed() {
+                "Enter to send · Shift+Enter for a new line"
+            } else {
+                "Finish agent setup to send your draft"
+            })
+            .disabled(!ready)
+            .when(ready, |button| {
+                button
+                    .custom(
+                        ButtonCustomVariant::new(cx)
+                            .color(t.accent.into())
+                            .foreground(t.on_accent.into())
+                            .hover(t.accent.alpha(layout::ACCENT_HOVER).into())
+                            .active(t.accent.alpha(layout::ACCENT_PRESSED).into()),
+                    )
+                    .bg(t.accent)
+            })
+            .when(!ready, |button| button.bg(t.element_hover))
+            .child(
+                icon(icon::SEND)
+                    .size(px(layout::chrome(layout::ICON_SIZE)))
+                    .text_color(if ready { t.on_accent } else { t.text_muted }),
+            )
+            .on_click(cx.listener(|w, _, window, cx| w.send_chat(window, cx)));
+        let context = div()
+            .flex()
+            .min_w_0()
+            .items_center()
+            .gap(px(layout::SPACE_XS))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(self.database_picker(workspace, profiles, t, cx)),
+            )
+            .when(self.native_tools() && access, |row| {
+                row.child(self.approval_picker(t, cx))
+            });
+        let mut controls = div()
+            .flex()
+            .min_w_0()
+            .items_center()
+            .gap(px(layout::SPACE_XS))
+            .child(div().flex_1().min_w_0().when(self.installed(), |slot| {
+                slot.child(self.model_picker(t, cx))
+            }));
+        if attached || grid.is_some() {
+            let label: String = match (attached, grid) {
+                (true, Some(grid)) if !stale => match grid.columns().len() {
+                    1 => "1 column".into(),
+                    n => format!("{n} columns"),
+                },
+                (true, _) => "Detach columns".into(),
+                _ => "Attach columns".into(),
+            };
+            let tip = if attached {
+                "Remove column names and types from this message"
+            } else {
+                "Share only the column names and types of this result with your next message"
+            };
+            controls = controls.child(
+                ui::control("chat-columns", Tone::Quiet, Control::Compact)
+                    .debug_selector(|| "chat-columns".into())
+                    .accessibility_label(tip)
+                    .tooltip(tip)
+                    .px(px(layout::SPACE_XS))
+                    .min_w_0()
+                    .flex_shrink(1.)
+                    .when(attached, |b| b.bg(t.element_active))
+                    .child(ui::row_icon(t, icon::TABLE))
+                    .child(ui::button_label(label, Tone::Quiet, Control::Compact, t))
+                    .when(attached, |b| b.child(ui::row_icon(t, icon::CLOSE)))
+                    .on_click(cx.listener(|w, _, window, cx| {
+                        let revision = w.shared_grid(cx).map(ResultGrid::fetched_revision);
+                        if let Some(chat) = &mut w.chat {
+                            chat.attachment = if chat.attachment.is_some() {
+                                None
+                            } else {
+                                revision
+                            };
+                            chat.input.focus_handle(cx).focus(window, cx);
+                            cx.notify();
+                        }
+                    })),
+            );
+        }
+        let controls = controls.when_else(
+            self.busy,
+            |row| {
+                row.child(
+                    icon_button("stop-chat", icon::STOP, Tone::Quiet, Control::Standard, t)
+                        .debug_selector(|| "stop-chat".into())
+                        .rounded(side / 2.)
+                        .bg(t.element_active)
+                        .accessibility_label("Stop agent")
+                        .tooltip("Stop agent")
+                        .on_click(cx.listener(|w, _, window, cx| {
+                            if let Some(chat) = &mut w.chat
+                                && chat.busy
+                            {
+                                chat.session = None;
+                                chat.mcp_session = None;
+                                chat.pending_script = None;
+                                if let Some(turn) = chat.turns.last_mut() {
+                                    turn.results.clear();
+                                }
+                                chat.permission = None;
+                                chat.busy = false;
+                                chat.error = Some("Stopped. Start a new chat to continue.");
+                                chat.input.focus_handle(cx).focus(window, cx);
+                                w.end_chat_turn(cx);
+                                cx.notify();
+                            }
+                        })),
+                )
+            },
+            |row| row.child(send),
+        );
+        let warning = if !access {
+            Some(self.access_hint())
+        } else if stale {
+            Some("Return to the attached result or detach its columns.")
+        } else {
+            model.err()
+        };
+        let mut pane = div()
+            .debug_selector(|| "chat-composer".into())
+            .p(px(layout::SPACE_SM))
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(layout::SPACE_XS))
+            .border_1()
+            .border_color(if stale || !access {
+                t.danger.alpha(0.7)
+            } else {
+                t.border_strong
+            })
+            .rounded(px(layout::RADIUS_CARD))
+            .bg(t.data_glass())
+            .child(
+                div()
+                    .debug_selector(|| "agent-chat-input".into())
+                    .min_w_0()
+                    .child(
+                        Textarea::new(&self.input)
+                            .appearance(false)
+                            .aria_label("Message to agent"),
+                    ),
+            )
+            .child(context);
+        if let setup::Model::Custom(input) = &self.model
+            && !self.locked()
+            && self.installed()
+        {
+            pane = pane.child(div().debug_selector(|| "chat-model-id".into()).child(
+                gpui_component::Sizable::small(Input::new(input).aria_label("Custom model ID")),
+            ));
+        }
+        div()
+            .p(px(layout::SPACE_MD))
+            .min_w_0()
+            .flex_shrink_0()
+            .child(
+                pane.when_some(warning, |pane, hint| {
+                    pane.child(
+                        div()
+                            .px(px(layout::SPACE_XS))
+                            .whitespace_normal()
+                            .text_size(px(layout::chrome(layout::TEXT_SM)))
+                            .text_color(if stale || !access {
+                                t.danger
+                            } else {
+                                t.text_muted
+                            })
+                            .child(hint),
+                    )
+                })
+                .child(controls),
+            )
+    }
+}
+
+// Preserve unfamiliar IDs verbatim. Common CLI slugs double as the only
+// version information available when the provider omits a display name.
+fn model_name(name: &str) -> String {
+    if !acp::valid_model(name) {
+        return one_line(&ui::visible(name).display);
+    }
+    if let Some(tail) = name.strip_prefix("gpt-") {
+        let mut parts = tail.split('-');
+        let mut label = format!("GPT-{}", parts.next().unwrap_or_default());
+        for part in parts {
+            label.push(' ');
+            label.push_str(if part == "codex" { "Codex" } else { part });
+        }
+        return label;
+    }
+    if let Some(tail) = name.strip_prefix("claude-") {
+        let mut parts = tail.split('-');
+        let family = match parts.next() {
+            Some("sonnet") => "Sonnet",
+            Some("haiku") => "Haiku",
+            Some("opus") => "Opus",
+            _ => return name.to_owned(),
+        };
+        let mut label = format!("Claude {family}");
+        if let Some(major) = parts.next() {
+            label.push_str(&format!(" {major}"));
+            for part in parts {
+                let sep = if part.len() <= 2 && part.parse::<u8>().is_ok() {
+                    '.'
+                } else {
+                    ' '
+                };
+                label.push(sep);
+                label.push_str(part);
+            }
+        }
+        return label;
+    }
+    name.to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_keep_the_version_without_inventing_one_for_aliases() {
+        assert_eq!(model_name("gpt-5.4-mini"), "GPT-5.4 mini");
+        assert_eq!(model_name("gpt-5.3-codex"), "GPT-5.3 Codex");
+        assert_eq!(
+            model_name("claude-opus-4-5-20251101"),
+            "Claude Opus 4.5 20251101"
+        );
+        assert_eq!(model_name("Claude Haiku"), "Claude Haiku");
+        assert_eq!(model_name("vendor/my-model:1.3"), "vendor/my-model:1.3");
+    }
+}

@@ -420,29 +420,31 @@ Prompts, attachments and tool results can reach its provider.
 
 - Open **Agent setup and privacy** with the info icon to review how the
   selected agent connects and copy ACP launch commands.
-- Choose **Default model** before your first message to see the model
-  picker. Leave the default selected to use the CLI’s choice. Codex lists
-  the models its CLI reports, and Claude Code offers the Sonnet, Opus and
-  Haiku aliases. Use **Custom ID…** for another model or an ACP adapter.
-  Enter the exact ID, including its provider prefix when needed. An ACP
-  adapter must advertise that ID when it creates the session. Choose
-  **New chat** to change models. A different agent or account resets
-  the model to its default.
+- Choose a model at the bottom of the composer before you send. The
+  default lets your CLI choose. Codex lists the model names and IDs it
+  reports. Claude Code offers Sonnet, Opus and Haiku aliases. After the
+  conversation starts, the composer shows the resolved version when the
+  provider reports it. Hover over a model to see the full ID.
+  Use **Custom model ID…** to specify an exact version or an ACP model,
+  including its provider prefix when needed. An ACP adapter must advertise
+  that ID when it creates the session. Choose **New chat** to change models.
+  A different agent or account resets the model to its default.
 - Choose a starter to draft a dashboard, data exploration or SQL question.
   Suggestions adapt to available tools and attached columns. They only fill
   an empty draft. Edit it, then press **Enter** to send or **Shift+Enter**
   for a new line.
-- Database tools start off. Before sending your first message, select
-  **Use shared connections** (the database icon) to grant this conversation
-  access to **all shared connections** under your existing permissions,
-  including automatic reads or writes if allowed. Starting a chat never
-  enables the server or shares a connection. A harness can still have its
-  own tools and servers.
-- To set up database tools on macOS or Linux, follow steps 1–3 under
+- **No database** is the default. To give this chat database tools,
+  open that menu and choose a connection by name. Each entry shows its
+  engine and access mode. Choose **Both connections** or **All N connections**
+  to include all the listed connections. Sharing another connection later
+  won’t add it to the chat. Changing the active tab won’t change the choice.
+  Your AI Features permissions still apply, including automatic reads or
+  writes where allowed. The provider may also have tools of its own.
+- If the list is empty, choose **Manage database access…** to open
+  **AI Features**. On macOS and Linux, follow steps 1–3 under
   [Connecting an agent](#connecting-an-agent). Skip external registration.
-  Support for session-provided MCP servers varies by agent. Starting the
-  server does not add tools to an existing conversation. Choose **New chat**
-  and switch on the database icon if needed.
+  Starting a chat never turns on the server or shares a profile. Choose
+  **New chat** to change access after sending a message.
 - The table icon (**Attach columns**) shares column names and types for one message on a
   visible connection when schema access is allowed. The agent can retain
   these names and types in its conversation context. Try “Plot revenue by
@@ -464,8 +466,11 @@ Prompts, attachments and tool results can reach its provider.
   **Auto-approve** sends DBDelve tool calls straight to your **AI Features**
   policy. DBDelve still asks about calls set to **Ask**, refuses calls set
   to **Deny** and checks the connection mode and SQL restrictions. To review
-  every call in the panel first, click **Auto-approve** to switch to
+  every call in the panel first, open **Auto-approve** and choose
   **Ask each time**. You can change this between messages.
+- Choose **Copy SQL** on a SQL example to copy just the statement. Nothing
+  runs or changes in the editor. To interrupt the agent, use **Stop**
+  where the Send button was.
 - Review external ACP permission requests in the panel. These remain
   manual. Hiding the panel keeps the conversation running.
   The agent icon highlights when an adapter permission needs your attention.
@@ -482,7 +487,7 @@ Prompts, attachments and tool results can reach its provider.
   names a file you can run. Shell aliases only work in your shell. After
   installing the CLI, choose **Check again** or restart DBDelve.
 - **Sign-in or session setup failed.** Check the agent’s account from the
-  terminal. Try a new chat with the database icon off to isolate MCP
+  terminal. Try a new chat with **No database** to isolate MCP
   configuration issues.
 - **No response.** Startup has a one-minute limit. During a turn, DBDelve
   allows five minutes to send each message or receive the next complete ACP
@@ -491,7 +496,7 @@ Prompts, attachments and tool results can reach its provider.
   text and 128 tool calls.
 - **Restore question** starts a new conversation with your last question
   in the composer. Clear any existing draft first. Review the question,
-  check the database icon and reattach columns if needed, then send it yourself.
+  choose a database and reattach columns if needed, then send it yourself.
 
 ## Connecting an agent
 

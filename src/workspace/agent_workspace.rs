@@ -521,13 +521,12 @@ impl Workspace {
         }
     }
 
-    /// The `list_connections` answer: every agent-visible connection as the
-    /// window shows it, and nothing that says where the database is or how
-    /// to get in.
-    pub(super) fn connections_json(&self) -> String {
+    /// Only disclose connections this caller can reach, without endpoints or credentials.
+    pub(super) fn connections_json(&self, args: &CallArgs) -> String {
         let active_id = self.profile().map(|p| p.id.as_str());
         let connections: Vec<ConnectionSummary> = self
             .agent_reachable_profiles()
+            .filter(|p| self.in_chat_scope(args, &p.id))
             .map(|profile| ConnectionSummary {
                 name: profile.name.clone(),
                 engine: profile.config.engine().as_str(),

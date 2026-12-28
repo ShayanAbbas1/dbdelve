@@ -36,7 +36,7 @@ impl Adapter {
     }
 }
 
-pub(in crate::workspace) fn codex() -> Option<(Login, Vec<String>)> {
+pub(in crate::workspace) fn codex() -> Option<(Login, Vec<ModelInfo>)> {
     let command = Adapter::ALL[0].codex_command(&search_dirs()).ok()?;
     Some(
         tokio::runtime::Builder::new_current_thread()
@@ -48,7 +48,7 @@ pub(in crate::workspace) fn codex() -> Option<(Login, Vec<String>)> {
     )
 }
 
-pub(super) async fn timeout_probe(mut command: Command) -> Reply<(Login, Vec<String>)> {
+pub(super) async fn timeout_probe(mut command: Command) -> Reply<(Login, Vec<ModelInfo>)> {
     let cwd = working_directory()?;
     let mut child = command
         .current_dir(cwd.path())
@@ -118,7 +118,7 @@ impl<W: AsyncWrite + Unpin, R: AsyncBufRead + Unpin> Peer<'_, W, R> {
         }
     }
 
-    async fn codex_models(&mut self) -> Vec<String> {
+    async fn codex_models(&mut self) -> Vec<ModelInfo> {
         let Ok(list) = self
             .codex_rpc(3, "model/list", json!({"limit":64,"includeHidden":false}))
             .await
@@ -131,9 +131,22 @@ impl<W: AsyncWrite + Unpin, R: AsyncBufRead + Unpin> Peer<'_, W, R> {
                 if item["hidden"] != true
                     && let Some(id) = item["model"].as_str().or_else(|| item["id"].as_str())
                     && valid_model(id)
-                    && !models.iter().any(|existing| existing == id)
+                    && !models.iter().any(|existing: &ModelInfo| existing.id == id)
                 {
-                    models.push(id.to_owned());
+                    let name = item["displayName"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|name| {
+                            !name.is_empty()
+                                && name.len() <= 128
+                                && !name.chars().any(char::is_control)
+                        })
+                        .unwrap_or(id);
+                    models.push(ModelInfo {
+                        id: id.to_owned(),
+                        name: name.to_owned(),
+                        is_default: item["isDefault"] == true,
+                    });
                 }
             }
         }
@@ -250,6 +263,7 @@ impl<W: AsyncWrite + Unpin, R: AsyncBufRead + Unpin> Peer<'_, W, R> {
         {
             return Err(STARTUP);
         }
+        self.report_model(&start["model"]).await?;
         start["thread"]["id"]
             .as_str()
             .filter(|s| !s.is_empty())
@@ -472,16 +486,30 @@ mod tests {
     #[tokio::test]
     async fn picker_uses_visible_models_and_requires_the_requested_thread_model() {
         let input = wire(&[json!({"id":3,"result":{"data":[
-            {"id":"one","model":"large"},
+            {"id":"one","model":"large","displayName":"Large 2.1","isDefault":true},
             {"model":"large"},
             {"model":"other","hidden":true},
             {"model":"malformed\n"},
-            {"id":"small"}
+            {"id":"small","displayName":"invalid\nname"}
         ]}})]);
         let mut written = Vec::new();
-        let (events, _) = mpsc::channel(1);
+        let (events, mut updates) = mpsc::channel(1);
         let mut peer = Peer::new(Adapter::default(), &mut written, input.as_bytes(), &events);
-        assert_eq!(peer.codex_models().await, ["large", "small"]);
+        assert_eq!(
+            peer.codex_models().await,
+            [
+                ModelInfo {
+                    id: "large".into(),
+                    name: "Large 2.1".into(),
+                    is_default: true
+                },
+                ModelInfo {
+                    id: "small".into(),
+                    name: "small".into(),
+                    is_default: false
+                },
+            ]
+        );
         assert_eq!(
             serde_json::from_slice::<Value>(&written).unwrap()["method"],
             "model/list"
@@ -499,6 +527,7 @@ mod tests {
             assert_eq!(request["params"]["model"], "large");
             if model == "large" {
                 assert_eq!(result.unwrap(), "thread");
+                assert!(matches!(updates.try_recv(), Ok(Event::Model(id)) if id == "large"));
             } else {
                 assert_eq!(result, Err(MODEL_REJECTED));
             }

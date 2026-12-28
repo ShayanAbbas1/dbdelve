@@ -222,7 +222,15 @@ pub(super) struct Permission {
     pub answer: oneshot::Sender<bool>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ModelInfo {
+    pub(super) id: String,
+    pub(super) name: String,
+    pub(super) is_default: bool,
+}
+
 pub(super) enum Event {
+    Model(String),
     Text(String),
     Tool(String),
     // Only the two native transports can identify our private MCP shim.
@@ -647,6 +655,11 @@ impl<'a, W: AsyncWrite + Unpin, R: AsyncBufRead + Unpin> Peer<'a, W, R> {
             {
                 return Err(MODEL_REJECTED);
             }
+        } else {
+            let current = model_option(&setup)
+                .map(|option| &option["currentValue"])
+                .unwrap_or(&setup["models"]["currentModelId"]);
+            self.report_model(current).await?;
         }
         while let Some(prompt) = requests.recv().await {
             id += 1;
@@ -654,6 +667,18 @@ impl<'a, W: AsyncWrite + Unpin, R: AsyncBufRead + Unpin> Peer<'a, W, R> {
             let result = self.call(id, "session/prompt", params).await?;
             self.events
                 .send(Event::Done(result["stopReason"] == "end_turn"))
+                .await
+                .map_err(|_| ENDED)?;
+        }
+        Ok(())
+    }
+
+    // A session can resolve a default or an alias to a versioned model.
+    // This is display information only, never a new selection.
+    async fn report_model(&self, value: &Value) -> Reply<()> {
+        if let Some(id) = value.as_str().filter(|id| valid_model(id)) {
+            self.events
+                .send(Event::Model(id.to_owned()))
                 .await
                 .map_err(|_| ENDED)?;
         }
@@ -929,6 +954,40 @@ mod tests {
             &"a".repeat(129),
         ] {
             assert!(!valid_model(invalid));
+        }
+    }
+
+    #[tokio::test]
+    async fn acp_reports_the_current_version_without_selecting_or_sending() {
+        for (config, expected) in [
+            (
+                json!({"configOptions":[{"type":"select","category":"model","currentValue":"vendor/large-v2"}]}),
+                Some("vendor/large-v2"),
+            ),
+            (
+                json!({"models":{"currentModelId":"legacy-1.2"}}),
+                Some("legacy-1.2"),
+            ),
+            (json!({"models":{"currentModelId":"bad\nvalue"}}), None),
+        ] {
+            let mut setup = config;
+            setup["sessionId"] = json!("ours");
+            let init = json!({"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}});
+            let session = json!({"jsonrpc":"2.0","id":2,"result":setup});
+            let wire = format!("{init}\n{session}\n");
+            let mut written = Vec::new();
+            let (events, mut updates) = mpsc::channel(1);
+            let mut peer = Peer::new(Adapter::ALL[2], &mut written, wire.as_bytes(), &events);
+            let (tx, rx) = mpsc::channel(1);
+            drop(tx);
+            let cwd = working_directory().unwrap();
+            peer.converse(cwd.path(), None, rx).await.unwrap();
+            assert_eq!(String::from_utf8(written).unwrap().lines().count(), 2);
+            if let Some(expected) = expected {
+                assert!(matches!(updates.try_recv(), Ok(Event::Model(id)) if id == expected));
+            } else {
+                assert!(updates.try_recv().is_err());
+            }
         }
     }
 

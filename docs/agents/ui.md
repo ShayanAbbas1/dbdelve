@@ -486,10 +486,17 @@ Always recheck status after completion, even on a successful exit.
 
 Database tools start off for each conversation. A provider change, retry or
 new chat clears the grant together with its session. Hiding the panel keeps
-the conversation and its scope. The database icon grants the current chat
-access to all shared connections under the existing policy.
+the conversation and its scope. The composer’s database picker captures
+a set of profile IDs before the first message. Even the choice to include
+all listed connections cannot include a later grant. Check the set before
+dispatching named calls, listing connections, attaching result columns or
+sending dashboard context. Standalone clients retain their independent
+access. Do not infer access from the active tab.
 
-Choose the model when creating a conversation. If the adapter cannot
+Choose the model when creating a conversation. Keep the exact ID separate
+from its display name. The model reported by a running session is for
+display only, since reusing it would pin an alias or a CLI default to a
+particular version. If the adapter cannot
 select it, let the user restore their question without attachments.
 Native Codex and Claude Code requests for our own tools have a
 distinct permission event. Auto-approve forwards that event to the bridge

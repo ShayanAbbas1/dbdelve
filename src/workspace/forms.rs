@@ -7903,7 +7903,7 @@ fn first_choice(dialog: Option<&str>) -> usize {
 /// How a `[U+XXXX]` marker in the approval's statement is drawn: DBDelve's own,
 /// on the accent so it cannot pass for the statement's text, in the ink every
 /// other label on the accent wears.
-fn approval_marker(t: Theme) -> gpui::HighlightStyle {
+pub(super) fn approval_marker(t: Theme) -> gpui::HighlightStyle {
     gpui::HighlightStyle {
         color: Some(t.on_accent.into()),
         background_color: Some(t.accent.into()),

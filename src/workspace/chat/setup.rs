@@ -4,7 +4,7 @@
 use super::*;
 
 const CODEX: Adapter = Adapter::ALL[0];
-const CLAUDE: Adapter = Adapter::ALL[1];
+pub(super) const CLAUDE: Adapter = Adapter::ALL[1];
 
 pub(super) enum Model {
     Default,
@@ -64,7 +64,7 @@ impl Availability {
 struct Detection {
     adapter: Adapter,
     login: Option<Login>,
-    models: Vec<String>,
+    models: Vec<acp::ModelInfo>,
     acp: Option<acp::Source>,
 }
 
@@ -186,7 +186,7 @@ impl Chat {
                     return;
                 };
                 if chat.adapter != found.adapter || chat.login != found.login {
-                    chat.mcp = false;
+                    chat.connections.clear();
                     chat.attachment = None;
                     chat.model = Model::Default;
                 }
@@ -194,7 +194,9 @@ impl Chat {
                 chat.login = found.login;
                 chat.models = if chat.adapter == CLAUDE && chat.login.is_some() {
                     // The CLI resolves these stable aliases for the signed-in account.
-                    ["sonnet", "opus", "haiku"].map(String::from).to_vec()
+                    ["Sonnet", "Opus", "Haiku"].map(|name| acp::ModelInfo {
+                        id: name.to_ascii_lowercase(), name: format!("Claude {name}"), is_default: false,
+                    }).to_vec()
                 } else {
                     found.models
                 };
@@ -228,11 +230,11 @@ impl Chat {
     }
 
     pub(super) fn native_tools(&self) -> bool {
-        self.mcp
+        !self.connections.is_empty()
             && matches!(self.availability, Availability::Ready(source) if source != acp::Source::External)
     }
 
-    fn choose_model(
+    pub(super) fn choose_model(
         &mut self,
         id: Option<String>,
         custom: bool,
@@ -270,156 +272,6 @@ impl Chat {
             self.input.focus_handle(cx).focus(window, cx);
         }
         cx.notify();
-    }
-
-    pub(super) fn model_controls(&self, t: Theme, cx: &Context<Workspace>) -> gpui::Div {
-        let model = self.model.id(cx);
-        let locked = !self.turns.is_empty() || self.busy;
-        let custom = matches!(self.model, Model::Custom(_));
-        let current = model.clone().unwrap_or_default();
-        let label = if custom && !locked {
-            "Custom model".to_owned()
-        } else {
-            current.clone().unwrap_or_else(|| "Default model".into())
-        };
-        let mut row = div()
-            .flex()
-            .items_center()
-            .min_w_0()
-            .gap(px(layout::SPACE_XS))
-            .text_size(px(layout::chrome(layout::TEXT_SM)))
-            .text_color(t.text_muted);
-        if locked {
-            row = row.child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .px(px(layout::SPACE_SM))
-                    .child(label),
-            );
-        } else {
-            let adapter = self.adapter;
-            let models = self.models.clone();
-            let workspace = cx.weak_entity();
-            row = row.child(
-                ui::control("chat-model", Tone::Quiet, Control::Compact)
-                    .debug_selector(|| "chat-model".into())
-                    .accessibility_label(format!("Choose model, currently {label}"))
-                    .tooltip("Choose a model for this conversation")
-                    .min_w_0()
-                    .px(px(layout::SPACE_SM))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(layout::chrome(layout::TEXT_SM)))
-                            .text_color(t.text)
-                            .child(label),
-                    )
-                    .child(ui::row_icon(t, icon::CHEVRON_DOWN))
-                    .dropdown_menu(move |mut menu, _, _| {
-                        menu = menu.max_h(px(320.)).max_w(px(360.)).scrollable(true);
-                        let options = std::iter::once("Default model")
-                            .chain(models.iter().map(String::as_str))
-                            .chain(["Custom ID…"]);
-                        for (index, name) in options.enumerate() {
-                            let workspace = workspace.clone();
-                            let is_custom = index == models.len() + 1;
-                            let id = index.checked_sub(1).and_then(|i| models.get(i)).cloned();
-                            let checked = if custom {
-                                is_custom
-                            } else {
-                                !is_custom && id == current
-                            };
-                            let label = name.to_owned();
-                            menu = menu.item(
-                                PopupMenuItem::element(move |_, _| {
-                                    div()
-                                        .truncate()
-                                        .debug_selector(move || {
-                                            format!("chat-model-option-{index}")
-                                        })
-                                        .child(label.clone())
-                                })
-                                .element_label(name.to_owned())
-                                .checked(checked)
-                                .on_click(move |_, window, cx| {
-                                    _ = workspace.update(cx, |w, cx| {
-                                        if w.chat_open
-                                            && w.chat_enabled(cx)
-                                            && let Some(chat) = &mut w.chat
-                                            && chat.adapter == adapter
-                                            && chat.installed()
-                                            && chat.turns.is_empty()
-                                            && !chat.busy
-                                        {
-                                            chat.choose_model(id.clone(), is_custom, window, cx);
-                                        }
-                                    });
-                                }),
-                            );
-                        }
-                        menu
-                    }),
-            );
-        }
-        if self.native_tools() {
-            let auto = self.auto_dbdelve;
-            let (label, tip) = if auto {
-                (
-                    "Auto-approve",
-                    "Use your AI Features policy for DBDelve calls. Click to review each call first.",
-                )
-            } else {
-                (
-                    "Ask each time",
-                    "Review every DBDelve call first. Click to use your AI Features policy alone.",
-                )
-            };
-            row = row.child(div().flex_1()).child(
-                button("chat-approval", label, Tone::Quiet, Control::Compact, t)
-                    .debug_selector(move || if auto { "chat-auto" } else { "chat-ask" }.into())
-                    .tooltip(tip)
-                    .selected(auto)
-                    .toggled(auto)
-                    .flex_shrink_0()
-                    .disabled(self.busy)
-                    .on_click(cx.listener(move |w, _, _, cx| {
-                        if let Some(chat) = &mut w.chat
-                            && !chat.busy
-                            && chat.native_tools()
-                            && chat.auto_dbdelve == auto
-                        {
-                            chat.auto_dbdelve = !auto;
-                            cx.notify();
-                        }
-                    })),
-            );
-        }
-        let mut controls = div().min_w_0().child(row);
-        if let Model::Custom(input) = &self.model
-            && !locked
-        {
-            controls = controls.child(
-                div()
-                    .px(px(layout::SPACE_SM))
-                    .debug_selector(|| "chat-model-id".into())
-                    .child(gpui_component::Sizable::small(
-                        Input::new(input).aria_label("Custom model ID"),
-                    )),
-            );
-            if let Err(reason) = model {
-                controls = controls.child(
-                    div()
-                        .px(px(layout::SPACE_SM))
-                        .whitespace_normal()
-                        .text_color(t.text_muted)
-                        .text_size(px(layout::chrome(layout::TEXT_SM)))
-                        .child(reason),
-                );
-            }
-        }
-        controls
     }
 
     pub(in crate::workspace) fn account_label(&self) -> Option<String> {

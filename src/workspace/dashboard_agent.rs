@@ -236,9 +236,9 @@ impl Workspace {
         if call.session != self.agent.session
             || (call.args.chat_session.is_some() && !self.agent.chat_calls.contains(&call.id.0))
             || !self.dashboard_session_matches(&call.args)
-            || self
-                .profile()
-                .is_none_or(|p| Some(&p.name) != call.connection.as_ref())
+            || self.profile().is_none_or(|p| {
+                Some(&p.name) != call.connection.as_ref() || !self.in_chat_scope(&call.args, &p.id)
+            })
         {
             return Err(refused());
         }

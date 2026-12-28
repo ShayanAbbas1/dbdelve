@@ -313,7 +313,7 @@ result and ask again.
 
 On macOS or Linux, [set up database tools](install.md#agent-conversations)
 and select the shared connection you want to use. Start a new chat and
-click the database icon (**Use shared connections**) to enable access.
+choose that same connection from **No database** in the composer.
 Access starts off and resets when you change providers. Leave
 **Attach columns** off. Try “On the sales
 connection, query revenue by month and region. Build a dashboard with a
@@ -345,7 +345,7 @@ or opening enough new proposals to expire the old ones.
 
 With the MCP server on, select the shared connection and open the
 dashboard. Choose **Live editing** in that tab and confirm once. In chat,
-enable the database tools and try “Add a seven-day moving average to
+choose the dashboard’s connection in the composer and try “Add a seven-day moving average to
 this dashboard. Keep my filters and the existing cards.” A connected
 external MCP client can do the same. You can grant access to a saved board
 after reopening it, even if the original query result IDs have expired.

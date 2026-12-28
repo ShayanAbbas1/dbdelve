@@ -1,6 +1,8 @@
 //! A proposal can only reference a grid explicitly attached by the user or
 //! eligible MCP reads delivered to this conversation.
 
+mod answer;
+mod composer;
 mod setup;
 
 use self::setup::{Availability, Probe};
@@ -44,7 +46,8 @@ struct Live {
 pub(super) struct Chat {
     input: Entity<TextareaState>,
     adapter: Adapter,
-    models: Vec<String>,
+    models: Vec<acp::ModelInfo>,
+    resolved_model: Option<String>,
     model: setup::Model,
     auto_dbdelve: bool,
     login: Option<Login>,
@@ -52,7 +55,9 @@ pub(super) struct Chat {
     setup: bool,
     availability: Availability,
     probe: Option<gpui::Task<()>>,
-    mcp: bool,
+    // Capture IDs, never a wildcard. Sharing another profile later must
+    // not extend a conversation's access.
+    connections: HashSet<String>,
     mcp_session: Option<String>,
     // A tool can stage code, but only the user's Open dashboard action may
     // give it rows. Promote the last proposal only on a completed turn.
@@ -163,7 +168,7 @@ fn completed_receipts(text: &str, batch: &[Event]) -> Option<Vec<String>> {
     for event in batch {
         match event {
             Event::Text(chunk) if answer.len() + chunk.len() <= MAX_REPLY => answer.push_str(chunk),
-            Event::Tool(_) => {}
+            Event::Tool(_) | Event::Model(_) => {}
             Event::Done(true) => {
                 return query_layout(&answer)
                     .map(|(ids, _)| ids.into_iter().map(str::to_owned).collect());
@@ -263,7 +268,7 @@ impl Workspace {
                     TextareaState::new(window, cx)
                         .auto_grow(2, 6)
                         .submit_on_enter(true)
-                        .placeholder("Ask your agent…")
+                        .placeholder("Ask a question…")
                 });
                 // Programmatic edits (suggestions and send) skip Change events.
                 // Refresh buttons only when the draft's readiness changes.
@@ -287,6 +292,7 @@ impl Workspace {
                     input,
                     adapter: Adapter::default(),
                     models: vec![],
+                    resolved_model: None,
                     model: setup::Model::Default,
                     auto_dbdelve: true,
                     login: None,
@@ -294,7 +300,7 @@ impl Workspace {
                     setup: false,
                     availability: Availability::Unknown,
                     probe: None,
-                    mcp: false,
+                    connections: HashSet::new(),
                     mcp_session: None,
                     pending_script: None,
                     attachment: None,
@@ -338,7 +344,9 @@ impl Workspace {
 
     fn shared_grid<'a>(&self, cx: &'a App) -> Option<&'a ResultGrid> {
         let profile = self.profile()?;
-        if !profile.agent_visible
+        if self.chat.as_ref().is_some_and(|chat| {
+            !chat.connections.is_empty() && !chat.connections.contains(&profile.id)
+        }) || !profile.agent_visible
             || self.sole_profile(&profile.id).is_none()
             || self.settings.agent_policy.get(PolicyRow::Schema) == PolicyLevel::Deny
             || !profile.session.offers_result_views(cx)
@@ -346,6 +354,39 @@ impl Workspace {
             return None;
         }
         Some(profile.session.active_results()?.read(cx).delegate())
+    }
+
+    pub(super) fn in_chat_scope(&self, args: &crate::agent::CallArgs, id: &str) -> bool {
+        args.chat_session.is_none()
+            || self
+                .chat
+                .as_ref()
+                .is_some_and(|chat| chat.connections.contains(id))
+    }
+
+    fn chat_profiles(&self) -> Vec<&Profile> {
+        if !self.chat_tools_available() {
+            return Vec::new();
+        }
+        // The bridge addresses connections by name. Two visible homonyms
+        // cannot be distinguished by a caller, even given a unique ID here.
+        let mut profiles: Vec<_> = self.agent_reachable_profiles().collect();
+        let mut names = HashMap::new();
+        for p in &profiles {
+            *names.entry(p.name.as_str()).or_insert(0) += 1;
+        }
+        profiles.retain(|p| names[p.name.as_str()] == 1 && p.config.agent_refusal().is_none());
+        profiles
+    }
+
+    fn chat_selection_valid(&self, ids: &HashSet<String>) -> bool {
+        ids.is_empty()
+            || self
+                .chat_profiles()
+                .iter()
+                .filter(|p| ids.contains(&p.id))
+                .count()
+                == ids.len()
     }
 
     pub(super) fn chat_tools_available(&self) -> bool {
@@ -390,14 +431,16 @@ impl Workspace {
         if question.is_empty() {
             return;
         }
-        if chat.mcp && !self.chat_tools_available() {
-            self.note("Database access changed. Start a new chat.".into(), cx);
+        if !self.chat_selection_valid(&chat.connections) {
+            self.note(chat.access_hint().into(), cx);
             return;
         }
         let mut prompt = question.clone();
         // Never send a dashboard title, layout or values as ambient context.
         // Tool access and a per-tab grant are both required even for its ID.
-        if chat.mcp
+        if self
+            .profile()
+            .is_some_and(|p| chat.connections.contains(&p.id))
             && chat.attachment.is_none()
             && let Some(context) = self.active_dashboard_context()
         {
@@ -431,7 +474,7 @@ Use bar, line, area or scatter. Use distinct exact names or zero-based indexes f
             dashboard_instructions(&mut prompt);
         }
         let chat = self.chat.as_mut().unwrap();
-        if chat.mcp && chat.mcp_session.is_none() {
+        if !chat.connections.is_empty() && chat.mcp_session.is_none() {
             match acp::session_key() {
                 Ok(key) => chat.mcp_session = Some(key),
                 Err(error) => {
@@ -512,7 +555,7 @@ Use bar, line, area or scatter. Use distinct exact names or zero-based indexes f
     fn tools_session(&self) -> Option<&str> {
         let chat = self.chat.as_ref()?;
         if !self.settings.ai_features
-            || !chat.mcp
+            || chat.connections.is_empty()
             || chat.session.is_none()
             || !self.chat_tools_available()
         {
@@ -720,6 +763,7 @@ Use bar, line, area or scatter. Use distinct exact names or zero-based indexes f
         }
         for event in batch.drain(..) {
             match event {
+                Event::Model(id) => chat.resolved_model = Some(id),
                 Event::Text(chunk) if turn.text.len() + chunk.len() <= MAX_REPLY => {
                     turn.text.push_str(&chunk)
                 }
@@ -749,7 +793,10 @@ Use bar, line, area or scatter. Use distinct exact names or zero-based indexes f
                     } else if let Some((source, results)) = chat.pending_script.take() {
                         turn.dashboard = Some(source);
                         turn.results = results;
-                    } else if chat.mcp && turn.source.is_none() && turn.text.contains(DASHBOARD) {
+                    } else if !chat.connections.is_empty()
+                        && turn.source.is_none()
+                        && turn.text.contains(DASHBOARD)
+                    {
                         turn.bind_query_dashboard(verified.take());
                     } else if turn.source.is_some() && turn.text.contains(DASHBOARD) {
                         if let Some(grid) =
@@ -819,6 +866,12 @@ Use bar, line, area or scatter. Use distinct exact names or zero-based indexes f
         let chat = self.chat.as_ref()?;
         let t = *theme(cx);
         let grid = self.shared_grid(cx);
+        let profiles = self.chat_profiles();
+        let selected = profiles
+            .iter()
+            .filter(|p| chat.connections.contains(&p.id))
+            .count();
+        let valid = selected == chat.connections.len();
         let current = grid.map(ResultGrid::fetched_revision);
         let mut history = div()
             .id("agent-history")
@@ -830,7 +883,7 @@ Use bar, line, area or scatter. Use distinct exact names or zero-based indexes f
             .track_scroll(&chat.scroll);
         if chat.turns.is_empty() && chat.error.is_none() {
             if chat.installed() {
-                history = history.child(chat.introduction(self, t, cx));
+                history = history.child(chat.introduction(self, valid && selected > 0, t, cx));
             } else if chat.availability == Availability::Unknown {
                 history = history.child(
                     div()
@@ -948,7 +1001,7 @@ Use bar, line, area or scatter. Use distinct exact names or zero-based indexes f
         }
         Some(
             panel
-                .child(chat.composer(grid, self, t, cx))
+                .child(chat.composer(grid, self, &profiles, valid, t, cx))
                 .into_any_element(),
         )
     }
@@ -992,7 +1045,8 @@ impl Chat {
         self.error = None;
         self.attachment = None;
         // A grant belongs to the conversation, including its provider.
-        self.mcp = false;
+        self.connections.clear();
+        self.resolved_model = None;
         self.mcp_session = None;
         self.pending_script = None;
         self.scroll = gpui::ScrollHandle::new();
@@ -1117,11 +1171,6 @@ impl Chat {
     }
 
     fn header(&self, t: Theme, cx: &Context<Workspace>) -> gpui::Div {
-        let (action, label) = if self.busy {
-            (icon::STOP, "Stop agent")
-        } else {
-            (icon::PLUS, "New chat")
-        };
         let setup = "Agent setup and privacy";
         div()
             .flex()
@@ -1155,31 +1204,16 @@ impl Chat {
                             })),
                     )
                     .child(
-                        icon_button("reset-chat", action, Tone::Quiet, Control::Compact, t)
-                            .tooltip(if self.busy { label } else { "New chat or switch agents" })
-                            .accessibility_label(label)
+                        icon_button("reset-chat", icon::PLUS, Tone::Quiet, Control::Compact, t)
+                            .tooltip("New chat")
+                            .accessibility_label("New chat")
                             .debug_selector(|| "reset-chat".into())
+                            .disabled(self.busy)
                             .on_click(cx.listener(|w, _, window, cx| {
-                                if w.chat_enabled(cx) && let Some(chat) = &mut w.chat {
-                                    if chat.busy {
-                                        chat.session = None;
-                                        chat.mcp_session = None;
-                                        chat.pending_script = None;
-                                        if let Some(turn) = chat.turns.last_mut() {
-                                            turn.results.clear();
-                                        }
-                                        chat.permission = None;
-                                        chat.busy = false;
-                                        chat.error = Some("Stopped. Start a new chat to continue.");
-                                        w.end_chat_turn(cx);
-                                    } else {
-                                        chat.clear_session();
-                                        chat.probe_agent(Probe::Selected, cx);
-                                        chat.input.update(cx, |input, cx| {
-                                            input.set_value("", window, cx)
-                                        });
-                                        chat.input.focus_handle(cx).focus(window, cx);
-                                    }
+                                if w.chat_enabled(cx) && let Some(chat) = &mut w.chat && !chat.busy {
+                                    chat.clear_session();
+                                    chat.probe_agent(Probe::Selected, cx);
+                                    chat.input.focus_handle(cx).focus(window, cx);
                                     cx.notify();
                                 }
                             })),
@@ -1193,7 +1227,6 @@ impl Chat {
                     ),
             )
             .children(self.account_row(t, cx))
-            .when(self.installed(), |header| header.child(self.model_controls(t, cx)))
             .when(self.setup, |header| {
                 header.child(
                     div()
@@ -1327,14 +1360,30 @@ impl Chat {
             .into_any_element()
     }
 
-    fn introduction(&self, workspace: &Workspace, t: Theme, cx: &Context<Workspace>) -> gpui::Div {
-        let tools = self.mcp && workspace.chat_tools_available();
-        let (first, prompt) = if self.attachment.is_some() {
+    fn introduction(
+        &self,
+        workspace: &Workspace,
+        tools: bool,
+        t: Theme,
+        cx: &Context<Workspace>,
+    ) -> gpui::Div {
+        let active = workspace
+            .profile()
+            .is_some_and(|p| self.connections.contains(&p.id));
+        let attached = self.attachment.is_some();
+        let heading = if attached {
+            "Explore this result"
+        } else if tools {
+            "Explore your data"
+        } else {
+            "Get help with SQL"
+        };
+        let (first, prompt) = if attached {
             (
                 "Build a dashboard",
                 "Build a dashboard with totals and a breakdown using these columns.",
             )
-        } else if tools && workspace.chat_dashboard_available() {
+        } else if tools && active && workspace.chat_dashboard_available() {
             (
                 "Build a dashboard",
                 "Build a dashboard from a shared table on the selected connection. Show the totals and a breakdown.",
@@ -1342,18 +1391,18 @@ impl Chat {
         } else {
             (
                 "Plan a dashboard",
-                "Help me plan a sales dashboard. Which metrics and columns do I need?",
+                "Help me plan a dashboard. What should I decide before writing the queries?",
             )
         };
-        let explore = if self.attachment.is_some() {
+        let explore = if attached {
             (
                 "Explore these columns",
                 "Which questions can I answer using these columns?",
             )
         } else if tools {
             (
-                "Explore shared data",
-                "Which connections can I use, and what tables can I explore?",
+                "Find relevant tables",
+                "List the tables I can explore and explain how they relate to each other.",
             )
         } else {
             (
@@ -1383,7 +1432,7 @@ impl Chat {
                         .child(
                             icon(path)
                                 .size(px(layout::chrome(layout::ICON_SIZE)))
-                                .text_color(if empty { t.accent } else { t.text_faint }),
+                                .text_color(if empty { t.text_muted } else { t.text_faint }),
                         )
                         .child(
                             div()
@@ -1420,7 +1469,7 @@ impl Chat {
                 div()
                     .font_weight(FontWeight::MEDIUM)
                     .text_size(px(layout::chrome(layout::TEXT_LG)))
-                    .child("How can I help?"),
+                    .child(heading),
             )
             .child(
                 div()
@@ -1429,14 +1478,20 @@ impl Chat {
                     .flex()
                     .flex_col()
                     .gap(px(layout::SPACE_XS))
-                    .child(starter("chat-example", icon::CHART, first, prompt))
-                    .child(starter("chat-explore", icon::SEARCH, explore.0, explore.1))
                     .child(starter(
                         "chat-sql",
                         icon::QUERIES_SQL,
                         "Write a SQL query",
-                        "Help me write a SQL query to group sales by month.",
-                    )),
+                        if attached {
+                            "Write a SQL query that summarizes these columns. Ask me for the table name if you need it."
+                        } else if tools {
+                            "Help me write a SQL query. Check which tables are available first."
+                        } else {
+                            "Help me write a SQL query. Ask me about my tables and the result I need."
+                        },
+                    ))
+                    .child(starter("chat-explore", icon::SEARCH, explore.0, explore.1))
+                    .child(starter("chat-example", icon::CHART, first, prompt)),
             )
             .child(
                 div()
@@ -1444,218 +1499,13 @@ impl Chat {
                     .whitespace_normal()
                     .text_size(px(layout::chrome(layout::TEXT_SM)))
                     .text_color(t.text_muted)
-                    .child("Your provider may receive prompts and results."),
-            )
-    }
-
-    fn composer(
-        &self,
-        grid: Option<&ResultGrid>,
-        workspace: &Workspace,
-        t: Theme,
-        cx: &Context<Workspace>,
-    ) -> gpui::Div {
-        let attached = self.attachment.is_some();
-        let stale = attached && self.attachment != grid.map(ResultGrid::fetched_revision);
-        let columns_label = match (self.attachment, grid) {
-            (Some(_), Some(grid)) if !stale => match grid.columns().len() {
-                1 => "1 column attached".into(),
-                n => format!("{n} columns attached"),
-            },
-            (Some(_), _) => "Detach columns".into(),
-            _ => "Attach columns".into(),
-        };
-        let available = workspace.chat_tools_available();
-        let enabled = self.mcp && available;
-        let locked = !self.turns.is_empty() || self.busy || self.error.is_some();
-        let scope = if !enabled && available && !locked {
-            "Use shared connections"
-        } else if !enabled {
-            "DBDelve tools off"
-        } else if workspace.agent_reachable_profiles().next().is_some() {
-            "All shared connections"
-        } else {
-            "No connections shared"
-        };
-        let tools_tip = if !available {
-            "Set up database access in Settings → AI Features.".to_owned()
-        } else if enabled {
-            let action = if locked {
-                "Start a new chat to turn off database tools."
-            } else {
-                "Turn off database tools for this chat."
-            };
-            format!("{action} {}", workspace.settings.agent_policy.summary())
-        } else if locked {
-            "Start a new chat to use shared connections.".to_owned()
-        } else {
-            format!(
-                "Allow this agent to use all shared connections for this chat. {}",
-                workspace.settings.agent_policy.summary()
-            )
-        };
-        let columns_tip = if attached {
-            "Detach columns"
-        } else {
-            "Attach columns for one message. Shares names and types from an agent-visible result with schema access."
-        };
-        let ready = self.installed()
-            && !self.busy
-            && self.model.id(cx).is_ok()
-            && self.error.is_none()
-            && !stale
-            && has_message(self.input.read(cx));
-        let side = px(layout::chrome(layout::CONTROL_HEIGHT));
-        let send = ui::control("send-chat", Tone::Quiet, Control::Standard)
-            .w(side)
-            .rounded(side / 2.)
-            .p_0()
-            .flex_shrink_0()
-            .debug_selector(|| "send-chat".into())
-            .accessibility_label("Send message")
-            .tooltip(if self.installed() {
-                "Enter to send · Shift+Enter for a new line"
-            } else {
-                "Finish agent setup to send your draft"
-            })
-            .disabled(!ready)
-            .when(ready, |button| {
-                button
-                    .custom(
-                        ButtonCustomVariant::new(cx)
-                            .color(t.accent.into())
-                            .foreground(t.on_accent.into())
-                            .hover(t.accent.alpha(layout::ACCENT_HOVER).into())
-                            .active(t.accent.alpha(layout::ACCENT_PRESSED).into()),
-                    )
-                    .bg(t.accent)
-            })
-            .when(!ready, |button| button.bg(t.element_hover))
-            .child(
-                icon(icon::SEND)
-                    .size(px(layout::chrome(layout::ICON_SIZE)))
-                    .text_color(if ready { t.on_accent } else { t.text_muted }),
-            )
-            .on_click(cx.listener(|w, _, window, cx| w.send_chat(window, cx)));
-        let options = div()
-            .flex()
-            .min_w_0()
-            .items_center()
-            .gap(px(layout::SPACE_XS))
-            .child(
-                icon_button("chat-mcp", icon::DATABASE, Tone::Quiet, Control::Compact, t)
-                    .debug_selector(|| "chat-mcp".into())
-                    .accessibility_label("Use shared connections")
-                    .selected(enabled)
-                    .toggled(enabled)
-                    .disabled(locked || !available)
-                    .tooltip(tools_tip)
-                    .on_click(cx.listener(|w, _, _, cx| {
-                        if w.chat_tools_available()
-                            && let Some(chat) = &mut w.chat
-                            && chat.turns.is_empty()
-                            && !chat.busy
-                            && chat.error.is_none()
-                        {
-                            chat.mcp = !chat.mcp;
-                            chat.mcp_session = None;
-                            cx.notify();
-                        }
-                    })),
-            )
-            .child(
-                icon_button(
-                    "chat-columns",
-                    icon::TABLE,
-                    Tone::Quiet,
-                    Control::Compact,
-                    t,
-                )
-                .debug_selector(|| "chat-columns".into())
-                .accessibility_label(columns_label.clone())
-                .selected(attached)
-                .toggled(attached)
-                .disabled(!attached && grid.is_none())
-                .tooltip(columns_tip)
-                .on_click(cx.listener(|w, _, _, cx| {
-                    let revision = w.shared_grid(cx).map(ResultGrid::fetched_revision);
-                    if let Some(chat) = &mut w.chat {
-                        chat.attachment = if chat.attachment.is_some() {
-                            None
-                        } else {
-                            revision
-                        };
-                        cx.notify();
-                    }
-                })),
-            )
-            .child(
-                div()
-                    .debug_selector(move || {
-                        if enabled {
-                            "chat-tools-on".into()
-                        } else {
-                            "chat-tools-off".into()
-                        }
-                    })
-                    .flex_1()
-                    .min_w_0()
-                    .px(px(layout::SPACE_XS))
-                    .whitespace_normal()
-                    .text_size(px(layout::chrome(layout::TEXT_SM)))
-                    .text_color(t.text_muted)
-                    .child(scope)
-                    .when(attached && !stale, |d| {
-                        d.child(
-                            div()
-                                .text_color(t.text)
-                                .font_weight(FontWeight::MEDIUM)
-                                .child(columns_label),
-                        )
-                    }),
-            )
-            .child(send);
-        div()
-            .p(px(layout::SPACE_MD))
-            .min_w_0()
-            .flex_shrink_0()
-            .child(
-                div()
-                    .debug_selector(|| "chat-composer".into())
-                    .p(px(layout::SPACE_SM))
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(layout::SPACE_SM))
-                    .border_1()
-                    .border_color(if stale {
-                        t.danger.alpha(0.7)
+                    .child(if tools {
+                        "Your provider may receive messages and query results."
+                    } else if attached {
+                        "This message includes column names and types."
                     } else {
-                        t.border_strong
-                    })
-                    .rounded(px(layout::RADIUS_CARD))
-                    .bg(t.data_glass())
-                    .child(
-                        div()
-                            .debug_selector(|| "agent-chat-input".into())
-                            .min_w_0()
-                            .child(
-                                Textarea::new(&self.input)
-                                    .appearance(false)
-                                    .aria_label("Message to agent"),
-                            ),
-                    )
-                    .when(stale, |pane| {
-                        pane.child(
-                            div()
-                                .px(px(layout::SPACE_XS))
-                                .whitespace_normal()
-                                .text_size(px(layout::chrome(layout::TEXT_SM)))
-                                .text_color(t.danger)
-                                .child("Return to the attached result or detach its columns."),
-                        )
-                    })
-                    .child(options),
+                        "Choose a database below to give this chat access."
+                    }),
             )
     }
 }
@@ -1670,11 +1520,11 @@ impl Turn {
         t: Theme,
         cx: &Context<Workspace>,
     ) -> gpui::Div {
-        let answer = if self.dashboard.is_some() {
-            dashboard_prose(&self.text)
-        } else {
-            self.text.clone()
-        };
+        let prose = self
+            .dashboard
+            .is_some()
+            .then(|| dashboard_prose(&self.text));
+        let answer = prose.as_deref().unwrap_or(&self.text);
         let mut entry = div()
             .min_w_0()
             .whitespace_normal()
@@ -1744,16 +1594,30 @@ impl Turn {
                     },
                 ),
             )
-            .children(self.tools.iter().map(|tool| {
-                div()
-                    .flex()
-                    .gap(px(layout::SPACE_SM))
-                    .text_size(px(layout::chrome(layout::TEXT_SM)))
-                    .text_color(t.text_muted)
-                    .child(ui::row_icon(t, icon::THROUGH))
-                    .child(div().min_w_0().child(one_line(tool)))
-            }))
-            .when(!answer.is_empty(), |entry| entry.child(answer));
+            .when(!self.tools.is_empty(), |entry| {
+                entry.child(
+                    div()
+                        .id(("chat-tools", index))
+                        .max_h(px(3. * Control::Compact.height()))
+                        .overflow_y_scroll()
+                        .text_size(px(layout::chrome(layout::TEXT_SM)))
+                        .text_color(t.text_muted)
+                        .children(self.tools.iter().map(|tool| {
+                            let label = crate::agent::tools::Tool::from_name(tool).map_or_else(
+                                || one_line(&ui::visible(tool).display),
+                                |tool| tool.title().to_owned(),
+                            );
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(layout::SPACE_SM))
+                                .h(px(Control::Compact.height()))
+                                .child(ui::row_icon(t, icon::THROUGH))
+                                .child(div().min_w_0().truncate().child(label))
+                        })),
+                )
+            });
+        entry = answer::render(entry, index, answer, t, cx);
         if let Some(source) = &self.dashboard {
             let profile = workspace.result_profile(&self.results);
             let unavailable = if self.source.is_some() {
@@ -2154,7 +2018,14 @@ mod tests {
         assert!(turn.text.contains("Cannot match"));
         let (start, end) = answer.split_at(answer.find(id).unwrap() + 6);
         assert_eq!(
-            completed_receipts(start, &[Event::Text(end.into()), Event::Done(true)]),
+            completed_receipts(
+                start,
+                &[
+                    Event::Model("large".into()),
+                    Event::Text(end.into()),
+                    Event::Done(true)
+                ]
+            ),
             Some(vec![id.to_owned()])
         );
         assert!(completed_receipts(&answer, &[Event::Done(false)]).is_none());
@@ -2199,7 +2070,14 @@ mod tests {
             let text = proposal(&ids.join(" "));
             let (start, end) = text.split_at(text.find(&a).unwrap() + 20);
             assert_eq!(
-                completed_receipts(start, &[Event::Text(end.into()), Event::Done(true)]),
+                completed_receipts(
+                    start,
+                    &[
+                        Event::Model("large".into()),
+                        Event::Text(end.into()),
+                        Event::Done(true)
+                    ]
+                ),
                 Some(ids)
             );
         }
