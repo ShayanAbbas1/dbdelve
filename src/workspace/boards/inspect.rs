@@ -79,17 +79,13 @@ impl Studio {
         if let Some(changes) = self.edits.shared_changes() {
             report["changes"] = json!(changes);
         }
-        report["cards"] = Value::Array(
-            canvas
-                .spec
-                .cards
-                .iter()
-                .zip(&canvas.views)
-                .enumerate()
-                .map(|(i, (card, view))| canvas.card_report(i, card, view))
-                .collect(),
-        );
+        report["cards"] = canvas.projected_cards();
         report
+    }
+
+    #[cfg(test)]
+    pub(in crate::workspace) fn projected_cards(&self) -> Value {
+        self.canvas.as_ref().unwrap().projected_cards()
     }
 
     pub(in crate::workspace) fn live_inspect(&self) -> Value {
@@ -126,6 +122,18 @@ impl Projection {
 }
 
 impl Canvas {
+    fn projected_cards(&self) -> Value {
+        Value::Array(
+            self.spec
+                .cards
+                .iter()
+                .zip(&self.views)
+                .enumerate()
+                .map(|(i, (card, view))| self.card_report(i, card, view))
+                .collect(),
+        )
+    }
+
     fn inspection(&self, mut report: Value) -> Value {
         report["layout"] = Value::String(self.board.source.clone());
         report["filters"] = self.filter_report();
