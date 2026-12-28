@@ -721,8 +721,9 @@ Decided, and not to be re-litigated:
   type is read beside it; ClickHouse numbers each value, escapes with
   backslashes, wraps a nullable one in `Nullable(…)` and lists by number.
   An array of enums and a MySQL `SET` hold several values, and offer none.
-  A relation tab shows them as the tooltip of the column's header and of its
-  type in the row panel (`ResultGrid::mark_enums`). The label there, and in
+  A relation tab shows them in the tooltip of the column's header
+  (`ResultGrid::mark_tooltips`) and as that of its type in the row panel
+  (`ResultGrid::mark_enums`). The label there, and in
   the palette's column list, is `enum` where the type spells its values out
   (`ColumnDefinition::enum_label`): the driver says `char` on MySQL and
   MariaDB and `varchar` on DuckDB, and ClickHouse the whole list. A Postgres
