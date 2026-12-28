@@ -6449,11 +6449,6 @@ mod tests {
         assert!(results.iter().all(|result| result.rest.is_empty()));
     }
 
-    // SQL Server can end WAITFOR early under worker pressure. Check the
-    // server clock before letting the statement finish or the probe run.
-    const THREE_SECOND_DELAY: &str = "DECLARE @end datetime2 = DATEADD(s, 3, SYSUTCDATETIME()); \
-        WHILE SYSUTCDATETIME() < @end WAITFOR DELAY '00:00:00.100';";
-
     #[test]
     #[ignore = "requires the repository development database configured through dbdelve_MSSQL_URL"]
     fn live_a_cancel_stops_the_statement_on_the_server_and_reconnects() {
@@ -6476,7 +6471,11 @@ mod tests {
         let started = Instant::now();
         let error = connection
             .query(
-                &format!("{THREE_SECOND_DELAY} INSERT INTO ##dbdelve_cancel_probe VALUES (1)"),
+                // SQL Server can end WAITFOR early under worker pressure.
+                // Check the server clock before letting the probe run.
+                "DECLARE @end datetime2 = DATEADD(second, 3, SYSUTCDATETIME()); \
+                 WHILE SYSUTCDATETIME() < @end WAITFOR DELAY '00:00:00.100'; \
+                 INSERT INTO ##dbdelve_cancel_probe VALUES (1)",
                 Fetch::default(),
             )
             .expect_err("the statement should be cancelled");
@@ -6676,17 +6675,32 @@ mod tests {
     #[test]
     #[ignore = "requires the repository development database configured through dbdelve_MSSQL_URL"]
     fn live_a_startup_statement_past_the_timeout_says_so() {
+        // SQL Server can end WAITFOR early under load. Hold an exclusive
+        // lock on another session, with a longer server-side bound in case
+        // the client's timer stops working.
+        let locker = live();
+        let lock = format!(
+            "DECLARE @rc int; \
+             EXEC @rc = sys.sp_getapplock @Resource = N'dbdelve_startup_timeout_{}', \
+                 @LockMode = 'Exclusive', @LockOwner = 'Session', @LockTimeout = 10000; \
+             IF @rc < 0 THROW 50000, 'Could not acquire the startup test lock', 1;",
+            std::process::id()
+        );
+        locker.query(&lock, Fetch::default()).unwrap();
+
         let connection = Connection::open(&ServerConfig {
             statement_timeout: 1,
             ..live_config()
         })
         .expect("connection should open");
         let error = connection
-            .with_startup(vec![THREE_SECOND_DELAY.into()])
+            .with_startup(vec![lock])
             .err()
             .expect("the timeout stops it");
         assert!(
-            error.message.contains("1-second statement timeout"),
+            error
+                .message
+                .contains("A startup statement ran past the 1-second statement timeout"),
             "{}",
             error.message
         );
