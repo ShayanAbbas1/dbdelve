@@ -1676,9 +1676,23 @@ fn spelled(
 /// A `BIT` as DuckDB packs it: a byte saying how many of the next byte's
 /// leading bits are padding, then the bits.
 fn bits(bytes: &[u8]) -> Option<String> {
+    const NIBBLES: [&str; 16] = [
+        "0000", "0001", "0010", "0011", "0100", "0101", "0110", "0111", "1000", "1001", "1010",
+        "1011", "1100", "1101", "1110", "1111",
+    ];
     let (&padding, bytes) = bytes.split_first()?;
-    let bits: String = bytes.iter().map(|byte| format!("{byte:08b}")).collect();
-    Some(bits.get(usize::from(padding)..)?.to_string())
+    let padding = usize::from(padding);
+    let len = bytes.len().checked_mul(8)?;
+    if padding > len {
+        return None;
+    }
+    let mut bits = String::with_capacity(len);
+    for &byte in bytes {
+        bits.push_str(NIBBLES[usize::from(byte >> 4)]);
+        bits.push_str(NIBBLES[usize::from(byte & 15)]);
+    }
+    bits.drain(..padding);
+    Some(bits)
 }
 
 /// A `BIGNUM` as DuckDB packs it: a three-byte header whose top bit is set
@@ -2424,6 +2438,22 @@ mod tests {
                 ]
             ]
         );
+    }
+
+    #[test]
+    fn bit_strings_keep_leading_zeroes_after_the_padding() {
+        for byte in 0..=u8::MAX {
+            let expected = format!("{byte:08b}00000001");
+            for padding in 0..=u8::MAX {
+                assert_eq!(
+                    bits(&[padding, byte, 1]).as_deref(),
+                    expected.get(usize::from(padding)..)
+                );
+            }
+        }
+        assert_eq!(bits(&[]), None);
+        assert_eq!(bits(&[0]).as_deref(), Some(""));
+        assert_eq!(bits(&[1]), None);
     }
 
     #[test]
