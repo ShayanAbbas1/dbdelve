@@ -757,6 +757,35 @@ mod tests {
     }
 
     #[test]
+    fn refresh_preserves_layout_undo_and_ranges_on_new_rows_without_sharing_them() {
+        let mut s = studio();
+        s.edits.scope = Some("scope".into());
+        let original = s.title().to_owned();
+        edit(&mut s, &SOURCE.replace(&original, "Updated"), vec![]).unwrap();
+        let canvas = s.canvas.as_mut().unwrap();
+        let range = canvas.sets[0].range.as_mut().unwrap();
+        range.first = 2;
+        range.last = 4;
+        canvas.remember_filters();
+        let mut data = (*canvas.board.data).clone();
+        data.rows.drain(..2);
+        let data = Arc::new(data);
+        s.replace_rows(vec![data.clone()]).unwrap();
+        assert!(!s.live_editing());
+        let canvas = s.canvas.as_mut().unwrap();
+        assert_eq!(
+            canvas.sets[0].range.as_ref().unwrap().endpoints(),
+            ("3", "5")
+        );
+        assert!(canvas.navigate(false));
+        assert_eq!(canvas.sets[0].rows.len(), 38);
+        assert!(canvas.navigate(true));
+        restore(&mut s, Change::Undo);
+        assert_eq!(s.title(), original);
+        assert!(Arc::ptr_eq(&s.canvas.as_ref().unwrap().board.data, &data));
+    }
+
+    #[test]
     fn dashboard_identity_survives_edits_but_is_scoped_to_process_and_snapshot() {
         let mut s = studio();
         let id = s.dashboard_id();

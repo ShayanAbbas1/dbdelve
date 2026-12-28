@@ -43,6 +43,32 @@ impl OrderedRange {
         })
     }
 
+    pub(super) fn remap(
+        &self,
+        data: &Arc<db::QueryResult>,
+        old: &Self,
+        source: &Arc<db::QueryResult>,
+        bounds: (usize, usize),
+    ) -> (usize, usize) {
+        if Arc::ptr_eq(data, source) {
+            return bounds;
+        }
+        let full = (0, self.labels.len() - 1);
+        if bounds == (0, old.labels.len() - 1) {
+            return full;
+        }
+        let find = |index: usize| {
+            let value = source.rows[old.labels[index].key.row].get(self.column);
+            self.labels
+                .iter()
+                .position(|c| data.rows[c.key.row].get(self.column) == value)
+        };
+        match (find(bounds.0), find(bounds.1)) {
+            (Some(a), Some(b)) => (a.min(b), a.max(b)),
+            _ => full,
+        }
+    }
+
     pub(super) fn endpoints(&self) -> (&str, &str) {
         (
             &self.labels[self.first].label,

@@ -56383,6 +56383,37 @@ fn dashboard_warns_on_each_partial_card(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn dashboard_refresh_follows_filter_values_and_keeps_its_identity(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        resize_to(&workspace, cx, 1350., false);
+        run_in_front(&workspace, cx, "select name,id from birds order by id");
+        workspace.update_in(cx, |w, window, cx| w.open_board(String::new(), window, cx));
+        settle(cx);
+        click_selector(cx, "board-filter-0");
+        workspace.update(cx, |w, cx| {
+            let board = w.board_mut().unwrap();
+            let id = board.dashboard_id();
+            board.hold_refresh(40);
+            let data = crate::db::result(
+                &["name", "id"],
+                &[
+                    &[Some("owl"), Some("1")],
+                    &[Some("wren"), Some("2")],
+                    &[Some("wren"), Some("3")],
+                ],
+            );
+            w.board_refreshed(40, Ok(vec![std::sync::Arc::new(data)]), cx);
+            let board = w.board().unwrap();
+            assert_eq!(board.visible_rows(), 2);
+            assert_eq!(board.dashboard_id(), id);
+            assert!(!board.live_editing());
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn a_dashboard_keeps_the_readout_clear_of_table_paging(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
@@ -56544,8 +56575,12 @@ fn returning_to_the_same_schema_does_not_restore_a_live_grant_or_a_pending_refre
         click_selector(cx, "board-refresh");
         click_selector(cx, "board-refresh-confirm");
         drive_until(cx, |cx| {
-            workspace.read_with(cx, |w, _| w.board().unwrap().visible_rows() == 2)
+            workspace.read_with(cx, |w, _| !w.board().unwrap().refresh_pending())
         });
+        assert_eq!(
+            workspace.read_with(cx, |w, _| w.board().unwrap().visible_rows()),
+            1
+        );
         quit(workspace, cx);
     });
 }

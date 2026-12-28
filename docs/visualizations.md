@@ -26,8 +26,11 @@ going back, changing a filter starts a new path. Navigation uses the current
 results locally and never runs SQL. Layout changes keep compatible filters
 and their history. If **Undo** removes a dataset, a linked selection stays
 on a remaining dataset with the same unambiguous column name and exact
-value. Steps that become identical collapse into one. Loading a board or
-refreshing its results starts a fresh history.
+value. Steps that become identical collapse into one. A successful refresh
+keeps the dashboard ID, layout undo history and matching filter values,
+including range endpoints and filter navigation. Missing selections clear.
+A missing range endpoint resets that range. Live editing turns off so you
+can review the new rows before sharing them. Loading starts a new history.
 
 For example, suppose the result has columns `month`, `revenue`, `region`
 and `orders`, in that order, with months in chronological order. Paste this

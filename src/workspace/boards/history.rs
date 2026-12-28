@@ -1,5 +1,5 @@
 //! Cell references belong to one set of snapshots. Edits preserve compatible
-//! references while replacing or refreshing the data starts a new history.
+//! references. Refresh remaps them by exact value, including SQL NULL.
 
 use super::*;
 use std::collections::VecDeque;
@@ -22,14 +22,23 @@ pub(super) struct FilterHistory {
 impl Canvas {
     // Undoing an append can remove the row that identifies a linked
     // selection. Use the same name and exact value as normal filtering.
-    fn retained_key(&self, key: Selection, count: usize) -> Option<Selection> {
-        if key.dataset < count {
-            return Some(key);
+    fn retained_key(&self, key: Selection, next: &Self) -> Option<Selection> {
+        let source = &self.sets[key.dataset].data;
+        let value = source.rows[key.row].get(key.column);
+        if let Some(set) = next.sets.get(key.dataset) {
+            if Arc::ptr_eq(source, &set.data) {
+                return Some(key);
+            }
+            let row = set
+                .data
+                .rows
+                .iter()
+                .position(|r| r.get(key.column) == value)?;
+            return Some(Selection { row, ..key });
         }
-        let value = self.sets[key.dataset].data.rows[key.row].get(key.column);
-        (0..count).find_map(|dataset| {
+        (0..next.sets.len()).find_map(|dataset| {
             let column = self.linked_column(key, dataset)?;
-            let rows = &self.sets[dataset].data.rows;
+            let rows = &next.sets[dataset].data.rows;
             let row = rows.iter().position(|r| r.get(column) == value)?;
             Some(Selection {
                 dataset,
@@ -39,8 +48,8 @@ impl Canvas {
         })
     }
 
-    // An edit keeps the original rows in order and can append or undo
-    // datasets. Match ranges by dataset and column, not slider position.
+    // Match ranges by dataset, column and the original endpoint values.
+    // Labels may be shortened for display and cannot serve as keys.
     pub(super) fn inherit_filters(&mut self, previous: &Self) {
         let old: Vec<_> = previous
             .sets
@@ -49,34 +58,34 @@ impl Canvas {
             .filter_map(|(i, s)| s.range.as_ref().map(|r| (i, r)))
             .collect();
         let mut mapping = Vec::new();
-        for (i, set) in self.sets.iter_mut().enumerate() {
-            if let Some(range) = &mut set.range {
+        for (i, set) in self.sets.iter().enumerate() {
+            if let Some(range) = &set.range {
                 let from = old
                     .iter()
                     .position(|(j, r)| *j == i && r.column == range.column);
-                mapping.push((from, (range.first, range.last)));
-                if let Some(index) = from {
+                let old = &old;
+                mapping.push(move |entry: Option<&Filters>| {
+                    let Some(index) = from else {
+                        return (range.first, range.last);
+                    };
                     let (_, source) = old[index];
-                    range.first = source.first;
-                    range.last = source.last;
-                }
+                    let bounds = entry.map_or((source.first, source.last), |f| f.ranges[index]);
+                    range.remap(&set.data, source, &previous.sets[i].data, bounds)
+                });
             }
         }
-        let count = self.sets.len();
+        let active: Vec<_> = mapping.iter().map(|remap| remap(None)).collect();
         let selections = |keys: &[Selection]| {
             keys.iter()
-                .filter_map(|&s| previous.retained_key(s, count))
+                .filter_map(|&s| previous.retained_key(s, self))
                 .collect()
         };
-        self.selections = selections(&previous.selections);
+        let active_keys = selections(&previous.selections);
         let mut history = FilterHistory::default();
         for (index, entry) in previous.history.entries.iter().enumerate() {
             let next = Filters {
                 selections: selections(&entry.selections),
-                ranges: mapping
-                    .iter()
-                    .map(|&(from, defaults)| from.map_or(defaults, |i| entry.ranges[i]))
-                    .collect(),
+                ranges: mapping.iter().map(|remap| remap(Some(entry))).collect(),
             };
             // Removing a control can collapse several steps into one.
             // Keep the cursor on that step even with forward history.
@@ -88,6 +97,15 @@ impl Canvas {
             }
         }
         self.history = history;
+        self.selections = active_keys;
+        for (range, bounds) in self
+            .sets
+            .iter_mut()
+            .filter_map(|s| s.range.as_mut())
+            .zip(active)
+        {
+            (range.first, range.last) = bounds;
+        }
         self.recompute_rows();
     }
 

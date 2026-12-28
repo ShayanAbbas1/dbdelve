@@ -856,14 +856,7 @@ impl Workspace {
             return;
         };
         studio.pending = None;
-        if let Some(canvas) = studio.canvas.as_mut() {
-            studio.feedback = Some(data.and_then(|data| {
-                let board = canvas.updated(data)?;
-                *canvas = Canvas::prepare(board)?;
-                studio.edits = Default::default();
-                Ok("Updated rows · Save to keep this refresh".into())
-            }));
-        }
+        studio.feedback = Some(data.and_then(|rows| studio.replace_rows(rows)));
         studio.mount_range(cx);
         cx.notify();
     }
@@ -1655,8 +1648,32 @@ impl Canvas {
 }
 
 impl Studio {
+    fn replace_rows(&mut self, rows: Vec<Arc<db::QueryResult>>) -> Result<String, String> {
+        let canvas = self.canvas.as_mut().ok_or("Dashboard closed.")?;
+        let board = canvas.updated(rows)?;
+        board.validate_size()?;
+        // updated() checked every column. Bind controls before scheduling
+        // Luau so its first run sees only the selected rows.
+        let mut next = Canvas::from_spec(board, canvas.spec.clone());
+        next.program.active = canvas.program.active;
+        next.inherit_filters(canvas);
+        next.recompute();
+        *canvas = next;
+        if self.live_editing() {
+            self.revoke_live_editing();
+            Ok("Refreshed · Live editing is off. Enable it again to share the new rows.".into())
+        } else {
+            Ok("Refreshed · Save to keep the updated rows".into())
+        }
+    }
+
     pub(super) fn refreshing(&self, revision: u64) -> bool {
         self.pending == Some(revision)
+    }
+
+    #[cfg(test)]
+    pub(super) fn refresh_pending(&self) -> bool {
+        self.pending.is_some()
     }
 
     #[cfg(test)]
@@ -2087,6 +2104,7 @@ impl Studio {
                         "Run {} on {}. Replace rows only if all reads succeed. The board holds up to {} rows across all reads.",
                         if board.extra.is_empty() {"this query".into()} else {format!("{} queries", board.extra.len()+1)}, connection, group_thousands(board_data::LIMIT as u64)
                     ));
+                    review=review.child("Matching filters and undo history stay. Refresh turns off Live editing until you share the new rows.");
                     actions = actions.child(self.action(
                         "board-refresh-confirm",
                         if board.extra.is_empty() {
