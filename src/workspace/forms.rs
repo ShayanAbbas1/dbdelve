@@ -335,6 +335,9 @@ impl Workspace {
                             })
                             .into_any_element(),
                     );
+                    if id == "database" {
+                        connection.extend(self.only_database_row(form, t, cx));
+                    }
                 }
             }
             Fields::Warehouse => {
@@ -355,15 +358,19 @@ impl Workspace {
                             bare(&form.database),
                             t,
                         ),
-                        field_row(
-                            "password",
-                            "Access token",
-                            &form.password,
-                            secret_field(form, SecretField::Password, t, cx),
-                            t,
-                        ),
                     ]
                     .map(IntoElement::into_any_element),
+                );
+                connection.extend(self.only_database_row(form, t, cx));
+                connection.push(
+                    field_row(
+                        "password",
+                        "Access token",
+                        &form.password,
+                        secret_field(form, SecretField::Password, t, cx),
+                        t,
+                    )
+                    .into_any_element(),
                 );
             }
             Fields::Server => {
@@ -415,6 +422,7 @@ impl Workspace {
                     )
                     .into_any_element(),
                 );
+                connection.extend(self.only_database_row(form, t, cx));
                 let aws_iam = form.uses_aws_iam(cx);
                 if form.target().takes_aws_iam() {
                     connection.push(
@@ -1641,6 +1649,41 @@ impl Workspace {
             },
             cx,
         )
+    }
+
+    /// The switch under the Database field that starts the profile with a
+    /// filter on that database alone, where the form offers it. Drawn disabled
+    /// while the field is blank rather than left out, or nobody who has yet to
+    /// fill the field in would learn that it exists.
+    fn only_database_row(
+        &self,
+        form: &ConnectionForm,
+        t: Theme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        form.offers_only_database().then(|| {
+            let named = !form.database.read(cx).value().trim().is_empty();
+            ui::option_row(
+                "List only this database",
+                // No description: the row is always here while creating, and a
+                // taller one pushes the tunnel choice below a small window.
+                None,
+                ui::switch("only-database", form.only_database && named, t)
+                    .disabled(!named)
+                    // The switch paints its own track, which the button's
+                    // disabled style does not reach.
+                    .when(!named, |switch| switch.opacity(0.5))
+                    .debug_selector(|| "only-database".into())
+                    .on_click(cx.listener(|workspace, _, _, cx| {
+                        if let Some(form) = &mut workspace.form {
+                            form.only_database = !form.only_database;
+                            cx.notify();
+                        }
+                    })),
+                t,
+            )
+            .into_any_element()
+        })
     }
 
     /// How the login proves who it is. The choice is the mechanism in the
