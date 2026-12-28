@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -23,6 +24,7 @@ pub struct Connection {
     connect: Arc<dyn Fn() -> Result<Arc<TursoConnection>, TursoError> + Send + Sync>,
     connection: Arc<TursoConnection>,
     running: Arc<Mutex<()>>,
+    retired: Arc<AtomicBool>,
     /// The statements the profile's gated startup script came to, replayed on
     /// every session opened beside this one. The `connect` closure above is
     /// built before any script exists and holds none.
@@ -137,6 +139,7 @@ impl Connection {
             connection: connect()?,
             connect,
             running: Arc::new(Mutex::new(())),
+            retired: Arc::default(),
             startup: Arc::default(),
             query_only: false,
         })
@@ -147,6 +150,7 @@ impl Connection {
         let beside = Self {
             connection,
             running: Arc::new(Mutex::new(())),
+            retired: Arc::default(),
             ..self.clone()
         };
         if beside.query_only {
@@ -195,6 +199,11 @@ impl Connection {
             message: "The connection is unavailable after an earlier internal failure.".into(),
             position: None,
         })?;
+        if self.is_lost() {
+            return Err(plain_error(
+                "Turso session closed after a failed rollback. Reconnect to continue.".into(),
+            ));
+        }
         let _held = fetch.hold()?;
         let mut unmatchable = Vec::new();
         let target = (!fetch.skip_edit_target && !self.query_only)
@@ -202,11 +211,16 @@ impl Connection {
             .flatten();
         let mut result = self.run_locked(sql, fetch, target.as_ref().map(|_| &mut unmatchable))?;
         if !fetch.skip_edit_target && !self.query_only && !result.columns.is_empty() {
-            result.edit =
-                target.and_then(|table| self.edit_target(table, &result.columns, &unmatchable));
+            result.edit = target
+                .as_ref()
+                .and_then(|table| self.edit_target(table, &result.columns, &unmatchable));
             if result.edit.is_none() {
                 result.read_only_reason = Some(
-                    "To edit Turso rows, select * from one schema-qualified table with a primary key.".into(),
+                    if target.is_some() {
+                        "Editing requires a table with a supported integer or text primary key. Key values cannot be NULL, blobs or non-finite numbers."
+                    } else {
+                        "To edit Turso rows, select * from one schema-qualified table with a primary key."
+                    }.into(),
                 );
             }
         }
@@ -219,15 +233,15 @@ impl Connection {
     // a same-named temp table first.
     fn edit_target(
         &self,
-        [schema, table]: [String; 2],
+        [schema, table]: &[String; 2],
         columns: &[Column],
         unmatchable: &[bool],
     ) -> Option<EditTarget> {
         let engine = Engine::Turso;
         let catalog = format!(
-            "SELECT sql FROM {}.sqlite_master WHERE type = 'table' AND name = {} AND rootpage > 0",
-            engine.quote_identifier(&schema),
-            engine.quote_literal(&table),
+            "SELECT sql FROM {}.sqlite_master WHERE type = 'table' AND name = {} COLLATE NOCASE AND rootpage > 0",
+            engine.quote_identifier(schema),
+            engine.quote_literal(table),
         );
         let found = self.run_locked(&catalog, Fetch::default(), None).ok()?;
         let [row] = found.rows.as_slice() else {
@@ -236,7 +250,7 @@ impl Connection {
         let definition = turso_core::schema::BTreeTable::from_sql(row.get(0)?, 0).ok()?;
         if definition.primary_key_columns.is_empty()
             || definition.columns().len() != columns.len()
-            || !definition.name.eq_ignore_ascii_case(&table)
+            || !definition.name.eq_ignore_ascii_case(table)
         {
             return None;
         }
@@ -258,8 +272,8 @@ impl Connection {
             })
             .collect::<Option<Vec<_>>>()?;
         Some(EditTarget {
-            schema,
-            table,
+            schema: schema.clone(),
+            table: definition.name.clone(),
             columns: origins,
             keys,
             ..EditTarget::default()
@@ -271,6 +285,21 @@ impl Connection {
         steps: &[VerifiedStep],
         proceed: &dyn Fn() -> bool,
     ) -> ApplyOutcome {
+        self.apply_with(steps, proceed, |sql| {
+            self.run_locked(sql, Fetch::default(), None)
+        })
+    }
+
+    pub fn is_lost(&self) -> bool {
+        self.retired.load(Ordering::Acquire)
+    }
+
+    fn apply_with(
+        &self,
+        steps: &[VerifiedStep],
+        proceed: &dyn Fn() -> bool,
+        mut execute: impl FnMut(&str) -> Result<QueryResult, DbError>,
+    ) -> ApplyOutcome {
         let Ok(_running) = self.running.lock() else {
             return ApplyOutcome::Failed {
                 stage: ApplyStage::Begin,
@@ -279,6 +308,14 @@ impl Connection {
                 ),
             };
         };
+        if self.is_lost() {
+            return ApplyOutcome::Failed {
+                stage: ApplyStage::Begin,
+                error: plain_error(
+                    "Turso session closed after a failed rollback. Reconnect to continue.".into(),
+                ),
+            };
+        }
         let mut send = |sql: &str, sending: Sending| {
             if sending == Sending::Open && !self.connection.get_auto_commit() {
                 return Err(crate::db::in_a_transaction());
@@ -286,7 +323,15 @@ impl Connection {
             if sending == Sending::Abandon && self.connection.get_auto_commit() {
                 return Ok(QueryResult::default());
             }
-            self.run_locked(sql, Fetch::default(), None)
+            let result = execute(sql);
+            if sending == Sending::Abandon && !self.connection.get_auto_commit() {
+                // Both rollback attempts failed. Closing the SDK handle rolls
+                // back at the pager, without preparing another SQL statement.
+                // Refuse every clone even if closing itself reports an error.
+                self.retired.store(true, Ordering::Release);
+                let _ = self.connection.close();
+            }
+            result
         };
         crate::db::run_verified(
             Engine::Turso,
@@ -1005,6 +1050,71 @@ mod tests {
         ] {
             assert!(edit(sql).is_none(), "{sql}");
         }
+    }
+
+    #[test]
+    fn mixed_case_reads_use_the_stored_name_and_unsafe_keys_explain_the_refusal() {
+        let connection = memory(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, value TEXT);
+             CREATE TABLE mixed (id PRIMARY KEY);
+             CREATE TABLE nullable (id TEXT PRIMARY KEY);
+             INSERT INTO nullable VALUES (NULL), (x'AB');",
+        );
+        for name in ["t", "T"] {
+            let sql = format!("SELECT * FROM main.{name}");
+            let edit = connection
+                .query(&sql, Fetch::default())
+                .unwrap()
+                .edit
+                .unwrap();
+            assert_eq!(edit.table, "t");
+            assert_eq!(edit.keys, [0]);
+        }
+        for (table, reason) in [("mixed", "integer or text"), ("nullable", "NULL")] {
+            let sql = format!("SELECT * FROM main.{table}");
+            let result = connection.query(&sql, Fetch::default()).unwrap();
+            assert!(result.edit.is_none());
+            assert!(result.read_only_reason.unwrap().contains(reason));
+        }
+    }
+
+    #[test]
+    fn two_failed_rollbacks_retire_the_session_before_a_later_commit() {
+        use crate::db::StepKind;
+        let connection = memory("CREATE TABLE t (id INTEGER PRIMARY KEY)");
+        let clone = connection.clone();
+        let other = connection.alongside().unwrap();
+        let insert = || VerifiedStep {
+            sql: r#"INSERT INTO "main"."t" ("id") VALUES ('1')"#.into(),
+            kind: StepKind::Insert,
+            reread: None,
+            before: vec![],
+            read_back: None,
+            by_key: true,
+        };
+        let mut attempts = 0;
+        let result = connection.apply_with(&[insert(), insert()], &|| true, |sql| {
+            if sql == "ROLLBACK" {
+                attempts += 1;
+                return Err(plain_error("Injected rollback preparation failure".into()));
+            }
+            connection.run_locked(sql, Fetch::default(), None)
+        });
+        assert!(
+            matches!(
+                result,
+                ApplyOutcome::Failed {
+                    stage: ApplyStage::Write(1),
+                    ..
+                }
+            ),
+            "{result:?}"
+        );
+        assert_eq!(attempts, 2);
+        assert!(clone.is_lost());
+        assert!(clone.query("COMMIT", Fetch::default()).is_err());
+        assert!(!other.is_lost());
+        assert_eq!(count(&other), "0");
     }
 
     #[test]

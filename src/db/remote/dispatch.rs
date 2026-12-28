@@ -46,6 +46,7 @@ mod turso_worker {
             };
         }
         match method {
+            "require_verified_edits" => encode(&()),
             "alongside" => encode(&ctx.branch(match driver {
                 Driver::Turso(c) => Driver::Turso(c.alongside()?),
                 Driver::Sqlite(c) => Driver::Sqlite(c.alongside()?),
@@ -59,7 +60,17 @@ mod turso_worker {
             }
             "apply_verified" => {
                 let (steps,): (Vec<VerifiedStep>,) = args(data)?;
-                encode(&call!(apply_verified(&steps, &|| !ctx.token.is_asked())))
+                let result = match &driver {
+                    Driver::Turso(c) => {
+                        let outcome = c.apply_verified(&steps, &|| !ctx.token.is_asked());
+                        if c.is_lost() {
+                            write(ctx.id, RETIRED, &[]);
+                        }
+                        outcome
+                    }
+                    Driver::Sqlite(c) => c.apply_verified(&steps, &|| !ctx.token.is_asked()),
+                };
+                encode(&result)
             }
             "query" => {
                 let (sql,): (String,) = args(data)?;

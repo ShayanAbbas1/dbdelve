@@ -11,7 +11,13 @@ impl FileSession {
         timeout: u32,
         read_only: bool,
     ) -> Result<Self, DbError> {
-        Session::ssh(engine, host, path, timeout, read_only).map(Self)
+        let session = Session::ssh(engine, host, path, timeout, read_only)?;
+        if engine == Engine::Turso {
+            session.simple::<()>("require_verified_edits", ()).map_err(|_| plain_error(
+                "Cannot confirm Turso editing support. Check the SSH connection and install the matching dbdelve-file-worker.".into()
+            ))?;
+        }
+        Ok(Self(session))
     }
     pub(in crate::db) fn apply_verified(
         &self,
@@ -40,11 +46,14 @@ impl FileSession {
         self.0.disconnect_for_test();
     }
     pub(in crate::db) fn is_lost(&self) -> bool {
-        self.0.is_lost()
+        self.0.retired() || self.0.is_lost()
     }
     #[cfg(not(feature = "native-turso"))]
     pub fn open(path: &str, timeout: u32) -> Result<Self, DbError> {
-        Session::turso(path, timeout, false).map(Self)
+        let session = Session::turso(path, timeout, false)?;
+        // An older signed worker may still be active if an upgrade was skipped.
+        session.simple::<()>("require_verified_edits", ())?;
+        Ok(Self(session))
     }
     #[cfg(not(feature = "native-turso"))]
     pub fn open_query_only(path: &str, timeout: u32) -> Result<Self, DbError> {

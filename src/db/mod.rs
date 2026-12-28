@@ -4615,7 +4615,6 @@ impl Connection {
             Self::MongoDb(driver) => driver.is_lost(),
             #[cfg(not(feature = "native-redis"))]
             Self::Redis(driver) => driver.is_lost(),
-            #[cfg(not(feature = "native-turso"))]
             Self::Turso(driver) => driver.is_lost(),
             #[cfg(not(feature = "native-snowflake"))]
             Self::Snowflake(driver) => driver.is_lost(),

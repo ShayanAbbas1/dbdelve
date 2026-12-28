@@ -350,7 +350,6 @@ impl Session {
         let id = self.simple(name, args)?;
         Ok(Self::new(self.0.process.clone(), id))
     }
-    #[cfg(not(feature = "native-oracle"))]
     pub(super) fn retired(&self) -> bool {
         self.0.retired.load(Ordering::Acquire)
     }

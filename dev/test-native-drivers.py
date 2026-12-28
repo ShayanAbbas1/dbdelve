@@ -244,6 +244,9 @@ def remote_file(worker, tmp, engine):
             INSERT INTO items VALUES (1, 'before');
         """)
     session = worker.call("open_file", engine, str(path), 15, False)
+    if engine == "turso":
+        worker.call("require_verified_edits", session=session)
+        assert worker.call("query", "SELECT * FROM main.ITEMS", session=session)["edit"]["keys"] == [0]
     readonly = worker.call("open_file", engine, str(path), 15, True)
     worker.call("query", "UPDATE items SET name = 'x' WHERE id = 1", session=readonly, error=True)
     worker.send(readonly, CLOSE)
@@ -260,7 +263,7 @@ def remote_file(worker, tmp, engine):
     step = dict(sql='UPDATE "main"."items" SET "name" = \'after\' WHERE "id" = \'1\'',
                 kind="Update", reread=read + " LIMIT 2", read_back=read, by_key=True,
                 before=[dict(column=name, text=value, cell_type=None, column_type=None)
-                        for name, value in zip(("id", "name"), result["rows"][0])])
+                        for name, value in zip(("id", "name"), result["rows"][0], strict=True)])
     outcome = worker.call("apply_verified", [step], session=session)["Applied"]
     assert outcome["affected"] == 1
     assert outcome["read_backs"][0][1]["rows"] == [["1", "after"]]
