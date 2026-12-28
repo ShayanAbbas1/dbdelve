@@ -431,22 +431,17 @@ pub(super) fn role_items(
     name: Option<&str>,
     actions: Vec<RoleAction>,
     workspace: &WeakEntity<Workspace>,
+    cx: &gpui::App,
 ) -> gpui_component::menu::PopupMenu {
-    actions.into_iter().fold(menu, |menu, action| {
-        let (workspace, profile, name) = (
-            workspace.clone(),
-            profile.to_string(),
-            name.map(str::to_string),
-        );
-        menu.item(
-            gpui_component::menu::PopupMenuItem::new(action.label()).on_click(
-                move |_, window, cx| {
-                    _ = workspace.update(cx, |workspace, cx| {
-                        workspace.run_role_action(&profile, action, name.as_deref(), window, cx)
-                    });
-                },
-            ),
-        )
+    let (workspace, profile, name) = (
+        workspace.clone(),
+        profile.to_string(),
+        name.map(str::to_string),
+    );
+    crate::users_view::action_items(menu, &actions, cx, move |action, window, cx| {
+        _ = workspace.update(cx, |workspace, cx| {
+            workspace.run_role_action(&profile, action, name.as_deref(), window, cx)
+        });
     })
 }
 
