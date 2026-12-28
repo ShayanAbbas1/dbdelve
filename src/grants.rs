@@ -1071,17 +1071,30 @@ pub(crate) fn role_rows(view: &RoleView, columns: &[String], filter: &str) -> Ve
                 &mut matches,
             ));
         }
-        let mut schemas: Vec<&str> = grants.schemas.iter().map(|s| s.name.as_str()).collect();
-        for held in grants.held.iter().filter(|_| !grants.flat) {
-            if !schemas.contains(&held.schema.as_str()) {
-                schemas.push(&held.schema);
+        // Keep catalog order, then the schemas named only by a grant in
+        // first-seen order. A filter edit rebuilds this list on the UI thread.
+        let mut schemas = Vec::with_capacity(grants.schemas.len());
+        let mut by_name = HashMap::with_capacity(grants.schemas.len());
+        for schema in &grants.schemas {
+            let name = schema.name.as_str();
+            schemas.push(name);
+            by_name.entry(name).or_insert((Some(schema), Vec::new()));
+        }
+        if !grants.flat || !schemas.is_empty() {
+            for held in &grants.held {
+                let name = held.schema.as_str();
+                if grants.flat && !by_name.contains_key(name) {
+                    continue;
+                }
+                let (_, relations) = by_name.entry(name).or_insert_with(|| {
+                    schemas.push(name);
+                    (None, Vec::new())
+                });
+                relations.push(held);
             }
         }
         for name in schemas {
-            let relations: Vec<&HeldGrant> = (grants.held.iter())
-                .filter(|held| held.schema == name)
-                .collect();
-            let access = grants.schemas.iter().find(|schema| schema.name == name);
+            let (access, relations) = &by_name[name];
             if relations.is_empty()
                 && access.is_none_or(|schema| schema.rights.is_empty() && schema.owns == 0)
             {
@@ -1091,7 +1104,7 @@ pub(crate) fn role_rows(view: &RoleView, columns: &[String], filter: &str) -> Ve
             let kept = relation_rows(
                 &view.role,
                 database,
-                &relations,
+                relations,
                 columns,
                 false,
                 &mut matches,
@@ -2109,6 +2122,32 @@ mod tests {
                 .collect(),
             owns,
         }
+    }
+
+    #[test]
+    fn grants_keep_schema_order_then_group_unlisted_schemas_by_first_use() {
+        let held = |schema: &str, name: &str| HeldGrant {
+            schema: schema.into(),
+            ..grant_on(name, "SELECT", None)
+        };
+        let view = view_of(RoleGrants {
+            schemas: vec![schema("listed", &[], 0)],
+            held: vec![
+                held("z", "first"),
+                held("listed", "second"),
+                held("a", "third"),
+                held("z", "fourth"),
+            ],
+            ..Default::default()
+        });
+        let rows = role_rows(&view, &role_columns(&view, false), "");
+        let names: Vec<_> = rows.iter().map(|row| row.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "d", "listed", "second", "z", "first", "fourth", "a", "third"
+            ]
+        );
     }
 
     #[test]
