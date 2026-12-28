@@ -701,6 +701,11 @@ impl SqlSpec {
             && (word.eq_ignore_ascii_case("format") || word.eq_ignore_ascii_case("settings"))
     }
 
+    /// Whether STRAIGHT_JOIN is a join keyword in its own right.
+    pub fn straight_join(&self) -> bool {
+        matches!(self.parser_dialect, ParserDialect::MySql)
+    }
+
     /// Whether QUALIFY can introduce a filter on the result of a window function.
     pub fn qualify_clause(&self) -> bool {
         matches!(
