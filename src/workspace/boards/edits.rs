@@ -38,6 +38,7 @@ pub(in crate::workspace) fn evaluate_edit(
     if source.trim_start().starts_with('{') {
         let columns: Vec<_> = inputs.iter().map(|s| s.data.columns.as_slice()).collect();
         visual::parse_columns(source, &columns).map(|spec| Evaluated {
+            invalid_number: false,
             spec,
             computed: vec![],
             errors: vec![],
@@ -233,6 +234,7 @@ impl Canvas {
 
     fn edited(&self, mut board: Board, result: Evaluated, change: Change) -> Result<Self, String> {
         let Evaluated {
+            invalid_number,
             spec,
             computed,
             errors,
@@ -256,6 +258,7 @@ impl Canvas {
         }
         next.inherit_filters(self);
         next.program.active = !next.board.source.trim_start().starts_with('{');
+        next.program.invalid_number = invalid_number;
         next.project_evaluated(computed, errors);
         for (old, new) in self
             .sets

@@ -278,6 +278,7 @@ impl Canvas {
             .map(|(index, card)| {
                 if let Some(Some(error)) = self.program.errors.get(index) {
                     return View {
+                        skipped: 0,
                         content: Content::Error(error.clone()),
                         caption: String::new(),
                     };

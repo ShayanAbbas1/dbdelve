@@ -25,6 +25,7 @@ pub(super) fn scatter(data: &db::QueryResult, card: &Card, rows: &[usize]) -> Vi
         caption.push_str(&format!(" · First {} of {} rows", chart::LIMIT, rows.len()));
     }
     View {
+        skipped,
         content: Content::Scatter(points),
         caption,
     }
@@ -133,6 +134,7 @@ pub(super) fn lines(data: &db::QueryResult, card: &Card, rows: &[usize]) -> View
     });
     let height = card.height.map_or(190., |h| (h as f32 - 100.).max(120.));
     View {
+        skipped,
         content: Content::Lines(Lines {
             points: Rc::new(points),
             bars,

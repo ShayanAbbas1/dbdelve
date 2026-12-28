@@ -18,6 +18,7 @@ pub(super) fn map(data: &db::QueryResult, card: &Card) -> View {
     let x = card.x.expect("validated map x");
     let name = |i: usize| short(&data.columns[i].name);
     View {
+        skipped: 0,
         content: Content::Map(Map {
             revision: NEXT.fetch_add(1, Ordering::Relaxed),
             x,

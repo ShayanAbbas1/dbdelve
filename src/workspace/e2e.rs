@@ -56354,6 +56354,35 @@ fn chat_attachments_stay_on_the_chosen_result_and_stop_cancels_permission(cx: &m
 }
 
 #[gpui::test]
+fn dashboard_warns_on_each_partial_card(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        resize_to(&workspace, cx, 1350., false);
+        run_in_front(
+            &workspace,
+            cx,
+            "select name,id as sales from birds order by id",
+        );
+        workspace.update_in(cx, |w, window, cx| w.open_board(String::new(), window, cx));
+        settle(cx);
+        workspace.update(cx, |w, cx| {
+            w.board_mut().unwrap().hold_refresh(42);
+            let mut data = crate::db::result(
+                &["name", "sales"],
+                &[&[Some("wren"), Some("1")], &[Some("owl"), Some("2")]],
+            );
+            data.capped_from = Some(500);
+            w.board_refreshed(42, Ok(vec![std::sync::Arc::new(data)]), cx);
+        });
+        settle(cx);
+        for id in ["board-warning-0", "board-warning-1", "board-warning-2"] {
+            assert!(cx.debug_bounds(id).is_some(), "{id}");
+        }
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn a_dashboard_keeps_the_readout_clear_of_table_paging(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);

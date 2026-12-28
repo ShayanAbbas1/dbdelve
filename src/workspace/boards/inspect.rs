@@ -204,6 +204,9 @@ impl Canvas {
             "dataset": card.dataset, "visible_rows": rows,
             "tone":card.tone.unwrap_or(self.spec.tone),
         });
+        if let Some(message) = self.warning(card, view) {
+            item["warning"] = message.into();
+        }
         if !view.caption.is_empty() {
             item["caption"] = bounded(&view.caption, &mut item).into();
         }
@@ -238,6 +241,36 @@ impl Canvas {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn computed_and_draw_cards_warn_about_partial_or_invalid_inputs() {
+        let source = r#"local s=group_by(rows(0),"region","sales","sum")
+        return dashboard {title="Sales",cards={
+            kpi {title="Total",data=s,y="value",aggregate="sum"},
+            draw {title="Bar", shapes={{kind="rect",x=0,y=0,w=10,h=10}}}
+        }}"#;
+        let mut data = db::result(
+            &["region", "sales"],
+            &[
+                &[Some("East"), Some("$1,234.56")],
+                &[Some("East"), Some("1,234")],
+            ],
+        );
+        data.capped_from = Some(200);
+        let mut canvas = Canvas::prepare(board(data, source)).unwrap();
+        let result = visual::evaluate(source, &canvas.inputs()).unwrap();
+        canvas.spec = result.spec;
+        canvas.program.active = true;
+        canvas.program.invalid_number = result.invalid_number;
+        canvas.project_evaluated(result.computed, result.errors);
+        for (i, card) in canvas.spec.cards.iter().enumerate() {
+            let report = canvas.card_report(i, card, &canvas.views[i]);
+            assert_eq!(report["warning"], "Partial data · Invalid numeric input");
+            if i == 0 {
+                assert_eq!(report["value"], 1234.56);
+            }
+        }
+    }
 
     fn board(data: db::QueryResult, source: &str) -> Board {
         Board {

@@ -486,6 +486,7 @@ fn invalid_layout(e: serde_json::Error) -> String {
 // A bad local card is replaced in place. Subsequent cards keep their
 // original indexes, and the error is never sent back to the agent.
 pub(super) struct Evaluated {
+    pub invalid_number: bool,
     pub spec: Board,
     pub computed: Vec<Arc<db::QueryResult>>,
     pub errors: Vec<Option<String>>,
@@ -494,6 +495,7 @@ pub(super) struct Evaluated {
 pub(super) fn evaluate(source: &str, inputs: &[script::Input]) -> Result<Evaluated, String> {
     let script::Output {
         mut layout,
+        invalid_number,
         computed,
         errors,
     } = script::run(source, inputs)?;
@@ -549,6 +551,7 @@ pub(super) fn evaluate(source: &str, inputs: &[script::Input]) -> Result<Evaluat
         }
     }
     Ok(Evaluated {
+        invalid_number,
         spec,
         computed,
         errors: failures,

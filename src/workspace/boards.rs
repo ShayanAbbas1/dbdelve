@@ -290,6 +290,7 @@ enum Content {
     Table,
 }
 struct View {
+    skipped: usize,
     content: Content,
     caption: String,
 }
@@ -330,18 +331,21 @@ fn project(data: &db::QueryResult, card: &Card, rows: &[usize]) -> View {
     match card.kind {
         Kind::Draw => {
             return View {
+                skipped: 0,
                 content: Content::Drawing,
                 caption: String::new(),
             };
         }
         Kind::Text | Kind::Section => {
             return View {
+                skipped: 0,
                 content: Content::Prose,
                 caption: String::new(),
             };
         }
         Kind::Table => {
             return View {
+                skipped: 0,
                 content: Content::Table,
                 caption: String::new(),
             };
@@ -407,7 +411,11 @@ fn project(data: &db::QueryResult, card: &Card, rows: &[usize]) -> View {
             Arc::new(choices),
         )
     };
-    View { content, caption }
+    View {
+        content,
+        caption,
+        skipped,
+    }
 }
 
 const GAP: f32 = 14.;
@@ -1481,6 +1489,26 @@ impl Canvas {
         body.child(row).into_any_element()
     }
 
+    // Luau can combine any number of inputs in a single mark or label.
+    // Without per-cell provenance, flag the whole projection conservatively.
+    fn warning(&self, card: &Card, view: &View) -> Option<String> {
+        let partial = self.sets.iter().enumerate().any(|(i, set)| {
+            (self.program.active || i == card.dataset)
+                && (set.data.capped_from.is_some() || set.data.stopped.is_some())
+        });
+        let mut warnings = Vec::new();
+        if partial {
+            warnings.push("Partial data".to_owned());
+        }
+        if view.skipped > 0 {
+            warnings.push(format!("{} skipped", view.skipped));
+        }
+        if self.program.invalid_number {
+            warnings.push("Invalid numeric input".to_owned());
+        }
+        (!warnings.is_empty()).then(|| warnings.join(" · "))
+    }
+
     fn draw_card(&self, i: usize, busy: bool, t: Theme, cx: &Context<Workspace>) -> gpui::Div {
         #[cfg(test)]
         if let Some(probe) = cx.try_global::<super::e2e::BoardProbe>() {
@@ -1527,6 +1555,20 @@ impl Canvas {
                 .text_color(t.text_muted)
                 .bg(t.panel)
                 .font_weight(FontWeight::MEDIUM),
+            );
+        }
+        if let Some(message) = self.warning(card, view) {
+            let ink = visual::Tone::Warning.apply(t).accent;
+            head = head.child(
+                div()
+                    .debug_selector(move || format!("board-warning-{i}"))
+                    .rounded(px(4.))
+                    .px(px(6.))
+                    .py(px(2.))
+                    .text_color(ink)
+                    .bg(ink.alpha(0.12))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(message),
             );
         }
         if !kpi && !view.caption.is_empty() {

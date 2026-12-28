@@ -23,6 +23,7 @@ pub(in crate::workspace) struct Input {
 
 pub(in crate::workspace) struct Output {
     pub layout: Json,
+    pub invalid_number: bool,
     pub computed: Vec<Arc<db::QueryResult>>,
     // Preserve all indexes, including a null placeholder for a failed card.
     pub errors: Vec<(usize, String)>,
@@ -246,6 +247,7 @@ fn environment<'a>(
     lua: &Lua,
     inputs: &'a [Input],
     start: Instant,
+    invalid: std::rc::Rc<Cell<bool>>,
     originals: &mut HashMap<usize, &'a db::Row>,
 ) -> LuaResult<Table> {
     let mut datasets = Vec::with_capacity(inputs.len());
@@ -318,7 +320,17 @@ fn environment<'a>(
                 .ok_or_else(|| Error::runtime("Choose a source dataset, starting at rows(0)."))
         })?,
     )?;
-    globals.raw_set("num", lua.create_function(number)?)?;
+    globals.raw_set(
+        "num",
+        lua.create_function(move |lua, value: Value| {
+            let missing = value.is_nil();
+            let parsed = number(lua, value)?;
+            if parsed.is_none() && !missing {
+                invalid.set(true);
+            }
+            Ok(parsed)
+        })?,
+    )?;
     globals.set_readonly(true);
     let env = lua
         .load(HELPERS)
@@ -353,7 +365,8 @@ fn execute(source: &str, inputs: &[Input]) -> LuaResult<Output> {
     lua.set_memory_limit(HEAP)?;
     lua.sandbox(true)?;
     let mut originals = HashMap::new();
-    let env = environment(&lua, inputs, start, &mut originals)?;
+    let invalid = std::rc::Rc::new(Cell::new(false));
+    let env = environment(&lua, inputs, start, invalid.clone(), &mut originals)?;
     let remaining = Cell::new(CHECKS);
     lua.set_interrupt(move |_| {
         let left = remaining
@@ -372,7 +385,9 @@ fn execute(source: &str, inputs: &[Input]) -> LuaResult<Output> {
         .set_environment(env)
         .call::<Table>(())?;
     lua.remove_interrupt();
-    extract(board, inputs.len(), &originals, start)
+    let mut output = extract(board, inputs.len(), &originals, start)?;
+    output.invalid_number = invalid.get();
+    Ok(output)
 }
 
 // Read only the known levels. A generic recursive conversion would expand
@@ -569,6 +584,7 @@ fn extract(
     check_time(start)?;
     layout["cards"] = Json::Array(items);
     Ok(Output {
+        invalid_number: false,
         layout,
         computed: series.data,
         errors,

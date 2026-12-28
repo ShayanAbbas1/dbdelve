@@ -6,6 +6,7 @@ use visual::{Evaluated, script::Input};
 
 #[derive(Default)]
 pub(super) struct Program {
+    pub(super) invalid_number: bool,
     pub(super) active: bool,
     pub(super) dirty: bool,
     job: Option<(u64, gpui::Task<()>)>,
@@ -66,6 +67,7 @@ impl Canvas {
 
     fn accept(&mut self, result: Evaluated) -> Result<(), String> {
         let Evaluated {
+            invalid_number,
             spec,
             computed,
             errors,
@@ -85,6 +87,7 @@ impl Canvas {
             }
             self.spec = spec;
         }
+        self.program.invalid_number = invalid_number;
         self.project_evaluated(computed, errors);
         Ok(())
     }

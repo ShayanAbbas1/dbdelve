@@ -368,6 +368,7 @@ pub(super) fn heatmap(data: &db::QueryResult, card: &Card, rows: &[usize]) -> Vi
         axis: short(&data.columns[group].name),
     };
     View {
+        skipped,
         content: Content::Heatmap(matrix),
         caption,
     }
@@ -843,6 +844,7 @@ mod tests {
         first.animate(None, &data, Aggregate::Sum);
         let key = first.motion.unwrap();
         let old = View {
+            skipped: 0,
             content: Content::Ranking(first),
             caption: String::new(),
         };

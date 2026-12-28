@@ -104,6 +104,7 @@ mod tests {
     fn only_continuous_numeric_measures_keep_their_transition_keys() {
         let mut motion = Motion::default();
         let view = |amount| View {
+            skipped: 0,
             content: Content::Kpi("KPI".into(), amount),
             caption: String::new(),
         };
