@@ -110,6 +110,7 @@ jobs:
       # runs: the prebuilt download is quicker than carrying it in the cache.
       - &install-nextest
         name: install nextest
+        if: github.job != 'macos' || needs.plan.outputs.native_host == 'true'
         uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-nextest@0.9.150
@@ -346,7 +347,6 @@ jobs:
 
   # Match the default features cached by main. A desktop-only build here
   # recompiles bundled DuckDB. Only host changes need both configurations.
-  # Each nextest process has its own HOME lock for the workspace tests.
   macos:
     needs: plan
     if: needs.plan.outputs.macos == 'true'
@@ -361,8 +361,10 @@ jobs:
       - *dependencies-unoptimized
       - name: clippy
         run: cargo clippy --locked --all-targets -- -D warnings
+      # On macOS, starting a process per test took longer than sharing the
+      # workspace HOME lock. Only the small packaged suite uses nextest here.
       - name: test
-        run: cargo nextest run --locked
+        run: cargo test --locked
       - *packaged-tests
       - *plugins
       # The patched adapter has a main-thread AppKit test harness outside
@@ -386,6 +388,7 @@ jobs:
       - name: clippy
         run: cargo clippy --locked --all-targets -- -D warnings
       # The storage tests are what exercise the APPDATA paths.
+      # Separate processes let workspace tests take independent HOME locks.
       - name: test
         run: cargo nextest run --locked
       - *packaged-tests
