@@ -2261,15 +2261,20 @@ impl ResultGrid {
     /// Record which columns are enums and what they hold, by name for the
     /// reason [`ResultGrid::mark_foreign_keys`] is.
     pub fn mark_enums(&mut self, columns: &[db::ColumnDefinition]) {
+        // Only the first definition with choices supplies the label and tooltip.
+        let mut definitions = std::collections::HashMap::new();
+        for column in columns {
+            if !column.choices.is_empty() {
+                definitions.entry(&column.name).or_insert(column);
+            }
+        }
         let enums = self
             .result
             .columns
             .iter()
             .enumerate()
             .filter_map(|(col, column)| {
-                let defined = columns
-                    .iter()
-                    .find(|defined| defined.name == column.name && !defined.choices.is_empty())?;
+                let defined = definitions.get(&column.name)?;
                 let shown = EnumColumn {
                     label: defined.enum_label(),
                     choices: choices_text(&defined.choices),
@@ -2320,11 +2325,20 @@ impl ResultGrid {
     }
 
     fn columns_named(&self, names: &[String]) -> Vec<usize> {
+        if names.is_empty() {
+            return Vec::new();
+        }
+        // Short key lists are cheaper to scan than to index.
+        let index = (names.len() > 32 && self.result.columns.len() > 32)
+            .then(|| names.iter().collect::<std::collections::HashSet<_>>());
         self.result
             .columns
             .iter()
             .enumerate()
-            .filter(|(_, column)| names.contains(&column.name))
+            .filter(|(_, column)| match &index {
+                Some(index) => index.contains(&column.name),
+                None => names.contains(&column.name),
+            })
             .map(|(index, _)| index)
             .collect()
     }
@@ -10359,6 +10373,46 @@ mod tests {
         assert_eq!(grid.widest[3], NULL_LABEL.len());
         // Narrow, but still something to grab.
         assert_eq!(grid.columns[3].width, px(MIN_COLUMN_WIDTH));
+    }
+
+    #[test]
+    fn matching_structure_keeps_repeated_headers_and_the_first_enum_with_choices() {
+        let mut columns = vec![column("mood"), column("Mood"), column("mood")];
+        let names: Vec<_> = (0..40).map(|i| format!("field{i}")).collect();
+        columns.extend(names.iter().map(|name| column(name)));
+        let mut grid = measured(columns, Vec::new());
+        let mut keys = names;
+        keys.push("mood".into());
+        keys.reverse();
+        grid.mark_columns(&keys, &[]);
+        assert_eq!(
+            grid.not_nullable,
+            (0..43).filter(|&i| i != 1).collect::<Vec<_>>()
+        );
+
+        let mood = |choices| db::ColumnDefinition {
+            name: "mood".into(),
+            data_type: "enum".into(),
+            nullable: false,
+            default: None,
+            comment: None,
+            choices,
+        };
+        grid.mark_enums(&[
+            mood(vec![]),
+            mood(vec!["ok".into()]),
+            mood(vec!["sad".into()]),
+        ]);
+        for index in [0, 2] {
+            assert_eq!(
+                grid.enum_column(index).unwrap().choices,
+                choices_text(&["ok".into()])
+            );
+        }
+        assert!(grid.enum_column(1).is_none());
+        grid.mark_enums(&[]);
+        assert!(grid.enums_marked());
+        assert!(grid.enum_column(0).is_none());
     }
 
     #[test]
