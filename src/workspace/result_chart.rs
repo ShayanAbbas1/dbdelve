@@ -157,10 +157,50 @@ pub(super) fn operand(value: Option<&str>) -> Option<f64> {
     if value.len() > 128 {
         return None;
     }
-    finite_decimal(value)
+    amount(value)
 }
 
-pub(super) fn finite_decimal(value: &str) -> Option<f64> {
+// Callers cap the input before parsing. A comma by itself could be a
+// decimal separator. Require both separators and validate every group.
+pub(super) fn amount(value: &str) -> Option<f64> {
+    let text = value.trim();
+    if let Some(n) = finite_decimal(text) {
+        return Some(n);
+    }
+    let negative = text.starts_with('-');
+    let unsigned = text.strip_prefix(['-', '+']).unwrap_or(text);
+    let percent = unsigned.ends_with('%');
+    let body = if percent {
+        unsigned.strip_suffix('%')?
+    } else {
+        unsigned.strip_prefix(['$', '£', '€']).unwrap_or(unsigned)
+    };
+    let (whole, fraction) = body
+        .split_once('.')
+        .map_or((body, None), |(a, b)| (a, Some(b)));
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if fraction.is_some_and(|s| !digits(s)) {
+        return None;
+    }
+    let mut groups = whole.split(',');
+    let first = groups.next()?;
+    if !digits(first)
+        || (whole.contains(',') && (fraction.is_none() || first.len() > 3))
+        || !groups.all(|g| g.len() == 3 && digits(g))
+    {
+        return None;
+    }
+    let mut n = finite_decimal(&body.replace(',', ""))?;
+    if percent {
+        if n != 0. && n / 100. == 0. {
+            return None;
+        }
+        n /= 100.;
+    }
+    Some(if negative { -n } else { n })
+}
+
+fn finite_decimal(value: &str) -> Option<f64> {
     let text = value.trim();
     let value = text.parse::<f64>().ok()?;
     // An underflowed nonzero decimal isn't a measured zero.
@@ -1056,6 +1096,31 @@ mod tests {
                 y,
             },
         )
+    }
+
+    #[test]
+    fn formatted_amounts_need_unambiguous_grouping_and_percent_is_a_fraction() {
+        for (s, expected) in [
+            ("$1,234.56", 1234.56),
+            ("1,234.56", 1234.56),
+            ("12%", 0.12),
+            ("-$15.50", -15.5),
+        ] {
+            assert_eq!(operand(Some(s)), Some(expected), "{s}");
+        }
+        for s in [
+            "1,234",
+            "1,23",
+            "1.234,56",
+            "1,23.4",
+            "5%%",
+            "1,234.5.0",
+            "$1e3",
+            "1e-400",
+            "$NaN",
+        ] {
+            assert_eq!(operand(Some(s)), None, "{s}");
+        }
     }
 
     #[test]

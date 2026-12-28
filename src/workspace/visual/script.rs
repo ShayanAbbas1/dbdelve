@@ -226,7 +226,7 @@ fn number(_: &Lua, value: Value) -> LuaResult<Option<f64>> {
         Value::String(s) if s.as_bytes().len() <= 256 => s
             .to_str()
             .ok()
-            .and_then(|s| crate::workspace::result_chart::finite_decimal(&s)),
+            .and_then(|s| crate::workspace::result_chart::amount(&s)),
         _ => None,
     };
     Ok(n.filter(|v| v.is_finite()))

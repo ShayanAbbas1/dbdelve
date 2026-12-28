@@ -214,7 +214,10 @@ the second column of the first visible row. `row.sensor` and
 SQL NULL. `num(v)` accepts a finite number or up to 256 bytes of numeric
 text and otherwise returns `nil`. A nonzero decimal too small to
 represent as a number also returns `nil`, so it cannot count as a zero
-in an average.
+in an average. Both cards and `num` read `12%` as 0.12. They accept
+a leading $, £ or € and comma groups of three with a decimal point,
+such as `-$1,234.56`. Ambiguous `1,234` and decimal commas are rejected.
+Use SQL to normalize amounts and currencies before adding them.
 
 ```lua
 local values = {}
