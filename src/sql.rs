@@ -2677,12 +2677,6 @@ const STATEMENT_KINDS: [&str; 3] = ["statement", "block", "transaction"];
 
 fn collect_statements(tree: &Tree, sql: &str) -> Vec<Range<usize>> {
     let root = tree.root_node();
-    // A failed parse can return ERROR in place of the whole program.
-    // Its children may be just fragments of a CTE (even a bare VALUES).
-    // Recover the original statements, including their unread tails.
-    if root.is_error() {
-        return unread_pieces(sql, root).0;
-    }
     let mut cursor = root.walk();
     let mut statements: Vec<Range<usize>> = Vec::new();
     // Whether a `;` has closed the statement before this node. Read off the
@@ -2700,12 +2694,17 @@ fn collect_statements(tree: &Tree, sql: &str) -> Vec<Range<usize>> {
             continue;
         }
 
-        // Whatever the grammar could not read lands in a sibling ERROR node.
-        if node.is_error() {
+        // A failed parse can return an ERROR root instead of a program.
+        // Its bare tokens (e.g. WITH and SELECT around a VALUES fragment)
+        // still belong to the statement. Keep recognized statements and
+        // blocks intact and ignore comment extras as for a normal root.
+        if node.is_error()
+            || (root.is_error() && !node.is_extra() && !STATEMENT_KINDS.contains(&node.kind()))
+        {
             // It can swallow the `;` that ends it -- and whole statements
             // after that, readable ones included -- so it is cut at its own
             // separators before anything is made of it.
-            let (pieces, closed) = unread_pieces(sql, node);
+            let (pieces, closed) = unread_pieces(sql, node.byte_range());
             let mut opened = false;
             for (index, piece) in pieces.into_iter().enumerate() {
                 // After a statement with no `;` between, the first piece is
@@ -2777,8 +2776,7 @@ fn collect_statements(tree: &Tree, sql: &str) -> Vec<Range<usize>> {
 /// server then rejects. Reading them would break Postgres, where `#` is an
 /// operator and `\` is not an escape -- the fix is a dialect here, not a
 /// bigger scanner, and it can wait for someone who hits it.
-fn unread_pieces(sql: &str, node: Node<'_>) -> (Vec<Range<usize>>, bool) {
-    let range = node.byte_range();
+fn unread_pieces(sql: &str, range: Range<usize>) -> (Vec<Range<usize>>, bool) {
     let text = sql.get(range.clone()).unwrap_or_default();
     let bytes = text.as_bytes();
     let mut pieces = Vec::new();
@@ -2790,18 +2788,7 @@ fn unread_pieces(sql: &str, node: Node<'_>) -> (Vec<Range<usize>>, bool) {
         let rest = &text[index..];
         index += match bytes[index] {
             b';' => {
-                // The surrounding parse can fail after recognizing an
-                // entire transaction or procedural block. Its internal
-                // separators must never make its statements run alone.
-                let pos = range.start + index;
-                if let Some(child) = node.first_child_for_byte(pos)
-                    && child.start_byte() <= pos
-                    && matches!(child.kind(), "transaction" | "block")
-                {
-                    index = child.end_byte() - range.start;
-                    continue;
-                }
-                pieces.extend(trim_range(sql, range.start + start..pos));
+                pieces.extend(trim_range(sql, range.start + start..range.start + index));
                 start = index + 1;
                 1
             }
@@ -2817,7 +2804,11 @@ fn unread_pieces(sql: &str, node: Node<'_>) -> (Vec<Range<usize>>, bool) {
             b'/' if rest.starts_with("/*") => {
                 rest[2..].find("*/").map_or(rest.len(), |end| end + 4)
             }
-            b'$' => {
+            // A dollar inside a bare name (a$$ or col$tag$) is not
+            // the opening of a quoted body. Check across node boundaries.
+            b'$' if !sql[..range.start + index]
+                .ends_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '$')) =>
+            {
                 // `$$` or `$tag$`, closed by the same marker.
                 let tag = rest[1..]
                     .find('$')
@@ -2882,8 +2873,13 @@ fn as_grammar_reads(engine: Engine, sql: &str) -> Cow<'_, str> {
         // token: inside a MySQL `/*! … */` the tokenizer places what it
         // expands at the comment's own start, and blanking there would open
         // the comment up instead.
+        // A dialect that quotes a name in brackets can put a semicolon
+        // inside it. Let the grammar see one ordinary quoted identifier.
+        let bracketed = matches!(&token, Token::Word(word) if word.quote_style == Some('['))
+            && text.starts_with('[')
+            && text.ends_with(']');
         let blank = match token {
-            Token::DollarQuotedString(_) if dollar_quote => range.clone(),
+            _ if bracketed || dollar_quote => range.clone(),
             Token::Whitespace(Whitespace::SingleLineComment { prefix, .. })
                 if prefix != "--" && text.starts_with(prefix.as_str()) =>
             {
@@ -2902,7 +2898,10 @@ fn as_grammar_reads(engine: Engine, sql: &str) -> Cow<'_, str> {
                 *byte = b' ';
             }
         }
-        if dollar_quote {
+        if bracketed {
+            bytes[range.start] = b'"';
+            bytes[range.end - 1] = b'"';
+        } else if dollar_quote {
             // Tree-sitter must see one string while its byte ranges still point into the buffer.
             bytes[range.start] = b'\'';
             bytes[range.end - 1] = b'\'';
@@ -8494,6 +8493,37 @@ mod tests {
         assert_eq!(texts(&format!("{transaction}; {cte}")), [transaction, cte]);
         let unfinished = format!("{cte} WHERE");
         assert_eq!(texts(&unfinished), [unfinished.as_str()]);
+    }
+
+    #[test]
+    fn a_failed_root_keeps_comment_gaps_and_dollar_names_between_statements() {
+        let cte = "WITH x(y) AS (VALUES (1)) SELECT * FROM x";
+        for gap in ["/* gap */", "/* gap */;", "-- gap\n;"] {
+            let sql = format!("SELECT 2; {gap} {cte}");
+            assert_eq!(texts(&sql), ["SELECT 2", cte]);
+            let at = sql.find("gap").unwrap();
+            assert_eq!(Buffer::parse(&sql).statement_at(at), Some(0..8));
+        }
+        for name in ["a$$", "col$tag$"] {
+            let first = format!("SELECT 1 AS {name}");
+            let sql = format!("{first}; DELETE FROM t; {cte}");
+            assert_eq!(texts(&sql), [first.as_str(), "DELETE FROM t", cte]);
+            let query = format!("WITH x(y) AS (VALUES (1)) SELECT 1 AS {name}");
+            assert_eq!(
+                texts(&format!("{query}; SELECT 2")),
+                [query.as_str(), "SELECT 2"]
+            );
+        }
+        let quoted = "WITH x(y) AS (VALUES ($$a;b$$)) SELECT * FROM x";
+        assert_eq!(texts(quoted), [quoted]);
+    }
+
+    #[test]
+    fn sqlite_bracketed_names_keep_embedded_semicolons() {
+        let cte = "WITH x(y) AS (VALUES (1)) SELECT y AS [a;b] FROM x";
+        let sql = format!("{cte}; SELECT 2");
+        let buffer = Buffer::for_engine(Engine::Sqlite, &sql);
+        assert_eq!(queued_texts(&sql, buffer.statements()), [cte, "SELECT 2"]);
     }
 
     #[test]
