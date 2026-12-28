@@ -2984,7 +2984,27 @@ impl Workspace {
     /// Tab order through the import's controls, kept inside the dialog. Its
     /// preview grid and its SQL are passed over: each binds `tab` itself, and
     /// once in either the keyboard could never Tab back out.
-    fn step_dialog_focus(&mut self, backward: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn step_dialog_focus(
+        &mut self,
+        backward: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // A wheel scroll may have unmounted the focused button. Bring its
+        // neighbours back before asking GPUI to step to the next control.
+        if self.dialog_in_front.get() == Some("settings")
+            && self.settings_focus.is_focused(window)
+            && let Some(cursor) = &mut self.shortcut_cursor
+            && cursor.index < self.settings_list.item_count()
+        {
+            self.settings_list.scroll_to(gpui::ListOffset {
+                item_ix: cursor.index.saturating_sub(1),
+                offset_in_item: gpui::px(0.),
+            });
+            cursor.resume_backward = Some(backward);
+            cx.notify();
+            return;
+        }
         let passed_over = self
             .profile()
             .and_then(|profile| profile.session.import_rows.as_ref())

@@ -10144,24 +10144,32 @@ fn escape_closes_the_reference_arrows_list(cx: &mut TestAppContext) {
     });
 }
 
-/// The scrollable body can lay out controls below the modal's bottom edge.
+fn scroll_settings(cx: &mut VisualTestContext, delta: gpui::Pixels) {
+    let body = cx.debug_bounds("settings-body").expect("settings list");
+    cx.simulate_event(gpui::ScrollWheelEvent {
+        position: body.center(),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), delta)),
+        modifiers: gpui::Modifiers::default(),
+        touch_phase: gpui::TouchPhase::Moved,
+    });
+    settle(cx);
+}
+
+/// Offscreen rows have no bounds until they enter the viewport.
 fn click_setting(cx: &mut VisualTestContext, selector: &'static str) {
     let body = cx.debug_bounds("settings-body").expect("settings list");
-    let control = cx.debug_bounds(selector).expect("setting");
-    if !body.contains(&control.center()) {
-        cx.simulate_event(gpui::ScrollWheelEvent {
-            position: body.center(),
-            delta: gpui::ScrollDelta::Pixels(gpui::point(
-                gpui::px(0.),
-                body.center().y - control.center().y,
-            )),
-            modifiers: gpui::Modifiers::default(),
-            touch_phase: gpui::TouchPhase::Moved,
-        });
-        settle(cx);
+    for _ in 0..10 {
+        if let Some(control) = cx.debug_bounds(selector) {
+            if !body.contains(&control.center()) {
+                scroll_settings(cx, body.center().y - control.center().y);
+            }
+            assert!(body.contains(&cx.debug_bounds(selector).unwrap().center()));
+            click_selector(cx, selector);
+            return;
+        }
+        scroll_settings(cx, -body.size.height / 2.);
     }
-    assert!(body.contains(&cx.debug_bounds(selector).unwrap().center()));
-    click_selector(cx, selector);
+    panic!("setting {selector} never came into view");
 }
 
 #[gpui::test]
@@ -10413,6 +10421,342 @@ fn linux_ctrl_tilde_cycles_to_the_previous_connection(cx: &mut TestAppContext) {
         cx.simulate_keystrokes("ctrl-`");
         settle(cx);
         assert_eq!(front_profile(&workspace, cx), "a");
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn settings_scrolls_through_shortcuts_and_starts_a_search_at_the_top(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(800.)));
+        cx.simulate_keystrokes("secondary-,");
+        settle(cx);
+        workspace.update_in(cx, |w, window, cx| {
+            w.set_settings_tab(super::SettingsTab::Keyboard, window, cx);
+        });
+        settle(cx);
+        assert!(cx.debug_bounds("keybind-edit-run_query").is_some());
+        assert!(cx.debug_bounds("keybind-edit-users_list_last").is_none());
+
+        let body = cx.debug_bounds("settings-body").unwrap();
+        for _ in 0..4 {
+            scroll_settings(cx, gpui::px(-200.));
+        }
+        assert!(cx.debug_bounds("keybind-edit-run_query").is_none());
+        workspace.update(cx, |w, cx| {
+            w.settings_list.scroll_to_end();
+            cx.notify();
+        });
+        settle(cx);
+        assert!(
+            body.contains(
+                &cx.debug_bounds("keybind-edit-users_list_last")
+                    .unwrap()
+                    .center()
+            )
+        );
+        cx.simulate_input("keyboard");
+        settle(cx);
+        assert!(body.contains(&cx.debug_bounds("keybind-edit-run_query").unwrap().center()));
+        assert!(cx.debug_bounds("keybind-edit-users_list_last").is_none());
+
+        // A wheel tick must start from the search results, even if the last
+        // scroll before the search was far down the list.
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position: body.center(),
+            delta: gpui::ScrollDelta::Lines(gpui::point(0., -1.)),
+            modifiers: gpui::Modifiers::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+        });
+        settle(cx);
+        assert!(body.contains(&cx.debug_bounds("keybind-edit-run_query").unwrap().center()));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn settings_tabs_through_shortcuts_beyond_both_viewport_edges(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(540.)));
+        cx.simulate_keystrokes("secondary-,");
+        settle(cx);
+        workspace.update_in(cx, |w, window, cx| {
+            w.set_settings_tab(super::SettingsTab::Keyboard, window, cx);
+        });
+        settle(cx);
+        let body = cx.debug_bounds("settings-body").unwrap();
+        assert!(cx.debug_bounds("keybind-edit-close_all_tabs").is_none());
+
+        // Six categories, Close, Edit on Run Query, then twelve more shortcuts.
+        for _ in 0..20 {
+            press(cx, "tab");
+        }
+        assert!(
+            body.contains(
+                &cx.debug_bounds("keybind-edit-close_all_tabs")
+                    .expect("Tab reaches Close All Tabs below the original viewport")
+                    .center()
+            )
+        );
+        assert!(cx.debug_bounds("keybind-edit-run_query").is_none());
+        for _ in 0..12 {
+            press(cx, "shift-tab");
+        }
+        assert!(body.contains(&cx.debug_bounds("keybind-edit-run_query").unwrap().center()));
+        press(cx, "space");
+        assert_eq!(
+            workspace.read_with(cx, |w, _| w.rebinding.as_ref().map(|capture| capture.id)),
+            Some("run_query")
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn settings_resumes_tabbing_from_a_shortcut_scrolled_out_of_view(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        for (key, target, custom) in [
+            ("tab", "explain_query", false),
+            ("shift-tab", "run_query", false),
+            ("tab", "explain_query", true),
+            ("shift-tab", "run_query", true),
+        ] {
+            if custom {
+                let chord = gpui::Keystroke::parse("secondary-alt-9").unwrap().unparse();
+                workspace.update(cx, |w, cx| w.apply_rebind("run_query", chord, cx));
+            }
+            press(cx, "secondary-,");
+            cx.simulate_input("keyboard");
+            settle(cx);
+            press(cx, "tab");
+            // With an override the second button is Reset on Run Query.
+            if custom || key == "shift-tab" {
+                press(cx, "tab");
+            }
+            scroll_settings(cx, gpui::px(-1400.));
+            assert!(cx.debug_bounds("keybind-edit-explain_query").is_none());
+            press(cx, key);
+            press(cx, "space");
+            assert_eq!(
+                workspace.read_with(cx, |w, _| w.rebinding.as_ref().map(|capture| capture.id)),
+                Some(target)
+            );
+            press(cx, "escape");
+            press(cx, "secondary-,");
+        }
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn settings_keeps_each_focused_connection_in_view(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let profiles = (0..12)
+            .map(|i| sqlite_profile(&format!("db{i}"), "Test", "agent_visible = true"))
+            .collect::<String>();
+        let (workspace, cx) = launch_with_profiles(cx, &profiles);
+        cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(540.)));
+        workspace.update_in(cx, |w, window, cx| {
+            w.set_ai_features(true, cx);
+            w.open_ai_settings(window, cx);
+        });
+        settle(cx);
+        cx.simulate_input("connections agents can reach");
+        settle(cx);
+        let body = cx.debug_bounds("settings-body").unwrap();
+        press(cx, "tab");
+        assert!(
+            body.contains(
+                &cx.debug_bounds("settings-ai-conn-switch-0")
+                    .unwrap()
+                    .center()
+            )
+        );
+        for _ in 0..11 {
+            // Remove on this connection, then the switch on the next.
+            press(cx, "tab");
+            press(cx, "tab");
+        }
+        assert!(
+            body.contains(
+                &cx.debug_bounds("settings-ai-conn-switch-11")
+                    .unwrap()
+                    .center()
+            )
+        );
+        press(cx, "space");
+        assert!(!agent_visible(&workspace, cx, "db11"));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn shortcut_saves_keep_another_windows_edits_and_resets(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        let read = || {
+            store::peek_profiles(&[])
+                .unwrap()
+                .settings
+                .unwrap()
+                .custom_keybindings
+                .unwrap_or_default()
+        };
+        let write = |bindings| {
+            let mut list = store::peek_profiles(&[]).unwrap();
+            list.settings.as_mut().unwrap().custom_keybindings = Some(bindings);
+            store::save_profiles(&list).unwrap();
+        };
+        let theirs = gpui::Keystroke::parse("secondary-alt-9").unwrap().unparse();
+        let ours = gpui::Keystroke::parse("secondary-alt-8").unwrap().unparse();
+        write(HashMap::from([("open_settings".into(), theirs.clone())]));
+        workspace.update(cx, |w, cx| assert!(w.remember_profiles(cx)));
+        assert_eq!(read().get("open_settings"), Some(&theirs));
+
+        // A stale window must not steal the other window's new chord.
+        workspace.update(cx, |w, cx| w.apply_rebind("run_query", theirs.clone(), cx));
+        assert!(!read().contains_key("run_query"));
+        workspace.read_with(cx, |w, _| {
+            assert_eq!(
+                w.shortcut_error.as_deref(),
+                Some("Already used by Open Settings.")
+            );
+            let notice = w.profile().unwrap().session.notice.as_deref().unwrap();
+            assert!(
+                notice.contains("already bound to Open Settings"),
+                "{notice}"
+            );
+        });
+        workspace.update(cx, |w, cx| w.apply_rebind("run_query", ours.clone(), cx));
+        assert!(workspace.read_with(cx, |w, _| w.shortcut_error.is_none()));
+        assert_eq!(read().get("open_settings"), Some(&theirs));
+        assert_eq!(read().get("run_query"), Some(&ours));
+        press(cx, "secondary-alt-9");
+        assert!(workspace.read_with(cx, |w, _| w.settings_open));
+        press(cx, "secondary-alt-9");
+
+        // Another window resets its shortcut. Neither a local edit nor a
+        // later quit may resurrect a stale override.
+        write(HashMap::from([("run_query".into(), ours)]));
+        workspace.update(cx, |w, cx| w.reset_keybinding("run_query", cx));
+        assert!(read().is_empty());
+        write(HashMap::from([("open_settings".into(), theirs.clone())]));
+        // Quit flushes only a pending save. Change an unrelated choice so
+        // the test can verify the quit path actually wrote the file.
+        let show_types = workspace.update(cx, |w, cx| {
+            w.settings.show_column_types = !w.settings.show_column_types;
+            w.remember_profiles_soon(cx);
+            w.settings.show_column_types
+        });
+        quit(workspace, cx);
+        assert_eq!(
+            store::peek_profiles(&[])
+                .unwrap()
+                .settings
+                .unwrap()
+                .grid_show_types,
+            Some(show_types)
+        );
+        assert_eq!(read().get("open_settings"), Some(&theirs));
+    });
+}
+
+#[gpui::test]
+fn settings_keeps_the_live_shortcut_when_a_save_fails(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        let path = store::dbdelve_directory().unwrap().join("profiles.toml");
+        let aside = path.with_extension("aside");
+        let id = "open_settings";
+        let chord = gpui::Keystroke::parse("secondary-alt-9").unwrap().unparse();
+        for reset in [false, true] {
+            let change = |w: &mut Workspace, cx: &mut gpui::Context<Workspace>| {
+                if reset {
+                    w.reset_keybinding(id, cx);
+                } else {
+                    w.apply_rebind(id, chord.clone(), cx);
+                }
+            };
+            std::fs::rename(&path, &aside).unwrap();
+            std::fs::create_dir(&path).unwrap();
+            workspace.update(cx, change);
+            workspace.read_with(cx, |w, _| {
+                assert_eq!(
+                    w.shortcut_error.as_deref(),
+                    Some("Shortcut not saved. Try again.")
+                );
+                assert_eq!(w.settings.custom_keybindings.contains_key(id), reset);
+                assert!(
+                    w.profile()
+                        .unwrap()
+                        .session
+                        .notice
+                        .as_deref()
+                        .unwrap()
+                        .contains("profiles.toml")
+                );
+            });
+            let old = if reset {
+                "secondary-alt-9"
+            } else {
+                "secondary-,"
+            };
+            press(cx, old);
+            assert!(workspace.read_with(cx, |w, _| w.settings_open));
+            press(cx, old);
+            std::fs::remove_dir(&path).unwrap();
+            std::fs::rename(&aside, &path).unwrap();
+            workspace.update(cx, change);
+            assert_eq!(
+                workspace.read_with(cx, |w, _| w.settings.custom_keybindings.contains_key(id)),
+                !reset
+            );
+        }
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn settings_edits_and_resets_the_active_shortcut(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_keystrokes("secondary-,");
+        settle(cx);
+        cx.simulate_input("Open Settings");
+        settle(cx);
+        click_selector(cx, "keybind-edit-open_settings");
+        cx.simulate_keystrokes("secondary-alt-9");
+        settle(cx);
+        assert!(cx.debug_bounds("keybind-reset-open_settings").is_some());
+        cx.simulate_keystrokes("secondary-alt-9");
+        settle(cx);
+        assert!(editor_has_keyboard(&workspace, cx));
+        cx.simulate_keystrokes("secondary-,");
+        settle(cx);
+        assert!(editor_has_keyboard(&workspace, cx));
+        cx.simulate_keystrokes("secondary-alt-9");
+        settle(cx);
+
+        // The input's own editing shortcuts must survive replacing the map.
+        cx.simulate_input("Open Settingsx");
+        cx.simulate_keystrokes("backspace");
+        settle(cx);
+        // Tab through Edit to Reset. Removing the focused button must
+        // return focus to the panel, even with a row in the focus path.
+        press(cx, "tab");
+        press(cx, "tab");
+        press(cx, "space");
+        assert!(cx.debug_bounds("keybind-reset-open_settings").is_none());
+        assert!(cx.update(|window, cx| workspace.read(cx).settings_focus.is_focused(window)));
+        cx.simulate_keystrokes("secondary-,");
+        settle(cx);
+        assert!(editor_has_keyboard(&workspace, cx));
+        cx.simulate_keystrokes("secondary-alt-9");
+        settle(cx);
+        assert!(editor_has_keyboard(&workspace, cx));
         quit(workspace, cx);
     });
 }

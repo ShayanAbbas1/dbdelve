@@ -12,15 +12,13 @@
 //! spelling still parses and still wins; it just carries that macOS meaning
 //! with it.
 //!
-//! Rebinding takes effect on the next launch. GPUI's keymap can only be
-//! replaced wholesale (`clear_key_bindings` then `bind_keys`), and clearing
-//! it at runtime would also wipe the bindings `gpui_component::init` wires up
-//! for its own widgets -- a risk this app has no reason to take for a
-//! settings change nobody is in a hurry over.
+//! GPUI shares one keymap between DBDelve and the widgets. Tag the registry's
+//! entries so a live rebind can replace just those, including any defaults
+//! that now yield to an override.
 
 use std::collections::HashMap;
 
-use gpui::{KeyBinding, Keystroke};
+use gpui::{App, KeyBinding, KeyBindingMetaIndex, Keystroke};
 
 use gpui_component::input::ShowCompletions;
 
@@ -135,19 +133,22 @@ macro_rules! registry_spec {
     };
 }
 
+// Zero has the same precedence as GPUI's untagged bindings.
+const REGISTRY_SOURCE: KeyBindingMetaIndex = KeyBindingMetaIndex(0);
+
 macro_rules! registry_binding {
     (($id:literal, $label:literal, $context:expr, [$($default:expr),*], @macos, $($action:tt)+), $overrides:ident, $bindings:ident) => {
         if cfg!(target_os = "macos") {
             let spec = registry_spec!(($id, $label, $context, [$($default),*], @macos, $($action)+));
             for chord in chords_for(&spec, $overrides) {
-                $bindings.push(KeyBinding::new(chord, $($action)+, $context));
+                $bindings.push(KeyBinding::new(chord, $($action)+, $context).with_meta(REGISTRY_SOURCE));
             }
         }
     };
     (($id:literal, $label:literal, $context:expr, [$($default:expr),*], $($action:tt)+), $overrides:ident, $bindings:ident) => {
         let spec = registry_spec!(($id, $label, $context, [$($default),*], $($action)+));
         for chord in chords_for(&spec, $overrides) {
-            $bindings.push(KeyBinding::new(chord, $($action)+, $context));
+            $bindings.push(KeyBinding::new(chord, $($action)+, $context).with_meta(REGISTRY_SOURCE));
         }
     };
 }
@@ -158,7 +159,7 @@ macro_rules! registry {
             $(registry_spec!(($($entry)+))),*
         ];
 
-        /// Every `KeyBinding` GPUI should register at startup: a user's
+        /// Every `KeyBinding` DBDelve registers: a user's
         /// override where one was set, the shipped defaults otherwise.
         pub(crate) fn build_bindings(overrides: &HashMap<String, String>) -> Vec<KeyBinding> {
             let mut bindings = Vec::new();
@@ -168,6 +169,21 @@ macro_rules! registry {
             bindings
         }
     };
+}
+
+/// GPUI can only clear the whole map. Restore widget bindings in their
+/// original order before ours so ties resolve exactly as they do at launch.
+pub(crate) fn rebind(overrides: &HashMap<String, String>, cx: &mut App) {
+    let mut bindings: Vec<_> = cx
+        .key_bindings()
+        .borrow()
+        .bindings()
+        .filter(|binding| binding.meta() != Some(REGISTRY_SOURCE))
+        .cloned()
+        .collect();
+    bindings.extend(build_bindings(overrides));
+    cx.clear_key_bindings();
+    cx.bind_keys(bindings);
 }
 
 // GPUI on Linux takes the shifted symbol from XKB and drops Shift for
