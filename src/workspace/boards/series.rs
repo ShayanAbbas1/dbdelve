@@ -289,6 +289,32 @@ mod tests {
     }
 
     #[test]
+    fn missing_measures_cannot_change_the_calendar_cadence() {
+        let card: Card = serde_json::from_str(
+            r#"{"title":"Sales","kind":"line","x":0,"group":1,"y":2,"aggregate":"sum"}"#,
+        )
+        .unwrap();
+        for label in ["unknown", "2025-05-12"] {
+            let data = db::result(
+                &["day", "region", "sales"],
+                &[
+                    &[Some("2025-01-01"), Some("East"), Some("10")],
+                    &[Some("2025-03-01"), Some("East"), Some("20")],
+                    &[Some("2025-04-01"), Some("East"), Some("30")],
+                    &[Some(label), Some("East"), None],
+                ],
+            );
+            let Content::Series(lines) = project(&data, &card, &[0, 1, 2, 3]).content else {
+                panic!()
+            };
+            let marks = &lines.points.marks;
+            assert_eq!(marks.len(), 3);
+            assert!(!lines.points.connects(&marks[0], &marks[1]));
+            assert!(lines.points.connects(&marks[1], &marks[2]));
+        }
+    }
+
+    #[test]
     fn repeated_dates_keep_their_time_coordinate_and_distinct_drill_keys() {
         let data = db::result(
             &["day", "revenue"],

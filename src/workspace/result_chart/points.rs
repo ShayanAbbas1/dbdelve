@@ -104,13 +104,15 @@ impl Data {
     // Keep only observed dates. Even a gap of several centuries costs
     // one comparison and allocates no intermediate buckets.
     pub(in crate::workspace) fn use_time_axis(&mut self) -> bool {
-        if self.bands.is_empty() {
+        if self.bands.is_empty() || self.marks.is_empty() {
             return false;
         }
+        // A label with no plottable observation must not turn a date
+        // series into categories or change its daily/monthly cadence.
         let Some(dates) = self
-            .bands
+            .marks
             .iter()
-            .map(|label| date(label))
+            .map(|mark| date(&self.bands[mark.x as usize]))
             .collect::<Option<Vec<_>>>()
         else {
             return false;
@@ -120,8 +122,8 @@ impl Data {
         } else {
             Cadence::Day
         });
-        for mark in &mut self.marks {
-            mark.x = dates[mark.x as usize].to_julian_day() as f64;
+        for (mark, date) in self.marks.iter_mut().zip(dates) {
+            mark.x = date.to_julian_day() as f64;
         }
         self.marks
             .sort_by(|a, b| a.group.cmp(&b.group).then_with(|| a.x.total_cmp(&b.x)));
