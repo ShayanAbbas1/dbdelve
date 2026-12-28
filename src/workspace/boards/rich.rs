@@ -838,9 +838,28 @@ mod tests {
     }
 
     #[test]
+    fn script_changes_invalidate_rendered_cards_before_the_next_projection() {
+        let mut canvas = sample(&[]);
+        canvas.program.active = true;
+        let previous = canvas.generation.clone();
+        canvas.recompute();
+        assert!(!canvas.program.ready());
+        assert!(!Rc::ptr_eq(&previous, &canvas.generation));
+    }
+
+    #[test]
     fn ranking_widths_normalize_before_subtracting_extreme_values() {
-        let canvas = sample(&[]);
-        let card = &canvas.spec.cards[1];
+        let mut canvas = sample(&[]);
+        let card = &mut canvas.spec.cards[1];
+        // Percent formatting would itself overflow on the largest finite input.
+        let largest = Measure {
+            value: f64::MAX,
+            count: 1,
+            ..Default::default()
+        };
+        assert!(largest.result(card).is_none());
+        card.format = visual::Format::Number;
+        assert_eq!(largest.result(card), Some(f64::MAX));
         for magnitude in [f64::MAX, f64::MIN_POSITIVE, 0.] {
             let data = db::result(&["category"], &[&[Some("A")], &[Some("B")]]);
             let groups = categories(&data, &[0, 1], 0, 0, true).0;

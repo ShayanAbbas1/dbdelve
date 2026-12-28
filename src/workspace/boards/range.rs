@@ -197,6 +197,16 @@ impl OrderedRange {
             .into_any_element()
     }
 
+    fn reset_action(&self) -> impl Fn(&mut Workspace, &mut Context<Workspace>) + use<> {
+        let slider = self.slider.clone();
+        let last = self.labels.len() - 1;
+        move |w, cx| {
+            if let Some(slider) = &slider {
+                w.set_board_range(slider, 0, last, true, cx);
+            }
+        }
+    }
+
     pub(super) fn render(
         &self,
         name: String,
@@ -205,6 +215,7 @@ impl OrderedRange {
         cx: &Context<Workspace>,
     ) -> gpui::Div {
         let dataset = self.dataset;
+        let reset = self.reset_action();
         let mut control = strip()
             .min_w_0()
             .child(
@@ -241,7 +252,7 @@ impl OrderedRange {
             .tooltip("Reset this range")
             .accessibility_label("Reset this range")
             .disabled(busy || !self.active())
-            .on_click(cx.listener(move |w, _, _, cx| w.reset_board_range(dataset, cx))),
+            .on_click(cx.listener(move |w, _, _, cx| reset(w, cx))),
         )
     }
 }
@@ -254,6 +265,17 @@ impl Studio {
             .and_then(|canvas| canvas.sets[0].range.as_ref())
             .and_then(|range| range.slider.clone())
             .unwrap()
+    }
+
+    #[cfg(test)]
+    pub(in crate::workspace) fn queued_range_reset(
+        &self,
+    ) -> impl Fn(&mut Workspace, &mut Context<Workspace>) + use<> {
+        self.canvas.as_ref().unwrap().sets[0]
+            .range
+            .as_ref()
+            .unwrap()
+            .reset_action()
     }
 
     pub(super) fn mount_range(&mut self, cx: &mut Context<Workspace>) {
@@ -283,7 +305,7 @@ impl Workspace {
     ) {
         let Some(studio) = self
             .board_mut()
-            .filter(|s| s.page == Page::View && s.pending.is_none())
+            .filter(|s| s.page == Page::View && s.pending.is_none() && !s.edits.pending())
         else {
             return;
         };
@@ -319,23 +341,6 @@ impl Workspace {
         }
         studio.feedback = None;
         cx.notify();
-    }
-
-    fn reset_board_range(&mut self, dataset: usize, cx: &mut Context<Self>) {
-        if let Some(studio) = self.board_mut()
-            && studio.page == Page::View
-            && studio.pending.is_none()
-            && let Some(canvas) = studio.canvas.as_mut()
-            && let Some(range) = canvas.sets.get_mut(dataset).and_then(|s| s.range.as_mut())
-        {
-            range.reset();
-            range.mount(cx);
-            canvas.remember_filters();
-            canvas.recompute();
-            studio.schedule_script(cx);
-            studio.feedback = None;
-            cx.notify();
-        }
     }
 }
 

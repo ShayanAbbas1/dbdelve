@@ -286,6 +286,9 @@ impl Canvas {
         self.revision = edits::next_id();
         self.recompute_rows();
         if self.program.active {
+            // Old cards stay visible while the script runs. Invalidate their
+            // queued actions as soon as their source rows change.
+            self.generation = Rc::new(());
             self.program.dirty = true;
         } else {
             self.project_cards();

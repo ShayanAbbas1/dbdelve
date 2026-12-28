@@ -1076,7 +1076,7 @@ fn run(connection: &duckdb::Connection, sql: &str, fetch: Fetch) -> Result<Query
         let nulls: Vec<_> = arrays.iter().map(|array| array.logical_nulls()).collect();
         for row in 0..batch.len() {
             returned += 1;
-            if fetch.full(kept, result.bytes, result.columns.len()) {
+            if fetch.full(kept, result.bytes, columns.len()) {
                 // Dropping the statement at the end of this call ends the
                 // read; there is no server to tell.
                 if fetch.reads_only {
@@ -3416,6 +3416,28 @@ mod tests {
             .iter()
             .map(|column| column.map(String::from))
             .collect()
+    }
+
+    #[test]
+    fn a_wide_preview_stops_at_the_sample_even_when_all_cells_are_null() {
+        let result = memory("")
+            .query(
+                "SELECT NULL, NULL FROM range(3)",
+                Fetch {
+                    preview: Some(crate::db::PreviewBudget {
+                        columns: 1,
+                        sample_rows: 1,
+                        bytes: 1024,
+                    }),
+                    reads_only: true,
+                    skip_edit_target: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(result.columns.len(), 2);
+        assert_eq!(result.rows.len(), 1);
+        assert!(matches!(result.stopped, Some(Stopped::AtLimit)));
     }
 
     #[test]

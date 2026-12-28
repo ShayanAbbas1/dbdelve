@@ -59085,8 +59085,11 @@ fn dashboard_timer_defers_during_range_gestures_and_preserves_undo(cx: &mut Test
         slider.update(cx, |_, cx| cx.emit(SliderEvent::Change(value)));
         cx.executor().advance_clock(Duration::from_secs(10));
         check(cx, 2, 1);
+        let stale_reset = workspace.read_with(cx, |w, _| w.board().unwrap().queued_range_reset());
         slider.update(cx, |_, cx| cx.emit(SliderEvent::Release(value)));
         cx.executor().advance_clock(Duration::from_secs(10));
+        check(cx, 3, 1);
+        workspace.update(cx, stale_reset);
         check(cx, 3, 1);
         click_selector(cx, "board-back");
         check(cx, 3, 3);
