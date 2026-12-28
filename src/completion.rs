@@ -472,19 +472,23 @@ impl SchemaCompletions {
 
     /// The catalog's own listing of a relation a foreign key names. A key
     /// that names no schema finds its relation when only one has that name.
-    fn listed(&self, schema: &str, relation: &str) -> Option<(String, String)> {
+    fn listed<'a>(
+        &'a self,
+        schema: &str,
+        relation: &str,
+        index: Option<&HashMap<String, Vec<CatalogName<'a>>>>,
+    ) -> Option<CatalogName<'a>> {
+        let matches = |name: &CatalogName<'_>| {
+            (schema.is_empty() || name.schema == schema) && name.label == relation
+        };
+        if let Some(index) = index {
+            let mut named = index.get(relation)?.iter().copied().filter(matches);
+            let first = named.next()?;
+            return named.next().is_none().then_some(first);
+        }
         let mut named = self
-            .catalog
-            .schemas
-            .iter()
-            .filter(|listed| schema.is_empty() || listed.name == schema)
-            .flat_map(|listed| {
-                listed
-                    .relations
-                    .iter()
-                    .filter(|named| named.name == relation)
-                    .map(|named| (listed.name.clone(), named.name.clone()))
-            });
+            .relation_names((!schema.is_empty()).then_some(schema))
+            .filter(matches);
         let first = named.next()?;
         named.next().is_none().then_some(first)
     }
@@ -496,7 +500,7 @@ impl SchemaCompletions {
     /// oi` every key between the two would offer the other one again. A key
     /// from a relation to itself is the exception, being the only way to ask
     /// for a self-join.
-    fn joins(&self, head: &str, wanted: &mut Wanted) -> Vec<Join> {
+    fn joins(&self, head: &str, wanted: &mut Wanted) -> Vec<Join<'_>> {
         let code = code(head);
         let ctes = ctes(&code);
         // A CTE hides the table it shares a name with, and has none of its
@@ -510,7 +514,7 @@ impl SchemaCompletions {
                         .any(|cte| cte.eq_ignore_ascii_case(&source.relation))
             })
             .collect::<Vec<_>>();
-        let held = |(schema, relation): &(String, String)| {
+        let held = |schema: &str, relation: &str| {
             sources.iter().any(|source| {
                 source.relation.eq_ignore_ascii_case(relation)
                     && source
@@ -519,7 +523,7 @@ impl SchemaCompletions {
                         .is_none_or(|named| named.eq_ignore_ascii_case(schema))
             })
         };
-        let mut joins: Vec<Join> = Vec::new();
+        let mut joins: Vec<Join<'_>> = Vec::new();
         for source in &sources {
             let keys = self
                 .catalog
@@ -553,11 +557,29 @@ impl SchemaCompletions {
                     }));
                     found
                 });
-                for ((schema, relation), columns) in found.unwrap_or_default() {
-                    let Some(target) = self.listed(&schema, &relation) else {
+                let Some(found) = found else { continue };
+                // A heavily referenced table can have thousands of joins.
+                // Scan the catalog once for their names, keeping every hit
+                // so an ambiguous unqualified reference is still refused.
+                let index = (found.len() > 32).then(|| {
+                    let mut index: HashMap<_, Vec<_>> = found
+                        .iter()
+                        .map(|((_, name), _)| (name.clone(), Vec::new()))
+                        .collect();
+                    for entry in self.relation_names(None) {
+                        if let Some(names) = index.get_mut(entry.label) {
+                            names.push(entry);
+                        }
+                    }
+                    index
+                });
+                for ((schema, relation), columns) in found {
+                    let Some(target) = self.listed(&schema, &relation, index.as_ref()) else {
                         continue;
                     };
-                    if held(&target) && target != key {
+                    if held(target.schema, target.label)
+                        && (target.schema != key.0 || target.label != key.1)
+                    {
                         continue;
                     }
                     let join = Join {
@@ -574,10 +596,7 @@ impl SchemaCompletions {
         joins
     }
 
-    fn relation_names<'a>(
-        &'a self,
-        schema: Option<&'a str>,
-    ) -> impl Iterator<Item = CatalogName<'a>> {
+    fn relation_names<'a>(&'a self, schema: Option<&str>) -> impl Iterator<Item = CatalogName<'a>> {
         self.catalog
             .schemas
             .iter()
@@ -641,9 +660,8 @@ impl SchemaCompletions {
         let mut candidates = Vec::new();
         if around.takes_condition() {
             for join in self.joins(around.head, wanted) {
-                let Some(relation) = self.relation_names(schema).find(|relation| {
-                    relation.label == join.target.1 && relation.schema == join.target.0
-                }) else {
+                let relation = join.target;
+                if schema.is_some_and(|name| !relation.schema.eq_ignore_ascii_case(name)) {
                     continue;
                 };
                 let alias = alias(relation.label);
@@ -1505,6 +1523,7 @@ fn relation_kind(kind: RelationKind) -> CompletionItemKind {
 
 /// Borrow names while matching. The catalog may hold tens of thousands
 /// of relations, but the popup will never use more than MAX_ITEMS of them.
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct CatalogName<'a> {
     label: &'a str,
     schema: &'a str,
@@ -1961,9 +1980,9 @@ enum Next {
 
 /// A relation a foreign key joins to one the statement holds.
 #[derive(PartialEq, Eq)]
-struct Join {
+struct Join<'a> {
     /// Its schema and name, as the catalog spells them.
-    target: (String, String),
+    target: CatalogName<'a>,
     /// The name the statement knows the held relation by.
     onto: String,
     /// Its column and the held relation's, for each column of the key.
@@ -3121,15 +3140,18 @@ mod tests {
         }
     }
 
-    /// A shop whose every relation has been described, foreign keys and all,
-    /// with aliasing on.
-    fn shop() -> SchemaCompletions {
-        let reference = |table: &str, column: &str| Reference {
+    fn reference(table: &str, column: &str) -> Reference {
+        Reference {
             schema: "public".to_string(),
             table: table.to_string(),
             column: column.to_string(),
             referenced_column: "id".to_string(),
-        };
+        }
+    }
+
+    /// A shop whose every relation has been described, foreign keys and all,
+    /// with aliasing on.
+    fn shop() -> SchemaCompletions {
         let described: Vec<(&str, Vec<ForeignKey>, Vec<Reference>)> = vec![
             (
                 "customers",
@@ -3289,6 +3311,33 @@ mod tests {
             first("SELECT * FROM orders o JOIN public.cust|"),
             "customers c ON c.id = o.customer_id"
         );
+    }
+
+    #[test]
+    fn many_join_targets_keep_exact_names_and_skip_ambiguous_references() {
+        let mut completions = shop();
+        let catalog = Arc::make_mut(&mut completions.catalog);
+        let mut other = catalog.schemas[0].clone();
+        other.name = "other".into();
+        other.relations = vec![relation("users")];
+        catalog.schemas.push(other);
+        let mut references = vec![reference("customers", "customer_id"); 40];
+        references.push(Reference {
+            schema: String::new(),
+            ..reference("users", "user_id")
+        });
+        references.push(reference("Users", "user_id"));
+        completions.columns.borrow_mut().insert(
+            ("public".into(), "orders".into()),
+            ColumnState::Loaded(Described {
+                referenced_by: references,
+                ..Default::default()
+            }),
+        );
+        let joins = completions.joins("SELECT * FROM orders o JOIN ", &mut Vec::new());
+        assert_eq!(joins.len(), 1);
+        assert_eq!(joins[0].target.label, "customers");
+        assert_eq!(joins[0].onto, "o");
     }
 
     #[test]
@@ -3459,13 +3508,18 @@ mod tests {
     #[test]
     fn a_key_into_a_schema_the_catalog_does_not_hold_joins_nothing() {
         let completions = shop();
+        let listed = |schema: &str, name: &str| {
+            completions
+                .listed(schema, name, None)
+                .map(|target| (target.schema.to_string(), target.label.to_string()))
+        };
         assert_eq!(
-            completions.listed("public", "users"),
+            listed("public", "users"),
             Some(("public".to_string(), "users".to_string()))
         );
-        assert_eq!(completions.listed("elsewhere", "users"), None);
+        assert_eq!(listed("elsewhere", "users"), None);
         assert_eq!(
-            completions.listed("", "users"),
+            listed("", "users"),
             Some(("public".to_string(), "users".to_string()))
         );
     }
