@@ -1711,7 +1711,7 @@ impl Studio {
         self.pending == Some(revision)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn refresh_pending(&self) -> bool {
         self.pending.is_some()
     }
