@@ -519,7 +519,8 @@ impl Workspace {
         let takes_script = config.target().takes_startup_script();
         let keeps_alive = config.target().keeps_alive();
         let closes_idle = !config.lives_with_its_connection();
-        if read_as_postgres && stored.agent_visible {
+        let hide = read_as_postgres || config.session_only_visibility();
+        if hide && stored.agent_visible {
             self.agent.visibility_choices.insert(id.clone());
         }
         self.profiles.push(Profile {
@@ -583,7 +584,7 @@ impl Workspace {
             // makes once every profile is in writes the hide, where
             // `adopt_saved_visibility` would read the file's grant back; a save
             // from here would write a partial list.
-            agent_visible: stored.agent_visible && !read_as_postgres,
+            agent_visible: stored.agent_visible && !hide,
             confirmed: stored
                 .confirmed
                 .iter()
@@ -2266,6 +2267,7 @@ impl Workspace {
         let Some(index) = self.active else {
             return;
         };
+        self.expire_ssh_visibility(index, cx);
         let rolled_back = self.close_sessions(index);
         let Some(profile) = self.profiles.get(index) else {
             return;
@@ -2882,6 +2884,7 @@ impl Workspace {
     }
 
     pub(crate) fn begin_connect(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.expire_ssh_visibility(index, cx);
         self.next_generation += 1;
         let generation = self.next_generation;
         let Some(profile) = self.profiles.get_mut(index) else {

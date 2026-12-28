@@ -31,6 +31,18 @@ fn disable_edits(result: &mut QueryResult, reason: &'static str) {
 }
 
 impl FileSession {
+    pub(in crate::db) fn file_reader(
+        &self,
+        engine: Engine,
+        path: &str,
+        timeout: u32,
+    ) -> Result<Self, DbError> {
+        Ok(Self {
+            session: self.session.file_reader(engine, path, timeout)?,
+            edit_refusal: Some("This SSH connection is open for reads only."),
+        })
+    }
+
     pub(in crate::db) fn ssh(
         engine: Engine,
         host: &str,

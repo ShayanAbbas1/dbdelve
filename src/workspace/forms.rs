@@ -4006,13 +4006,19 @@ impl Workspace {
         let t = popup_theme(cx);
         let id = self.agent_visibility_prompt.as_deref()?;
         let profile = self.profiles.iter().find(|profile| profile.id == id)?;
-        let facts = visibility_facts(
+        let mut facts = visibility_facts(
             profile.config.engine(),
             profile.config.agent_reads_are_held(),
             self.agent_mode(profile),
             self.agent_visibility_blocks_commits,
             self.agent_privileged_warning(profile).is_some(),
         );
+        if profile.config.session_only_visibility() {
+            facts[0] =
+                "Agents get a separate read-only connection through this SSH session.".into();
+            facts[1] =
+                "Disconnecting, reconnecting or losing this session ends agent access.".into();
+        }
         let cancel_workspace = cx.entity().downgrade();
         let confirm_workspace = cancel_workspace.clone();
 

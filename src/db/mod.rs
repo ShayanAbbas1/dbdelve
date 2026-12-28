@@ -1945,6 +1945,11 @@ impl ConnectionConfig {
         ) || self.engine().holds_read_only()
     }
 
+    /// SSH file grants last only for the connected desktop session.
+    pub fn session_only_visibility(&self) -> bool {
+        matches!(self, Self::SshFile { .. })
+    }
+
     /// Agent writes use a fresh connection. An SSH alias can be repointed
     /// between review and execution without changing the saved profile.
     /// For DuckDB, a write from a second connection to the
@@ -2949,14 +2954,27 @@ impl Connection {
     /// the agent's own client and opens no other session. ClickHouse carries
     /// the hold on each request.
     pub fn open_for_agent(config: ConnectionConfig) -> Result<Self, DbError> {
+        Self::open_for_agent_on(config, None)
+    }
+
+    pub(crate) fn open_for_agent_on(
+        config: ConnectionConfig,
+        desktop: Option<&Self>,
+    ) -> Result<Self, DbError> {
         let connection = match config {
             ConnectionConfig::SshFile {
                 engine,
-                host,
                 path,
                 statement_timeout,
-            } => remote::FileSession::ssh(engine, &host, &path, statement_timeout, true)
-                .map(|session| Self::SshFile(engine, session)),
+                ..
+            } => match desktop {
+                Some(Self::SshFile(active, session)) if *active == engine => session
+                    .file_reader(engine, &path, statement_timeout)
+                    .map(|reader| Self::SshFile(engine, reader)),
+                _ => Err(plain_error(
+                    "Connect the SSH file and grant agent access again.".into(),
+                )),
+            },
             ConnectionConfig::Sqlite {
                 path,
                 statement_timeout,

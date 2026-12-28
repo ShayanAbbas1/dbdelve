@@ -142,7 +142,8 @@ fn live_ssh_files() {
 
 fn agent_sessions_are_isolated(config: ConnectionConfig, writer: &Connection) {
     let engine = config.engine();
-    let reader = Connection::open_for_agent(config).unwrap();
+    assert!(Connection::open_for_agent(config.clone()).is_err());
+    let reader = Connection::open_for_agent_on(config, Some(writer)).unwrap();
     let sibling = reader.apart().unwrap();
     let query = |session: &Connection, sql: &str| {
         session.query(sql, &CancelToken::default(), Fetch::default())

@@ -7,11 +7,17 @@ In **New connection**, choose **SQLite** or **Turso**, then pick a **Location**.
 | SQLite file on a VPS | SQLite | SSH | SSH host and absolute remote file path |
 | Turso file on a VPS | Turso | SSH | SSH host and absolute remote file path |
 
-Choose **Test** to check the connection. New connections start read-only.
-For editing, grant the login write access and change the profile to **Read-write**.
-Use a dedicated login with only the access you need.
+Choose **Test** to check the connection. New profiles start in **Read-only**
+mode. This limits the statements DBDelve sends. The desktop still opens a
+regular database connection, so the worker may need filesystem write access
+even for browsing. Use a dedicated login with only the permissions you need.
+For editing, allow writes on the server and select **Read-write** in DBDelve.
 
-Agents can read SSH files. Agent writes are disabled because a fresh connection
+To share with agents, connect first and grant access to the current SSH session.
+Agent reads use a separate connection through the same worker. SQLite opens
+that connection read-only. Turso uses `PRAGMA query_only` on the connection
+along with DBDelve’s SQL checks. Disconnecting, losing the session or
+reconnecting ends the grant. Agent writes are disabled because a fresh connection
 could follow an SSH alias that changed after approval. Check the destination
 and run any proposed writes in the SQL editor yourself.
 

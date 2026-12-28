@@ -1111,6 +1111,16 @@ impl Profile {
         )
     }
 
+    pub(crate) fn agent_accessible(&self) -> bool {
+        self.agent_visible && self.agent_session_available()
+    }
+
+    pub(crate) fn agent_session_available(&self) -> bool {
+        !self.config.session_only_visibility()
+            || matches!(&self.state, ProfileState::Connected(connection)
+                if matches!(connection.as_ref(), Connection::SshFile(..)) && !connection.is_lost())
+    }
+
     pub(crate) fn connection(&self) -> Option<Connection> {
         match &self.state {
             ProfileState::Connected(connection) => Some((**connection).clone()),
@@ -1253,7 +1263,7 @@ impl Profile {
             driver_properties: server
                 .map(|server| server.properties.stored())
                 .unwrap_or_default(),
-            agent_visible: self.agent_visible,
+            agent_visible: self.agent_visible && !self.config.session_only_visibility(),
             confirmed: self
                 .confirmed
                 .iter()

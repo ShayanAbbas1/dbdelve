@@ -251,6 +251,18 @@ impl Session {
         Self::new(process, u64::MAX).branch("open_turso", (path, timeout, query_only))
     }
 
+    // Use the exact SSH transport the user granted. Never resolve the alias
+    // again, including when replacing a failed agent session.
+    pub(super) fn file_reader(
+        &self,
+        engine: Engine,
+        path: &str,
+        timeout: u32,
+    ) -> Result<Self, DbError> {
+        Self::new(self.0.process.clone(), u64::MAX)
+            .branch("open_file", (engine.as_str(), path, timeout, true))
+    }
+
     pub(super) fn ssh(
         engine: Engine,
         host: &str,

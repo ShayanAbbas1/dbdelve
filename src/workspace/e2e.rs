@@ -16349,12 +16349,22 @@ fn remote_file_profiles_reopen_at_the_same_location(cx: &mut TestAppContext) {
             ] {
                 let profile = w.profile_mut().unwrap();
                 profile.config = config.clone();
+                assert!(
+                    !profile.agent_session_available(),
+                    "a local session cannot back an SSH grant"
+                );
+                profile.agent_visible = true;
                 let mut profiles = store::decode_profiles("", &[]).unwrap();
                 profiles.profiles.push(profile.stored(cx));
                 let encoded = store::encode_profiles(&profiles).unwrap();
                 let data = store::decode_profiles(&encoded, &[]).unwrap();
                 assert_eq!(data.profiles.len(), 1);
                 let stored = &data.profiles[0];
+                assert!(
+                    !stored.agent_visible,
+                    "an SSH grant must never be persisted"
+                );
+                profile.agent_visible = false;
                 assert_eq!(
                     super::profiles::stored_target(stored, &[]),
                     Some(config.clone())

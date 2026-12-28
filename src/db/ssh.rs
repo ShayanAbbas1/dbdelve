@@ -653,7 +653,10 @@ pub(super) fn file_worker(host: &str, share: bool) -> Result<(Command, Option<St
     args.push("dbdelve-file-worker --driver-stdio".into());
     let key = if share {
         Some(resolved(&args)
-            .and_then(|config| file_worker_key(host, config, resolved_hop))
+            .and_then(|config| {
+                pin_file_login(&mut args, &config)?;
+                file_worker_key(host, config, resolved_hop)
+            })
             .ok_or_else(|| plain_error(
                 "Could not resolve the SSH destination and login for this Turso file. Check the SSH configuration.".into(),
             ))?)
@@ -664,6 +667,43 @@ pub(super) fn file_worker(host: &str, share: bool) -> Result<(Command, Option<St
     #[cfg(unix)]
     unmask_signals(&mut command);
     Ok((command, key))
+}
+
+// ssh reads the config again at launch. Keep the alias for Host matching,
+// but bind the login to the destination used for the worker lookup. HostName
+// expands percent tokens a second time, including an IPv6 scope separator.
+fn pin_file_login(args: &mut Vec<String>, config: &str) -> Option<()> {
+    let host = value_of(config, "hostname")?;
+    if host.is_empty()
+        || host.starts_with('-')
+        || !host
+            .chars()
+            .all(|c| c.is_alphanumeric() || ".-_:%+".contains(c))
+    {
+        return None;
+    }
+    let user = value_of(config, "user")?;
+    let port = value_of(config, "port")?
+        .parse::<std::num::NonZeroU16>()
+        .ok()?;
+    let mut fixed = vec![
+        "-o".into(),
+        format!("HostName={}", host.replace('%', "%%")),
+        "-l".into(),
+        user.into(),
+        "-p".into(),
+        port.to_string(),
+        "-oCanonicalizeHostname=no".into(),
+    ];
+    if let Some(jump) = value_of(config, "proxyjump").filter(|s| !s.eq_ignore_ascii_case("none")) {
+        fixed.extend(["-J".into(), jump.into()]);
+    } else if value_of(config, "proxycommand").is_none() {
+        // Never copy a configured proxy command (possibly carrying credentials)
+        // to argv. A direct login can at least be kept direct.
+        fixed.push("-oProxyCommand=none".into());
+    }
+    args.splice(0..0, fixed);
+    Some(())
 }
 
 // An alias (including a jump host's alias) can be repointed while a Turso
@@ -1976,6 +2016,37 @@ mod tests {
             config.push_str(&format!("proxyjump {proxyjump}\n"));
         }
         config
+    }
+
+    #[test]
+    fn turso_launch_pins_the_resolved_login_before_the_alias() {
+        let pinned = |config: String| {
+            let mut args = vec!["--".into(), "reports".into()];
+            pin_file_login(&mut args, &config)?;
+            Some(args)
+        };
+        let config = host("reader@example", "fe80::1%eth0", 2222, None);
+        assert_eq!(
+            pinned(config.clone()).unwrap(),
+            [
+                "-o",
+                "HostName=fe80::1%%eth0",
+                "-l",
+                "reader@example",
+                "-p",
+                "2222",
+                "-oCanonicalizeHostname=no",
+                "-oProxyCommand=none",
+                "--",
+                "reports"
+            ]
+        );
+        let jump = pinned(format!("{config}proxyjump bastion,exit\n")).unwrap();
+        assert_eq!(&jump[7..], ["-J", "bastion,exit", "--", "reports"]);
+        let proxy = pinned(format!("{config}proxycommand helper secret\n")).unwrap();
+        assert_eq!(&proxy[7..], ["--", "reports"]);
+        assert!(pinned(host("reader", "bad host", 22, None)).is_none());
+        assert!(pinned(host("reader", "db.example", 0, None)).is_none());
     }
 
     #[test]

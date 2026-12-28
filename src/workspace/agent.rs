@@ -970,6 +970,13 @@ impl Workspace {
         let Some(profile) = self.profiles.get(index) else {
             return;
         };
+        if !profile.agent_session_available() {
+            self.confirm(
+                "Connect to the SSH file before sharing this session with agents.".into(),
+                cx,
+            );
+            return;
+        }
         self.agent_visibility_blocks_commits = profile.config.commit_wait_on_file();
         self.agent_visibility_prompt = Some(profile.id.clone());
         cx.notify();
@@ -1043,10 +1050,22 @@ impl Workspace {
             return;
         }
         self.agent_visibility_prompt = None;
+        if !profile.agent_session_available() {
+            return;
+        }
         profile.agent_visible = true;
         self.agent.visibility_choices.insert(id.to_string());
         self.remember_profiles(cx);
         cx.notify();
+    }
+
+    pub(super) fn expire_ssh_visibility(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(profile) = self.profiles.get(index)
+            && profile.config.session_only_visibility()
+            && (profile.agent_visible || self.agent_visibility_prompt.as_ref() == Some(&profile.id))
+        {
+            self.withdraw_agent_visibility(&profile.id.clone(), cx);
+        }
     }
 
     /// The hide of [`Self::set_agent_visible`] without its save, for a caller
@@ -1306,7 +1325,7 @@ impl Workspace {
                 let profile = self
                     .profiles
                     .iter()
-                    .find(|profile| profile.id == profile_id && profile.agent_visible);
+                    .find(|profile| profile.id == profile_id && profile.agent_accessible());
                 let held = AuditVerdict::held_by(approval.verdict.clone());
                 let policy_decision = resolve_sql(&self.settings.agent_policy, &approval.verdict);
                 let (status, text, error) = match profile {
@@ -1549,7 +1568,7 @@ impl Workspace {
                 let profile = self
                     .profiles
                     .iter()
-                    .find(|profile| profile.id == profile_id && profile.agent_visible);
+                    .find(|profile| profile.id == profile_id && profile.agent_accessible());
                 let Some(profile) = profile else {
                     self.agent_answered(
                         id,
@@ -1864,9 +1883,12 @@ impl Workspace {
                 _ => None,
             };
             let visible = sole.is_some_and(|stored| {
-                stored.agent_visible
-                    && profiles::stored_target(stored, &self.plugins)
-                        .is_some_and(|target| !profile.config.retargets(&target))
+                (if profile.config.session_only_visibility() {
+                    profile.agent_accessible()
+                } else {
+                    stored.agent_visible
+                }) && profiles::stored_target(stored, &self.plugins)
+                    .is_some_and(|target| !profile.config.retargets(&target))
             });
             if profile.agent_visible && !visible {
                 hidden.push(profile.id.clone());
@@ -2444,7 +2466,9 @@ impl Workspace {
                             let current_ok = self
                                 .profiles
                                 .iter()
-                                .find(|profile| profile.id == resolved.id && profile.agent_visible)
+                                .find(|profile| {
+                                    profile.id == resolved.id && profile.agent_accessible()
+                                })
                                 .is_some_and(|profile| {
                                     profile.config == resolved.config
                                         && agent_gate_on(
@@ -3050,9 +3074,11 @@ impl Workspace {
         for profile in &self.profiles {
             *ids.entry(profile.id.as_str()).or_default() += 1;
         }
-        self.profiles
-            .iter()
-            .filter(move |profile| profile.agent_visible && ids[profile.id.as_str()] == 1)
+        self.profiles.iter().filter(move |profile| {
+            profile.agent_visible
+                && profile.agent_session_available()
+                && ids[profile.id.as_str()] == 1
+        })
     }
 
     /// The profile with this id, when exactly one has it.
