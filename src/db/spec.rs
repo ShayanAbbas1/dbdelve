@@ -685,6 +685,16 @@ impl SqlSpec {
         builtins: &[],
     };
 
+    /// Snowflake only accepts the untagged form. On the other dialects a
+    /// dollar sign can be part of an ordinary name or a parameter instead.
+    pub fn dollar_quotes(&self, tagged: bool) -> bool {
+        match self.parser_dialect {
+            ParserDialect::PostgreSql | ParserDialect::DuckDb | ParserDialect::ClickHouse => true,
+            ParserDialect::Snowflake => !tagged,
+            _ => false,
+        }
+    }
+
     /// The word that opens a transaction around a generated multi-statement
     /// batch, or `None` where one submission is already atomic.
     pub fn transaction_opening(&self) -> Option<&'static str> {

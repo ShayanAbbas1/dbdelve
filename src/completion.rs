@@ -969,7 +969,7 @@ impl SchemaCompletions {
                 relation: relation.clone(),
                 alias: None,
                 doubtful: false,
-                renamed: false,
+                unknown_columns: false,
             };
             (vec![source], String::new())
         }));
@@ -1075,7 +1075,7 @@ impl SchemaCompletions {
                 // has.
                 let unseen = source.schema.is_none()
                     && (self.other.is_some() || self.hides(&source.relation));
-                let keys = match is_cte || elsewhere || unseen || source.renamed {
+                let keys = match is_cte || elsewhere || unseen || source.unknown_columns {
                     true => Vec::new(),
                     false => self.named(source),
                 };
@@ -1257,7 +1257,8 @@ impl SchemaCompletions {
             }
         }
         let mut in_name = false;
-        match enclosing(sql, word.start, self.engine) {
+        // A dollar-quote delimiter is itself made of identifier bytes.
+        match enclosing(sql, offset, self.engine) {
             None => {}
             Some(Enclosing::Name) => in_name = true,
             Some(Enclosing::Silent) => return (Vec::new(), wanted),
@@ -1276,22 +1277,12 @@ impl SchemaCompletions {
             }
         }
 
-        // Only where a literal can stand by itself. The edit ends at the
-        // caret, so what follows it directly would be glued to the value, and
-        // a literal already there would make two side by side, which read as
-        // one or as an error.
-        let rest = &sql[offset..];
-        let room = rest
-            .chars()
-            .next()
-            .is_none_or(|next| next.is_whitespace() || "),;".contains(next))
-            && !rest.trim_start().starts_with(['\'', '"']);
         // Straight behind a list's parenthesis or comma Enter breaks the line,
         // and a menu nobody asked for would take it for its first row.
         let breaks = trigger != CompletionTriggerKind::INVOKED
             && word.is_empty()
             && sql[..offset].ends_with(['(', ',']);
-        let values = match room && !breaks && !in_name {
+        let values = match !breaks && !in_name && room_for_value(&sql[offset..], self.engine) {
             true => self.values(sql, word.clone(), scope, &mut wanted),
             false => Vec::new(),
         };
@@ -2123,8 +2114,7 @@ enum Enclosing {
 /// rewrites data rather than a query.
 ///
 /// Double quotes count only where the engine reads a string in them: elsewhere
-/// they hold a name, where completing is exactly right. Dollar-quoted bodies
-/// are absent because the text inside one is SQL too.
+/// they hold a name, where completing is exactly right.
 fn enclosing(sql: &str, at: usize, engine: Engine) -> Option<Enclosing> {
     let spec = &engine.spec().sql;
     let bytes = sql.as_bytes();
@@ -2133,6 +2123,20 @@ fn enclosing(sql: &str, at: usize, engine: Engine) -> Option<Enclosing> {
 
     while index < at {
         match bytes[index] {
+            b'$' if let Some(tag) = dollar_delimiter(sql, index, engine) => {
+                if let Some(end) = dollar_end(sql, index, tag).filter(|end| *end <= at) {
+                    index = end;
+                } else if ["do", "as"]
+                    .iter()
+                    .any(|word| without_word(&sql[..index], word).is_some())
+                {
+                    // Keep name completion inside a routine. `code` still
+                    // shields the body from the outer statement's enum lookup.
+                    index += tag.len();
+                } else {
+                    return Some(Enclosing::Silent);
+                }
+            }
             b'\'' => match string_end(sql, index, engine) {
                 Some(end) if end <= at => index = end,
                 _ if delimiter(sql, index, engine).is_some() => return Some(Enclosing::Silent),
@@ -2173,6 +2177,29 @@ fn enclosing(sql: &str, at: usize, engine: Engine) -> Option<Enclosing> {
     }
 
     None
+}
+
+/// A tag follows identifier rules, except that it cannot contain a dollar
+/// sign. In particular, neither `$1` nor the end of `price$usd$` opens one.
+fn dollar_delimiter(sql: &str, open: usize, engine: Engine) -> Option<&str> {
+    let ident = |byte: u8| is_ident_byte(byte) || !byte.is_ascii();
+    if open > 0 && ident(sql.as_bytes()[open - 1]) {
+        return None;
+    }
+    let rest = &sql[open + 1..];
+    let end = rest.bytes().position(|b| b == b'$' || !ident(b))?;
+    if rest.as_bytes()[end] != b'$'
+        || rest.as_bytes()[0].is_ascii_digit()
+        || !engine.spec().sql.dollar_quotes(end != 0)
+    {
+        return None;
+    }
+    Some(&sql[open..open + end + 2])
+}
+
+fn dollar_end(sql: &str, open: usize, tag: &str) -> Option<usize> {
+    let start = open + tag.len();
+    sql[start..].find(tag).map(|at| start + at + tag.len())
 }
 
 /// Whether `byte`, with `next` behind it, opens a comment to the line's end.
@@ -2311,6 +2338,73 @@ fn literal_extent(sql: &str, open: usize, offset: usize, escapes: bool) -> (usiz
                 .find(|c: char| !(c.is_alphanumeric() || c == '_'))
                 .unwrap_or(behind.len());
             (word_end, sure && calls && !is_keyword(&behind[..next]))
+        }
+    }
+}
+
+/// An unquoted edit ends at the caret. Only insert before a boundary or a
+/// clause that can follow the value, or `SET status =  DEFAULT` would get two
+/// right-hand sides. A comment can hide the existing value from a space check.
+fn room_for_value(mut rest: &str, engine: Engine) -> bool {
+    if rest.starts_with(|c: char| !c.is_whitespace() && !"),;".contains(c)) {
+        return false;
+    }
+    let mut joining = false;
+    loop {
+        rest = rest.trim_start();
+        let Some(&first) = rest.as_bytes().first() else {
+            return !joining;
+        };
+        if rest.starts_with("/*") {
+            let Some(end) = comment_end(rest, 0, engine) else {
+                return false;
+            };
+            rest = &rest[end..];
+        } else if opens_line_comment(first, rest.as_bytes().get(1), engine) {
+            let Some(end) = rest.find('\n') else {
+                return !joining;
+            };
+            rest = &rest[end..];
+        } else {
+            let end = rest
+                .bytes()
+                .position(|b| b.is_ascii() && !is_ident_byte(b))
+                .unwrap_or(rest.len());
+            let word = &rest[..end];
+            // LEFT and RIGHT can also be functions. Look for the JOIN.
+            if is_join_modifier(word) {
+                joining = true;
+                rest = &rest[end..];
+                continue;
+            }
+            const FOLLOWING: &[&str] = &[
+                "and",
+                "or",
+                "then",
+                "else",
+                "end",
+                "when",
+                "as",
+                "from",
+                "where",
+                "returning",
+                "group",
+                "having",
+                "order",
+                "limit",
+                "offset",
+                "fetch",
+                "for",
+                "union",
+                "intersect",
+                "except",
+                "window",
+                "qualify",
+            ];
+            return word.eq_ignore_ascii_case("join")
+                || !joining
+                    && (rest.starts_with([')', ',', ';'])
+                        || FOLLOWING.iter().any(|next| word.eq_ignore_ascii_case(next)));
         }
     }
 }
@@ -2787,6 +2881,9 @@ fn code(sql: &str, engine: Engine) -> String {
     let (mut index, mut copied) = (0, 0);
     while index < bytes.len() {
         let (end, blank) = match bytes[index] {
+            b'$' if let Some(tag) = dollar_delimiter(sql, index, engine) => {
+                (dollar_end(sql, index, tag).unwrap_or(bytes.len()), "''")
+            }
             quote if quote == b'\'' || (quote == b'"' && double_quoted) => {
                 (string_end(sql, index, engine).unwrap_or(bytes.len()), "''")
             }
@@ -3061,8 +3158,8 @@ struct Source {
     /// Whether the alias may be no alias but the word that opens the next
     /// clause.
     doubtful: bool,
-    /// Whether the alias comes with names of its own for the columns.
-    renamed: bool,
+    /// A table function or a column alias list changes what the name exposes.
+    unknown_columns: bool,
 }
 
 /// Every relation named after a source keyword, in order.
@@ -3106,15 +3203,17 @@ fn sources(statement: &str) -> Vec<Source> {
                 .iter()
                 .any(|word| word.eq_ignore_ascii_case(alias))
         };
-        let renamed = alias.filter(|alias| !doubtful || pivots(alias)).is_some()
-            && !tokens[index].eq_ignore_ascii_case("into")
-            && statement[ranges[at].end..].trim_start().starts_with('(');
+        let followed_by_list = |i: usize| statement[ranges[i].end..].trim_start().starts_with('(');
+        let renamed =
+            alias.filter(|alias| !doubtful || pivots(alias)).is_some() && followed_by_list(at);
+        let unknown_columns =
+            !tokens[index].eq_ignore_ascii_case("into") && (followed_by_list(index + 1) || renamed);
         sources.push(Source {
             database,
             schema,
             relation,
             alias: alias.map(|alias| (*alias).to_string()),
-            renamed,
+            unknown_columns,
             doubtful,
         });
 
@@ -4154,6 +4253,77 @@ mod tests {
     }
 
     #[test]
+    fn no_enum_edit_inside_a_dollar_quoted_text_value() {
+        for sql in [
+            "UPDATE accounts SET note = $$old status = | here$$ WHERE id = 1",
+            "UPDATE accounts SET note = $msg$old status = | here$msg$ WHERE id = 1",
+            "UPDATE accounts SET note = $msg$old status = 'dr|'",
+            "SELECT * FROM accounts WHERE note = $α$it's $$ status = | here$α$",
+            "SELECT * FROM accounts WHERE note = $msg$ $MSG$ status = | $msg$",
+        ] {
+            assert!(values(sql).is_empty(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_dollar_quoted_routine_still_offers_names() {
+        assert!(labels("SELECT $$SELECT * FROM acc|$$").is_empty());
+        for sql in [
+            "DO $$ BEGIN SELECT * FROM acc|; END $$",
+            "CREATE FUNCTION f() RETURNS int AS $body$ SELECT id FROM acc| $body$ LANGUAGE sql",
+        ] {
+            assert!(labels(sql).iter().any(|label| label == "accounts"), "{sql}");
+        }
+    }
+
+    #[test]
+    fn an_apostrophe_in_a_previous_statement_cannot_expose_a_text_value() {
+        let sql = "SELECT $$it's$$; UPDATE accounts SET note = 'old status = | here' WHERE id = 1";
+        assert!(values(sql).is_empty());
+        let wanted = ["'draft'", "'in progress'"];
+        for sql in [
+            "SELECT $$it's$$; SELECT * FROM accounts WHERE status = |",
+            "SELECT * FROM accounts WHERE note = $a$it's $b$ from orders$a$ AND status = |",
+            "SELECT price$usd$ FROM accounts WHERE id = $1 AND status = |",
+        ] {
+            assert_eq!(values(sql), wanted, "{sql}");
+        }
+        let sql = "SELECT $$, status = | FROM accounts";
+        assert_eq!(values_on(Engine::MySql, sql), wanted);
+    }
+
+    #[test]
+    fn no_enum_edit_in_front_of_an_existing_assignment_value() {
+        for rhs in [
+            "DEFAULT",
+            "NULL",
+            "$1",
+            "/* keep */ 'draft'",
+            "-- keep\n DEFAULT",
+            "lower(note)",
+            "LEFT('draft', 5)::ast",
+            "right /* keep */ ('draft', 5)::ast",
+            "(SELECT status FROM orders)",
+        ] {
+            let sql = format!("UPDATE accounts SET status = | {rhs} WHERE id = 1");
+            assert!(values(&sql).is_empty(), "{sql}");
+        }
+        let joined = "SELECT * FROM accounts a JOIN orders o ON a.status = | LEFT OUTER JOIN audit.events e ON true";
+        assert_eq!(values(joined), ["'draft'", "'in progress'"]);
+        assert_eq!(
+            accepted("UPDATE accounts SET status = | /* keep */ WHERE id = 1").as_deref(),
+            Some("UPDATE accounts SET status = 'draft' /* keep */ WHERE id = 1"),
+        );
+    }
+
+    #[test]
+    fn a_table_function_does_not_inherit_the_choices_of_a_table_with_its_name() {
+        // A function accounts() returning SETOF orders has orders.status.
+        let sql = "SELECT * FROM accounts() a WHERE a.status = |";
+        assert!(values(sql).is_empty());
+    }
+
+    #[test]
     fn a_literal_whose_end_is_in_doubt_is_left_alone() {
         // The quote may close this literal or open the next one.
         for sql in [
@@ -4872,6 +5042,8 @@ mod tests {
             assert_eq!(accepted(text).as_deref(), Some(wanted), "{text}");
         }
         assert_eq!(accepted("orders.status = |"), None);
+        assert_eq!(accepted("status = | NULL"), None);
+        assert_eq!(accepted("note = $$old status = | here$$"), None);
     }
 
     #[test]

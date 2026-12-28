@@ -5272,6 +5272,41 @@ fn the_editor_offers_an_enum_columns_values_and_tab_writes_one(cx: &mut TestAppC
 }
 
 #[gpui::test]
+fn enum_completion_leaves_existing_values_and_dollar_quoted_text_alone(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_duckdb_seeded(cx, "", "mode = \"full\"", ENUM_SEED, "");
+        new_query_here(&workspace, cx, None, None);
+        let editor = query_tab(&workspace, cx, |tab, _, _| tab.editor.clone());
+        cx.simulate_input("UPDATE tickets SET status");
+        settle(cx);
+        cx.simulate_input(" = ");
+        settle(cx);
+        assert_eq!(open_menu(&editor, cx)[..2], ["'draft'", "'it''s live'"]);
+
+        cx.simulate_input("DEFAULT");
+        settle(cx);
+        // Move past DEFAULT and its preceding space, then type before both.
+        cx.simulate_keystrokes("escape left left left left left left left left");
+        cx.simulate_input(" ");
+        settle(cx);
+        assert!(open_menu(&editor, cx).is_empty());
+        assert_eq!(
+            buffer(&workspace, cx),
+            "UPDATE tickets SET status =  DEFAULT"
+        );
+
+        cx.simulate_keystrokes("secondary-a");
+        cx.simulate_input("SELECT * FROM tickets WHERE $$old status = ");
+        settle(cx);
+        assert!(open_menu(&editor, cx).is_empty());
+        cx.simulate_input("here$$ IS NOT NULL AND status = ");
+        settle(cx);
+        assert_eq!(open_menu(&editor, cx)[..2], ["'draft'", "'it''s live'"]);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn enter_behind_an_enum_lists_parenthesis_or_comma_breaks_the_line(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_duckdb_seeded(cx, "", "mode = \"full\"", ENUM_SEED, "");
