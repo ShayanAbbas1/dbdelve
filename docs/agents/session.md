@@ -2044,9 +2044,12 @@ the form first, finds no handler there and lets it through
 (`keybindings::INERT_IN` is what tells the conflict check so). **Test** opens
 the connection the way **Connect** would (keychain password, Read-only hold)
 and throws it away, so a profile can be checked before it is saved.
-**Save**, on a new connection, checks and writes everything **Connect** does
-and leaves the profile idle: what was in front stays there, the welcome
-surface included, which lists the new profile to open later.
+**Save**, on a new connection, checks the form and writes the profile as
+**Connect** does and leaves it idle: what was in front stays there, the
+welcome surface included, which lists the new profile to open later. It needs
+no driver, and it is refused while `profiles.toml` cannot be written
+(`Workspace::store_unreadable`), where Connect opens the profile for the
+session alone.
 **Tunnel** picks one way in, `Transport`: None, SSH, AWS SSM
 (`Target::takes_ssm_tunnel`), Proxy (`Target::takes_proxy`), Kubernetes
 (`Target::takes_k8s_tunnel`) or Cloud SQL (`Target::takes_cloud_sql`). One selector
