@@ -701,6 +701,32 @@ impl SqlSpec {
             && (word.eq_ignore_ascii_case("format") || word.eq_ignore_ascii_case("settings"))
     }
 
+    /// Whether QUALIFY can introduce a filter on the result of a window function.
+    pub fn qualify_clause(&self) -> bool {
+        matches!(
+            self.parser_dialect,
+            ParserDialect::DuckDb
+                | ParserDialect::Snowflake
+                | ParserDialect::Databricks
+                | ParserDialect::ClickHouse
+        )
+    }
+
+    /// MySQL and MariaDB read `--1` as two minus signs, even though
+    /// `-- 1` starts a comment.
+    pub fn opens_line_comment(&self, bytes: &[u8]) -> bool {
+        match bytes {
+            [b'-', b'-', rest @ ..] => {
+                !matches!(self.parser_dialect, ParserDialect::MySql)
+                    || rest
+                        .first()
+                        .is_none_or(|c| c.is_ascii_whitespace() || c.is_ascii_control())
+            }
+            [b'#', ..] => self.hash_comments,
+            _ => false,
+        }
+    }
+
     /// The word that opens a transaction around a generated multi-statement
     /// batch, or `None` where one submission is already atomic.
     pub fn transaction_opening(&self) -> Option<&'static str> {

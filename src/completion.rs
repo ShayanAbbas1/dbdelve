@@ -2120,18 +2120,13 @@ fn enclosing(sql: &str, at: usize, engine: Engine) -> Option<Enclosing> {
     let bytes = sql.as_bytes();
     let at = at.min(bytes.len());
     let mut index = 0;
-    // A routine's DO or AS can be separated from its body by comments.
-    let mut last_code = 0;
 
     while index < at {
         match bytes[index] {
             b'$' if let Some(tag) = dollar_delimiter(sql, index, engine) => {
                 if let Some(end) = dollar_end(sql, index, tag).filter(|end| *end <= at) {
                     index = end;
-                } else if ["do", "as"]
-                    .iter()
-                    .any(|word| without_word(&sql[..last_code], word).is_some())
-                {
+                } else if routine_body(&sql[..index], engine) {
                     // Keep name completion inside a routine. `code` still
                     // shields the body from the outer statement's enum lookup.
                     index += tag.len();
@@ -2161,7 +2156,7 @@ fn enclosing(sql: &str, at: usize, engine: Engine) -> Option<Enclosing> {
                 }
                 _ => index += 1,
             },
-            byte if opens_line_comment(byte, bytes.get(index + 1), engine) => {
+            _ if spec.opens_line_comment(&bytes[index..]) => {
                 let end = sql[index..]
                     .find('\n')
                     .map_or(bytes.len(), |offset| index + offset);
@@ -2169,23 +2164,32 @@ fn enclosing(sql: &str, at: usize, engine: Engine) -> Option<Enclosing> {
                     return Some(Enclosing::Silent);
                 }
                 index = end + 1;
-                continue;
             }
             b'/' if bytes.get(index + 1) == Some(&b'*') => match comment_end(sql, index, engine) {
-                Some(end) if end <= at => {
-                    index = end;
-                    continue;
-                }
+                Some(end) if end <= at => index = end,
                 _ => return Some(Enclosing::Silent),
             },
             _ => index += 1,
         }
-        if !bytes[index - 1].is_ascii_whitespace() {
-            last_code = index;
-        }
     }
 
     None
+}
+
+/// Only needed inside a dollar quote. Comments may separate any of
+/// the words, and `code` leaves a single-quoted language name as `''`.
+fn routine_body(before: &str, engine: Engine) -> bool {
+    let prefix = code(before, engine);
+    let prefix = prefix.trim_end();
+    if without_word(prefix, "as").is_some() || without_word(prefix, "do").is_some() {
+        return true;
+    }
+    prefix
+        .strip_suffix("''")
+        .or_else(|| name_before(engine, prefix).map(|(before, _)| before))
+        .and_then(|before| without_word(before, "language"))
+        .and_then(|before| without_word(before, "do"))
+        .is_some()
 }
 
 /// A tag follows identifier rules, except that it cannot contain a dollar
@@ -2209,15 +2213,6 @@ fn dollar_delimiter(sql: &str, open: usize, engine: Engine) -> Option<&str> {
 fn dollar_end(sql: &str, open: usize, tag: &str) -> Option<usize> {
     let start = open + tag.len();
     sql[start..].find(tag).map(|at| start + at + tag.len())
-}
-
-/// Whether `byte`, with `next` behind it, opens a comment to the line's end.
-fn opens_line_comment(byte: u8, next: Option<&u8>, engine: Engine) -> bool {
-    match byte {
-        b'-' => next == Some(&b'-'),
-        b'#' => engine.spec().sql.hash_comments,
-        _ => false,
-    }
 }
 
 /// Past the end of the block comment opened at `open`, or `None` when nothing
@@ -2358,9 +2353,7 @@ fn next_word(mut rest: &str, engine: Engine) -> Option<(&str, &str)> {
         rest = rest.trim_start();
         if rest.starts_with("/*") {
             rest = &rest[comment_end(rest, 0, engine)?..];
-        } else if let Some(&first) = rest.as_bytes().first()
-            && opens_line_comment(first, rest.as_bytes().get(1), engine)
-        {
+        } else if engine.spec().sql.opens_line_comment(rest.as_bytes()) {
             rest = rest.split_once('\n').map_or("", |(_, tail)| tail);
         } else {
             let end = rest
@@ -2388,7 +2381,10 @@ fn after_option_name(rest: &str, engine: Engine) -> Option<(&str, &str)> {
 /// clause that can follow the value, or `SET status =  DEFAULT` would get two
 /// right-hand sides. A comment can hide the existing value from a space check.
 fn room_for_value(mut rest: &str, engine: Engine) -> bool {
-    if rest.starts_with(|c: char| !c.is_whitespace() && !"),;".contains(c)) {
+    if rest.starts_with(|c: char| !c.is_whitespace() && !"),;".contains(c))
+        && !rest.starts_with("/*")
+        && !engine.spec().sql.opens_line_comment(rest.as_bytes())
+    {
         return false;
     }
     let mut joining = false;
@@ -2404,6 +2400,19 @@ fn room_for_value(mut rest: &str, engine: Engine) -> bool {
         }
         if word.is_empty() {
             return tail.is_empty() || tail.starts_with([')', ',', ';']);
+        }
+        if word.eq_ignore_ascii_case("qualify") {
+            // Even a dialect with QUALIFY may allow a column called qualify.
+            return engine.spec().sql.qualify_clause()
+                && next_word(tail, engine).is_some_and(|(first, rest)| {
+                    if first.is_empty() {
+                        return rest.starts_with(['(', '`', '"']);
+                    }
+                    !is_keyword(first) && !opens_clause(first)
+                        || ["case", "true", "false"]
+                            .iter()
+                            .any(|word| first.eq_ignore_ascii_case(word))
+                });
         }
         // Both can be columns (`status = format AND settings = 1`),
         // and format(...) is a call. Require the shape of a clause.
@@ -2443,7 +2452,6 @@ fn room_for_value(mut rest: &str, engine: Engine) -> bool {
             "intersect",
             "except",
             "window",
-            "qualify",
         ];
         return FOLLOWING.iter().any(|next| word.eq_ignore_ascii_case(next));
     }
@@ -2687,7 +2695,17 @@ impl Around<'_> {
 /// A word that may stand between a join's kind and its `JOIN`.
 fn is_join_modifier(token: &str) -> bool {
     [
-        "cross", "natural", "inner", "left", "right", "full", "outer", "semi", "anti",
+        "cross",
+        "natural",
+        "inner",
+        "left",
+        "right",
+        "full",
+        "outer",
+        "semi",
+        "anti",
+        "asof",
+        "positional",
     ]
     .iter()
     .any(|modifier| token.eq_ignore_ascii_case(modifier))
@@ -2916,7 +2934,7 @@ fn scopes(mut head: &str, mut tail: &str) -> Vec<String> {
 /// quote or a parenthesis of the statement's, so a column named with one is not
 /// found by it.
 fn code(sql: &str, engine: Engine) -> String {
-    let double_quoted = engine.spec().sql.double_quoted_strings;
+    let spec = &engine.spec().sql;
     let bytes = sql.as_bytes();
     let mut code = String::with_capacity(sql.len());
     let (mut index, mut copied) = (0, 0);
@@ -2925,7 +2943,7 @@ fn code(sql: &str, engine: Engine) -> String {
             b'$' if let Some(tag) = dollar_delimiter(sql, index, engine) => {
                 (dollar_end(sql, index, tag).unwrap_or(bytes.len()), "''")
             }
-            quote if quote == b'\'' || (quote == b'"' && double_quoted) => {
+            quote if quote == b'\'' || (quote == b'"' && spec.double_quoted_strings) => {
                 (string_end(sql, index, engine).unwrap_or(bytes.len()), "''")
             }
             b'"' | b'`' => {
@@ -2941,7 +2959,7 @@ fn code(sql: &str, engine: Engine) -> String {
                 }
                 continue;
             }
-            byte if opens_line_comment(byte, bytes.get(index + 1), engine) => (
+            _ if spec.opens_line_comment(&bytes[index..]) => (
                 sql[index..]
                     .find('\n')
                     .map_or(bytes.len(), |offset| index + offset),
@@ -4310,10 +4328,17 @@ mod tests {
     fn a_dollar_quoted_routine_still_offers_names() {
         assert!(labels("SELECT $$SELECT * FROM acc|$$").is_empty());
         assert!(labels("SELECT /* DO */ $$SELECT * FROM acc|$$").is_empty());
+        assert!(labels("SELECT language plpgsql $$SELECT * FROM acc|$$").is_empty());
+        assert!(
+            values("DO LANGUAGE plpgsql $$ SELECT * FROM accounts WHERE status = |; $$").is_empty()
+        );
         assert!(values("DO /* task */ $$ SELECT * FROM accounts WHERE status = | $$").is_empty());
         for sql in [
             "DO $$ BEGIN SELECT * FROM acc|; END $$",
             "DO /* task */ $$ BEGIN SELECT * FROM acc|; END $$",
+            "DO LANGUAGE plpgsql $$ BEGIN PERFORM 1 FROM acc|; END $$",
+            "DO /* task */ LANGUAGE -- name\n \"plpgsql\" $body$ SELECT * FROM acc| $body$",
+            "DO LANGUAGE 'plpgsql' /* task */ $$ SELECT * FROM acc| $$",
             "DO -- task\n /* nested /* note */ */ $$ SELECT * FROM acc| $$",
             "CREATE FUNCTION f() RETURNS int AS -- body\n $q$ SELECT id FROM acc| $q$ LANGUAGE sql",
             "CREATE FUNCTION f() RETURNS int AS $body$ SELECT id FROM acc| $body$ LANGUAGE sql",
@@ -4363,20 +4388,79 @@ mod tests {
     }
 
     #[test]
-    fn enum_values_are_offered_before_semi_and_anti_joins() {
-        for join in ["ANTI JOIN", "semi /* keep */ join"] {
-            let sql = format!(
-                "SELECT * FROM accounts a JOIN orders o ON a.status = | {join} audit.events e ON true"
-            );
+    fn enum_values_are_offered_before_joins_but_not_calls() {
+        for join in [
+            "ANTI JOIN audit.events e ON true",
+            "semi /* keep */ join audit.events e ON true",
+            "ASOF LEFT JOIN audit.events e ON a.id >= e.id",
+            "POSITIONAL JOIN audit.events e",
+        ] {
+            let sql = format!("SELECT * FROM accounts a JOIN orders o ON a.status = | {join}");
             assert_eq!(
                 values_on(Engine::DuckDb, &sql),
                 ["'draft'", "'in progress'"],
                 "{sql}"
             );
         }
-        for rhs in ["anti(note)", "semi", "ANTI /* keep */ (note)"] {
+        for rhs in [
+            "anti(note)",
+            "semi",
+            "ANTI /* keep */ (note)",
+            "asof(note)",
+            "positional",
+        ] {
             let sql = format!("SELECT * FROM accounts WHERE status = | {rhs}");
             assert!(values_on(Engine::DuckDb, &sql).is_empty(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_comment_can_separate_an_enum_value_from_the_next_clause() {
+        let sql = "UPDATE accounts SET status =|--1";
+        assert_eq!(values(sql), ["'draft'", "'in progress'"]);
+        for engine in [Engine::MySql, Engine::MariaDb] {
+            assert!(values_on(engine, sql).is_empty());
+            assert_eq!(
+                values_on(engine, "UPDATE accounts SET status =|-- 1"),
+                ["'draft'", "'in progress'"]
+            );
+        }
+        for suffix in ["/* keep */", "-- keep\nAND id = 1", "/* keep */AND id = 1"] {
+            let sql = format!("SELECT * FROM accounts WHERE status =|{suffix}");
+            assert_eq!(accepted(&sql), Some(sql.replace('|', "'draft'")), "{sql}");
+        }
+        for suffix in [
+            "-1",
+            "/2",
+            "/* keep */DEFAULT",
+            "-- keep\n'draft'",
+            "/* open",
+        ] {
+            let sql = format!("UPDATE accounts SET status =|{suffix}");
+            assert!(values(&sql).is_empty(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn qualify_leaves_room_for_a_value_only_where_it_opens_a_clause() {
+        let sql = "SELECT * FROM accounts WHERE status = | QUALIFY row_number() OVER () = 1";
+        for engine in [
+            Engine::DuckDb,
+            Engine::Snowflake,
+            Engine::ClickHouse,
+            Engine::Databricks,
+        ] {
+            assert_eq!(values_on(engine, sql), ["'draft'", "'in progress'"]);
+        }
+        let sql = "SELECT * FROM accounts WHERE status = | QUALIFY /* keep */ (rank() OVER () = 1)";
+        assert_eq!(
+            values_on(Engine::ClickHouse, sql),
+            ["'draft'", "'in progress'"]
+        );
+        for suffix in ["", " = 1", " AND id = 1", " ORDER BY id", " FORMAT JSON"] {
+            let sql = format!("SELECT * FROM accounts WHERE status = | qualify{suffix}");
+            assert!(values(&sql).is_empty(), "{sql}");
+            assert!(values_on(Engine::ClickHouse, &sql).is_empty(), "{sql}");
         }
     }
 
