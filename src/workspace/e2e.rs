@@ -9849,24 +9849,32 @@ fn escape_closes_the_reference_arrows_list(cx: &mut TestAppContext) {
     });
 }
 
-/// The scrollable body can lay out controls below the modal's bottom edge.
+fn scroll_settings(cx: &mut VisualTestContext, delta: gpui::Pixels) {
+    let body = cx.debug_bounds("settings-body").expect("settings list");
+    cx.simulate_event(gpui::ScrollWheelEvent {
+        position: body.center(),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), delta)),
+        modifiers: gpui::Modifiers::default(),
+        touch_phase: gpui::TouchPhase::Moved,
+    });
+    settle(cx);
+}
+
+/// Offscreen rows have no bounds until they enter the viewport.
 fn click_setting(cx: &mut VisualTestContext, selector: &'static str) {
     let body = cx.debug_bounds("settings-body").expect("settings list");
-    let control = cx.debug_bounds(selector).expect("setting");
-    if !body.contains(&control.center()) {
-        cx.simulate_event(gpui::ScrollWheelEvent {
-            position: body.center(),
-            delta: gpui::ScrollDelta::Pixels(gpui::point(
-                gpui::px(0.),
-                body.center().y - control.center().y,
-            )),
-            modifiers: gpui::Modifiers::default(),
-            touch_phase: gpui::TouchPhase::Moved,
-        });
-        settle(cx);
+    for _ in 0..10 {
+        if let Some(control) = cx.debug_bounds(selector) {
+            if !body.contains(&control.center()) {
+                scroll_settings(cx, body.center().y - control.center().y);
+            }
+            assert!(body.contains(&cx.debug_bounds(selector).unwrap().center()));
+            click_selector(cx, selector);
+            return;
+        }
+        scroll_settings(cx, -body.size.height / 2.);
     }
-    assert!(body.contains(&cx.debug_bounds(selector).unwrap().center()));
-    click_selector(cx, selector);
+    panic!("setting {selector} never came into view");
 }
 
 #[gpui::test]
@@ -10118,6 +10126,92 @@ fn linux_ctrl_tilde_cycles_to_the_previous_connection(cx: &mut TestAppContext) {
         cx.simulate_keystrokes("ctrl-`");
         settle(cx);
         assert_eq!(front_profile(&workspace, cx), "a");
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn settings_scrolls_through_shortcuts_and_starts_a_search_at_the_top(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(800.)));
+        cx.simulate_keystrokes("secondary-,");
+        settle(cx);
+        workspace.update_in(cx, |w, window, cx| {
+            w.set_settings_tab(super::SettingsTab::Keyboard, window, cx);
+        });
+        settle(cx);
+        assert!(cx.debug_bounds("keybind-edit-run_query").is_some());
+        assert!(cx.debug_bounds("keybind-edit-users_list_last").is_none());
+
+        let body = cx.debug_bounds("settings-body").unwrap();
+        for _ in 0..4 {
+            scroll_settings(cx, gpui::px(-200.));
+        }
+        assert!(cx.debug_bounds("keybind-edit-run_query").is_none());
+        workspace.update(cx, |w, cx| {
+            w.settings_list.scroll_to_end();
+            cx.notify();
+        });
+        settle(cx);
+        assert!(
+            body.contains(
+                &cx.debug_bounds("keybind-edit-users_list_last")
+                    .unwrap()
+                    .center()
+            )
+        );
+        cx.simulate_input("keyboard");
+        settle(cx);
+        assert!(body.contains(&cx.debug_bounds("keybind-edit-run_query").unwrap().center()));
+        assert!(cx.debug_bounds("keybind-edit-users_list_last").is_none());
+
+        // A wheel tick must start from the search results, even if the last
+        // scroll before the search was far down the list.
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position: body.center(),
+            delta: gpui::ScrollDelta::Lines(gpui::point(0., -1.)),
+            modifiers: gpui::Modifiers::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+        });
+        settle(cx);
+        assert!(body.contains(&cx.debug_bounds("keybind-edit-run_query").unwrap().center()));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn settings_edits_and_resets_the_active_shortcut(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_keystrokes("secondary-,");
+        settle(cx);
+        cx.simulate_input("Open Settings");
+        settle(cx);
+        click_selector(cx, "keybind-edit-open_settings");
+        cx.simulate_keystrokes("secondary-alt-9");
+        settle(cx);
+        assert!(cx.debug_bounds("keybind-reset-open_settings").is_some());
+        cx.simulate_keystrokes("secondary-alt-9");
+        settle(cx);
+        assert!(editor_has_keyboard(&workspace, cx));
+        cx.simulate_keystrokes("secondary-,");
+        settle(cx);
+        assert!(editor_has_keyboard(&workspace, cx));
+        cx.simulate_keystrokes("secondary-alt-9");
+        settle(cx);
+
+        // The input's own editing shortcuts must survive replacing the map.
+        cx.simulate_input("Open Settingsx");
+        cx.simulate_keystrokes("backspace");
+        settle(cx);
+        click_selector(cx, "keybind-reset-open_settings");
+        cx.simulate_keystrokes("secondary-,");
+        settle(cx);
+        assert!(editor_has_keyboard(&workspace, cx));
+        cx.simulate_keystrokes("secondary-alt-9");
+        settle(cx);
+        assert!(editor_has_keyboard(&workspace, cx));
         quit(workspace, cx);
     });
 }

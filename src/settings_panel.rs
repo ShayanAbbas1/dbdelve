@@ -27,7 +27,7 @@ use crate::{
     keybindings::{self, KeybindingSpec},
     map::tiles::MapTiles,
     palette::Mode as PaletteMode,
-    scroller::{SmoothScrollable, smooth},
+    scroller::{SmoothScrollable, smooth_for},
     session::EditMode,
     sidebar::{Density, ListingScope, ViewMode},
     theme::{
@@ -37,7 +37,7 @@ use crate::{
     ui::{
         Control, Tone, button, button_label, chord_hint, highlighted, icon_button, keycap_text,
         keycaps, option_row, picker, raised_card, segmented, segmented_choice,
-        segmented_icon_choice, stacked_option_row, switch, well,
+        segmented_icon_choice, stacked_option_row, switch, well, well_part,
     },
     views::row_limit_menu,
     workspace::{FONT_SIZE_STEP, Settings, font_size_range, opacity_percent},
@@ -91,7 +91,6 @@ impl SettingsTab {
 
     fn notice(self) -> Option<&'static str> {
         match self {
-            Self::Keyboard => Some("Restart DBDelve to apply shortcut changes."),
             Self::AiFeatures => Some(
                 "AI access is off by default. Agents can only see connections you share over MCP.",
             ),
@@ -148,6 +147,7 @@ enum SettingId {
 }
 
 /// A row the search found, and the characters of its title it matched.
+#[derive(Clone)]
 pub(crate) struct SettingMatch {
     row: &'static SettingRow,
     title: Vec<Range<usize>>,
@@ -196,7 +196,7 @@ fn build_rows() -> Vec<SettingRow> {
             SettingsTab::General,
             "Results",
             "Default sorting",
-            "Server reruns the query. Client sorts only the loaded rows. Change this per tab in the status bar.",
+            "New tabs use this setting. Server reruns the query. Client sorts only the loaded rows. Change sorting per tab in the status bar.",
             &["sort", "order", "server", "client"],
         ),
         row(
@@ -204,7 +204,7 @@ fn build_rows() -> Vec<SettingRow> {
             SettingsTab::General,
             "Results",
             "Default edit mode",
-            "Classic previews cell updates on Save. Draft previews all changes on Apply. Row saves immediately when you leave or save a row, without confirmation.",
+            "New table tabs use this mode. Classic previews cell updates on Save. Draft previews all changes on Apply. Row saves immediately when you leave or save a row, without confirmation.",
             &["edit", "row", "draft", "classic", "save"],
         ),
         row(
@@ -695,12 +695,6 @@ fn applies(id: SettingId, settings: &Settings) -> bool {
     }
 }
 
-/// A row on screen, with the characters of its title the search matched.
-struct Shown<'a> {
-    row: &'a SettingRow,
-    matched: &'a [Range<usize>],
-}
-
 pub(crate) fn render_settings_panel(
     workspace: &Workspace,
     window: &gpui::Window,
@@ -713,38 +707,54 @@ pub(crate) fn render_settings_panel(
     // Keep enough room for the longest segmented controls beside their labels.
     let wide = window.viewport_size().width >= px(800.);
     let searching = workspace.settings_matches.is_some();
-    let shown: Vec<Shown> = match &workspace.settings_matches {
+    let shown: Vec<SettingMatch> = match &workspace.settings_matches {
         Some(found) => found
             .iter()
             .filter(|item| applies(item.row.id, &workspace.settings))
-            .map(|item| Shown {
-                row: item.row,
-                matched: &item.title,
-            })
+            .cloned()
             .collect(),
         None => setting_rows()
             .iter()
             .filter(|row| row.tab == workspace.settings_tab && applies(row.id, &workspace.settings))
-            .map(|row| Shown { row, matched: &[] })
+            .map(|row| SettingMatch {
+                row,
+                title: Vec::new(),
+            })
             .collect(),
     };
-
+    let matches = searching.then_some(shown.len());
+    let list = &workspace.settings_list;
+    if list.item_count() != shown.len() {
+        // Toggling a setting can add or remove dependent rows. Only a new
+        // search or category asks to go back to the top.
+        let top = list.logical_scroll_top();
+        list.reset_with_uniform_height(
+            shown.len(),
+            px(layout::chrome(layout::SETTINGS_ROW_COMPACT_HEIGHT)),
+        );
+        list.scroll_to(top);
+    }
+    let inset = if wide {
+        layout::SPACE_LG * 1.5
+    } else {
+        layout::SPACE_LG
+    };
+    let scroll = smooth_for("settings-body", "", list.clone(), list.clone(), cx);
     let body = if shown.is_empty() {
         render_no_match(t).into_any_element()
     } else {
-        let sections: Vec<AnyElement> = shown
-            .chunk_by(|a, b| a.row.tab == b.row.tab)
-            .map(|section| render_section(workspace, section, cx))
-            .collect();
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(layout::SPACE_LG * 2.))
-            .children(sections)
-            .into_any_element()
+        // Controls wrap at narrow widths and shortcut capture changes a row's
+        // height. Let GPUI measure just the visible rows and their neighbours.
+        gpui::list(
+            list.clone(),
+            cx.processor(move |workspace, index, _, cx| {
+                render_item(workspace, &shown, index, inset, cx)
+            }),
+        )
+        .size_full()
+        .into_any_element()
     };
 
-    let matches = searching.then_some(shown.len());
     let navigation = div()
         .flex()
         .flex_col()
@@ -777,11 +787,6 @@ pub(crate) fn render_settings_panel(
         )
         .child(render_tabs(workspace, wide, searching, t, cx));
 
-    let inset = if wide {
-        layout::SPACE_LG * 1.5
-    } else {
-        layout::SPACE_LG
-    };
     let content = div()
         .flex_1()
         .min_h_0()
@@ -797,16 +802,9 @@ pub(crate) fn render_settings_panel(
                 .debug_selector(|| "settings-body".into())
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scroll()
-                .smooth_scroll(&smooth("settings-body", cx))
-                .px(px(inset))
-                // Keep padding inside the scrolled child so scroll_to lands at zero.
-                .child(
-                    div()
-                        .pt(px(layout::SPACE_MD))
-                        .pb(px(layout::SPACE_LG * 2.))
-                        .child(body),
-                ),
+                .overflow_hidden()
+                .smooth_scroll(&scroll)
+                .child(body),
         );
 
     let panel = div()
@@ -1024,75 +1022,86 @@ fn render_no_match(t: Theme) -> impl IntoElement {
         )
 }
 
-/// One category's heading and its groups of rows, every row of one category.
-fn render_section(
+/// Headings and well edges travel with their rows so filtering and scrolling
+/// through the middle of a group don't require building the whole group.
+fn render_item(
     workspace: &Workspace,
-    rows: &[Shown],
+    shown: &[SettingMatch],
+    index: usize,
+    inset: f32,
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
     let t = popup_theme(cx);
-    let tab = rows[0].row.tab;
-    let searching = workspace.settings_matches.is_some();
-    let groups: Vec<AnyElement> = rows
-        .chunk_by(|a, b| a.row.group == b.row.group)
-        .map(|group| render_group(workspace, group, cx))
-        .collect();
-    div()
-        .flex()
+    let item = &shown[index];
+    let row = item.row;
+    let previous = index.checked_sub(1).map(|i| shown[i].row);
+    let section = previous.is_none_or(|prev| prev.tab != row.tab);
+    let first = section || previous.is_none_or(|prev| prev.group != row.group);
+    let last = shown
+        .get(index + 1)
+        .is_none_or(|next| next.row.tab != row.tab || next.row.group != row.group);
+    let content = match row.id {
+        SettingId::AiConnections => render_ai_connections(workspace, t, cx),
+        SettingId::AgentPolicy => render_agent_policy(workspace, t, cx),
+        SettingId::ConnectClaudeCode => render_connect_claude_code(workspace, t, cx),
+        _ => well_part(
+            t,
+            [render_row(workspace, row, &item.title, t, cx)],
+            first,
+            last,
+        )
+        .into_any_element(),
+    };
+    let item = div()
+        .w_full()
+        .px(px(inset))
+        .when(index + 1 == shown.len(), |item| {
+            item.pb(px(layout::SPACE_LG * 2.))
+        });
+    if !first {
+        return item.child(content).into_any_element();
+    }
+    item.flex()
         .flex_col()
         .gap(px(layout::SPACE_MD))
-        .when(searching, |section| {
-            section.child(
+        .pt(px(if section && index > 0 {
+            layout::SPACE_LG * 2.
+        } else {
+            layout::SPACE_MD
+        }))
+        .when(section && workspace.settings_matches.is_some(), |item| {
+            item.child(
                 div()
                     .font_family(fonts(cx).family(FontSlot::Editor).clone())
                     .text_size(px(layout::chrome(layout::TEXT_XS)))
                     .text_color(t.accent)
-                    .child(tab.eyebrow()),
+                    .child(row.tab.eyebrow()),
             )
         })
-        .when_some(tab.notice(), |section, notice| {
-            section.child(
+        .when_some(row.tab.notice().filter(|_| section), |item, notice| {
+            item.child(
                 div()
                     .text_size(px(layout::chrome(layout::TEXT_SM)))
                     .text_color(t.text_muted)
                     .child(notice),
             )
         })
-        .children(groups)
-        .into_any_element()
-}
-
-/// A group's label over a well of its rows.
-fn render_group(workspace: &Workspace, rows: &[Shown], cx: &mut Context<Workspace>) -> AnyElement {
-    let t = popup_theme(cx);
-    let label = rows[0].row.group;
-    let content = if rows.len() == 1 && rows[0].row.id == SettingId::AiConnections {
-        render_ai_connections(workspace, t, cx)
-    } else if rows.len() == 1 && rows[0].row.id == SettingId::AgentPolicy {
-        render_agent_policy(workspace, t, cx)
-    } else if rows.len() == 1 && rows[0].row.id == SettingId::ConnectClaudeCode {
-        render_connect_claude_code(workspace, t, cx)
-    } else {
-        let rows: Vec<AnyElement> = rows
-            .iter()
-            .map(|row| render_row(workspace, row.row, row.matched, cx))
-            .collect();
-        well(t, rows).into_any_element()
-    };
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(layout::SPACE_SM))
-        .when(!label.is_empty(), |group| {
-            group.child(
-                div()
-                    .text_size(px(layout::chrome(layout::TEXT_XS)))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(t.text_muted)
-                    .child(label),
-            )
-        })
-        .child(content)
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(layout::SPACE_SM))
+                .when(!row.group.is_empty(), |group| {
+                    group.child(
+                        div()
+                            .text_size(px(layout::chrome(layout::TEXT_XS)))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.text_muted)
+                            .child(row.group),
+                    )
+                })
+                .child(content),
+        )
         .into_any_element()
 }
 
@@ -1100,9 +1109,9 @@ fn render_row(
     workspace: &Workspace,
     row: &SettingRow,
     matched: &[Range<usize>],
+    t: Theme,
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
-    let t = popup_theme(cx);
     let glass_only = row.id == SettingId::Opacity && !t.is_glass;
     let nothing_to_import =
         row.id == SettingId::ImportFromStable && workspace.stable_connections == 0;
@@ -1931,6 +1940,7 @@ fn render_keybinding(
                 Control::Compact,
                 t,
             )
+            .debug_selector(move || format!("keybind-edit-{id}"))
             .on_click(cx.listener(move |workspace, _: &ClickEvent, window, cx| {
                 workspace.start_rebind(id, window, cx);
             })),
@@ -1943,6 +1953,7 @@ fn render_keybinding(
                 Control::Compact,
                 t,
             )
+            .debug_selector(move || format!("keybind-reset-{id}"))
             .on_click(cx.listener(move |workspace, _: &ClickEvent, _, cx| {
                 workspace.reset_keybinding(id, cx);
             }))

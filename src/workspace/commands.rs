@@ -831,7 +831,7 @@ impl Workspace {
         self.settings_tab = tab;
         self.rebinding = None;
         self.clear_settings_search(window, cx);
-        crate::scroller::scroll_to("settings-body", "", 0, cx);
+        self.settings_list.reset(0);
         cx.notify();
     }
 
@@ -847,7 +847,7 @@ impl Workspace {
             self.settings_search
                 .update(cx, |input, cx| input.set_value("", window, cx));
             self.settings_matches = None;
-            crate::scroller::scroll_to("settings-body", "", 0, cx);
+            self.settings_list.reset(0);
             cx.notify();
         }
         typed
@@ -858,7 +858,7 @@ impl Workspace {
     pub(crate) fn search_settings(&mut self, cx: &mut Context<Self>) {
         self.refilter_settings(cx);
         self.rebinding = None;
-        crate::scroller::scroll_to("settings-body", "", 0, cx);
+        self.settings_list.reset(0);
         cx.notify();
     }
 
@@ -916,26 +916,20 @@ impl Workspace {
         self.settings
             .custom_keybindings
             .insert(id.to_string(), chord.clone());
-        self.refilter_settings(cx);
-        self.remember_profiles(cx);
+        self.keybindings_changed(cx);
         let bindings = &self.settings.custom_keybindings;
         let shorter = chord.match_indices(' ').find_map(|(end, _)| {
             let prefix = &chord[..end];
             keybindings::conflict(prefix, context, id, bindings).map(|owner| (prefix, owner))
         });
         let message = if let Some((prefix, owner)) = shorter {
-            format!(
-                "Bound to {chord}. {owner} uses {prefix} and may block this shortcut after restart."
-            )
+            format!("Bound to {chord}. {owner} uses {prefix} and may block this shortcut.")
         } else if keybindings::is_prefix(&chord, bindings) {
-            format!(
-                "Bound to {chord}. After restart, longer shortcuts starting with {chord} may stop working."
-            )
+            format!("Bound to {chord}. This may block longer shortcuts starting with {chord}.")
         } else {
-            format!("Bound to {chord}. Restart dbdelve for it to take effect.")
+            format!("Bound to {chord}.")
         };
         self.note(message, cx);
-        cx.notify();
     }
 
     /// Drop `id`'s override and fall back to its shipped default(s).
@@ -943,12 +937,16 @@ impl Workspace {
         if self.settings.custom_keybindings.remove(id).is_none() {
             return;
         }
+        self.keybindings_changed(cx);
+        self.note("Reset to default.".into(), cx);
+    }
+
+    fn keybindings_changed(&mut self, cx: &mut Context<Self>) {
+        keybindings::rebind(&self.settings.custom_keybindings, cx);
+        // AppKit reads key equivalents when the menu is installed.
+        cx.set_menus(crate::app_menus(self.menu_imports_rows));
         self.refilter_settings(cx);
         self.remember_profiles(cx);
-        self.note(
-            "Reset to default. Restart dbdelve for it to take effect.".into(),
-            cx,
-        );
         cx.notify();
     }
 

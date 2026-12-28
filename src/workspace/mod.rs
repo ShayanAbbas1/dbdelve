@@ -139,8 +139,7 @@ pub(crate) struct Settings {
     /// Whether the offer to move the saved queries to a folder was turned
     /// down or taken, so it is not made again.
     pub(crate) queries_move_dismissed: bool,
-    /// Keybinding overrides, keyed by action id. Applied to the keymap on
-    /// the next launch -- see `src/keybindings.rs`.
+    /// Keybinding overrides, keyed by action id.
     pub(crate) custom_keybindings: HashMap<String, String>,
     /// Which sidebar is drawn: the tree of the connection in front, or every
     /// connection under its project.
@@ -400,6 +399,7 @@ pub(crate) struct Workspace {
     /// Which category the settings panel is showing. Not persisted -- see
     /// [`SettingsTab`].
     pub(crate) settings_tab: SettingsTab,
+    pub(crate) settings_list: gpui::ListState,
     pub(crate) settings_search: Entity<InputState>,
     /// What the settings search finds, worked out as it is typed into rather
     /// than every frame. `None` while it is empty.
@@ -761,6 +761,11 @@ impl Workspace {
             pending_project_deletion: None,
             settings_open: false,
             settings_tab: SettingsTab::default(),
+            settings_list: gpui::ListState::new(
+                0,
+                gpui::ListAlignment::Top,
+                px(layout::SETTINGS_ROW_COMPACT_HEIGHT * 6.),
+            ),
             settings_search,
             settings_matches: None,
             settings_focus: cx.focus_handle(),
