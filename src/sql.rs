@@ -2677,11 +2677,7 @@ const STATEMENT_KINDS: [&str; 3] = ["statement", "block", "transaction"];
 
 fn collect_statements(tree: &Tree, sql: &str) -> Vec<Range<usize>> {
     let root = tree.root_node();
-    if root.is_error()
-        && root
-            .children(&mut root.walk())
-            .any(|child| child.kind() == "keyword_with")
-    {
+    if root.is_error() && contains_with(root) {
         // ERROR in place of a program: children can be arbitrary fragments
         // of a VALUES CTE and even omit the tail of a following DELETE.
         // Account for every source byte, including gaps between children.
@@ -2768,6 +2764,11 @@ fn collect_statements(tree: &Tree, sql: &str) -> Vec<Range<usize>> {
     statements
 }
 
+fn contains_with(node: Node<'_>) -> bool {
+    node.children(&mut node.walk())
+        .any(|child| child.kind() == "keyword_with")
+}
+
 /// Text the grammar could not read, cut at the `;`s that separate statements
 /// in it, and whether the last piece was closed by one.
 ///
@@ -2783,6 +2784,8 @@ fn collect_statements(tree: &Tree, sql: &str) -> Vec<Range<usize>> {
 /// bigger scanner, and it can wait for someone who hits it.
 fn unread_pieces(sql: &str, node: Node<'_>) -> (Vec<Range<usize>>, bool) {
     let whole = node.parent().is_none();
+    // A final separator can move the same broken CTE one level down.
+    let cte = whole || contains_with(node);
     let range = if whole {
         0..sql.len()
     } else {
@@ -2800,7 +2803,12 @@ fn unread_pieces(sql: &str, node: Node<'_>) -> (Vec<Range<usize>>, bool) {
     let mut cursor = node.walk();
     let mut parsed = node
         .children(&mut cursor)
-        .filter(|n| STATEMENT_KINDS.contains(&n.kind()) && !n.has_error())
+        // A dialect-specific command inside a transaction can have a
+        // parse error while the surrounding block is still recognized.
+        .filter(|n| {
+            matches!(n.kind(), "transaction" | "block")
+                || (n.kind() == "statement" && !n.has_error())
+        })
         .peekable();
     while index < bytes.len() {
         if whole {
@@ -2815,7 +2823,7 @@ fn unread_pieces(sql: &str, node: Node<'_>) -> (Vec<Range<usize>>, bool) {
         let rest = &text[index..];
         // Comments between statements are gaps, never standalone commands.
         // Preserve comments inside a statement, as well as executable ones.
-        let gap = whole
+        let gap = cte
             && (rest.starts_with("--")
                 || (rest.starts_with("/*")
                     && !rest.starts_with("/*!")
@@ -2874,7 +2882,53 @@ fn unread_pieces(sql: &str, node: Node<'_>) -> (Vec<Range<usize>>, bool) {
         Some(tail) => pieces.push(tail),
         None => closed = !pieces.is_empty() || text.trim_end().ends_with(';'),
     }
+    if cte {
+        keep_following_blocks(sql, &mut pieces);
+    }
     (pieces, closed)
+}
+
+// A malformed parse can swallow a following transaction into the CTE's
+// ERROR node. Ask the grammar once about the suffix by itself. Only join
+// existing ranges under a recognized block. Never cut or rewrite a range.
+fn keep_following_blocks(sql: &str, pieces: &mut Vec<Range<usize>>) {
+    let Some(begin) = pieces.iter().skip(1).find(|r| {
+        sql[(*r).clone()]
+            .split_whitespace()
+            .next()
+            .is_some_and(|w| w.eq_ignore_ascii_case("BEGIN"))
+    }) else {
+        return;
+    };
+    let offset = begin.start;
+    let mut parser = Parser::new();
+    let Some(tree) = parser
+        .set_language(&tree_sitter_sequel::LANGUAGE.into())
+        .ok()
+        .and_then(|_| parser.parse(&sql[offset..pieces.last().unwrap().end], None))
+    else {
+        return;
+    };
+    let root = tree.root_node();
+    let mut cursor = root.walk();
+    let mut blocks = root
+        .children(&mut cursor)
+        .filter(|n| matches!(n.kind(), "transaction" | "block"))
+        .map(|n| offset + n.start_byte()..offset + n.end_byte())
+        .peekable();
+    pieces.dedup_by(|later, earlier| {
+        while blocks.peek().is_some_and(|b| b.end <= later.start) {
+            blocks.next();
+        }
+        if blocks
+            .peek()
+            .is_some_and(|b| b.start == earlier.start && later.end <= b.end)
+        {
+            earlier.end = later.end;
+            return true;
+        }
+        false
+    });
 }
 
 fn trim_range(sql: &str, range: Range<usize>) -> Option<Range<usize>> {
@@ -8599,6 +8653,27 @@ mod tests {
         let sql = format!("{cte}; SELECT 2");
         let buffer = Buffer::for_engine(Engine::Sqlite, &sql);
         assert_eq!(queued_texts(&sql, buffer.statements()), [cte, "SELECT 2"]);
+    }
+
+    #[test]
+    fn a_cte_never_exposes_one_statement_from_an_adjacent_transaction() {
+        let cte = "WITH x(y) AS (VALUES (1)) SELECT * FROM x";
+        for transaction in [
+            "BEGIN; SELECT 1; ROLLBACK",
+            "BEGIN IMMEDIATE; DELETE FROM t; ROLLBACK",
+            "BEGIN; SAVEPOINT a; DELETE FROM t; ROLLBACK",
+        ] {
+            assert_eq!(texts(&format!("{transaction}; {cte}")), [transaction, cte]);
+            assert_eq!(texts(&format!("{cte}; {transaction};")), [cte, transaction]);
+        }
+        for gap in ["/* gap */", "/* gap */;", "-- gap\n;"] {
+            let sql = format!("{cte}; {gap} SELECT 2;");
+            assert_eq!(texts(&sql), [cte, "SELECT 2"]);
+            assert_eq!(
+                Buffer::parse(&sql).statement_at(sql.find("gap").unwrap()),
+                Some(0..cte.len())
+            );
+        }
     }
 
     #[test]
