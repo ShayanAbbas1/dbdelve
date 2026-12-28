@@ -9,6 +9,7 @@ const STEPS: usize = 32;
 
 #[derive(Clone, PartialEq)]
 struct Filters {
+    controls: visual::controls::Values,
     selections: Vec<Selection>,
     ranges: Vec<(usize, usize)>,
 }
@@ -90,7 +91,26 @@ impl Canvas {
         let active_keys = selections(&previous.selections);
         let mut history = FilterHistory::default();
         for (index, entry) in previous.history.entries.iter().enumerate() {
+            // A layout edit can remove or repurpose an ID. Preserve other
+            // steps, including options only visible at their own filter.
+            let controls = self
+                .program
+                .controls
+                .iter()
+                .map(|spec| {
+                    let value = entry
+                        .controls
+                        .get(&spec.id)
+                        .filter(|v| {
+                            std::mem::discriminant(*v) == std::mem::discriminant(&spec.value)
+                        })
+                        .cloned()
+                        .unwrap_or_else(|| spec.kind.initial());
+                    (spec.id.clone(), value)
+                })
+                .collect();
             let next = Filters {
+                controls,
                 selections: selections(&entry.selections),
                 ranges: mapping.iter().map(|remap| remap(Some(entry))).collect(),
             };
@@ -104,6 +124,7 @@ impl Canvas {
             }
         }
         self.history = history;
+        self.settle_control_history();
         self.selections = active_keys;
         for (range, bounds) in self
             .sets
@@ -116,8 +137,19 @@ impl Canvas {
         self.recompute_rows();
     }
 
+    // The current entry needs the value actually returned to Luau, which
+    // can fall back when choices change. A drag commits only on release.
+    pub(super) fn settle_control_history(&mut self) {
+        if !self.program.dragging
+            && let Some(current) = self.history.entries.get_mut(self.history.current)
+        {
+            current.controls = self.program.values();
+        }
+    }
+
     pub(super) fn remember_filters(&mut self) {
         let next = Filters {
+            controls: self.program.values(),
             selections: self.selections.clone(),
             ranges: self
                 .sets
@@ -159,6 +191,15 @@ impl Canvas {
         }
         let entry = &history.entries[history.current];
         self.selections.clone_from(&entry.selections);
+        self.program.resetting = false;
+        self.program.dragging = false;
+        for spec in &mut self.program.controls {
+            spec.value = entry
+                .controls
+                .get(&spec.id)
+                .cloned()
+                .unwrap_or_else(|| spec.kind.initial());
+        }
         for (range, &(first, last)) in self
             .sets
             .iter_mut()

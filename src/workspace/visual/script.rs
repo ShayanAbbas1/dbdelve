@@ -1,10 +1,10 @@
-//! One short-lived Luau VM per projection. The only input to a script is
+//! One short-lived Luau VM per projection. Inputs are control values and
 //! the visible part of the already bounded board snapshots. No connection,
 //! editor, application state or library is reachable from its environment.
 
 mod helpers;
 
-use super::{MAX_CARDS, MAX_DATASETS, MAX_SOURCE, MAX_TITLE};
+use super::{MAX_CARDS, MAX_DATASETS, MAX_SOURCE, MAX_TITLE, controls};
 use crate::{db, workspace::board_data};
 use mlua::{
     Error, Lua, Result as LuaResult, StdLib, Table, Value, VmState,
@@ -25,6 +25,7 @@ pub(in crate::workspace) struct Input {
 
 pub(in crate::workspace) struct Output {
     pub layout: Json,
+    pub controls: Vec<controls::Spec>,
     pub invalid_number: bool,
     pub computed: Vec<Arc<db::QueryResult>>,
     // Preserve all indexes, including a placeholder for each failed card.
@@ -366,11 +367,19 @@ fn environment<'a>(
         .load(HELPERS)
         .set_environment(globals)
         .call::<Table>(())?;
-    env.set_readonly(true);
     Ok(env)
 }
 
-pub(in crate::workspace) fn run(source: &str, inputs: &[Input]) -> Result<Output, String> {
+#[cfg(test)]
+pub(super) fn run(source: &str, inputs: &[Input]) -> Result<Output, String> {
+    run_with_values(source, inputs, controls::Values::new())
+}
+
+pub(super) fn run_with_values(
+    source: &str,
+    inputs: &[Input],
+    values: controls::Values,
+) -> Result<Output, String> {
     if source.len() > MAX_SOURCE || source.trim().is_empty() || source.contains('\0') {
         return Err("Use a nonempty Luau dashboard of at most 64 KiB without NUL bytes.".into());
     }
@@ -382,14 +391,14 @@ pub(in crate::workspace) fn run(source: &str, inputs: &[Input]) -> Result<Output
             .iter()
             .map(|i| (i.rows.len(), i.data.columns.len(), i.data.bytes)),
     )?;
-    execute(source, inputs).map_err(|e| format!("Luau error · {}", message(&e)))
+    execute(source, inputs, values).map_err(|e| format!("Luau error · {}", message(&e)))
 }
 
 fn message(error: &Error) -> String {
     error.to_string().chars().take(240).collect()
 }
 
-fn execute(source: &str, inputs: &[Input]) -> LuaResult<Output> {
+fn execute(source: &str, inputs: &[Input], values: controls::Values) -> LuaResult<Output> {
     let start = Instant::now();
     let lua = Lua::new_with(StdLib::NONE, Default::default())?;
     lua.set_memory_limit(HEAP)?;
@@ -397,6 +406,8 @@ fn execute(source: &str, inputs: &[Input]) -> LuaResult<Output> {
     let mut originals = HashMap::new();
     let invalid = std::rc::Rc::new(Cell::new(false));
     let env = environment(&lua, inputs, start, invalid.clone(), &mut originals)?;
+    let controls = controls::install(&lua, &env, values)?;
+    env.set_readonly(true);
     let remaining = Cell::new(CHECKS);
     lua.set_interrupt(move |_| {
         let left = remaining
@@ -416,13 +427,14 @@ fn execute(source: &str, inputs: &[Input]) -> LuaResult<Output> {
         .call::<Table>(())?;
     lua.remove_interrupt();
     let mut output = extract(board, inputs.len(), &originals, start)?;
+    output.controls = controls.take();
     output.invalid_number = invalid.get();
     Ok(output)
 }
 
 // Read only the known levels. A generic recursive conversion would expand
 // cycles and repeated references before a size or shape check could run.
-fn array_len(list: &Table, min: usize, max: usize) -> LuaResult<usize> {
+pub(super) fn array_len(list: &Table, min: usize, max: usize) -> LuaResult<usize> {
     let len = list.raw_len();
     if !(min..=max).contains(&len) {
         return Err(Error::runtime(format!("Include {min}–{max} entries.")));
@@ -626,6 +638,7 @@ fn extract(
     check_time(start)?;
     layout["cards"] = Json::Array(items);
     Ok(Output {
+        controls: Vec::new(),
         invalid_number: false,
         layout,
         computed: series.data,

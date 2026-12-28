@@ -137,6 +137,7 @@ impl Canvas {
     fn inspection(&self, mut report: Value) -> Value {
         report["layout"] = Value::String(self.board.source.clone());
         report["filters"] = self.filter_report();
+        report["controls"] = json!(self.program.controls);
         let projected = report["cards"].is_array();
         let computed = self.program.computed.iter().filter(|_| projected);
         report["datasets"] = Value::Array(

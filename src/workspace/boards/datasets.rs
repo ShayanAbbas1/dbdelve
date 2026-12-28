@@ -202,6 +202,11 @@ impl Canvas {
 
     pub(super) fn select_keys(&mut self, keys: &[Selection]) {
         if keys.is_empty() {
+            self.program.resetting = !self.program.controls.is_empty();
+            self.program.dragging = false;
+            for spec in &mut self.program.controls {
+                spec.value = spec.kind.initial();
+            }
             self.selections.clear();
             for range in self.sets.iter_mut().filter_map(|s| s.range.as_mut()) {
                 range.reset();

@@ -1,5 +1,6 @@
 -- Each cycle contains one reading per sensor in the SQLite demo.
 -- Keep the same axes across all sensors so their traces are comparable.
+local show_points = toggle_control { id = "points", label = "Show readings", default = true }
 local samples = rows(0)
 local sensors = group_by(samples, "sensor", "fault", "sum").rows
 local by_sensor = {}
@@ -30,7 +31,7 @@ local function trace(readings, left, top, width, height, detail)
             local x = scale(row.cycle, 0, 32, left, left + width)
             local y = scale(temp, 16, 36, top + height, top)
             points[#points + 1] = {x, y}
-            if detail then
+            if detail and show_points then
                 add {
                     kind = "circle", x = x, y = y, r = 1.6,
                     tone = num(row.fault) == 1 and "warning" or "positive",

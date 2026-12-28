@@ -6,6 +6,7 @@ use crate::{
     theme::{Theme, color::contrast_ratio},
 };
 use mlua::chunk::Compiler;
+pub(super) mod controls;
 pub(super) mod drawing;
 pub(super) mod script;
 use crate::db;
@@ -449,8 +450,8 @@ fn parse_bound(source: &str, widths: &[usize], datasets: &[&[Column]]) -> Result
             .map_err(invalid_layout)?
             .0
     } else {
-        // Only tests of the static grammar use this path. Live scripts run
-        // on the board worker after a user opens or applies them.
+        // Only tests of the static grammar use this path. Tool tests and
+        // full projections share the worker evaluation path below.
         #[cfg(test)]
         {
             let inputs = widths
@@ -484,8 +485,9 @@ fn invalid_layout(e: serde_json::Error) -> String {
 }
 
 // A bad local card is replaced in place. Subsequent cards keep their
-// original indexes, and the error is never sent back to the agent.
+// original indexes. Tool tests only report errors from delivered samples.
 pub(super) struct Evaluated {
+    pub controls: Vec<controls::Spec>,
     pub invalid_number: bool,
     pub spec: Board,
     pub computed: Vec<Arc<db::QueryResult>>,
@@ -493,12 +495,21 @@ pub(super) struct Evaluated {
 }
 
 pub(super) fn evaluate(source: &str, inputs: &[script::Input]) -> Result<Evaluated, String> {
+    evaluate_with_values(source, inputs, controls::Values::new())
+}
+
+pub(super) fn evaluate_with_values(
+    source: &str,
+    inputs: &[script::Input],
+    values: controls::Values,
+) -> Result<Evaluated, String> {
     let script::Output {
+        controls,
         mut layout,
         invalid_number,
         computed,
         errors,
-    } = script::run(source, inputs)?;
+    } = script::run_with_values(source, inputs, values)?;
     let datasets = inputs
         .iter()
         .map(|i| i.data.columns.as_slice())
@@ -551,6 +562,7 @@ pub(super) fn evaluate(source: &str, inputs: &[script::Input]) -> Result<Evaluat
         }
     }
     Ok(Evaluated {
+        controls,
         invalid_number,
         spec,
         computed,

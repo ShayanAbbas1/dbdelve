@@ -243,8 +243,9 @@ Choose **New board → Edit**, paste the [sensor dashboard](examples/sensor-dash
 and choose **Apply changes**. Each of the 24 traces uses the same temperature
 scale. Select the bar beside **sensor-03**. The summary changes from 6 faults
 in 720 readings to 1 in 30. The drawing now shows that sensor's readings
-with individual tooltips. The line below recomputes the three-cycle moving
-average. **Previous filters** restores the overview without querying again.
+with individual tooltips. Turn off **Show readings** to hide the point
+markers. The line below recomputes the three-cycle moving average. Use
+**Back** to retrace your selections without querying again.
 
 ### Calculate from filtered data
 
@@ -340,10 +341,48 @@ Rust applies this selection like any other filter. Shape strings have a
 to 12. A board can return up to 2,000 drawing primitives. Each path segment
 costs one, and an axis costs 11 for its line, five ticks and five labels.
 
+### Interactive controls
+
+Declare controls at the top of a Luau script. Each call returns the current
+value. For example, choose a column and optionally smooth its daily totals.
+
+```luau
+local metric = select_control {
+    id = "metric", label = "Metric", options = {"revenue", "orders"}, default = "revenue"
+}
+local window = slider_control {
+    id = "window", label = "Average over", min = 1, max = 30, step = 1, default = 7
+}
+local smooth = toggle_control {id = "smooth", label = "Smooth", default = true}
+local daily = group_by(rows(0), "day", metric, "sum")
+if smooth then daily = moving_average(daily, window) end
+return dashboard {title = "Daily totals", cards = {
+    line {title = metric, data = daily, x = "key", y = "value"}
+}}
+```
+
+Use up to eight controls with unique IDs. IDs, labels and options are
+trimmed, single-line strings of 1–100 characters. A select needs 1–50
+distinct choices and a default among them. A slider needs finite numbers,
+`min < max`, a positive step and a default inside the range. A toggle
+returns a boolean. JSON layouts have no script controls.
+
+Tab to a control and use the arrow keys for a slider, Space for a switch,
+or open a list and choose an option with the keyboard. **Back** and
+**Forward** include control changes. One drag counts as one change.
+**Reset** clears filters and restores defaults. Reopening a saved board
+also starts at the defaults.
+
+Keep the same control IDs, kinds and order across selections. Options can
+follow visible rows. If a value becomes invalid, the same call returns its
+default. Layout edits retain valid values with matching IDs and kinds.
+With Live editing enabled, `inspect_dashboard` reports each control and
+its current value. Agents can inspect selections but cannot set them.
+
 ### Execution and errors
 
 DBDelve runs a fresh sandbox on a worker when you open a board, apply
-a script, refresh data or change filters. Scrolling, animation and theme
+a script, refresh data or change filters or controls. Scrolling, animation and theme
 changes reuse the drawing. Fast filter changes supersede older runs.
 Keep filter and range definitions stable across selections. Scripts
 receive data but have no SQL, file, network, host object or standard
@@ -354,7 +393,7 @@ loop backedges and during extraction. It stops after 250,000 interrupt
 checks or 250 ms at a checkpoint. Rendering runs outside this cooperative
 time budget. Invalid cards show their own errors while
 valid cards remain usable. Syntax errors, execution failures and invalid
-board-level fields show a board error. Edit and apply again to retry.
+board-level fields show a board error. Change a control back or edit and apply again to retry.
 
 ## Ask an agent
 
@@ -556,7 +595,7 @@ Neither runs SQL or Luau again or shares the file with an agent.
 ## Save and refresh
 
 A dot on a dashboard tab marks unsaved work. New dashboards, edits, new
-datasets and refreshed rows need saving. Exploring filters does not change
+datasets and refreshed rows need saving. Exploring filters and controls does not change
 a saved snapshot. Closing a tab, disconnecting, changing the connection
 target or quitting asks about each unsaved dashboard. **Save snapshot**
 stores a local copy with all its rows, without refresh SQL. A name already

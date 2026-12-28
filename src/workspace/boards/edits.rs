@@ -31,20 +31,30 @@ pub(super) fn next_id() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
+pub(in crate::workspace) struct EditInputs {
+    datasets: Vec<Input>,
+    values: visual::controls::Values,
+}
+
 pub(in crate::workspace) fn evaluate_edit(
     source: &str,
-    inputs: &[Input],
+    inputs: &EditInputs,
 ) -> Result<Evaluated, String> {
     if source.trim_start().starts_with('{') {
-        let columns: Vec<_> = inputs.iter().map(|s| s.data.columns.as_slice()).collect();
+        let columns: Vec<_> = inputs
+            .datasets
+            .iter()
+            .map(|s| s.data.columns.as_slice())
+            .collect();
         visual::parse_columns(source, &columns).map(|spec| Evaluated {
+            controls: vec![],
             invalid_number: false,
             spec,
             computed: vec![],
             errors: vec![],
         })
     } else {
-        visual::evaluate(source, inputs)
+        visual::evaluate_with_values(source, &inputs.datasets, inputs.values.clone())
     }
 }
 
@@ -349,7 +359,14 @@ impl Edits {
 }
 
 impl Canvas {
-    fn edit_inputs(&self, board: &Board, restore: Option<&Step>) -> Vec<Input> {
+    fn edit_inputs(&self, board: &Board, restore: Option<&Step>) -> EditInputs {
+        EditInputs {
+            datasets: self.edit_datasets(board, restore),
+            values: self.program.values(),
+        }
+    }
+
+    fn edit_datasets(&self, board: &Board, restore: Option<&Step>) -> Vec<Input> {
         if restore.is_none() && board.extra.len() == self.board.extra.len() {
             return self.inputs();
         }
@@ -368,6 +385,7 @@ impl Canvas {
 
     fn edited(&self, mut board: Board, result: Evaluated, change: Change) -> Result<Self, String> {
         let Evaluated {
+            controls,
             invalid_number,
             spec,
             computed,
@@ -390,6 +408,7 @@ impl Canvas {
                 return Err("Keep the current range column or reset its range first.".into());
             }
         }
+        next.program.controls = controls;
         next.inherit_filters(self);
         next.program.active = !next.board.source.trim_start().starts_with('{');
         next.program.invalid_number = invalid_number;
@@ -451,7 +470,7 @@ impl Studio {
     pub(in crate::workspace) fn live_inputs(
         &self,
         extra: Vec<Dataset>,
-    ) -> Result<(u64, Board, Vec<Input>), String> {
+    ) -> Result<(u64, Board, EditInputs), String> {
         let revision = self.live_revision().ok_or(STALE)?;
         let canvas = self.canvas.as_ref().ok_or(STALE)?;
         let mut board = canvas.board.clone();
@@ -894,6 +913,52 @@ mod tests {
         let inputs = canvas.edit_inputs(&board, Some(step));
         let result = evaluate_edit(&board.source, &inputs).unwrap();
         studio.install_edit(change, board, result).unwrap();
+    }
+
+    #[test]
+    fn edits_keep_compatible_controls_and_refuse_stale_revisions() {
+        use visual::controls::Setting;
+        let mut s = studio();
+        s.edits.scope = Some("scope".into());
+        let source = r#"local n=slider_control{id="n", label="Size", min=1, max=9, step=1, default=2}
+            local b=toggle_control{id="on", label="On", default=true}
+            local v=select_control{id="metric",label="Metric",options={"a","b"},default="a"}
+            return dashboard{title=v..n,cards={data_table{title="Rows"}}}"#;
+        edit(&mut s, source, vec![]).unwrap();
+        let (revision, board, inputs) = s.live_inputs(vec![]).unwrap();
+        let stale = evaluate_edit(source, &inputs).unwrap();
+        let canvas = s.canvas.as_mut().unwrap();
+        canvas.program.controls[0].value = Setting::Slider(7.);
+        canvas.program.controls[1].value = Setting::Toggle(false);
+        canvas.program.controls[2].value = Setting::Select("b".into());
+        canvas.remember_filters();
+        canvas.recompute();
+        let result =
+            visual::evaluate_with_values(source, &canvas.inputs(), canvas.program.values())
+                .unwrap();
+        canvas.program.dirty = false;
+        canvas.accept(result).unwrap();
+        assert!(s.commit_at_revision(revision, board, stale).is_err());
+        let inspect = s.live_inspect();
+        assert_eq!(inspect["controls"][0]["kind"], "slider");
+        assert_eq!(inspect["controls"][0]["max"], 9.);
+        assert_eq!(inspect["controls"][1]["value"], false);
+        assert_eq!(inspect["controls"][2]["options"][1], "b");
+        let edited = source
+            .replace("Size", "Rows")
+            .replace("id=\"on\"", "id=\"different\"")
+            .replace("max=9", "max=5");
+        edit(&mut s, &edited, vec![]).unwrap();
+        assert_eq!(s.title(), "b2");
+        assert_eq!(s.live_inspect()["controls"][1]["value"], true);
+        let swapped = edited
+            .replace("id=\"metric\"", "id=\"temp\"")
+            .replace("id=\"different\"", "id=\"metric\"");
+        edit(&mut s, &swapped, vec![]).unwrap();
+        assert_eq!(s.title(), "a2");
+        assert_eq!(s.live_inspect()["controls"][1]["value"], true);
+        edit(&mut s, SOURCE, vec![]).unwrap();
+        assert_eq!(s.live_inspect()["controls"], serde_json::json!([]));
     }
 
     #[test]

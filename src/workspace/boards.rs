@@ -13,6 +13,7 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
+mod controls;
 mod datasets;
 mod departure;
 pub(super) use departure::{Exit, Leave};
@@ -1315,6 +1316,11 @@ impl Canvas {
     fn has_filters(&self) -> bool {
         !self.selections.is_empty()
             || self
+                .program
+                .controls
+                .iter()
+                .any(|c| c.value != c.kind.initial())
+            || self
                 .sets
                 .iter()
                 .any(|s| s.range.as_ref().is_some_and(OrderedRange::active))
@@ -1451,7 +1457,9 @@ impl Canvas {
                     row.child(range.render(self.filter_label(dataset, range.column), busy, t, cx));
             }
         }
-        row = row.child(div().flex_1());
+        row = row
+            .children(self.control_elements(busy, t, cx))
+            .child(div().flex_1());
         for (i, set) in self.sets.iter().enumerate() {
             let counts = coverage(&set.data, set.rows.len());
             let text = if self.sets.len() == 1 {
@@ -1478,7 +1486,7 @@ impl Canvas {
     ) -> AnyElement {
         // Refresh preserves the bindings for Luau before the new projections
         // are available. Old computed cards must not read the new rows.
-        if self.views.is_empty() {
+        if self.views.is_empty() || (self.program.running() && !self.program.controls.is_empty()) {
             return div().into_any_element();
         }
         // Small boards usually fit in one viewport.
@@ -1815,6 +1823,7 @@ impl Studio {
         // Luau so its first run sees only the selected rows.
         let mut next = Canvas::from_spec(board, canvas.spec.clone());
         next.program.active = canvas.program.active;
+        next.program.controls.clone_from(&canvas.program.controls);
         next.inherit_filters(canvas);
         next.recompute();
         *canvas = next;
@@ -2088,8 +2097,18 @@ impl Studio {
             };
             let mut navigation = strip().gap(px(2.)).flex_none();
             for (id, path, label, forward) in [
-                ("board-back", icon::CHEVRON_LEFT, "Previous filters", false),
-                ("board-forward", icon::CHEVRON_RIGHT, "Next filters", true),
+                (
+                    "board-back",
+                    icon::CHEVRON_LEFT,
+                    "Previous filters and controls",
+                    false,
+                ),
+                (
+                    "board-forward",
+                    icon::CHEVRON_RIGHT,
+                    "Next filters and controls",
+                    true,
+                ),
             ] {
                 navigation = navigation.child(
                     filter_button(id, path, label, canvas.can_navigate(forward))
@@ -2100,7 +2119,7 @@ impl Studio {
                 filter_button(
                     "board-clear",
                     icon::CLEAR_FILTERS,
-                    "Clear all filters",
+                    "Clear filters and reset controls to defaults",
                     canvas.has_filters(),
                 )
                 .on_click(cx.listener(|w, _, _, cx| w.board_select(None, cx))),

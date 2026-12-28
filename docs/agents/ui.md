@@ -578,8 +578,13 @@ matching column and value in the retained snapshots, then coalesce
 adjacent identical history entries.
 
 Luau boards run on a worker after opening, applying, refreshing and
-filtering. Each job belongs to one canvas. Discard results made stale by
-a new selection. The VM reads visible rows only. Its output uses separate
+changing filters or controls. Each canvas has one job. Mark it dirty to
+supersede stale work. Give the VM visible rows and typed values separately.
+Keep widget identities and focus across runs, even after a script fails.
+Validate control IDs, kinds and order on reruns and reconcile selections
+against new options in the declaring call. Include values in filter history,
+commit slider drags on release, bump the revision on change and leave
+selections out of saved boards. Mirrored panes remain read-only. Its output uses separate
 computed projections and validated drawing instructions. Save the script
 and raw snapshots, leaving all computed rows and drawings transient.
 New files use the version 2 library. Check both revisions when writing so

@@ -57465,6 +57465,15 @@ fn sensor_dashboard_example_filters_a_drawing_and_recalculates_on_reopen(cx: &mu
         settle(cx);
         check(cx, 30, "sensor-03 · 1 of 30 unhealthy");
 
+        let points = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |w, _| w.board().unwrap().control_value(0))
+        };
+        use super::visual::controls::Setting;
+        assert_eq!(points(cx), Setting::Toggle(true));
+        click_selector(cx, "board-control-0");
+        wait_for_board_script(&workspace, cx);
+        assert_eq!(points(cx), Setting::Toggle(false));
+
         // Save while filtered. Only the original snapshots and the script
         // persist. On reopen the series is recomputed from all sensors.
         click_selector(cx, "board-save");
@@ -57498,6 +57507,7 @@ fn sensor_dashboard_example_filters_a_drawing_and_recalculates_on_reopen(cx: &mu
         click_selector(cx, "open-boards");
         click_selector(cx, "board-load-0");
         check(cx, 720, ALL);
+        assert_eq!(points(cx), Setting::Toggle(true));
         quit(workspace, cx);
     });
 }
@@ -58858,6 +58868,84 @@ fn board_filter_toggles_multiple_values_and_keeps_them_on_refresh(cx: &mut TestA
         assert_eq!(rows(cx), 2);
         click_selector(cx, "board-filter-all");
         assert_eq!(rows(cx), 3);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn dashboard_controls_keep_keyboard_focus_and_coalesce_a_drag_without_sql(cx: &mut TestAppContext) {
+    use gpui_component::slider::{SliderEvent, SliderValue};
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        resize_to(&workspace, cx, 1120., false);
+        run_in_front(&workspace, cx, "SELECT 1 AS n");
+        let history = history_sql(&workspace, cx);
+        let source = r#"local n=slider_control{id="n",label="Window",min=0,max=100,step=1,default=7}
+            local m=select_control{id="m",label="Metric",options={"A","B"},default="A"}
+            local b=toggle_control{id="b",label="Smooth",default=true}
+            if n==9 then local missing=nil return missing.value end
+            return dashboard{title=m .. n .. (b and " on" or " off"),cards={data_table{title="Data"}}}"#;
+        workspace.update_in(cx, |w, window, cx| w.open_board(source.into(), window, cx));
+        let check = |cx: &mut VisualTestContext, expected: &str| {
+            wait_for_board_script(&workspace, cx);
+            workspace.read_with(cx, |w, _| assert_eq!(w.board().unwrap().title(), expected));
+        };
+        check(cx, "A7 on");
+        let current = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |w, _| w.board().unwrap().control_slider())
+        };
+        let (focus, _, _) = current(cx);
+        let focused = |cx: &mut VisualTestContext| cx.update(|window, _| focus.is_focused(window));
+        for _ in 0..100 {
+            if focused(cx) {
+                break;
+            }
+            cx.update(|window, cx| window.focus_next(cx));
+            settle(cx);
+        }
+        assert!(focused(cx), "slider is in the tab order");
+        press(cx, "right");
+        check(cx, "A8 on");
+        assert!(focused(cx));
+        press(cx, "right");
+        assert!(workspace.read_with(cx, |w, _| !w.board().unwrap().script_ready()));
+        assert!(focused(cx));
+        press(cx, "left");
+        check(cx, "A8 on");
+        assert!(focused(cx));
+
+        let (_, slider, before) = current(cx);
+        slider.update(cx, |_, cx| {
+            for i in 10..=87 {
+                cx.emit(SliderEvent::Change(SliderValue::Single(i as f32 / 100.)));
+            }
+            cx.emit(SliderEvent::Release(SliderValue::Single(0.87)));
+        });
+        check(cx, "A87 on");
+        assert!(current(cx).2 - before <= 2);
+        assert!(focused(cx));
+        click_selector(cx, "board-back");
+        check(cx, "A8 on");
+        click_selector(cx, "board-forward");
+        check(cx, "A87 on");
+
+        // A select returns focus to its trigger. The next tab stop is the switch.
+        cx.update(|window, cx| {
+            focus.focus(window, cx);
+            window.focus_next(cx);
+        });
+        settle(cx);
+        press(cx, "enter");
+        press(cx, "down");
+        press(cx, "enter");
+        check(cx, "B87 on");
+        cx.update(|window, cx| window.focus_next(cx));
+        settle(cx);
+        press(cx, "space");
+        check(cx, "B87 off");
+        click_selector(cx, "board-clear");
+        check(cx, "A7 on");
+        assert_eq!(history_sql(&workspace, cx), history);
         quit(workspace, cx);
     });
 }

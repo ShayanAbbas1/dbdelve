@@ -255,6 +255,9 @@ impl Studio {
 
     pub(super) fn mount_range(&mut self, cx: &mut Context<Workspace>) {
         self.schedule_script(cx);
+        if let Some(canvas) = &mut self.canvas {
+            canvas.mount_controls(cx);
+        }
         for range in self
             .canvas
             .iter_mut()

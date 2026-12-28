@@ -6,6 +6,12 @@ use visual::{Evaluated, script::Input};
 
 #[derive(Default)]
 pub(super) struct Program {
+    pub(super) controls: Vec<visual::controls::Spec>,
+    pub(super) widgets: Vec<controls::Widget>,
+    pub(super) dragging: bool,
+    pub(super) resetting: bool,
+    #[cfg(test)]
+    pub(super) runs: usize,
     pub(super) invalid_number: bool,
     pub(super) active: bool,
     pub(super) dirty: bool,
@@ -16,6 +22,20 @@ pub(super) struct Program {
 }
 
 impl Program {
+    pub(super) fn values(&self) -> visual::controls::Values {
+        self.controls
+            .iter()
+            .map(|c| (c.id.clone(), c.value.clone()))
+            .collect()
+    }
+
+    fn same_controls(&self, next: &[visual::controls::Spec]) -> bool {
+        self.controls.len() == next.len()
+            && self.controls.iter().zip(next).all(|(a, b)| {
+                a.id == b.id && std::mem::discriminant(&a.kind) == std::mem::discriminant(&b.kind)
+            })
+    }
+
     pub(super) fn ready(&self) -> bool {
         !self.running() && self.failure.is_none()
     }
@@ -65,8 +85,9 @@ impl Canvas {
         }
     }
 
-    fn accept(&mut self, result: Evaluated) -> Result<(), String> {
+    pub(super) fn accept(&mut self, result: Evaluated) -> Result<(), String> {
         let Evaluated {
+            controls,
             invalid_number,
             spec,
             computed,
@@ -85,8 +106,14 @@ impl Canvas {
             {
                 return Err("Keep the same filter and range columns when filtering.".into());
             }
+            if !self.program.same_controls(&controls) {
+                return Err("Keep the same control IDs, kinds and order across selections.".into());
+            }
             self.spec = spec;
         }
+        self.program.controls = controls;
+        self.program.resetting = false;
+        self.settle_control_history();
         self.program.invalid_number = invalid_number;
         self.project_evaluated(computed, errors);
         Ok(())
@@ -136,9 +163,18 @@ impl Studio {
         canvas.program.dirty = false;
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let inputs = canvas.inputs();
+        #[cfg(test)]
+        {
+            canvas.program.runs += 1;
+        }
+        let values = if canvas.program.resetting {
+            Default::default()
+        } else {
+            canvas.program.values()
+        };
         let source = canvas.board.source.clone();
         let worker = spawn_blocking(cx.background_executor(), move || {
-            visual::evaluate(&source, &inputs)
+            visual::evaluate_with_values(&source, &inputs, values)
         });
         let task = cx.spawn(async move |workspace, cx| {
             let output = worker.await;
@@ -166,6 +202,7 @@ impl Studio {
                 canvas.program.job = None;
                 if !canvas.program.dirty {
                     if let Err(error) = output.and_then(|result| canvas.accept(result)) {
+                        canvas.program.resetting = false;
                         canvas.program.failure = Some(error.clone());
                         canvas.generation = Rc::new(());
                         if canvas.spec.cards.is_empty() {
@@ -208,6 +245,94 @@ mod tests {
                 ],
             )),
             rows: vec![0, 1, 2],
+        }
+    }
+
+    #[test]
+    fn controls_reject_invalid_specs_before_returning_a_value() {
+        for declaration in [
+            r#"toggle_control{id="",label="X",default=true}"#,
+            r#"toggle_control{id="a",label="X\nY",default=true}"#,
+            r#"toggle_control{id="a",label="X",default=0}"#,
+            r#"toggle_control{id="a",label="X",default=true} toggle_control{id="a",label="Y",default=false}"#,
+            r#"select_control{id="a",label="X",options={},default="a"}"#,
+            r#"select_control{id="a",label="X",options={"a","b"},default="c"}"#,
+            r#"select_control{id="a",label="X",options={"a",42},default="a"}"#,
+            r#"local a={} for i=1,51 do a[i]="v"..i end select_control{id="a",label="X",options=a,default="v1"}"#,
+            r#"slider_control{id="a",label="X",min=1,max=1,step=1,default=1}"#,
+            r#"slider_control{id="a",label="X",min=1,max=2,step=0,default=1}"#,
+            r#"slider_control{id="a",label="X",min=1,max=2,step=1,default=3}"#,
+            r#"slider_control{id="a",label="X",min=1,max=1/0,step=1,default=1}"#,
+            r#"slider_control{id="a",label="X",min=1,max=2,step=1,default=0/0}"#,
+            r#"for i=1,9 do toggle_control{id="v"..i,label="X",default=true} end"#,
+        ] {
+            let source = format!(
+                r#"{declaration}
+                return dashboard{{title="Test",cards={{data_table{{title="Rows"}}}}}}"#
+            );
+            assert!(visual::evaluate(&source, &[input()]).is_err(), "{source}");
+        }
+    }
+
+    #[test]
+    fn choices_follow_visible_rows_and_history_restores_the_value_used_in_each_run() {
+        use visual::controls::Setting;
+        let source = r#"local options = {}
+            for _,row in rows(0) do options[#options+1]=row.name end
+            local name=select_control{id="name",label="Name",options=options,default=options[1]}
+            local good=toggle_control{id="good",label="Good",default=true}
+            return dashboard{title=name,filter="name",cards={data_table{title="Rows"}}}"#;
+        let mut canvas = Canvas::prepare(Board {
+            name: String::new(),
+            source: source.into(),
+            data: input().data,
+            extra: vec![],
+            refresh: None,
+        })
+        .unwrap();
+        let apply = |canvas: &mut Canvas, source: &str| {
+            let output =
+                visual::evaluate_with_values(source, &canvas.inputs(), canvas.program.values())
+                    .unwrap();
+            canvas.program.dirty = false;
+            canvas.accept(output)
+        };
+        apply(&mut canvas, source).unwrap();
+        canvas.program.controls[0].value = Setting::Select("C".into());
+        canvas.remember_filters();
+        canvas.select(Some(Selection {
+            dataset: 0,
+            column: 0,
+            row: 1,
+        }));
+        apply(&mut canvas, source).unwrap();
+        assert_eq!(canvas.spec.title, "B");
+        assert_eq!(
+            canvas.program.controls[0].value,
+            Setting::Select("B".into())
+        );
+        assert!(canvas.navigate(false));
+        apply(&mut canvas, source).unwrap();
+        assert_eq!(canvas.spec.title, "C");
+        assert!(canvas.navigate(true));
+        apply(&mut canvas, source).unwrap();
+        assert_eq!(canvas.spec.title, "B");
+        for changed in [
+            source.replace("id=\"good\"", "id=\"later\""),
+            source.replace(
+                "toggle_control{id=\"good\",label=\"Good\",default=true}",
+                "slider_control{id=\"good\",label=\"Good\",min=0,max=1,step=1,default=1}",
+            ),
+            source
+                .replace("id=\"good\"", "id=\"tmp\"")
+                .replace("id=\"name\"", "id=\"good\"")
+                .replace("id=\"tmp\"", "id=\"name\""),
+        ] {
+            assert!(
+                apply(&mut canvas, &changed)
+                    .unwrap_err()
+                    .contains("same control")
+            );
         }
     }
 
