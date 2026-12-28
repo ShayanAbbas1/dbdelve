@@ -536,6 +536,7 @@ impl Studio {
         self.edits.changes = Some(Changes::between(current, &next));
         self.edits.share_changes = self.live_editing();
         self.edits.remember(change, current, &next.board);
+        self.schedule = None;
         self.canvas = Some(next);
         self.feedback = None;
         self.editor = None;
@@ -729,6 +730,7 @@ impl Studio {
                                 .as_ref()
                                 .is_some_and(|c| c.revision == revision)
                         {
+                            studio.schedule = None;
                             studio.invalidate_review();
                             if let Some(canvas) = &studio.canvas {
                                 studio.edits.review = Some((scope, canvas.revision));

@@ -562,6 +562,12 @@ and live editing grants, even when the user switches back. Keep every
 SQL statement reachable by scrolling the review while leaving the action
 buttons in view.
 
+A repeat interval requires a new SQL review. Keep the one-shot timer,
+confirmed scope and exact approved sources on the open studio. Re-arm on
+success, skip hidden tabs, and send each round through the same refresh
+path. Dropping the schedule cancels the wait. An in-flight round can finish
+but cannot restart it. No schedule is persisted or granted to an agent.
+
 A dashboard stays out of the profile’s restored catalog objects. Only Save
 writes snapshots. Load the library when entering Save or Saved boards so a
 confirmation can account for changes made from other tabs, then compare

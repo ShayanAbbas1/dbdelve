@@ -26,6 +26,7 @@ mod inspect;
 mod motion;
 mod programs;
 mod range;
+mod refresh;
 mod series;
 mod table;
 use datasets::Projection;
@@ -519,7 +520,7 @@ enum Page {
     Library,
     Edit,
     Save,
-    Refresh,
+    Refresh(Option<refresh::Interval>),
     Remove(usize),
 }
 
@@ -539,6 +540,7 @@ pub(crate) struct Studio {
     page_id: Rc<()>,
     feedback: Option<Result<String, String>>,
     pending: Option<u64>,
+    schedule: Option<refresh::Schedule>,
     queries: Vec<Entity<TextareaState>>,
 }
 
@@ -608,6 +610,7 @@ impl Studio {
             editor: None,
             feedback: None,
             pending: None,
+            schedule: None,
             queries: vec![],
         }
     }
@@ -656,6 +659,7 @@ impl Studio {
         self.library = None;
         self.queries.clear();
         if !linked {
+            self.schedule = None;
             self.edits.forget_sql();
         }
         canvas.board = board;
@@ -936,6 +940,7 @@ impl Workspace {
         };
         studio.pending = None;
         studio.feedback = Some(data.and_then(|rows| studio.replace_rows(rows)));
+        studio.after_refresh(cx);
         studio.mount_range(cx);
         cx.notify();
     }
@@ -1007,7 +1012,7 @@ impl Workspace {
                     .as_ref()
                     .is_some_and(|c| c.board.refresh.is_some())
         }) {
-            self.board_action(Action::Page(Page::Refresh), window, cx);
+            self.board_action(Action::Page(Page::Refresh(None)), window, cx);
         }
     }
 
@@ -1032,6 +1037,9 @@ impl Workspace {
                 Action::Page(page) => {
                     if let Some(library) = library {
                         studio.library = Some(library?);
+                    }
+                    if matches!(page, Page::Refresh(_) | Page::Edit) {
+                        studio.schedule = None;
                     }
                     if page == Page::Edit
                         && let Some(canvas) = studio.canvas.as_ref()
@@ -1060,7 +1068,7 @@ impl Workspace {
                         })
                         .detach();
                         studio.editor = Some(input);
-                    } else if matches!(page, Page::Save | Page::Refresh) {
+                    } else if matches!(page, Page::Save | Page::Refresh(_)) {
                         studio.queries = studio
                             .canvas
                             .as_ref()
@@ -1131,7 +1139,7 @@ impl Workspace {
         let refocus = result.is_ok()
             && matches!(
                 action,
-                Action::Save(_) | Action::Page(Page::Save | Page::Refresh | Page::Remove(_))
+                Action::Save(_) | Action::Page(Page::Save | Page::Refresh(_) | Page::Remove(_))
             );
         if let Err(error) = result {
             studio.feedback = Some(Err(error));
@@ -1143,27 +1151,6 @@ impl Workspace {
             self.refocus_front();
         }
         cx.notify();
-    }
-    fn start_board_refresh(&mut self, cx: &mut Context<Self>) {
-        let Some(studio) = self
-            .board_mut()
-            .filter(|s| s.page == Page::Refresh && s.pending.is_none())
-        else {
-            return;
-        };
-        let Some(source) = studio.canvas.as_ref().and_then(|c| c.board.sources()) else {
-            return;
-        };
-        static REVISION: AtomicU64 = AtomicU64::new(1);
-        let revision = REVISION.fetch_add(1, Ordering::Relaxed);
-        studio.invalidate_review();
-        studio.pending = Some(revision);
-        studio.editor = None;
-        studio.queries.clear();
-        studio.page = Page::View;
-        self.refocus_front();
-        cx.notify();
-        self.refresh_board(source, revision, cx);
     }
 }
 
@@ -1195,7 +1182,7 @@ impl Studio {
     fn action(
         &self,
         id: &'static str,
-        label: &'static str,
+        label: impl Into<SharedString>,
         tone: Tone,
         run: impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static,
         t: Theme,
@@ -2060,7 +2047,7 @@ impl Studio {
             Page::Library => "Saved boards",
             Page::Remove(_) => "Remove board",
             Page::Edit => "Edit board",
-            Page::Refresh => "Review refresh",
+            Page::Refresh(_) => "Review refresh",
             Page::Save => "Save board",
             Page::View => current?.spec.title.as_str(),
         };
@@ -2131,10 +2118,21 @@ impl Studio {
             for (id, path, label, page) in [
                 ("board-library", icon::FOLDER, "Saved boards", Page::Library),
                 ("board-edit", icon::EDIT, "Edit", Page::Edit),
-                ("board-refresh", icon::REFRESH, "Refresh", Page::Refresh),
+                (
+                    "board-refresh",
+                    icon::REFRESH,
+                    "Refresh",
+                    Page::Refresh(None),
+                ),
                 ("board-save", icon::SAVE, "Save", Page::Save),
             ] {
                 let in_front = self.still_in_front();
+                if matches!(page, Page::Refresh(_))
+                    && let Some(stop) = self.stop_button(t, cx)
+                {
+                    header = header.child(stop);
+                    continue;
+                }
                 let mut control = icon_label_button(
                     id,
                     path,
@@ -2149,7 +2147,7 @@ impl Studio {
                 )
                 .debug_selector(move || id.into())
                 .disabled(
-                    busy || (page == Page::Refresh && !linked)
+                    busy || (matches!(page, Page::Refresh(_)) && !linked)
                         || (page == Page::Save && !canvas.program.ready()),
                 )
                 .on_click(cx.listener(move |w, _, window, cx| {
@@ -2157,7 +2155,7 @@ impl Studio {
                         w.board_action(Action::Page(page), window, cx)
                     }
                 }));
-                if page == Page::Refresh && !linked {
+                if matches!(page, Page::Refresh(_)) && !linked {
                     control = control.tooltip("This snapshot has no refresh query");
                 }
                 header = header.child(control);
@@ -2263,7 +2261,7 @@ impl Studio {
                     cx,
                 )))
                 .into_any_element(),
-            Page::Save | Page::Refresh => {
+            Page::Save | Page::Refresh(_) => {
                 let board = &current?.board;
                 let mut review = panel(t)
                     .max_h_full()
@@ -2309,24 +2307,31 @@ impl Studio {
                         t,
                         cx,
                     ));
-                } else {
+                } else if let Page::Refresh(interval) = self.page {
                     review = review.child(format!(
                         "Run {} on {}. Replace rows only if all reads succeed. Load up to {} rows per query, with 512 columns and 4 MiB across the board.",
                         if board.extra.is_empty() {"this query".into()} else {format!("{} queries", board.extra.len()+1)}, connection, group_thousands(board_data::LIMIT as u64)
                     ));
                     review=review.child("Matching filters and undo history stay. Refresh turns off Live editing until you share the new rows.");
-                    actions = actions.child(self.action(
-                        "board-refresh-confirm",
-                        if board.extra.is_empty() {
-                            "Run query"
-                        } else {
-                            "Run all queries"
-                        },
-                        Tone::Primary,
-                        |w, _, cx| w.start_board_refresh(cx),
-                        t,
-                        cx,
-                    ));
+                    if interval.is_some() {
+                        review = review.child("Run now, then repeat while this tab is active. Editing or a failed refresh stops the timer. The schedule is never saved.");
+                    }
+                    actions = actions
+                        .child(self.repeat_menu(interval, t, cx))
+                        .child(self.action(
+                            "board-refresh-confirm",
+                            if interval.is_some() {
+                                "Start auto-refresh"
+                            } else if board.extra.is_empty() {
+                                "Run query"
+                            } else {
+                                "Run all queries"
+                            },
+                            Tone::Primary,
+                            |w, _, cx| w.start_board_refresh(cx),
+                            t,
+                            cx,
+                        ));
                 }
                 // Keep every statement readable even when the pane cannot
                 // fit all eight previews above the confirmation buttons.

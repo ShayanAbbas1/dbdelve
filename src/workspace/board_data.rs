@@ -341,7 +341,7 @@ pub(super) fn grid_scope(profile: &Profile) -> Option<ResultScope> {
     })
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Source {
     target: String,

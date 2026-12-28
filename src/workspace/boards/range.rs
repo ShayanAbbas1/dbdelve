@@ -13,6 +13,7 @@ pub(super) struct OrderedRange {
     pub(super) first: usize,
     pub(super) last: usize,
     slider: Option<Entity<SliderState>>,
+    pub(super) dragging: bool,
 }
 
 impl OrderedRange {
@@ -40,6 +41,7 @@ impl OrderedRange {
             labels: Arc::new(labels),
             slots,
             slider: None,
+            dragging: false,
         })
     }
 
@@ -88,6 +90,7 @@ impl OrderedRange {
         self.first = 0;
         self.last = self.labels.len() - 1;
         self.slider = None;
+        self.dragging = false;
     }
 
     fn mount(&mut self, cx: &mut Context<Workspace>) {
@@ -298,6 +301,7 @@ impl Workspace {
         if last >= range.labels.len() || first > last {
             return;
         }
+        range.dragging = !snap;
         let changed = (first, last) != (range.first, range.last);
         if !changed && !snap {
             return;

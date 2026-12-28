@@ -57199,7 +57199,11 @@ fn save_and_refresh_let_you_review_all_eight_dashboard_queries(cx: &mut TestAppC
             ("board-save", "board-save-confirm"),
             ("board-refresh", "board-refresh-confirm"),
         ] {
-            click_selector(cx, open);
+            if open == "board-refresh" {
+                choose_dashboard_timer(cx);
+            } else {
+                click_selector(cx, open);
+            }
             let board = cx.debug_bounds("board").unwrap();
             let list = cx.debug_bounds("board-sql-list").unwrap();
             let button = cx.debug_bounds(confirm).unwrap();
@@ -57227,6 +57231,170 @@ fn save_and_refresh_let_you_review_all_eight_dashboard_queries(cx: &mut TestAppC
             assert_eq!(clipboard_text(cx), last);
             assert_eq!(cx.debug_bounds(confirm), Some(button));
             click_selector(cx, "board-close");
+        }
+        quit(workspace, cx);
+    });
+}
+
+fn choose_dashboard_timer(cx: &mut VisualTestContext) {
+    click_selector(cx, "board-refresh");
+    click_selector(cx, "board-interval");
+    cx.simulate_keystrokes("down down enter");
+    settle(cx);
+}
+
+#[gpui::test]
+fn dashboard_timer_waits_for_review_skips_hidden_tabs_and_stops(cx: &mut TestAppContext) {
+    use std::time::Duration;
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        resize_to(&workspace, cx, 1480., false);
+        run_in_front(&workspace, cx, "select name, id from birds order by id");
+        let history = history_sql(&workspace, cx);
+        click_selector(cx, "chart-results");
+        click_selector(cx, "new-board");
+        click_selector(cx, "board-filter-0");
+        let conn =
+            rusqlite::Connection::open(store::dbdelve_directory().unwrap().join("e2e.db")).unwrap();
+        let check = |cx: &mut VisualTestContext, rows| {
+            drive_until(cx, |cx| {
+                workspace.read_with(cx, |w, _| !w.board().unwrap().refresh_pending())
+            });
+            settle(cx);
+            workspace.read_with(cx, |w, _| {
+                let board = w.board().unwrap();
+                assert_eq!(board.row_count(), rows);
+                assert_eq!(board.visible_rows(), 1);
+            });
+        };
+        choose_dashboard_timer(cx);
+        conn.execute_batch("insert into birds values(3,'robin')")
+            .unwrap();
+        cx.executor().advance_clock(Duration::from_secs(20));
+        check(cx, 2);
+        press(cx, "escape");
+        check(cx, 2);
+        choose_dashboard_timer(cx);
+        click_selector(cx, "board-refresh-confirm");
+        check(cx, 3);
+        assert!(cx.debug_bounds("board-stop-refresh").is_some());
+        conn.execute_batch("insert into birds values(4,'owl')")
+            .unwrap();
+        cx.executor().advance_clock(Duration::from_secs(9));
+        check(cx, 3);
+        cx.executor().advance_clock(Duration::from_secs(1));
+        check(cx, 4);
+
+        cx.dispatch_action(crate::actions::PreviousTab);
+        settle(cx);
+        conn.execute_batch("insert into birds values(5,'jay')")
+            .unwrap();
+        cx.executor().advance_clock(Duration::from_secs(10));
+        cx.dispatch_action(crate::actions::NextTab);
+        settle(cx);
+        check(cx, 4);
+        cx.executor().advance_clock(Duration::from_secs(10));
+        check(cx, 5);
+        click_selector(cx, "board-stop-refresh");
+        conn.execute_batch("insert into birds values(6,'raven')")
+            .unwrap();
+        cx.executor().advance_clock(Duration::from_secs(30));
+        check(cx, 5);
+        assert!(cx.debug_bounds("board-refresh").is_some());
+        assert_eq!(history_sql(&workspace, cx), history);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn dashboard_timer_defers_during_range_gestures_and_preserves_undo(cx: &mut TestAppContext) {
+    use gpui_component::slider::{SliderEvent, SliderValue};
+    use std::time::Duration;
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        resize_to(&workspace, cx, 1350., false);
+        run_in_front(&workspace, cx, "select id, name from birds order by id");
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_board(
+                r#"{"title":"Birds","range":0,"cards":[{"kind":"table","title":"Names"}]}"#.into(),
+                window,
+                cx,
+            )
+        });
+        settle(cx);
+        let check = |cx: &mut VisualTestContext, rows, visible| {
+            settle(cx);
+            drive_until(cx, |cx| {
+                workspace.read_with(cx, |w, _| !w.board().unwrap().refresh_pending())
+            });
+            settle(cx);
+            workspace.read_with(cx, |w, _| {
+                let board = w.board().unwrap();
+                assert_eq!((board.row_count(), board.visible_rows()), (rows, visible));
+            });
+        };
+        choose_dashboard_timer(cx);
+        click_selector(cx, "board-refresh-confirm");
+        check(cx, 2, 2);
+        let conn =
+            rusqlite::Connection::open(store::dbdelve_directory().unwrap().join("e2e.db")).unwrap();
+        conn.execute_batch("insert into birds values(3,'robin')")
+            .unwrap();
+        let slider = workspace.read_with(cx, |w, _| w.board().unwrap().range_slider());
+        let value = SliderValue::Range(1., 1.);
+        slider.update(cx, |_, cx| cx.emit(SliderEvent::Change(value)));
+        cx.executor().advance_clock(Duration::from_secs(10));
+        check(cx, 2, 1);
+        slider.update(cx, |_, cx| cx.emit(SliderEvent::Release(value)));
+        cx.executor().advance_clock(Duration::from_secs(10));
+        check(cx, 3, 1);
+        click_selector(cx, "board-back");
+        check(cx, 3, 3);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn dashboard_timer_stops_after_a_scope_change_or_failed_read(cx: &mut TestAppContext) {
+    use std::time::Duration;
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        resize_to(&workspace, cx, 1350., false);
+        run_in_front(&workspace, cx, "select name from birds order by id");
+        click_selector(cx, "chart-results");
+        click_selector(cx, "new-board");
+        let conn =
+            rusqlite::Connection::open(store::dbdelve_directory().unwrap().join("e2e.db")).unwrap();
+        for changed in [true, false] {
+            choose_dashboard_timer(cx);
+            click_selector(cx, "board-refresh-confirm");
+            drive_until(cx, |cx| {
+                workspace.read_with(cx, |w, _| !w.board().unwrap().refresh_pending())
+            });
+            settle(cx);
+            assert!(cx.debug_bounds("board-stop-refresh").is_some());
+            if changed {
+                // Even a switch back to the original namespace voids consent.
+                workspace.update(cx, |w, _| {
+                    let p = w.profile_mut().unwrap();
+                    let revision = p.invalidate_scope();
+                    p.confirm_scope(revision);
+                });
+                conn.execute_batch("insert into birds values(3,'robin')")
+                    .unwrap();
+            } else {
+                conn.execute_batch("alter table birds rename to other")
+                    .unwrap();
+            }
+            cx.executor().advance_clock(Duration::from_secs(10));
+            drive_until(cx, |cx| {
+                workspace.read_with(cx, |w, _| !w.board().unwrap().refresh_pending())
+            });
+            settle(cx);
+            assert!(cx.debug_bounds("board-stop-refresh").is_none());
+            workspace.read_with(cx, |w, _| {
+                assert_eq!(w.board().unwrap().row_count(), if changed { 2 } else { 3 })
+            });
         }
         quit(workspace, cx);
     });

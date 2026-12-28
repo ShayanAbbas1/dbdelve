@@ -213,6 +213,7 @@ impl Studio {
                                 Content::Error("Could not calculate this selection.".into());
                             view.caption.clear();
                         }
+                        studio.schedule = None;
                         studio.feedback = Some(Err(error));
                     }
                     studio.page_id = Rc::new(());

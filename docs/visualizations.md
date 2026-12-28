@@ -700,3 +700,19 @@ a new board. A refresh can fetch up to 2,000 rows per read, so a board
 created from an MCP read may show more data after a refresh. If any read
 fails or the combined results exceed the board limits, the message names
 the dataset (D0, D1, …) and all original snapshots remain in place. Save again to keep the updated rows.
+
+### Refresh on a timer
+
+In **Refresh**, review every read and open **Run once**. Choose 10 seconds,
+30 seconds, 1 minute, 5 minutes or 15 minutes, then **Start auto-refresh**.
+The first read runs immediately. The next interval starts when the previous
+refresh finishes. A hidden tab skips its turn and waits for the next one.
+Dragging a range or control slider also skips a turn. There is no backlog.
+Click **Stop** to end the schedule. All queries in a refresh already underway
+can finish.
+
+The timer belongs to this open tab. It stops when you open Edit, change
+the layout, request live editing, remove the refresh SQL or close the tab.
+A failed refresh or a changed connection, database or schema also stops
+the timer. Review the queries again to restart it. Saving and reopening
+a board never starts a timer, and exported files stay offline.
