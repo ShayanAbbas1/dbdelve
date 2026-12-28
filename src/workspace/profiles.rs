@@ -26,7 +26,7 @@ use crate::sidebar::OPEN_ROWS_CAP;
 use crate::sql::{Destructive, Mode};
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// How long [`Workspace::remember_profiles_soon`] waits after the last change.
 const PROFILES_SETTLE: std::time::Duration = std::time::Duration::from_millis(500);
@@ -402,9 +402,29 @@ impl Workspace {
         Ok(())
     }
 
-    pub(crate) fn restore_profile(
+    pub(super) fn restore_profiles(
+        &mut self,
+        profiles: Vec<store::StoredProfile>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // The first tab on a file keeps it. Carry those paths across the
+        // restore so later profiles need not revisit every earlier tab.
+        let mut held = self
+            .profiles
+            .iter()
+            .flat_map(|profile| &profile.session.queries)
+            .filter_map(|tab| Some(tab.file.as_ref()?.path.clone()))
+            .collect();
+        for stored in profiles {
+            self.restore_profile(stored, &mut held, window, cx);
+        }
+    }
+
+    fn restore_profile(
         &mut self,
         stored: store::StoredProfile,
+        held: &mut HashSet<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -501,12 +521,6 @@ impl Workspace {
         if !notice.is_empty() {
             session.notice = Some(notice.join(" "));
         }
-        let held = self
-            .profiles
-            .iter()
-            .flat_map(|profile| &profile.session.queries)
-            .filter_map(|tab| Some(tab.file.as_ref()?.path.clone()))
-            .collect();
         if let Some(message) = session.unbind_duplicates(held, cx) {
             session.notice.get_or_insert(message);
         }

@@ -1025,9 +1025,7 @@ impl Workspace {
                 // Ahead of the restore, which must not prune grids an
                 // unavailable profile under the same id still owns.
                 workspace.unavailable = unavailable;
-                for stored in profiles {
-                    workspace.restore_profile(stored, window, cx);
-                }
+                workspace.restore_profiles(profiles, window, cx);
                 // Where the last session was left. With no `active` it was
                 // left on the welcome surface, and starts there connecting
                 // nothing.
