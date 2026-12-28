@@ -4023,13 +4023,20 @@ impl Workspace {
         let t = popup_theme(cx);
         let id = self.agent_visibility_prompt.as_deref()?;
         let profile = self.profiles.iter().find(|profile| profile.id == id)?;
-        let facts = visibility_facts(
-            profile.config.engine(),
-            profile.config.agent_reads_are_held(),
-            self.agent_mode(profile),
-            self.agent_visibility_blocks_commits,
-            self.agent_privileged_warning(profile).is_some(),
-        );
+        let facts = if profile.config.lives_with_its_connection() {
+            vec![
+                "Agents can read the files below until their tabs close. Rows they read leave this machine.".into(),
+                "DuckDB enforces read-only access. Files opened later, editor SQL and in-memory tables and views stay private.".into(),
+            ]
+        } else {
+            visibility_facts(
+                profile.config.engine(),
+                profile.config.agent_reads_are_held(),
+                self.agent_mode(profile),
+                self.agent_visibility_blocks_commits,
+                self.agent_privileged_warning(profile).is_some(),
+            )
+        };
         let cancel_workspace = cx.entity().downgrade();
         let confirm_workspace = cancel_workspace.clone();
 
@@ -4058,6 +4065,29 @@ impl Workspace {
                                 .text_color(t.text_muted)
                                 .child(fact)
                         }))
+                        .when(profile.config.lives_with_its_connection(), |dialog| {
+                            let files = &self.agent.visibility_files;
+                            dialog.child(
+                                div()
+                                    .id("agent-shared-files")
+                                    .max_h(px(140.))
+                                    .overflow_y_scroll()
+                                    .text_size(px(layout::chrome(layout::TEXT_SM)))
+                                    .when(files.is_empty(), |list| {
+                                        list.child("No open files to share.")
+                                    })
+                                    .children(files.iter().filter_map(|(id, relation)| {
+                                        let file =
+                                            profile.session.query_tab(*id)?.data_file.as_ref()?;
+                                        (file.relation == *relation).then(|| {
+                                            div().child(
+                                                ui::visible(&file.path().display().to_string())
+                                                    .display,
+                                            )
+                                        })
+                                    })),
+                            )
+                        })
                         .child(
                             div()
                                 .flex()

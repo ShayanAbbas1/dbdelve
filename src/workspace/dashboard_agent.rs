@@ -198,6 +198,7 @@ impl Workspace {
 
     pub(super) fn revoke_dashboard_access(&mut self, profile_id: Option<&str>) {
         self.revoke_grants(profile_id);
+        self.forget_chat_results(profile_id);
         self.agent
             .mcp_results
             .retain(|(_, r)| profile_id.is_some_and(|id| id != r.profile_id));

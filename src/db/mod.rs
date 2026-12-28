@@ -26,6 +26,7 @@ mod builtins;
 mod clickhouse;
 #[cfg(test)]
 mod conformance;
+pub(crate) mod data_file;
 mod databricks;
 #[cfg(all(test, target_os = "linux"))]
 mod driver_benchmark;
@@ -1873,7 +1874,7 @@ pub enum ConnectionConfig {
 }
 
 /// What an agent is told when its write is aimed at a DuckDB database.
-pub const DUCKDB_WRITE_REFUSED: &str = "An agent's write is not run on a DuckDB database: a write from a second connection to the file is lost.";
+pub const DUCKDB_WRITE_REFUSED: &str = "Agents cannot write to DuckDB. Shared data files are read-only, and writes through a second connection to a database file could be lost.";
 
 impl ConnectionConfig {
     /// A Postgres profile that names no connection service.
@@ -1894,29 +1895,10 @@ impl ConnectionConfig {
         }
     }
 
-    /// Whether this is a DuckDB database that lives only inside the user's own
-    /// instance: a blank path or [`DUCKDB_IN_MEMORY`].
-    fn is_duckdb_in_memory(&self) -> bool {
-        matches!(self, Self::DuckDb { path, .. }
-            if matches!(path.trim(), "" | DUCKDB_IN_MEMORY))
-    }
-
-    /// Whether an agent's connection is opened for each call and dropped when
-    /// it ends, rather than kept: true only for a DuckDB file. A second DuckDB
-    /// instance's view of the file is frozen at open, so a kept one would read
-    /// a copy that goes stale as the user commits.
+    /// Each DuckDB agent call gets a fresh instance. A file-backed instance
+    /// would otherwise go stale, and file grants belong only to this call.
     pub fn agent_opens_per_call(&self) -> bool {
-        matches!(self, Self::DuckDb { .. }) && !self.is_duckdb_in_memory()
-    }
-
-    /// Why an agent may not read this profile at all, when it may not: an
-    /// in-memory DuckDB database exists only inside the user's own instance,
-    /// so an agent's connection would open an empty one and read it as the
-    /// user's. Asked before anything opens.
-    pub fn agent_refusal(&self) -> Option<&'static str> {
-        self.is_duckdb_in_memory().then_some(
-            "This connection is an in-memory DuckDB database, which has no separate connection an agent can read.",
-        )
+        matches!(self, Self::DuckDb { .. })
     }
 
     /// Whether the agent's read connection to this profile is held to reads by
@@ -2854,6 +2836,23 @@ impl Connection {
             ConnectionConfig::External(external) => {
                 external::Connection::open(&external).map(Self::External)
             }
+        }
+    }
+
+    pub(crate) fn open_agent_files(
+        files: &[data_file::DataFile],
+        timeout: u32,
+    ) -> Result<Self, DbError> {
+        #[cfg(feature = "desktop")]
+        {
+            duckdb::Connection::open_agent_files(files, timeout).map(Self::DuckDb)
+        }
+        #[cfg(not(feature = "desktop"))]
+        {
+            let _ = (files, timeout);
+            Err(plain_error(
+                "DuckDB requires the desktop application.".into(),
+            ))
         }
     }
 
@@ -10686,37 +10685,15 @@ mod tests {
     }
 
     #[test]
-    fn only_a_duckdb_file_is_opened_per_call_and_only_in_memory_is_refused() {
-        let in_memory = |path: &str| ConnectionConfig::duckdb(path.to_string(), 0);
-        let mut per_call = vec![];
-        let mut refused = vec![];
-        for config in every_shape().into_iter().chain([
-            in_memory(""),
-            in_memory("  "),
-            in_memory(DUCKDB_IN_MEMORY),
-        ]) {
-            let name = format!(
-                "{:?} {}",
-                config.engine(),
-                config.identifying_text().join(",")
+    fn duckdb_is_always_opened_per_call() {
+        for config in every_shape().into_iter().chain(
+            ["", "  ", DUCKDB_IN_MEMORY].map(|path| ConnectionConfig::duckdb(path.into(), 0)),
+        ) {
+            assert_eq!(
+                config.agent_opens_per_call(),
+                matches!(config, ConnectionConfig::DuckDb { .. })
             );
-            if config.agent_opens_per_call() {
-                per_call.push(name.clone());
-            }
-            if config.agent_refusal().is_some() {
-                refused.push(name);
-            }
         }
-        assert_eq!(per_call, ["DuckDb /tmp/c.duckdb"]);
-        assert_eq!(refused.len(), 3, "{refused:?}");
-        assert!(refused.iter().all(|name| name.starts_with("DuckDb")));
-        assert_eq!(
-            in_memory(DUCKDB_IN_MEMORY).agent_refusal(),
-            Some(
-                "This connection is an in-memory DuckDB database, which has no separate connection an agent can read."
-            )
-        );
-        assert!(!in_memory("").agent_opens_per_call());
     }
 
     #[test]

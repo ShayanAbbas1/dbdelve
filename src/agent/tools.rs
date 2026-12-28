@@ -243,7 +243,7 @@ impl Tool {
                 "Replace the complete layout in one open dashboard with Live editing enabled. Use its latest revision from inspect_dashboard and the layout syntax from render_dashboard. Validated edits, including Luau, take effect immediately in that tab. Saving stays with the user. Existing datasets keep their indexes. Optionally append recent execute_sql preview result IDs from this session and connection, up to eight datasets total. On a revision conflict inspect again before changing the user's work."
             }
             Tool::ListConnections => {
-                "Lists the DBDelve connections the user has shared with agents. Each has its name (the `connection` for tools that take one), engine, access mode (read-only connections refuse every write), state, current database and schema, project, whether it is the one in front, and how many tabs it has open. Call it first unless you already know the connection's name and will only read."
+                "Lists connections the user has shared with agents. Each has its name (the `connection` for other tools), engine, access mode, state and whether it is active. Unavailable connections include a reason. Check the note for limits on what you can read. Database, schema, project and tab count are included when available. Call it first unless you already know the connection's name and will only read."
             }
             Tool::ListDatabases => {
                 "Lists the databases on a connection's server and marks the one the connection is on. The catalog tools and execute_sql read only that current database; pass another one's name as `database` to open_query_tab or open_table to show it to the user."

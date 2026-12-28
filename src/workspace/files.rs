@@ -1046,7 +1046,7 @@ impl Workspace {
         let mut refused = Vec::new();
         for path in &paths {
             match reading(path) {
-                Some(sql) => statements.push(sql),
+                Some(sql) => statements.push((path, sql)),
                 None => refused.push(format!(
                     "{} is not a CSV, TSV, Parquet, JSON or Excel file.",
                     file_name(path)
@@ -1087,10 +1087,13 @@ impl Workspace {
             return refused;
         };
 
-        for sql in statements {
+        for (path, sql) in statements {
             let Some(id) = self.new_query_holding(sql.clone(), window, cx) else {
-                return Vec::new();
+                return refused;
             };
+            if let Some(tab) = self.profile_mut().and_then(|p| p.session.query_tab_mut(id)) {
+                tab.data_file = crate::db::data_file::DataFile::picked(path);
+            }
             self.runs_on_connect.push((profile_id.clone(), id, sql));
         }
         // Otherwise its connect is on its way, and lands in `run_waiting_files`.
@@ -1169,14 +1172,7 @@ fn read_sql_file(path: &Path) -> Result<SqlText, String> {
 /// The statement that reads a file, by its extension, or `None` for a file
 /// this does not know how to read.
 fn reading(path: &Path) -> Option<String> {
-    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
-    let function = match extension.as_str() {
-        "csv" | "tsv" | "txt" => "read_csv",
-        "parquet" => "read_parquet",
-        "json" | "jsonl" | "ndjson" => "read_json",
-        "xlsx" | "xlsm" | "xls" | "ods" => "read_xlsx",
-        _ => return None,
-    };
+    let function = crate::db::data_file::reader(path)?;
     let path = path.to_string_lossy();
     let path = match function {
         "read_xlsx" => path.into_owned(),

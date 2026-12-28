@@ -66,7 +66,7 @@ impl Chat {
     fn database_picker(
         &self,
         workspace: &Workspace,
-        profiles: &[&Profile],
+        profiles: &[(&Profile, Option<&'static str>)],
         t: Theme,
         cx: &Context<Workspace>,
     ) -> impl IntoElement {
@@ -78,8 +78,8 @@ impl Chat {
         let name = |p: &Profile| one_line(&ui::visible(&p.name).display);
         let chosen = profiles
             .iter()
-            .filter(|p| selected.contains(&p.id))
-            .map(|p| name(p))
+            .filter(|(p, reason)| reason.is_none() && selected.contains(&p.id))
+            .map(|(p, _)| name(p))
             .collect::<Vec<_>>();
         let label = if !enabled {
             "No database".to_owned()
@@ -103,8 +103,8 @@ impl Chat {
         let server = workspace.chat_tools_available();
         let rows = profiles
             .iter()
-            .filter(|p| !locked || selected.contains(&p.id))
-            .map(|p| {
+            .filter(|(p, _)| !locked || selected.contains(&p.id))
+            .map(|(p, reason)| {
                 let current = if Some(&p.id) == active {
                     " · Current tab"
                 } else {
@@ -118,6 +118,7 @@ impl Chat {
                         p.config.engine().label(),
                         workspace.agent_mode(p).label()
                     ),
+                    *reason,
                 )
             })
             .collect::<Vec<_>>();
@@ -163,7 +164,18 @@ impl Chat {
                     )
                     .child(ui::row_icon(t, icon::CHEVRON_DOWN)),
             )
-            .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, _| {
+            .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, cx| {
+                let mut rows = rows.clone();
+                if let Some(workspace) = owner.upgrade() {
+                    let workspace = workspace.read(cx);
+                    for (id, _, _, reason) in &mut rows {
+                        *reason = reason.or_else(|| {
+                            workspace
+                                .sole_profile(id)
+                                .and_then(Profile::checked_agent_refusal)
+                        });
+                    }
+                }
                 let option =
                     |selector: String, title: String, detail: String, ids: HashSet<String>| {
                         let owner = owner.clone();
@@ -209,7 +221,21 @@ impl Chat {
                     if !locked {
                         menu = menu.separator();
                     }
-                    for (index, (id, title, detail)) in rows.iter().enumerate() {
+                    let mut available = HashSet::new();
+                    for (index, (id, title, detail, reason)) in rows.iter().enumerate() {
+                        if let Some(reason) = reason {
+                            menu = menu.item(
+                                choice(
+                                    format!("chat-connection-{index}"),
+                                    title.clone(),
+                                    (*reason).into(),
+                                    false,
+                                )
+                                .disabled(true),
+                            );
+                            continue;
+                        }
+                        available.insert(id.clone());
                         menu = menu.item(option(
                             format!("chat-connection-{index}"),
                             title.clone(),
@@ -217,16 +243,16 @@ impl Chat {
                             HashSet::from([id.clone()]),
                         ));
                     }
-                    if !locked && rows.len() > 1 {
+                    if !locked && available.len() > 1 {
                         menu = menu.separator().item(option(
                             "chat-connections-all".into(),
-                            if rows.len() == 2 {
+                            if available.len() == 2 {
                                 "Both connections".into()
                             } else {
-                                format!("All {} connections", rows.len())
+                                format!("All {} connections", available.len())
                             },
                             "New connections won’t be added to this chat".into(),
-                            rows.iter().map(|(id, _, _)| id.clone()).collect(),
+                            available,
                         ));
                     }
                 }
@@ -442,7 +468,7 @@ impl Chat {
         &self,
         grid: Option<&ResultGrid>,
         workspace: &Workspace,
-        profiles: &[&Profile],
+        profiles: &[(&Profile, Option<&'static str>)],
         access: bool,
         t: Theme,
         cx: &Context<Workspace>,

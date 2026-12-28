@@ -366,6 +366,55 @@ fn explorer_opens_on(
 }
 
 impl Profile {
+    pub(crate) fn agent_files(&self) -> impl Iterator<Item = &crate::db::data_file::DataFile> {
+        self.session
+            .queries
+            .iter()
+            .filter(|tab| tab.file_shared)
+            .filter_map(|tab| tab.data_file.as_ref())
+    }
+
+    pub(crate) fn clear_file_grants(&mut self) {
+        for tab in &mut self.session.queries {
+            tab.file_shared = false;
+        }
+    }
+
+    pub(crate) fn agent_refusal(&self) -> Option<&'static str> {
+        if !self.config.lives_with_its_connection() {
+            return None;
+        }
+        if self.agent_files().next().is_some() {
+            return None;
+        }
+        if self
+            .session
+            .queries
+            .iter()
+            .any(|tab| tab.data_file.is_some())
+        {
+            Some(
+                "Share open files in AI Features. User-created in-memory tables and views are private.",
+            )
+        } else {
+            Some(
+                "Open a data file and share it in AI Features. User-created in-memory DuckDB tables and views are private.",
+            )
+        }
+    }
+
+    /// Stat only on a request or when opening the picker, never per frame.
+    pub(crate) fn checked_agent_refusal(&self) -> Option<&'static str> {
+        if !self.config.lives_with_its_connection() {
+            return None;
+        }
+        self.agent_refusal().or_else(|| {
+            self.agent_files()
+                .any(|file| !file.current())
+                .then_some(crate::db::data_file::FILE_CHANGED)
+        })
+    }
+
     /// Directional navigation must not dismiss an unanswered question
     /// or replace an action waiting for an edit to finish.
     pub(crate) fn has_pending_prompt(&self) -> bool {
@@ -4097,6 +4146,10 @@ impl EditMode {
 /// another's result in its grid.
 pub(crate) struct QueryTab {
     pub(crate) id: u64,
+    /// Session-only provenance. Restoring, duplicating or editing a buffer
+    /// never opens a data file or grants an agent access to one.
+    pub(crate) data_file: Option<crate::db::data_file::DataFile>,
+    pub(crate) file_shared: bool,
     pub(crate) editor: Entity<EditorState>,
     pub(crate) results: Entity<TableState<ResultGrid>>,
     pub(crate) query: QueryState,
@@ -4874,6 +4927,8 @@ impl QueryTab {
             results: result_grid::new_grid(window, cx),
             query: QueryState::Idle,
             file,
+            data_file: None,
+            file_shared: false,
             dirty,
             scratch_unread: false,
             last_query: None,

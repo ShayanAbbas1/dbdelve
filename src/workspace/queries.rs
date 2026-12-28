@@ -1529,6 +1529,9 @@ impl Workspace {
             .is_some_and(|file| !profile.listed_files().contains(&file.path));
         let scratch_unread = closed.scratch_unread;
         let profile_id = profile.id.clone();
+        if closed.file_shared {
+            self.reject_calls_for(&profile_id, cx);
+        }
         self.retire_tab(Tab::Query(id), in_front, window, cx);
         if unlisted {
             self.refresh_query_library(&profile_id, cx);

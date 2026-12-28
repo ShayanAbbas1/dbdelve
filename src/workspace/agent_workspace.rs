@@ -144,13 +144,18 @@ struct ConnectionSummary {
     mode: &'static str,
     state: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     database: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     schema: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     project: Option<String>,
     active: bool,
-    tabs: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tabs: Option<usize>,
 }
 
 /// `shape` of all of `items` when it fits the reply budget; otherwise of as
@@ -525,18 +530,38 @@ impl Workspace {
     pub(super) fn connections_json(&self, args: &CallArgs) -> String {
         let active_id = self.profile().map(|p| p.id.as_str());
         let connections: Vec<ConnectionSummary> = self
-            .agent_reachable_profiles()
-            .filter(|p| self.in_chat_scope(args, &p.id))
-            .map(|profile| ConnectionSummary {
-                name: profile.name.clone(),
-                engine: profile.config.engine().as_str(),
-                mode: self.agent_mode(profile).label(),
-                state: profile_state_str(&profile.state),
-                database: profile.active_database(),
-                schema: profile.active_schema().map(str::to_string),
-                project: self.group_of(&profile.id).map(str::to_string),
-                active: active_id == Some(profile.id.as_str()),
-                tabs: profile.session.queries.len() + profile.session.objects.len(),
+            .agent_choices()
+            .into_iter()
+            .filter(|(p, _)| self.in_chat_scope(args, &p.id))
+            .map(|(profile, reason)| {
+                let reason = reason.or_else(|| profile.checked_agent_refusal());
+                let files = profile.config.lives_with_its_connection();
+                ConnectionSummary {
+                    name: profile.name.clone(),
+                    engine: profile.config.engine().as_str(),
+                    mode: self.agent_mode(profile).label(),
+                    state: if reason.is_some() {
+                        "unavailable"
+                    } else {
+                        profile_state_str(&profile.state)
+                    },
+                    reason,
+                    note: files.then_some(crate::db::data_file::FILES_NOTE),
+                    database: if files {
+                        None
+                    } else {
+                        profile.active_database()
+                    },
+                    schema: if files {
+                        Some("main".into())
+                    } else {
+                        profile.active_schema().map(str::to_string)
+                    },
+                    project: self.group_of(&profile.id).map(str::to_string),
+                    active: active_id == Some(profile.id.as_str()),
+                    tabs: (!files)
+                        .then_some(profile.session.queries.len() + profile.session.objects.len()),
+                }
             })
             .collect();
         fitted(&connections, |fit| json!({ "connections": fit }))

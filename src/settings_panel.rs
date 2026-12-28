@@ -1555,6 +1555,32 @@ fn render_ai_connections(
                             )
                         }),
                 )
+                .when(
+                    visible && profile.config.lives_with_its_connection(),
+                    |row| {
+                        row.child(
+                            button(
+                                ("share-open-files", index),
+                                "Share open files…",
+                                Tone::Quiet,
+                                Control::Compact,
+                                t,
+                            )
+                            .disabled(
+                                !profile
+                                    .session
+                                    .queries
+                                    .iter()
+                                    .any(|tab| tab.data_file.is_some() && !tab.file_shared),
+                            )
+                            .on_click(cx.listener(
+                                move |workspace, _: &ClickEvent, _, cx| {
+                                    workspace.open_agent_visibility(index, cx);
+                                },
+                            )),
+                        )
+                    },
+                )
                 .child(
                     div()
                         .debug_selector(move || format!("settings-ai-conn-switch-{index}"))

@@ -168,6 +168,59 @@ impl Connection {
         connection
             .register_table_function::<super::xlsx::ReadXlsx>("read_xlsx")
             .map_err(|error| plain_error(error.to_string()))?;
+        Self::from_connection(connection, statement_timeout)
+    }
+
+    /// Build plain tables before accepting any agent SQL. A view would
+    /// preserve its source SQL and need external access on every SELECT.
+    pub(super) fn open_agent_files(
+        files: &[super::data_file::DataFile],
+        timeout: u32,
+    ) -> Result<Self, DbError> {
+        if files.is_empty() {
+            return Err(plain_error("No files shared.".into()));
+        }
+        let failed = |_| plain_error("Could not isolate the shared files in DuckDB.".into());
+        // Deliberately skip open_with: read_xlsx uses Rust I/O outside
+        // DuckDB's filesystem restrictions. Never register it here.
+        let db = duckdb::Connection::open_in_memory_with_flags(config(false)?).map_err(failed)?;
+        // Settings are queryable even after external access is locked.
+        // Don't inherit proxy credentials or the user's secrets directory.
+        db.execute_batch(
+            "SET autoinstall_known_extensions=false;
+             SET autoload_known_extensions=false;
+             SET enable_external_file_cache=false;
+             SET temp_directory='';
+             SET allow_persistent_secrets=false;
+             SET secret_directory='';
+             SET http_proxy='';
+             SET http_proxy_username='';
+             SET http_proxy_password=''",
+        )
+        .map_err(failed)?;
+        let instance = Self::from_connection(db, timeout)?;
+        {
+            let _deadline = instance.deadline();
+            let db = lock(&instance.connection)?;
+            for file in files {
+                file.import(&db)?;
+            }
+            // Fail the entire open if even one setting is unavailable.
+            // READ ONLY protects ordinary tables, unlike TEMP tables.
+            db.execute_batch(
+                "SET enable_external_access=false;
+                 SET lock_configuration=true;
+                 BEGIN TRANSACTION READ ONLY",
+            )
+            .map_err(failed)?;
+        }
+        Ok(instance)
+    }
+
+    fn from_connection(
+        connection: duckdb::Connection,
+        statement_timeout: u32,
+    ) -> Result<Self, DbError> {
         let origin = connection
             .try_clone()
             .map_err(|error| plain_error(error.to_string()))?;
@@ -2253,6 +2306,104 @@ mod tests {
                 "{name} is on egress_functions and is neither in duckdb_functions() nor an extension reader"
             );
         }
+    }
+
+    #[test]
+    fn agent_files_are_plain_tables_on_a_locked_instance() {
+        use crate::db::data_file::DataFile;
+        let dir = tempfile::tempdir().unwrap();
+        let picked = dir.path().join("sample[1].csv");
+        let other = dir.path().join("sample1.csv");
+        std::fs::write(&picked, "id,score\n1,42\n").unwrap();
+        std::fs::write(&other, "id,score\n2,999\n").unwrap();
+        let file = DataFile::picked(&picked).unwrap();
+        let name = &file.relation;
+        let open = || Connection::open_agent_files(std::slice::from_ref(&file), 30).unwrap();
+        let user = memory(
+            "CREATE TABLE private AS SELECT 7 AS n; CREATE VIEW personal AS SELECT * FROM private",
+        );
+        let sql = format!("SELECT score FROM {name}");
+        let settings = "SELECT count(*) FROM duckdb_settings()
+                        WHERE name IN ('secret_directory', 'http_proxy', 'http_proxy_username',
+                                       'http_proxy_password', 'temp_directory') AND value <> ''";
+        assert_eq!(
+            cells(&open().query(settings, Fetch::default()).unwrap()),
+            [[Some("0")]]
+        );
+        assert_eq!(
+            cells(&open().query(&sql, Fetch::default()).unwrap()),
+            [[Some("42")]]
+        );
+        assert!(
+            !open()
+                .ddl("main", name)
+                .unwrap()
+                .contains(dir.path().to_str().unwrap())
+        );
+        let other = Engine::DuckDb.quote_literal(other.to_str().unwrap());
+        let xlsx = Engine::DuckDb.quote_literal(&fixture("facturas.xlsx"));
+        for sql in [
+            "SELECT * FROM private".to_owned(),
+            "SELECT * FROM personal".into(),
+            format!("SELECT * FROM read_csv({other})"),
+            format!("SELECT * FROM {other}"),
+            format!("SELECT * FROM read_xlsx({xlsx})"),
+            "SELECT * FROM read_csv('https://example.invalid/unopened.csv')".into(),
+            format!("INSERT INTO {name} VALUES (3, 0)"),
+            format!("COPY {name} TO {other}"),
+            format!("ATTACH {other} AS forbidden"),
+            "LOAD httpfs".into(),
+            "SET enable_external_access=true".into(),
+        ] {
+            // Bypass the SQL gate deliberately to exercise DuckDB itself.
+            assert!(open().query(&sql, Fetch::default()).is_err(), "{sql}");
+        }
+        assert_eq!(
+            cells(
+                &user
+                    .query(
+                        &format!("SELECT score FROM read_csv({other})"),
+                        Fetch::default()
+                    )
+                    .unwrap()
+            ),
+            [[Some("999")]]
+        );
+        std::fs::write(&picked, "id,score\n1,100\n").unwrap();
+        assert!(!file.current());
+        assert_eq!(DataFile::picked(&picked).unwrap().relation, *name);
+        assert!(Connection::open_agent_files(std::slice::from_ref(&file), 30).is_err());
+    }
+
+    #[test]
+    fn agent_files_remember_failed_imports_until_reopened() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("invalid.parquet");
+        std::fs::write(&path, "malformed").unwrap();
+        let file = crate::db::data_file::DataFile::picked(&path).unwrap();
+        assert!(file.current());
+        assert!(Connection::open_agent_files(std::slice::from_ref(&file), 30).is_err());
+        assert!(!file.current());
+    }
+
+    #[test]
+    fn agent_files_import_spreadsheets_without_a_path_taking_function() {
+        let file =
+            crate::db::data_file::DataFile::picked(std::path::Path::new(&fixture("facturas.xlsx")))
+                .unwrap();
+        let db = Connection::open_agent_files(std::slice::from_ref(&file), 30).unwrap();
+        let result = db
+            .query(
+                &format!(
+                    "SELECT importe, fecha FROM {} ORDER BY numero",
+                    file.relation
+                ),
+                Fetch::default(),
+            )
+            .unwrap();
+        assert_eq!(result.rows[0].get(0), Some("1250.5"));
+        assert_eq!(result.rows[0].get(1), Some("2026-01-03"));
+        assert_eq!(result.rows[2].get(0), None);
     }
 
     #[test]

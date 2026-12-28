@@ -25602,7 +25602,7 @@ fn an_agent_read_on_an_in_memory_duckdb_profile_is_refused_by_name(cx: &mut Test
         assert_eq!(answer.status, Status::RefusedByGate, "{}", answer.text);
         assert_eq!(
             answer.text,
-            "This connection is an in-memory DuckDB database, which has no separate connection an agent can read."
+            "Open a data file and share it in AI Features. User-created in-memory DuckDB tables and views are private."
         );
         workspace.read_with(cx, |workspace, _| {
             assert!(workspace.agent.lanes.is_empty(), "nothing was opened");
@@ -25615,6 +25615,310 @@ fn an_agent_read_on_an_in_memory_duckdb_profile_is_refused_by_name(cx: &mut Test
                 entry.verdict
             );
         });
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+fn launch_agent_files(
+    cx: &mut TestAppContext,
+    visible: bool,
+) -> (Entity<Workspace>, &mut VisualTestContext) {
+    crate::IGNORE_ENVIRONMENT.set(true);
+    let profiles = format!(
+        r#"[[profiles]]
+id = "files"
+name = "Files"
+host = ""
+database = ""
+user = ""
+engine = "duckdb"
+path = ":memory:"
+mode = "read-write"
+agent_visible = {visible}
+"#
+    ) + &sqlite_profile("other", "Other", "agent_visible = true");
+    let (workspace, cx) = launch_connections(cx, "", "ai_features = true", &profiles);
+    cx.executor().allow_parking();
+    resize_to(&workspace, cx, 1450., true);
+    run_command(&workspace, cx, Command::TurnOnAgentAccess);
+    (workspace, cx)
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn agent_files_close_revokes_chat_receipts_even_with_another_file_shared(cx: &mut TestAppContext) {
+    use super::acp::Connection;
+    use crate::agent::shim::testing::call_through_chat_shim;
+    use serde_json::json;
+    use tokio::sync::mpsc;
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_agent_files(cx, false);
+        click_selector(cx, "agent-chat");
+        let dir = tempfile::tempdir().unwrap();
+        let one = dir.path().join("one.csv");
+        let two = dir.path().join("two.csv");
+        std::fs::write(&one, "id\n1\n").unwrap();
+        std::fs::write(&two, "id\n2\n").unwrap();
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_data_files(vec![one, two], window, cx)
+        });
+        settle(cx);
+        let (tab, name) = query_tab(&workspace, cx, |tab, _, _| {
+            (tab.id, tab.data_file.as_ref().unwrap().relation.clone())
+        });
+        workspace.update(cx, |w, cx| {
+            assert!(!w.profile().unwrap().agent_visible);
+            w.open_agent_visibility(w.active.unwrap(), cx);
+        });
+        settle(cx);
+        workspace.update(cx, |w, cx| w.confirm_agent_visibility(cx));
+        settle(cx);
+        click_selector(cx, "chat-mcp");
+        click_selector(cx, "chat-connections-all");
+        let (prompts, mut sent) = mpsc::channel(1);
+        let (_peer, events) = mpsc::channel(4);
+        workspace.update(cx, |w, cx| {
+            w.chat
+                .as_mut()
+                .unwrap()
+                .listen(Connection { prompts, events }, cx)
+        });
+        click_selector(cx, "agent-chat-input");
+        cx.simulate_input("read");
+        click_selector(cx, "send-chat");
+        assert_eq!(sent.try_recv().unwrap(), "read");
+        let key = workspace.read_with(cx, |w, _| w.chat_read_session().unwrap().to_owned());
+        let call = |cx: &mut VisualTestContext, tool: &str, args| {
+            dashboard_mcp_reply(
+                &workspace,
+                cx,
+                call_through_chat_shim(
+                    crate::agent::socket_path().unwrap(),
+                    tool,
+                    args,
+                    key.clone(),
+                ),
+            )
+        };
+        let preview = call(
+            cx,
+            "execute_sql",
+            json!({"connection":"Files","sql":format!("SELECT * FROM {name}"), "preview":true}),
+        );
+        let receipt = preview
+            .lines()
+            .last()
+            .unwrap()
+            .strip_prefix("DBDelve result_id: ")
+            .unwrap_or_else(|| panic!("{preview}"));
+        assert_eq!(receipt.len(), 32);
+        workspace.update_in(cx, |w, window, cx| w.close_buffer(tab, window, cx));
+        settle(cx);
+        let tables = call(
+            cx,
+            "list_tables",
+            json!({"connection":"Files","schema":"main"}),
+        );
+        assert!(
+            tables.contains("file_one_") && !tables.contains(&name),
+            "{tables}"
+        );
+        let reply = call(
+            cx,
+            "render_dashboard",
+            json!({"connection":"Files","result_ids":[receipt],
+            "layout":r#"{"title":"Stale","cards":[{"kind":"table","title":"Rows"}]}"#}),
+        );
+        assert!(reply.contains("result IDs"), "{reply}");
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn agent_files_require_consent_and_feed_a_dashboard_through_mcp(cx: &mut TestAppContext) {
+    use crate::agent::{
+        policy::{PolicyLevel, PolicyRow},
+        shim::testing::standalone_session,
+    };
+    use serde_json::json;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_agent_files(cx, true);
+        workspace.update(cx, |w, cx| {
+            w.set_agent_policy(PolicyRow::OpenTabs, PolicyLevel::Auto, cx);
+            w.set_agent_policy(PolicyRow::ReadQueryTab, PolicyLevel::Auto, cx);
+        });
+        let call = standalone_session(crate::agent::socket_path().unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("orders.csv");
+        let second = dir.path().join("more/orders.csv");
+        std::fs::create_dir(dir.path().join("more")).unwrap();
+        std::fs::write(&first, "id,amount\n1,12\n2,30\n").unwrap();
+        std::fs::write(&second, "id,customer\n1,Robin\n").unwrap();
+        let request = |cx: &mut VisualTestContext, tool: &'static str, args| {
+            let text = dashboard_mcp_reply(&workspace, cx, call(tool, args));
+            assert!(!text.contains(dir.path().to_str().unwrap()), "{text}");
+            text
+        };
+        let list = |cx: &mut VisualTestContext| request(cx, "list_connections", json!({}));
+        let tables = |cx: &mut VisualTestContext| {
+            request(
+                cx,
+                "list_tables",
+                json!({"connection":"Files","schema":"main"}),
+            )
+        };
+        let query = |cx: &mut VisualTestContext, sql: &str| {
+            request(
+                cx,
+                "execute_sql",
+                json!({"connection":"Files","sql":sql,"preview":true}),
+            )
+        };
+        let share = |cx: &mut VisualTestContext| {
+            workspace.update(cx, |w, cx| w.open_agent_visibility(0, cx));
+            settle(cx);
+            workspace.update(cx, |w, cx| w.confirm_agent_visibility(cx));
+            settle(cx);
+        };
+        let active_file = |cx: &mut VisualTestContext| {
+            query_tab(&workspace, cx, |tab, _, _| {
+                (tab.id, tab.data_file.as_ref().unwrap().relation.clone())
+            })
+        };
+        let unavailable = list(cx);
+        assert!(
+            unavailable.contains("unavailable")
+                && unavailable.contains("Open a data file")
+                && unavailable.contains("Read-only"),
+            "{unavailable}"
+        );
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_data_files(vec![first.clone()], window, cx)
+        });
+        settle(cx);
+        let (tab, a) = active_file(cx);
+        assert!(list(cx).contains("Share open files"));
+        assert!(tables(cx).starts_with("status: refused_by_gate"));
+        click_selector(cx, "agent-chat");
+        click_selector(cx, "chat-mcp");
+        assert!(cx.debug_bounds("chat-connections-all").is_none());
+        click_selector(cx, "chat-connection-0");
+        assert!(cx.debug_bounds("chat-tools-off").is_some());
+        press(cx, "escape");
+        share(cx);
+        click_selector(cx, "chat-mcp");
+        click_selector(cx, "chat-connection-0");
+        assert!(cx.debug_bounds("chat-tools-on").is_some());
+        let listed = tables(cx);
+        assert!(
+            listed.contains(&a) && listed.contains("in-memory tables and views"),
+            "{listed}"
+        );
+        let description = request(
+            cx,
+            "describe_table",
+            json!({"connection":"Files","schema":"main","table":a,"ddl":true}),
+        );
+        assert!(
+            description.contains("amount") && !description.contains("read_csv"),
+            "{description}"
+        );
+        let private = request(
+            cx,
+            "read_query_tab",
+            json!({"connection":"Files","tab_id":format!("query:{tab}")}),
+        );
+        assert!(private.starts_with("status: refused_by_"), "{private}");
+        let tabs = request(cx, "list_tabs", json!({"connection":"Files"}));
+        assert!(tabs.starts_with("status: refused_by_gate"), "{tabs}");
+        let preview = query(cx, &format!("SELECT sum(amount) AS total FROM {a}"));
+        assert!(
+            preview.contains("42") && preview.contains("in-memory tables and views"),
+            "{preview}"
+        );
+        let result = preview
+            .lines()
+            .last()
+            .unwrap()
+            .strip_prefix("DBDelve result_id: ")
+            .unwrap_or_else(|| panic!("{preview}"));
+        let board = request(
+            cx,
+            "render_dashboard",
+            json!({"connection":"Files","result_ids":[result],
+            "layout":r#"{"title":"Orders","cards":[{"kind":"table","title":"Total"}]}"#}),
+        );
+        assert!(board.starts_with("status: executed"), "{board}");
+        workspace.read_with(cx, |w, _| assert_eq!(w.board().unwrap().title(), "Orders"));
+        assert!(
+            query(cx, &format!("INSERT INTO {a} VALUES (3, 0)")).starts_with("status: refused_by_")
+        );
+        let path = Engine::DuckDb.quote_literal(second.to_str().unwrap());
+        let sql = format!("SELECT * FROM read_csv({path})");
+        // An editor change cannot add the path to the granted files.
+        workspace.update_in(cx, |w, window, cx| {
+            let editor = w
+                .profile()
+                .unwrap()
+                .session
+                .query_tab(tab)
+                .unwrap()
+                .editor
+                .clone();
+            editor.update(cx, |editor, cx| editor.set_value(sql.clone(), window, cx));
+        });
+        let blocked = inject_sql(&workspace, cx, "Files", &sql);
+        assert_eq!(
+            answer_of(cx, &blocked).status,
+            crate::agent::Status::RefusedByPolicy
+        );
+        workspace.update(cx, |w, cx| {
+            w.set_agent_policy(PolicyRow::ExecuteSqlSensitiveReads, PolicyLevel::Ask, cx)
+        });
+        let blocked = inject_sql(&workspace, cx, "Files", &sql);
+        approve_front(cx);
+        let refused = answer_of(cx, &blocked);
+        assert_eq!(refused.status, crate::agent::Status::Failed);
+        assert!(
+            !refused.text.contains("Robin") && !refused.text.contains(dir.path().to_str().unwrap())
+        );
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_files(vec![second.clone()], window, cx)
+        });
+        drive_until(cx, |cx| {
+            workspace.read_with(cx, |w, _| {
+                w.profile()
+                    .unwrap()
+                    .session
+                    .active_query_tab()
+                    .is_some_and(|q| q.data_file.is_some() && q.id != tab)
+            })
+        });
+        let (tab2, b) = active_file(cx);
+        assert_ne!(a, b);
+        assert!(!tables(cx).contains(&b));
+        share(cx);
+        let joined = query(
+            cx,
+            &format!("SELECT customer, amount FROM {a} JOIN {b} USING (id)"),
+        );
+        assert!(
+            joined.contains("Robin") && joined.contains("12"),
+            "{joined}"
+        );
+        workspace.read_with(cx, |w, _| assert!(!w.agent.lanes.contains_key("files")));
+        std::fs::remove_file(&second).unwrap();
+        assert!(list(cx).contains("moved"));
+        assert!(tables(cx).contains("moved"));
+        workspace.update_in(cx, |w, window, cx| w.close_buffer(tab2, window, cx));
+        settle(cx);
+        assert!(tables(cx).contains(&a));
+        workspace.update_in(cx, |w, window, cx| w.close_buffer(tab, window, cx));
+        settle(cx);
+        assert!(list(cx).contains("unavailable"));
         quit(workspace, cx);
     });
 }
@@ -27325,7 +27629,8 @@ fn list_connections_names_each_engine_by_name_and_engine_only(cx: &mut TestAppCo
         // What the window shows of a connection, and nothing about where it
         // is or how to get in.
         let shown = [
-            "active", "database", "engine", "mode", "name", "project", "schema", "state", "tabs",
+            "active", "database", "engine", "mode", "name", "note", "project", "reason", "schema",
+            "state", "tabs",
         ];
         for (entry, wanted) in listed.iter().zip(&expected) {
             let entry = entry.as_object().expect("a connection is an object");

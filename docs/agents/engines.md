@@ -1552,8 +1552,30 @@ carries, engine by engine:
 - **DuckDB is opened per call and dropped when the call ends.** A second DuckDB
   instance's view of a file is frozen at open, so a kept one would read a copy
   that goes stale as the user commits. Databases attached to the user's
-  instance are not attached on the agent's, so agents cannot see them, and an
-  in-memory profile is refused: it exists only inside the user's own instance.
+  instance are not attached on the agent's.
+- **In-memory DuckDB exposes only explicitly granted data tabs.**
+  `open_data_tabs` records the canonical path and file identity on the new
+  query tab. Neither the path grant nor its visibility flag is serialized.
+  The visibility dialog grants its captured tabs only. A subsequent open
+  needs another confirmation, including when profile visibility was saved.
+  Closing a shared tab or changing grants ends pending calls. Check the file
+  identity and timestamps on each read and refuse the set on a mismatch.
+  Reopen and grant again after a move or change. Relation names use a
+  sanitized stem plus a digest of the canonical path, independent of tab order.
+- **Materialize before running agent SQL.** On Unix the trusted reader
+  receives an already verified file descriptor via `/dev/fd`, avoiding
+  glob expansion and path substitution. Disable Hive partition inference.
+  Load spreadsheets directly using the same calamine inference as the editor.
+  Never register the Rust `read_xlsx` function on this instance, since it
+  bypasses DuckDB's filesystem. Use ordinary tables so the catalog carries
+  no source paths and a read-only transaction protects the data. Clear the
+  queryable proxy and secrets settings and disable persistent secrets. Disable
+  external access and lock the configuration before handing off to the
+  agent. Fail the open if any step fails. These controls are instance-local
+  and supplement the existing SQL gate and DuckDB write refusal.
+  Suppress raw driver errors, editor SQL and object previews on this profile.
+  Query receipts can back dashboard snapshots, without refresh SQL or
+  persisted file grants.
 - **A SQLite file not in WAL mode makes a commit wait for an agent's read.** A
   reader holds off the writer's commit lock until it ends, so the user's commit
   can wait and then fail with `database is locked`. A file in WAL mode does

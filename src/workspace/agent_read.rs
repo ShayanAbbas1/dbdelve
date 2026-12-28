@@ -679,6 +679,7 @@ fn shaped(
     result: &QueryResult,
     outcome: Option<Result<Box<chat_result::ResultSet>, String>>,
     preview: bool,
+    files: bool,
 ) -> Shaped {
     let mut table = table_of(engine, result);
     let total = table.total;
@@ -705,6 +706,17 @@ fn shaped(
             if more { " (capped)" } else { "" }
         );
         Some(summary.as_str())
+    } else {
+        note
+    };
+    let combined;
+    let note = if files {
+        combined = [Some(crate::db::data_file::FILES_NOTE), note]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" ");
+        Some(combined.as_str())
     } else {
         note
     };
@@ -787,7 +799,10 @@ impl Workspace {
             name: profile_name,
             config,
         } = profile;
-        if let Some(refusal) = config.agent_refusal() {
+        if let Some(refusal) = self
+            .sole_profile(&profile_id)
+            .and_then(Profile::checked_agent_refusal)
+        {
             // Before a lane exists: nothing is opened for a profile an agent
             // cannot read.
             self.agent_answered(
@@ -965,7 +980,24 @@ impl Workspace {
         // call starts.
         let open = self.agent.opener.unwrap_or(open_agent);
         let mut reused = cached.is_some();
+        let files = config.lives_with_its_connection();
         let mut opening = match cached {
+            _ if files => {
+                let mut inputs = Vec::new();
+                if let Some(profile) = self.sole_profile(profile_id) {
+                    let mut seen = std::collections::HashSet::new();
+                    inputs.extend(
+                        profile
+                            .agent_files()
+                            .filter(|file| seen.insert(file.path()))
+                            .cloned(),
+                    );
+                }
+                let timeout = agent_timeout(config.statement_timeout());
+                spawn_blocking(cx.background_executor(), move || {
+                    Connection::open_agent_files(&inputs, timeout).map(|db| (db, Vec::new()))
+                })
+            }
             Some(cached) => gpui::Task::ready(Ok(cached)),
             None => open(
                 cx.background_executor(),
@@ -1001,7 +1033,8 @@ impl Workspace {
                             preview,
                         });
                         move || {
-                            let ran = run_work(work, connection, hidden, &cancel, engine, origin);
+                            let ran =
+                                run_work(work, connection, hidden, &cancel, engine, origin, files);
                             // Asked only of a connection that sat idle between
                             // calls and then failed: the driver learns the
                             // server dropped it from the statement that finds
@@ -1169,7 +1202,16 @@ impl Workspace {
                 // closes it without `is_lost` knowing (D-02). The cost is one
                 // reopen after a failed statement.
                 lane.connection = None;
-                let text = scrubbed(&error.message, &hidden);
+                // Even an error from an extension catalog can name the
+                // user's home directory when external access is disabled.
+                let text = if lane.opened_from.lives_with_its_connection() {
+                    format!(
+                        "Could not run this read. {} Use list_tables for available names. External access is disabled.",
+                        crate::db::data_file::FILES_NOTE
+                    )
+                } else {
+                    scrubbed(&error.message, &hidden)
+                };
                 ended.error = Some(audited_error(&text));
                 (Status::Failed, text)
             }
@@ -1462,9 +1504,17 @@ fn run_work(
     cancel: &CancelToken,
     engine: Engine,
     origin: Option<ChatRead>,
+    files: bool,
 ) -> Ran {
+    let note = if files {
+        Some(crate::db::data_file::FILES_NOTE)
+    } else {
+        engine.agent_catalog_note()
+    };
     match work {
-        AgentWork::Query { sql, .. } => read_on(connection, hidden, &sql, cancel, engine, origin),
+        AgentWork::Query { sql, .. } => {
+            read_on(connection, hidden, &sql, cancel, engine, origin, files)
+        }
         AgentWork::Databases => {
             let listed = list_databases(&connection, engine, cancel);
             Ran::Listed {
@@ -1473,27 +1523,17 @@ fn run_work(
                 listed,
             }
         }
-        AgentWork::Catalog { schema } => list_on(
-            connection,
-            hidden,
-            schema.as_deref(),
-            engine.agent_catalog_note(),
-            cancel,
-        ),
+        AgentWork::Catalog { schema } => {
+            list_on(connection, hidden, schema.as_deref(), note, cancel)
+        }
         AgentWork::Explain { statement } => {
             explain_on(connection, hidden, &statement, cancel, engine)
         }
-        AgentWork::Structure { schema, table, ddl } => describe_on(
-            connection,
-            hidden,
-            &schema,
-            &table,
-            ddl,
-            engine.agent_catalog_note(),
-            cancel,
-        ),
+        AgentWork::Structure { schema, table, ddl } => {
+            describe_on(connection, hidden, &schema, &table, ddl, note, cancel)
+        }
         AgentWork::Search { query } => {
-            let listed = search(&connection, &query, engine.agent_catalog_note(), cancel);
+            let listed = search(&connection, &query, note, cancel);
             Ran::Listed {
                 connection,
                 hidden,
@@ -1520,6 +1560,7 @@ fn read_on(
     cancel: &CancelToken,
     engine: Engine,
     origin: Option<ChatRead>,
+    files: bool,
 ) -> Ran {
     let result = connection.query(
         sql,
@@ -1541,7 +1582,7 @@ fn read_on(
                 chat_result::ResultSet::capture(&o.id, &o.config, &connection, sql, &result)
                     .map(Box::new)
             });
-            shaped(engine, &result, outcome, preview)
+            shaped(engine, &result, outcome, preview, files)
         })
         .map_err(|error| with_similar_tables(&connection, error, cancel));
     Ran::Done {
@@ -3319,7 +3360,7 @@ mod tests {
         let mut read = chat_result::ResultSet::for_test(1, "unused");
         read.data = std::sync::Arc::new(result);
         let data = read.data.clone();
-        let reply = shaped(Engine::Sqlite, &data, Some(Ok(Box::new(read))), true);
+        let reply = shaped(Engine::Sqlite, &data, Some(Ok(Box::new(read))), true, false);
         let sample = reply.capture.unwrap().sample_input();
         let sent = reply.text.matches(&long).count();
         assert!((1..5).contains(&sent));
@@ -3346,6 +3387,7 @@ mod tests {
             &result,
             Some(Err("unavailable".into())),
             true,
+            false,
         );
         assert_eq!(preview.rows, Some((5, result::Total::Exact(6))));
         assert!(!preview.text.contains("private-sixth-row"));
@@ -3458,6 +3500,7 @@ mod tests {
             &CancelToken::default(),
             Engine::Sqlite,
             None,
+            false,
         );
         let Ran::Done {
             result, connection, ..

@@ -615,7 +615,36 @@ there.
 With agent access off, or DBDelve closed, every tool answers that DBDelve is
 not running or its agent access is off.
 
-The agent integration is not available on Windows.
+### Query open files with an agent
+
+Open a CSV, TSV, text, JSON, Parquet or spreadsheet file from the command
+palette or drop it on the window. In **AI Features → Connections agents can
+reach**, add **Files** (or the in-memory DuckDB connection DBDelve used).
+Review the open files and choose **Make visible**. If the connection was
+already visible, use **Share open files…** there. This grants access to the
+listed files for agents with access to that connection. Close any private
+file tabs before confirming. Later opens stay private until you share again.
+
+Choose the connection in a new chat. Standalone MCP clients use their own
+access. The picker disables an unavailable shared connection and
+`list_connections` gives the reason. Ask the agent to list tables in
+`main`, then use the returned names in ordinary SELECTs or joins. Each
+name starts with `file_` and includes a suffix that distinguishes files
+with the same name. The agent can build a dashboard from a query preview.
+These dashboards are snapshots. Run a new query for updated rows.
+
+- Each call reads a fresh copy of the shared files. In-memory tables, views,
+  attached databases and query buffers stay private. The normal policies
+  still apply. Agent SQL cannot read paths or URLs or write to DuckDB.
+- If a file moves, disappears or changes on disk, reads of the set stop.
+  Close the affected tab and reopen and share the file to use the new
+  version. Reopening the same path gives the same name.
+- Closing the last shared tab for a file removes it from future calls.
+  Hiding the connection or restarting clears file grants. Restoring or
+  editing a query never grants access. Already delivered rows and saved
+  dashboard snapshots can still contain file data.
+
+Agent integration is available on macOS and Linux.
 
 ## Updating
 

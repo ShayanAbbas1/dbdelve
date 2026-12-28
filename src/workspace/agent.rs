@@ -40,6 +40,8 @@ use crate::{
 /// What the agent bridge holds while it is running.
 #[derive(Default)]
 pub(crate) struct AgentState {
+    /// Exactly the data tabs offered when the visibility dialog opened.
+    pub(super) visibility_files: Vec<(u64, String)>,
     /// The socket and the task that drains it, or nothing when no bridge runs.
     /// Dropping it is what stops listening.
     pub(crate) bridge: Option<Bridge>,
@@ -1012,6 +1014,12 @@ impl Workspace {
         let Some(profile) = self.profiles.get(index) else {
             return;
         };
+        self.agent.visibility_files = profile
+            .session
+            .queries
+            .iter()
+            .filter_map(|tab| Some((tab.id, tab.data_file.as_ref()?.relation.clone())))
+            .collect();
         self.agent_visibility_blocks_commits = profile.config.commit_wait_on_file();
         self.agent_visibility_prompt = Some(profile.id.clone());
         cx.notify();
@@ -1086,6 +1094,21 @@ impl Workspace {
         }
         self.agent_visibility_prompt = None;
         profile.agent_visible = true;
+        if profile.config.lives_with_its_connection() {
+            for (tab_id, relation) in self.agent.visibility_files.drain(..) {
+                if let Some(tab) = profile.session.query_tab_mut(tab_id)
+                    && tab
+                        .data_file
+                        .as_ref()
+                        .is_some_and(|file| file.relation == relation)
+                {
+                    tab.file_shared = true;
+                }
+            }
+            // A queued query or a review admitted before this grant must
+            // never execute over a different set of files.
+            self.reject_calls_for(id, cx);
+        }
         self.agent.visibility_choices.insert(id.to_string());
         self.remember_profiles(cx);
         cx.notify();
@@ -1105,6 +1128,7 @@ impl Workspace {
             self.agent_visibility_prompt = None;
         }
         profile.agent_visible = false;
+        profile.clear_file_grants();
         self.agent.visibility_choices.insert(id.to_string());
         self.reject_calls_for(id, cx);
         true
@@ -1914,6 +1938,7 @@ impl Workspace {
                         .is_some_and(|target| !profile.config.retargets(&target))
             });
             if profile.agent_visible && !visible {
+                profile.clear_file_grants();
                 hidden.push(profile.id.clone());
             }
             profile.agent_visible = visible;
@@ -1941,9 +1966,12 @@ impl Workspace {
         self.adopt_saved_visibility(cx)
     }
 
-    /// The mode an agent's call to `profile` is judged under: the lower of the
-    /// window's own and the one the file held at the last read.
+    /// File grants are always read-only. Otherwise take the lower of the
+    /// window's mode and the one the file held at the last read.
     pub(crate) fn agent_mode(&self, profile: &Profile) -> Mode {
+        if profile.config.lives_with_its_connection() {
+            return Mode::ReadOnly;
+        }
         let mode = profile.effective_mode();
         self.agent
             .saved_modes
@@ -2538,9 +2566,9 @@ impl Workspace {
                         AuditVerdict::held_by(verdict),
                     ),
                     SqlPolicyDecision::Ask { is_write, .. } => {
-                        let refusal = resolved
-                            .config
-                            .agent_refusal()
+                        let refusal = self
+                            .sole_profile(&resolved.id)
+                            .and_then(Profile::checked_agent_refusal)
                             .or_else(|| resolved.config.agent_write_refusal().filter(|_| is_write));
                         match refusal {
                             Some(refusal) => (
@@ -2593,10 +2621,7 @@ impl Workspace {
                         }
                     }
                     SqlPolicyDecision::RunWrite => {
-                        let refusal = resolved
-                            .config
-                            .agent_refusal()
-                            .or_else(|| resolved.config.agent_write_refusal());
+                        let refusal = resolved.config.agent_write_refusal();
                         if let Some(refusal) = refusal {
                             (
                                 Status::RefusedByGate,
@@ -2992,6 +3017,29 @@ impl Workspace {
                         return;
                     }
                 };
+                // A restored buffer can still contain a generated path,
+                // and object previews would execute on the user's instance.
+                if resolved.config.lives_with_its_connection()
+                    && matches!(tool, Tool::ListTabs | Tool::ReadQueryTab | Tool::OpenTable)
+                {
+                    let text = "Tabs and editor SQL are private here. Use list_tables and execute_sql on shared files.";
+                    self.agent_answered(
+                        id,
+                        tool,
+                        Some(resolved.name),
+                        None,
+                        &reply,
+                        Reply {
+                            status: Status::RefusedByGate,
+                            text: text.into(),
+                        },
+                        CallFacts {
+                            elapsed_ms: elapsed_ms(arrived),
+                            ..Default::default()
+                        },
+                    );
+                    return;
+                }
                 if tool == Tool::RenderDashboard {
                     match self.prepare_dashboard_tool(&resolved.id, &args) {
                         Ok(None) => {}
@@ -3299,6 +3347,27 @@ impl Workspace {
         self.profiles
             .iter()
             .filter(move |profile| profile.agent_visible && ids[profile.id.as_str()] == 1)
+    }
+
+    /// Keep unavailable entries discoverable without ever offering a
+    /// hidden profile or guessing which of two equal names a caller meant.
+    pub(super) fn agent_choices(&self) -> Vec<(&Profile, Option<&'static str>)> {
+        let profiles: Vec<_> = self.agent_reachable_profiles().collect();
+        let mut names = HashMap::new();
+        for profile in &profiles {
+            *names.entry(profile.name.as_str()).or_insert(0) += 1;
+        }
+        profiles
+            .into_iter()
+            .map(|p| {
+                let reason = if names[p.name.as_str()] > 1 {
+                    Some("More than one shared connection has this name.")
+                } else {
+                    p.agent_refusal()
+                };
+                (p, reason)
+            })
+            .collect()
     }
 
     /// The profile with this id, when exactly one has it.

@@ -380,19 +380,12 @@ impl Workspace {
                 .is_some_and(|chat| chat.connections.contains(id))
     }
 
-    fn chat_profiles(&self) -> Vec<&Profile> {
-        if !self.chat_tools_available() {
-            return Vec::new();
+    fn chat_profiles(&self) -> Vec<(&Profile, Option<&'static str>)> {
+        if self.chat_tools_available() {
+            self.agent_choices()
+        } else {
+            Vec::new()
         }
-        // The bridge addresses connections by name. Two visible homonyms
-        // cannot be distinguished by a caller, even given a unique ID here.
-        let mut profiles: Vec<_> = self.agent_reachable_profiles().collect();
-        let mut names = HashMap::new();
-        for p in &profiles {
-            *names.entry(p.name.as_str()).or_insert(0) += 1;
-        }
-        profiles.retain(|p| names[p.name.as_str()] == 1 && p.config.agent_refusal().is_none());
-        profiles
     }
 
     fn chat_selection_valid(&self, ids: &HashSet<String>) -> bool {
@@ -400,7 +393,9 @@ impl Workspace {
             || self
                 .chat_profiles()
                 .iter()
-                .filter(|p| ids.contains(&p.id))
+                .filter(|(p, reason)| {
+                    ids.contains(&p.id) && reason.is_none() && p.checked_agent_refusal().is_none()
+                })
                 .count()
                 == ids.len()
     }
@@ -414,7 +409,7 @@ impl Workspace {
     pub(super) fn chat_dashboard_available(&self) -> bool {
         self.settings.agent_policy.get(PolicyRow::ExecuteSqlReads) != PolicyLevel::Deny
             && self.profile().is_some_and(|active| {
-                active.config.agent_refusal().is_none()
+                active.agent_refusal().is_none()
                     && self
                         .agent_profile(&active.name)
                         .is_ok_and(|profile| profile.id == active.id)
@@ -613,6 +608,28 @@ Use bar, line, area or scatter. Use distinct exact names or zero-based indexes f
                 chat.recent.pop_front();
             }
             chat.recent.push_back(result);
+        }
+    }
+
+    pub(super) fn forget_chat_results(&mut self, profile_id: Option<&str>) {
+        let Some(chat) = &mut self.chat else {
+            return;
+        };
+        let revoked = |result: &ResultSet| profile_id.is_none_or(|id| result.profile_id == id);
+        chat.recent.retain(|result| !revoked(result));
+        // An existing layout refers to its inputs by index. Expire the
+        // whole proposal if even one of its inputs lost its grant.
+        for turn in &mut chat.turns {
+            if turn.results.iter().any(revoked) {
+                turn.results.clear();
+            }
+        }
+        if chat
+            .pending_script
+            .as_ref()
+            .is_some_and(|(_, results)| results.iter().any(revoked))
+        {
+            chat.pending_script = None;
         }
     }
 
@@ -959,7 +976,7 @@ Use bar, line, area or scatter. Use distinct exact names or zero-based indexes f
         let profiles = self.chat_profiles();
         let selected = profiles
             .iter()
-            .filter(|p| chat.connections.contains(&p.id))
+            .filter(|(p, reason)| reason.is_none() && chat.connections.contains(&p.id))
             .count();
         let valid = selected == chat.connections.len();
         let current = grid.map(ResultGrid::fetched_revision);

@@ -355,7 +355,9 @@ fn allowed(config: &ConnectionConfig, statement: &str, version: Option<u32>) -> 
     let engine = config.engine();
     statement.len() <= MAX_SQL_BYTES
         && !statement.contains('\0')
-        && config.agent_refusal().is_none()
+        // Open file grants are session-only. A saved query cannot
+        // reproduce them, so these boards keep their snapshot only.
+        && !config.lives_with_its_connection()
         && sql::snapshot_read(engine, statement)
         && matches!(
             sql::agent_gate_on(
