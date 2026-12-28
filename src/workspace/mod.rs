@@ -531,7 +531,7 @@ pub(crate) struct Workspace {
     /// Numbers each picker open, so a listing that lands after the dialog
     /// closed, or after another went up, is not applied.
     pub(crate) last_filter_request: u64,
-    /// The New User, New Role, Edit or Reset Password dialog.
+    /// The New User, New Role, Edit or Change Password dialog.
     pub(crate) role_form: Option<RoleForm>,
     /// The CSV Options dialog. The workspace's, not a connection's: the
     /// options are app-wide.

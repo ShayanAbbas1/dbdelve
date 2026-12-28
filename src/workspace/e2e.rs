@@ -13583,8 +13583,8 @@ fn a_right_click_on_a_users_row_offers_the_detail_panels_actions_for_that_row(
             }
             press(cx, "enter");
         };
-        // bo: Edit…, Show Grants, Reset Password…, Copy DROP ROLE,
-        // Deactivate…. The right click picks the row first, as a left one
+        // bo: Edit…, Show Grants, Change Password…, Copy DROP ROLE,
+        // Block Login…. The right click picks the row first, as a left one
         // does.
         menu_item(cx, "users-row-bo", 0);
         assert_eq!(*events.borrow(), ["select bo", "edit bo"]);
@@ -13904,7 +13904,7 @@ fn a_second_role_change_is_refused_while_one_runs_and_the_first_keeps_its_slot(
             };
             let refused = workspace.review_role_change(
                 &id,
-                "Deactivate login",
+                "Block login",
                 crate::db::roles::set_login("ana", false),
                 window,
                 cx,
