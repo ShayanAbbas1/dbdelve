@@ -60,6 +60,7 @@ jobs:
       plugins: ${{ steps.select.outputs.plugins }}
       workers: ${{ steps.select.outputs.workers }}
       packaged: ${{ steps.select.outputs.packaged }}
+      native_host: ${{ steps.select.outputs.native_host }}
     steps:
       - &checkout
         name: checkout
@@ -149,8 +150,10 @@ jobs:
           cargo test -p dbdelve-plugin-protocol -p dbdelve-plugin-echo -p dbdelve-plugin-odbc
       - name: driver performance gate tests
         run: python3 -B dev/driver-benchmark-test.py
-      - name: packaged app driver tests
-        if: needs.plan.outputs.packaged == 'true'
+      - &packaged-tests
+        name: packaged app driver tests
+        if: needs.plan.outputs.packaged == 'true' && (github.job == 'linux' || needs.plan.outputs.native_host == 'true')
+        shell: bash
         run: >-
           cargo nextest run --locked --no-default-features --features desktop
           -E 'test(db::remote::) | test(drivers::) | test(driver_setup)
@@ -342,7 +345,7 @@ jobs:
             -E 'test(external::db2::) - test(live_db2_through_a_tunnel)'
 
   # Match the default features cached by main. A desktop-only build here
-  # recompiles bundled DuckDB. Linux checks the packaged driver configuration.
+  # recompiles bundled DuckDB. Only host changes need both configurations.
   # Each nextest process has its own HOME lock for the workspace tests.
   macos:
     needs: plan
@@ -360,6 +363,7 @@ jobs:
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: test
         run: cargo nextest run --locked
+      - *packaged-tests
       - *plugins
       # The patched adapter has a main-thread AppKit test harness outside
       # the default workspace members.
@@ -384,6 +388,7 @@ jobs:
       # The storage tests are what exercise the APPDATA paths.
       - name: test
         run: cargo nextest run --locked
+      - *packaged-tests
       - *plugins
       # The backdrop blur's Direct3D WARP pixel tests live in the vendored
       # DirectX renderer, which isn't a workspace member, so `cargo test` alone

@@ -128,6 +128,23 @@ class Selection(unittest.TestCase):
         with patch("subprocess.check_output", side_effect=subprocess.CalledProcessError(1, "git")):
             self.assertEqual(plan("pull_request", "base"), EVERYTHING)
 
+    def test_native_packaged_host_is_targeted(self):
+        for path in ("src/workspace/driver_manager.rs", "src/store/driver_migrations.rs",
+                     "src/drivers.rs", "src/db/remote/host.rs", "src/db/remote.rs",
+                     ".github/workflows/ci.yml", "Cargo.toml"):
+            selected = self.selection(path)
+            self.assertTrue(selected.native_host and selected.packaged, path)
+            self.assertTrue(DESKTOP <= selected.suites, path)
+        for path in ("src/workspace/e2e.rs", "src/workspace/mod.rs", "src/db/redis.rs"):
+            selected = self.selection(path)
+            self.assertTrue(selected.packaged)
+            self.assertFalse(selected.native_host)
+        mixed = self.selection("src/drivers.rs", "src/db/redis.rs")
+        self.assertTrue(mixed.native_host)
+        self.assertEqual(mixed.workers, DRIVERS)
+        self.assertTrue(self.selection("src/views.rs", force=True).native_host)
+        self.assertFalse(self.selection("src/views.rs", event="push").native_host)
+
     def test_worker_selection(self):
         self.assertEqual(self.selection("README.md").workers, set())
         self.assertEqual(self.selection("src/views.rs").workers, set())

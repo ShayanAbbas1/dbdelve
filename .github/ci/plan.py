@@ -43,9 +43,10 @@ class Plan(NamedTuple):
     suites: set
     workers: set
     packaged: bool
+    native_host: bool
 
 
-EVERYTHING = Plan(FULL, DRIVERS, True)
+EVERYTHING = Plan(FULL, DRIVERS, True, True)
 
 
 def workers(path):
@@ -223,16 +224,25 @@ def plan(event, base, force=False, draft=False):
         selected = set()
         drivers = set()
         packaged = False
+        native_host = False
         for name in names.rstrip(b"\0").split(b"\0"):
             path = os.fsdecode(name)
             jobs = suites(path)
             affected = workers(path)
             drivers.update(affected)
+            # Only the packaged host launches downloadable drivers. Exercise
+            # its OS-specific paths without a second build for every UI edit.
+            if path.startswith(("src/db/remote/", ".github/ci/", ".cargo/")) or path in {
+                "src/db/remote.rs", "src/drivers.rs", "src/store/driver_migrations.rs",
+                "src/workspace/driver_manager.rs", "Cargo.toml", "build.rs",
+                ".github/workflows/ci.yml", ".github/workflows/drivers.yml",
+            }:
+                native_host = True
             if path.startswith(("src/db/conformance/", "src/palette/")) or path in {
                 "src/db/conformance.rs", "src/db/driver_benchmark.rs", "src/db/driver_capabilities.rs",
-                "src/db/remote/release.rs", "src/palette.rs", "src/connection_form.rs",
+                "src/palette.rs", "src/connection_form.rs",
                 "src/settings_panel.rs", "src/session.rs", "src/store.rs", "src/update.rs",
-                "src/update/download.rs", "src/workspace/driver_manager.rs", "src/workspace/e2e.rs",
+                "src/update/download.rs", "src/workspace/e2e.rs",
                 "src/workspace/forms.rs", "src/workspace/mod.rs", "src/workspace/profiles.rs",
                 "src/workspace/sidebar.rs", "src/workspace/welcome.rs",
             }:
@@ -262,7 +272,7 @@ def plan(event, base, force=False, draft=False):
             # Keep main's platform caches warm. Only check workers affected
             # by this merge, unless the diff was missing or explicitly forced.
             selected = FULL
-        return Plan(selected, drivers, packaged or bool(drivers))
+        return Plan(selected, drivers, packaged or bool(drivers) or native_host, native_host)
     except (OSError, subprocess.CalledProcessError):
         print("Missing base diff, running all suites.")
         return EVERYTHING
@@ -277,6 +287,7 @@ if __name__ == "__main__":
     with open(os.environ["GITHUB_OUTPUT"], "a") as output:
         print("workers=" + " ".join(sorted(selected.workers)), file=output)
         print(f"packaged={str(selected.packaged).lower()}", file=output)
+        print(f"native_host={str(selected.native_host).lower()}", file=output)
         for suite in sorted(FULL):
             print(f"{suite}={str(suite in selected.suites).lower()}", file=output)
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
@@ -284,5 +295,8 @@ if __name__ == "__main__":
         print(", ".join(sorted(selected.suites)) or "No Rust suites needed", file=summary)
         if selected.workers:
             print("\nDriver workers: " + ", ".join(sorted(selected.workers)), file=summary)
+        if selected.packaged:
+            hosts = selected.suites & DESKTOP if selected.native_host else {"linux"}
+            print("\nPackaged driver tests on " + ", ".join(sorted(hosts)), file=summary)
         if draft:
             print("\nMarking this PR ready rechecks all affected suites.", file=summary)
