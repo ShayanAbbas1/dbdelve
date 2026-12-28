@@ -169,7 +169,7 @@ impl Workspace {
             }
         } else {
             format!(
-                "Save the layout and {} locally, including filtered-out rows. SQL is excluded. Existing saves are kept.",
+                "Save the layout and {} locally, including filtered-out rows. The refresh query isn’t saved. Existing saves are kept.",
                 dataset_summary(&canvas.board)
             )
         };

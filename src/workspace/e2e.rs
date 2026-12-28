@@ -56491,6 +56491,39 @@ fn dashboard_refresh_follows_filter_values_and_keeps_its_identity(cx: &mut TestA
 }
 
 #[gpui::test]
+fn dashboard_source_edits_are_guarded_even_after_saving_the_snapshot(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        resize_to(&workspace, cx, 1350., false);
+        run_in_front(&workspace, cx, "select name,id from birds order by id");
+        workspace.update_in(cx, |w, window, cx| w.open_board(String::new(), window, cx));
+        settle(cx);
+        click_selector(cx, "board-save");
+        click_selector(cx, "board-save-confirm");
+        let dirty = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |w, cx| w.board().unwrap().unsaved(cx))
+        };
+        assert!(!dirty(cx));
+        click_selector(cx, "board-filter-0");
+        assert!(!dirty(cx));
+        click_selector(cx, "board-edit");
+        cx.simulate_input(" ");
+        settle(cx);
+        assert!(dirty(cx));
+        press(cx, "escape");
+        assert!(cx.debug_bounds("board-leave-save").is_none());
+        click_selector(cx, "board-leave-cancel");
+        assert!(dirty(cx));
+        click_selector(cx, "board-close");
+        click_selector(cx, "board-leave-discard");
+        assert!(!dirty(cx));
+        click_selector(cx, "board-close");
+        assert!(workspace.read_with(cx, |w, _| w.board().is_none()));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn unsaved_dashboard_blocks_close_and_quit_until_decided(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
