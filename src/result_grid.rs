@@ -30,7 +30,7 @@ use crate::{
         color::{Rgba, Srgb},
         fonts, layout, theme,
     },
-    ui::{Control, Tone, choices_text, icon_button},
+    ui::{Control, Tone, choices_text, clipped_line, icon_button},
 };
 
 pub use crate::export::COPIED_ROWS_TEXT_LIMIT;
@@ -118,6 +118,12 @@ const MIN_COLUMN_WIDTH: f32 = 60.0;
 /// long text column would otherwise take the screen to show one value, which
 /// the row inspector shows better.
 const MAX_FITTED_WIDTH: f32 = 400.0;
+/// How wide a header's tooltip grows before it wraps, and how much of a
+/// comment it holds, on one paragraph: a tooltip has no width of its own and
+/// does not scroll, and a comment can be any length and any number of lines.
+/// The Structure tab keeps all of it.
+const TOOLTIP_MAX_WIDTH: f32 = 480.0;
+const TOOLTIP_COMMENT_CHARS: usize = 300;
 /// How many of the first rows a column is fitted to: a screenful and then
 /// some, so a column is sized by what is seen first, and fitting stops costing
 /// anything once they are in.
@@ -559,6 +565,10 @@ pub struct ResultGrid {
     /// it does. For showing only: `result.columns` keeps the type the driver
     /// gave, which filtering, editing and export read.
     enums: Option<Vec<(usize, EnumColumn)>>,
+    /// What hovering a column's header says, by index into `columns`: its
+    /// comment, clipped, then an enum's values. Marked where the structure
+    /// arrives, and joined there because a header is drawn every frame.
+    tooltips: Vec<(usize, SharedString)>,
     /// The hover group each key column's cells share, one per key column and
     /// built where the keys are marked. `render_td` runs for every visible cell
     /// every frame, and a group named there would be a `format!` per cell per
@@ -823,6 +833,7 @@ impl ResultGrid {
             marked: self.marked.clone(),
             primary_key: self.primary_key.clone(),
             enums: self.enums.clone(),
+            tooltips: self.tooltips.clone(),
             engine: self.engine,
             binary_forms: self.binary_forms.clone(),
             ..Self::empty()
@@ -896,6 +907,7 @@ impl ResultGrid {
             marked: std::collections::BTreeSet::new(),
             generated: Vec::new(),
             enums: None,
+            tooltips: Vec::new(),
             follow_groups: Vec::new(),
             reference_menus: Vec::new(),
             primary_key: Vec::new(),
@@ -2338,6 +2350,36 @@ impl ResultGrid {
             .flatten()
             .find(|(column, _)| *column == col)
             .map(|(_, shown)| shown)
+    }
+
+    /// Record what each column's header says on hover, by name for the reason
+    /// [`ResultGrid::mark_foreign_keys`] is.
+    pub fn mark_tooltips(&mut self, columns: &[db::ColumnDefinition]) {
+        let mut tooltips = std::collections::HashMap::new();
+        for column in columns {
+            let comment = column.comment.as_deref().unwrap_or_default();
+            let comment = clipped_line(comment, TOOLTIP_COMMENT_CHARS);
+            let choices = choices_text(&column.choices);
+            let text = match (comment.is_empty(), choices.is_empty()) {
+                (true, true) => continue,
+                (false, true) => comment.into(),
+                (true, false) => choices,
+                (false, false) => format!("{comment}\n\n{choices}").into(),
+            };
+            tooltips.entry(&column.name).or_insert(text);
+        }
+        self.tooltips = self
+            .result
+            .columns
+            .iter()
+            .enumerate()
+            .filter_map(|(col, column)| Some((col, tooltips.get(&column.name)?.clone())))
+            .collect();
+    }
+
+    pub(crate) fn header_tooltip(&self, col: usize) -> Option<SharedString> {
+        let tooltip = self.tooltips.iter().find(|(index, _)| *index == col);
+        tooltip.map(|(_, text)| text.clone())
     }
 
     /// The type to show for a column, never one to act on: see `enums`.
@@ -6091,7 +6133,7 @@ impl ResultGrid {
             .position(|(column, _)| *column == col_ix)
             .map(|position| (position, self.sort[position].1));
         let numeric = self.is_numeric_column(col_ix);
-        let choices = self.enum_column(col_ix).map(|shown| shown.choices.clone());
+        let tooltip = self.header_tooltip(col_ix);
 
         let base = div()
             .id(("column-header", col_ix))
@@ -6125,8 +6167,19 @@ impl ResultGrid {
             })
             // On the whole header, since the type can be hidden, or squeezed
             // out by the name.
-            .when_some(choices, |header, choices| {
-                header.tooltip(move |window, cx| Tooltip::new(choices.clone()).build(window, cx))
+            .when_some(tooltip, |header, text| {
+                header.tooltip(move |window, cx| {
+                    let text = text.clone();
+                    // Bounded in here because the tooltip's own `max_w` cuts
+                    // its text off rather than wrapping it.
+                    Tooltip::element(move |_, _| {
+                        div()
+                            .debug_selector(|| "header-tooltip".into())
+                            .max_w(px(layout::chrome(TOOLTIP_MAX_WIDTH)))
+                            .child(text.clone())
+                    })
+                    .build(window, cx)
+                })
             });
 
         base.children(self.key_icon(col_ix, ConnectionColor::Yellow.swatch()))
@@ -10442,6 +10495,36 @@ mod tests {
         grid.mark_enums(&[]);
         assert!(grid.enums_marked());
         assert!(grid.enum_column(0).is_none());
+    }
+
+    #[test]
+    fn a_header_tooltip_holds_the_comment_and_an_enums_values_within_bounds() {
+        let names = ["id", "mood", "note", "id", "blank"];
+        let mut grid = measured(names.map(column).to_vec(), Vec::new());
+        let defined = |name: &str, comment: &str, choices: &[&str]| db::ColumnDefinition {
+            name: name.into(),
+            data_type: "text".into(),
+            nullable: false,
+            default: None,
+            comment: Some(comment.into()),
+            choices: choices.iter().map(ToString::to_string).collect(),
+        };
+        let long = "x".repeat(TOOLTIP_COMMENT_CHARS + 1);
+        let structure = [
+            defined("id", "The row's\r\n  own key", &[]),
+            defined("mood", "How it felt", &["sad", "ok"]),
+            defined("note", &long, &[]),
+            defined("blank", " \n", &[]),
+        ];
+        grid.mark_tooltips(&structure);
+        // What an unfocused pane draws.
+        let grid = grid.preview();
+        let shown = |col| grid.header_tooltip(col).map(|text| text.to_string());
+        assert_eq!(shown(0).as_deref(), Some("The row's own key"));
+        assert_eq!(shown(1).as_deref(), Some("How it felt\n\nsad\nok"));
+        assert_eq!(shown(2), Some(format!("{}…", &long[1..])));
+        assert_eq!(shown(3), shown(0));
+        assert_eq!(shown(4), None);
     }
 
     #[test]

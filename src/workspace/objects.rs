@@ -1904,7 +1904,7 @@ impl Workspace {
 
     /// Tell a relation tab's grid what its structure says about its columns:
     /// which carry a foreign key, which the server declared `NOT NULL`, which
-    /// have a default, and the values an enum one takes.
+    /// have a default, the values an enum one takes, and their comments.
     ///
     /// Called from both the structure's arrival and the rows', because they are
     /// two requests and either can land last. A completed run replaces the whole
@@ -1970,6 +1970,7 @@ impl Workspace {
             grid.mark_choices(&choices);
             grid.mark_booleans(&structure.columns);
             grid.mark_enums(&structure.columns);
+            grid.mark_tooltips(&structure.columns);
             cx.notify();
         });
     }

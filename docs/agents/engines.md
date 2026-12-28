@@ -702,6 +702,8 @@ Decided, and not to be re-litigated:
   Postgres sends it as hex bytes, read with `�` for a byte that is not UTF-8:
   a SQL_ASCII database stores whatever bytes it is given, and one such comment
   would otherwise fail the whole tab.
+  A relation tab shows it, clipped, as the tooltip of the column's header
+  (`ResultGrid::mark_tooltips`), above an enum's values.
 - **An enum column's values (`ColumnDefinition::choices`) come from the
   catalog, never from the rows**, in the server's own order. Postgres reads
   `pg_enum` in the structure query, through every domain the column's type is
