@@ -2888,24 +2888,38 @@ fn unread_pieces(sql: &str, node: Node<'_>) -> (Vec<Range<usize>>, bool) {
     (pieces, closed)
 }
 
-// A malformed parse can swallow a following transaction into the CTE's
-// ERROR node. Ask the grammar once about the suffix by itself. Only join
-// existing ranges under a recognized block. Never cut or rewrite a range.
+// A failed CTE parse can also consume a following transaction. Reparse
+// that suffix once for block boundaries, blanking subsequent CTEs so
+// the same error cannot obscure another block. Only join ranges of the
+// original buffer. No masked text reaches the gate or the database.
 fn keep_following_blocks(sql: &str, pieces: &mut Vec<Range<usize>>) {
-    let Some(begin) = pieces.iter().skip(1).find(|r| {
-        sql[(*r).clone()]
-            .split_whitespace()
-            .next()
-            .is_some_and(|w| w.eq_ignore_ascii_case("BEGIN"))
-    }) else {
+    let starts = |piece: &Range<usize>, keyword: &str| {
+        let text = &sql[piece.clone()];
+        text.get(..keyword.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(keyword))
+            && !text[keyword.len()..]
+                .starts_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '$'))
+    };
+    let Some(first) = pieces
+        .iter()
+        .enumerate()
+        .skip(1)
+        .find_map(|(i, r)| starts(r, "BEGIN").then_some(i))
+    else {
         return;
     };
-    let offset = begin.start;
+    let offset = pieces[first].start;
+    let mut suffix = sql.as_bytes()[offset..pieces.last().unwrap().end].to_vec();
+    for piece in &pieces[first + 1..] {
+        if starts(piece, "WITH") {
+            suffix[piece.start - offset..piece.end - offset].fill(b' ');
+        }
+    }
     let mut parser = Parser::new();
     let Some(tree) = parser
         .set_language(&tree_sitter_sequel::LANGUAGE.into())
         .ok()
-        .and_then(|_| parser.parse(&sql[offset..pieces.last().unwrap().end], None))
+        .and_then(|_| parser.parse(&suffix, None))
     else {
         return;
     };
@@ -2922,7 +2936,7 @@ fn keep_following_blocks(sql: &str, pieces: &mut Vec<Range<usize>>) {
         }
         if blocks
             .peek()
-            .is_some_and(|b| b.start == earlier.start && later.end <= b.end)
+            .is_some_and(|b| b.start == earlier.start && later.start < b.end)
         {
             earlier.end = later.end;
             return true;
@@ -2954,6 +2968,15 @@ fn as_grammar_reads(engine: Engine, sql: &str) -> Cow<'_, str> {
     // A buffer still being typed may stop tokenizing at an open quote; what
     // came before it is blanked all the same.
     let (tokens, complete) = located_prefix(dialect.as_ref(), sql);
+    // A semicolon inside a nested PostgreSQL comment is never a boundary.
+    // Leave comment-only buffers untouched for the conservative grammar
+    // cross-check in grammar_finds_more_than_comments.
+    let nested_comments = complete
+        && engine.spec().sql.parser_dialect == ParserDialect::PostgreSql
+        && sql.contains("/*")
+        && tokens
+            .iter()
+            .any(|(t, _)| !matches!(t, Token::Whitespace(_) | Token::SemiColon));
     let mut masked: Option<Vec<u8>> = None;
     for (token, range) in tokens {
         let text = &sql[range.clone()];
@@ -2973,6 +2996,14 @@ fn as_grammar_reads(engine: Engine, sql: &str) -> Cow<'_, str> {
             && complete;
         let blank = match token {
             _ if bracketed || dollar_quote => range.clone(),
+            Token::Whitespace(Whitespace::MultiLineComment(_))
+                if nested_comments
+                    && text.starts_with("/*")
+                    && text.ends_with("*/")
+                    && text[2..].contains("/*") =>
+            {
+                range.start + 2..range.end - 2
+            }
             Token::Whitespace(Whitespace::SingleLineComment { prefix, .. })
                 if prefix != "--" && text.starts_with(prefix.as_str()) =>
             {
@@ -8631,6 +8662,19 @@ mod tests {
     }
 
     #[test]
+    fn postgres_nested_comment_contents_never_become_statement_choices() {
+        let first = "WITH x(y) AS (VALUES (1)) SELECT * FROM x";
+        let next = "WITH t(x) AS (VALUES(1)) SELECT /* /* inner */ ; SELECT 'sample'; */ 1";
+        let sql = format!("{first}; {next}");
+        let buffer = Buffer::for_engine(Engine::Postgres, &sql);
+        assert_eq!(queued_texts(&sql, buffer.statements()), [first, next]);
+        assert_eq!(
+            &sql[buffer.statement_at(sql.find("sample").unwrap()).unwrap()],
+            next
+        );
+    }
+
+    #[test]
     fn sqlite_bracketed_names_keep_embedded_semicolons() {
         let cte = "WITH x(y) AS (VALUES (1)) SELECT y AS [a;b] FROM x";
         let sql = format!("{cte}; SELECT 2");
@@ -8657,6 +8701,19 @@ mod tests {
                 Some(0..cte.len())
             );
         }
+    }
+
+    #[test]
+    fn transaction_recovery_keeps_comments_and_handles_repeated_ctes() {
+        let cte = "WITH x(y) AS (VALUES (1)) SELECT * FROM x";
+        let first = "BEGIN/* note */; DELETE FROM t; ROLLBACK /* note */";
+        let next = "BEGIN-- note\n; SELECT 1; COMMIT";
+        let sql = format!("{cte}; {first}; {cte}; {next};");
+        assert_eq!(texts(&sql), [cte, first, cte, next]);
+        assert_eq!(
+            texts(&format!("{cte}; {first}; SELECT 2;")),
+            [cte, first, "SELECT 2"]
+        );
     }
 
     #[test]
