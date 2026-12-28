@@ -57353,7 +57353,7 @@ fn dashboard_exports_a_png_and_only_the_filtered_card_rows(cx: &mut TestAppConte
             cx.simulate_new_path_selection(|_| Some(chosen));
             drive_until(cx, |_| path.exists());
             if file.ends_with("png") {
-                let image = image::load_from_memory(&std::fs::read(path).unwrap()).unwrap();
+                let image = resvg::tiny_skia::Pixmap::load_png(path).unwrap();
                 assert!(image.width() >= 1000 && image.height() >= 200);
             } else {
                 let csv = std::fs::read_to_string(path).unwrap();
