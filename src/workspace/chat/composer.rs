@@ -516,8 +516,8 @@ impl Chat {
         // so a long name truncates inside its picker, clear of the actions.
         let slot = || div().min_w_0().max_w_full().flex_shrink_0();
         let database = || slot().child(self.database_picker(workspace, profiles, t, cx));
-        // Let the pickers wrap at their own widths before either label
-        // gets squeezed out by the fixed attachment and send buttons.
+        // Let the attachment wrap with the pickers. Only Send or Stop
+        // needs a fixed slot at the bottom right.
         let mut pickers = row()
             .flex_1()
             .min_h(side)
@@ -526,7 +526,6 @@ impl Chat {
                 r.child(slot().child(self.model_picker(t, cx)))
             })
             .when(!separate, |r| r.child(database()));
-        let mut actions = row().flex_shrink_0();
         if attached || grid.is_some() {
             let label: String = match (attached, grid) {
                 (true, Some(grid)) if !stale => match grid.columns().len() {
@@ -548,10 +547,17 @@ impl Chat {
                 .when_else(
                     separate,
                     |b| b.px(px(layout::SPACE_XS)).min_w_0().max_w_full(),
-                    |b| b.p_0().w(px(Control::Compact.height())).flex_shrink_0(),
+                    |b| {
+                        b.ml_auto()
+                            .p_0()
+                            .w(px(Control::Compact.height()))
+                            .flex_shrink_0()
+                    },
                 )
                 .when(attached, |b| b.bg(t.element_active))
-                .child(ui::row_icon(t, icon::TABLE))
+                // "Detach columns" and the close icon already identify
+                // a stale attachment. Reserve the rest for the full label.
+                .when(!stale, |b| b.child(ui::row_icon(t, icon::TABLE)))
                 .when(separate, |b| {
                     b.child(ui::button_label(label, Tone::Quiet, Control::Compact, t))
                 })
@@ -559,13 +565,9 @@ impl Chat {
                 .on_click(cx.listener(|w, _, window, cx| {
                     w.toggle_chat_columns(window, cx);
                 }));
-            if separate {
-                pickers = pickers.child(columns);
-            } else {
-                actions = actions.child(columns);
-            }
+            pickers = pickers.child(columns);
         }
-        let actions = actions.when_else(
+        let controls = row().items_end().child(pickers).when_else(
             self.busy,
             |row| {
                 row.child(
@@ -597,7 +599,6 @@ impl Chat {
             },
             |row| row.child(send),
         );
-        let controls = row().items_end().child(pickers).child(actions);
         let warning = if !access {
             Some(self.access_hint())
         } else if stale {
