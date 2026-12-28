@@ -1,7 +1,6 @@
 //! One paint surface per drawing. Even dense paths share a single hit target
 //! and don't create a UI element or retain a VM for each mark.
 use super::*;
-use crate::theme::color::Srgb;
 use gpui::{Bounds, PathBuilder, Pixels, Point, TextAlign, TextRun, point, px, size};
 use visual::drawing::{Geometry, Shape};
 
@@ -64,56 +63,89 @@ impl Measurements {
 }
 
 #[derive(Default)]
-struct Plot(Bounds<Pixels>, HashMap<usize, Bounds<Pixels>>);
+struct Plot {
+    area: Bounds<Pixels>,
+    labels: HashMap<usize, Bounds<Pixels>>,
+    contours: HashMap<usize, Vec<Position>>,
+}
+
+// The native tessellator and SVG renderer both use the even–odd rule.
+// A ray crossing at a shared vertex must only count one adjacent edge.
+fn inside(cursor: Position, vertices: &[Position]) -> bool {
+    let mut inside = false;
+    let mut a = vertices[vertices.len() - 1];
+    for &b in vertices {
+        if (a.y > cursor.y) != (b.y > cursor.y) {
+            let t = f32::from(cursor.y - a.y) / f32::from(b.y - a.y);
+            if cursor.x < a.x + (b.x - a.x) * t {
+                inside = !inside;
+            }
+        }
+        a = b;
+    }
+    inside
+}
 
 impl Plot {
     fn at(&self, x: f32, y: f32) -> Position {
         point(
-            self.0.left() + self.0.size.width * (x / 100.),
-            self.0.top() + self.0.size.height * (y / 100.),
+            self.area.left() + self.area.size.width * (x / 100.),
+            self.area.top() + self.area.size.height * (y / 100.),
         )
     }
 
     fn radius(&self, r: f32) -> Pixels {
-        self.0.size.width.min(self.0.size.height) * (r / 100.)
+        self.area.size.width.min(self.area.size.height) * (r / 100.)
     }
 
     fn hit<'a>(&self, cursor: Position, shapes: &'a [Shape]) -> Option<&'a Shape> {
-        if !self.0.contains(&cursor) {
+        if !self.area.contains(&cursor) {
             return None;
         }
-        let near = |a: Position, b: Position| {
+        let near = |a: Position, b: Position, tolerance: f32| {
             let (dx, dy) = (f32::from(b.x - a.x), f32::from(b.y - a.y));
             let (x, y) = (f32::from(cursor.x - a.x), f32::from(cursor.y - a.y));
             let amount = ((x * dx + y * dy) / (dx * dx + dy * dy).max(f32::EPSILON)).clamp(0., 1.);
-            (x - dx * amount).hypot(y - dy * amount) <= 5.
+            (x - dx * amount).hypot(y - dy * amount) <= tolerance
         };
         shapes
             .iter()
             .enumerate()
             .rev()
             .find(|(i, s)| {
-                (s.tooltip.is_some() || s.filter.is_some())
-                    && match s.geometry {
-                        Geometry::Rect { x, y, w, h } => {
-                            Bounds::from_corners(self.at(x, y), self.at(x + w, y + h))
-                                .contains(&cursor)
-                        }
-                        Geometry::Circle { x, y, r } => {
-                            let c = self.at(x, y);
-                            f32::from(cursor.x - c.x).hypot(f32::from(cursor.y - c.y))
-                                <= f32::from(self.radius(r))
-                        }
-                        Geometry::Line { x, y, x2, y2 } | Geometry::Axis { x, y, x2, y2, .. } => {
-                            near(self.at(x, y), self.at(x2, y2))
-                        }
-                        Geometry::Path { ref points } => points
-                            .windows(2)
-                            .any(|p| near(self.at(p[0][0], p[0][1]), self.at(p[1][0], p[1][1]))),
-                        Geometry::Text { .. } => {
-                            self.1.get(i).is_some_and(|bounds| bounds.contains(&cursor))
-                        }
+                if s.tooltip.is_none() && s.filter.is_none() {
+                    return false;
+                }
+                let tolerance = (s.stroke / 2.).max(5.);
+                match s.geometry {
+                    Geometry::Rect { x, y, w, h } => {
+                        let rect = Bounds::from_corners(self.at(x, y), self.at(x + w, y + h));
+                        rect.contains(&cursor)
+                            && (s.fill || !rect.dilate(-px(s.stroke.max(5.))).contains(&cursor))
                     }
+                    Geometry::Circle { x, y, r } => {
+                        let c = self.at(x, y);
+                        let d = f32::from(cursor.x - c.x).hypot(f32::from(cursor.y - c.y));
+                        let radius = f32::from(self.radius(r));
+                        d <= radius && (s.fill || d >= radius - s.stroke.max(5.))
+                    }
+                    Geometry::Line { x, y, x2, y2 } | Geometry::Axis { x, y, x2, y2, .. } => {
+                        near(self.at(x, y), self.at(x2, y2), tolerance)
+                    }
+                    Geometry::Text { .. } => self
+                        .labels
+                        .get(i)
+                        .is_some_and(|bounds| bounds.contains(&cursor)),
+                    _ => self.contours.get(i).is_some_and(|v| {
+                        (s.fill && inside(cursor, v))
+                            || (s.stroke > 0.
+                                && s.outlines(v).any(|points| {
+                                    points.windows(2).any(|p| near(p[0], p[1], tolerance))
+                                        || s.closed()
+                                            && near(points[0], points[points.len() - 1], tolerance)
+                                }))
+                    }),
+                }
             })
             .map(|(_, s)| s)
     }
@@ -126,16 +158,9 @@ impl Plot {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let stroke = |vertices: &[Position], ink: Srgb, window: &mut Window| {
-            let mut path = PathBuilder::stroke(px(2.));
-            path.add_polygon(vertices, false);
-            if let Ok(path) = path.build() {
-                window.paint_path(path, gpui::Hsla::from(ink));
-            }
-        };
         let text = |pos: Position,
                     label: &str,
-                    ink: Srgb,
+                    ink: gpui::Hsla,
                     tooltip: bool,
                     window: &mut Window,
                     cx: &mut App| {
@@ -145,7 +170,7 @@ impl Plot {
                 &[TextRun {
                     len: label.len(),
                     font: window.text_style().font(),
-                    color: ink.into(),
+                    color: ink,
                     background_color: None,
                     underline: None,
                     strikethrough: None,
@@ -155,11 +180,11 @@ impl Plot {
             let height = px(layout::chrome(18.));
             let pos = point(
                 pos.x
-                    .min(self.0.right() - line.width - px(4.))
-                    .max(self.0.left() + px(4.)),
+                    .min(self.area.right() - line.width - px(4.))
+                    .max(self.area.left() + px(4.)),
                 pos.y
-                    .min(self.0.bottom() - height - px(3.))
-                    .max(self.0.top() + px(3.)),
+                    .min(self.area.bottom() - height - px(3.))
+                    .max(self.area.top() + px(3.)),
             );
             if tooltip {
                 window.paint_quad(
@@ -174,90 +199,115 @@ impl Plot {
             Bounds::new(pos, size(line.width, height))
         };
         let mut painted = Painted {
-            area: self.0,
+            area: self.area,
             ..Default::default()
         };
-        self.1.clear();
+        self.labels.clear();
+        self.contours.clear();
         for (index, shape) in shapes.iter().enumerate() {
             let ink = shape.tone.map_or(t.accent, |tone| tone.apply(t).accent);
-            let tiny = match shape.geometry {
-                Geometry::Rect { w, h, .. } => {
-                    self.0.size.width * (w / 100.) < px(2.)
-                        || self.0.size.height * (h / 100.) < px(2.)
+            let outline = shape.stroke_tone.map_or(ink, |tone| tone.apply(t).accent);
+            let edge = gpui::Hsla::from(outline.alpha(shape.opacity));
+            let ink = gpui::Hsla::from(ink.alpha(if shape.fill { shape.opacity } else { 0. }));
+            let path = |vertices: &[Position], closed: bool, window: &mut Window| {
+                let paint = |vertices: &[Position],
+                             mut path: PathBuilder,
+                             color: gpui::Hsla,
+                             window: &mut Window| {
+                    path.add_polygon(vertices, closed);
+                    if let Ok(path) = path.build() {
+                        window.paint_path(path, color);
+                    }
+                };
+                if shape.fill {
+                    paint(vertices, PathBuilder::fill(), ink, window);
                 }
-                Geometry::Circle { r, .. } => self.radius(r) < px(1.),
-                Geometry::Line { x, y, x2, y2 } | Geometry::Axis { x, y, x2, y2, .. } => {
-                    let d = self.at(x, y) - self.at(x2, y2);
-                    f32::from(d.x).hypot(f32::from(d.y)) < 2.
+                if shape.stroke > 0. {
+                    for points in shape.outlines(vertices) {
+                        paint(points, PathBuilder::stroke(px(shape.stroke)), edge, window);
+                    }
                 }
-                Geometry::Path { ref points } => {
-                    let first = self.at(points[0][0], points[0][1]);
-                    points.iter().all(|[x, y]| {
-                        let d = first - self.at(*x, *y);
-                        f32::from(d.x).hypot(f32::from(d.y)) < 2.
-                    })
-                }
-                Geometry::Text { .. } => false,
             };
-            if tiny {
-                painted.tiny.push(index);
-            }
-            match shape.geometry {
-                Geometry::Rect { x, y, w, h } => window.paint_quad(gpui::fill(
-                    Bounds::from_corners(self.at(x, y), self.at(x + w, y + h)),
-                    gpui::Hsla::from(ink),
-                )),
+            let quad = |bounds| {
+                gpui::fill(bounds, ink)
+                    .border_color(edge)
+                    .border_widths(px(shape.stroke))
+            };
+            let tiny = match shape.geometry {
+                Geometry::Rect { x, y, w, h } => {
+                    let rect = Bounds::from_corners(self.at(x, y), self.at(x + w, y + h));
+                    window.paint_quad(quad(rect));
+                    rect.size.width < px(2.) || rect.size.height < px(2.)
+                }
                 Geometry::Circle { x, y, r } => {
                     let radius = self.radius(r);
                     window.paint_quad(
-                        gpui::fill(
-                            Bounds::new(
-                                self.at(x, y) - point(radius, radius),
-                                size(radius * 2., radius * 2.),
-                            ),
-                            gpui::Hsla::from(ink),
-                        )
+                        quad(Bounds::new(
+                            self.at(x, y) - point(radius, radius),
+                            size(radius * 2., radius * 2.),
+                        ))
                         .corner_radii(radius),
                     );
-                }
-                Geometry::Line { x, y, x2, y2 } => {
-                    stroke(&[self.at(x, y), self.at(x2, y2)], ink, window)
-                }
-                Geometry::Path { ref points } => {
-                    let vertices: Vec<_> = points.iter().map(|[x, y]| self.at(*x, *y)).collect();
-                    stroke(&vertices, ink, window);
+                    radius < px(1.)
                 }
                 Geometry::Text { x, y, ref label } => {
                     let bounds = text(self.at(x, y), label, ink, false, window, cx);
                     painted.labels.push((index, bounds));
                     if shape.filter.is_some() || shape.tooltip.is_some() {
-                        self.1.insert(index, bounds);
+                        self.labels.insert(index, bounds);
                     }
+                    false
                 }
-                Geometry::Axis {
-                    x,
-                    y,
-                    x2,
-                    y2,
-                    start,
-                    finish,
-                } => {
-                    stroke(&[self.at(x, y), self.at(x2, y2)], ink, window);
-                    for i in 0..=4 {
-                        let p = i as f32 / 4.;
-                        let at = self.at(x + (x2 - x) * p, y + (y2 - y) * p);
-                        let offset = if x == x2 {
-                            point(px(5.), px(0.))
-                        } else {
-                            point(px(0.), px(5.))
-                        };
-                        stroke(&[at, at + offset], ink, window);
-                        let label = visual::Format::Compact
-                            .display(start + (finish - start) * f64::from(p));
-                        let bounds = text(at + offset, &label, t.text_muted, false, window, cx);
-                        painted.labels.push((index, bounds));
+                Geometry::Line { x, y, x2, y2 } | Geometry::Axis { x, y, x2, y2, .. } => {
+                    let a = self.at(x, y);
+                    let b = self.at(x2, y2);
+                    path(&[a, b], false, window);
+                    if let Geometry::Axis { start, finish, .. } = shape.geometry {
+                        for i in 0..=4 {
+                            let p = i as f32 / 4.;
+                            let at = self.at(x + (x2 - x) * p, y + (y2 - y) * p);
+                            let offset = if x == x2 {
+                                point(px(5.), px(0.))
+                            } else {
+                                point(px(0.), px(5.))
+                            };
+                            path(&[at, at + offset], false, window);
+                            let label = visual::Format::Compact
+                                .display(start + (finish - start) * f64::from(p));
+                            let bounds = text(
+                                at + offset,
+                                &label,
+                                t.text_muted.alpha(shape.opacity).into(),
+                                false,
+                                window,
+                                cx,
+                            );
+                            painted.labels.push((index, bounds));
+                        }
                     }
+                    let d = a - b;
+                    f32::from(d.x).hypot(f32::from(d.y)) < 2.
                 }
+                _ => {
+                    let vertices: Vec<_> = shape
+                        .vertices(self.area.size.width.into(), self.area.size.height.into())
+                        .into_iter()
+                        .map(|[x, y]| self.area.origin + point(px(x), px(y)))
+                        .collect();
+                    let first = vertices[0];
+                    let tiny = vertices.iter().all(|&p| {
+                        let d = first - p;
+                        f32::from(d.x).hypot(f32::from(d.y)) < 2.
+                    });
+                    path(&vertices, shape.closed(), window);
+                    if shape.filter.is_some() || shape.tooltip.is_some() {
+                        self.contours.insert(index, vertices);
+                    }
+                    tiny
+                }
+            };
+            if tiny {
+                painted.tiny.push(index);
             }
         }
         *measurements.0.borrow_mut() = Some(painted);
@@ -266,7 +316,7 @@ impl Plot {
             text(
                 cursor + point(px(8.), px(8.)),
                 tip,
-                t.text,
+                t.text.into(),
                 true,
                 window,
                 cx,
@@ -353,7 +403,7 @@ pub(super) fn render(
                 |_, _, _| (),
                 move |area, _, window, cx| {
                     let mut plot = bounds.borrow_mut();
-                    plot.0 = area;
+                    plot.area = area;
                     plot.paint(&shapes, &measurements, t, window, cx);
                 },
             )

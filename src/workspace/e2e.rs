@@ -57441,6 +57441,54 @@ fn dashboard_exports_only_the_filtered_snapshot_in_each_format(cx: &mut TestAppC
 }
 
 #[gpui::test]
+fn dashboard_ring_respects_the_hole_and_exports_the_selected_sector(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        resize_to(&workspace, cx, 1480., false);
+        run_in_front(
+            &workspace,
+            cx,
+            "SELECT 'Delivered' AS status, 58 AS orders UNION ALL SELECT 'Transit',27 UNION ALL SELECT 'Delayed',10 UNION ALL SELECT 'Returned',5",
+        );
+        let source = include_str!("../../docs/examples/order-status.luau");
+        workspace.update_in(cx, |w, win, cx| w.open_board(source.into(), win, cx));
+        wait_for_board_script(&workspace, cx);
+        let history = history_sql(&workspace, cx);
+        let dir = tempfile::tempdir().unwrap();
+        for (file, rows) in [("all.html", 4), ("delivered.svg", 1)] {
+            let plot = cx.debug_bounds("board-drawing-0").unwrap();
+            let radius = plot.size.width.min(plot.size.height);
+            let cursor = gpui::point(
+                plot.left() + plot.size.width * 0.30 + radius * if rows == 4 { 0. } else { 0.33 },
+                plot.top() + plot.size.height * 0.5,
+            );
+            cx.simulate_click(cursor, gpui::Modifiers::default());
+            wait_for_board_script(&workspace, cx);
+            workspace.read_with(cx, |w, _| {
+                assert_eq!(w.board().unwrap().visible_rows(), rows)
+            });
+            click_selector(cx, "board-export");
+            cx.simulate_keystrokes(if rows == 4 {
+                "down down enter"
+            } else {
+                "down down down enter"
+            });
+            settle(cx);
+            let path = dir.path().join(file);
+            cx.simulate_new_path_selection(|_| Some(path.clone()));
+            drive_until(cx, |_| path.exists());
+            let doc = std::fs::read_to_string(&path).unwrap();
+            assert!(doc.contains("Ring = On"));
+            assert!(doc.contains("<title>Delivered · 58</title>"));
+            assert_eq!(doc.contains("Transit"), rows == 4);
+            assert_eq!(doc.matches("<polygon ").count(), 2 * rows);
+        }
+        assert_eq!(history_sql(&workspace, cx), history);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn sensor_dashboard_example_filters_a_drawing_and_recalculates_on_reopen(cx: &mut TestAppContext) {
     const DEMO: &str = include_str!("../../dev/sqlite/001-dbdelve-demo.sql");
     const SOURCE: &str = include_str!("../../docs/examples/sensor-dashboard.luau");

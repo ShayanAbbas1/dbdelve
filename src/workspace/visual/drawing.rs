@@ -6,6 +6,10 @@ use serde::de::DeserializeOwned;
 #[derive(Debug, Clone, PartialEq)]
 pub(in crate::workspace) struct Shape {
     pub geometry: Geometry,
+    pub fill: bool,
+    pub stroke: f32,
+    pub stroke_tone: Option<Tone>,
+    pub opacity: f32,
     pub tooltip: Option<String>,
     pub tone: Option<Tone>,
     pub filter: Option<(usize, usize)>,
@@ -34,6 +38,37 @@ pub(in crate::workspace) enum Geometry {
     Path {
         points: Vec<[f32; 2]>,
     },
+    Polygon {
+        points: Vec<[f32; 2]>,
+    },
+    Diamond {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+    },
+    Ellipse {
+        x: f32,
+        y: f32,
+        rx: f32,
+        ry: f32,
+    },
+    Arc {
+        x: f32,
+        y: f32,
+        r: f32,
+        start: f32,
+        finish: f32,
+    },
+    Sector {
+        x: f32,
+        y: f32,
+        r: f32,
+        #[serde(default)]
+        inner: f32,
+        start: f32,
+        finish: f32,
+    },
     Text {
         x: f32,
         y: f32,
@@ -59,10 +94,35 @@ impl Geometry {
         // converting to screen pixels. No unbounded path tessellation.
         let inside = |x: f32, y: f32| (0.0..=100.).contains(&x) && (0.0..=100.).contains(&y);
         match *self {
-            Self::Rect { x, y, w, h } => inside(x, y) && w > 0. && h > 0. && inside(x + w, y + h),
+            Self::Rect { x, y, w, h } | Self::Diamond { x, y, w, h } => {
+                inside(x, y) && w > 0. && h > 0. && inside(x + w, y + h)
+            }
             Self::Circle { x, y, r } => inside(x, y) && r > 0. && r <= 100.,
+            Self::Ellipse { x, y, rx, ry } => inside(x, y) && inside(rx, ry) && rx > 0. && ry > 0.,
+            Self::Arc {
+                x,
+                y,
+                r,
+                start,
+                finish,
+            }
+            | Self::Sector {
+                x,
+                y,
+                r,
+                start,
+                finish,
+                ..
+            } => {
+                inside(x, y)
+                    && r > 0.
+                    && r <= 100.
+                    && start != finish
+                    && (finish - start).abs() <= 360.
+                    && !matches!(*self, Self::Sector {inner,..} if !(0.0..r).contains(&inner))
+            }
             Self::Line { x, y, x2, y2 } => inside(x, y) && inside(x2, y2) && (x, y) != (x2, y2),
-            Self::Path { ref points } => {
+            Self::Path { ref points } | Self::Polygon { ref points } => {
                 points.len() >= 2 && points.iter().all(|&[x, y]| inside(x, y))
             }
             Self::Text { x, y, ref label } => inside(x, y) && label_ok(label),
@@ -84,6 +144,134 @@ impl Geometry {
     }
 }
 
+pub(super) const FULL_TURN: usize = 72;
+
+pub(super) fn arc_steps(start: f32, finish: f32) -> usize {
+    ((finish - start).abs() / (360. / FULL_TURN as f32))
+        .ceil()
+        .clamp(1., FULL_TURN as f32) as usize
+}
+
+// The fill tessellator splits edges at crossings. Even a short zigzag
+// can create quadratically many pieces on every repaint. Count those on
+// the worker, allowing ordinary crossings without a smaller vertex cap.
+fn bounded_fill(points: &[[f32; 2]]) -> bool {
+    let side = |[x, y]: [f32; 2], [u, v]: [f32; 2], [a, b]: [f32; 2]| {
+        f64::from(u - x) * f64::from(b - y) - f64::from(v - y) * f64::from(a - x)
+    };
+    let n = points.len();
+    let mut crossings = 0;
+    for i in 0..n {
+        let (a, b) = (points[i], points[(i + 1) % n]);
+        for j in i + 2..n {
+            let (c, d) = (points[j], points[(j + 1) % n]);
+            if side(a, b, c) * side(a, b, d) < 0. && side(c, d, a) * side(c, d, b) < 0. {
+                crossings += 1;
+                if crossings > n {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+// Sample curves in display space so rings stay circular on wide cards.
+// Use the very same edges for paint, hit testing and portable exports.
+impl Shape {
+    pub fn closed(&self) -> bool {
+        self.fill
+            || !matches!(
+                self.geometry,
+                Geometry::Path { .. }
+                    | Geometry::Arc { .. }
+                    | Geometry::Line { .. }
+                    | Geometry::Axis { .. }
+            )
+    }
+
+    // A full sector uses a bridge between its contours for the even–odd
+    // fill. That bridge isn't part of the outline or its pointer target.
+    pub fn outlines<'a, T>(&self, vertices: &'a [T]) -> impl Iterator<Item = &'a [T]> + use<'a, T> {
+        let (outer, inner) = match self.geometry {
+            Geometry::Sector {
+                start,
+                finish,
+                inner,
+                ..
+            } if (finish - start).abs() == 360. => {
+                let outer = &vertices[..FULL_TURN];
+                let inner = (inner > 0.).then(|| &vertices[FULL_TURN + 1..vertices.len() - 1]);
+                (outer, inner)
+            }
+            _ => (vertices, None),
+        };
+        std::iter::once(outer).chain(inner)
+    }
+
+    pub fn vertices(&self, width: f32, height: f32) -> Vec<[f32; 2]> {
+        let at = |x: f32, y: f32| [x * width / 100., y * height / 100.];
+        match self.geometry {
+            Geometry::Path { ref points } | Geometry::Polygon { ref points } => {
+                points.iter().map(|&[x, y]| at(x, y)).collect()
+            }
+            Geometry::Diamond { x, y, w, h } => vec![
+                at(x + w / 2., y),
+                at(x + w, y + h / 2.),
+                at(x + w / 2., y + h),
+                at(x, y + h / 2.),
+            ],
+            Geometry::Ellipse { x, y, rx, ry } => (0..FULL_TURN)
+                .map(|i| {
+                    let (sin, cos) =
+                        (i as f32 * std::f32::consts::TAU / FULL_TURN as f32).sin_cos();
+                    at(x + rx * cos, y + ry * sin)
+                })
+                .collect(),
+            Geometry::Arc {
+                x,
+                y,
+                r,
+                start,
+                finish,
+            }
+            | Geometry::Sector {
+                x,
+                y,
+                r,
+                start,
+                finish,
+                ..
+            } => {
+                let [cx, cy] = at(x, y);
+                let steps = arc_steps(start, finish);
+                let edge = |i: usize, radius: f32| {
+                    let i = if i == steps && (finish - start).abs() == 360. {
+                        0
+                    } else {
+                        i
+                    };
+                    let angle =
+                        start.rem_euclid(360.) + (finish - start) * (i as f32 / steps as f32);
+                    let (sin, cos) = angle.to_radians().sin_cos();
+                    let length = radius * width.min(height) / 100.;
+                    [cx + length * cos, cy + length * sin]
+                };
+                let mut vertices: Vec<_> = (0..=steps).map(|i| edge(i, r)).collect();
+                if let Geometry::Sector { inner, .. } = self.geometry {
+                    if inner == 0. {
+                        vertices.push([cx, cy]);
+                    } else {
+                        vertices.extend((0..=steps).rev().map(|i| edge(i, inner)));
+                    }
+                }
+                vertices
+            }
+            _ => unreachable!("Only curves and polygonal shapes need a contour"),
+        }
+    }
+}
+
 fn take<T: DeserializeOwned>(
     fields: &mut Map<String, Json>,
     key: &str,
@@ -101,6 +289,10 @@ fn decode(mut shape: Json, dataset: usize, inputs: &[script::Input]) -> Result<S
     }
     let fields = shape.as_object_mut().ok_or("Supply a shape object.")?;
     let tone = take(fields, "tone")?;
+    let fill = take::<bool>(fields, "fill")?;
+    let stroke = take::<f32>(fields, "stroke")?;
+    let stroke_tone = take(fields, "stroke_tone")?;
+    let opacity = take::<f32>(fields, "opacity")?.unwrap_or(1.);
     let tooltip = take::<String>(fields, "tooltip")?;
     if tooltip.as_deref().is_some_and(|s| !label_ok(s)) {
         return Err("Use a nonempty single-line tooltip.".into());
@@ -129,9 +321,44 @@ fn decode(mut shape: Json, dataset: usize, inputs: &[script::Input]) -> Result<S
     };
     let geometry: Geometry = serde_json::from_value(shape).map_err(invalid_layout)?;
     if !geometry.valid() {
-        return Err("Use coordinates in 0–100, positive sizes, single-line labels and horizontal or vertical axes.".into());
+        return Err("Use coordinates in 0–100, positive sizes, sweeps up to 360°, inner radii smaller than r, single-line labels and horizontal or vertical axes.".into());
+    }
+    let open = matches!(
+        geometry,
+        Geometry::Line { .. } | Geometry::Axis { .. } | Geometry::Arc { .. }
+    );
+    let text = matches!(geometry, Geometry::Text { .. });
+    if (open || text) && fill.is_some() || text && (stroke.is_some() || stroke_tone.is_some()) {
+        return Err("Use fill on areas and stroke on non-text shapes.".into());
+    }
+    let fill = fill.unwrap_or(!open && !matches!(geometry, Geometry::Path { .. }));
+    if let Geometry::Polygon { points } | Geometry::Path { points } = &geometry
+        && (fill || matches!(geometry, Geometry::Polygon { .. }))
+    {
+        if points.len() < 3 {
+            return Err("A closed path needs at least three points.".into());
+        }
+        if fill && !bounded_fill(points) {
+            return Err(
+                "Too many crossing edges to fill. Simplify the polygon or use an outline.".into(),
+            );
+        }
+    }
+    if !(0.0..=1.).contains(&opacity)
+        || opacity == 0.
+        || stroke.is_some_and(|n| !(0.0..=24.).contains(&n) || n == 0.)
+    {
+        return Err("Use positive opacity up to 1 and a positive stroke up to 24 pixels.".into());
     }
     Ok(Shape {
+        fill,
+        stroke: stroke.unwrap_or(if fill && stroke_tone.is_none() {
+            0.
+        } else {
+            2.
+        }),
+        stroke_tone,
+        opacity,
         geometry,
         tooltip,
         tone,
@@ -154,4 +381,18 @@ pub(super) fn parse(
             decode(item, dataset, inputs).map_err(|e| format!("Shape {} · {e}", i + 1))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fill_work_is_bounded_even_for_crossing_edges() {
+        let bow = [[0., 0.], [1., 1.], [1., 0.], [0., 1.]];
+        assert!(bounded_fill(&bow));
+        assert!(!bounded_fill(&bow.repeat(12)));
+        let trend: Vec<_> = (0..500).map(|i| [i as f32 / 5., (i % 10) as f32]).collect();
+        assert!(bounded_fill(&trend));
+    }
 }

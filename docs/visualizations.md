@@ -225,6 +225,22 @@ order value, monthly lines and regional totals. A missing month leaves a
 gap. If the orders exceed the snapshot budget, aggregate in SQL and compute
 average order value as total revenue divided by total orders.
 
+### A clickable order breakdown
+
+Run this example in SQLite, open a new board and paste the
+[order status dashboard](examples/order-status.luau) into **Edit**.
+
+```sql
+SELECT 'Delivered' AS status, 58 AS orders
+UNION ALL SELECT 'Transit', 27
+UNION ALL SELECT 'Delayed', 10
+UNION ALL SELECT 'Returned', 5
+```
+
+Switch **Ring** off to see a pie. Click a slice or its label to isolate
+a status, then go back to restore the full breakdown. The ring’s center
+stays empty, so a click there leaves the selection alone.
+
 ### Try the sensor dashboard
 
 Run this query in the [SQLite demo database](../dev/sqlite/001-dbdelve-demo.sql).
@@ -328,9 +344,33 @@ for a vertical scale. Equal input endpoints give the output midpoint.
 | `rect` | `x`, `y`, positive `w` and `h`, all edges in bounds |
 | `line` | `x`, `y`, `x2`, `y2` for distinct endpoints |
 | `path` | `points={{x,y},{x2,y2},...}` with at least two points |
+| `polygon` | `points` as for a path, with at least three points. The last point joins the first. |
+| `diamond` | `x`, `y`, `w`, `h` of the enclosing rectangle |
 | `circle` | `x`, `y`, positive `r` up to 100 percent of the shorter side |
+| `ellipse` | Center `x`, `y` and positive radii `rx`, `ry` as percentages of width and height |
+| `arc` | Center `x`, `y`, radius `r` as for a circle, and angles `start`, `finish` |
+| `sector` | The same fields as an arc. Optional `inner` radius from zero up to but excluding `r` cuts a hole for a ring. |
 | `text` | `x`, `y`, single-line `label` |
 | `axis` | Horizontal or vertical endpoints as for a line, plus distinct numeric `start` and `finish`. The `axis {...}` helper sets the kind. |
+
+Angles are degrees clockwise from the right.
+Use a positive or negative sweep of up to one turn. For a gauge across
+the upper half use `start=180, finish=360`.
+
+Areas are solid by default. Use `fill=false` for outlines or `fill=true`
+to close and fill a path with at least three points. A `stroke` sets
+the outline or line width in pixels (positive, up to 24). Lines, arcs,
+paths, axes and unfilled areas default to 2 pixels. Set `stroke_tone` for
+a contrasting border. Use `opacity` above 0 and up to 1 on any shape.
+
+```luau
+draw {title="Target band", shapes={
+    {kind="polygon", points={{5,60},{50,20},{95,35},{95,65},{50,50},{5,90}},
+     opacity=0.25, tone="positive"},
+    {kind="path", points={{5,75},{50,35},{95,50}}, stroke=3},
+    {kind="ellipse", x=50, y=35, rx=4, ry=8, fill=false, stroke_tone="warning"},
+}}
+```
 
 A shape can include a theme `tone` and a single-line `tooltip`. A clickable
 shape also gives a source column in `filter` and the exact visible string
@@ -338,8 +378,12 @@ in `value`. For example, use
 `{kind="circle", x=30, y=50, r=5, tone="warning", tooltip=row.sensor, filter="sensor", value=row.sensor}`.
 Rust applies this selection like any other filter. Shape strings have a
 200-character limit. Each shape accepts only the documented fields, up
-to 12. A board can return up to 2,000 drawing primitives. Each path segment
-costs one, and an axis costs 11 for its line, five ticks and five labels.
+to 16. A board can return up to 2,000 drawing primitives. Each path or
+polygon edge costs one, including the closing edge. A diamond costs four.
+Curves use one segment per five degrees, rounded up. An ellipse costs 72.
+Sectors include two radial edges and any inner curve. For fills, keep the
+number of edge crossings at or below the number of vertices. An axis costs 11 for
+its line, five ticks and five labels.
 
 ### Interactive controls
 
@@ -587,7 +631,8 @@ Choose **Dashboard as SVG** for a scalable illustration or **Dashboard as PNG**
 for a raster image. All three formats include every card, including those
 below the viewport, and warn about partial data. Tables show their current
 page of rows and columns. Maps fit the filtered geometry without street tiles.
-Long labels may be shortened. Review the displayed data before sharing.
+Long labels may be shortened. HTML and SVG include drawing tooltips.
+Review the displayed data and tooltips before sharing.
 
 For CSV, choose a card by name. The menu shows the number of rows and
 columns. The file contains the card’s **filtered input rows and all their

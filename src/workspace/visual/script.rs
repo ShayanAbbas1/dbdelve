@@ -466,7 +466,7 @@ fn fields(table: &Table, kind: Object) -> LuaResult<Json> {
         Object::Board => 7,
         Object::Filter => 3,
         Object::Card => 19,
-        Object::Shape => 12,
+        Object::Shape => 16,
     };
     for (i, pair) in table.pairs::<Value, Value>().enumerate() {
         let (key, value) = pair?;
@@ -500,7 +500,9 @@ fn fields(table: &Table, kind: Object) -> LuaResult<Json> {
             }
             Value::Integer(i) => Json::from(i),
             Value::Number(n) if matches!(kind, Object::Shape) && n.is_finite() => Json::from(n),
-            Value::Boolean(b) if !matches!(kind, Object::Shape) => Json::from(b),
+            Value::Boolean(b) if !matches!(kind, Object::Shape) || key.as_ref() == "fill" => {
+                Json::from(b)
+            }
             _ => return Err(Error::runtime(format!("Invalid value for {key}."))),
         };
         map.insert(key.to_string(), value);
@@ -528,7 +530,27 @@ fn drawing(list: Table, remaining: &mut usize, start: Instant) -> LuaResult<Json
         check_time(start)?;
         let shape = list.raw_get::<Table>(i)?;
         let mut item = fields(&shape, Object::Shape)?;
-        let cost = if item["kind"] == "axis" { AXIS_COST } else { 1 };
+        let cost = match item["kind"].as_str() {
+            Some("axis") => AXIS_COST,
+            Some("diamond") => 4,
+            Some("ellipse") => super::drawing::FULL_TURN,
+            Some("arc" | "sector") => {
+                let angle = |key: &str| item[key].as_f64().unwrap_or(0.) as f32;
+                let steps = super::drawing::arc_steps(angle("start"), angle("finish"));
+                if item["kind"] == "sector" {
+                    if angle("inner") > 0. {
+                        2 * steps + 2
+                    } else {
+                        steps + 2
+                    }
+                } else {
+                    steps
+                }
+            }
+            Some("polygon") => 2,
+            Some("path") if item["fill"] == true => 2,
+            _ => 1,
+        };
         *remaining = remaining
             .checked_sub(cost)
             .ok_or_else(|| Error::runtime(TOO_MANY_SHAPES))?;
@@ -1190,7 +1212,7 @@ mod tests {
                 draw {title="Not finite", shapes={{kind="circle",x=1/0}}},
                 draw {title="Missing point", shapes={{kind="path",points={{0,1},[3]={1,2}}}}},
                 draw {title="Bad pair", shapes={{kind="path",points={{0,1},{1,"2"}}}}},
-                draw {title="Wide", shapes={{a=1,b=1,c=1,d=1,e=1,f=1,g=1,h=1,i=1,j=1,k=1,l=1,m=1}}},
+                draw {title="Wide", shapes={{a=1,b=1,c=1,d=1,e=1,f=1,g=1,h=1,i=1,j=1,k=1,l=1,m=1,n=1,o=1,p=1,q=1}}},
                 text {title="Long note", body=note.."!"},
                 draw {title="Valid", shapes={{kind="text",label=label,x=0,y=0}}},
                 text {title="Note", body=note}
@@ -1225,6 +1247,24 @@ mod tests {
         );
         assert!(output.errors.iter().all(|e| e.1.contains(TOO_MANY_SHAPES)));
         assert_eq!(output.layout["cards"][4]["body"], "End");
+    }
+
+    #[test]
+    fn generated_curve_edges_count_against_the_same_budget_as_paths() {
+        let source = r#"
+            local marks = {}
+            for i=1,13 do marks[i] = {kind="sector",x=50,y=50,r=40,inner=20,start=0,finish=360} end
+            local oval = {kind="ellipse",x=40,y=40,rx=30,ry=20}
+            return dashboard {title="Shapes", cards={
+                draw {title="Rings", shapes=marks},
+                draw {title="Too many", shapes={oval,oval}},
+                draw {title="Still fits", shapes={oval}},
+            }}
+        "#;
+        let output = run(source, &[sales()]).unwrap();
+        assert_eq!(output.errors.len(), 1);
+        assert_eq!(output.errors[0].0, 1);
+        assert!(output.errors[0].1.contains(TOO_MANY_SHAPES));
     }
 
     #[test]

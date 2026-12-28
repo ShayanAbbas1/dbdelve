@@ -753,27 +753,45 @@ impl Panel<'_> {
     fn drawing(&mut self, card: &Card) {
         let x = |v: f32| v * self.w / 100.;
         let y = |v: f32| v * self.h / 100.;
+        let out = &mut *self.out;
+        write!(
+            out,
+            "<svg width='{}' height='{}' overflow='hidden'>",
+            self.w, self.h
+        )
+        .unwrap();
         for shape in card.shapes.iter().flat_map(|s| s.iter()) {
             let c = shape.tone.map_or(self.color, ink);
-            let out = &mut *self.out;
+            let fill = if shape.fill { c } else { "none" };
+            let outline = shape.stroke_tone.map_or(c, ink);
+            let width = shape.stroke;
+            write!(out, "<g opacity='{}'>", shape.opacity).unwrap();
+            if let Some(tip) = &shape.tooltip {
+                write!(out, "<title>{}</title>", escape(tip)).unwrap();
+            }
             match &shape.geometry {
-                Geometry::Rect { x: a, y: b, w, h } => write!(
-                    out,
-                    "<rect x='{}' y='{}' width='{}' height='{}' fill='{c}'/>",
-                    x(*a),
-                    y(*b),
-                    x(*w),
-                    y(*h)
-                )
-                .unwrap(),
-                Geometry::Circle { x: a, y: b, r } => write!(
-                    out,
-                    "<circle cx='{}' cy='{}' r='{}' fill='{c}'/>",
-                    x(*a),
-                    y(*b),
-                    x(*r).min(y(*r))
-                )
-                .unwrap(),
+                // SVG centers a stroke. Inset it to match GPUI's inner
+                // border, which covers the whole mark on very small quads.
+                Geometry::Rect { x: a, y: b, w, h } => {
+                    let (w, h) = (x(*w), y(*h));
+                    let (width, fill) = if width * 2. >= w.min(h) {
+                        (0., outline)
+                    } else {
+                        (width, fill)
+                    };
+                    write!(out, "<rect x='{}' y='{}' width='{}' height='{}' fill='{fill}' stroke='{outline}' stroke-width='{width}'/>",
+                    x(*a)+width/2.,y(*b)+width/2.,w-width,h-width).unwrap();
+                }
+                Geometry::Circle { x: a, y: b, r } => {
+                    let r = x(*r).min(y(*r));
+                    let (width, fill) = if width >= r {
+                        (0., outline)
+                    } else {
+                        (width, fill)
+                    };
+                    write!(out, "<circle cx='{}' cy='{}' r='{}' fill='{fill}' stroke='{outline}' stroke-width='{width}'/>",
+                        x(*a), y(*b), r-width/2.).unwrap();
+                }
                 Geometry::Text { x: a, y: b, label } => {
                     let n = (label.chars().count() as f32 * 7.8).min(self.w);
                     text(
@@ -786,20 +804,13 @@ impl Panel<'_> {
                         label,
                     );
                 }
-                Geometry::Path { points } => {
-                    out.push_str("<polyline points='");
-                    for [a, b] in points {
-                        write!(out, "{},{} ", x(*a), y(*b)).unwrap();
-                    }
-                    write!(out, "' stroke='{c}' stroke-width='2' fill='none'/>").unwrap();
-                }
                 Geometry::Line { x: a, y: b, x2, y2 }
                 | Geometry::Axis {
                     x: a, y: b, x2, y2, ..
                 } => {
                     write!(
                         out,
-                        "<path d='M{} {}L{} {}' stroke='{c}' stroke-width='2'/>",
+                        "<path d='M{} {}L{} {}' stroke='{outline}' stroke-width='{width}'/>",
                         x(*a),
                         y(*b),
                         x(*x2),
@@ -823,8 +834,33 @@ impl Panel<'_> {
                         }
                     }
                 }
+                _ => {
+                    let element = if shape.closed() {
+                        "polygon"
+                    } else {
+                        "polyline"
+                    };
+                    let mut contour = |points: &[[f32; 2]], fill: &str, stroke: &str| {
+                        write!(out, "<{element} points='").unwrap();
+                        for [a, b] in points {
+                            write!(out, "{a},{b} ").unwrap();
+                        }
+                        write!(out,"' stroke='{stroke}' stroke-width='{width}' fill='{fill}' fill-rule='evenodd'/>").unwrap();
+                    };
+                    let vertices = shape.vertices(self.w, self.h);
+                    if shape.fill {
+                        contour(&vertices, fill, "none");
+                    }
+                    if width > 0. {
+                        for points in shape.outlines(&vertices) {
+                            contour(points, "none", outline);
+                        }
+                    }
+                }
             }
+            out.push_str("</g>");
         }
+        out.push_str("</svg>");
     }
 
     fn map(&mut self, layer: &crate::map::Layer) -> Result<(), String> {
@@ -887,6 +923,32 @@ impl Panel<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drawing_exports_keep_thick_borders_inside_the_frame_and_rings_open() {
+        let source = r#"return dashboard{title="Marks",cards={draw{title="Shapes",shapes={
+            {kind="rect",x=0,y=0,w=100,h=100,stroke=12,fill=false},
+            {kind="circle",x=50,y=50,r=20,stroke=4,fill=false},
+            {kind="sector",x=50,y=50,r=40,inner=30,start=0,finish=360,fill=false},
+        }}}}"#;
+        let input = visual::script::Input {
+            data: Arc::new(db::result(&["x"], &[&[Some("1")]])),
+            rows: vec![0],
+        };
+        let result = visual::evaluate(source, &[input]).unwrap();
+        assert_eq!(result.errors, [None]);
+        let mut out = String::new();
+        Panel {
+            out: &mut out,
+            w: 100.,
+            h: 100.,
+            color: INK,
+        }
+        .drawing(&result.spec.cards[0]);
+        assert!(out.contains("x='6' y='6' width='88' height='88'"));
+        assert!(out.contains("cx='50' cy='50' r='18'"));
+        assert_eq!(out.matches("<polygon ").count(), 2);
+    }
 
     #[test]
     fn print_uses_the_measured_values_escapes_labels_and_marks_partial_data() {

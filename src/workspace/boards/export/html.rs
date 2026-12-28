@@ -27,7 +27,7 @@ strong { display:block; color:var(--ink); font-size:2rem; margin-top:8px }
 .warning { color:#995300 }
 .error { color:#b82f47 }
 .scroll { overflow-x:auto; margin-top:12px }
-svg { display:block; width:100%; min-width:min(460px,var(--width)) }
+.scroll > svg { display:block; width:100%; min-width:var(--minimum) }
 table { border-collapse:collapse; width:100%; font-size:.92rem }
 th,td { text-align:left; padding:6px 10px; min-width:7em; border-bottom:1px solid #dfe5ee }
 th { color:var(--ink) }
@@ -38,7 +38,7 @@ th { color:var(--ink) }
   main { display:block }
   .scroll { overflow:visible }
   th,td { min-width:0; padding:3px }
-  svg { min-width:0; max-height:85vh }
+  .scroll > svg { min-width:0; max-height:85vh }
 }
 </style>"#;
 
@@ -101,7 +101,14 @@ impl Report {
                         _ => 260.,
                     }
                     .max(card.height.unwrap_or_default() as f32);
-                    write!(out, "<div class='scroll'><svg xmlns='http://www.w3.org/2000/svg' viewBox='-4 -8 {} {}' style='--width:{w}px' role='img'><title>{}</title>", w + 8., h + 16., escape(&card.title)).unwrap();
+                    // Fit the drawing canvas as a unit on phones. Native charts
+                    // keep space for their axis labels and can scroll sideways.
+                    let minimum = if matches!(content, Content::Drawing(..)) {
+                        0
+                    } else {
+                        460
+                    };
+                    write!(out, "<div class='scroll'><svg xmlns='http://www.w3.org/2000/svg' viewBox='-4 -8 {} {}' style='--minimum:{minimum}px' role='img'><title>{}</title>", w + 8., h + 16., escape(&card.title)).unwrap();
                     Panel {
                         out: &mut out,
                         w,

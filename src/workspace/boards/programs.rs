@@ -337,6 +337,54 @@ mod tests {
     }
 
     #[test]
+    fn drawing_styles_and_curves_are_checked_before_paint() {
+        let good = r#"return dashboard{title="Shapes",cards={
+            draw{title="Shapes",shapes={
+                {kind="sector",x=20,y=50,r=19,inner=10,start=-90,finish=180,stroke=3,stroke_tone="danger",opacity=0.7,tone="positive",tooltip="First",filter="name",value="A"},
+                {kind="arc",x=50,y=50,r=20,start=180,finish=-90,stroke=5},
+                {kind="polygon",points={{10,20},{50,40},{75,0}},fill=false},
+                {kind="path",points={{10,20},{30,30},{50,40},{75,0}},fill=true},
+                {kind="ellipse",x=20,y=20,rx=10,ry=15},
+                {kind="diamond",x=10,y=5,w=20,h=20},
+                {kind="rect",x=8,y=10,w=8,h=10,fill=false},
+            }},
+            kpi{title="N",aggregate="count"}
+        }}"#;
+        let evaluate = |s: &str| visual::evaluate(s, &[input()]).unwrap();
+        let result = evaluate(good);
+        assert_eq!(result.errors, [None, None]);
+        let marks = result.spec.cards[0].shapes.as_ref().unwrap();
+        assert!(marks[0].fill && marks[0].closed() && marks[0].stroke == 3.);
+        assert_eq!(marks[0].vertices(500., 200.).len(), 110);
+        assert!(!marks[1].closed() && marks[2].closed() && !marks[2].fill);
+        assert!(marks[3].closed() && marks[3].fill);
+        assert_eq!(marks[4].vertices(500., 200.)[0], [150., 40.]);
+        assert_eq!(marks[5].vertices(500., 200.)[0], [100., 10.]);
+        assert_eq!(marks[6].stroke, 2.);
+        let full = evaluate(&good.replace("finish=180", "finish=270"));
+        let ring = &full.spec.cards[0].shapes.as_ref().unwrap()[0];
+        let vertices = ring.vertices(500., 200.);
+        let edges: Vec<_> = ring.outlines(&vertices).map(|v| v.len()).collect();
+        assert_eq!(edges, [72, 72]);
+        for (from, to) in [
+            ("inner=10", "inner=19"),
+            ("start=-90", "start=180"),
+            ("finish=180", "finish=330"),
+            ("stroke=5", "stroke=-1"),
+            ("stroke=3", "stroke=100"),
+            ("stroke=5", "fill=true"),
+            ("opacity=0.7", "opacity=1.1"),
+            ("rx=10", "rx=0"),
+            ("{30,30},{50,40},", ""),
+            ("{50,40},", ""),
+        ] {
+            let result = evaluate(&good.replace(from, to));
+            assert!(result.errors[0].is_some(), "{to}");
+            assert!(result.errors[1].is_none());
+        }
+    }
+
+    #[test]
     fn drawing_validation_checks_roles_colors_and_visible_source_filters_per_card() {
         let mut raw = input();
         raw.rows = vec![2, 0];
