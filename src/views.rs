@@ -48,15 +48,15 @@ use crate::{
     InsertForm, TabKey, Workspace,
     actions::{
         AcceptCompletion, AddFilter, CancelQuery, CommitTransaction, CopyCell, CopySelection,
-        CustomRowLimit, ExplainQuery, FormatQuery, HidePane, ImportRows, ImportRowsFromClipboard,
-        LimitTarget, NewQuery, NewRow, NextPage, PreviousPage, QueryChoice, QueryMenu,
-        RemoveFilter, RollbackTransaction, RunQuery, SaveQuery, SetDefaultRowLimit, SetEditMode,
-        SetFilterColumn, SetFilterOperator, SetFilterRaw, SetRowLimit, SplitDown, SplitLeft,
-        SplitRight, SplitUp, ToggleAutoCommit, ToggleComment, ToggleFilterJoin, ToggleNextJoin,
-        ToggleResults, ToggleRowPanel, ToggleSplit,
+        CustomRowLimit, ExpandStar, ExplainQuery, FormatQuery, HidePane, ImportRows,
+        ImportRowsFromClipboard, LimitTarget, NewQuery, NewRow, NextPage, PreviousPage,
+        QueryChoice, QueryMenu, RemoveFilter, RollbackTransaction, RunQuery, SaveQuery,
+        SetDefaultRowLimit, SetEditMode, SetFilterColumn, SetFilterOperator, SetFilterRaw,
+        SetRowLimit, SplitDown, SplitLeft, SplitRight, SplitUp, ToggleAutoCommit, ToggleComment,
+        ToggleFilterJoin, ToggleNextJoin, ToggleResults, ToggleRowPanel, ToggleSplit,
     },
     db,
-    db::{Engine, ExplainMode, RoutineKind, Target},
+    db::{Engine, ExplainMode, RoutineKind, Syntax, Target},
     explain::{
         self, LabelPart,
         analysis::{Basis, Direction, Misestimate, Tier, percent_text},
@@ -613,6 +613,7 @@ fn render_editor_surface(
     split: gpui::ElementId,
     editor: &Entity<EditorState>,
     live: Option<Entity<EditorState>>,
+    syntax: Syntax,
     font_size: f32,
     query: &QueryState,
     banner: Option<AnyElement>,
@@ -667,8 +668,9 @@ fn render_editor_surface(
                 // default are Go to Definition, which answers only a relation's
                 // name and is reached by Ctrl-click on one, and Show Code
                 // Actions, which nothing provides.
-                .context_menu(|menu, _, cx| {
-                    menu.menu("Cut", Box::new(input::Cut))
+                .context_menu(move |menu, _, cx| {
+                    let menu = menu
+                        .menu("Cut", Box::new(input::Cut))
                         .menu("Copy", Box::new(input::Copy))
                         .menu_with_disabled(
                             "Paste",
@@ -678,8 +680,13 @@ fn render_editor_surface(
                         .separator()
                         .menu("Select All", Box::new(input::SelectAll))
                         .separator()
-                        .menu("Format Query", Box::new(FormatQuery))
-                        .menu("Toggle Line Comment", Box::new(ToggleComment))
+                        .menu("Format Query", Box::new(FormatQuery));
+                    let menu = if syntax == Syntax::Sql {
+                        menu.menu("Expand SELECT *", Box::new(ExpandStar))
+                    } else {
+                        menu
+                    };
+                    menu.menu("Toggle Line Comment", Box::new(ToggleComment))
                 }),
         );
     // Leave the full resize band clear of the toolbar and header buttons.
@@ -888,6 +895,7 @@ fn render_query_surface(
         )),
         &editor,
         (editor != tab.editor).then(|| tab.editor.clone()),
+        profile.config.engine().syntax(),
         editor_font_size,
         &tab.query,
         tab.file

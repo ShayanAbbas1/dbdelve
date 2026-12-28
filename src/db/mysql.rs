@@ -449,7 +449,8 @@ SELECT COLUMN_NAME AS column_name,
            {generated}
            ELSE COALESCE(COLUMN_DEFAULT, '')
        END AS column_default,
-       COALESCE(COLUMN_COMMENT, '') AS column_comment
+       COALESCE(COLUMN_COMMENT, '') AS column_comment,
+       CASE WHEN EXTRA LIKE '%INVISIBLE%' THEN 'yes' ELSE 'no' END AS column_hidden
 FROM information_schema.COLUMNS
 WHERE TABLE_SCHEMA = {schema}
   AND TABLE_NAME = {relation}
@@ -865,18 +866,29 @@ fn enum_choices(column_type: &str) -> Vec<String> {
     .unwrap_or_default()
 }
 
-fn assemble_show_columns(result: &QueryResult) -> Result<Vec<ColumnDefinition>, DbError> {
+/// The columns, and the names of the hidden ones ([`Structure::hidden`]).
+fn assemble_show_columns(
+    result: &QueryResult,
+) -> Result<(Vec<ColumnDefinition>, Vec<String>), DbError> {
     let mut columns = Vec::with_capacity(result.rows.len());
+    let mut hidden = Vec::new();
     for row in &result.rows {
         let name = cell_ci(result, row, "Field")
             .ok_or_else(|| plain_error("SHOW FULL COLUMNS returned no Field column.".into()))?;
         let data_type = cell_ci(result, row, "Type").unwrap_or_default();
         let nullable = cell_ci(result, row, "Null").is_some_and(|v| v.eq_ignore_ascii_case("YES"));
         let extra = cell_ci(result, row, "Extra").unwrap_or_default();
+        let folded = extra.to_ascii_uppercase();
+        // No MySQL old enough to be read through `SHOW` has these. A MariaDB
+        // behind a MySQL profile does, and reads as old when it puts `5.5.5-`
+        // before its version.
+        if folded.contains("INVISIBLE") {
+            hidden.push(name.to_string());
+        }
         let raw_default = cell_ci(result, row, "Default");
-        let default = if extra.to_ascii_lowercase().contains("auto_increment") {
+        let default = if folded.contains("AUTO_INCREMENT") {
             Some("AUTO_INCREMENT".to_string())
-        } else if extra.to_ascii_uppercase().contains("GENERATED") {
+        } else if folded.contains("GENERATED") {
             raw_default
                 .filter(|v| !v.is_empty())
                 .map(str::to_string)
@@ -895,7 +907,7 @@ fn assemble_show_columns(result: &QueryResult) -> Result<Vec<ColumnDefinition>, 
                 .map(str::to_string),
         });
     }
-    Ok(columns)
+    Ok((columns, hidden))
 }
 
 fn assemble_show_indexes(
@@ -2773,7 +2785,7 @@ impl Connection {
                 cancel,
             )?;
 
-            let columns = assemble_show_columns(&columns_result)?;
+            let (columns, hidden) = assemble_show_columns(&columns_result)?;
             let (indexes, mut constraints) = assemble_show_indexes(&indexes_result)?;
             let foreign_keys = assemble_foreign_keys(&keys_result)?;
             constraints.extend(assemble_foreign_key_constraints(&keys_result));
@@ -2784,6 +2796,7 @@ impl Connection {
                 constraints,
                 foreign_keys,
                 referenced_by: Vec::new(),
+                hidden,
             });
         }
         let indexes_sql = structure_indexes_query(
@@ -5667,11 +5680,19 @@ ORDER BY 1, 2
                     Some("anon".into()),
                     Some("".into()),
                 ],
+                vec![
+                    Some("secret".into()),
+                    Some("int(11)".into()),
+                    Some("YES".into()),
+                    None,
+                    Some("INVISIBLE".into()),
+                ],
             ]),
             ..QueryResult::default()
         };
-        let assembled_cols = assemble_show_columns(&columns_res).unwrap();
-        assert_eq!(assembled_cols.len(), 2);
+        let (assembled_cols, hidden) = assemble_show_columns(&columns_res).unwrap();
+        assert_eq!(assembled_cols.len(), 3);
+        assert_eq!(hidden, ["secret"]);
         assert_eq!(assembled_cols[0].name, "id");
         assert!(!assembled_cols[0].nullable);
         assert_eq!(assembled_cols[0].default.as_deref(), Some("AUTO_INCREMENT"));
@@ -7276,6 +7297,25 @@ ORDER BY 1, 2
         );
     }
 
+    fn live_an_invisible_column_is_named_as_hidden(engine: Engine) {
+        let connection = live(engine);
+        for statement in [
+            "DROP TABLE IF EXISTS dbdelve_test_invisible",
+            "CREATE TABLE dbdelve_test_invisible (id bigint, secret bigint INVISIBLE)",
+        ] {
+            connection
+                .query(statement, Fetch::default())
+                .expect("the fixture table should be created");
+        }
+        let structure = connection.structure("dbdelve_dev", "dbdelve_test_invisible");
+        connection
+            .query("DROP TABLE dbdelve_test_invisible", Fetch::default())
+            .expect("the fixture table should be cleaned up");
+        let structure = structure.expect("structure should load");
+        assert_eq!(structure.columns.len(), 2);
+        assert_eq!(structure.hidden, ["secret"]);
+    }
+
     fn live_an_enum_columns_values_read_back_and_a_set_offers_none(engine: Engine) {
         let connection = live(engine);
         for statement in [
@@ -8533,6 +8573,7 @@ ORDER BY 1, 2
         live_an_empty_database_is_listed,
         live_structure_round_trip,
         live_a_column_comment_reads_back_and_an_uncommented_column_has_none,
+        live_an_invisible_column_is_named_as_hidden,
         live_an_enum_columns_values_read_back_and_a_set_offers_none,
         live_a_single_table_select_is_editable_by_its_primary_key,
         live_an_aliased_or_computed_column_reports_what_the_table_calls_it,

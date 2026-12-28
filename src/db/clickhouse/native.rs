@@ -140,7 +140,8 @@ SELECT
         default_kind = 'DEFAULT', default_expression,
         trim(concat(default_kind, ' ', default_expression))
     ) AS column_default,
-    comment AS column_comment
+    comment AS column_comment,
+    if(default_kind IN ('MATERIALIZED', 'ALIAS', 'EPHEMERAL'), 'yes', 'no') AS column_hidden
 FROM system.columns
 WHERE database = {schema} AND table = {relation}
 ORDER BY position";
@@ -5708,6 +5709,7 @@ mod live {
         assert!(Engine::ClickHouse.generates(&default("spelled")));
         assert!(!Engine::ClickHouse.generates(&default("plain")));
         assert!(!Engine::ClickHouse.generates(&default("id")));
+        assert_eq!(structure.hidden, ["kept", "spelled", "fed"]);
 
         let definitions: Vec<(&str, &str, Vec<String>)> = structure
             .indexes

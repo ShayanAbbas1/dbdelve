@@ -613,6 +613,9 @@ pub struct SqlSpec {
     pub double_quoted_strings: bool,
     /// Whether `#` opens a comment that runs to the end of its line.
     pub hash_comments: bool,
+    /// Whether a name in the select list is read as an alias given there
+    /// before it is read as a column.
+    pub aliases_shadow_columns: bool,
     /// Whether a block comment opened inside another has an end of its own.
     pub nested_comments: bool,
     /// The letter before a literal that changes where it ends.
@@ -680,6 +683,7 @@ impl SqlSpec {
         drafts: false,
         double_quoted_strings: false,
         hash_comments: false,
+        aliases_shadow_columns: false,
         nested_comments: false,
         string_prefix: StringPrefix::None,
         builtins: &[],
@@ -2489,6 +2493,7 @@ pub(crate) const CLICKHOUSE: EngineSpec = EngineSpec {
         ],
         foreign_table: ForeignTable::Table,
         materialized_view: MaterializedViewDrop::View,
+        aliases_shadow_columns: true,
         parser_dialect: ParserDialect::ClickHouse,
         read_only_session: ReadOnlySession::PerRequest,
         session_time_zone: SessionTimeZone::RequestSetting,

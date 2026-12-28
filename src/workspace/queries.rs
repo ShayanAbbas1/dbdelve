@@ -11,7 +11,7 @@ use gpui_component::{
 };
 
 use crate::db::{
-    ApplyOutcome, ApplyStage, Drift, Feed, Fetch, QueryResult, Row, StepKind, Stopped,
+    ApplyOutcome, ApplyStage, Drift, Feed, Fetch, QueryResult, Row, StepKind, Stopped, Structure,
 };
 use crate::result_grid::{ColumnView, ColumnWidth, RowDeletes, StepRow};
 
@@ -4486,6 +4486,113 @@ impl Workspace {
             rewrite(editor, &formatted, window, cx);
             editor.set_cursor_position(position, window, cx);
         });
+    }
+
+    /// Replace the `*` under the cursor with the columns it stands for.
+    /// Invoked by hand only, as [`Self::format_query`] is.
+    ///
+    /// The columns are read now rather than taken from completion's cache: the
+    /// list stays in the user's statement, and the cache may be older than the
+    /// table's last `ALTER`. They are written only if the user has not moved
+    /// on by then: an edit that lands late is one nobody is looking for.
+    pub(crate) fn expand_star(
+        &mut self,
+        _: &ExpandStar,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.import_covers() {
+            return;
+        }
+        self.clear_notice();
+        let Some(profile) = self.profile() else {
+            return;
+        };
+        let active = profile.session.active;
+        let Some(tab) = profile.session.active_query_tab() else {
+            return;
+        };
+        let (id, generation) = (profile.id.clone(), profile.generation);
+        let editor = tab.editor.clone();
+        let (text, cursor) = {
+            let editor = editor.read(cx);
+            (editor.text().to_string(), editor.cursor())
+        };
+
+        let engine = self.engine();
+        let resolved = crate::sql::star_at(engine, &text, cursor).and_then(|star| {
+            let relations = star
+                .tables
+                .iter()
+                .map(|(name, _)| crate::completion::relation_read(self, &id, name))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok((star, relations))
+        });
+        let (star, relations) = match resolved {
+            Ok(resolved) => resolved,
+            Err(refusal) => return self.note(refusal.into(), cx),
+        };
+        // The read would wait behind it for as long as it takes.
+        let database = tab.binding.as_ref().map(|bound| bound.database.as_str());
+        if profile.session_running(database) {
+            return self.note(
+                "Not expanding: a statement is still running on this connection.".into(),
+                cx,
+            );
+        }
+
+        let routed = profile.connection_for(active);
+        let reading = self.run_routed(
+            &id,
+            generation,
+            routed,
+            move |connection| {
+                relations
+                    .iter()
+                    .map(|(schema, relation)| connection.structure(schema, relation))
+                    .collect::<Result<Vec<_>, _>>()
+            },
+            cx,
+        );
+        cx.spawn_in(window, async move |workspace, cx| {
+            let read = reading.await;
+            _ = workspace.update_in(cx, |workspace, window, cx| {
+                let in_front = workspace
+                    .profile()
+                    .is_some_and(|front| front.id == id && front.session.active == active);
+                let Some(profile) = workspace.issued_to(&id, generation) else {
+                    return;
+                };
+                let unmoved = {
+                    let editor = editor.read(cx);
+                    in_front && *editor.text() == text && editor.cursor() == cursor
+                };
+                let columns = match read {
+                    Err(error) => Err(error.message),
+                    Ok(_) if !unmoved => Err(
+                        "Not expanding: the query, cursor or tab changed while the columns were \
+                         read."
+                            .into(),
+                    ),
+                    Ok(structures) => {
+                        let columns: Vec<Vec<String>> =
+                            structures.iter().map(Structure::starred).collect();
+                        crate::sql::star_columns(engine, &text, &star, &columns)
+                            .map_err(str::to_string)
+                    }
+                };
+                match columns {
+                    Ok(columns) => editor.update(cx, |editor, cx| {
+                        replace_range(editor, star.range, &columns, window, cx)
+                    }),
+                    Err(refusal) => {
+                        profile.session.notice = Some(refusal);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     /// `cmd+/`: comment out every line the selection touches, or uncomment

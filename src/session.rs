@@ -1011,16 +1011,20 @@ impl Profile {
     /// statements run on, which a verified apply's own `BEGIN` and `COMMIT`
     /// would end: the profile's own for a tab of its database, the bound
     /// session's for a tab bound to another.
-    /// Whether a statement of a tab running on the profile's own session is
-    /// still out. One sent before an end that opens the next transaction
-    /// behind it may run after that pair, inside the transaction it opens,
-    /// where the record, started again from the pair, would not list it.
-    pub(crate) fn own_session_running(&self) -> bool {
+    /// Whether a statement of a tab running on the session of `database`,
+    /// `None` for the profile's own, is still out. One sent there before an
+    /// end that opens the next transaction behind it may run after that pair,
+    /// inside the transaction it opens, where the record, started again from
+    /// the pair, would not list it.
+    pub(crate) fn session_running(&self, database: Option<&str>) -> bool {
         let session = &self.session;
         let tabs = (session.queries.iter().map(|tab| Tab::Query(tab.id)))
             .chain(session.objects.iter().map(|tab| Tab::Object(tab.id)));
-        tabs.into_iter()
-            .any(|tab| session.running(tab) && self.binding_of(tab).is_none())
+        tabs.into_iter().any(|tab| {
+            let binding = self.binding_of(tab);
+            session.running(tab)
+                && binding.as_ref().map(|binding| binding.database.as_str()) == database
+        })
     }
 
     pub(crate) fn transaction_open_for(&self, tab: Tab) -> bool {

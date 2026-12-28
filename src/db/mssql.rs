@@ -227,7 +227,15 @@ SELECT
     END AS column_default,
     -- The comment SSMS and most tools write; any other extended property is
     -- the user's own and not a comment.
-    COALESCE(CAST(description.value AS nvarchar(max)), N'') AS column_comment
+    COALESCE(CAST(description.value AS nvarchar(max)), N'') AS column_comment,
+    -- `sys.columns.is_hidden` is a column only since 2016, and naming it fails
+    -- the query before that, where this property is NULL.
+    -- A column set stands in `SELECT *` for the table's sparse columns.
+    CASE WHEN COLUMNPROPERTY(p.object_id, p.name, 'IsHidden') = 1
+            OR (p.is_sparse = 1 AND EXISTS (
+                SELECT 1 FROM sys.columns AS column_set
+                WHERE column_set.object_id = p.object_id AND column_set.is_column_set = 1))
+        THEN 'yes' ELSE 'no' END AS column_hidden
 FROM sys.columns AS p
 LEFT JOIN sys.identity_columns AS identity_column
     ON identity_column.object_id = p.object_id AND identity_column.column_id = p.column_id
@@ -5669,6 +5677,41 @@ mod tests {
                 ("note".to_string(), None),
             ]
         );
+    }
+
+    #[test]
+    #[ignore = "requires the repository development database configured through dbdelve_MSSQL_URL"]
+    fn live_the_columns_a_star_leaves_out_are_named_as_hidden() {
+        let connection = live();
+        for (columns, hidden) in [
+            (
+                "since datetime2 GENERATED ALWAYS AS ROW START HIDDEN NOT NULL, \
+                 until datetime2 GENERATED ALWAYS AS ROW END NOT NULL, \
+                 PERIOD FOR SYSTEM_TIME (since, until)",
+                vec!["since"],
+            ),
+            ("note int SPARSE", vec![]),
+            (
+                "note int SPARSE, notes xml COLUMN_SET FOR ALL_SPARSE_COLUMNS",
+                vec!["note"],
+            ),
+        ] {
+            connection
+                .query(
+                    &format!(
+                        "DROP TABLE IF EXISTS dbo.dbdelve_test_hidden; \
+                         CREATE TABLE dbo.dbdelve_test_hidden (id int, {columns})"
+                    ),
+                    Fetch::default(),
+                )
+                .expect("the fixture table should be created");
+            let structure = connection.structure("dbo", "dbdelve_test_hidden");
+            connection
+                .query("DROP TABLE dbo.dbdelve_test_hidden", Fetch::default())
+                .expect("the fixture table should be cleaned up");
+            let structure = structure.expect("structure should load");
+            assert_eq!(structure.hidden, hidden, "{columns}");
+        }
     }
 
     #[test]

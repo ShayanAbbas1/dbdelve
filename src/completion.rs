@@ -1777,17 +1777,9 @@ fn relation_link(
     text: &Rope,
     offset: usize,
 ) -> Option<LocationLink> {
-    let profile = workspace.profile()?;
-    let (catalog, binding) = workspace.linked_catalog(id)?;
+    let (catalog, schema_in) = names_in(workspace, id)?;
     let buffer = text.to_string();
-    let (range, parts) = sql::name_at(profile.config.engine(), &buffer, offset)?;
-    let schema_in = match binding {
-        Some(binding) if profile.config.target().catalog_lists_databases() => {
-            Some(binding.database.clone())
-        }
-        Some(binding) => binding.schema.clone(),
-        None => profile.schema_in(),
-    };
+    let (range, parts) = sql::name_at(workspace.engine(), &buffer, offset)?;
     let (schema, relation) = relation_named(catalog, &parts, schema_in.as_deref())?;
     Some(LocationLink {
         origin_selection_range: Some(lsp_types::Range {
@@ -1798,6 +1790,68 @@ fn relation_link(
         target_range: lsp_types::Range::default(),
         target_selection_range: lsp_types::Range::default(),
     })
+}
+
+/// What a name in the front query tab is looked up in: its catalog, and the
+/// schema an unqualified one is read in.
+fn names_in<'a>(workspace: &'a Workspace, id: &str) -> Option<(&'a Catalog, Option<String>)> {
+    let profile = workspace.profile()?;
+    let (catalog, binding) = workspace.linked_catalog(id)?;
+    let schema_in = match binding {
+        Some(binding) if profile.config.target().catalog_lists_databases() => {
+            Some(binding.database.clone())
+        }
+        Some(binding) => binding.schema.clone(),
+        None => profile.schema_in(),
+    };
+    Some((catalog, schema_in))
+}
+
+/// The schema and name of the relation `parts` names in the front query tab,
+/// for a caller that writes what it finds there into the buffer, or why none.
+pub(crate) fn relation_read(
+    workspace: &Workspace,
+    id: &str,
+    parts: &[sql::NamePart],
+) -> Result<(String, String), &'static str> {
+    let (catalog, schema_in) = names_in(workspace, id)
+        .ok_or("Not expanding: the tables of this tab's database are not loaded.")?;
+    only_relation_named(catalog, parts, schema_in.as_deref())
+        .ok_or("Not expanding: a table here is not one the catalog lists in this schema.")
+}
+
+/// [`relation_named`] with nothing guessed: an unqualified name is looked for
+/// in `schema_in` alone, and one that fits two names but for their case is
+/// neither's. The names the table filter hides count, since the server reads
+/// them.
+fn only_relation_named(
+    catalog: &Catalog,
+    parts: &[sql::NamePart],
+    schema_in: Option<&str>,
+) -> Option<(String, String)> {
+    let (schema, name) = match parts {
+        [name] => (None, name),
+        [schema, name] => (Some(schema), name),
+        _ => return None,
+    };
+    let mut found = catalog
+        .schemas
+        .iter()
+        .filter(|listed| match schema {
+            Some(schema) => schema.may_be(&listed.name),
+            None => schema_in.is_none_or(|schema_in| schema_in == listed.name),
+        })
+        .flat_map(|listed| {
+            let hidden = catalog.hidden_relations.get(&listed.name);
+            (listed.relations.iter().map(|relation| &relation.name))
+                .chain(hidden.into_iter().flatten().map(|(hidden, _)| hidden))
+                .filter(|relation| name.may_be(relation))
+                .map(move |relation| (listed.name.clone(), relation.clone()))
+        });
+    match (found.next(), found.next()) {
+        (Some(only), None) => Some(only),
+        _ => None,
+    }
 }
 
 /// Opens the relation a [`RelationLinks`] link names, as the explorer opens
@@ -1882,10 +1936,6 @@ fn relation_named<'a>(
     parts: &[sql::NamePart],
     schema_in: Option<&str>,
 ) -> Option<(&'a Schema, &'a Relation)> {
-    let matches = |part: &sql::NamePart, name: &str| match part.quoted {
-        true => part.value == name,
-        false => part.value.eq_ignore_ascii_case(name),
-    };
     let (schema, name) = match parts {
         [name] => (None, name),
         [schema, name] => (Some(schema), name),
@@ -1894,12 +1944,12 @@ fn relation_named<'a>(
     let found = catalog
         .schemas
         .iter()
-        .filter(|listed| schema.is_none_or(|schema| matches(schema, &listed.name)))
+        .filter(|listed| schema.is_none_or(|schema| schema.may_be(&listed.name)))
         .flat_map(|listed| {
             listed
                 .relations
                 .iter()
-                .filter(|relation| matches(name, &relation.name))
+                .filter(|relation| name.may_be(&relation.name))
                 .map(move |relation| (listed, relation))
         })
         .collect::<Vec<_>>();
@@ -5477,6 +5527,33 @@ mod tests {
         let text = "id IN (SELECT id FROM cust";
         let (items, _) = bar.items(text, text.len(), CompletionTriggerKind::TRIGGER_CHARACTER);
         assert_eq!(items[0].1.written(Engine::Postgres), "customers");
+    }
+
+    #[test]
+    fn a_name_written_into_the_buffer_is_looked_up_without_a_guess() {
+        let mut catalog = schemas();
+        catalog.schemas[0].relations.push(relation("Orders"));
+        catalog.hidden_relations.insert(
+            "public".to_string(),
+            vec![("events".to_string(), RelationKind::Table)],
+        );
+        let found = |name: &str, schema_in: Option<&str>| {
+            let sql = format!("SELECT * FROM {name}");
+            let (_, parts) = sql::name_at(Engine::Postgres, &sql, sql.len()).unwrap();
+            only_relation_named(&catalog, &parts, schema_in)
+        };
+        let is = |schema: &str, name: &str| Some((schema.to_string(), name.to_string()));
+
+        assert_eq!(found("Accounts", Some("public")), is("public", "accounts"));
+        assert_eq!(found("audit.events", Some("public")), is("audit", "events"));
+        // The one of another schema is not the one the server looks for.
+        assert_eq!(found("accounts", Some("audit")), None);
+        // Nor the one listed the one read, where a namesake is filtered out.
+        assert_eq!(found("events", Some("public")), is("public", "events"));
+        assert_eq!(found("events", None), None);
+        // `Orders` bare is `orders` on Postgres, and either on another engine.
+        assert_eq!(found("Orders", Some("public")), None);
+        assert_eq!(found("\"Orders\"", Some("public")), is("public", "Orders"));
     }
 
     /// The schema and relation [`relation_named`] finds for the name at `|`,

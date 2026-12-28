@@ -24,7 +24,7 @@ use sqlparser::ast::{
     CreateTableOptions, Delete, Expr, Insert, Merge, ObjectName, ObjectNamePart, Query, Select,
     Set, SetExpr, SetSessionParamKind, SqlOption, Statement, TableFactor, TableObject,
     TransactionAccessMode, TransactionMode, Update, UtilityOption, Visit, Visitor,
-    visit_statements,
+    WildcardAdditionalOptions, visit_statements,
 };
 use sqlparser::dialect::{
     ClickHouseDialect, Dialect, DuckDbDialect, GenericDialect, MsSqlDialect, MySqlDialect,
@@ -5418,8 +5418,8 @@ pub(crate) fn table_read_quoted(
     sql: &str,
 ) -> Result<(TableRead, Vec<String>, Quoting), Unread> {
     use sqlparser::ast::{
-        GroupByExpr, JoinOperator, ObjectName, OrderByKind, SelectFlavor, SelectItem,
-        SelectItemQualifiedWildcardKind, TableFactor, WildcardAdditionalOptions,
+        GroupByExpr, JoinOperator, OrderByKind, SelectFlavor, SelectItem,
+        SelectItemQualifiedWildcardKind, TableFactor,
     };
 
     let dialect = dialect(engine).ok_or(Unread::Unparsed)?;
@@ -5524,13 +5524,7 @@ pub(crate) fn table_read_quoted(
         return Err(Unread::Other);
     }
 
-    let parts = |name: &ObjectName| -> Option<Vec<String>> {
-        name.0
-            .iter()
-            .map(|part| part.as_ident().map(|ident| ident.value.clone()))
-            .collect()
-    };
-    let table = parts(name).ok_or(Unread::NotATable)?;
+    let table = ident_values(name).ok_or(Unread::NotATable)?;
     let mut quoting = Quoting {
         table: name
             .0
@@ -5562,14 +5556,6 @@ pub(crate) fn table_read_quoted(
                     }
                 })
         })
-    };
-    let bare = |options: &WildcardAdditionalOptions| {
-        options.opt_ilike.is_none()
-            && options.opt_exclude.is_none()
-            && options.opt_except.is_none()
-            && options.opt_replace.is_none()
-            && options.opt_rename.is_none()
-            && options.opt_alias.is_none()
     };
     let mut shadows = Vec::new();
     let mut column = |expr: &Expr| match expr {
@@ -5606,12 +5592,12 @@ pub(crate) fn table_read_quoted(
     }
     for item in &select.projection {
         let (projected, quoted) = match item {
-            SelectItem::Wildcard(options) if bare(options) => (Projected::Every, false),
+            SelectItem::Wildcard(options) if unmodified(options) => (Projected::Every, false),
             SelectItem::QualifiedWildcard(
                 SelectItemQualifiedWildcardKind::ObjectName(name),
                 options,
-            ) if bare(options) && parts(name).is_some_and(|name| qualifies(&name)) => {
-                aliases.extend(parts(name).and_then(|name| name.into_iter().next()));
+            ) if unmodified(options) && ident_values(name).is_some_and(|name| qualifies(&name)) => {
+                aliases.extend(ident_values(name).and_then(|name| name.into_iter().next()));
                 (Projected::Every, false)
             }
             SelectItem::UnnamedExpr(expr) => column(expr),
@@ -5629,6 +5615,17 @@ pub(crate) fn table_read_quoted(
     }
     aliases.extend(shadows);
     Ok((TableRead { table, columns }, aliases, quoting))
+}
+
+/// Whether a `*` stands for every column as it is: no `EXCEPT`, `REPLACE` or
+/// the like beside it.
+fn unmodified(options: &WildcardAdditionalOptions) -> bool {
+    options.opt_ilike.is_none()
+        && options.opt_exclude.is_none()
+        && options.opt_except.is_none()
+        && options.opt_replace.is_none()
+        && options.opt_rename.is_none()
+        && options.opt_alias.is_none()
 }
 
 /// Every unquoted word of `sql`, in order, outside strings and comments; `None`
@@ -5655,6 +5652,17 @@ pub(crate) struct NamePart {
     pub quoted: bool,
 }
 
+impl NamePart {
+    /// Whether this may be the server's `name`: an unquoted one in any case,
+    /// since how it is folded is the engine's.
+    pub(crate) fn may_be(&self, name: &str) -> bool {
+        match self.quoted {
+            true => self.value == name,
+            false => self.value.eq_ignore_ascii_case(name),
+        }
+    }
+}
+
 /// Resolve only a relation in the statement under the pointer. A column,
 /// alias or keyword can have precisely the spelling of a real table, so the
 /// catalog alone is not enough to turn a word into a link.
@@ -5666,12 +5674,19 @@ pub(crate) fn name_at(
     let dialect = dialect(engine)?;
     let range = Buffer::for_engine(engine, sql).statement_at(offset)?;
     let statement = &sql[range.clone()];
-    let before = statement.get(..offset.checked_sub(range.start)?)?;
-    let at = Location::new(
-        1 + before.bytes().filter(|byte| *byte == b'\n').count() as u64,
-        1 + before.rsplit('\n').next()?.chars().count() as u64,
-    );
+    let at = location_at(statement, offset.checked_sub(range.start)?)?;
     let parsed = SqlParser::parse_sql(dialect.as_ref(), statement).ok()?;
+    let (name, parts) = name_in(engine, statement, &parsed, at)?;
+    Some((range.start + name.start..range.start + name.end, parts))
+}
+
+/// [`name_at`] in a statement already parsed, its range counted from there.
+fn name_in(
+    engine: Engine,
+    statement: &str,
+    parsed: &impl Visit,
+    at: Location,
+) -> Option<(Range<usize>, Vec<NamePart>)> {
     let mut visitor = RelationAt {
         at,
         postgres: engine.spec().sql.parser_dialect == ParserDialect::PostgreSql,
@@ -5696,7 +5711,7 @@ pub(crate) fn name_at(
             quoted: ident.quote_style.is_some(),
         });
     }
-    Some((range.start + whole.start..range.start + whole.end, parts))
+    Some((whole, parts))
 }
 
 struct RelationAt {
@@ -5779,6 +5794,312 @@ impl Visitor for RelationAt {
         }
         ControlFlow::Break(Some(name.clone()))
     }
+}
+
+/// A `*` or `t.*` of a select list, and what it stands for.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Star {
+    /// Its bytes in the buffer, the qualifier's included.
+    pub(crate) range: Range<usize>,
+    /// The tables whose columns it is, in order, each with what the statement
+    /// has to put before their names: `o.`, or nothing.
+    pub(crate) tables: Vec<(Vec<NamePart>, String)>,
+    /// The aliases given beside it.
+    aliases: Vec<String>,
+}
+
+/// The `*` at `offset`, where it can be written out as columns, or why not.
+///
+/// It is replaced in the user's own statement, so anything that makes it other
+/// than the columns of named tables in turn is refused: a subquery, CTE or
+/// table function, and a `USING` or `NATURAL` join, which merges columns.
+pub(crate) fn star_at(engine: Engine, sql: &str, offset: usize) -> Result<Star, &'static str> {
+    use sqlparser::ast::{Join, JoinConstraint, JoinOperator, SelectItem, Spanned};
+
+    const NOT_ON_ONE: &str = "Not expanding: the cursor is not on the * of a SELECT list.";
+    const UNREAD: &str = "Not expanding: DBDelve cannot read this statement whole.";
+    const MODIFIED: &str =
+        "Not expanding: a * with EXCEPT, REPLACE or the like is more than a list of columns.";
+    const NOT_TABLES: &str =
+        "Not expanding: DBDelve expands a * over tables, or tables joined with ON, only.";
+
+    let dialect = dialect(engine).ok_or(NOT_ON_ONE)?;
+    let within = Buffer::for_engine(engine, sql)
+        .statement_at(offset)
+        .ok_or(NOT_ON_ONE)?;
+    let statement = &sql[within.clone()];
+    let at = offset
+        .checked_sub(within.start)
+        .and_then(|offset| location_at(statement, offset))
+        .ok_or(NOT_ON_ONE)?;
+    let parsed = SqlParser::parse_sql(dialect.as_ref(), statement).map_err(|_| UNREAD)?;
+    let ControlFlow::Break(found) = parsed.visit(&mut StarAt(at)) else {
+        return Err(NOT_ON_ONE);
+    };
+    let (select, qualifier, options) = *found;
+    if !unmodified(&options) || select.exclude.is_some() {
+        return Err(MODIFIED);
+    }
+
+    let offset_of = |location| location_offsets(statement)(location);
+    let star = options.wildcard_token.0.span;
+    let start = offset_of(qualifier.as_ref().map_or(star, Spanned::span).start);
+    let sources = select
+        .from
+        .iter()
+        .flat_map(|from| {
+            std::iter::once(&from.relation).chain(from.joins.iter().map(|join| &join.relation))
+        })
+        .map(|factor| star_source(engine, statement, &parsed, factor))
+        .collect::<Option<Vec<_>>>()
+        .ok_or(NOT_TABLES)?;
+
+    let tables = match &qualifier {
+        Some(qualifier) => {
+            let qualifier = ident_values(qualifier).ok_or(NOT_TABLES)?;
+            // An unaliased table answers to any tail of its name. A source
+            // that is no table still takes the name from one that is.
+            let mut called = sources.into_iter().filter(|source| {
+                let tail = source.called.len().checked_sub(qualifier.len());
+                tail.is_some_and(|tail| {
+                    source.called[tail..]
+                        .iter()
+                        .zip(&qualifier)
+                        .all(|(called, written)| called.eq_ignore_ascii_case(written))
+                })
+            });
+            let (Some(source), None) = (called.next(), called.next()) else {
+                return Err(NOT_TABLES);
+            };
+            let (table, _) = source.table.zip(source.qualifier).ok_or(NOT_TABLES)?;
+            vec![(table, statement[start..offset_of(star.start)].to_string())]
+        }
+        None => {
+            let keeps_every_column = |join: &Join| {
+                matches!(
+                    &join.join_operator,
+                    JoinOperator::Join(on)
+                        | JoinOperator::Inner(on)
+                        | JoinOperator::Left(on)
+                        | JoinOperator::LeftOuter(on)
+                        | JoinOperator::Right(on)
+                        | JoinOperator::RightOuter(on)
+                        | JoinOperator::FullOuter(on)
+                        | JoinOperator::CrossJoin(on)
+                        | JoinOperator::StraightJoin(on)
+                        if matches!(on, JoinConstraint::On(_) | JoinConstraint::None)
+                )
+            };
+            let mut joins = select.from.iter().flat_map(|from| &from.joins);
+            // A `LATERAL VIEW` adds its columns to the `*`.
+            if !select.lateral_views.is_empty() || !joins.all(keeps_every_column) {
+                return Err(NOT_TABLES);
+            }
+            let alone = sources.len() == 1;
+            sources
+                .into_iter()
+                .map(|source| {
+                    let qualifier = match alone {
+                        true => String::new(),
+                        false => format!("{}.", source.qualifier?),
+                    };
+                    Some((source.table?, qualifier))
+                })
+                .collect::<Option<Vec<_>>>()
+                .filter(|tables| !tables.is_empty())
+                .ok_or(NOT_TABLES)?
+        }
+    };
+    let aliases = select
+        .projection
+        .iter()
+        .flat_map(|item| match item {
+            SelectItem::ExprWithAlias { alias, .. } => std::slice::from_ref(alias),
+            SelectItem::ExprWithAliases { aliases, .. } => aliases.as_slice(),
+            _ => &[],
+        })
+        .map(|alias| alias.value.clone())
+        .collect();
+    Ok(Star {
+        range: within.start + start..within.start + offset_of(star.end),
+        tables,
+        aliases,
+    })
+}
+
+/// One source of a `FROM`, as a `*` over it reads it.
+struct StarSource {
+    /// What a qualifier may name it by, none for a subquery with no alias.
+    called: Vec<String>,
+    /// That as the statement writes it, where it can stand before a column.
+    qualifier: Option<String>,
+    /// The table it is. `None` for anything but a table under its own column
+    /// names.
+    table: Option<Vec<NamePart>>,
+}
+
+/// `None` for a source whose names are not read here, such as a join in
+/// parentheses, where a qualifier could name what is inside it.
+fn star_source(
+    engine: Engine,
+    statement: &str,
+    parsed: &impl Visit,
+    factor: &TableFactor,
+) -> Option<StarSource> {
+    use sqlparser::{ast::Spanned, tokenizer::Span};
+
+    // Words of the join that follows, or ClickHouse's `FINAL`, which the
+    // parser takes for the alias of the table before them.
+    const NOT_ALIASES: [&str; 7] = [
+        "ALL",
+        "ANY",
+        "DIRECTED",
+        "FINAL",
+        "LOCAL",
+        "PASTE",
+        "POSITIONAL",
+    ];
+
+    let (alias, mut source) = match factor {
+        TableFactor::Table {
+            name,
+            alias,
+            args,
+            version,
+            with_ordinality,
+            json_path,
+            ..
+        } => {
+            // `None` for a CTE's name.
+            let (written, table) = name_in(engine, statement, parsed, name.span().start).unzip();
+            let plain =
+                args.is_none() && version.is_none() && !with_ordinality && json_path.is_none();
+            let source = StarSource {
+                called: ident_values(name)?,
+                qualifier: written.map(|written| statement[written].to_string()),
+                table: table.filter(|_| plain),
+            };
+            (alias, source)
+        }
+        TableFactor::Derived { alias, .. }
+        | TableFactor::TableFunction { alias, .. }
+        | TableFactor::Function { alias, .. }
+        | TableFactor::UNNEST { alias, .. } => {
+            let source = StarSource {
+                called: Vec::new(),
+                qualifier: None,
+                table: None,
+            };
+            (alias, source)
+        }
+        _ => return None,
+    };
+    if let Some(alias) = alias {
+        let name = &alias.name;
+        let misread = !alias.explicit
+            && name.quote_style.is_none()
+            && NOT_ALIASES
+                .iter()
+                .any(|word| word.eq_ignore_ascii_case(&name.value));
+        // One written as a string (`FROM a 'x'`) comes with no span.
+        let readable = !misread && name.span != Span::empty();
+        let mut offset_of = location_offsets(statement);
+        source.called = vec![name.value.clone()];
+        source.qualifier = readable
+            .then(|| statement[offset_of(name.span.start)..offset_of(name.span.end)].to_string());
+        source.table = source.table.filter(|_| alias.columns.is_empty());
+    }
+    Some(source)
+}
+
+fn ident_values(name: &ObjectName) -> Option<Vec<String>> {
+    name.0
+        .iter()
+        .map(|part| part.as_ident().map(|ident| ident.value.clone()))
+        .collect()
+}
+
+struct StarAt(Location);
+
+impl Visitor for StarAt {
+    // Boxed for the stack: every frame of the walk holds one.
+    type Break = Box<(Select, Option<ObjectName>, WildcardAdditionalOptions)>;
+
+    fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<Self::Break> {
+        use sqlparser::ast::{SelectItem, SelectItemQualifiedWildcardKind, Spanned};
+
+        for item in &select.projection {
+            let (qualifier, options) = match item {
+                SelectItem::Wildcard(options) => (None, options),
+                SelectItem::QualifiedWildcard(
+                    SelectItemQualifiedWildcardKind::ObjectName(name),
+                    options,
+                ) => (Some(name), options),
+                _ => continue,
+            };
+            let star = options.wildcard_token.0.span;
+            if qualifier.map_or(star, Spanned::span).start <= self.0 && self.0 <= star.end {
+                return ControlFlow::Break(Box::new((
+                    select.clone(),
+                    qualifier.cloned(),
+                    options.clone(),
+                )));
+            }
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// What replaces `star` in `sql`: `columns`, a list for each of its tables, one
+/// to a line under where the star stood. Or why nothing does.
+///
+/// Every name is quoted, since which bare words a server reads as something
+/// else is its own list: `SELECT user` on Postgres is no error but the
+/// session's user.
+pub(crate) fn star_columns(
+    engine: Engine,
+    sql: &str,
+    star: &Star,
+    columns: &[Vec<String>],
+) -> Result<String, &'static str> {
+    if columns.iter().any(Vec::is_empty) {
+        return Err("Not expanding: the server lists no columns for a table here.");
+    }
+    // `*, lower(name) AS name` still returns the column, and
+    // `name, lower(name) AS name` the alias twice.
+    if engine.spec().sql.aliases_shadow_columns
+        && columns
+            .iter()
+            .flatten()
+            .any(|name| star.aliases.contains(name))
+    {
+        return Err(
+            "Not expanding: an alias here has a column's name, and would be read in its place.",
+        );
+    }
+    let before = &sql[..star.range.start];
+    let line = &before[before.rfind('\n').map_or(0, |end| end + 1)..];
+    // `SELECT*` reads as two words only until a name follows the first.
+    let gap = if line.ends_with(char::is_alphanumeric) {
+        " "
+    } else {
+        ""
+    };
+    let indent: String = line
+        .chars()
+        .map(|c| if c == '\t' { '\t' } else { ' ' })
+        .collect();
+    let names: Vec<String> = star
+        .tables
+        .iter()
+        .zip(columns)
+        .flat_map(|((_, qualifier), columns)| {
+            columns
+                .iter()
+                .map(move |column| format!("{qualifier}{}", engine.quote_identifier(column)))
+        })
+        .collect();
+    Ok(format!("{gap}{}", names.join(&format!(",\n{indent}{gap}"))))
 }
 
 /// Whether `sql` is nothing but queries that only read: no `SET`, `USE`,
@@ -7626,6 +7947,15 @@ fn located_prefix(dialect: &dyn Dialect, sql: &str) -> (Vec<(Token, Range<usize>
         })
         .collect();
     (tokens, whole)
+}
+
+/// The location of a byte offset into `sql`, as the parser's spans count.
+fn location_at(sql: &str, offset: usize) -> Option<Location> {
+    let before = sql.get(..offset)?;
+    Some(Location::new(
+        1 + before.bytes().filter(|byte| *byte == b'\n').count() as u64,
+        1 + before.rsplit('\n').next()?.chars().count() as u64,
+    ))
 }
 
 /// Convert locations in source order.
@@ -16473,6 +16803,175 @@ mod tests {
             .map(|part| (part.value, part.quoted))
             .collect();
         Some((sql[range].to_string(), parts))
+    }
+
+    /// The buffer once the `*` at `|` is expanded, every table in it having
+    /// the columns `id` and `Full Name`, or the refusal.
+    fn star_expanded(engine: Engine, sql: &str) -> Result<String, &'static str> {
+        let offset = sql.find('|').expect("the test must mark the caret");
+        let mut sql = sql.replace('|', "");
+        let star = star_at(engine, &sql, offset)?;
+        let columns = vec![vec!["id".to_string(), "Full Name".to_string()]; star.tables.len()];
+        let written = star_columns(engine, &sql, &star, &columns)?;
+        sql.replace_range(star.range, &written);
+        Ok(sql)
+    }
+
+    #[test]
+    fn a_star_becomes_the_columns_of_its_tables_and_nothing_else_moves() {
+        let pg = Engine::Postgres;
+        for (engine, sql, expanded) in [
+            (
+                pg,
+                "SELECT 1; SELECT |* FROM birds WHERE a * 2 = 4; SELECT *",
+                "SELECT 1; SELECT \"id\",\n                 \"Full Name\" FROM birds WHERE a * 2 = 4; SELECT *",
+            ),
+            (
+                pg,
+                "SELECT 'ñ', -- each\n\t*|\nFROM public.birds",
+                "SELECT 'ñ', -- each\n\t\"id\",\n\t\"Full Name\"\nFROM public.birds",
+            ),
+            (
+                pg,
+                "SELECT*|FROM birds",
+                "SELECT \"id\",\n       \"Full Name\"FROM birds",
+            ),
+            (
+                pg,
+                "SELECT count(*), B.|* FROM a JOIN birds b USING (id)",
+                "SELECT count(*), B.\"id\",\n                 B.\"Full Name\" FROM a JOIN birds b USING (id)",
+            ),
+            (
+                pg,
+                "INSERT INTO x SELECT * FROM (SELECT |* FROM birds) s",
+                "INSERT INTO x SELECT * FROM (SELECT \"id\",\n                                    \"Full Name\" FROM birds) s",
+            ),
+            (
+                Engine::SqlServer,
+                "SELECT |*\nFROM dbo.a LEFT JOIN [my b] AS [B 1] ON 1 = 1",
+                "SELECT dbo.a.\"id\",\n       dbo.a.\"Full Name\",\n       [B 1].\"id\",\n       [B 1].\"Full Name\"\nFROM dbo.a LEFT JOIN [my b] AS [B 1] ON 1 = 1",
+            ),
+            (
+                pg,
+                "SELECT |*, lower(id) AS id FROM birds",
+                "SELECT \"id\",\n       \"Full Name\", lower(id) AS id FROM birds",
+            ),
+            (
+                pg,
+                "SELECT b.|* FROM birds b, (SELECT 1) s, unnest(x) u",
+                "SELECT b.\"id\",\n       b.\"Full Name\" FROM birds b, (SELECT 1) s, unnest(x) u",
+            ),
+            (
+                Engine::ClickHouse,
+                "SELECT |* FROM birds FINAL",
+                "SELECT `id`,\n       `Full Name` FROM birds FINAL",
+            ),
+            (
+                Engine::ClickHouse,
+                "SELECT b.|* FROM a FINAL JOIN b ON a.id = b.id",
+                "SELECT b.`id`,\n       b.`Full Name` FROM a FINAL JOIN b ON a.id = b.id",
+            ),
+            (
+                pg,
+                "SELECT |* FROM birds data, x AS final",
+                "SELECT data.\"id\",\n       data.\"Full Name\",\n       final.\"id\",\n       final.\"Full Name\" FROM birds data, x AS final",
+            ),
+            (
+                Engine::MySql,
+                "SELECT |* FROM a STRAIGHT_JOIN b ON a.id = b.id",
+                "SELECT a.`id`,\n       a.`Full Name`,\n       b.`id`,\n       b.`Full Name` FROM a STRAIGHT_JOIN b ON a.id = b.id",
+            ),
+            (
+                Engine::MySql,
+                "SELECT birds.|* FROM shop.birds, a",
+                "SELECT birds.`id`,\n       birds.`Full Name` FROM shop.birds, a",
+            ),
+        ] {
+            assert_eq!(star_expanded(engine, sql).as_deref(), Ok(expanded));
+        }
+    }
+
+    #[test]
+    fn a_star_that_is_not_plainly_its_tables_columns_is_refused() {
+        use Engine::{ClickHouse, DuckDb, MongoDb, MySql, Postgres, Snowflake, Sqlite};
+
+        let refused = |reason: &str, statements: &[(Engine, &str)]| {
+            for (engine, sql) in statements {
+                let refusal = star_expanded(*engine, sql).expect_err(sql);
+                assert!(refusal.contains(reason), "{sql}: {refusal}");
+            }
+        };
+        refused(
+            "the cursor is not on",
+            &[
+                (Postgres, "SELECT count(|*) FROM birds"),
+                (Postgres, "SELECT a |* 2 FROM birds"),
+                (Postgres, "SELECT '|*' FROM birds"),
+                (Postgres, "SELECT * FROM bi|rds"),
+                (MongoDb, "db.birds.find({}) // |*"),
+            ],
+        );
+        refused(
+            "cannot read",
+            &[
+                (Postgres, "SELECT |* FROM birds WHERE"),
+                (Postgres, "SELECT (b).|* FROM birds b"),
+            ],
+        );
+        refused(
+            "more than a list",
+            &[
+                (DuckDb, "SELECT |* EXCLUDE (id) FROM birds"),
+                (ClickHouse, "SELECT |* EXCEPT (id) FROM birds"),
+                (ClickHouse, "SELECT |* REPLACE (1 AS id) FROM birds"),
+            ],
+        );
+        refused(
+            "over tables",
+            &[
+                (Postgres, "SELECT |*"),
+                (Postgres, "SELECT |* FROM (SELECT 1) s"),
+                (Postgres, "SELECT |* FROM birds, generate_series(1, 2)"),
+                (Postgres, "SELECT |* FROM birds AS b (x, y)"),
+                (Postgres, "WITH birds AS (SELECT 1) SELECT |* FROM birds"),
+                (Postgres, "SELECT x.|* FROM birds"),
+                (Postgres, "SELECT b.|* FROM birds b, x.b"),
+                // A name a table shares with what is no table.
+                (Postgres, "WITH b AS (SELECT 1) SELECT b.|* FROM b, x.b"),
+                (Postgres, "SELECT b.|* FROM x.b, (SELECT 1) b"),
+                (Postgres, "SELECT b.|* FROM x.b, (a JOIN b ON true)"),
+                // Joins that merge, drop or add columns.
+                (Postgres, "SELECT |* FROM a JOIN b USING (id)"),
+                (Postgres, "SELECT |* FROM a NATURAL JOIN b"),
+                (DuckDb, "SELECT |* FROM a SEMI JOIN b ON a.id = b.id"),
+                (ClickHouse, "SELECT |* FROM a ARRAY JOIN tags"),
+                // Words of the join the parser reads as an alias.
+                (ClickHouse, "SELECT |* FROM a FINAL JOIN b ON a.id = b.id"),
+                (ClickHouse, "SELECT |* FROM a JOIN b FINAL ON a.id = b.id"),
+                (
+                    ClickHouse,
+                    "SELECT |* FROM a ANY LEFT JOIN b ON a.id = b.id",
+                ),
+                (
+                    ClickHouse,
+                    "SELECT |* FROM a ALL INNER JOIN b ON a.id = b.id",
+                ),
+                (ClickHouse, "SELECT |* FROM a LOCAL JOIN b ON a.id = b.id"),
+                (ClickHouse, "SELECT |* FROM a PASTE JOIN b"),
+                (ClickHouse, "SELECT final.|* FROM a FINAL"),
+                (DuckDb, "SELECT |* FROM a POSITIONAL JOIN b"),
+                (Snowflake, "SELECT |* FROM a DIRECTED JOIN b ON a.id = b.id"),
+                // An alias written as a string, which no name can start with.
+                (Sqlite, "SELECT |* FROM a 'x', b 'y'"),
+                (Sqlite, "SELECT x.|* FROM a 'x'"),
+                (MySql, "SELECT |* FROM a \"x\" JOIN b \"y\""),
+            ],
+        );
+        // `id` alone would be the alias there.
+        refused(
+            "an alias here",
+            &[(ClickHouse, "SELECT |*, lower(id) AS id FROM birds")],
+        );
     }
 
     #[test]

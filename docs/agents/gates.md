@@ -207,6 +207,22 @@ mode, always where the user can read it before it runs:
   bracket-depth layout over the tree-sitter tokens, refused unless the
   result reads back as the same statements). Never an AST round-trip: that
   regenerates the statement and drops every comment the user wrote.
+- **Expand SELECT \*** replaces one `*` or `t.*`, the one under the cursor, on
+  command only (`sql::star_at`). It is refused unless the statement parses
+  whole and every table behind the star is one the catalog lists: no subquery,
+  CTE, table function or `EXCEPT`-like modifier, and no `USING` or `NATURAL`
+  join behind a bare `*`, since those merge columns. An unqualified name is
+  looked for only in the schema the tab is in, and one that fits two tables
+  but for their case is refused. The columns are read when asked for, not
+  taken from completion's cache, less the ones `*` leaves out
+  (`Structure::hidden`). Nothing is written while a statement runs on the
+  session, nor once the buffer, the cursor or the tab in front has changed.
+  Names are always quoted: a bare `user` on Postgres is the session's user.
+  Known limits: the catalog lookup does not see a `SET search_path` or `USE`
+  the user ran, nor a temp table that shadows a listed one, so either expands
+  to the listed table's columns; and a plugin, or a ClickHouse driver
+  installed before `Structure::hidden` was, does not say which columns are
+  hidden, so they are written too.
 
 Limits on what DBDelve may write. It never writes `DROP` or `TRUNCATE`
 into a buffer or onto the wire, whatever the user asked for. It writes

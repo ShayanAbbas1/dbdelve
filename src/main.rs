@@ -83,7 +83,7 @@ use actions::{
     About, AddFilter, ApplyEdits, CancelQuery, CheckForUpdates, ClearFilter, CloseAllTabs,
     CloseTab, CollapseAllSchemas, CommandPalette, CommitTransaction, CopyCell, CopyDiagnostics,
     CopyPlan, CopyResults, CopyRow, CopyRows, CopySelection, CustomRowLimit, CycleMode, DeleteRow,
-    DiscardEdits, Disconnect, EditCell, ExpandAllSchemas, ExplainQuery, FocusPaneDown,
+    DiscardEdits, Disconnect, EditCell, ExpandAllSchemas, ExpandStar, ExplainQuery, FocusPaneDown,
     FocusPaneLeft, FocusPaneRight, FocusPaneUp, FollowForeignKey, FormatQuery, FuzzyOpen,
     GoToColumn, Hide, HideColumn, HideOthers, HidePane, ImportConnections, ImportRows,
     ImportRowsFromClipboard, LimitTarget, MenuImportRowsFromClipboard, Minimize, MoveTabLeft,

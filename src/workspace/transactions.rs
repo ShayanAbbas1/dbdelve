@@ -214,7 +214,11 @@ impl Workspace {
         // A statement still out on the session may run after the pair, in
         // the transaction it opens: the pair waits for it, so the record of
         // that transaction is what ran in it.
-        if begin.is_some() && self.profile().is_some_and(Profile::own_session_running) {
+        if begin.is_some()
+            && self
+                .profile()
+                .is_some_and(|profile| profile.session_running(None))
+        {
             self.note(
                 format!(
                     "A statement is still running on this connection, so the {verb} was not \
