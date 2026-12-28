@@ -5175,26 +5175,52 @@ impl Catalog {
             (&self.database, &other.database),
             (Some(mine), Some(theirs)) if mine != theirs
         );
-        for mut schema in other.schemas {
+        self.merge_schemas(other.schemas, elsewhere, |existing, schema| {
+            existing.routines = schema.routines;
+            if !elsewhere {
+                existing.sequences = schema.sequences;
+            }
+        });
+    }
+
+    fn merge_schemas(
+        &mut self,
+        incoming: Vec<Schema>,
+        elsewhere: bool,
+        update: impl Fn(&mut Schema, Schema),
+    ) {
+        // A handful of lookups costs less than indexing every schema.
+        // Index by position so appending a new schema cannot invalidate it.
+        let mut positions = (incoming.len() >= 64).then(|| {
+            let mut positions = std::collections::HashMap::with_capacity(self.schemas.len());
+            for (i, schema) in self.schemas.iter().enumerate() {
+                positions.entry(schema.name.clone()).or_insert(i);
+            }
+            positions
+        });
+        for mut schema in incoming {
+            let at = match &positions {
+                Some(index) => index.get(&schema.name).copied(),
+                None => self
+                    .schemas
+                    .iter()
+                    .position(|held| held.name == schema.name),
+            };
+            if let Some(i) = at {
+                update(&mut self.schemas[i], schema);
+                continue;
+            }
             if elsewhere {
+                // A schema holding only another database's sequences is absent here.
+                if schema.routines.is_empty() {
+                    continue;
+                }
                 schema.sequences.clear();
             }
-            match self
-                .schemas
-                .iter_mut()
-                .find(|existing| existing.name == schema.name)
-            {
-                Some(existing) => {
-                    existing.routines = schema.routines;
-                    if !elsewhere {
-                        existing.sequences = schema.sequences;
-                    }
-                }
-                // A schema that held only those sequences is not this
-                // database's.
-                None if elsewhere && schema.routines.is_empty() => {}
-                None => self.schemas.push(schema),
+            if let Some(index) = &mut positions {
+                index.insert(schema.name.clone(), self.schemas.len());
             }
+            self.schemas.push(schema);
         }
     }
 
@@ -5239,16 +5265,9 @@ impl Catalog {
     /// holds only sequences.
     pub fn join_sequences(&mut self, sequences: Self) {
         self.database = self.database.take().or(sequences.database);
-        for schema in sequences.schemas {
-            match self
-                .schemas
-                .iter_mut()
-                .find(|existing| existing.name == schema.name)
-            {
-                Some(existing) => existing.sequences = schema.sequences,
-                None => self.schemas.push(schema),
-            }
-        }
+        self.merge_schemas(sequences.schemas, false, |existing, schema| {
+            existing.sequences = schema.sequences;
+        });
     }
 
     /// Write sizes and row estimates onto the relations already here, leaving
@@ -9917,6 +9936,25 @@ mod tests {
                 .collect(),
             sequences: Vec::new(),
         }
+    }
+
+    #[test]
+    fn repeated_schema_names_update_the_first_match_even_after_appending() {
+        let mut catalog = Catalog {
+            schemas: vec![schema("one", &["a"], &[]), schema("one", &["b"], &[])],
+            ..Default::default()
+        };
+        let mut incoming = vec![schema("two", &[], &["old"]); 100];
+        incoming.push(schema("one", &[], &["first"]));
+        incoming.push(schema("two", &[], &["last"]));
+        catalog.merge(Catalog {
+            schemas: incoming,
+            ..Default::default()
+        });
+        assert_eq!(catalog.schemas.len(), 3);
+        assert_eq!(catalog.schemas[0].routines[0].name, "first");
+        assert!(catalog.schemas[1].routines.is_empty());
+        assert_eq!(catalog.schemas[2].routines[0].name, "last");
     }
 
     #[test]
