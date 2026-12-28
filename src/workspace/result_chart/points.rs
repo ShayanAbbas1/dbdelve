@@ -141,6 +141,16 @@ impl Data {
         }
     }
 
+    // Empty categories still occupy time on a line. A numeric or calendar
+    // axis instead takes its coordinates directly from the observations.
+    pub(in crate::workspace) fn x_domain(&self) -> Domain {
+        if self.cadence.is_some() || self.bands.is_empty() {
+            Domain::of(self.marks.iter().map(|p| p.x))
+        } else {
+            Domain(0., (self.bands.len() - 1) as f64)
+        }
+    }
+
     // Keep long series and their labels in the projection across pointer redraws.
     pub(in crate::workspace) fn series_plot(
         self: &Rc<Self>,
@@ -154,14 +164,9 @@ impl Data {
                 .child("No numeric points to plot.")
                 .into_any_element();
         }
-        let x = if self.cadence.is_some() || self.bands.is_empty() {
-            Domain::of(self.marks.iter().map(|p| p.x))
-        } else {
-            Domain(0., (self.bands.len() - 1) as f64)
-        };
         Points {
             id,
-            x,
+            x: self.x_domain(),
             y: bars
                 .as_ref()
                 .map_or_else(|| Domain::of(self.marks.iter().map(|p| p.y)), |b| b.y),

@@ -637,7 +637,7 @@ impl Panel<'_> {
         let left = 68.;
         let width = (self.w - left - 20.).max(1.);
         let height = self.h - 56.;
-        let x = Domain::of(data.marks.iter().map(|m| m.x));
+        let x = data.x_domain();
         let bars = (card.kind == Kind::Bar).then(|| Bars::new(data, card.stacked));
         let mut y = bars
             .as_ref()
@@ -949,6 +949,38 @@ impl Panel<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_grouped_line_keeps_its_empty_first_band_in_exports() {
+        let card: Card = serde_json::from_str(
+            r#"{"kind":"line","title":"Revenue","x":0,"group":1,"y":2,"aggregate":"sum"}"#,
+        )
+        .unwrap();
+        let data = db::result(
+            &["month", "channel", "revenue"],
+            &[
+                &[Some("Jan"), Some("Direct"), None],
+                &[Some("Feb"), Some("Direct"), Some("10")],
+                &[Some("Mar"), Some("Direct"), Some("20")],
+            ],
+        );
+        let Content::Series(series) = project(&data, &card, &[0, 1, 2]).content else {
+            panic!()
+        };
+        let points = &series.points;
+        assert_eq!(points.x_domain().position(points.marks[0].x), 0.5);
+        let mut out = String::new();
+        Panel {
+            out: &mut out,
+            w: 360.,
+            h: 240.,
+            color: INK,
+        }
+        .chart(&card, points);
+        for label in ["Jan", "Feb", "Mar"] {
+            assert!(out.contains(&format!(">{label}</text>")));
+        }
+    }
 
     #[test]
     fn drawing_exports_keep_thick_borders_inside_the_frame_and_rings_open() {
