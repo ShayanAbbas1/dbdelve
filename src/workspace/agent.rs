@@ -35,6 +35,14 @@ use crate::{
     ui::size_fact,
 };
 
+/// Changes read from the same snapshot as the visibility flags. A save
+/// carries the file's shortcuts forward without changing the running keymap.
+#[derive(Default)]
+pub(super) struct SavedChoices {
+    pub(super) hidden: Vec<String>,
+    pub(super) keybindings: HashMap<String, String>,
+}
+
 /// What the agent bridge holds while it is running.
 #[derive(Default)]
 pub(crate) struct AgentState {
@@ -1799,7 +1807,16 @@ impl Workspace {
     /// stopped this one serving. Every read checks, the save's included: a
     /// read records the file's stamp, and the next one skips a file it has seen.
     pub(crate) fn adopt_saved_visibility(&mut self, cx: &mut Context<Self>) -> bool {
-        for id in self.read_saved_visibility() {
+        let choices = self.read_saved_choices().unwrap_or_default();
+        self.apply_visibility_changes(choices.hidden, cx)
+    }
+
+    pub(super) fn apply_visibility_changes(
+        &mut self,
+        hidden: Vec<String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        for id in hidden {
             self.reject_calls_for(&id, cx);
         }
         // Turned off in another window: this one stops serving as if its own
@@ -1813,16 +1830,15 @@ impl Workspace {
         turned_off
     }
 
-    /// The flags half of [`Self::adopt_saved_visibility`]: takes on what the
-    /// file holds and returns the ids it hid, whose calls the caller rejects.
-    pub(crate) fn read_saved_visibility(&mut self) -> Vec<String> {
+    /// Take on the file's choices and return the ids it hid, whose calls
+    /// the caller rejects, and the shortcuts to carry into the next write.
+    pub(super) fn read_saved_choices(&mut self) -> Result<SavedChoices, String> {
         // Sampled before the read, so a save landing during it reads as a
         // change, and kept only once the read has worked: a file that could
         // not be read is read again on the next call.
         let stamp = store::profiles_stamp();
-        let Some(saved) = store::peek_profiles(&self.plugins) else {
-            return Vec::new();
-        };
+        let saved = store::peek_profiles(&self.plugins)
+            .ok_or_else(|| "Could not read profiles.toml before saving.".to_string())?;
         self.agent.visibility_stamp = stamp;
         let settings = saved.settings.as_ref();
         self.settings.ai_features = self.agent.ai_features_choice.unwrap_or_else(|| {
@@ -1873,7 +1889,13 @@ impl Workspace {
             }
             profile.agent_visible = visible;
         }
-        hidden
+        Ok(SavedChoices {
+            hidden,
+            keybindings: saved
+                .settings
+                .and_then(|s| s.custom_keybindings)
+                .unwrap_or_default(),
+        })
     }
 
     /// [`Workspace::adopt_saved_visibility`] for a call that runs a statement

@@ -240,28 +240,29 @@ impl Workspace {
         &mut self,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        self.remember_profiles_after(|_| Ok(()), cx)
+        self.remember_profiles_after(|_, _| Ok(()), cx)
     }
 
     /// [`Self::remember_profiles_or_fail`] for a change that is made against
     /// what the file holds now: `change` runs under the lock, once the file's
     /// choices are taken on and before the write, and its refusal leaves the
-    /// file as it is.
-    pub(crate) fn remember_profiles_after(
+    /// file as it is. Only an explicit shortcut edit changes the saved map.
+    pub(crate) fn remember_profiles_after<T>(
         &mut self,
-        change: impl FnOnce(&mut Self) -> Result<(), String>,
+        change: impl FnOnce(&mut Self, &mut HashMap<String, String>) -> Result<T, String>,
         cx: &mut Context<Self>,
-    ) -> Result<(), String> {
+    ) -> Result<T, String> {
         // One read of the file under the lock: the flags it holds are the ones
         // written, and the calls of every profile it hid are rejected, so no
         // hide is written without its sweep.
         let _held = store::lock_profiles()?;
-        self.adopt_saved_visibility(cx);
-        change(self)?;
+        let mut choices = self.read_saved_choices()?;
+        self.apply_visibility_changes(choices.hidden, cx);
+        let result = change(self, &mut choices.keybindings)?;
         self.refresh_driver_setup();
-        self.write_profiles(cx)?;
+        self.write_profiles(choices.keybindings, cx)?;
         self.profiles_unsaved = false;
-        Ok(())
+        Ok(result)
     }
 
     /// [`Self::remember_profiles`] once things have been still for a moment,
@@ -289,15 +290,19 @@ impl Workspace {
         // window, but it must still not write a stale flag over another
         // window's choice.
         let _held = store::lock_profiles()?;
-        self.read_saved_visibility();
-        self.write_profiles(cx)
+        let choices = self.read_saved_choices()?;
+        self.write_profiles(choices.keybindings, cx)
     }
 
     /// The write both saves end in, with the visibility flags as the caller
     /// last read them. This window's own pending choices, of visibility and of
     /// access, are let go only once the file holds them: a failed write
     /// leaves them for the next save to retry, so a hide is never lost to it.
-    fn write_profiles(&mut self, cx: &App) -> Result<(), String> {
+    fn write_profiles(
+        &mut self,
+        keybindings: HashMap<String, String>,
+        cx: &App,
+    ) -> Result<(), String> {
         // The file we could not read at startup is still the user's, and what
         // this session holds is not what they have -- so it must not flatten
         // it. The notice said nothing would be saved.
@@ -371,7 +376,7 @@ impl Workspace {
                 .then(|| self.settings.files_order.slug().into()),
             ai_features: Some(self.settings.ai_features).filter(|on| *on),
             agent_access,
-            custom_keybindings: Some(self.settings.custom_keybindings.clone()),
+            custom_keybindings: Some(keybindings),
             theme_opacity: Some(self.settings.theme_opacity.clone()),
             csv_export: stored_csv_export(&self.settings.csv_export),
             agent_policy: self.settings.agent_policy.to_stored(),

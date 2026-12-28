@@ -913,13 +913,7 @@ impl Workspace {
         let context = keybindings::available_registry()
             .find(|spec| spec.id == id)
             .and_then(|spec| spec.context);
-        if let Some(owner) =
-            keybindings::conflict(&chord, context, id, &self.settings.custom_keybindings)
-        {
-            self.note(format!("\"{chord}\" is already bound to {owner}."), cx);
-            return;
-        }
-        if !self.save_keybinding(id, Some(chord.clone()), cx) {
+        if !self.save_keybinding(id, Some(&chord), context, cx) {
             return;
         }
         let bindings = &self.settings.custom_keybindings;
@@ -939,12 +933,20 @@ impl Workspace {
 
     /// Drop `id`'s override and fall back to its shipped default(s).
     pub(crate) fn reset_keybinding(&mut self, id: &'static str, cx: &mut Context<Self>) {
-        if self.settings.custom_keybindings.contains_key(id) && self.save_keybinding(id, None, cx) {
+        if self.settings.custom_keybindings.contains_key(id)
+            && self.save_keybinding(id, None, None, cx)
+        {
             self.note("Reset to default.".into(), cx);
         }
     }
 
-    fn save_keybinding(&mut self, id: &str, chord: Option<String>, cx: &mut Context<Self>) -> bool {
+    fn save_keybinding(
+        &mut self,
+        id: &str,
+        chord: Option<&str>,
+        context: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         // A protected profile store skips writes. Never advertise a shortcut
         // that will silently revert on the next launch.
         if self.store_unreadable {
@@ -955,19 +957,31 @@ impl Workspace {
             );
             return false;
         }
-        let previous = self.settings.custom_keybindings.clone();
-        match chord {
-            Some(chord) => self
-                .settings
-                .custom_keybindings
-                .insert(id.to_owned(), chord),
-            None => self.settings.custom_keybindings.remove(id),
+        // Another process may have edited or reset an unrelated shortcut
+        // since launch. Check conflicts and edit one action under the same
+        // lock as the write, then activate exactly the map that was saved.
+        let result = self.remember_profiles_after(
+            |_, bindings| {
+                if let Some(chord) = chord {
+                    if let Some(owner) = keybindings::conflict(chord, context, id, bindings) {
+                        return Err(format!("\"{chord}\" is already bound to {owner}."));
+                    }
+                    bindings.insert(id.to_owned(), chord.to_owned());
+                } else {
+                    bindings.remove(id);
+                }
+                Ok(bindings.clone())
+            },
+            cx,
+        );
+        self.shortcut_save_failed = result.is_err();
+        self.settings.custom_keybindings = match result {
+            Ok(bindings) => bindings,
+            Err(message) => {
+                self.note(message, cx);
+                return false;
+            }
         };
-        self.shortcut_save_failed = !self.remember_profiles(cx);
-        if self.shortcut_save_failed {
-            self.settings.custom_keybindings = previous;
-            return false;
-        }
         self.shortcut_cursor = None;
         keybindings::rebind(&self.settings.custom_keybindings, cx);
         // AppKit reads key equivalents when the menu is installed.
