@@ -99,8 +99,17 @@ pub(crate) fn code_highlights(
         (Syntax::Sql, Code::Expression) => ("SELECT ", ""),
         _ => ("", ""),
     };
+    grammar_highlights(text, syntax.highlighter(), prefix, suffix, theme)
+}
+
+fn grammar_highlights(
+    text: &str,
+    grammar: &'static str,
+    prefix: &str,
+    suffix: &str,
+    theme: &HighlightTheme,
+) -> Highlights {
     let wrapped = format!("{prefix}{text}{suffix}");
-    let grammar = syntax.highlighter();
     HIGHLIGHTERS
         .with_borrow_mut(|highlighters| {
             let highlighter = highlighters
@@ -322,13 +331,37 @@ fn visible_lines(
     theme: &HighlightTheme,
     marker: HighlightStyle,
 ) -> Vec<(String, Highlights)> {
+    marked_lines(
+        text,
+        &code_highlights(text, syntax, Code::Statement, theme),
+        marker,
+    )
+}
+
+/// A fenced example can use any bundled grammar, independently of the
+/// connected database. Never cache a grammar name supplied by a message.
+pub(crate) fn example_lines(
+    text: &str,
+    language: gpui_component::highlighter::Language,
+    theme: &HighlightTheme,
+    marker: HighlightStyle,
+) -> Vec<(String, Highlights)> {
+    let styles = if language == gpui_component::highlighter::Language::Plain {
+        Vec::new()
+    } else {
+        grammar_highlights(text, language.name(), "", "", theme)
+    };
+    marked_lines(text, &styles, marker)
+}
+
+fn marked_lines(
+    text: &str,
+    styles: &[(Range<usize>, HighlightStyle)],
+    marker: HighlightStyle,
+) -> Vec<(String, Highlights)> {
     let seen = visible(text);
     let markers: Vec<Range<usize>> = seen.map.iter().map(|(_, shown)| shown.clone()).collect();
-    let runs = with_markers(
-        seen.remap(&code_highlights(text, syntax, Code::Statement, theme)),
-        &markers,
-        marker,
-    );
+    let runs = with_markers(seen.remap(styles), &markers, marker);
     // The runs are in order and disjoint, so each line starts from the first
     // run not yet behind it: a run that spans a newline stays for the next.
     let mut start = 0;

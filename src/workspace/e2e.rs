@@ -55741,6 +55741,56 @@ fn chat_prefers_native_acp_over_connectors_and_api_billing(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+fn chat_code_is_copyable_only_when_complete_and_never_runs(cx: &mut TestAppContext) {
+    use super::acp::{Connection, Event};
+    use tokio::sync::mpsc;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_resize(gpui::size(gpui::px(1060.), gpui::px(790.)));
+        workspace.update(cx, |w, cx| w.set_ai_features(true, cx));
+        settle(cx);
+        click_selector(cx, "agent-chat");
+        let (prompts, mut sent) = mpsc::channel(1);
+        let (peer, events) = mpsc::channel(4);
+        workspace.update(cx, |w, cx| {
+            w.chat
+                .as_mut()
+                .unwrap()
+                .listen(Connection { prompts, events }, cx);
+        });
+        let question = "```sql\nSELECT 42;\n```";
+        cx.simulate_input(question);
+        click_selector(cx, "send-chat");
+        assert_eq!(sent.try_recv().unwrap(), question);
+        let first = "```json\n  {\"name\": \"π\", \"value\": 42}";
+        peer.try_send(Event::Text(first.into())).unwrap();
+        settle(cx);
+        assert!(cx.debug_bounds("copy-answer-0-0").is_none());
+        assert!(cx.update(|window, cx| workspace.read(cx).chat_input_focused(window, cx)));
+        let last = "\n```\n\n**Value** is `42`.";
+        peer.try_send(Event::Text(last.into())).unwrap();
+        peer.try_send(Event::Done(true)).unwrap();
+        settle(cx);
+        let panel = cx.debug_bounds("agent-panel").unwrap();
+        for id in ["copy-question-0-0", "copy-answer-0-0", "copy-response-0"] {
+            let bounds = cx
+                .debug_bounds(id)
+                .unwrap_or_else(|| panic!("{id} missing"));
+            assert_eq!(bounds.intersect(&panel), bounds);
+        }
+        click_selector(cx, "copy-question-0-0");
+        assert_eq!(clipboard_text(cx), "SELECT 42;");
+        click_selector(cx, "copy-answer-0-0");
+        assert_eq!(clipboard_text(cx), "  {\"name\": \"π\", \"value\": 42}");
+        click_selector(cx, "copy-response-0");
+        assert_eq!(clipboard_text(cx), format!("{first}{last}"));
+        assert!(history_sql(&workspace, cx).is_empty());
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn chat_finds_a_signed_in_claude_and_respects_an_explicit_provider(cx: &mut TestAppContext) {
     use super::acp::discovery::Login;
     use super::acp::{Connection, Event};
@@ -55790,7 +55840,7 @@ fn chat_finds_a_signed_in_claude_and_respects_an_explicit_provider(cx: &mut Test
         peer.try_send(Event::Done(true)).unwrap();
         settle(cx);
         assert!(cx.debug_bounds("chat-model-current").is_some());
-        click_selector(cx, "copy-chat-sql-0-0");
+        click_selector(cx, "copy-answer-0-10");
         assert_eq!(
             cx.read_from_clipboard().unwrap().text().unwrap(),
             "  SELECT 1; -- keep this"

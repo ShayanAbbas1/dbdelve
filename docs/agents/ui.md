@@ -471,6 +471,14 @@ panel. The agent panel inherits the window frost like the sidebar. Paint the
 composer and code samples with the data tint only, since another background
 on the whole panel would obscure the user's opacity setting.
 
+The panel uses GPUI Base’s Markdown view for replies. Its code block
+renderer shares the editor grammars and shows invisible characters.
+Copy the original snippet only after the closing fence arrives. Keep
+response copying and proposal validation on the original turn text so
+display formatting cannot alter either. Messages can contain query
+results, so never load embedded images. Only a user click can open a
+web link.
+
 With AI Features enabled, Toggle Agent Panel (`secondary-i`) opens the
 composer or returns to the active tab. A confirmed palette row normally
 requests editor focus, so opening the panel cancels that request. The

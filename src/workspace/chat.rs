@@ -14,6 +14,7 @@ use super::*;
 use crate::agent::policy::{PolicyLevel, PolicyRow};
 use gpui_component::Selectable;
 use gpui_component::button::{ButtonCustomVariant, ButtonVariants};
+use gpui_component::highlighter::Language;
 use gpui_component::input::{Textarea, TextareaState};
 use tokio::sync::mpsc;
 
@@ -1540,7 +1541,18 @@ impl Turn {
                         .rounded(px(layout::RADIUS_PANEL))
                         .p(px(layout::SPACE_MD))
                         .bg(t.element_active)
-                        .child(self.question.clone())
+                        .map(|bubble| {
+                            if self.question.contains('`') || self.question.contains("~~~") {
+                                bubble.child(answer::render(
+                                    format!("question-{index}"),
+                                    &self.question,
+                                    t,
+                                    cx,
+                                ))
+                            } else {
+                                bubble.child(self.question.clone())
+                            }
+                        })
                         .when(self.source.is_some(), |bubble| {
                             bubble.child(
                                 div()
@@ -1576,6 +1588,7 @@ impl Turn {
                                         Control::Inline,
                                         t,
                                     )
+                                    .debug_selector(move || format!("copy-response-{index}"))
                                     .tooltip("Copy response")
                                     .accessibility_label("Copy response")
                                     .on_click(cx.listener(
@@ -1617,7 +1630,9 @@ impl Turn {
                         })),
                 )
             });
-        entry = answer::render(entry, index, answer, t, cx);
+        if !answer.trim().is_empty() {
+            entry = entry.child(answer::render(format!("answer-{index}"), answer, t, cx));
+        }
         if let Some(source) = &self.dashboard {
             let profile = workspace.result_profile(&self.results);
             let unavailable = if self.source.is_some() {
@@ -1637,14 +1652,11 @@ impl Turn {
             } else {
                 "Review the Luau code. Opening runs it in a local sandbox."
             });
-            let code = || {
-                div()
-                    .min_w_0()
+            let code = |text: &str, language| {
+                answer::code_body(text, language, cx)
                     .bg(t.data_glass())
                     .p(px(layout::SPACE_SM))
                     .rounded(px(layout::RADIUS_CONTROL))
-                    .font_family(fonts(cx).editor.clone())
-                    .text_size(px(layout::chrome(layout::TEXT_SM)))
             };
             let mut review = div()
                 .flex()
@@ -1707,7 +1719,7 @@ impl Turn {
                                 )),
                         )
                         .child(
-                            code()
+                            code(&result.sql, Language::Sql)
                                 .id(("dashboard-sql", index * RECENT_RESULTS + dataset))
                                 .debug_selector(move || {
                                     if dataset == 0 {
@@ -1717,8 +1729,7 @@ impl Turn {
                                     }
                                 })
                                 .max_h(px(110.))
-                                .overflow_scroll()
-                                .child(ui::visible(&result.sql).display),
+                                .overflow_scroll(),
                         );
                 }
             }
@@ -1732,12 +1743,18 @@ impl Turn {
                         },
                     ))
                     .child(
-                        code()
-                            .id(("dashboard-source", index))
-                            .debug_selector(|| "chat-dashboard-source".into())
-                            .max_h(px(160.))
-                            .overflow_scroll()
-                            .child(ui::visible(source).display),
+                        code(
+                            source,
+                            if source.starts_with('{') {
+                                Language::Json
+                            } else {
+                                Language::Plain
+                            },
+                        )
+                        .id(("dashboard-source", index))
+                        .debug_selector(|| "chat-dashboard-source".into())
+                        .max_h(px(160.))
+                        .overflow_scroll(),
                     )
                     .child(
                         div()

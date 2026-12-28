@@ -468,9 +468,11 @@ Prompts, attachments and tool results can reach its provider.
   to **Deny** and checks the connection mode and SQL restrictions. To review
   every call in the panel first, open **Auto-approve** and choose
   **Ask each time**. You can change this between messages.
-- Choose **Copy SQL** on a SQL example to copy just the statement. Nothing
-  runs or changes in the editor. To interrupt the agent, use **Stop**
-  where the Send button was.
+- Replies support headings, lists, tables and inline code. Choose **Copy SQL**
+  or **Copy code** on a finished example to copy just the snippet. **Copy
+  response** keeps the original Markdown. Copying never runs a query or
+  changes the editor. To interrupt the agent, use **Stop** where the Send
+  button was.
 - Review external ACP permission requests in the panel. These remain
   manual. Hiding the panel keeps the conversation running.
   The agent icon highlights when an adapter permission needs your attention.
