@@ -208,16 +208,26 @@ impl From<&Canvas> for Report {
                 summary.push(format!("{start} – {end}"));
             }
         }
+        let mut filters = std::collections::BTreeMap::<_, Vec<_>>::new();
         for key in c.selections.iter().take(12) {
             let set = &c.sets[key.dataset].data;
             let value = set.rows[key.row]
                 .get(key.column)
                 .map(short)
                 .unwrap_or_else(|| "NULL".into());
-            summary.push(format!(
-                "{} = {value}",
-                short(&set.columns[key.column].name)
-            ));
+            filters
+                .entry((key.dataset, key.column))
+                .or_default()
+                .push(value);
+        }
+        for ((dataset, column), values) in filters {
+            let name = short(&c.sets[dataset].data.columns[column].name);
+            let prefix = if c.sets.len() > 1 {
+                format!("D{dataset} ")
+            } else {
+                String::new()
+            };
+            summary.push(format!("{prefix}{name} = {}", values.join(" or ")));
         }
         if c.selections.len() > 12 {
             summary.push(format!("+{} selections", c.selections.len() - 12));
@@ -256,7 +266,7 @@ impl From<&Canvas> for Report {
 // backdrop. All strings from a database or script pass through XML escaping.
 const INK: &str = "#1b2c40";
 const MUTED: &str = "#53677d";
-const COLORS: [&str; 6] = [
+const COLORS: [&str; chart::points::SERIES] = [
     "#2459c5", "#008478", "#ba5424", "#8950b3", "#9c4274", "#687726",
 ];
 fn ink(tone: visual::Tone) -> &'static str {
@@ -310,7 +320,8 @@ impl Report {
         let mut y = 110.;
         let width = 1200.;
         for row in grid_rows(&layout, width) {
-            let mut x = 36.;
+            // Measure once, then draw at a shared height like the live grid.
+            let mut panels = Vec::with_capacity(row.len());
             let mut height = 0f32;
             for i in row.clone() {
                 let card = &self.cards[i];
@@ -347,8 +358,12 @@ impl Report {
                     Content::Heatmap(h) => 145. + h.groups.len() as f32 * 31.,
                     _ => 330.,
                 };
-                let h = required.max(card.height.unwrap_or(0) as f32);
-                height = height.max(h);
+                height = height.max(required.max(card.height.unwrap_or(0) as f32));
+                panels.push((i, w, card, set, view));
+            }
+            let mut x = 36.;
+            let h = height;
+            for (i, w, card, set, view) in panels {
                 write!(body,"<g transform='translate({x} {y})'><rect width='{w}' height='{h}' fill='white' rx='14'/><clipPath id='card{i}'><rect width='{w}' height='{h}'/></clipPath><g clip-path='url(#card{i})'>").unwrap();
                 let color = ink(card.tone.unwrap_or(self.tone));
                 write!(body, "<circle cx='22' cy='28' r='5' fill='{color}'/>").unwrap();
@@ -480,8 +495,9 @@ impl Panel<'_> {
             Content::Ranking(rank) => {
                 let max = rank.displayed().map(|(_, v, _)| v.abs()).fold(0., f64::max);
                 let signed = rank.displayed().any(|(_, v, _)| v < 0.);
+                let step = h / rank.displayed().len().max(1) as f32;
                 for (i, (label, n, display)) in rank.displayed().enumerate() {
-                    let y = i as f32 * 32.;
+                    let y = (i as f32 + 0.5) * step - 9.;
                     let span = if signed { w * 0.20 } else { w * 0.40 };
                     let width = if max > 0. {
                         span * (n.abs() / max) as f32
@@ -851,6 +867,8 @@ mod tests {
         assert!(svg.contains("&lt;Coast&gt;"));
         assert!(svg.contains("$350.00") && svg.contains("2025-02"));
         assert_eq!(svg.matches("Partial data").count(), 5);
+        // The shorter ranking shares a baseline with the time series.
+        assert_eq!(svg.matches("height='330' fill='white'").count(), 2);
         assert!(!svg.contains("local monthly") && !svg.contains("2025-01-15"));
         resvg::usvg::Tree::from_str(&svg, &Default::default()).unwrap();
     }
