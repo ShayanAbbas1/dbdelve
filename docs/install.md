@@ -316,7 +316,7 @@ copies them and never writes to DBDelve's data.
 Run a query or open a table preview, then select **Chart** beside **Table**.
 Choose **Bar**, **Line**, **Area** or **Scatter**. Pick a label column for X and a numeric
 column for Y. Scatter needs two numeric columns. These plots use the first
-256 fetched rows in result order and skip unusable measures. **Row count**
+256 valid points from up to 2,000 fetched rows in result order. **Row count**
 counts the first 256 distinct X values across up to 2,000 fetched rows.
 The count beside the title tells you how much of the result it used.
 Row counts skip category labels larger than 4 KiB.

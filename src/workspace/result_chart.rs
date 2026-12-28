@@ -396,26 +396,20 @@ impl Axis {
 
 impl Snapshot {
     pub(super) fn project(result: &db::QueryResult, spec: Spec) -> Self {
-        // Count repeated categories across the dashboard-sized sample. Raw
-        // series still need one stored point per observation.
-        let sample = if spec.y.is_none() {
-            board_data::LIMIT
-        } else {
-            LIMIT
-        };
-        let rows = &result.rows[..result.rows.len().min(sample)];
-        let dated = spec.kind == Kind::Line
-            && rows
-                .iter()
-                .all(|row| row.get(spec.x).and_then(points::date).is_some());
+        // Limit storage to plotted points, not the position of the last
+        // usable measure. Row counts keep scanning for repeated categories.
+        let mut inspected = 0;
+        let mut dated = spec.kind == Kind::Line;
         let mut points = Vec::<(String, f64)>::new();
         let mut groups = HashMap::<_, usize>::new();
-        let mut labels = HashSet::new();
-        let mut suffixes = HashMap::new();
         let mut used = 0;
         let mut oversized = 0;
         let mut omitted = 0;
-        for row in rows {
+        for row in result.rows.iter().take(board_data::LIMIT) {
+            if spec.y.is_some() && points.len() == LIMIT {
+                break;
+            }
+            inspected += 1;
             let key = row.get(spec.x);
             let value = match spec.y {
                 Some(y) => {
@@ -451,35 +445,43 @@ impl Snapshot {
                 }
                 continue;
             }
-            // Category scales coalesce identical display labels, even those
-            // made identical by ellipsizing or by a literal "NULL".
-            let base = match key {
+            dated = dated && key.and_then(points::date).is_some();
+            let label = match key {
                 None => "NULL".into(),
                 Some("") => "(empty)".into(),
                 Some(text) => short(text),
             };
-            let mut label = base.clone();
-            if !dated && !labels.insert(label.clone()) {
-                let suffix = suffixes.entry(base.clone()).or_insert(1);
+            points.push((label, value));
+            used += 1;
+        }
+        // Only categorical axes need unique display labels. Decide after
+        // filtering so a skipped measure can't spoil a calendar time axis.
+        if !dated && spec.kind != Kind::Scatter {
+            let mut labels = HashSet::with_capacity(points.len());
+            let mut suffixes = HashMap::new();
+            for (label, _) in &mut points {
+                if labels.insert(label.clone()) {
+                    continue;
+                }
+                let suffix = suffixes.entry(label.clone()).or_insert(1);
                 loop {
                     *suffix += 1;
-                    label = format!("{base} · {suffix}");
-                    if labels.insert(label.clone()) {
+                    let next = format!("{label} · {suffix}");
+                    if labels.insert(next.clone()) {
+                        *label = next;
                         break;
                     }
                 }
             }
-            points.push((label, value));
-            used += 1;
         }
         let [x, y] = axis_names(result, spec);
         let title = format!("{y} by {x}");
         let total = result.rows.len();
-        let mut coverage = row_readout(used, rows.len());
-        if total > sample {
+        let mut coverage = row_readout(used, inspected);
+        if total > inspected {
             coverage.push_str(&format!(
                 " · first {} of {} fetched",
-                group_thousands(sample as u64),
+                group_thousands(inspected as u64),
                 group_thousands(total as u64)
             ));
         }
@@ -1341,6 +1343,53 @@ mod tests {
         assert_ne!(card.points[0].0, card.points[1].0);
         assert_ne!(card.points[2].0, card.points[3].0);
         assert!(card.coverage.contains("oversized"));
+    }
+
+    #[test]
+    fn raw_charts_fill_their_point_budget_after_leading_gaps() {
+        let gap = [Some("1"), None];
+        let point = [Some("2"), Some("42")];
+        let mut rows = vec![gap.as_slice(); LIMIT];
+        rows.extend(vec![point.as_slice(); LIMIT + 1]);
+        let data = db::result(&["x", "y"], &rows);
+        for kind in [Kind::Bar, Kind::Area, Kind::Line, Kind::Scatter] {
+            let spec = Spec {
+                x: 0,
+                y: Some(1),
+                kind,
+                tone: Default::default(),
+            };
+            let card = Snapshot::project(&data, spec);
+            assert_eq!(card.points.len(), LIMIT);
+            assert_eq!(card.points[0], ("2".into(), 42.));
+            assert_eq!(card.coverage, "256 of 512 rows · first 512 of 513 fetched");
+            let last = if kind == Kind::Scatter {
+                "2"
+            } else {
+                "2 · 256"
+            };
+            assert_eq!(card.points[LIMIT - 1].0, last);
+        }
+    }
+
+    #[test]
+    fn unused_dates_do_not_force_a_categorical_axis() {
+        let data = db::result(
+            &["date", "amount"],
+            &[
+                &[Some("unknown"), None],
+                &[Some("2025-05"), Some("1")],
+                &[Some("2025-05"), Some("2")],
+            ],
+        );
+        let spec = Spec {
+            x: 0,
+            y: Some(1),
+            kind: Kind::Line,
+            tone: Default::default(),
+        };
+        let card = Snapshot::project(&data, spec);
+        assert_eq!(card.points[0].0, card.points[1].0);
     }
 
     #[test]
