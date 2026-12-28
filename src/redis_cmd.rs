@@ -250,7 +250,9 @@ fn escaped(bytes: &[u8], ascii: bool) -> String {
             0x07 => quoted.extend(b"\\a"),
             0x08 => quoted.extend(b"\\b"),
             byte if byte.is_ascii_control() || (ascii && !byte.is_ascii()) => {
-                quoted.extend(format!("\\x{byte:02x}").bytes());
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                let byte = usize::from(byte);
+                quoted.extend([b'\\', b'x', HEX[byte >> 4], HEX[byte & 15]]);
             }
             byte => quoted.push(byte),
         }
@@ -1293,6 +1295,17 @@ mod tests {
         let line = format!("GET {}", quoted_bytes(binary));
         assert_eq!(split(&line).unwrap()[1], binary);
         assert_eq!(quoted_bytes(binary), r#""\x00\xff\xfe\"raw""#);
+    }
+
+    #[test]
+    fn binary_words_round_trip_every_byte_with_lowercase_hex() {
+        let bytes: Vec<_> = (0..=255).collect();
+        let word = quoted_bytes(&bytes);
+        assert_eq!(split(&word).unwrap(), [bytes]);
+        assert_eq!(
+            quoted_bytes(&[0x0f, 0x7f, 0xab, 0xf0]),
+            r#""\x0f\x7f\xab\xf0""#
+        );
     }
 
     #[test]
