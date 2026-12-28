@@ -230,7 +230,7 @@ impl Tool {
                 "Returns DBDelve’s active theme, appearance, saved light and dark selections and available semantic tones. Dashboards follow theme changes automatically."
             }
             Tool::RenderDashboard => concat!(
-                "Open a new dashboard tab. DBDelve validates JSON and tests Luau on delivered samples. Opening Luau requires a user click on Open dashboard. Standalone MCP waits for that decision. Use execute_sql with preview=true to get a result ID for eligible reads, up to five sample rows and up to 100 rows retained locally. Use 1–8 recent IDs from this session and the active shared connection, within 512 columns and 4 MiB combined. Correct validation errors with the same IDs. To change a dashboard in place, see list_dashboards. ",
+                "Open a new dashboard tab. DBDelve validates JSON and tests Luau on delivered samples. Opening Luau requires a user click on Open dashboard. Standalone MCP waits for that decision. Use execute_sql with preview=true to get a result ID for eligible reads, up to five sample rows and up to 2,000 rows retained locally. Use 1–8 recent IDs from this session and the active shared connection, within 512 columns and 4 MiB combined. Correct validation errors with the same IDs. To change a dashboard in place, see list_dashboards. ",
                 include_str!("dashboard.md")
             ),
             Tool::ListDashboards => {
@@ -390,7 +390,7 @@ impl Tool {
                     "preview",
                     false,
                     Kind::Boolean,
-                    "For dashboards, request up to five sample rows and a session result ID for eligible reads. DBDelve retains up to 100 rows locally. Required for result IDs outside DBDelve chat.",
+                    "For dashboards, request up to five sample rows and a session result ID for eligible reads. DBDelve retains up to 2,000 rows locally within the dashboard size budget. Required for result IDs outside DBDelve chat.",
                 ),
                 (
                     "sql",

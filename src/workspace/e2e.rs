@@ -59898,6 +59898,76 @@ fn dashboard_mcp_reply(
 
 #[cfg(unix)]
 #[gpui::test]
+fn dashboard_preview_keeps_the_full_local_page_and_sends_only_five_rows(cx: &mut TestAppContext) {
+    use serde_json::json;
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_connections(
+            cx,
+            BIRDS,
+            "ai_features = true",
+            &sqlite_profile("birds", "Birds", "agent_visible = true"),
+        );
+        cx.executor().allow_parking();
+        front_saved_sqlite(&workspace, cx);
+        run_command(&workspace, cx, Command::TurnOnAgentAccess);
+        let call = standalone_session(crate::agent::socket_path().unwrap());
+        for count in [101, 2000, 2001] {
+            let sql = format!(
+                "WITH RECURSIVE series(i) AS (VALUES (1) UNION ALL SELECT i+1 FROM series WHERE i < {count}) SELECT i, CASE WHEN i > 5 THEN 'local-only' ELSE 'visible' END AS label FROM series"
+            );
+            let reply = dashboard_mcp_reply(
+                &workspace,
+                cx,
+                call(
+                    "execute_sql",
+                    json!({"connection":"Birds","sql":sql,"preview":true}),
+                ),
+            );
+            let rows = count.min(2000);
+            assert!(
+                reply.contains(&format!("Dashboard has {rows} fetched rows")),
+                "{reply}"
+            );
+            assert_eq!(reply.contains("(capped)"), count > rows, "{reply}");
+            assert!(!reply.contains("local-only"), "{reply}");
+            assert_eq!(reply.matches("visible").count(), 5, "{reply}");
+            let id = reply
+                .lines()
+                .last()
+                .unwrap()
+                .strip_prefix("DBDelve result_id: ")
+                .unwrap();
+            drive_until(cx, |cx| {
+                workspace.read_with(cx, |w, _| {
+                    w.agent.mcp_results.iter().any(|(_, r)| r.id == id)
+                })
+            });
+            workspace.read_with(cx, |w, _| {
+                let (_, read) = w
+                    .agent
+                    .mcp_results
+                    .iter()
+                    .find(|(_, r)| r.id == id)
+                    .unwrap();
+                assert_eq!(read.sql, sql);
+                assert_eq!(read.sample_input().data.rows.len(), 5);
+                assert_eq!(read.data.rows.len(), rows);
+                assert_eq!(
+                    read.data.rows[rows - 1].get(0),
+                    Some(rows.to_string().as_str())
+                );
+                assert_eq!(
+                    read.data.stopped.is_some() || read.data.capped_from.is_some(),
+                    count > rows
+                );
+            });
+        }
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
 fn standalone_mcp_auto_opens_json_but_waits_for_approval_to_run_luau(cx: &mut TestAppContext) {
     use crate::agent::{
         policy::{PolicyLevel, PolicyRow},

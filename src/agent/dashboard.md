@@ -1,4 +1,4 @@
-Aggregate in SQL before fetching rows. Agent reads stop at 100 rows. Check for partial results, skipped values and card warnings. Never present a sample or partial total as complete. Order time series by date in SQL. Use ISO dates for elapsed time on lines.
+Aggregate in SQL before fetching rows. Ordinary reads fetch up to 100 rows. With preview=true a dashboard can retain up to 2000 rows locally while you see at most five. Check for partial results, skipped values and card warnings. Never present a sample or partial total as complete. Order time series by date in SQL. Use ISO dates for elapsed time on lines.
 Choose JSON for simple layouts or Luau for calculations, dynamic layouts and drawings as appropriate. After update_dashboard review changes.added, changes.removed and changes.changed for unintended edits. Keep SQL, literal result rows and raw colors out of the source. JSON example {"title":"Overview","cards":[{"kind":"kpi","title":"Rows","aggregate":"count"}]}. Luau example
 local s = moving_average(group_by(rows(0),"day","amount","sum"),7)
 return dashboard {title="Weekly trend",cards={line {title="Moving average",data=s,x="key",y="value"}}}

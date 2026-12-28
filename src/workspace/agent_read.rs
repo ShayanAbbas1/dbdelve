@@ -645,13 +645,6 @@ pub(super) fn table_of(engine: Engine, result: &QueryResult) -> result::Table {
                 .collect()
         })
         .collect();
-    // A statement stopped at the limit has no known count: the server was not
-    // asked for the rest.
-    let total = if result.stopped.is_some() {
-        result::Total::AtLeast(rows.len())
-    } else {
-        result::Total::Exact(result.capped_from.unwrap_or(rows.len()))
-    };
     result::Table {
         label: "columns",
         heads: result
@@ -663,22 +656,37 @@ pub(super) fn table_of(engine: Engine, result: &QueryResult) -> result::Table {
             })
             .collect(),
         rows,
-        total,
+        total: row_total(result),
+    }
+}
+
+fn row_total(result: &QueryResult) -> Total {
+    if result.stopped.is_some() {
+        Total::AtLeast(result.rows.len())
+    } else {
+        Total::Exact(result.capped_from.unwrap_or(result.rows.len()))
     }
 }
 
 /// A statement's rows as the agent reads them.
 fn shaped(
     engine: Engine,
-    result: &QueryResult,
+    mut result: QueryResult,
     outcome: Option<Result<Box<chat_result::ResultSet>, String>>,
     preview: bool,
     files: bool,
 ) -> Shaped {
-    let mut table = table_of(engine, result);
-    let total = table.total;
+    // Keep the audit and coverage based on the original read. Only convert
+    // the sample to JSON and render spatial cells after snapshot capture.
+    let rows = result.rows.len();
+    let total = row_total(&result);
+    if preview {
+        result.rows.truncate(5);
+    }
+    let mut table = table_of(engine, &result);
+    table.total = total;
     let more = match total {
-        result::Total::Exact(total) => total > table.rows.len(),
+        result::Total::Exact(total) => total > rows,
         result::Total::AtLeast(_) => true,
     };
     let note = more.then_some(
@@ -687,9 +695,7 @@ fn shaped(
     );
     // The rows the byte budget dropped were not sent, so they are not counted.
     let summary;
-    let rows = table.rows.len();
-    let note = if preview && rows > 5 {
-        table.rows.truncate(5);
+    let note = if rows > table.rows.len() {
         summary = format!(
             "Preview only. {} {rows} fetched rows{}.",
             if matches!(outcome, Some(Ok(_))) {
@@ -1575,19 +1581,26 @@ fn read_on(
     origin: Option<ChatRead>,
     files: bool,
 ) -> Ran {
+    let reads_only = crate::sql::stoppable(engine, sql);
+    let preview = origin.as_ref().is_some_and(|o| o.preview);
+    let limit = if preview && reads_only && origin.as_ref().is_some_and(|o| o.unavailable.is_none())
+    {
+        board_data::LIMIT
+    } else {
+        AGENT_ROWS
+    };
     let result = connection.query(
         sql,
         cancel,
         Fetch {
-            limit: Some(AGENT_ROWS),
-            reads_only: crate::sql::stoppable(engine, sql),
+            limit: Some(limit),
+            reads_only,
             skip_edit_target: true,
             ..Fetch::default()
         },
     );
     let result = result
         .map(|result| {
-            let preview = origin.as_ref().is_some_and(|o| o.preview);
             let outcome = origin.map(|o| {
                 if let Some(reason) = o.unavailable {
                     return Err(reason.into());
@@ -1595,7 +1608,7 @@ fn read_on(
                 chat_result::ResultSet::capture(&o.id, &o.config, &connection, sql, &result)
                     .map(Box::new)
             });
-            shaped(engine, &result, outcome, preview, files)
+            shaped(engine, result, outcome, preview, files)
         })
         .map_err(|error| with_similar_tables(&connection, error, cancel));
     Ran::Done {
@@ -3373,7 +3386,13 @@ mod tests {
         let mut read = chat_result::ResultSet::for_test(1, "unused");
         read.data = std::sync::Arc::new(result);
         let data = read.data.clone();
-        let reply = shaped(Engine::Sqlite, &data, Some(Ok(Box::new(read))), true, false);
+        let reply = shaped(
+            Engine::Sqlite,
+            (*data).clone(),
+            Some(Ok(Box::new(read))),
+            true,
+            false,
+        );
         let sample = reply.capture.unwrap().sample_input();
         let sent = reply.text.matches(&long).count();
         assert!((1..5).contains(&sent));
@@ -3397,7 +3416,7 @@ mod tests {
         );
         let preview = shaped(
             Engine::Sqlite,
-            &result,
+            result,
             Some(Err("unavailable".into())),
             true,
             false,

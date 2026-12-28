@@ -358,6 +358,7 @@ fn allowed(config: &ConnectionConfig, statement: &str, version: Option<u32>) -> 
         // Open file grants are session-only. A saved query cannot
         // reproduce them, so these boards keep their snapshot only.
         && !config.lives_with_its_connection()
+        && !config.session_only_visibility()
         && sql::snapshot_read(engine, statement)
         && matches!(
             sql::agent_gate_on(
@@ -1186,6 +1187,13 @@ mod tests {
             assert!(!library.path.exists() && !library.legacy_path.exists());
             assert!(open().boards.is_empty());
         });
+    }
+
+    #[test]
+    fn ssh_file_snapshots_cannot_reopen_a_session_for_refresh() {
+        let ssh = ConnectionConfig::from_url("sqlite+ssh://host/srv/data.db").unwrap();
+        assert!(!allowed(&ssh, "SELECT 1", None));
+        assert!(allowed(&sqlite("shop"), "SELECT 1", None));
     }
 
     #[test]

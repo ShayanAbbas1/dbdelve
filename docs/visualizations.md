@@ -474,9 +474,10 @@ as usual. Query results can reach the agent’s provider.
 With chat database tools enabled, the last 12 eligible `execute_sql`
 reads stay available across messages. A read ends with a result ID or
 the reason a snapshot was unavailable. With `preview: true` the agent
-sees up to five sample rows while the dashboard can use all fetched rows.
-MCP reads fetch up to 100 rows. Aggregate larger results in SQL and check
-for a partial result before using a total.
+sees up to five sample rows. Eligible previews keep up to 2,000 rows
+locally per dataset, within the dashboard’s 4 MiB and 512-column limits.
+Ordinary agent reads fetch up to 100 rows. Aggregate larger results in SQL
+and check for a partial result before using a total.
 
 The agent can call `render_dashboard` with `connection`, `result_ids`
 in dataset order and `layout` containing a JSON or Luau string. DBDelve
@@ -690,7 +691,9 @@ datasets to review each statement. Reopen saved data through **Dashboard** →
 **Interactive boards**. Opening the layout does not contact the database.
 If a startup script ran when you connected, boards created from your grid
 save snapshots only. A separate refresh connection would omit that script
-and could resolve the same SQL differently.
+and could resolve the same SQL differently. Open DuckDB files and database
+files over SSH also produce snapshots only. Their sharing permissions
+belong to the current session.
 
 After switching databases or schemas, wait for the switch to finish and
 rerun the query before creating a refreshable board. If the switch failed,

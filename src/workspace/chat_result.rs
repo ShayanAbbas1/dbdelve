@@ -102,7 +102,7 @@ impl ResultSet {
         if result.rows.is_empty() {
             return Err("zero rows".into());
         }
-        if result.rows.len() > agent_read::AGENT_ROWS {
+        if result.rows.len() > board_data::LIMIT {
             return Err("row limit exceeded".into());
         }
         let (data, serialized_bytes) = board_data::bounded_with_size(result)?;
