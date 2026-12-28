@@ -1,5 +1,6 @@
 import subprocess
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from plan import APP, DESKTOP, DRIVERS, EVERYTHING, FULL, HOST, LIVE, plan
@@ -21,7 +22,7 @@ class Selection(unittest.TestCase):
         for asset in ("install.sh", "dbdelve.desktop"):
             self.assertEqual(self.choose("assets/linux/" + asset), {"linux", "macos"})
         self.assertEqual(self.choose("assets/linux/icons/dbdelve-32.png"), {"linux"})
-        self.assertEqual(self.choose("assets/themes/zed/ayu.json"), DESKTOP)
+        self.assertEqual(self.choose("assets/themes/zed/ayu.json"), {"linux"})
         self.assertEqual(self.choose("src/views.rs", "src/icons.rs"), DESKTOP)
         self.assertEqual(self.choose("src/views.rs", "src/workspace/e2e.rs"), APP)
 
@@ -36,6 +37,44 @@ class Selection(unittest.TestCase):
         self.assertEqual(self.choose("src/sql.rs", "src/views.rs"), HOST)
         self.assertEqual(self.choose("src/mql.rs"), LIVE)
 
+    def test_portable_changes_keep_their_linux_suites(self):
+        for path in ("src/icons.rs", "src/sidebar.rs", "src/theme/color.rs"):
+            self.assertEqual(self.choose(path), {"linux"})
+        for path in ("src/db/mssql.rs", "src/db/sqlite.rs"):
+            self.assertEqual(self.choose(path), LIVE)
+        for path in ("src/db/spec.rs", "src/db/target.rs", "src/filter.rs", "src/grants.rs",
+                     "src/import_rows/mapping.rs", "src/db/roles.rs"):
+            self.assertEqual(self.choose(path), LIVE | {"db2", "plugins"})
+        self.assertEqual(self.choose("src/db/mssql.rs", "src/keybindings.rs"), APP)
+        self.assertEqual(self.choose("src/sidebar.rs", "src/update/macos.rs"), {"linux", "macos"})
+        self.assertEqual(self.choose("src/db/mssql.rs", event="push"), FULL)
+
+    def test_native_feature_gates_do_not_hide_platform_code(self):
+        feature = b'#[cfg(feature = "native-redis")]'
+        tests = b'#[cfg(any(test, feature = "native-clickhouse"))]'
+        self.assertEqual(self.choose("src/sql.rs", versions=(tests, tests)), LIVE | {"db2", "plugins"})
+        self.assertEqual(self.choose("src/db/redis.rs", versions=(feature, feature)), LIVE)
+        for marker in (b'#[cfg(all(test, windows))]', b'cfg!(not(windows))',
+                       b'#[cfg(any(unix, feature = "native-redis"))]', b'view.track_focus(cx)'):
+            for versions in ((feature, marker), (marker, feature)):
+                self.assertEqual(self.choose("src/db/redis.rs", versions=versions), APP)
+        for path in ("src/sidebar.rs", "src/db/mssql.rs"):
+            for gate in (b'#[cfg(remote_drivers)]', b'#[cfg(not(feature = "native-redis"))]'):
+                for versions in ((gate, b""), (b"", gate)):
+                    self.assertTrue(self.selection(path, versions=versions).packaged)
+        missing = subprocess.CalledProcessError(1, "git")
+        self.assertEqual(self.choose("src/sidebar.rs", versions=(missing,), draft=True), HOST)
+
+    def test_native_driver_sources_keep_their_existing_platform_checks(self):
+        root = Path(__file__).resolve().parents[2]
+        for path, expected in [
+            ("src/db/mssql.rs", LIVE), ("src/db/sqlite.rs", LIVE), ("src/db/clickhouse.rs", LIVE),
+            ("src/db/turso/native.rs", APP), ("src/db/clickhouse/native.rs", APP),
+        ]:
+            source = (root / path).read_bytes()
+            self.assertEqual(self.choose(path, versions=(source, source)), expected, path)
+            self.assertEqual(self.choose(path, versions=(source, source), draft=True), LIVE, path)
+
     def test_platform_consumers(self):
         self.assertEqual(self.choose("vendor/accesskit_macos/src/view.rs"), {"macos", "vendor"})
         self.assertEqual(self.choose("assets/windows/dbdelve.ico"), {"windows"})
@@ -47,14 +86,14 @@ class Selection(unittest.TestCase):
         self.assertEqual(self.choose("dev/db2/seed.sh", "dev/mysql/init.sql"), LIVE | {"db2"})
         self.assertEqual(self.choose("dev/sqlite/seed.sql"), LIVE)
         self.assertEqual(self.choose("dev/oracle/init/001-dbdelve-demo.sql"), LIVE)
-        self.assertEqual(self.choose("src/db/oracle.rs"), APP)
+        self.assertEqual(self.choose("src/db/oracle.rs"), LIVE)
         self.assertEqual(self.choose("dev/duckdb/seed.sql"), APP)
         self.assertEqual(self.choose("src/db/mysql.rs"), APP)
         self.assertEqual(self.choose("src/db/mysql.rs", "src/db/spec.rs"), HOST)
         for path in (
             "src/db/external.rs", "plugins/odbc/src/main.rs", "compose.yaml",
             "src/db/functions/generic.txt", "src/db/functions/postgres.txt",
-            "src/db/target.rs", "Cargo.lock", "unknown\nfile", "src/new.rs",
+            "src/store.rs", "Cargo.lock", "unknown\nfile", "src/new.rs",
         ):
             self.assertEqual(self.choose(path), HOST)
         for path in ("vendor/gpui-pre/src/lib.rs", ".github/ci/plan.py", ".github/workflows/ci.yml"):
@@ -101,7 +140,7 @@ class Selection(unittest.TestCase):
             for path in (f"src/db/{module}.rs", f"src/db/{module}/native.rs"):
                 plan = self.selection(path)
                 self.assertTrue(plan.packaged)
-                self.assertEqual(plan.suites, APP)
+                self.assertEqual(plan.suites, LIVE)
                 self.assertEqual(plan.workers, {driver})
         self.assertEqual(self.selection("vendor/oracledb/src/oci.rs").workers, {"oracle"})
         self.assertEqual(self.selection("src/db/remote/oracle_dispatch.rs",

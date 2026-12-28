@@ -154,7 +154,8 @@ jobs:
         run: >-
           cargo nextest run --locked --no-default-features --features desktop
           -E 'test(db::remote::) | test(drivers::) | test(driver_setup)
-          | test(a_missing_driver) | test(downloadable_drivers_cover_their_apply_models)'
+          | test(a_missing_driver) | test(downloadable_drivers_cover_their_apply_models)
+          | test(a_driver_login_preserves_the_warehouse_and_redacts_the_token)'
       - name: seed databases
         if: needs.plan.outputs.live == 'true'
         run: |
@@ -171,6 +172,8 @@ jobs:
       # test() matches any part of a name, as cargo test's filters do. CI has
       # no Snowflake or Databricks account or AWS SSM credentials; those live tests
       # are explicitly opt-in. Their offline tests still run here.
+      # The SQLite and DuckDB catalog generators touch include_str! inputs
+      # and force a rebuild before timing tests. Keep the read-only comparisons.
       - name: test
         if: needs.plan.outputs.live == 'true'
         env: &database-env
@@ -197,6 +200,7 @@ jobs:
           cargo nextest run --run-ignored all -E 'not (test(snowflake::native::tests::live_)
           | test(live_databricks_) | test(turso::native::tests::live_) | test(live_ssm_)
           | test(reads_run_at_once) | test(live_conformance) | test(driver_benchmark::)
+          | test(the_built_in_list_is_written_from_the_bundled_catalog)
           | test(external::db2::) | test(external::psqlodbc::))'
       # These time two reads run at once against the same two in turn. With
       # the rest of the suite sharing the runner's cores, a CPU-bound engine
@@ -337,23 +341,25 @@ jobs:
           cargo nextest run --bin dbdelve --run-ignored all \
             -E 'test(external::db2::) - test(live_db2_through_a_tunnel)'
 
+  # Match the default features cached by main. A desktop-only build here
+  # recompiles bundled DuckDB. Linux checks the packaged driver configuration.
+  # Each nextest process has its own HOME lock for the workspace tests.
   macos:
     needs: plan
     if: needs.plan.outputs.macos == 'true'
     runs-on: macos-latest
     env:
-      DRIVER_FLAGS: ${{ github.event_name == 'pull_request' && needs.plan.outputs.workers == '' && '--no-default-features --features desktop' || '' }}
+      NEXTEST_PROFILE: ci
     steps:
       - *checkout
+      - *install-nextest
       - *rust-cache
       - *duckdb-sources
       - *dependencies-unoptimized
       - name: clippy
-        shell: bash
-        run: cargo clippy $DRIVER_FLAGS --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
       - name: test
-        shell: bash
-        run: cargo test $DRIVER_FLAGS
+        run: cargo nextest run --locked
       - *plugins
       # The patched adapter has a main-thread AppKit test harness outside
       # the default workspace members.
@@ -366,19 +372,18 @@ jobs:
     if: needs.plan.outputs.windows == 'true'
     runs-on: windows-latest
     env:
-      DRIVER_FLAGS: ${{ github.event_name == 'pull_request' && needs.plan.outputs.workers == '' && '--no-default-features --features desktop' || '' }}
+      NEXTEST_PROFILE: ci
     steps:
       - *checkout
+      - *install-nextest
       - *rust-cache
       - *duckdb-sources
       - *dependencies-unoptimized
       - name: clippy
-        shell: bash
-        run: cargo clippy $DRIVER_FLAGS --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
       # The storage tests are what exercise the APPDATA paths.
       - name: test
-        shell: bash
-        run: cargo test $DRIVER_FLAGS
+        run: cargo nextest run --locked
       - *plugins
       # The backdrop blur's Direct3D WARP pixel tests live in the vendored
       # DirectX renderer, which isn't a workspace member, so `cargo test` alone
