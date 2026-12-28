@@ -200,6 +200,37 @@ impl Domain {
         }
     }
 
+    // Categorical ticks must land on real bands. Keep both ends and
+    // distribute the intermediate labels across the available width.
+    pub(in crate::workspace) fn band_ticks(
+        self,
+        labels: &[String],
+        width: f32,
+        font: f32,
+    ) -> Vec<f64> {
+        if self.1 - self.0 < 1. {
+            return vec![self.0];
+        }
+        // Inspect short lists only. For dense plots reserve room for a
+        // truncated label without scanning every band on each hover.
+        let chars = if labels.len() as f32 * 3. * font <= width {
+            labels
+                .iter()
+                .map(|s| s.chars().take(12).count())
+                .max()
+                .unwrap_or(0)
+        } else {
+            12
+        };
+        let spacing = (chars.max(3) as f32 * 0.6 + 1.2) * font;
+        let slots = (width / spacing).floor().max(2.) as usize;
+        let span = (self.1 - self.0) as usize;
+        let intervals = span / span.div_ceil(slots - 1);
+        (0..=intervals)
+            .map(|i| self.0 + ((i * span + intervals / 2) / intervals) as f64)
+            .collect()
+    }
+
     // Label missing months too. Derive only the ticks that can fit,
     // even when there are thousands of years between observations.
     pub(in crate::workspace) fn month_ticks(self, width: f32) -> Vec<f64> {
@@ -383,24 +414,24 @@ impl Plot for Points {
             size(width, height),
         );
         let yt = y.iter().map(|v| height * (1. - self.y.position(*v)));
-        let mut x = if matches!(self.data.cadence, Some(Cadence::Month)) {
+        let bars = self.bars.is_some();
+        let categorical = self.data.cadence.is_none() && !self.data.bands.is_empty();
+        let x = if categorical {
+            self.x
+                .band_ticks(&self.data.bands, width.as_f32(), font.as_f32())
+        } else if matches!(self.data.cadence, Some(Cadence::Month)) {
             self.x.month_ticks(width.as_f32())
         } else {
-            self.x.ticks()
+            let mut ticks = self.x.ticks();
+            if ticks.len() == 3 && width < px(320.) {
+                ticks.remove(1);
+            } else if self.data.cadence.is_some() && ticks.len() == 3 {
+                ticks[1] = ticks[1].round();
+                ticks.dedup();
+            }
+            ticks
         };
-        if self.data.cadence.is_some() && x.len() == 3 {
-            x[1] = x[1].round();
-            x.dedup();
-        }
-        if x.len() == 3 && (width < px(320.) || (!self.data.bands.is_empty() && x[1].fract() != 0.))
-        {
-            x.remove(1);
-        }
-        let bars = self.bars.is_some();
-        let all_labels = bars && width.as_f32() >= self.data.bands.len() as f32 * 54.;
-        if all_labels {
-            x = (0..self.data.bands.len()).map(|i| i as f64).collect();
-        }
+        let all_labels = bars && x.len() == self.data.bands.len();
         let slot = (width.as_f32() / x.len() as f32 - 6.).max(1.);
         let xt = x.iter().map(|v| {
             if bars {
@@ -680,6 +711,23 @@ mod tests {
             assert!(frame.bottom().as_f32().is_finite());
             assert_eq!(frame.size.height == px(0.), value == 0.);
         }
+    }
+
+    #[test]
+    fn categorical_ticks_fit_short_labels_and_thin_dense_bands_without_fractional_slots() {
+        let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun"].map(String::from);
+        assert_eq!(
+            Domain(0., 5.).band_ticks(&months, 250., 12.),
+            [0., 1., 2., 3., 4., 5.]
+        );
+        assert_eq!(Domain(0., 5.).band_ticks(&months, 80., 12.), [0., 5.]);
+        assert_eq!(Domain(4., 4.).band_ticks(&months, 0., 12.), [4.]);
+        let dense = vec!["long label".to_string(); 2_000];
+        let ticks = Domain(2., 1_999.).band_ticks(&dense, 650., 12.);
+        assert!((3..=6).contains(&ticks.len()));
+        assert_eq!((ticks[0], *ticks.last().unwrap()), (2., 1_999.));
+        assert!(ticks.iter().all(|n| n.fract() == 0.));
+        assert!(ticks.windows(2).all(|p| p[0] < p[1]));
     }
 
     #[test]

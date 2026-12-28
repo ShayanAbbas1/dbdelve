@@ -422,7 +422,13 @@ impl Report {
                 text(&mut body, 37., 34., w - 48., 18., INK, &card.title);
                 let caption = self.warnings[i].as_ref().map_or_else(
                     || view.caption.clone(),
-                    |s| format!("{s}   {}", view.caption),
+                    |s| {
+                        if view.caption.is_empty() {
+                            s.clone()
+                        } else {
+                            format!("{s} · {}", view.caption)
+                        }
+                    },
                 );
                 let top = if caption.is_empty() { 52. } else { 74. };
                 text(
@@ -707,6 +713,8 @@ impl Panel<'_> {
         }
         let ticks = if matches!(data.cadence, Some(Cadence::Month)) {
             x.month_ticks(width)
+        } else if data.cadence.is_none() && !data.bands.is_empty() {
+            x.band_ticks(&data.bands, width, 12.)
         } else if x.0 == x.1 {
             vec![x.0]
         } else {

@@ -59392,7 +59392,14 @@ fn dashboard_exports_and_filters_series_after_empty_groups(cx: &mut TestAppConte
                 let svg = std::fs::read_to_string(path).unwrap();
                 assert!(svg.contains("Direct") && svg.contains("Retail"));
                 assert!(!svg.contains("Missing"));
-                assert_eq!(svg.matches("6 skipped").count(), 3, "one warning per card");
+                assert_eq!(
+                    svg.matches("6 skipped · Sum").count(),
+                    3,
+                    "one warning per card"
+                );
+                for month in ["Jan", "Feb", "Mar", "Apr", "May", "Jun"] {
+                    assert_eq!(svg.matches(&format!(">{month}</text>")).count(), 2);
+                }
             } else {
                 let image = resvg::tiny_skia::Pixmap::load_png(path).unwrap();
                 assert!(image.width() >= 1000);
