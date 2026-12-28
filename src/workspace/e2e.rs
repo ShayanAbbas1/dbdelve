@@ -10181,6 +10181,45 @@ fn settings_scrolls_through_shortcuts_and_starts_a_search_at_the_top(cx: &mut Te
 }
 
 #[gpui::test]
+fn settings_tabs_through_shortcuts_beyond_both_viewport_edges(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(540.)));
+        cx.simulate_keystrokes("secondary-,");
+        settle(cx);
+        workspace.update_in(cx, |w, window, cx| {
+            w.set_settings_tab(super::SettingsTab::Keyboard, window, cx);
+        });
+        settle(cx);
+        let body = cx.debug_bounds("settings-body").unwrap();
+        assert!(cx.debug_bounds("keybind-edit-close_all_tabs").is_none());
+
+        // Six categories, Close, Edit on Run Query, then twelve more shortcuts.
+        for _ in 0..20 {
+            press(cx, "tab");
+        }
+        assert!(
+            body.contains(
+                &cx.debug_bounds("keybind-edit-close_all_tabs")
+                    .expect("Tab reaches Close All Tabs below the original viewport")
+                    .center()
+            )
+        );
+        assert!(cx.debug_bounds("keybind-edit-run_query").is_none());
+        for _ in 0..12 {
+            press(cx, "shift-tab");
+        }
+        assert!(body.contains(&cx.debug_bounds("keybind-edit-run_query").unwrap().center()));
+        press(cx, "space");
+        assert_eq!(
+            workspace.read_with(cx, |w, _| w.rebinding.as_ref().map(|capture| capture.id)),
+            Some("run_query")
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn settings_edits_and_resets_the_active_shortcut(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite(cx);
@@ -10205,7 +10244,13 @@ fn settings_edits_and_resets_the_active_shortcut(cx: &mut TestAppContext) {
         cx.simulate_input("Open Settingsx");
         cx.simulate_keystrokes("backspace");
         settle(cx);
-        click_selector(cx, "keybind-reset-open_settings");
+        // Tab through Edit to Reset. Removing the focused button must
+        // return focus to the panel, even with a row in the focus path.
+        press(cx, "tab");
+        press(cx, "tab");
+        press(cx, "space");
+        assert!(cx.debug_bounds("keybind-reset-open_settings").is_none());
+        assert!(cx.update(|window, cx| workspace.read(cx).settings_focus.is_focused(window)));
         cx.simulate_keystrokes("secondary-,");
         settle(cx);
         assert!(editor_has_keyboard(&workspace, cx));

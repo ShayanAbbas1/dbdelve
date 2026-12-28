@@ -5,7 +5,7 @@
 //! control calls the same `Workspace` method a keystroke or the palette does,
 //! which applies the change and writes it to disk at once; there is no Save.
 
-use std::{collections::HashMap, ops::Range, sync::LazyLock};
+use std::{cell::Cell, collections::HashMap, ops::Range, sync::LazyLock};
 
 use gpui::{
     AnyElement, ClickEvent, Context, FontWeight, InteractiveElement, IntoElement, MouseButton,
@@ -747,8 +747,8 @@ pub(crate) fn render_settings_panel(
         // height. Let GPUI measure just the visible rows and their neighbours.
         gpui::list(
             list.clone(),
-            cx.processor(move |workspace, index, _, cx| {
-                render_item(workspace, &shown, index, inset, cx)
+            cx.processor(move |workspace, index, window, cx| {
+                render_item(workspace, &shown, index, inset, window, cx)
             }),
         )
         .size_full()
@@ -1029,6 +1029,7 @@ fn render_item(
     shown: &[SettingMatch],
     index: usize,
     inset: f32,
+    window: &mut gpui::Window,
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
     let t = popup_theme(cx);
@@ -1052,7 +1053,28 @@ fn render_item(
         )
         .into_any_element(),
     };
+    // GPUI builds the Tab order from painted controls. Leave a margin on
+    // both sides of the focused row so its neighbours are already painted
+    // for the next Tab or Shift+Tab. A wheel scroll must not snap back.
+    let state = window.use_keyed_state(("setting-row", index), cx, |_, cx| {
+        (cx.focus_handle(), Cell::new(false))
+    });
+    let (focus, had_focus) = state.read(cx);
+    let focused = focus.contains_focused(window, cx);
+    let entered = !had_focus.replace(focused) && focused;
     let item = div()
+        .track_focus(focus)
+        .when(entered && window.last_input_was_keyboard(), |item| {
+            item.on_children_prepainted(|children, window, _| {
+                if let (Some(first), Some(last)) = (children.first(), children.last()) {
+                    let row = first.union(last);
+                    let spare = window.content_mask().bounds.size.height - row.size.height;
+                    let margin = px(layout::chrome(layout::SETTINGS_ROW_COMPACT_HEIGHT))
+                        .min((spare / 2.).max(px(0.)));
+                    window.request_autoscroll(row.dilate(margin));
+                }
+            })
+        })
         .w_full()
         .px(px(inset))
         .when(index + 1 == shown.len(), |item| {

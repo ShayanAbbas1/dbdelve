@@ -1225,7 +1225,9 @@ impl Workspace {
         // so the panel takes the keyboard back for it.
         cx.on_focus_lost(window, |workspace, window, cx| {
             if workspace.settings_open
-                && window.focus_lost_restore_target(cx).as_ref() == Some(&workspace.settings_focus)
+                && window
+                    .focus_lost_restore_target(cx)
+                    .is_some_and(|target| workspace.settings_focus.contains(&target, window))
             {
                 workspace.settings_focus.focus(window, cx);
             }
