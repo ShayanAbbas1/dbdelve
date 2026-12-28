@@ -75,9 +75,16 @@ impl Canvas {
             }
         }
         let active: Vec<_> = mapping.iter().map(|remap| remap(None)).collect();
-        let selections = |keys: &[Selection]| {
+        // Multi-select histories commonly share all but one key. Look up a
+        // changed row only once across the entire history.
+        let mut remapped = HashMap::new();
+        let mut selections = |keys: &[Selection]| {
             keys.iter()
-                .filter_map(|&s| previous.retained_key(s, self))
+                .filter_map(|&s| {
+                    *remapped
+                        .entry(s)
+                        .or_insert_with(|| previous.retained_key(s, self))
+                })
                 .collect()
         };
         let active_keys = selections(&previous.selections);

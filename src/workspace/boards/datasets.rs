@@ -169,16 +169,26 @@ impl Canvas {
         })
     }
 
-    pub(super) fn selected(&self, key: Selection) -> bool {
-        let Some(source) = self.sets.get(key.dataset) else {
-            return false;
-        };
-        let rows = &source.data.rows;
-        self.selections.iter().any(|s| {
-            linked(&self.sets, s.dataset, s.column, key.dataset) == Some(key.column)
-                && self.sets[s.dataset].data.rows[s.row].get(s.column)
-                    == rows[key.row].get(key.column)
+    pub(super) fn matching(&self, key: Selection) -> Option<usize> {
+        let value = self.sets.get(key.dataset)?.data.rows[key.row].get(key.column);
+        self.selections.iter().position(|s| {
+            self.linked_column(*s, key.dataset) == Some(key.column)
+                && self.sets[s.dataset].data.rows[s.row].get(s.column) == value
         })
+    }
+
+    pub(super) fn selected(&self, key: Selection) -> bool {
+        self.matching(key).is_some()
+    }
+
+    pub(super) fn toggle(&mut self, key: Selection) {
+        if let Some(i) = self.matching(key) {
+            self.selections.remove(i);
+        } else {
+            self.selections.push(key);
+        }
+        self.remember_filters();
+        self.recompute();
     }
 
     pub(super) fn linked_column(&self, key: Selection, dataset: usize) -> Option<usize> {
@@ -200,7 +210,14 @@ impl Canvas {
         for &key in keys {
             // A linked dataset can express the same filter with a different
             // source row. Keep its original key and position in the chip row.
-            if self.selected(key) {
+            if self.selected(key)
+                && self
+                    .selections
+                    .iter()
+                    .filter(|&&s| self.linked_column(s, key.dataset) == Some(key.column))
+                    .count()
+                    == 1
+            {
                 continue;
             }
             self.forget(key.dataset, key.column);
@@ -223,14 +240,17 @@ impl Canvas {
 
     fn filtered(&self, dataset: usize) -> Vec<usize> {
         let rows = &self.sets[dataset].data.rows;
-        let filters: Vec<_> = self
-            .selections
-            .iter()
-            .filter_map(|s| {
-                let column = linked(&self.sets, s.dataset, s.column, dataset)?;
-                Some((column, self.sets[s.dataset].data.rows[s.row].get(s.column)))
-            })
-            .collect();
+        // Union exact values within a column, then intersect columns and ranges.
+        // SQL NULL remains distinct from both an empty cell and the text "NULL".
+        let mut filters: HashMap<usize, HashSet<Option<&str>>> = HashMap::new();
+        for &s in &self.selections {
+            if let Some(column) = self.linked_column(s, dataset) {
+                filters
+                    .entry(column)
+                    .or_default()
+                    .insert(self.sets[s.dataset].data.rows[s.row].get(s.column));
+            }
+        }
         let set = &self.sets[dataset];
         let range = set.range.as_ref().filter(|r| r.active());
         (0..rows.len())
@@ -245,7 +265,7 @@ impl Canvas {
                     })
                     && filters
                         .iter()
-                        .all(|&(column, value)| rows[i].get(column) == value)
+                        .all(|(&column, values)| values.contains(&rows[i].get(column)))
             })
             .collect()
     }
@@ -407,6 +427,36 @@ mod tests {
         assert!(Canvas::new(b.clone()).err().unwrap().contains("Ambiguous"));
         b.source = b.source.replace("\"region\"", "0");
         assert!(Canvas::new(b).is_ok());
+    }
+
+    #[test]
+    fn multiple_values_link_by_exact_value_and_intersect_other_columns() {
+        let mut c = example();
+        let east = c.sets[0].filters[1].key;
+        let null = c.sets[0].filters[2].key;
+        let linked = Selection {
+            dataset: 1,
+            column: 2,
+            row: 1,
+        };
+        c.toggle(east);
+        c.toggle(null);
+        assert_eq!(c.sets[0].rows, [1, 2]);
+        assert_eq!(c.sets[1].rows, [0, 1, 3]);
+        assert_eq!(c.sets[2].rows, [0]);
+        c.toggle(linked);
+        assert_eq!(c.sets[1].rows, [3]);
+        c.toggle(linked);
+        c.toggle(Selection {
+            dataset: 0,
+            column: 1,
+            row: 1,
+        });
+        assert_eq!(c.sets[1].rows, [0]);
+        assert!(c.navigate(false));
+        assert_eq!(c.sets[1].rows, [0, 1, 3]);
+        c.select(Some(east));
+        assert_eq!(c.sets[1].rows, [0, 1]);
     }
 
     #[test]

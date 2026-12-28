@@ -10,11 +10,10 @@ Choose **New board** to open a dashboard tab alongside queries and grids.
 Switching tabs keeps each dashboard’s filters, history and fetched rows.
 Save a board before closing its tab if you want to keep it. The starter
 skips `id` and `*_id` when choosing measures. Open **Edit** to see the column numbers, change
-the layout and choose **Apply changes**. Pick a filter value, then use a chart’s
-**Drill down** menu to narrow the cards that share that column. For example, choosing Europe
-and drilling into December shows only December rows for Europe. A new choice
-on the same column replaces the previous one. Click a selected value marked
-**×** to remove just that filter. Choose **All** beside the region buttons
+the layout and choose **Apply changes**. Pick Europe and Asia to see both regions. Use **More**
+for additional values. Choose December on another column to see December
+orders from either region. Click a selected value marked **×** to remove
+only that value. A chart’s **Drill down** menu narrows its column to one value. Choose **All** beside the region buttons
 to see every region in December. This clears only the named column across
 linked datasets and keeps the date range and other filters. To reset the
 entire board, use **Clear all filters** beside the history arrows.

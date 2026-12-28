@@ -149,7 +149,7 @@ fn starter(data: &db::QueryResult) -> String {
     .expect("board fields are JSON values")
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Selection {
     dataset: usize,
     column: usize,
@@ -919,13 +919,27 @@ impl Workspace {
             cx.notify();
         }
     }
-    fn clear_board_column(&mut self, dataset: usize, column: usize, cx: &mut Context<Self>) {
+    fn change_board_filter(
+        &mut self,
+        dataset: usize,
+        column: usize,
+        row: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(studio) = self.board_mut()
             && studio.page == Page::View
             && studio.pending.is_none()
             && let Some(canvas) = studio.canvas.as_mut()
         {
-            canvas.clear_column(dataset, column);
+            if let Some(row) = row {
+                canvas.toggle(Selection {
+                    dataset,
+                    column,
+                    row,
+                });
+            } else {
+                canvas.clear_column(dataset, column);
+            }
             studio.schedule_script(cx);
             studio.feedback = None;
             cx.notify();
@@ -1173,6 +1187,7 @@ fn category_menu(
     trigger: gpui_component::button::Button,
     choices: &Arc<Vec<Category>>,
     generation: &Rc<()>,
+    checked: Option<HashSet<usize>>,
     busy: bool,
     cx: &Context<Workspace>,
 ) -> AnyElement {
@@ -1186,22 +1201,34 @@ fn category_menu(
     trigger
         .dropdown_menu(move |mut menu, _, _| {
             menu = menu.scrollable(true);
-            for category in choices.iter() {
+            let filter = checked.is_some();
+            for (i, category) in choices.iter().enumerate() {
                 let key = category.key;
                 let generation = generation.clone();
                 let workspace = workspace.clone();
-                menu = menu.item(PopupMenuItem::new(category.label.clone()).on_click(
-                    move |_, _, cx| {
-                        _ = workspace.update(cx, |w, cx| {
-                            if w.board()
-                                .and_then(|s| s.canvas.as_ref())
-                                .is_some_and(|c| Rc::ptr_eq(&generation, &c.generation))
-                            {
-                                w.board_select(Some(key), cx);
-                            }
-                        });
-                    },
-                ));
+                menu = menu.item(
+                    PopupMenuItem::new(category.label.clone())
+                        .checked(checked.as_ref().is_some_and(|active| active.contains(&i)))
+                        .on_click(move |_, _, cx| {
+                            _ = workspace.update(cx, |w, cx| {
+                                if w.board()
+                                    .and_then(|s| s.canvas.as_ref())
+                                    .is_some_and(|c| Rc::ptr_eq(&generation, &c.generation))
+                                {
+                                    if filter {
+                                        w.change_board_filter(
+                                            key.dataset,
+                                            key.column,
+                                            Some(key.row),
+                                            cx,
+                                        );
+                                    } else {
+                                        w.board_select(Some(key), cx);
+                                    }
+                                }
+                            });
+                        }),
+                );
             }
             menu
         })
@@ -1236,7 +1263,7 @@ impl Canvas {
 
     fn filters(&self, busy: bool, t: Theme, cx: &Context<Workspace>) -> gpui::Div {
         let mut row = strip().flex_wrap();
-        let mut shown = Vec::new();
+        let mut shown = HashSet::new();
         for (dataset, set) in self.sets.iter().enumerate() {
             let Some(column) = set.filter else { continue };
 
@@ -1252,17 +1279,16 @@ impl Canvas {
                         .disabled(busy)
                         .on_click(cx.listener(move |w, _, _, cx| {
                             if !all {
-                                w.clear_board_column(dataset, column, cx);
+                                w.change_board_filter(dataset, column, None, cx);
                             }
                         })),
                 );
             // Keep common choices inline. Every other value remains in More.
             for (i, category) in set.filters.iter().take(5).enumerate() {
                 let key = category.key;
-                let selected = self.selected(key);
-                if selected {
-                    shown.push((dataset, column));
-                }
+                let matched = self.matching(key);
+                let selected = matched.is_some();
+                shown.extend(matched);
                 let button = choice_button(
                     ("board-filter", dataset * 5 + i),
                     if selected {
@@ -1277,11 +1303,7 @@ impl Canvas {
                 .debug_selector(move || control_id(&format!("board-filter-{i}"), dataset))
                 .disabled(busy)
                 .on_click(cx.listener(move |w, _, _, cx| {
-                    if selected {
-                        w.clear_board_column(key.dataset, key.column, cx)
-                    } else {
-                        w.board_select(Some(key), cx)
-                    }
+                    w.change_board_filter(key.dataset, key.column, Some(key.row), cx)
                 }));
                 #[cfg(test)]
                 let button = if dataset == 0
@@ -1297,21 +1319,43 @@ impl Canvas {
                 row = row.child(button);
             }
             if set.filters.len() > 5 {
+                let mut checked = HashSet::new();
+                if !all {
+                    let values: HashMap<_, _> = self
+                        .selections
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, s)| self.linked_column(**s, dataset) == Some(column))
+                        .map(|(i, s)| (self.sets[s.dataset].data.rows[s.row].get(s.column), i))
+                        .collect();
+                    for (i, category) in set.filters.iter().enumerate() {
+                        if let Some(&index) =
+                            values.get(&set.data.rows[category.key.row].get(column))
+                        {
+                            checked.insert(i);
+                            shown.insert(index);
+                        }
+                    }
+                }
+                let hidden = checked.iter().filter(|&&i| i >= 5).count();
+                let label = if hidden > 0 {
+                    format!("More ({hidden})  ▾")
+                } else {
+                    "More  ▾".into()
+                };
                 row = row.child(category_menu(
-                    choice_button(("more-filter", dataset), "More  ▾", false, t, cx)
+                    choice_button(("more-filter", dataset), label, hidden > 0, t, cx)
                         .debug_selector(move || control_id("board-filter-more", dataset)),
                     &set.filters,
                     &self.generation,
+                    Some(checked),
                     busy,
                     cx,
                 ));
             }
         }
-        for &s in &self.selections {
-            if shown
-                .iter()
-                .any(|&(dataset, col)| self.linked_column(s, dataset) == Some(col))
-            {
+        for (index, &s) in self.selections.iter().enumerate() {
+            if shown.contains(&index) {
                 continue;
             }
             let data = &self.sets[s.dataset].data;
@@ -1322,7 +1366,7 @@ impl Canvas {
             };
             row = row.child(
                 choice_button(
-                    selector.clone(),
+                    ("board-selection", index),
                     format!(
                         "{}  ·  {}   ×",
                         short(&data.columns[s.column].name),
@@ -1337,9 +1381,9 @@ impl Canvas {
                 )
                 .debug_selector(move || selector.clone())
                 .disabled(busy)
-                .on_click(
-                    cx.listener(move |w, _, _, cx| w.clear_board_column(s.dataset, s.column, cx)),
-                ),
+                .on_click(cx.listener(move |w, _, _, cx| {
+                    w.change_board_filter(s.dataset, s.column, Some(s.row), cx)
+                })),
             );
         }
         for (dataset, set) in self.sets.iter().enumerate() {
@@ -1647,6 +1691,7 @@ impl Canvas {
                         .debug_selector(move || format!("board-drill-{i}")),
                     choices,
                     &self.generation,
+                    None,
                     busy,
                     cx,
                 ));
@@ -1711,7 +1756,7 @@ impl Studio {
         self.pending == Some(revision)
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     pub(super) fn refresh_pending(&self) -> bool {
         self.pending.is_some()
     }

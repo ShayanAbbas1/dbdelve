@@ -58398,6 +58398,7 @@ fn ranking_widths_interpolate_only_while_the_same_categories_hold_rank(cx: &mut 
         assert!(initial > midway && midway > january);
         // February puts West in second place. Never reuse East's width.
         click_selector(cx, "board-filter-1");
+        click_selector(cx, "board-filter-0");
         let february = width(cx);
         assert!(february > january && february < initial);
         assert_eq!(advance(cx), february);
@@ -58407,6 +58408,48 @@ fn ranking_widths_interpolate_only_while_the_same_categories_hold_rank(cx: &mut 
         click_selector(cx, "board-filter-0");
         assert_eq!(width(cx), january);
         assert_eq!(history_sql(&workspace, cx), history);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn board_filter_toggles_multiple_values_and_keeps_them_on_refresh(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        run_in_front(
+            &workspace,
+            cx,
+            "SELECT 'Europe' AS region UNION ALL SELECT 'Asia' UNION ALL SELECT 'Americas'",
+        );
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_board(
+                r#"return dashboard {title="Orders",filter="region",cards={
+                kpi {title="Orders",aggregate="count"}
+            }}"#
+                .into(),
+                window,
+                cx,
+            );
+        });
+        settle(cx);
+        let rows = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |w, _| w.board().unwrap().visible_rows())
+        };
+        click_selector(cx, "board-filter-0");
+        click_selector(cx, "board-filter-1");
+        assert_eq!(rows(cx), 2);
+        click_selector(cx, "board-refresh");
+        click_selector(cx, "board-refresh-confirm");
+        drive_until(cx, |cx| {
+            workspace.read_with(cx, |w, _| !w.board().unwrap().refresh_pending())
+        });
+        assert_eq!(rows(cx), 2);
+        click_selector(cx, "board-filter-0");
+        assert_eq!(rows(cx), 1);
+        click_selector(cx, "board-back");
+        assert_eq!(rows(cx), 2);
+        click_selector(cx, "board-filter-all");
+        assert_eq!(rows(cx), 3);
         quit(workspace, cx);
     });
 }
