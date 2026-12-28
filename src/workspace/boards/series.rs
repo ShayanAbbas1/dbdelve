@@ -76,11 +76,19 @@ pub(super) fn grouped(data: &db::QueryResult, card: &Card, rows: &[usize]) -> Vi
         }
         let next = order.len();
         order.entry(row.get(group)).or_insert(next);
+        if order.len() == SERIES {
+            break;
+        }
     }
     let visible = groups.iter().take(SERIES);
     let mut slots: Vec<_> = visible
         .clone()
-        .map(|g| order[&data.rows[g.key.row].get(group)])
+        .map(|g| {
+            order
+                .get(&data.rows[g.key.row].get(group))
+                .copied()
+                .unwrap_or(SERIES)
+        })
         .collect();
     for (i, g) in visible.enumerate() {
         if slots[i] >= SERIES {
@@ -104,7 +112,7 @@ pub(super) fn grouped(data: &db::QueryResult, card: &Card, rows: &[usize]) -> Vi
         let mut visible = valid
             .iter()
             .copied()
-            .zip(gs)
+            .zip(gs.iter().copied())
             .filter_map(|(row, series)| Some((row, *slots.get(series)?)))
             .peekable();
         let bars;

@@ -314,9 +314,10 @@ copies them and never writes to DBDelve's data.
 ## Charts and dashboards
 
 Run a query or open a table preview, then select **Chart** beside **Table**.
-Choose **Bar**, **Line** or **Area**. Pick a label column for X and a numeric
-column for Y. **Row count** groups fetched rows by their X value. The chart
-uses the first 256 fetched rows in result order and skips unusable measures.
+Choose **Bar**, **Line**, **Area** or **Scatter**. Pick a label column for X and a numeric
+column for Y. Scatter needs two numeric columns. These plots use the first
+256 fetched rows in result order and skip unusable measures. **Row count**
+counts the first 256 distinct X values across up to 2,000 fetched rows.
 The count beside the title tells you how much of the result it used.
 Row counts skip category labels larger than 4 KiB.
 For totals across a whole table, group and order the data in your query first.
@@ -334,10 +335,10 @@ all cards together or drill into a chart and inspect the matching records.
 [JSON and Luau grammar](visualizations.md). Change the title to save a separate board.
 Open **Dashboard → Interactive boards** to find your saved boards.
 
-A board can retain up to 2,000 fetched rows, 512 columns and 4 MiB of data.
-Boards support up to 36 cards and eight datasets. Lines and areas use
-up to 2,000 observations. Scatter plots and bars show up to 256 points
-or categories. Each target has space for 24 boards and
+A board can retain up to 2,000 fetched rows per dataset, with 512 columns
+and 4 MiB of data across all datasets. Boards support up to 36 cards and
+eight datasets. Lines, areas and scatter plots use up to 2,000 observations.
+Bars show up to 256 categories. Each target has space for 24 boards and
 16 MiB in total. These local files can contain sensitive rows and SQL literals.
 Review the source before saving it or keep a data-only copy. For eligible
 reads, **Refresh** asks before running the original query on a separate

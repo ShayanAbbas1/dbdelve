@@ -4488,7 +4488,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if let Err(error) = self.remember_profiles_after(
-            |workspace| {
+            |workspace, _| {
                 if let Some(owner) = owner {
                     owner.check_saved()?;
                 }

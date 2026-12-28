@@ -215,7 +215,7 @@ impl Connection {
     /// rows are stepped one at a time, so one past the limit is dropped as
     /// soon as it is counted.
     pub fn query(&self, sql: &str, fetch: Fetch) -> Result<QueryResult, DbError> {
-        self.run(sql, true, fetch)
+        self.run(sql, !fetch.skip_edit_target, fetch)
     }
 
     /// dbdelve's own SQL. Its rows are never editable, so it does not pay for the
@@ -3667,9 +3667,20 @@ CREATE TRIGGER accounts_touch AFTER INSERT ON Accounts BEGIN SELECT 1; END;"
 
     #[test]
     fn a_single_table_select_is_editable_by_its_primary_key() {
-        let result = memory(ACCOUNTS)
-            .query("SELECT name, id FROM accounts", Fetch::default())
-            .expect("query should succeed");
+        let connection = memory(ACCOUNTS);
+        let sql = "SELECT name, id FROM accounts";
+        let preview = connection
+            .query(
+                sql,
+                Fetch {
+                    skip_edit_target: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(preview.edit.is_none());
+        let result = connection.query(sql, Fetch::default()).unwrap();
+        assert_eq!(preview.rows, result.rows);
         let edit = result.edit.expect("accounts has a primary key");
 
         assert_eq!(edit.schema, "main");

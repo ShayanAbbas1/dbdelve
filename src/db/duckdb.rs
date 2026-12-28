@@ -558,7 +558,7 @@ impl Connection {
         }
         let mut result =
             run(&connection, sql, fetch).map_err(|error| rolled_back(&connection, sql, error))?;
-        if !result.columns.is_empty() {
+        if !fetch.skip_edit_target && !result.columns.is_empty() {
             (result.edit, result.read_only_reason) = edit_target(&connection, sql, &result.columns);
         }
         Ok(result)
@@ -3429,6 +3429,16 @@ mod tests {
             Some(1000),
             2000,
         );
+        let agent = connection
+            .query(
+                &preview,
+                Fetch {
+                    skip_edit_target: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(agent.edit.is_none());
         let every = named(&[
             Some("id"),
             Some("external_id"),

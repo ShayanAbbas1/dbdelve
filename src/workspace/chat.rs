@@ -513,7 +513,7 @@ For a requested chart of this result, end with one fenced block like
 ```dbdelve-chart
 {{"kind":"bar","x":0,"y":1}}
 ```
-Use bar, line, area or scatter. Use distinct exact names or zero-based indexes for x and y, or y:null for counts grouped by x. Optional tone: accent, positive, warning or danger. The app plots up to the first {LIMIT} fetched rows locally."#));
+Use bar, line, area or scatter. Use distinct exact names or zero-based indexes for x and y, or y:null for counts grouped by x. Optional tone: accent, positive, warning or danger. Counts cover the first {LIMIT} categories across up to 2,000 fetched rows. Other charts plot the first {LIMIT} rows locally."#));
             dashboard_instructions(&mut prompt);
         }
         let chat = self.chat.as_mut().unwrap();
