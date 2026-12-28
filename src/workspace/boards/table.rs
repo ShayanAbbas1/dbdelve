@@ -4,7 +4,7 @@ use super::*;
 impl Projection {
     // Bound the number of mounted cells even for a 512-column result.
     // A new page gets its own scroll context, starting at its first column.
-    fn column_range(&self) -> std::ops::Range<usize> {
+    pub(super) fn column_range(&self) -> std::ops::Range<usize> {
         let start = self.column_page * TABLE_COLUMNS;
         start..(start + TABLE_COLUMNS).min(self.data.columns.len())
     }

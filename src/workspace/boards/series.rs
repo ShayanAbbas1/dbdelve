@@ -32,7 +32,7 @@ pub(super) fn scatter(data: &db::QueryResult, card: &Card, rows: &[usize]) -> Vi
 }
 
 pub(super) struct Lines {
-    points: Rc<Data>,
+    pub(super) points: Rc<Data>,
     bars: Option<Rc<Bars>>,
     height: f32,
     keys: Vec<(usize, Selection)>,

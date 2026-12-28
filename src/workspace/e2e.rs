@@ -57328,6 +57328,47 @@ fn dashboard_drawing_and_drill_down_work_from_the_keyboard(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+fn dashboard_exports_a_png_and_only_the_filtered_card_rows(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        resize_to(&workspace, cx, 1480., false);
+        run_in_front(
+            &workspace,
+            cx,
+            "SELECT 'Europe' AS region, 'tea, hot' AS item UNION ALL SELECT 'Asia','coffee'",
+        );
+        let source =
+            r#"{"title":"Orders","filter":"region","cards":[{"kind":"table","title":"Orders"}]}"#;
+        workspace.update_in(cx, |w, win, cx| w.open_board(source.into(), win, cx));
+        settle(cx);
+        click_selector(cx, "board-filter-0");
+        let history = history_sql(&workspace, cx);
+        let dir = tempfile::tempdir().unwrap();
+        for (file, keys) in [("orders.png", "down enter"), ("orders.csv", "up enter")] {
+            let path = dir.path().join(file);
+            click_selector(cx, "board-export");
+            cx.simulate_keystrokes(keys);
+            settle(cx);
+            let chosen = path.clone();
+            cx.simulate_new_path_selection(|_| Some(chosen));
+            drive_until(cx, |_| path.exists());
+            if file.ends_with("png") {
+                let image = image::load_from_memory(&std::fs::read(path).unwrap()).unwrap();
+                assert!(image.width() >= 1000 && image.height() >= 200);
+            } else {
+                let csv = std::fs::read_to_string(path).unwrap();
+                assert_eq!(
+                    csv.lines().collect::<Vec<_>>(),
+                    ["region,item", "Europe,\"tea, hot\""]
+                );
+            }
+        }
+        assert_eq!(history_sql(&workspace, cx), history);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn sensor_dashboard_example_filters_a_drawing_and_recalculates_on_reopen(cx: &mut TestAppContext) {
     const DEMO: &str = include_str!("../../dev/sqlite/001-dbdelve-demo.sql");
     const SOURCE: &str = include_str!("../../docs/examples/sensor-dashboard.luau");

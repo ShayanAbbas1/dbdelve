@@ -18,6 +18,7 @@ mod departure;
 pub(super) use departure::{Exit, Leave};
 mod drawing;
 mod edits;
+mod export;
 mod geography;
 mod history;
 mod inspect;
@@ -2049,7 +2050,8 @@ impl Studio {
             );
             header = header
                 .child(navigation)
-                .children(self.edit_controls(live_available, t, cx));
+                .children(self.edit_controls(live_available, t, cx))
+                .child(canvas.export_menu(busy, t, cx));
             for (id, path, label, page) in [
                 ("board-library", icon::FOLDER, "Saved boards", Page::Library),
                 ("board-edit", icon::EDIT, "Edit", Page::Edit),

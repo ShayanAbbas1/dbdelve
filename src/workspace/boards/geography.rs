@@ -32,7 +32,7 @@ pub(super) fn map(data: &db::QueryResult, card: &Card) -> View {
 }
 
 impl Map {
-    fn layer(self, data: &db::QueryResult, rows: &[usize]) -> Layer {
+    pub(super) fn layer(self, data: &db::QueryResult, rows: &[usize]) -> Layer {
         let cells = rows
             .iter()
             .filter_map(|&i| Some((i, data.rows[i].get(self.x)?)));

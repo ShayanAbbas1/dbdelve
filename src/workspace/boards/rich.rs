@@ -273,9 +273,9 @@ impl RenderOnce for Fill {
 }
 
 pub(super) struct Heatmap {
-    x: Vec<Category>,
-    groups: Vec<Category>,
-    cells: Vec<Option<(f64, SharedString)>>,
+    pub(super) x: Vec<Category>,
+    pub(super) groups: Vec<Category>,
+    pub(super) cells: Vec<Option<(f64, SharedString)>>,
     floor: f64,
     peak: f64,
     legend: Option<Legend>,
@@ -440,7 +440,7 @@ impl Heatmap {
         )
     }
 
-    fn strength(&self, value: f64) -> f32 {
+    pub(super) fn strength(&self, value: f64) -> f32 {
         if self.peak == 0. {
             return 0.;
         }

@@ -522,6 +522,24 @@ a month affects sales only. The app keeps each result separate, so it
 doesn’t multiply rows by joining them. Use distinct SQL aliases when
 unrelated columns happen to have the same name.
 
+## Export a dashboard
+
+Open **Export** in the dashboard toolbar. Choose **Dashboard as PNG** for
+a light, print-friendly layout containing every card, including those below
+the viewport. Tables show their current page. Maps fit the filtered geometry
+without street tiles. The image includes filter context and warnings about
+partial data. Long labels may be shortened.
+
+For CSV, choose a card by name. The menu shows the number of rows and
+columns. The file contains the card’s **filtered input rows and all their
+columns**, including columns the chart does not draw. A calculated card
+exports its computed dataset. Table paging does not limit the CSV. Notes
+and drawings have no tabular export. CSV writes NULL as an empty field.
+Review the data before sharing or opening untrusted values in a spreadsheet.
+
+Both exports capture the current selection before opening the save dialog.
+Neither runs SQL or Luau again or shares the file with an agent.
+
 ## Save and refresh
 
 A dot on a dashboard tab marks unsaved work. New dashboards, edits, new

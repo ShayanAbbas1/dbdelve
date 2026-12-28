@@ -186,17 +186,17 @@ impl Data {
 }
 
 #[derive(Clone, Copy)]
-struct Domain(f64, f64);
+pub(in crate::workspace) struct Domain(pub f64, pub f64);
 
 impl Domain {
-    fn of(values: impl Iterator<Item = f64>) -> Self {
+    pub(in crate::workspace) fn of(values: impl Iterator<Item = f64>) -> Self {
         values.fold(
             Self(f64::INFINITY, f64::NEG_INFINITY),
             |Self(low, high), n| Self(low.min(n), high.max(n)),
         )
     }
 
-    fn position(self, n: f64) -> f32 {
+    pub(in crate::workspace) fn position(self, n: f64) -> f32 {
         if self.0 == self.1 {
             0.5
         } else {
@@ -206,7 +206,7 @@ impl Domain {
 
     // Label missing months too. Derive only the ticks that can fit,
     // even when there are thousands of years between observations.
-    fn month_ticks(self, width: f32) -> Vec<f64> {
+    pub(in crate::workspace) fn month_ticks(self, width: f32) -> Vec<f64> {
         let month = |x: f64| {
             let d = time::Date::from_julian_day(x as i32).expect("date domain");
             d.year() * 12 + i32::from(d.month() as u8) - 1
@@ -250,7 +250,7 @@ pub(in crate::workspace) struct Bars {
     lanes: [usize; SERIES],
     count: usize,
     starts: Vec<f64>,
-    y: Domain,
+    pub(in crate::workspace) y: Domain,
 }
 
 impl Bars {
@@ -292,7 +292,12 @@ impl Bars {
 
     // Painting and hit testing use the same local rectangle. The two
     // endpoints stay in f64 until projected, even for very large stacks.
-    fn frame(&self, data: &Data, index: usize, size: gpui::Size<Pixels>) -> Bounds<Pixels> {
+    pub(in crate::workspace) fn frame(
+        &self,
+        data: &Data,
+        index: usize,
+        size: gpui::Size<Pixels>,
+    ) -> Bounds<Pixels> {
         let mark = data.marks[index];
         let band = size.width / data.bands.len() as f32;
         let step = (band * 0.8 / self.count as f32).min(px(58.));

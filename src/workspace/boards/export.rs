@@ -1,0 +1,845 @@
+//! Freeze the visible selection before opening the save panel. Only inert
+//! data goes to the writer. It has neither the script nor the refresh SQL.
+use super::*;
+use crate::diagram::{png, svg::escape};
+use crate::workspace::exports::{choose_path, could_not_write, write_replacing};
+use chart::points::{Bars, Cadence, Data, Domain, Mark};
+use std::fmt::Write as _;
+use visual::drawing::Geometry;
+
+struct Rows {
+    data: Arc<db::QueryResult>,
+    visible: Vec<usize>,
+    page: usize,
+    columns: std::ops::Range<usize>,
+}
+
+impl From<&Projection> for Rows {
+    fn from(set: &Projection) -> Self {
+        Self {
+            data: set.data.clone(),
+            visible: set.rows.clone(),
+            page: set.page,
+            columns: set.column_range(),
+        }
+    }
+}
+
+impl Rows {
+    fn csv(&self) -> Vec<u8> {
+        let mut csv = String::new();
+        for row in std::iter::once(None).chain(self.visible.iter().copied().map(Some)) {
+            for (i, col) in self.data.columns.iter().enumerate() {
+                if i > 0 {
+                    csv.push(',');
+                }
+                let cell = match row {
+                    Some(r) => self.data.rows[r].get(i).unwrap_or(""),
+                    None => &col.name,
+                };
+                csv.push_str(&crate::export::csv_field(',', cell));
+            }
+            csv.push_str("\r\n");
+        }
+        csv.into_bytes()
+    }
+}
+
+enum File {
+    Csv(Rows),
+    Png(Report),
+}
+
+impl Canvas {
+    pub(super) fn export_menu(&self, busy: bool, t: Theme, cx: &Context<Workspace>) -> AnyElement {
+        let button = icon_label_button(
+            "board-export",
+            icon::EXPORT,
+            "Export",
+            Tone::Quiet,
+            Control::Standard,
+            t,
+        )
+        .debug_selector(|| "board-export".into());
+        if busy || !self.program.ready() || self.spec.cards.len() != self.views.len() {
+            return button.disabled(true).into_any_element();
+        }
+        let revision = self.revision;
+        let workspace = cx.weak_entity();
+        let cards: Vec<_> = self
+            .spec
+            .cards
+            .iter()
+            .zip(&self.views)
+            .enumerate()
+            .filter_map(|(index, (card, view))| {
+                if matches!(
+                    view.content,
+                    Content::Error(_) | Content::Prose | Content::Drawing(..)
+                ) {
+                    return None;
+                }
+                let set = self.projection(card.dataset);
+                Some((
+                    index,
+                    format!(
+                        "{} · {}  ({} × {})",
+                        index + 1,
+                        short(&card.title),
+                        set.rows.len(),
+                        set.data.columns.len()
+                    ),
+                ))
+            })
+            .collect();
+        button
+            .dropdown_menu(move |mut menu, _, _| {
+                let item = |label: String, index: Option<usize>| {
+                    let workspace = workspace.clone();
+                    PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                        _ = workspace.update(cx, |w, cx| w.export_board(revision, index, cx));
+                    })
+                };
+                menu = menu
+                    .scrollable(true)
+                    .item(item("Dashboard as PNG".into(), None));
+                if !cards.is_empty() {
+                    menu = menu.separator().label("CSV · Filtered rows, all columns");
+                    for (i, label) in &cards {
+                        menu = menu.item(item(label.clone(), Some(*i)));
+                    }
+                }
+                menu
+            })
+            .into_any_element()
+    }
+}
+
+impl Workspace {
+    fn export_board(&mut self, revision: u64, index: Option<usize>, cx: &mut Context<Self>) {
+        let Some(canvas) = self
+            .board()
+            .filter(|s| s.page == Page::View && s.pending.is_none() && !s.edits.pending())
+            .and_then(|s| s.canvas.as_ref())
+            .filter(|c| c.revision == revision && c.program.ready())
+        else {
+            return;
+        };
+        let (stem, extension, file) = match index {
+            None => ("dashboard".into(), "png", File::Png(Report::from(canvas))),
+            Some(i) => {
+                let Some(card) = canvas.spec.cards.get(i) else {
+                    return;
+                };
+                (
+                    format!("card-{}", i + 1),
+                    "csv",
+                    File::Csv(canvas.projection(card.dataset).into()),
+                )
+            }
+        };
+        let Some(profile) = self.profile() else {
+            return;
+        };
+        let (id, generation) = (profile.id.clone(), profile.generation);
+        let chosen = choose_path(&stem, extension, cx);
+        cx.spawn(async move |workspace, cx| {
+            let Some(path) = chosen.await else { return };
+            let result = spawn_blocking(
+                cx.background_executor(),
+                move || -> Result<String, String> {
+                    let bytes = match file {
+                        File::Csv(rows) => rows.csv(),
+                        File::Png(report) => png::render(&report.svg()?)?.bytes,
+                    };
+                    write_replacing(&path, |out| {
+                        std::io::Write::write_all(out, &bytes).map_err(could_not_write(&path))
+                    })
+                    .map_err(|e| e.notice(&path))?;
+                    Ok(format!("Exported to {}", path.display()))
+                },
+            )
+            .await;
+            _ = workspace.update(cx, |w, cx| {
+                if let Some(p) = w.issued_to(&id, generation) {
+                    p.session.notice = Some(result.unwrap_or_else(|e| e));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+}
+
+struct Report {
+    title: String,
+    summary: String,
+    cards: Vec<Card>,
+    sets: Vec<Rows>,
+    warnings: Vec<Option<String>>,
+    errors: Vec<Option<String>>,
+    tone: visual::Tone,
+}
+
+impl From<&Canvas> for Report {
+    fn from(c: &Canvas) -> Self {
+        let mut summary = Vec::new();
+        for (i, set) in c.sets.iter().enumerate() {
+            let count = coverage(&set.data, set.rows.len());
+            summary.push(if c.sets.len() == 1 {
+                count
+            } else {
+                format!("D{i}  {count}")
+            });
+            if let Some(range) = set.range.as_ref().filter(|r| r.active()) {
+                let (start, end) = range.endpoints();
+                summary.push(format!("{start} – {end}"));
+            }
+        }
+        for key in c.selections.iter().take(12) {
+            let set = &c.sets[key.dataset].data;
+            let value = set.rows[key.row]
+                .get(key.column)
+                .map(short)
+                .unwrap_or_else(|| "NULL".into());
+            summary.push(format!(
+                "{} = {value}",
+                short(&set.columns[key.column].name)
+            ));
+        }
+        if c.selections.len() > 12 {
+            summary.push(format!("+{} selections", c.selections.len() - 12));
+        }
+        Self {
+            title: c.spec.title.clone(),
+            summary: summary.join("   ·   "),
+            cards: c.spec.cards.clone(),
+            tone: c.spec.tone,
+            sets: c
+                .sets
+                .iter()
+                .chain(&c.program.computed)
+                .map(Rows::from)
+                .collect(),
+            warnings: c
+                .spec
+                .cards
+                .iter()
+                .zip(&c.views)
+                .map(|(card, v)| c.warning(card, v))
+                .collect(),
+            errors: c
+                .views
+                .iter()
+                .map(|v| match &v.content {
+                    Content::Error(e) => Some(e.clone()),
+                    _ => None,
+                })
+                .collect(),
+        }
+    }
+}
+
+// A light print palette stays legible on paper regardless of the window's
+// backdrop. All strings from a database or script pass through XML escaping.
+const INK: &str = "#1b2c40";
+const MUTED: &str = "#53677d";
+const COLORS: [&str; 6] = [
+    "#2459c5", "#008478", "#ba5424", "#8950b3", "#9c4274", "#687726",
+];
+fn ink(tone: visual::Tone) -> &'static str {
+    match tone {
+        visual::Tone::Accent => COLORS[0],
+        visual::Tone::Positive => COLORS[1],
+        visual::Tone::Warning => "#995300",
+        visual::Tone::Danger => "#b82f47",
+    }
+}
+
+fn text(out: &mut String, x: f32, y: f32, width: f32, size: f32, color: &str, value: &str) {
+    let limit = (width / (size * 0.6)) as usize;
+    let mut label: String = value.chars().take(limit).collect();
+    if label.len() < value.len() {
+        label.pop();
+        label.push('…');
+    }
+    write!(
+        out,
+        "<text x='{x}' y='{y}' fill='{color}' font-size='{size}'>{}</text>",
+        escape(&label)
+    )
+    .unwrap();
+}
+
+impl Report {
+    fn svg(&self) -> Result<String, String> {
+        let layout: Vec<_> = self
+            .cards
+            .iter()
+            .map(|c| {
+                (
+                    c.kind == Kind::Kpi,
+                    c.wide || c.kind == Kind::Section,
+                    // A narrow interactive card can scroll. Reserve enough
+                    // space for the axes and numeric labels on paper.
+                    c.span.map(|span| {
+                        span.max(match c.kind {
+                            Kind::Kpi => 3,
+                            Kind::Heatmap | Kind::Table => 8,
+                            _ => 4,
+                        })
+                    }),
+                )
+            })
+            .collect();
+        let mut body = String::new();
+        text(&mut body, 36., 52., 1190., 28., INK, &self.title);
+        text(&mut body, 36., 81., 1190., 15., MUTED, &self.summary);
+        let mut y = 110.;
+        let width = 1200.;
+        for row in grid_rows(&layout, width) {
+            let mut x = 36.;
+            let mut height = 0f32;
+            for i in row.clone() {
+                let card = &self.cards[i];
+                let w = (width + GAP)
+                    * layout[i]
+                        .2
+                        .map_or(1. / row.len() as f32, |n| n as f32 / 12.)
+                    - GAP;
+                let set = &self.sets[card.dataset];
+                let view = if let Some(error) = &self.errors[i] {
+                    View {
+                        content: Content::Error(error.clone()),
+                        caption: String::new(),
+                        skipped: 0,
+                    }
+                } else {
+                    project(&set.data, card, &set.visible)
+                };
+                let required = match &view.content {
+                    Content::Kpi(..) => 146.,
+                    Content::Prose if card.kind == Kind::Section => 66.,
+                    Content::Prose => {
+                        let width = ((w - 40.) / 9.).max(1.) as usize;
+                        let lines: usize = card
+                            .body
+                            .as_deref()
+                            .unwrap_or_default()
+                            .lines()
+                            .map(|line| line.chars().count().max(1).div_ceil(width))
+                            .sum();
+                        80. + lines as f32 * 20.
+                    }
+                    Content::Ranking(r) => 120. + r.displayed().len() as f32 * 32.,
+                    Content::Heatmap(h) => 145. + h.groups.len() as f32 * 31.,
+                    _ => 330.,
+                };
+                let h = required.max(card.height.unwrap_or(0) as f32);
+                height = height.max(h);
+                write!(body,"<g transform='translate({x} {y})'><rect width='{w}' height='{h}' fill='white' rx='14'/><clipPath id='card{i}'><rect width='{w}' height='{h}'/></clipPath><g clip-path='url(#card{i})'>").unwrap();
+                let color = ink(card.tone.unwrap_or(self.tone));
+                write!(body, "<circle cx='22' cy='28' r='5' fill='{color}'/>").unwrap();
+                text(&mut body, 37., 34., w - 48., 18., INK, &card.title);
+                let caption = self.warnings[i].as_ref().map_or_else(
+                    || view.caption.clone(),
+                    |s| format!("{s}   {}", view.caption),
+                );
+                let top = if caption.is_empty() { 52. } else { 74. };
+                text(
+                    &mut body,
+                    20.,
+                    56.,
+                    w - 40.,
+                    13.,
+                    if self.warnings[i].is_some() {
+                        ink(visual::Tone::Warning)
+                    } else {
+                        MUTED
+                    },
+                    &caption,
+                );
+                write!(body, "<g transform='translate(20 {top})'>").unwrap();
+                let mut panel = Panel {
+                    out: &mut body,
+                    w: w - 40.,
+                    h: h - top - 18.,
+                    color,
+                };
+                panel.draw(card, set, &view.content)?;
+                body.push_str("</g></g></g>");
+                if body.len() > 12 * 1024 * 1024 {
+                    return Err(
+                        "Too many marks for a single image. Filter the dashboard first.".into(),
+                    );
+                }
+                x += w + GAP;
+            }
+            y += height + GAP;
+        }
+        Ok(format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='1272' height='{}' font-family='sans-serif'><rect width='100%' height='100%' fill='#edf1f7'/>{body}</svg>",
+            y + 22.
+        ))
+    }
+}
+
+struct Panel<'a> {
+    out: &'a mut String,
+    w: f32,
+    h: f32,
+    color: &'static str,
+}
+
+impl Panel<'_> {
+    fn draw(&mut self, card: &Card, set: &Rows, content: &Content) -> Result<(), String> {
+        let (w, h, accent) = (self.w, self.h, self.color);
+        let out = &mut *self.out;
+        match content {
+            Content::Error(error) => text(out, 0., 20., w, 14., ink(visual::Tone::Danger), error),
+            Content::Prose => {
+                let size = 15.;
+                let per = (w / 9.).max(1.) as usize;
+                let mut y = 18.;
+                for line in card.body.as_deref().unwrap_or_default().lines() {
+                    let chars: Vec<_> = line.chars().collect();
+                    if chars.is_empty() {
+                        y += 20.;
+                    }
+                    for chunk in chars.chunks(per) {
+                        if y > h {
+                            return Err(
+                                "A note does not fit. Increase the card height before exporting."
+                                    .into(),
+                            );
+                        }
+                        text(out, 0., y, w, size, INK, &chunk.iter().collect::<String>());
+                        y += 20.;
+                    }
+                }
+            }
+            Content::Kpi(display, _) => {
+                let size = (w / (display.chars().count().max(1) as f32 * 0.65)).min(36.);
+                text(out, 0., h.min(42.), w, size, accent, display);
+            }
+            Content::Table => {
+                let start = set.page * PAGE;
+                let end = (start + PAGE).min(set.visible.len());
+                let width = w / set.columns.len().max(1) as f32;
+                for (col, i) in set.columns.clone().enumerate() {
+                    let x = col as f32 * width;
+                    text(
+                        out,
+                        x,
+                        19.,
+                        width - 6.,
+                        13.,
+                        accent,
+                        &set.data.columns[i].name,
+                    );
+                    for (j, &r) in set.visible[start..end].iter().enumerate() {
+                        text(
+                            out,
+                            x,
+                            49. + j as f32 * 28.,
+                            width - 6.,
+                            13.,
+                            INK,
+                            set.data.rows[r].get(i).unwrap_or("NULL"),
+                        );
+                    }
+                }
+                text(
+                    out,
+                    0.,
+                    h - 3.,
+                    w,
+                    12.,
+                    MUTED,
+                    &format!(
+                        "{} of {} rows   ·   {} of {} columns",
+                        end - start,
+                        set.visible.len(),
+                        set.columns.len(),
+                        set.data.columns.len()
+                    ),
+                );
+            }
+            Content::Ranking(rank) => {
+                let max = rank.displayed().map(|(_, v, _)| v.abs()).fold(0., f64::max);
+                let signed = rank.displayed().any(|(_, v, _)| v < 0.);
+                for (i, (label, n, display)) in rank.displayed().enumerate() {
+                    let y = i as f32 * 32.;
+                    let span = if signed { w * 0.20 } else { w * 0.40 };
+                    let width = if max > 0. {
+                        span * (n.abs() / max) as f32
+                    } else {
+                        0.
+                    };
+                    let x =
+                        w * 0.28 + if signed { span } else { 0. } - if n < 0. { width } else { 0. };
+                    text(out, 0., y + 15., w * 0.27, 13., INK, label);
+                    text(out, w * 0.7, y + 15., w * 0.3, 13., INK, display);
+                    write!(
+                        out,
+                        "<rect x='{x}' y='{y}' width='{width}' height='18' rx='3' fill='{accent}'/>"
+                    )
+                    .unwrap();
+                }
+            }
+            Content::Heatmap(m) => {
+                let width = w / (m.x.len() + 1) as f32;
+                for (i, key) in m.x.iter().enumerate() {
+                    text(
+                        out,
+                        (i + 1) as f32 * width,
+                        15.,
+                        width,
+                        12.,
+                        INK,
+                        &key.label,
+                    );
+                }
+                for (j, key) in m.groups.iter().enumerate() {
+                    let y = 25. + j as f32 * 31.;
+                    text(out, 0., y + 18., width, 12., INK, &key.label);
+                    for i in 0..m.x.len() {
+                        let x = (i + 1) as f32 * width;
+                        if let Some((v, label)) = &m.cells[j * m.x.len() + i] {
+                            let fill = if *v < 0. {
+                                ink(visual::Tone::Danger)
+                            } else {
+                                accent
+                            };
+                            write!(out,"<rect x='{x}' y='{y}' width='{}' height='28' rx='3' fill='{fill}' opacity='{}'/>",width-2.,0.08+0.4*m.strength(*v)).unwrap();
+                            text(out, x + 3., y + 18., width - 5., 12., INK, label);
+                        }
+                    }
+                }
+            }
+            Content::Plot(p, _) => {
+                let mut points = Data {
+                    marks: p
+                        .points
+                        .iter()
+                        .enumerate()
+                        .map(|(i, (_, v))| Mark {
+                            x: i as f64,
+                            y: *v,
+                            group: 0,
+                        })
+                        .collect(),
+                    bands: p.points.iter().map(|(label, _)| label.clone()).collect(),
+                    groups: vec![card.title.clone()],
+                    cadence: None,
+                };
+                if card.kind == Kind::Line {
+                    points.use_time_axis();
+                }
+                self.chart(card, &points);
+            }
+            Content::Lines(series) => self.chart(card, &series.points),
+            Content::Scatter(points) => self.chart(card, points),
+            Content::Map(map) => self.map(&map.layer(&set.data, &set.visible))?,
+            Content::Drawing(..) => self.drawing(card),
+        }
+        Ok(())
+    }
+
+    fn chart(&mut self, card: &Card, data: &Data) {
+        let out = &mut *self.out;
+        if data.marks.is_empty() {
+            text(out, 0., 20., self.w, 14., MUTED, "No values");
+            return;
+        }
+        let left = 68.;
+        let width = (self.w - left - 20.).max(1.);
+        let height = self.h - 56.;
+        let x = Domain::of(data.marks.iter().map(|m| m.x));
+        let bars = (card.kind == Kind::Bar).then(|| Bars::new(data, card.stacked));
+        let mut y = bars
+            .as_ref()
+            .map_or_else(|| Domain::of(data.marks.iter().map(|m| m.y)), |b| b.y);
+        if card.kind == Kind::Area {
+            y.0 = y.0.min(0.);
+            y.1 = y.1.max(0.);
+        }
+        let point = |m: &Mark| {
+            (
+                left + width * x.position(m.x),
+                height * (1. - y.position(m.y)),
+            )
+        };
+        let color = |i: usize| {
+            if card.group.is_some() {
+                COLORS[i]
+            } else {
+                self.color
+            }
+        };
+        let number = visual::Format::Compact;
+        let levels = if y.0 == y.1 {
+            vec![y.0]
+        } else {
+            vec![y.0, (y.0 + y.1) / 2., y.1]
+        };
+        for v in levels {
+            let pos = height * (1. - y.position(v));
+            text(out, 0., pos + 5., left - 4., 12., MUTED, &number.display(v));
+            write!(out, "<path d='M{left} {pos}h{width}' stroke='#dfe5ee'/>").unwrap();
+        }
+        for (i, m) in data.marks.iter().enumerate() {
+            let (px1, py1) = point(m);
+            let ink = color(m.group);
+            if let Some(bars) = &bars {
+                let frame = bars.frame(data, i, gpui::size(px(width), px(height)));
+                write!(
+                    out,
+                    "<rect x='{}' y='{}' width='{}' height='{}' fill='{ink}'/>",
+                    left + f32::from(frame.left()),
+                    f32::from(frame.top()),
+                    f32::from(frame.size.width),
+                    f32::from(frame.size.height)
+                )
+                .unwrap();
+                continue;
+            }
+            let prev = i
+                .checked_sub(1)
+                .map(|j| &data.marks[j])
+                .filter(|p| data.connects(p, m));
+            if let Some(p) = prev.filter(|_| card.kind != Kind::Scatter) {
+                let (x0, y0) = point(p);
+                if card.kind == Kind::Area {
+                    let base = height * (1. - y.position(0.));
+                    write!(out,"<path d='M{x0} {base}L{x0} {y0}L{px1} {py1}L{px1} {base}Z' fill='{ink}' opacity='.17'/>").unwrap();
+                }
+                write!(
+                    out,
+                    "<path d='M{x0} {y0}L{px1} {py1}' stroke='{ink}' stroke-width='2'/>"
+                )
+                .unwrap();
+            }
+            if card.kind == Kind::Scatter || data.marks.len() <= 256 || prev.is_none() {
+                write!(out, "<circle cx='{px1}' cy='{py1}' r='3' fill='{ink}'/>").unwrap();
+            }
+        }
+        let ticks = if matches!(data.cadence, Some(Cadence::Month)) {
+            x.month_ticks(width)
+        } else if x.0 == x.1 {
+            vec![x.0]
+        } else {
+            vec![x.0, x.1]
+        };
+        for v in ticks {
+            let label = if let Some(cadence) = data.cadence {
+                let d = time::Date::from_julian_day(v as i32).expect("validated date");
+                match cadence {
+                    Cadence::Day => d.to_string(),
+                    Cadence::Month => format!("{:04}-{:02}", d.year(), u8::from(d.month())),
+                }
+            } else if data.bands.is_empty() {
+                number.display(v)
+            } else {
+                data.bands[v as usize].clone()
+            };
+            let pos = if bars.is_some() {
+                (v as f32 + 0.5) / data.bands.len() as f32
+            } else {
+                x.position(v)
+            };
+            let n = label.chars().count().min(12) as f32 * 7.2;
+            text(
+                out,
+                (left + width * pos - n / 2.).min(self.w - n),
+                height + 21.,
+                n + 2.,
+                12.,
+                MUTED,
+                &label,
+            );
+        }
+        if card.group.is_some() {
+            let step = self.w / data.groups.iter().filter(|s| !s.is_empty()).count().max(1) as f32;
+            let mut offset = 0.;
+            for (i, name) in data
+                .groups
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| !s.is_empty())
+            {
+                text(out, offset, height + 48., step - 4., 13., color(i), name);
+                offset += step;
+            }
+        }
+    }
+
+    fn drawing(&mut self, card: &Card) {
+        let x = |v: f32| v * self.w / 100.;
+        let y = |v: f32| v * self.h / 100.;
+        for shape in card.shapes.iter().flat_map(|s| s.iter()) {
+            let c = shape.tone.map_or(self.color, ink);
+            let out = &mut *self.out;
+            match &shape.geometry {
+                Geometry::Rect { x: a, y: b, w, h } => write!(
+                    out,
+                    "<rect x='{}' y='{}' width='{}' height='{}' fill='{c}'/>",
+                    x(*a),
+                    y(*b),
+                    x(*w),
+                    y(*h)
+                )
+                .unwrap(),
+                Geometry::Circle { x: a, y: b, r } => write!(
+                    out,
+                    "<circle cx='{}' cy='{}' r='{}' fill='{c}'/>",
+                    x(*a),
+                    y(*b),
+                    x(*r).min(y(*r))
+                )
+                .unwrap(),
+                Geometry::Text { x: a, y: b, label } => {
+                    let n = (label.chars().count() as f32 * 7.8).min(self.w);
+                    text(
+                        out,
+                        x(*a).min(self.w - n),
+                        (y(*b) + 13.).min(self.h),
+                        n + 1.,
+                        13.,
+                        c,
+                        label,
+                    );
+                }
+                Geometry::Path { points } => {
+                    out.push_str("<polyline points='");
+                    for [a, b] in points {
+                        write!(out, "{},{} ", x(*a), y(*b)).unwrap();
+                    }
+                    write!(out, "' stroke='{c}' stroke-width='2' fill='none'/>").unwrap();
+                }
+                Geometry::Line { x: a, y: b, x2, y2 }
+                | Geometry::Axis {
+                    x: a, y: b, x2, y2, ..
+                } => {
+                    write!(
+                        out,
+                        "<path d='M{} {}L{} {}' stroke='{c}' stroke-width='2'/>",
+                        x(*a),
+                        y(*b),
+                        x(*x2),
+                        y(*y2)
+                    )
+                    .unwrap();
+                    if let Geometry::Axis { start, finish, .. } = shape.geometry {
+                        for i in 0..=4 {
+                            let t = i as f32 / 4.;
+                            let value = visual::Format::Compact
+                                .display(start + (finish - start) * f64::from(t));
+                            text(
+                                out,
+                                (x(a + (x2 - a) * t) + 4.).min(self.w - 35.),
+                                (y(b + (y2 - b) * t) + 15.).min(self.h),
+                                70.,
+                                12.,
+                                MUTED,
+                                &value,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn map(&mut self, layer: &crate::map::Layer) -> Result<(), String> {
+        use crate::map::{Shape, Vec2};
+        let Some(bounds) = layer.bounds else {
+            text(self.out, 0., 20., self.w, 14., MUTED, "No locations");
+            return Ok(());
+        };
+        let span = Vec2::new(bounds.max.x - bounds.min.x, bounds.max.y - bounds.min.y);
+        let scale = (f64::from(self.w - 10.) / span.x).min(f64::from(self.h - 10.) / span.y);
+        let scale = if scale.is_finite() { scale } else { 1. };
+        let xy = |p: Vec2| {
+            (
+                (p.x - bounds.min.x - span.x / 2.) * scale + f64::from(self.w) / 2.,
+                (p.y - bounds.min.y - span.y / 2.) * scale + f64::from(self.h) / 2.,
+            )
+        };
+        let ink = self.color;
+        let mut vertices = 0;
+        for shape in layer.features.iter().flat_map(|f| &f.shapes) {
+            vertices += shape.coords().count();
+            if vertices > 50000 {
+                return Err(
+                    "This map is too detailed for PNG. Filter to fewer locations first.".into(),
+                );
+            }
+            let path = |out: &mut String, line: &[Vec2]| {
+                for (i, p) in line.iter().enumerate() {
+                    let (x, y) = xy(*p);
+                    write!(out, "{}{x:.2} {y:.2}", if i == 0 { 'M' } else { 'L' }).unwrap();
+                }
+            };
+            match shape {
+                Shape::Point(p) => {
+                    let (x, y) = xy(*p);
+                    write!(self.out, "<circle cx='{x}' cy='{y}' r='3' fill='{ink}'/>").unwrap();
+                }
+                Shape::Line(line) => {
+                    self.out.push_str("<path d='");
+                    path(self.out, line);
+                    write!(self.out, "' stroke='{ink}' fill='none'/>").unwrap();
+                }
+                Shape::Polygon(rings) => {
+                    self.out.push_str("<path d='");
+                    for ring in rings {
+                        path(self.out, ring);
+                    }
+                    write!(
+                        self.out,
+                        "' stroke='{ink}' fill='{ink}' fill-opacity='.2' fill-rule='evenodd'/>"
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn print_uses_the_measured_values_escapes_labels_and_marks_partial_data() {
+        let mut input = db::result(
+            &["ordered_at", "region", "amount"],
+            &[
+                &[Some("2025-01-15"), Some("East & West"), Some("100")],
+                &[Some("2025-03-12"), Some("<Coast>"), Some("250")],
+            ],
+        );
+        input.capped_from = Some(3);
+        let source = include_str!("../../../docs/examples/monthly-revenue.luau");
+        let mut c = Canvas::prepare(Board {
+            name: "Local".into(),
+            source: source.into(),
+            data: Arc::new(input),
+            refresh: None,
+            extra: vec![],
+        })
+        .unwrap();
+        let result = visual::evaluate(source, &c.inputs()).unwrap();
+        c.spec = result.spec;
+        c.project_evaluated(result.computed, result.errors);
+        let svg = Report::from(&c).svg().unwrap();
+        assert!(svg.contains("East &amp; West"));
+        assert!(svg.contains("&lt;Coast&gt;"));
+        assert!(svg.contains("$350.00") && svg.contains("2025-02"));
+        assert_eq!(svg.matches("Partial data").count(), 5);
+        assert!(!svg.contains("local monthly") && !svg.contains("2025-01-15"));
+        resvg::usvg::Tree::from_str(&svg, &Default::default()).unwrap();
+    }
+}
