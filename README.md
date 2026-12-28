@@ -70,6 +70,8 @@ SQL Server, Oracle, MongoDB, Redis (including Valkey, KeyDB and Dragonfly),
 ClickHouse, Snowflake and Databricks. It also opens CSV, Excel, JSON and
 Parquet files.
 
+[Connect to remote SQLite and Turso](docs/remote-sqlite.md) over SSH.
+
 Any other database with an ODBC driver is reachable through ODBC, with that
 driver installed: IBM Db2, SAP HANA, SAP ASE
 (Sybase), Informix, Teradata, Vertica, Exasol, Firebird, Amazon Redshift,

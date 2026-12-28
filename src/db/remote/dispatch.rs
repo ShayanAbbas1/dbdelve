@@ -2,13 +2,32 @@
 mod turso_worker {
     use super::*;
     pub(super) const ID: &str = "turso";
-    pub(super) type Driver = crate::db::turso::Connection;
+    // The same helper can serve either embedded engine over SSH. Keep
+    // the original Turso open tuple for already-installed desktop builds.
+    #[derive(Clone)]
+    pub(super) enum Driver {
+        Turso(turso::Connection),
+        Sqlite(sqlite::Connection),
+    }
     pub(super) fn open(data: &[u8]) -> Result<Driver, DbError> {
         let (path, timeout, ro): (String, u32, bool) = args(data)?;
-        if ro {
-            Driver::open_query_only(&path, timeout)
-        } else {
-            Driver::open(&path, timeout)
+        open_path("turso", &path, timeout, ro)
+    }
+
+    pub(super) fn open_file(data: &[u8]) -> Result<Driver, DbError> {
+        let (engine, path, timeout, ro): (String, String, u32, bool) = args(data)?;
+        open_path(&engine, &path, timeout, ro)
+    }
+
+    fn open_path(engine: &str, path: &str, timeout: u32, ro: bool) -> Result<Driver, DbError> {
+        match (engine, ro) {
+            ("turso", true) => turso::Connection::open_query_only(path, timeout).map(Driver::Turso),
+            ("turso", false) => turso::Connection::open(path, timeout).map(Driver::Turso),
+            ("sqlite", true) => {
+                sqlite::Connection::open_read_only(path, timeout).map(Driver::Sqlite)
+            }
+            ("sqlite", false) => sqlite::Connection::open(path, timeout).map(Driver::Sqlite),
+            _ => Err(protocol()),
         }
     }
     pub(super) fn dispatch(
@@ -18,40 +37,72 @@ mod turso_worker {
         data: &[u8],
         fetch: Fetch,
     ) -> Result<Vec<u8>, DbError> {
+        macro_rules! call {
+            ($name:ident($($arg:expr),*)) => {
+                match driver {
+                    Driver::Turso(c) => c.$name($($arg),*),
+                    Driver::Sqlite(c) => c.$name($($arg),*),
+                }
+            };
+        }
         match method {
-            "alongside" => encode(&ctx.branch(driver.alongside()?)),
+            "require_typed_verified_edits" => encode(&()),
+            "alongside" => encode(&ctx.branch(match driver {
+                Driver::Turso(c) => Driver::Turso(c.alongside()?),
+                Driver::Sqlite(c) => Driver::Sqlite(c.alongside()?),
+            })),
             "with_startup" => {
                 let (statements,): (Vec<String>,) = args(data)?;
-                encode(&ctx.branch(driver.with_startup(statements)?))
+                encode(&ctx.branch(match driver {
+                    Driver::Turso(c) => Driver::Turso(c.with_startup(statements)?),
+                    Driver::Sqlite(c) => Driver::Sqlite(c.with_startup(statements)?),
+                }))
+            }
+            "apply_verified" => {
+                let (steps,): (Vec<VerifiedStep>,) = args(data)?;
+                let result = match &driver {
+                    Driver::Turso(c) => {
+                        let outcome = c.apply_verified(&steps, &|| !ctx.token.is_asked());
+                        if c.is_lost() {
+                            write(ctx.id, RETIRED, &[]);
+                        }
+                        outcome
+                    }
+                    Driver::Sqlite(c) => c.apply_verified(&steps, &|| !ctx.token.is_asked()),
+                };
+                encode(&result)
             }
             "query" => {
                 let (sql,): (String,) = args(data)?;
-                ctx.result(driver.query(&sql, fetch)?)
+                ctx.result(call!(query(&sql, fetch))?)
             }
-            "catalog" => encode(&driver.catalog()?),
-            "routines" => encode(&driver.routines()?),
+            "catalog" => encode(&call!(catalog())?),
+            "routines" => encode(&call!(routines())?),
             "references" => {
                 let (schema, relation): (String, String) = args(data)?;
-                encode(&driver.references(&schema, &relation)?)
+                encode(&call!(references(&schema, &relation))?)
             }
             "structure" => {
                 let (schema, relation): (String, String) = args(data)?;
-                encode(&driver.structure(&schema, &relation)?)
+                encode(&call!(structure(&schema, &relation))?)
             }
             "ddl" => {
                 let (schema, relation): (String, String) = args(data)?;
-                encode(&driver.ddl(&schema, &relation)?)
+                encode(&call!(ddl(&schema, &relation))?)
             }
             "schema_graph" => {
                 let (schemas,): (Vec<String>,) = args(data)?;
-                encode(&driver.schema_graph(&schemas)?)
+                encode(&call!(schema_graph(&schemas))?)
             }
             _ => Err(protocol()),
         }
     }
     pub(super) fn interrupt(driver: &Driver, token: &CancelToken) -> Result<(), DbError> {
         token.ask();
-        driver.cancel()
+        match driver {
+            Driver::Turso(c) => c.cancel(),
+            Driver::Sqlite(c) => c.cancel(),
+        }
     }
 }
 #[cfg(feature = "native-turso")]

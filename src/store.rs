@@ -316,6 +316,8 @@ pub struct StoredProfile {
 #[serde(untagged, deny_unknown_fields)]
 pub enum StoredEngine {
     Plain(String),
+    // A string tag would let older builds open a server path on this machine.
+    SshFile { ssh_file: String },
     Ssm { ssm: GuardedEngine },
     Proxy { proxy: GuardedEngine },
     Kubernetes { kubernetes: GuardedEngine },
@@ -333,7 +335,7 @@ impl std::ops::Deref for StoredEngine {
 
     fn deref(&self) -> &str {
         match self {
-            Self::Plain(engine) => engine,
+            Self::Plain(engine) | Self::SshFile { ssh_file: engine } => engine,
             Self::Ssm { ssm: guarded }
             | Self::Proxy { proxy: guarded }
             | Self::Kubernetes {
@@ -389,6 +391,9 @@ impl StoredEngine {
 
 impl StoredProfile {
     fn persisted_engine(&self) -> Option<StoredEngine> {
+        if matches!(self.engine, Some(StoredEngine::SshFile { .. })) {
+            return self.engine.clone();
+        }
         StoredEngine::guarded(
             self.engine.as_deref(),
             self.ssm.is_some(),
