@@ -2,6 +2,8 @@
 //! the visible part of the already bounded board snapshots. No connection,
 //! editor, application state or library is reachable from its environment.
 
+mod helpers;
+
 use super::{MAX_CARDS, MAX_DATASETS, MAX_SOURCE, MAX_TITLE};
 use crate::{db, workspace::board_data};
 use mlua::{
@@ -157,18 +159,9 @@ local function transform(input, op, window)
     end
     return series({input.columns[1], input.columns[2]}, out)
 end
-local function top_n(input, n)
-    if not n or n < 1 or n % 1 ~= 0 then return {} end
-    local sorted, work, labels = {}, {}, {}
-    for i = 1, #input.rows do
-        local label = input.rows[i][1]
-        -- nil and NaN are invalid table keys and can't match the tail name.
-        if label ~= nil and label == label then labels[label] = true end
-        local value = num(input.rows[i][2])
-        if value then sorted[#sorted + 1] = {label, value} end
-    end
+local function ordered(sorted, key, descending)
     -- Stable merge sort. No library or user-supplied comparison function.
-    local width, size = 1, #sorted
+    local width, size, work = 1, #sorted, {}
     while width < size do
         for start = 1, size, 2 * width do
             local middle = start + width
@@ -176,7 +169,12 @@ local function top_n(input, n)
             if stop > size + 1 then stop = size + 1 end
             local a, b = start, middle
             for target = start, stop - 1 do
-                if b >= stop or (a < middle and sorted[a][2] >= sorted[b][2]) then
+                local left = b >= stop
+                if not left and a < middle then
+                    local x, y = key(sorted[a]), key(sorted[b])
+                    left = (descending and x >= y) or (not descending and x <= y)
+                end
+                if left then
                     work[target] = sorted[a]
                     a += 1
                 else
@@ -188,6 +186,32 @@ local function top_n(input, n)
         sorted, work = work, sorted
         width *= 2
     end
+    return sorted
+end
+local function sort(input, column, descending)
+    local size = #input
+    local copy, keys = {}, {}
+    for i = 1, size do
+        local item = input[i]
+        copy[i] = item
+        local value = item
+        if column ~= nil then value = item[column] end
+        keys[item] = sort_key(value)
+    end
+    return ordered(copy, function(v) return keys[v] end, descending)
+end
+local function top_n(input, n)
+    if not n or n < 1 or n % 1 ~= 0 then return {} end
+    local sorted, labels = {}, {}
+    for i = 1, #input.rows do
+        local label = input.rows[i][1]
+        -- nil and NaN are invalid table keys and can't match the tail name.
+        if label ~= nil and label == label then labels[label] = true end
+        local value = num(input.rows[i][2])
+        if value then sorted[#sorted + 1] = {label, value} end
+    end
+    local size = #sorted
+    sorted = ordered(sorted, function(v) return v[2] end, true)
     if n < size then
         local rest, correction = 0, 0
         for i = n + 1, size do
@@ -205,6 +229,11 @@ local function top_n(input, n)
     return series({input.columns[1], input.columns[2]}, sorted)
 end
 return {
+    sort = sort, substring = substring, parse_date = parse_date, date_bucket = date_bucket,
+    format_number = function(v, style) return display(num(v), style) end,
+    floor = floor, ceil = ceil, round = round, abs = abs, sqrt = sqrt, log = log,
+    min = function(a, b) return a < b and a or b end,
+    max = function(a, b) return a > b and a or b end,
     dashboard = function(options) return options end,
     kpi = card("kpi"), bar = card("bar"), line = card("line"),
     scatter = card("scatter"), map = card("map"),
@@ -331,6 +360,7 @@ fn environment<'a>(
             Ok(parsed)
         })?,
     )?;
+    helpers::install(lua, &globals)?;
     globals.set_readonly(true);
     let env = lua
         .load(HELPERS)
@@ -761,6 +791,42 @@ mod tests {
 
     fn values(result: &db::QueryResult, column: usize) -> Vec<Option<&str>> {
         result.rows.iter().map(|r| r.get(column)).collect()
+    }
+
+    #[test]
+    fn bounded_helpers_work_on_raw_dates_labels_and_numbers() {
+        let source = r#"
+            local date = parse_date("2024-02-29")
+            if date.year ~= 2024 or date.month ~= 2 or date.day ~= 29
+                or parse_date("2023-02-29") or parse_date("2024-02-29junk")
+                or date_bucket("2025-01-01","week") ~= "2024-12-30"
+                or date_bucket("2025-05-11","day") ~= "2025-05-11"
+                or date_bucket("2025-05-11","month") ~= "2025-05-01"
+                or date_bucket("2025-05-11","quarter") ~= "2025-04-01"
+                or date_bucket("2025-05-11","year") ~= "2025-01-01"
+                or substring("A東京B",2,3) ~= "東京"
+                or format_number(10/3) ~= "3.33" or format_number(1290,"usd") ~= "$1,290.00"
+                or format_number(0.25,"percent") ~= "25%"
+                or abs(-4) ~= 4 or round(-1.5) ~= -2 or floor(-0.1) ~= -1
+                or ceil(0.1) ~= 1 or min(4,3) ~= 3 or max(4,3) ~= 4
+                or sqrt(9) ~= 3 or sqrt(-1) or log(1) ~= 0 or log(0) then return nil end
+            local data = {{2,"A"}, {1,"B"}, {2,"C"}}
+            local sorted = sort(data,1,true)
+            if sorted[2][2] ~= "C" or sorted[3][2] ~= "B" or data[2][2] ~= "B"
+                or sort({2,4,1})[1] ~= 1 then return nil end
+            return dashboard { title="Orders", cards={kpi {title="Orders",aggregate="count"}} }
+        "#;
+        assert!(run(source, &[sales()]).is_ok());
+        for bad in [
+            "substring(s,1)",
+            "sort({s,s})",
+            "sort({1,'one'})",
+            "sort({1},function() end)",
+            "date_bucket('2020-01-01','decade')",
+        ] {
+            let source = format!("local s='x' for i=1,14 do s=s..s end local x={bad}\n{source}");
+            assert!(run(&source, &[sales()]).is_err(), "{bad}");
+        }
     }
 
     #[test]

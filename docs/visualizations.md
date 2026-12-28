@@ -201,11 +201,11 @@ different shape after a selection or draw a chart of its own.
 ### Monthly revenue by region
 
 Use the [monthly revenue dashboard](examples/monthly-revenue.luau) with
-one row per order. This SQLite query projects the month alongside the raw
-date, region and USD amount. It leaves aggregation to the dashboard.
+one row per order. The script groups ISO order dates into calendar months
+and calculates each region’s revenue in USD.
 
 ```sql
-SELECT ordered_at, date(ordered_at, 'start of month') AS month, region, amount
+SELECT ordered_at, region, amount
 FROM orders
 ORDER BY ordered_at, region
 ```
@@ -286,6 +286,24 @@ use the same compensated addition as dashboard totals.
 | `moving_average(s, n)` | Null for the first n − 1 positions. Then average the last n rows, skipping missing numbers within each full window. |
 | `period_change(s)` | Fractional change, `(current - previous) / abs(previous)`. A rise from −10 to −5 gives +0.5. Missing or zero baselines give a null. |
 | `top_n(s, n)` | Largest n values in descending order, then an Other row summing the remainder. If an input already uses that name, the remainder uses the first available label starting at Other (2). |
+
+### Work with dates, numbers and labels
+
+- `parse_date(text)` returns a table with numeric `year`, `month` and `day`.
+  Use ISO `YYYY-MM-DD` or `YYYY-MM` (first day). Invalid dates return `nil`.
+  `date_bucket(text, unit)` returns the first date of the `day`, `week`
+  (Monday), `month`, `quarter` or `year` as `YYYY-MM-DD`.
+- Use `floor(x)`, `ceil(x)`, `round(x)` (ties away from zero), `abs(x)`,
+  `min(a,b)`, `max(a,b)`, `sqrt(x)` and `log(x)` (natural logarithm).
+  Convert cell text with `num` first. Invalid roots and logs give `nil`.
+- `format_number(10/3)` returns `3.33`. The optional second argument takes
+  the same formats as KPI cards. `substring(text, first, last)` uses
+  one-based Unicode character positions, inclusive, in text up to 4 KiB.
+  Omit the last position to keep the rest.
+- `sort(list)` returns a stable ascending copy of numbers or text (up to
+  256 bytes per key). Use `sort(list, column, true)` for descending order
+  by row field or one-based column. Text sorts lexically. Use a single key
+  type with no missing values.
 
 ### Draw a card
 

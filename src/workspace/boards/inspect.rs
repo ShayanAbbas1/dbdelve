@@ -246,32 +246,12 @@ mod tests {
     fn monthly_revenue_example_uses_the_selected_orders_and_leaves_a_gap() {
         let source = include_str!("../../../docs/examples/monthly-revenue.luau");
         let data = db::result(
-            &["ordered_at", "month", "region", "amount"],
+            &["ordered_at", "region", "amount"],
             &[
-                &[
-                    Some("2025-01-04"),
-                    Some("2025-01-01"),
-                    Some("Europe"),
-                    Some("$1,234.56"),
-                ],
-                &[
-                    Some("2025-01-20"),
-                    Some("2025-01-01"),
-                    Some("Europe"),
-                    Some("5.44"),
-                ],
-                &[
-                    Some("2025-02-05"),
-                    Some("2025-02-01"),
-                    Some("Asia"),
-                    Some("500"),
-                ],
-                &[
-                    Some("2025-03-06"),
-                    Some("2025-03-01"),
-                    Some("Europe"),
-                    Some("800"),
-                ],
+                &[Some("2025-01-04"), Some("Europe"), Some("$1,234.56")],
+                &[Some("2025-01-20"), Some("Europe"), Some("5.44")],
+                &[Some("2025-02-05"), Some("Asia"), Some("500")],
+                &[Some("2025-03-06"), Some("Europe"), Some("800")],
             ],
         );
         let mut canvas = Canvas::prepare(board(data, source)).unwrap();
@@ -290,7 +270,7 @@ mod tests {
         filtered.program.active = true;
         filtered.select(Some(Selection {
             dataset: 0,
-            column: 2,
+            column: 1,
             row: 0,
         }));
         run(&mut filtered);
