@@ -59334,15 +59334,20 @@ fn dashboard_drawing_and_drill_down_work_from_the_keyboard(cx: &mut TestAppConte
 #[gpui::test]
 fn dashboard_exports_and_filters_series_after_empty_groups(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
-        let (workspace, cx) = launch_on_sqlite(cx);
-        resize_to(&workspace, cx, 1480., false);
-        run_in_front(&workspace, cx, "WITH sales(month,channel,revenue) AS (VALUES
+        let (workspace, cx) = launch_on_sqlite_holding(cx, "
+            CREATE TABLE sales (month TEXT, channel TEXT, revenue INTEGER);
+            INSERT INTO sales VALUES
             ('Jan','Missing 1',NULL),('Jan','Missing 2',NULL),('Jan','Missing 3',NULL),
             ('Jan','Missing 4',NULL),('Jan','Missing 5',NULL),('Jan','Missing 6',NULL),
             ('Jan','Direct',12400),('Jan','Retail',8100),('Feb','Direct',14600),('Feb','Retail',9900),
             ('Mar','Direct',13800),('Mar','Retail',10800),('Apr','Direct',19200),('Apr','Retail',11500),
-            ('May','Direct',20400),('May','Retail',15100),('Jun','Direct',23100),('Jun','Retail',14200))
-            SELECT * FROM sales");
+            ('May','Direct',20400),('May','Retail',15100),('Jun','Direct',23100),('Jun','Retail',14200);");
+        resize_to(&workspace, cx, 1480., false);
+        run_in_front(
+            &workspace,
+            cx,
+            "SELECT month, channel, revenue FROM sales ORDER BY rowid",
+        );
         let history = history_sql(&workspace, cx);
         let source = r#"{"title":"Channel revenue · First half","cards":[
             {"kind":"bar","title":"Monthly revenue","x":0,"group":1,"y":2,"aggregate":"sum"},
