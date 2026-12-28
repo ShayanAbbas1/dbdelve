@@ -2240,23 +2240,7 @@ fn dollar_end(sql: &str, open: usize, tag: &str) -> Option<usize> {
 /// Past the end of the block comment opened at `open`, or `None` when nothing
 /// ends it.
 fn comment_end(sql: &str, open: usize, engine: Engine) -> Option<usize> {
-    let nests = engine.spec().sql.nested_comments;
-    let bytes = sql.as_bytes();
-    let (mut index, mut depth) = (open + 2, 1);
-    while depth > 0 {
-        index += match bytes.get(index..index + 2)? {
-            b"*/" => {
-                depth -= 1;
-                2
-            }
-            b"/*" if nests => {
-                depth += 1;
-                2
-            }
-            _ => 1,
-        };
-    }
-    Some(index)
+    sql::block_comment_end(sql, open, engine.spec().sql.nested_comments)
 }
 
 /// Whether a backslash escapes in the literal opened at `open`.
@@ -4688,6 +4672,19 @@ mod tests {
         let sql = format!("INSERT INTO accounts(note) VALUES {rows}($$b$$)");
         let clean = code_with_routines(&sql, Engine::Postgres, true);
         assert_eq!(clean.matches("('')").count(), 4_001);
+    }
+
+    #[test]
+    fn batch_separators_in_nested_comments_do_not_hide_sources() {
+        for sql in [
+            "SELECT a.| /* a /* b */\nGO\n*/ FROM accounts a",
+            "SELECT a.| /* a /* b */\nGO 2\n; ' */ FROM [accounts] a",
+            "SELECT /* α /* β */\nGO\n; */ a.| FROM accounts a\nGO\nSELECT * FROM orders a",
+        ] {
+            let fields = labels_on(Engine::SqlServer, sql);
+            assert!(fields.iter().any(|s| s == "email"), "{sql}");
+            assert!(!fields.iter().any(|s| s == "total"), "{sql}");
+        }
     }
 
     #[test]
