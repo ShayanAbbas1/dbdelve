@@ -32038,6 +32038,36 @@ fn switching_the_view_mode_moves_no_tab_and_no_connection(cx: &mut TestAppContex
     });
 }
 
+/// The check has no selector to look for, but it takes room: the menu is wider
+/// with its longest row checked than with a short one.
+#[gpui::test]
+fn a_projects_menu_checks_the_sidebar_it_has(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = zoo_and_a(cx, "");
+        run_command(
+            &workspace,
+            cx,
+            Command::SetProjectListing(0, Some(ListingScope::All)),
+        );
+        let mut width_with = |view| {
+            run_command(&workspace, cx, Command::SetProjectViewMode(0, Some(view)));
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.open_palette(PaletteMode::Search(Scope::Connections), window, cx)
+            });
+            settle(cx);
+            click_selector(cx, "palette-actions-Zoo");
+            let width = cx.debug_bounds("palette-row-menu").unwrap().size.width;
+            press(cx, "escape");
+            press(cx, "escape");
+            width
+        };
+        // "the connection in front", the longest row, then "every connection".
+        let longest = width_with(ViewMode::Simple);
+        assert!(longest > width_with(ViewMode::Complex));
+        quit(workspace, cx);
+    });
+}
+
 #[gpui::test]
 fn the_every_connection_switch_flips_the_sidebar_and_persists(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
