@@ -5302,6 +5302,21 @@ fn enum_completion_leaves_existing_values_and_dollar_quoted_text_alone(cx: &mut 
         cx.simulate_input("here$$ IS NOT NULL AND status = ");
         settle(cx);
         assert_eq!(open_menu(&editor, cx)[..2], ["'draft'", "'it''s live'"]);
+
+        // A later join still leaves room for the earlier one's condition.
+        cx.simulate_keystrokes("escape secondary-a");
+        cx.simulate_input(" ANTI JOIN other b ON true");
+        settle(cx);
+        cx.simulate_keystrokes("escape secondary-a left");
+        cx.simulate_input("SELECT * FROM tickets t JOIN other o ON t.status = ");
+        settle(cx);
+        assert_eq!(open_menu(&editor, cx)[..2], ["'draft'", "'it''s live'"]);
+        cx.simulate_keystrokes("tab");
+        settle(cx);
+        assert_eq!(
+            buffer(&workspace, cx),
+            "SELECT * FROM tickets t JOIN other o ON t.status = 'draft' ANTI JOIN other b ON true"
+        );
         quit(workspace, cx);
     });
 }

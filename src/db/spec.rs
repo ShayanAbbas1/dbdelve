@@ -695,6 +695,12 @@ impl SqlSpec {
         }
     }
 
+    /// Whether this word can introduce a query's output format or settings.
+    pub fn query_option(&self, word: &str) -> bool {
+        matches!(self.parser_dialect, ParserDialect::ClickHouse)
+            && (word.eq_ignore_ascii_case("format") || word.eq_ignore_ascii_case("settings"))
+    }
+
     /// The word that opens a transaction around a generated multi-statement
     /// batch, or `None` where one submission is already atomic.
     pub fn transaction_opening(&self) -> Option<&'static str> {

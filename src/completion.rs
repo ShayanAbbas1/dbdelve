@@ -2120,6 +2120,8 @@ fn enclosing(sql: &str, at: usize, engine: Engine) -> Option<Enclosing> {
     let bytes = sql.as_bytes();
     let at = at.min(bytes.len());
     let mut index = 0;
+    // A routine's DO or AS can be separated from its body by comments.
+    let mut last_code = 0;
 
     while index < at {
         match bytes[index] {
@@ -2128,7 +2130,7 @@ fn enclosing(sql: &str, at: usize, engine: Engine) -> Option<Enclosing> {
                     index = end;
                 } else if ["do", "as"]
                     .iter()
-                    .any(|word| without_word(&sql[..index], word).is_some())
+                    .any(|word| without_word(&sql[..last_code], word).is_some())
                 {
                     // Keep name completion inside a routine. `code` still
                     // shields the body from the outer statement's enum lookup.
@@ -2167,12 +2169,19 @@ fn enclosing(sql: &str, at: usize, engine: Engine) -> Option<Enclosing> {
                     return Some(Enclosing::Silent);
                 }
                 index = end + 1;
+                continue;
             }
             b'/' if bytes.get(index + 1) == Some(&b'*') => match comment_end(sql, index, engine) {
-                Some(end) if end <= at => index = end,
+                Some(end) if end <= at => {
+                    index = end;
+                    continue;
+                }
                 _ => return Some(Enclosing::Silent),
             },
             _ => index += 1,
+        }
+        if !bytes[index - 1].is_ascii_whitespace() {
+            last_code = index;
         }
     }
 
@@ -2342,6 +2351,39 @@ fn literal_extent(sql: &str, open: usize, offset: usize, escapes: bool) -> (usiz
     }
 }
 
+/// The first word past whitespace and comments, and what follows it. At
+/// punctuation the word is empty and the punctuation stays in the tail.
+fn next_word(mut rest: &str, engine: Engine) -> Option<(&str, &str)> {
+    loop {
+        rest = rest.trim_start();
+        if rest.starts_with("/*") {
+            rest = &rest[comment_end(rest, 0, engine)?..];
+        } else if let Some(&first) = rest.as_bytes().first()
+            && opens_line_comment(first, rest.as_bytes().get(1), engine)
+        {
+            rest = rest.split_once('\n').map_or("", |(_, tail)| tail);
+        } else {
+            let end = rest
+                .bytes()
+                .position(|b| b.is_ascii() && !is_ident_byte(b))
+                .unwrap_or(rest.len());
+            return Some(rest.split_at(end));
+        }
+    }
+}
+
+/// Read past a format or setting name, which may itself be a keyword
+/// (FORMAT Null, FORMAT Values) or a quoted identifier.
+fn after_option_name(rest: &str, engine: Engine) -> Option<(&str, &str)> {
+    let (name, mut tail) = next_word(rest, engine)?;
+    if name.is_empty() && tail.starts_with(['`', '"']) {
+        tail = &tail[name_end(tail, 0, engine)?..];
+    } else if !name.starts_with(|c: char| c.is_alphabetic() || c == '_') {
+        return None;
+    }
+    next_word(tail, engine)
+}
+
 /// An unquoted edit ends at the caret. Only insert before a boundary or a
 /// clause that can follow the value, or `SET status =  DEFAULT` would get two
 /// right-hand sides. A comment can hide the existing value from a space check.
@@ -2350,63 +2392,62 @@ fn room_for_value(mut rest: &str, engine: Engine) -> bool {
         return false;
     }
     let mut joining = false;
-    loop {
-        rest = rest.trim_start();
-        let Some(&first) = rest.as_bytes().first() else {
-            return !joining;
-        };
-        if rest.starts_with("/*") {
-            let Some(end) = comment_end(rest, 0, engine) else {
-                return false;
-            };
-            rest = &rest[end..];
-        } else if opens_line_comment(first, rest.as_bytes().get(1), engine) {
-            let Some(end) = rest.find('\n') else {
-                return !joining;
-            };
-            rest = &rest[end..];
-        } else {
-            let end = rest
-                .bytes()
-                .position(|b| b.is_ascii() && !is_ident_byte(b))
-                .unwrap_or(rest.len());
-            let word = &rest[..end];
-            // LEFT and RIGHT can also be functions. Look for the JOIN.
-            if is_join_modifier(word) {
-                joining = true;
-                rest = &rest[end..];
-                continue;
-            }
-            const FOLLOWING: &[&str] = &[
-                "and",
-                "or",
-                "then",
-                "else",
-                "end",
-                "when",
-                "as",
-                "from",
-                "where",
-                "returning",
-                "group",
-                "having",
-                "order",
-                "limit",
-                "offset",
-                "fetch",
-                "for",
-                "union",
-                "intersect",
-                "except",
-                "window",
-                "qualify",
-            ];
-            return word.eq_ignore_ascii_case("join")
-                || !joining
-                    && (rest.starts_with([')', ',', ';'])
-                        || FOLLOWING.iter().any(|next| word.eq_ignore_ascii_case(next)));
+    while let Some((word, tail)) = next_word(rest, engine) {
+        // LEFT and RIGHT can also be functions. Look for the JOIN.
+        if is_join_modifier(word) {
+            joining = true;
+            rest = tail;
+            continue;
         }
+        if joining {
+            return word.eq_ignore_ascii_case("join");
+        }
+        if word.is_empty() {
+            return tail.is_empty() || tail.starts_with([')', ',', ';']);
+        }
+        // Both can be columns (`status = format AND settings = 1`),
+        // and format(...) is a call. Require the shape of a clause.
+        if engine.spec().sql.query_option(word) {
+            let setting = |text: &str| {
+                after_option_name(text, engine)
+                    .is_some_and(|(word, tail)| word.is_empty() && tail.starts_with('='))
+            };
+            if word.eq_ignore_ascii_case("settings") {
+                return setting(tail);
+            }
+            return after_option_name(tail, engine).is_some_and(|(next, rest)| {
+                next.is_empty() && (rest.is_empty() || rest.starts_with([')', ';']))
+                    || next.eq_ignore_ascii_case("settings") && setting(rest)
+            });
+        }
+        const FOLLOWING: &[&str] = &[
+            "join",
+            "and",
+            "or",
+            "then",
+            "else",
+            "end",
+            "when",
+            "as",
+            "from",
+            "where",
+            "returning",
+            "group",
+            "having",
+            "order",
+            "limit",
+            "offset",
+            "fetch",
+            "for",
+            "union",
+            "intersect",
+            "except",
+            "window",
+            "qualify",
+        ];
+        return FOLLOWING.iter().any(|next| word.eq_ignore_ascii_case(next));
     }
+    false
 }
 
 /// A column whose value is being written.
@@ -2646,7 +2687,7 @@ impl Around<'_> {
 /// A word that may stand between a join's kind and its `JOIN`.
 fn is_join_modifier(token: &str) -> bool {
     [
-        "cross", "natural", "inner", "left", "right", "full", "outer",
+        "cross", "natural", "inner", "left", "right", "full", "outer", "semi", "anti",
     ]
     .iter()
     .any(|modifier| token.eq_ignore_ascii_case(modifier))
@@ -4268,8 +4309,13 @@ mod tests {
     #[test]
     fn a_dollar_quoted_routine_still_offers_names() {
         assert!(labels("SELECT $$SELECT * FROM acc|$$").is_empty());
+        assert!(labels("SELECT /* DO */ $$SELECT * FROM acc|$$").is_empty());
+        assert!(values("DO /* task */ $$ SELECT * FROM accounts WHERE status = | $$").is_empty());
         for sql in [
             "DO $$ BEGIN SELECT * FROM acc|; END $$",
+            "DO /* task */ $$ BEGIN SELECT * FROM acc|; END $$",
+            "DO -- task\n /* nested /* note */ */ $$ SELECT * FROM acc| $$",
+            "CREATE FUNCTION f() RETURNS int AS -- body\n $q$ SELECT id FROM acc| $q$ LANGUAGE sql",
             "CREATE FUNCTION f() RETURNS int AS $body$ SELECT id FROM acc| $body$ LANGUAGE sql",
         ] {
             assert!(labels(sql).iter().any(|label| label == "accounts"), "{sql}");
@@ -4314,6 +4360,59 @@ mod tests {
             accepted("UPDATE accounts SET status = | /* keep */ WHERE id = 1").as_deref(),
             Some("UPDATE accounts SET status = 'draft' /* keep */ WHERE id = 1"),
         );
+    }
+
+    #[test]
+    fn enum_values_are_offered_before_semi_and_anti_joins() {
+        for join in ["ANTI JOIN", "semi /* keep */ join"] {
+            let sql = format!(
+                "SELECT * FROM accounts a JOIN orders o ON a.status = | {join} audit.events e ON true"
+            );
+            assert_eq!(
+                values_on(Engine::DuckDb, &sql),
+                ["'draft'", "'in progress'"],
+                "{sql}"
+            );
+        }
+        for rhs in ["anti(note)", "semi", "ANTI /* keep */ (note)"] {
+            let sql = format!("SELECT * FROM accounts WHERE status = | {rhs}");
+            assert!(values_on(Engine::DuckDb, &sql).is_empty(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn enum_values_are_offered_before_query_options_but_not_calls_or_columns() {
+        for clause in [
+            "FORMAT JSON",
+            "FORMAT Null",
+            "FORMAT Values;",
+            "FORMAT Null SETTINGS max_threads = 1",
+            "FORMAT Values /* keep */ SETTINGS `max_threads` = 1",
+            "FORMAT `JSON`",
+            "settings /* keep */ max_threads = 1",
+        ] {
+            let sql = format!("SELECT * FROM accounts WHERE status = | {clause}");
+            assert_eq!(
+                values_on(Engine::ClickHouse, &sql),
+                ["'draft'", "'in progress'"],
+                "{sql}"
+            );
+            assert!(values(&sql).is_empty(), "{sql}");
+        }
+        for rhs in [
+            "format('draft')",
+            "FORMAT /* keep */ ('draft')",
+            "format",
+            "format FORMAT JSON",
+            "format AND settings = 'draft'",
+            "format SETTINGS max_threads = 1",
+            "settings SETTINGS max_threads = 1",
+            "settings AND id = 1",
+            "DEFAULT",
+        ] {
+            let sql = format!("SELECT * FROM accounts WHERE status = | {rhs}");
+            assert!(values_on(Engine::ClickHouse, &sql).is_empty(), "{sql}");
+        }
     }
 
     #[test]
