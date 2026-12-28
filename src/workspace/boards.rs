@@ -300,7 +300,7 @@ impl Measure {
 enum Content {
     Error(String),
     Prose,
-    Drawing,
+    Drawing(drawing::Measurements),
     Kpi(String, Option<f64>),
     Plot(Snapshot, Arc<Vec<Category>>),
     Scatter(chart::points::Data),
@@ -353,7 +353,7 @@ fn project(data: &db::QueryResult, card: &Card, rows: &[usize]) -> View {
         Kind::Draw => {
             return View {
                 skipped: 0,
-                content: Content::Drawing,
+                content: Content::Drawing(Default::default()),
                 caption: String::new(),
             };
         }
@@ -1656,10 +1656,15 @@ impl Canvas {
             );
         }
         match &view.content {
-            Content::Drawing => {
-                item = item
-                    .child(head)
-                    .child(drawing::render(i, card, chart_height, t, cx));
+            Content::Drawing(measurements) => {
+                item = item.child(head).child(drawing::render(
+                    i,
+                    card,
+                    measurements.clone(),
+                    chart_height,
+                    t,
+                    cx,
+                ));
             }
             Content::Prose => {
                 if let Some(body) = &card.body {

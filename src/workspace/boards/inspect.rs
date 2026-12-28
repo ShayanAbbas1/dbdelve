@@ -227,7 +227,10 @@ impl Canvas {
                 let (rows, columns, populated) = matrix.counts();
                 item["matrix"] = json!({"rows":rows,"columns":columns,"populated":populated});
             }
-            Content::Drawing => item["shapes"] = card.shapes.as_ref().map_or(0, |s| s.len()).into(),
+            Content::Drawing(measurements) => {
+                item["shapes"] = card.shapes.as_ref().map_or(0, |s| s.len()).into();
+                item["drawing"] = measurements.report();
+            }
             Content::Table => {
                 item["row_offset"] = (set.page * PAGE).into();
                 item["column_offset"] = (set.column_page * TABLE_COLUMNS).into();

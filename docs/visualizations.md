@@ -420,7 +420,12 @@ database access for new queries, saving or refreshing.
 2. `inspect_dashboard(connection, dashboard_id)` returns the full layout,
    an opaque revision, source and computed column metadata, filters and
    card results. A projected card has passed local evaluation. It can be
-   off screen, and a map can still be loading.
+   off screen, and a map can still be loading. A draw card’s `drawing`
+   status stays `unmeasured` until it paints. Once measured, width and
+   height are in logical pixels. `overlapping_text`, `clipped_text` and
+   `tiny_marks` identify up to 16 zero-based shape indexes each, including
+   axis labels and marks below two pixels. These checks use the last
+   painted card bounds and send no image.
 3. `update_dashboard(connection, dashboard_id, revision, layout)` supplies
    a complete replacement JSON or Luau source string. Existing source
    datasets keep their indexes. Optional `result_ids` append snapshots

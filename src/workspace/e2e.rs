@@ -57242,6 +57242,41 @@ fn wait_for_board_script(workspace: &Entity<Workspace>, cx: &mut VisualTestConte
     settle(cx);
 }
 
+#[cfg(unix)]
+#[gpui::test]
+fn dashboard_inspection_reports_draw_problems_after_paint(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_connections(
+            cx,
+            BIRDS,
+            "ai_features = true",
+            &sqlite_profile("birds", "Birds", "agent_visible = true"),
+        );
+        front_saved_sqlite(&workspace, cx);
+        resize_to(&workspace, cx, 1200., true);
+        run_command(&workspace, cx, Command::TurnOnAgentAccess);
+        run_in_front(&workspace, cx, "SELECT name FROM birds");
+        let source = r#"return dashboard {title="Layout",cards={draw { title="Labels", shapes={
+            {kind="text",x=20,y=20,label="Sales"},
+            {kind="text",x=20,y=20,label="Orders"},
+            {kind="rect",x=20,y=35,w=0.001,h=10},
+            {kind="text",x=1,y=80,label="LONG"}
+        }}}}"#
+            .replace("LONG", &"W".repeat(195));
+        workspace.update_in(cx, |w, win, cx| w.open_board(source, win, cx));
+        wait_for_board_script(&workspace, cx);
+        click_selector(cx, "board-live-editing");
+        click_selector(cx, "board-live-confirm");
+        let inspection = workspace.read_with(cx, |w, _| w.board().unwrap().live_inspect());
+        let report = &inspection["cards"][0]["drawing"];
+        assert_eq!(report["overlapping_text"][0], 0, "{report}");
+        assert_eq!(report["overlapping_text"][1], 1);
+        assert_eq!(report["tiny_marks"][0], 2);
+        assert_eq!(report["clipped_text"][0], 3);
+        quit(workspace, cx);
+    });
+}
+
 #[gpui::test]
 fn sensor_dashboard_example_filters_a_drawing_and_recalculates_on_reopen(cx: &mut TestAppContext) {
     const DEMO: &str = include_str!("../../dev/sqlite/001-dbdelve-demo.sql");
