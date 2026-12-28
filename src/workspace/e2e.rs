@@ -59331,6 +59331,59 @@ fn dashboard_drawing_and_drill_down_work_from_the_keyboard(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+fn dashboard_exports_and_filters_series_after_empty_groups(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        resize_to(&workspace, cx, 1480., false);
+        run_in_front(&workspace, cx, "WITH sales(month,channel,revenue) AS (VALUES
+            ('Jan','Missing 1',NULL),('Jan','Missing 2',NULL),('Jan','Missing 3',NULL),
+            ('Jan','Missing 4',NULL),('Jan','Missing 5',NULL),('Jan','Missing 6',NULL),
+            ('Jan','Direct',12400),('Jan','Retail',8100),('Feb','Direct',14600),('Feb','Retail',9900),
+            ('Mar','Direct',13800),('Mar','Retail',10800),('Apr','Direct',19200),('Apr','Retail',11500),
+            ('May','Direct',20400),('May','Retail',15100),('Jun','Direct',23100),('Jun','Retail',14200))
+            SELECT * FROM sales");
+        let history = history_sql(&workspace, cx);
+        let source = r#"{"title":"Channel revenue · First half","cards":[
+            {"kind":"bar","title":"Monthly revenue","x":0,"group":1,"y":2,"aggregate":"sum"},
+            {"kind":"line","title":"Revenue trend","x":0,"group":1,"y":2,"aggregate":"sum"},
+            {"kind":"ranking","title":"Revenue by channel","x":1,"y":2,"aggregate":"sum","format":"usd"}
+        ]}"#;
+        workspace.update_in(cx, |w, win, cx| w.open_board(source.into(), win, cx));
+        settle(cx);
+        assert!(cx.debug_bounds("board-series-0-1").is_some());
+        let dir = tempfile::tempdir().unwrap();
+        for (file, keys) in [
+            ("channels.png", "down enter"),
+            ("channels.svg", "down down down enter"),
+        ] {
+            let path = dir.path().join(file);
+            click_selector(cx, "board-export");
+            cx.simulate_keystrokes(keys);
+            settle(cx);
+            let chosen = path.clone();
+            cx.simulate_new_path_selection(|_| Some(chosen));
+            drive_until(cx, |_| path.exists());
+            if file.ends_with("svg") {
+                let svg = std::fs::read_to_string(path).unwrap();
+                assert!(svg.contains("Direct") && svg.contains("Retail"));
+                assert!(!svg.contains("Missing"));
+                assert!(svg.contains("6 skipped"));
+            } else {
+                let image = resvg::tiny_skia::Pixmap::load_png(path).unwrap();
+                assert!(image.width() >= 1000);
+            }
+        }
+        click_selector(cx, "board-series-0-1");
+        assert_eq!(
+            workspace.read_with(cx, |w, _| w.board().unwrap().visible_rows()),
+            6
+        );
+        assert_eq!(history_sql(&workspace, cx), history);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn dashboard_exports_only_the_filtered_snapshot_in_each_format(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite(cx);
