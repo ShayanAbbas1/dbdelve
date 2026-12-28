@@ -1309,10 +1309,9 @@ impl Workspace {
             if reply.send(Reply { status, text }).is_ok()
                 && let Some(pending) = pending
             {
-                if self.agent.pending_chat.len() == chat::RECENT_RESULTS {
-                    self.agent.pending_chat.pop_front();
-                }
-                self.agent.pending_chat.push_back(pending);
+                chat_result::remember(&mut self.agent.pending_chat, pending, |item| {
+                    &item.1.session
+                });
             }
         }
         self.agent.record(id, tool, Some(name), None, status, facts);

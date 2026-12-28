@@ -511,7 +511,9 @@ An external ACP permission request always needs its own decision.
 
 Both MCP paths advertise dashboard tools. A result ID identifies a
 delivered snapshot in the last 12 eligible reads of a conversation or
-the separate 12-entry pool shared by external MCP clients. For external
+a single external MCP session. The shim does not keep a socket open
+between calls. Retire the least recent writer when a ninth session needs
+space, including in the outstanding delivery queue. For external
 reads only preview requests capture results. Check the private shim
 session, active shared connection, database, schema and permissions
 again when using a result. JSON can follow the Open tabs policy. For

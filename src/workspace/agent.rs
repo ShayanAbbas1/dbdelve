@@ -94,8 +94,8 @@ pub(crate) struct AgentState {
     pub(super) chat_reads: HashMap<u64, chat_result::Tag>,
     /// Recent replies awaiting confirmation from their socket writers.
     pub(super) pending_chat: VecDeque<(CallId, chat_result::Tag, chat_result::ResultSet)>,
-    // One bounded pool for the entire bridge. Its private session key
-    // restricts reuse to the MCP process that actually received the read.
+    // Each shim can reuse only its own delivered previews. Session and
+    // per-session limits are enforced together in chat_result::remember.
     pub(super) mcp_results: VecDeque<(String, chat_result::ResultSet)>,
     pub(super) dashboard_jobs: HashSet<String>,
     /// What opens an agent's connection; `None` is the real open. Tests put

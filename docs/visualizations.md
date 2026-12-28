@@ -461,8 +461,9 @@ to 128 bytes.
 on macOS or Linux. Restart an older MCP process after updating. The client
 can call `get_theme`, then `execute_sql` with `preview: true` to obtain
 result IDs for `render_dashboard` or `update_dashboard`. Ordinary external
-queries do not retain dashboard results. The last 12 eligible preview
-results are retained across external clients combined. Each process can
+queries do not retain dashboard results. Each external session keeps its last 12 eligible preview results.
+DBDelve retains up to eight sessions. A ninth displaces the session that
+last received a preview longest ago. Each process can
 reuse only its own IDs, on the same active shared connection, database
 and schema. Restarting the client ends that session.
 

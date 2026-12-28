@@ -4,6 +4,7 @@
 use super::*;
 use crate::agent::CallId;
 use ring::rand::{SecureRandom, SystemRandom};
+use std::collections::VecDeque;
 
 #[derive(Clone)]
 pub(super) struct ResultSet {
@@ -107,11 +108,39 @@ impl ResultSet {
 
 #[derive(Clone)]
 pub(super) struct Tag {
-    session: String,
-    // Standalone MCP receipts live in a separate, process-scoped cache.
+    pub(super) session: String,
+    // Standalone MCP receipts use the shim session, independent of panel turns.
     turn: Option<usize>,
     pub(super) preview: bool,
     unavailable: Option<&'static str>,
+}
+
+// Shims do not hold a socket between calls, so there is no end-of-session
+// signal. Bound dormant sessions as well as the number of reads per client.
+// Pending socket writes need the same isolation as delivered receipts.
+const MCP_SESSIONS: usize = 8;
+
+pub(super) fn remember<T>(queue: &mut VecDeque<T>, value: T, key: impl Fn(&T) -> &str) {
+    let session = key(&value);
+    let mut existing = queue.iter().enumerate().filter(|(_, v)| key(v) == session);
+    if let Some((oldest, _)) = existing.next() {
+        if existing.count() + 1 >= chat::RECENT_RESULTS {
+            queue.remove(oldest);
+        }
+    } else {
+        let mut seen = HashSet::new();
+        let retired = queue
+            .iter()
+            .rev()
+            .map(&key)
+            .filter(|s| seen.insert(*s))
+            .nth(MCP_SESSIONS - 1)
+            .map(str::to_owned);
+        if let Some(stale) = retired {
+            queue.retain(|v| key(v) != stale);
+        }
+    }
+    queue.push_back(value);
 }
 
 impl Workspace {
@@ -195,11 +224,9 @@ impl Workspace {
             if tag.turn.is_some() {
                 self.remember_chat_result(&tag.session, data);
             } else if self.chat_read_issue(&tag, &data.profile_id).is_none() {
-                let cache = &mut self.agent.mcp_results;
-                if cache.len() == chat::RECENT_RESULTS {
-                    cache.pop_front();
-                }
-                cache.push_back((tag.session, data));
+                remember(&mut self.agent.mcp_results, (tag.session, data), |item| {
+                    &item.0
+                });
             }
         }
     }
@@ -208,6 +235,26 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn receipt_limits_are_per_session_and_retire_the_least_recent_writer() {
+        let mut queue = VecDeque::new();
+        fn key(v: &(String, usize)) -> &str {
+            &v.0
+        }
+        for i in 0..MCP_SESSIONS {
+            remember(&mut queue, (i.to_string(), 0), key);
+        }
+        for i in 1..=chat::RECENT_RESULTS {
+            remember(&mut queue, ("0".to_string(), i), key);
+        }
+        assert_eq!(queue.len(), MCP_SESSIONS - 1 + chat::RECENT_RESULTS);
+        assert!(!queue.contains(&("0".to_string(), 0)));
+        remember(&mut queue, ("new".to_string(), 0), key);
+        assert!(queue.contains(&("0".to_string(), 1)));
+        assert!(!queue.contains(&("1".to_string(), 0)));
+        assert!(queue.contains(&("2".to_string(), 0)));
+    }
 
     #[test]
     fn receipts_are_unique_and_bound_to_one_bounded_read() {

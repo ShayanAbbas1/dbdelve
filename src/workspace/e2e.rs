@@ -57711,6 +57711,19 @@ fn standalone_mcp_auto_opens_json_but_waits_for_approval_to_run_luau(cx: &mut Te
             .unwrap()
             .strip_prefix("DBDelve result_id: ")
             .unwrap_or_else(|| panic!("{preview}"));
+        // Another process must not be able to evict this session's receipt.
+        let other = standalone_session(crate::agent::socket_path().unwrap());
+        for _ in 0..=super::chat::RECENT_RESULTS {
+            let reply = dashboard_mcp_reply(
+                &workspace,
+                cx,
+                other(
+                    "execute_sql",
+                    json!({"connection":"Birds","sql":"SELECT name FROM birds","preview":true}),
+                ),
+            );
+            assert!(reply.contains("DBDelve result_id:"), "{reply}");
+        }
         let render = |layout: &str| {
             call(
                 "render_dashboard",
