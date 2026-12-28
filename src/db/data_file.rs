@@ -1,11 +1,12 @@
 //! A picker or drop establishes the identity. Neither SQL nor a restored
 //! scratch buffer can construct an agent file.
 
-use ring::digest::{SHA256, digest};
+use ring::digest::{Context, Digest, SHA256, digest};
 use std::fs::{File, Metadata};
+use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
 
@@ -16,14 +17,24 @@ pub(crate) const FILES_NOTE: &str =
 pub(crate) const FILE_CHANGED: &str =
     "A shared file moved, changed or is unreadable. Close its tab, reopen it and share again.";
 
+/// Captured before queuing work or presenting a reconnect prompt. A path
+/// substituted while either is outstanding must not become the selected file.
+pub(crate) struct PickedFile {
+    path: PathBuf,
+    opened: Metadata,
+    reader: &'static str,
+}
+
 #[derive(Clone)]
 pub(crate) struct DataFile {
     path: PathBuf,
-    opened: Metadata,
+    reader: &'static str,
+    hash: Digest,
+    // Cloned by the worker for every call. Never hold the lock across I/O.
+    verified: Arc<Mutex<Metadata>>,
     // A worker can discover a format or permission error that stat
     // cannot. Keep that refusal on this opening, including across calls.
     failed: Arc<AtomicBool>,
-    reader: &'static str,
     pub(crate) relation: String,
 }
 
@@ -37,11 +48,82 @@ pub(crate) fn reader(path: &Path) -> Option<&'static str> {
     }
 }
 
-impl DataFile {
-    pub(crate) fn picked(path: &Path) -> Option<Self> {
+fn same_file(opened: &Metadata, now: &Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (now.dev(), now.ino()) != (opened.dev(), opened.ino()) {
+            return false;
+        }
+    }
+    now.is_file()
+        && now.len() == opened.len()
+        && now
+            .modified()
+            .is_ok_and(|t| Some(t) == opened.modified().ok())
+        && now.created().ok() == opened.created().ok()
+}
+
+fn same_snapshot(opened: &Metadata, now: &Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (now.ctime(), now.ctime_nsec()) != (opened.ctime(), opened.ctime_nsec()) {
+            return false;
+        }
+    }
+    same_file(opened, now)
+}
+
+/// Worker only. Use the descriptor that will be imported. In particular,
+/// /dev/fd on macOS can share this descriptor's file position.
+fn content_hash(file: &mut File) -> Option<Digest> {
+    file.rewind().ok()?;
+    let mut hash = Context::new(&SHA256);
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        let n = file.read(&mut buffer).ok()?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buffer[..n]);
+    }
+    file.rewind().ok()?;
+    Some(hash.finish())
+}
+
+impl PickedFile {
+    pub(crate) fn resolve(path: &Path) -> Option<Self> {
         let reader = reader(path)?;
         let path = path.canonicalize().ok()?;
         let opened = path.metadata().ok().filter(Metadata::is_file)?;
+        Some(Self {
+            path,
+            opened,
+            reader,
+        })
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn prepare(self) -> Option<DataFile> {
+        let Self {
+            path,
+            opened,
+            reader,
+        } = self;
+        let mut file = File::open(&path).ok()?;
+        if !same_snapshot(&opened, &file.metadata().ok()?) {
+            return None;
+        }
+        let hash = content_hash(&mut file)?;
+        if !same_snapshot(&opened, &file.metadata().ok()?)
+            || !same_snapshot(&opened, &path.metadata().ok()?)
+        {
+            return None;
+        }
         let stem: String = path
             .file_stem()?
             .to_string_lossy()
@@ -57,53 +139,106 @@ impl DataFile {
             .collect();
         // Suffix every name, so closing one namesake or opening in the
         // reverse order can never redirect a saved SELECT to the other.
-        let hash = digest(&SHA256, path.as_os_str().as_encoded_bytes());
-        let relation = format!("file_{stem}_{}", hex::encode(&hash.as_ref()[..10]));
-        Some(Self {
+        let suffix = digest(&SHA256, path.as_os_str().as_encoded_bytes());
+        let relation = format!("file_{stem}_{}", hex::encode(&suffix.as_ref()[..10]));
+        Some(DataFile {
             path,
-            opened,
-            failed: Arc::default(),
             reader,
+            hash,
+            verified: Arc::new(Mutex::new(opened)),
+            failed: Arc::default(),
             relation,
         })
     }
+}
 
-    fn matches(&self, now: &Metadata) -> bool {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            let identity = |m: &Metadata| (m.dev(), m.ino(), m.ctime(), m.ctime_nsec());
-            if identity(now) != identity(&self.opened) {
-                return false;
-            }
-        }
-        now.is_file()
-            && now.len() == self.opened.len()
-            && now.modified().ok() == self.opened.modified().ok()
-            && now.created().ok() == self.opened.created().ok()
+impl DataFile {
+    #[cfg(test)]
+    pub(crate) fn picked(path: &Path) -> Option<Self> {
+        PickedFile::resolve(path)?.prepare()
     }
 
+    /// Cheap preflight for the picker and metadata tools. Only the import
+    /// worker can accept a ctime change, after comparing the actual bytes.
     pub(crate) fn current(&self) -> bool {
-        !self.failed.load(Ordering::Relaxed) && self.path.metadata().is_ok_and(|m| self.matches(&m))
+        !self.failed.load(Ordering::Relaxed)
+            && self.path.metadata().is_ok_and(|now| {
+                self.verified
+                    .lock()
+                    .is_ok_and(|verified| same_file(&verified, &now))
+            })
     }
 
     pub(crate) fn path(&self) -> &Path {
         &self.path
     }
+}
 
-    #[cfg(feature = "desktop")]
-    pub(super) fn import(&self, db: &duckdb::Connection) -> Result<(), DbError> {
-        self.materialize(db)
-            .inspect_err(|_| self.failed.store(true, Ordering::Relaxed))
+#[cfg(feature = "desktop")]
+impl DataFile {
+    fn changed(&self) -> DbError {
+        self.failed.store(true, Ordering::Relaxed);
+        plain_error(FILE_CHANGED.into())
     }
 
-    #[cfg(feature = "desktop")]
-    fn materialize(&self, db: &duckdb::Connection) -> Result<(), DbError> {
-        let changed = || plain_error(FILE_CHANGED.into());
-        let file = File::open(&self.path).map_err(|_| changed())?;
-        if !file.metadata().is_ok_and(|m| self.matches(&m)) {
-            return Err(changed());
+    fn retry() -> DbError {
+        plain_error("File metadata changed during the read. Try again.".into())
+    }
+
+    // A Finder xattr advances ctime just as an edit with its mtime
+    // restored does. Only a stable, matching digest permits the new ctime.
+    fn recheck(&self, file: &mut File, before: &Metadata) -> Result<(), DbError> {
+        let hash = content_hash(file).ok_or_else(|| self.changed())?;
+        let after = file.metadata().map_err(|_| self.changed())?;
+        if !same_file(before, &after) {
+            return Err(self.changed());
         }
+        if !same_snapshot(before, &after) {
+            // Another ctime change raced the hash. Keep the last verified
+            // snapshot so the next call must check the contents again.
+            return Err(Self::retry());
+        }
+        if hash.as_ref() != self.hash.as_ref() {
+            return Err(self.changed());
+        }
+        *self.verified.lock().map_err(|_| self.changed())? = after;
+        Ok(())
+    }
+
+    fn verify(&self, file: &mut File) -> Result<Metadata, DbError> {
+        let now = file.metadata().map_err(|_| self.changed())?;
+        let verified = self.verified.lock().map_err(|_| self.changed())?.clone();
+        if !same_file(&verified, &now) {
+            return Err(self.changed());
+        }
+        if !same_snapshot(&verified, &now) {
+            self.recheck(file, &now)?;
+        }
+        Ok(now)
+    }
+
+    pub(super) fn import(&self, db: &duckdb::Connection) -> Result<(), DbError> {
+        let mut file = File::open(&self.path).map_err(|_| self.changed())?;
+        let verified = self.verify(&mut file)?;
+        let result = self.materialize(db, &file);
+        if !file.metadata().is_ok_and(|m| same_snapshot(&verified, &m))
+            || !self
+                .path
+                .metadata()
+                .is_ok_and(|m| same_snapshot(&verified, &m))
+        {
+            // Never deliver a read raced by a change. If only metadata
+            // changed during the scan, the next call can safely retry.
+            if !self.current() {
+                return Err(self.changed());
+            }
+            self.verify(&mut file)?;
+            return Err(Self::retry());
+        }
+        result.inspect_err(|_| self.failed.store(true, Ordering::Relaxed))
+    }
+
+    fn materialize(&self, db: &duckdb::Connection, file: &File) -> Result<(), DbError> {
         // DuckDB expands globs, even in bound parameters. Give it only the
         // already checked file descriptor, never a pattern or a path it can
         // resolve afresh through a substituted symlink.
@@ -114,8 +249,9 @@ impl DataFile {
         };
         #[cfg(not(unix))]
         let copy = {
+            let changed = || plain_error(FILE_CHANGED.into());
             let mut copy = tempfile::NamedTempFile::new().map_err(|_| changed())?;
-            std::io::copy(&mut &file, &mut copy).map_err(|_| changed())?;
+            std::io::copy(&mut &*file, &mut copy).map_err(|_| changed())?;
             copy
         };
         #[cfg(not(unix))]
@@ -123,7 +259,7 @@ impl DataFile {
             .path()
             .to_str()
             .filter(|p| !p.contains(['*', '?', '[']))
-            .ok_or_else(changed)?
+            .ok_or_else(|| plain_error(FILE_CHANGED.into()))?
             .to_owned();
         let failed = || {
             plain_error(format!(
@@ -144,9 +280,33 @@ impl DataFile {
             )
             .map_err(|_| failed())?;
         }
-        if !file.metadata().is_ok_and(|m| self.matches(&m)) || !self.current() {
-            return Err(changed());
-        }
         Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "desktop", unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agent_files_ctime_racing_a_rehash_requires_a_retry_without_revoking_access() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("numbers.csv");
+        std::fs::write(&path, "n\n42\n").unwrap();
+        let grant = DataFile::picked(&path).unwrap();
+        let mut file = File::open(path).unwrap();
+        let opened = file.metadata().unwrap();
+        // Reproduce a metadata change between the two stats of a rehash
+        // deterministically, without having to time a concurrent writer.
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let mut permissions = opened.permissions();
+        permissions.set_readonly(true);
+        file.set_permissions(permissions).unwrap();
+        assert!(grant.recheck(&mut file, &opened).is_err());
+        assert!(grant.current());
+        assert!(same_snapshot(&opened, &grant.verified.lock().unwrap()));
+        let retried = grant.verify(&mut file).unwrap();
+        assert!(!same_snapshot(&opened, &retried));
+        assert!(same_snapshot(&retried, &grant.verified.lock().unwrap()));
     }
 }

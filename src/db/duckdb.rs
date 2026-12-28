@@ -2375,6 +2375,70 @@ mod tests {
         assert!(Connection::open_agent_files(std::slice::from_ref(&file), 30).is_err());
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn agent_files_xattr_change_preserves_access_but_restoring_mtime_cannot_hide_an_edit() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("amounts.csv");
+        std::fs::write(&path, "amount\n42\n").unwrap();
+        let file = crate::db::data_file::DataFile::picked(&path).unwrap();
+        let open = || Connection::open_agent_files(std::slice::from_ref(&file), 30);
+        let stamp = || {
+            let m = path.metadata().unwrap();
+            (m.ctime(), m.ctime_nsec())
+        };
+        let before = stamp();
+        let mtime = path.metadata().unwrap().modified().unwrap();
+        let handle = std::fs::File::open(&path).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let name = c"user.dbdelve.lastused";
+        let value = b"1";
+        // SAFETY: handle and both buffers live through fsetxattr, and
+        // the supplied byte count is exactly the value's length.
+        let result = unsafe {
+            #[cfg(target_os = "linux")]
+            {
+                libc::fsetxattr(
+                    handle.as_raw_fd(),
+                    name.as_ptr(),
+                    value.as_ptr().cast(),
+                    value.len(),
+                    0,
+                )
+            }
+            #[cfg(target_os = "macos")]
+            {
+                libc::fsetxattr(
+                    handle.as_raw_fd(),
+                    name.as_ptr(),
+                    value.as_ptr().cast(),
+                    value.len(),
+                    0,
+                    0,
+                )
+            }
+        };
+        assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+        let changed = stamp();
+        assert_ne!(before, changed);
+        assert_eq!(path.metadata().unwrap().modified().unwrap(), mtime);
+        assert!(file.current());
+        let sql = format!("SELECT amount FROM {}", file.relation);
+        assert_eq!(
+            cells(&open().unwrap().query(&sql, Fetch::default()).unwrap()),
+            [[Some("42")]]
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        std::fs::write(&path, "amount\n99\n").unwrap();
+        handle.set_modified(mtime).unwrap();
+        assert_eq!(path.metadata().unwrap().modified().unwrap(), mtime);
+        assert_ne!(stamp(), changed);
+        assert!(open().is_err());
+        assert!(!file.current());
+    }
+
     #[test]
     fn agent_files_remember_failed_imports_until_reopened() {
         let dir = tempfile::tempdir().unwrap();

@@ -674,9 +674,16 @@ What the text cannot show is accepted:
 `SqlSpec::bare_path_reads`, a string literal or `"`-quoted word holding a `.`,
 `/` or `\` asks first wherever it sits in the statement. That is a superset of
 the table positions, which is the safe direction, and its accepted cost is that
-any dotted literal asks (`WHERE v = '1.2'`); reading table positions off the
-parse would be a second reading of DuckDB's grammar kept in step by hand. A
-table the administrator set up that reads outside the database (a Postgres
+any dotted literal asks (`WHERE v = '1.2'`).
+
+On the **isolated Files instance only**, DuckDB itself also locks out
+external access. For a single parsed query the gate walks every table
+source, including CTEs, joins and nested queries. If all sources are plain
+names or nested selects, punctuation in column names and values alone
+does not indicate file access. File functions, quoted paths in table
+positions and uncertain parses retain the conservative check. Ordinary
+reads still follow the Reads policy at admission, approval and dequeue.
+A table the administrator set up that reads outside the database (a Postgres
 foreign table, a ClickHouse dictionary) carries no signal in the statement and
 is not covered here.
 

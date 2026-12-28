@@ -92,7 +92,7 @@ impl ResultSet {
         if sql.len() > 128 * 1024 || sql.contains('\0') {
             return Err("statement exceeds 128 KiB or contains a NUL".into());
         }
-        sql::snapshot_read_check(config.engine(), sql)?;
+        sql::agent_snapshot_read(config, sql)?;
         if !result.rest.is_empty() {
             return Err("multiple result sets".into());
         }

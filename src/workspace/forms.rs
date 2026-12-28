@@ -4077,8 +4077,7 @@ impl Workspace {
                                         list.child("No open files to share.")
                                     })
                                     .children(files.iter().filter_map(|(id, relation)| {
-                                        let file =
-                                            profile.session.query_tab(*id)?.data_file.as_ref()?;
+                                        let file = profile.session.query_tab(*id)?.data_file()?;
                                         (file.relation == *relation).then(|| {
                                             div().child(
                                                 ui::visible(&file.path().display().to_string())

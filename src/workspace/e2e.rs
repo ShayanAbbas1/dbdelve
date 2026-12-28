@@ -25647,6 +25647,280 @@ agent_visible = {visible}
 
 #[cfg(unix)]
 #[gpui::test]
+fn agent_files_restart_requires_reconnect_then_separate_sharing(cx: &mut TestAppContext) {
+    use crate::agent::Status;
+    store::tests::with_home(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("order's [1].csv");
+        std::fs::write(&path, "amount\n42\n").unwrap();
+        let (workspace, cx) = launch_agent_files(cx, true);
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_data_files(vec![path.clone()], window, cx)
+        });
+        settle(cx);
+        let (id, name) = query_tab(&workspace, cx, |tab, _, _| {
+            (tab.id, tab.data_file().unwrap().relation.clone())
+        });
+        let sql = buffer(&workspace, cx);
+        let count = workspace.read_with(cx, |w, _| w.profile().unwrap().session.queries.len());
+        workspace.update(cx, |w, cx| {
+            w.open_agent_visibility(0, cx);
+            w.confirm_agent_visibility(cx);
+        });
+        settle(cx);
+        let (workspace, cx) = relaunch_closing(workspace, cx);
+        cx.executor().allow_parking();
+        resize_to(&workspace, cx, 1450., true);
+        workspace.update(cx, |w, cx| w.activate(0, cx));
+        settle(cx);
+        let read = |cx: &mut VisualTestContext| {
+            let answer = inject_sql(
+                &workspace,
+                cx,
+                "Files",
+                &format!("SELECT sum(amount) FROM {name}"),
+            );
+            assert!(pending_calls(&workspace, cx).is_empty());
+            answer_of(cx, &answer)
+        };
+        let denied = read(cx);
+        assert_eq!(denied.status, Status::RefusedByGate);
+        assert!(
+            denied.text.contains("After a restart") && !denied.text.contains("order's"),
+            "{}",
+            denied.text
+        );
+        let canonical = path.canonicalize().unwrap();
+        click_selector(cx, "reconnect-file");
+        assert!(
+            platform_prompt(cx)
+                .unwrap()
+                .contains(canonical.to_str().unwrap())
+        );
+        answer_platform_prompt(cx, "Cancel");
+        assert_eq!(read(cx).status, Status::RefusedByGate);
+
+        workspace.update_in(cx, |w, window, cx| w.open_ai_settings(window, cx));
+        settle(cx);
+        click_setting(cx, format!("settings-reconnect-0-{}", id + 1).leak());
+        assert!(
+            platform_prompt(cx)
+                .unwrap()
+                .contains(canonical.to_str().unwrap())
+        );
+        answer_platform_prompt(cx, "Reconnect");
+        press(cx, "escape");
+        let denied = read(cx);
+        assert_eq!(denied.status, Status::RefusedByGate);
+        assert!(denied.text.contains("Share open files"), "{}", denied.text);
+        assert_eq!(buffer(&workspace, cx), sql);
+        workspace.update(cx, |w, cx| {
+            let p = w.profile().unwrap();
+            assert_eq!(p.session.queries.len(), count);
+            let tab = p.session.active_query_tab().unwrap();
+            assert_eq!(tab.id, id);
+            assert_eq!(tab.data_file().unwrap().relation, name);
+            assert!(!tab.file_shared);
+            w.open_agent_visibility(0, cx);
+            w.confirm_agent_visibility(cx);
+        });
+        settle(cx);
+        // Ordinary reads on the shared relation respect the default Auto
+        // policy across successive fresh instances.
+        for _ in 0..2 {
+            let allowed = read(cx);
+            assert_eq!(allowed.status, Status::Executed, "{}", allowed.text);
+            assert!(allowed.text.contains("42"));
+        }
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn agent_files_missing_source_uses_picker_without_trusting_restored_sql(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gone.csv");
+        let other = dir.path().join("other.csv");
+        let replacement = dir.path().join("picked.csv");
+        for p in [&path, &other, &replacement] {
+            std::fs::write(p, "amount\n42\n").unwrap();
+        }
+        let (workspace, cx) = launch_agent_files(cx, true);
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_data_files(vec![path.clone()], window, cx)
+        });
+        settle(cx);
+        let sql = format!("SELECT * FROM read_csv('{}');", other.display());
+        let editor = query_tab(&workspace, cx, |t, _, _| t.editor.clone());
+        cx.update(|window, cx| editor.update(cx, |e, cx| e.set_value(sql.clone(), window, cx)));
+        drop(editor);
+        settle(cx);
+        std::fs::remove_file(&path).unwrap();
+        let (workspace, cx) = relaunch_closing(workspace, cx);
+        cx.executor().allow_parking();
+        resize_to(&workspace, cx, 1450., true);
+        workspace.update(cx, |w, cx| w.activate(0, cx));
+        settle(cx);
+        click_selector(cx, "reconnect-file");
+        let message = platform_prompt(cx).unwrap();
+        assert!(
+            message.contains("gone.csv") && !message.contains("other.csv"),
+            "{message}"
+        );
+        answer_platform_prompt(cx, "Choose file…");
+        assert!(cx.did_prompt_for_paths());
+        cx.simulate_path_prompt_response(|_| Some(vec![replacement.clone()]));
+        settle(cx);
+        let target = replacement.canonicalize().unwrap();
+        assert!(
+            platform_prompt(cx)
+                .unwrap()
+                .contains(target.to_str().unwrap())
+        );
+        query_tab(&workspace, cx, |tab, _, _| {
+            assert!(tab.data_file().is_none())
+        });
+        answer_platform_prompt(cx, "Reconnect");
+        query_tab(&workspace, cx, |tab, _, _| {
+            assert_eq!(tab.data_file().unwrap().path(), target);
+            assert!(!tab.file_shared);
+        });
+        assert_eq!(buffer(&workspace, cx), sql);
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn agent_files_punctuation_in_headers_and_values_uses_the_ordinary_read_policy(
+    cx: &mut TestAppContext,
+) {
+    use crate::agent::{
+        Status,
+        policy::{PolicyLevel, PolicyRow},
+        shim::testing::standalone_session,
+    };
+    use serde_json::json;
+    store::tests::with_home(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vehicles.csv");
+        std::fs::write(&path, "Division/ District,Motor cycles,Pick-ups/ Vans\nThe Punjab,\"1,100\",\"2,200\"\nSample Divn.,\"1,000\",500\n").unwrap();
+        let (workspace, cx) = launch_agent_files(cx, true);
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_data_files(vec![path], window, cx)
+        });
+        settle(cx);
+        let name = query_tab(&workspace, cx, |tab, _, _| {
+            tab.data_file().unwrap().relation.clone()
+        });
+        workspace.update(cx, |w, cx| {
+            w.open_agent_visibility(0, cx);
+            w.confirm_agent_visibility(cx);
+            w.set_agent_policy(PolicyRow::ExecuteSqlSensitiveReads, PolicyLevel::Ask, cx);
+        });
+        settle(cx);
+        let sql = format!(
+            r#"WITH t AS (
+  SELECT trim("Division/ District") AS name,
+         unnest(['Motorcycles','Cars & jeeps']) AS vehicle_type,
+         CAST(replace(unnest(["Motor cycles","Pick-ups/ Vans"]), ',', '') AS BIGINT) AS vehicles
+  FROM main.{name}
+), s AS (
+  SELECT name, vehicle_type, vehicles,
+         vehicles / sum(vehicles) OVER (PARTITION BY name) AS share FROM t
+)
+SELECT trim(replace(s.name, 'Divn.', '')) AS division,
+       s.vehicle_type, s.vehicles, round(s.share/p.share,2) AS vs_punjab
+FROM s JOIN s p ON p.name='The Punjab' AND p.vehicle_type=s.vehicle_type
+WHERE s.name LIKE '%Divn.%' ORDER BY division,s.vehicles DESC"#
+        );
+        let call = standalone_session(crate::agent::socket_path().unwrap());
+        let preview = dashboard_mcp_reply(
+            &workspace,
+            cx,
+            call(
+                "execute_sql",
+                json!({"connection":"Files", "sql":sql, "preview":true}),
+            ),
+        );
+        assert!(
+            preview.contains("Sample") && preview.contains("Motorcycles"),
+            "{preview}"
+        );
+        let id = preview
+            .lines()
+            .last()
+            .unwrap()
+            .strip_prefix("DBDelve result_id: ")
+            .unwrap_or_else(|| panic!("{preview}"));
+        assert_eq!(id.len(), 32, "{preview}");
+        workspace.update(cx, |w, cx| {
+            w.set_agent_policy(PolicyRow::ExecuteSqlReads, PolicyLevel::Ask, cx)
+        });
+        let asked = inject_sql(&workspace, cx, "Files", &sql);
+        approve_front(cx);
+        let reply = answer_of(cx, &asked);
+        assert_eq!(reply.status, Status::Executed, "{}", reply.text);
+        workspace.update(cx, |w, cx| {
+            w.set_agent_policy(PolicyRow::ExecuteSqlReads, PolicyLevel::Deny, cx)
+        });
+        let denied = inject_sql(&workspace, cx, "Files", &sql);
+        assert_eq!(answer_of(cx, &denied).status, Status::RefusedByPolicy);
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn agent_files_legacy_scratch_needs_a_picker_and_late_confirmation_cannot_reopen_a_tab(
+    cx: &mut TestAppContext,
+) {
+    store::tests::with_home(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("selected.csv");
+        std::fs::write(&path, "amount\n42\n").unwrap();
+        let (workspace, cx) = launch_agent_files(cx, true);
+        workspace.update(cx, |w, cx| w.activate(0, cx));
+        settle(cx);
+        let editor = query_tab(&workspace, cx, |t, _, _| t.editor.clone());
+        cx.update(|window, cx| {
+            editor.update(cx, |e, cx| {
+                e.set_value("SELECT * FROM read_csv('/private/secret.csv');", window, cx)
+            })
+        });
+        drop(editor);
+        settle(cx);
+        let (workspace, cx) = relaunch_closing(workspace, cx);
+        cx.executor().allow_parking();
+        resize_to(&workspace, cx, 1450., true);
+        workspace.update(cx, |w, cx| w.activate(0, cx));
+        settle(cx);
+        let tab = query_tab(&workspace, cx, |t, _, _| t.id);
+        click_selector(cx, "reconnect-file");
+        assert!(cx.did_prompt_for_paths());
+        cx.simulate_path_prompt_response(|_| Some(vec![path.clone()]));
+        settle(cx);
+        let prompt = platform_prompt(cx).unwrap();
+        assert!(
+            prompt.contains("selected.csv") && !prompt.contains("secret.csv"),
+            "{prompt}"
+        );
+        workspace.update_in(cx, |w, window, cx| w.close_buffer(tab, window, cx));
+        settle(cx);
+        answer_platform_prompt(cx, "Reconnect");
+        workspace.read_with(cx, |w, _| {
+            let p = w.profile().unwrap();
+            assert!(p.session.query_tab(tab).is_none());
+            assert!(p.session.queries.iter().all(|t| t.data_file().is_none()));
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
 fn agent_files_close_revokes_chat_receipts_even_with_another_file_shared(cx: &mut TestAppContext) {
     use super::acp::Connection;
     use crate::agent::shim::testing::call_through_chat_shim;
@@ -25665,7 +25939,7 @@ fn agent_files_close_revokes_chat_receipts_even_with_another_file_shared(cx: &mu
         });
         settle(cx);
         let (tab, name) = query_tab(&workspace, cx, |tab, _, _| {
-            (tab.id, tab.data_file.as_ref().unwrap().relation.clone())
+            (tab.id, tab.data_file().unwrap().relation.clone())
         });
         workspace.update(cx, |w, cx| {
             assert!(!w.profile().unwrap().agent_visible);
@@ -25785,7 +26059,7 @@ fn agent_files_require_consent_and_feed_a_dashboard_through_mcp(cx: &mut TestApp
         };
         let active_file = |cx: &mut VisualTestContext| {
             query_tab(&workspace, cx, |tab, _, _| {
-                (tab.id, tab.data_file.as_ref().unwrap().relation.clone())
+                (tab.id, tab.data_file().unwrap().relation.clone())
             })
         };
         let unavailable = list(cx);
@@ -25894,7 +26168,7 @@ fn agent_files_require_consent_and_feed_a_dashboard_through_mcp(cx: &mut TestApp
                     .unwrap()
                     .session
                     .active_query_tab()
-                    .is_some_and(|q| q.data_file.is_some() && q.id != tab)
+                    .is_some_and(|q| q.data_file().is_some() && q.id != tab)
             })
         });
         let (tab2, b) = active_file(cx);

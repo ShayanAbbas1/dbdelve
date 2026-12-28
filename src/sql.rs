@@ -47,7 +47,7 @@ mod agent;
 
 #[cfg(test)]
 pub(crate) use agent::agent_gate;
-pub(crate) use agent::{AgentVerdict, Expiry, Refusal, agent_gate_on};
+pub(crate) use agent::{AgentVerdict, Expiry, Refusal, agent_gate_for, agent_gate_on};
 pub(crate) use agent::{
     ApprovalKind, approval_kind, counts_rows, creates_index_concurrently, matched_rows_sql,
 };
@@ -4415,12 +4415,29 @@ fn db2_spelled(dialect: &dyn Dialect, sql: &str) -> Option<String> {
 /// the agent gate's to weigh, by version (`agent_gate_on`). The upgrade path
 /// is a catalog lookup on the live connection.
 fn calls_unlisted_function(engine: Engine, statement: &Statement) -> bool {
-    struct Calls(Engine);
+    calls_unlisted_in(engine, statement, false)
+}
+
+fn calls_unlisted_in(engine: Engine, statement: &Statement, isolated_files: bool) -> bool {
+    struct Calls {
+        engine: Engine,
+        isolated_files: bool,
+    }
     impl Visitor for Calls {
         type Break = ();
         fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
             match expr {
-                Expr::Function(function) if !listed(self.0, &function.name) => {
+                // DuckDB treats unnest(list) in a projection as a special
+                // function but catalogs it only as a table function. The
+                // Files instance has no user functions and no refresh SQL.
+                Expr::Function(function)
+                    if self.isolated_files
+                        && matches!(function.name.0.as_slice(), [ObjectNamePart::Identifier(id)]
+                        if id.quote_style.is_none() && id.value.eq_ignore_ascii_case("unnest")) =>
+                {
+                    ControlFlow::Continue(())
+                }
+                Expr::Function(function) if !listed(self.engine, &function.name) => {
                     ControlFlow::Break(())
                 }
                 _ => ControlFlow::Continue(()),
@@ -4434,7 +4451,7 @@ fn calls_unlisted_function(engine: Engine, statement: &Statement) -> bool {
                     ..
                 }
                 | TableFactor::Function { name, .. }
-                    if !listed(self.0, name) =>
+                    if !listed(self.engine, name) =>
                 {
                     ControlFlow::Break(())
                 }
@@ -4442,7 +4459,12 @@ fn calls_unlisted_function(engine: Engine, statement: &Statement) -> bool {
             }
         }
     }
-    statement.visit(&mut Calls(engine)).is_break()
+    statement
+        .visit(&mut Calls {
+            engine,
+            isolated_files,
+        })
+        .is_break()
 }
 
 /// Whether `name` is one bare, unquoted word on `engine`'s built-in list.
@@ -5801,10 +5823,21 @@ pub(crate) fn plain_read(engine: Engine, sql: &str) -> bool {
 
 /// A single read that can be sent again to replace a restored result.
 pub(crate) fn snapshot_read(engine: Engine, sql: &str) -> bool {
-    snapshot_read_check(engine, sql).is_ok()
+    snapshot_read_check(engine, sql, false).is_ok()
 }
 
-pub(crate) fn snapshot_read_check(engine: Engine, sql: &str) -> Result<(), &'static str> {
+pub(crate) fn agent_snapshot_read(
+    config: &crate::db::ConnectionConfig,
+    sql: &str,
+) -> Result<(), &'static str> {
+    snapshot_read_check(config.engine(), sql, config.lives_with_its_connection())
+}
+
+fn snapshot_read_check(
+    engine: Engine,
+    sql: &str,
+    isolated_files: bool,
+) -> Result<(), &'static str> {
     let safe = match engine.syntax() {
         Syntax::Sql => {
             let dialect = dialect(engine).ok_or("unrecognized SQL dialect")?;
@@ -5816,7 +5849,7 @@ pub(crate) fn snapshot_read_check(engine: Engine, sql: &str) -> Result<(), &'sta
             if statement.visit(&mut QueryEffects).is_break() {
                 return Err("the query includes locks, settings or other side effects");
             }
-            if calls_unlisted_function(engine, statement) {
+            if calls_unlisted_in(engine, statement, isolated_files) {
                 return Err("a function is outside this engine’s snapshot allowlist");
             }
             if Buffer::for_engine(engine, sql).statements().len() != 1 {

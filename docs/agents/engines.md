@@ -1554,8 +1554,15 @@ carries, engine by engine:
   that goes stale as the user commits. Databases attached to the user's
   instance are not attached on the agent's.
 - **In-memory DuckDB exposes only explicitly granted data tabs.**
-  `open_data_tabs` records the canonical path and file identity on the new
-  query tab. Neither the path grant nor its visibility flag is serialized.
+  `open_data_tabs` and a confirmed reconnect use the same registration on
+  the target editor entity. The session stores only a path hint for a
+  reconnect prompt. A legacy scratch tab uses the picker. Never recover
+  paths from SQL or restore a grant. Resolve and display the full path,
+  require confirmation and leave the buffer and cached rows alone.
+  Compute the initial content digest on a worker before allowing sharing.
+  Verify the descriptor identity, size and mtime at import. If only ctime
+  changed, rehash on the worker and accept the new ctime only on a digest
+  match. Rewind the descriptor before import and reject racing changes.
   The visibility dialog grants its captured tabs only. A subsequent open
   needs another confirmation, including when profile visibility was saved.
   Closing a shared tab or changing grants ends pending calls. Check the file
@@ -1575,7 +1582,9 @@ carries, engine by engine:
   and supplement the existing SQL gate and DuckDB write refusal.
   Suppress raw driver errors, editor SQL and object previews on this profile.
   Query receipts can back dashboard snapshots, without refresh SQL or
-  persisted file grants.
+  persisted file grants. On this locked instance only, allow DuckDB's
+  projection `unnest(list)` for snapshots. DuckDB catalogs it as a table
+  function. Keep checking its arguments and all other calls.
 - **A SQLite file not in WAL mode makes a commit wait for an agent's read.** A
   reader holds off the writer's commit lock until it ends, so the user's commit
   can wait and then fail with `database is locked`. A file in WAL mode does

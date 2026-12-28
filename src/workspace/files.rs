@@ -23,7 +23,8 @@ use super::*;
 use super::launch;
 use crate::actions::{OpenSqlFiles, SaveQueryAs};
 use crate::connection_form::starting_mode;
-use crate::db::DUCKDB_IN_MEMORY;
+use crate::db::{DUCKDB_IN_MEMORY, data_file::PickedFile};
+use crate::session::DataSource;
 use crate::session::{Conflict, FileBinding, PendingOverwrite, Settle};
 use crate::sql_file::{self, SqlText, file_name};
 
@@ -1092,7 +1093,12 @@ impl Workspace {
                 return refused;
             };
             if let Some(tab) = self.profile_mut().and_then(|p| p.session.query_tab_mut(id)) {
-                tab.data_file = crate::db::data_file::DataFile::picked(path);
+                let editor = tab.editor.entity_id();
+                if let Some(picked) = PickedFile::resolve(path) {
+                    self.record_data_file(editor, picked, cx);
+                } else {
+                    tab.source = DataSource::Unavailable(path.clone());
+                }
             }
             self.runs_on_connect.push((profile_id.clone(), id, sql));
         }
@@ -1104,6 +1110,146 @@ impl Workspace {
             self.run_waiting_files(&profile_id, cx);
         }
         refused
+    }
+
+    // Query IDs can repeat across profiles and a prompt can outlive a tab.
+    // The editor entity belongs to just this opening of the tab.
+    fn data_tab(&mut self, editor: gpui::EntityId) -> Option<&mut QueryTab> {
+        self.profiles
+            .iter_mut()
+            .filter(|p| p.config.lives_with_its_connection())
+            .flat_map(|p| &mut p.session.queries)
+            .find(|tab| tab.editor.entity_id() == editor)
+    }
+
+    /// The picker, a drop and a confirmed reconnect all enter here. The
+    /// editor and any restored results are independent of this association.
+    fn record_data_file(
+        &mut self,
+        editor: gpui::EntityId,
+        picked: PickedFile,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.data_tab(editor) else {
+            return;
+        };
+        if !matches!(tab.source, DataSource::None) && !tab.can_reconnect() {
+            return;
+        }
+        let path = picked.path().to_owned();
+        tab.source = DataSource::Checking(path.clone());
+        tab.file_shared = false;
+        let checked = spawn_blocking(cx.background_executor(), move || picked.prepare());
+        cx.spawn(async move |workspace, cx| {
+            let file = checked.await;
+            _ = workspace.update(cx, |w, cx| {
+                let Some(tab) = w.data_tab(editor) else {
+                    return;
+                };
+                if !matches!(&tab.source, DataSource::Checking(p) if *p == path) {
+                    return;
+                }
+                match file {
+                    Some(file) => tab.source = DataSource::Ready(file),
+                    None => {
+                        tab.source = DataSource::Unavailable(path);
+                        w.note(
+                            "Could not verify the data file. Reconnect it to try again.".into(),
+                            cx,
+                        );
+                    }
+                }
+                w.remember_profiles_soon(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn reconnect_data_file(
+        &mut self,
+        editor: gpui::EntityId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.data_tab(editor).filter(|tab| tab.can_reconnect()) else {
+            return;
+        };
+        if let Some(path) = tab.data_file_hint().map(Path::to_owned) {
+            self.review_data_file(editor, path, window, cx);
+        } else {
+            self.pick_replacement(editor, window, cx);
+        }
+    }
+
+    fn pick_replacement(
+        &mut self,
+        editor: gpui::EntityId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Choose file".into()),
+        });
+        cx.spawn_in(window, async move |workspace, cx| {
+            let result = picked.await;
+            _ = workspace.update_in(cx, |w, window, cx| match result {
+                Ok(Ok(Some(paths))) => {
+                    if let [path] = paths.as_slice() {
+                        w.review_data_file(editor, path.clone(), window, cx);
+                    }
+                }
+                Ok(Err(error)) => w.note(error.to_string(), cx),
+                _ => {}
+            });
+        })
+        .detach();
+    }
+
+    fn review_data_file(
+        &mut self,
+        editor: gpui::EntityId,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let resolved = spawn_blocking(cx.background_executor(), move || {
+            let picked = PickedFile::resolve(&path);
+            (path, picked)
+        });
+        cx.spawn_in(window, async move |workspace, cx| {
+            let (path, picked) = resolved.await;
+            _ = workspace.update_in(cx, |w, window, cx| {
+                let Some(tab) = w.data_tab(editor).filter(|tab| tab.can_reconnect()) else { return };
+                let target = picked.as_ref().map_or(path.as_path(), PickedFile::path);
+                let display = crate::ui::visible(&target.display().to_string()).display;
+                let message = if picked.is_some() {
+                    format!("Reconnect this file to Query {}?\n\n{display}\n\nSQL and displayed rows stay unchanged. Sharing requires a separate confirmation in AI Features.", tab.id + 1)
+                } else {
+                    format!("This file is missing, unreadable or unsupported.\n\n{display}\n\nChoose a replacement for Query {}?", tab.id + 1)
+                };
+                let mut buttons = Vec::new();
+                if picked.is_some() {
+                    buttons.push(PromptButton::new("Reconnect"));
+                }
+                buttons.push(PromptButton::new("Choose file…"));
+                buttons.push(PromptButton::cancel("Cancel"));
+                w.ask(&message, &buttons, window, cx, move |w, answer, window, cx| {
+                    if !w.data_tab(editor).is_some_and(|tab| tab.can_reconnect()) {
+                        return;
+                    }
+                    match (answer, picked) {
+                        (0, Some(file)) => w.record_data_file(editor, file, cx),
+                        (0, None) | (1, Some(_)) => w.pick_replacement(editor, window, cx),
+                        _ => {}
+                    }
+                });
+            });
+        }).detach();
     }
 
     /// A new query tab in front holding `text`, by its id, or `None` when none

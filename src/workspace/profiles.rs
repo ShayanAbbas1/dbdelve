@@ -4632,6 +4632,7 @@ impl Workspace {
                     .find(|t| t.id == tab.id && t.path == tab.path)
                 {
                     tab.saved_hash.clone_from(&current.saved_hash);
+                    tab.data_file_hint.clone_from(&current.data_file_hint);
                     tab.kept_mine = current.kept_mine;
                     tab.asking = current.asking;
                 }
@@ -5341,6 +5342,7 @@ fn first_buffer(name: Option<String>) -> Vec<store::StoredQueryTab> {
         schema: None,
         saved_hash: None,
         kept_mine: false,
+        data_file_hint: None,
         asking: false,
     }]
 }
@@ -6177,6 +6179,7 @@ remote_port = 5432
             schema: None,
             saved_hash: None,
             kept_mine: false,
+            data_file_hint: None,
             asking: false,
         };
         // A connection just made.
@@ -6205,6 +6208,7 @@ remote_port = 5432
             schema: None,
             saved_hash: None,
             kept_mine: false,
+            data_file_hint: None,
             asking: false,
         }];
         assert_eq!(stored_buffers(open.clone(), Some(3), None), open);

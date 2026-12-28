@@ -371,7 +371,7 @@ impl Profile {
             .queries
             .iter()
             .filter(|tab| tab.file_shared)
-            .filter_map(|tab| tab.data_file.as_ref())
+            .filter_map(QueryTab::data_file)
     }
 
     pub(crate) fn clear_file_grants(&mut self) {
@@ -391,10 +391,28 @@ impl Profile {
             .session
             .queries
             .iter()
-            .any(|tab| tab.data_file.is_some())
+            .any(|tab| tab.data_file().is_some())
         {
             Some(
                 "Share open files in AI Features. User-created in-memory tables and views are private.",
+            )
+        } else if self
+            .session
+            .queries
+            .iter()
+            .any(|tab| matches!(tab.source, DataSource::Checking(_)))
+        {
+            Some("Checking a data file. Share it in AI Features when the check finishes.")
+        } else if self
+            .session
+            .queries
+            .iter()
+            .any(|tab| matches!(tab.source, DataSource::Unavailable(_)))
+        {
+            Some("A data file could not be opened. Reconnect the file and share it in AI Features.")
+        } else if self.session.queries.iter().any(QueryTab::can_reconnect) {
+            Some(
+                "After a restart, reconnect the file with Reconnect file… and share it in AI Features. In-memory tables and views stay private.",
             )
         } else {
             Some(
@@ -4136,6 +4154,16 @@ impl EditMode {
     }
 }
 
+/// Only Ready participates in the separate file-sharing confirmation.
+/// A legacy scratch tab has no path hint and must go through the picker.
+pub(crate) enum DataSource {
+    None,
+    Reconnect(Option<PathBuf>),
+    Unavailable(PathBuf),
+    Checking(PathBuf),
+    Ready(crate::db::data_file::DataFile),
+}
+
 /// One query buffer, and everything that belongs to it.
 ///
 /// There used to be exactly one of these per profile, held directly on
@@ -4148,7 +4176,7 @@ pub(crate) struct QueryTab {
     pub(crate) id: u64,
     /// Session-only provenance. Restoring, duplicating or editing a buffer
     /// never opens a data file or grants an agent access to one.
-    pub(crate) data_file: Option<crate::db::data_file::DataFile>,
+    pub(crate) source: DataSource,
     pub(crate) file_shared: bool,
     pub(crate) editor: Entity<EditorState>,
     pub(crate) results: Entity<TableState<ResultGrid>>,
@@ -4677,6 +4705,29 @@ pub(crate) fn runs_at_once(engine: Engine, mode: Mode, statements: &[&str]) -> b
 }
 
 impl QueryTab {
+    pub(crate) fn data_file(&self) -> Option<&crate::db::data_file::DataFile> {
+        match &self.source {
+            DataSource::Ready(file) => Some(file),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn can_reconnect(&self) -> bool {
+        matches!(
+            self.source,
+            DataSource::Reconnect(_) | DataSource::Unavailable(_)
+        )
+    }
+
+    pub(crate) fn data_file_hint(&self) -> Option<&Path> {
+        match &self.source {
+            DataSource::Ready(file) => Some(file.path()),
+            DataSource::Reconnect(hint) => hint.as_deref(),
+            DataSource::Checking(path) | DataSource::Unavailable(path) => Some(path),
+            DataSource::None => None,
+        }
+    }
+
     fn grids(&self) -> impl Iterator<Item = &Entity<TableState<ResultGrid>>> {
         std::iter::once(&self.results)
             .chain(self.lent.iter().map(|(grid, _)| grid))
@@ -4873,9 +4924,15 @@ impl QueryTab {
             notice,
             scratch_unread,
         } = stored_text(profile_id, stored);
+        // Older builds saved only a scratch buffer. Offer the picker on
+        // nonempty restored scratch tabs without interpreting their SQL.
+        let reconnect = stored.data_file_hint.is_some() || (file.is_none() && !text.is_empty());
         let mut tab = Self::new(
             profile_id, stored.id, text, file, engine, sorting, row_limit, window, cx,
         );
+        if reconnect {
+            tab.source = DataSource::Reconnect(stored.data_file_hint.clone());
+        }
         tab.scratch_unread = scratch_unread;
         tab.queued_results = stored.queued_results;
         // Kept as written, and handed to the driver as data on the first
@@ -4927,7 +4984,7 @@ impl QueryTab {
             results: result_grid::new_grid(window, cx),
             query: QueryState::Idle,
             file,
-            data_file: None,
+            source: DataSource::None,
             file_shared: false,
             dirty,
             scratch_unread: false,
@@ -4981,6 +5038,10 @@ impl QueryTab {
             id: self.id,
             name: None,
             path: self.file.as_ref().map(|file| file.path.clone()),
+            data_file_hint: self
+                .data_file_hint()
+                .filter(|p| p.to_str().is_some())
+                .map(Path::to_owned),
             active,
             // The live queue is the truth once there is one; until the tab is
             // hydrated, what was written last time is.
@@ -7655,6 +7716,7 @@ mod tests {
             schema: None,
             saved_hash: None,
             kept_mine: false,
+            data_file_hint: None,
             asking: false,
         };
         let adopted = adopted(
@@ -7699,6 +7761,7 @@ mod tests {
                 schema: None,
                 saved_hash: None,
                 kept_mine: false,
+                data_file_hint: None,
                 asking: false,
             };
 
@@ -7724,6 +7787,7 @@ mod tests {
                 schema: None,
                 saved_hash: None,
                 kept_mine: false,
+                data_file_hint: None,
                 asking: false,
             };
             let StoredText {
@@ -7771,6 +7835,7 @@ mod tests {
                 schema: None,
                 saved_hash: None,
                 kept_mine: false,
+                data_file_hint: None,
                 asking: false,
             };
             let scratch = store::query_directory("dev")
@@ -7823,6 +7888,7 @@ mod tests {
                 schema: None,
                 saved_hash: None,
                 kept_mine: false,
+                data_file_hint: None,
                 asking: false,
             };
 
@@ -8144,6 +8210,7 @@ mod tests {
                     schema: None,
                     saved_hash: None,
                     kept_mine: false,
+                    data_file_hint: None,
                     asking: false,
                 })
                 .collect::<Vec<_>>()

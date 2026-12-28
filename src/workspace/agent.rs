@@ -33,7 +33,7 @@ use crate::{
         tools::Tool,
     },
     db::ConnectionConfig,
-    sql::{AgentVerdict, ApprovalKind, agent_gate_on, approval_kind, creates_index_concurrently},
+    sql::{AgentVerdict, ApprovalKind, agent_gate_for, approval_kind, creates_index_concurrently},
     ui::size_fact,
 };
 
@@ -1018,7 +1018,7 @@ impl Workspace {
             .session
             .queries
             .iter()
-            .filter_map(|tab| Some((tab.id, tab.data_file.as_ref()?.relation.clone())))
+            .filter_map(|tab| Some((tab.id, tab.data_file()?.relation.clone())))
             .collect();
         self.agent_visibility_blocks_commits = profile.config.commit_wait_on_file();
         self.agent_visibility_prompt = Some(profile.id.clone());
@@ -1098,8 +1098,7 @@ impl Workspace {
             for (tab_id, relation) in self.agent.visibility_files.drain(..) {
                 if let Some(tab) = profile.session.query_tab_mut(tab_id)
                     && tab
-                        .data_file
-                        .as_ref()
+                        .data_file()
                         .is_some_and(|file| file.relation == relation)
                 {
                     tab.file_shared = true;
@@ -1389,9 +1388,8 @@ impl Workspace {
                         (Status::RefusedByGate, CHANGED_SINCE_SHOWN.to_string(), None)
                     }
                     Some(profile)
-                        if agent_gate_on(
-                            profile.config.engine(),
-                            profile.config.agent_reads_are_held(),
+                        if agent_gate_for(
+                            &profile.config,
                             approval.server_version,
                             &approval.sql,
                             self.agent_mode(profile),
@@ -2528,13 +2526,7 @@ impl Workspace {
                 let sql = args.sql.unwrap_or_default();
                 let engine = resolved.config.engine();
                 let server_version = self.known_server_version(&resolved.id, &resolved.config);
-                let verdict = agent_gate_on(
-                    engine,
-                    resolved.config.agent_reads_are_held(),
-                    server_version,
-                    &sql,
-                    mode,
-                );
+                let verdict = agent_gate_for(&resolved.config, server_version, &sql, mode);
                 // Only ordinary reads may supply local chat data. Policy still
                 // decides whether they run automatically, wait or are denied.
                 if capture
@@ -2638,9 +2630,8 @@ impl Workspace {
                                 .find(|profile| profile.id == resolved.id && profile.agent_visible)
                                 .is_some_and(|profile| {
                                     profile.config == resolved.config
-                                        && agent_gate_on(
-                                            profile.config.engine(),
-                                            profile.config.agent_reads_are_held(),
+                                        && agent_gate_for(
+                                            &profile.config,
                                             server_version,
                                             &sql,
                                             self.agent_mode(profile),

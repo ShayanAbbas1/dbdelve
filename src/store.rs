@@ -562,6 +562,9 @@ pub struct StoredQueryTab {
     /// The file this tab is bound to, or absent for an untitled one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<PathBuf>,
+    /// For a reconnect prompt only. Never a SQL file binding or a grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_file_hint: Option<PathBuf>,
     #[serde(default)]
     pub active: bool,
     /// How many of this buffer's queued results are on disk, under
@@ -8025,6 +8028,7 @@ active = true
                     schema: None,
                     saved_hash: None,
                     kept_mine: false,
+                    data_file_hint: None,
                     asking: false,
                 },
                 StoredQueryTab {
@@ -8037,6 +8041,7 @@ active = true
                     schema: None,
                     saved_hash: None,
                     kept_mine: false,
+                    data_file_hint: None,
                     asking: false,
                 },
             ],

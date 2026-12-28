@@ -449,13 +449,7 @@ fn no_longer_admitted(
         .map_or(known, |approved| approved.server_version);
     let approved = waiting.work.approved().map(|approved| approved.verdict);
     let was_asked = approved.is_some();
-    let verdict = agent_gate_on(
-        config.engine(),
-        config.agent_reads_are_held(),
-        version,
-        sql,
-        mode,
-    );
+    let verdict = crate::sql::agent_gate_for(config, version, sql, mode);
     let gate = match (approved, AuditVerdict::held_by(verdict.clone())) {
         (Some(AuditVerdict::Run), None) => None,
         (was, now) if was == now => None,

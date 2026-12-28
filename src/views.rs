@@ -895,7 +895,14 @@ fn render_query_surface(
         &tab.query,
         tab.file
             .as_ref()
-            .and_then(|file| render_file_banner(tab.id, file, cx)),
+            .and_then(|file| render_file_banner(tab.id, file, cx))
+            .or_else(|| {
+                profile
+                    .config
+                    .lives_with_its_connection()
+                    .then(|| data_file_banner(tab, cx))
+                    .flatten()
+            }),
         if row_panel.is_some() {
             render_query_toolbar(
                 in_split,
@@ -938,6 +945,47 @@ fn render_query_surface(
             bottom.map(|body| inactive_preview(body, pane, cx))
         },
         cx,
+    )
+}
+
+fn data_file_banner(tab: &QueryTab, cx: &mut Context<Workspace>) -> Option<AnyElement> {
+    use crate::session::DataSource;
+    let label = match &tab.source {
+        DataSource::Reconnect(Some(path)) | DataSource::Unavailable(path) => format!(
+            "Disconnected · {}",
+            crate::ui::visible(&crate::sql_file::file_name(path)).display
+        ),
+        DataSource::Reconnect(None) => "Choose a file to reconnect this restored tab".into(),
+        DataSource::Checking(_) => "Checking data file…".into(),
+        _ => return None,
+    };
+    let t = *theme(cx);
+    let editor = tab.editor.entity_id();
+    Some(
+        control_row()
+            .gap(px(layout::SPACE_SM))
+            .border_b_1()
+            .border_color(t.border)
+            .text_size(px(layout::chrome(layout::TEXT_SM)))
+            .text_color(t.text_muted)
+            .child(div().flex_1().min_w_0().truncate().child(label))
+            .when(tab.can_reconnect(), |row| {
+                row.child(
+                    div().debug_selector(|| "reconnect-file".into()).child(
+                        button(
+                            "reconnect-file",
+                            "Reconnect file…",
+                            Tone::Quiet,
+                            Control::Compact,
+                            t,
+                        )
+                        .on_click(cx.listener(move |w, _, window, cx| {
+                            w.reconnect_data_file(editor, window, cx)
+                        })),
+                    ),
+                )
+            })
+            .into_any_element(),
     )
 }
 

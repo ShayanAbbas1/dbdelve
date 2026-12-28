@@ -638,11 +638,17 @@ These dashboards are snapshots. Run a new query for updated rows.
   still apply. Agent SQL cannot read paths or URLs or write to DuckDB.
 - If a file moves, disappears or changes on disk, reads of the set stop.
   Close the affected tab and reopen and share the file to use the new
-  version. Reopening the same path gives the same name.
+  version. Reopening the same path gives the same name. Changing only
+  extended attributes, such as Finder's last-used date, keeps access.
 - Closing the last shared tab for a file removes it from future calls.
-  Hiding the connection or restarting clears file grants. Restoring or
-  editing a query never grants access. Already delivered rows and saved
-  dashboard snapshots can still contain file data.
+  Hiding the connection or restarting clears file grants. Already delivered
+  rows and saved dashboard snapshots can still contain file data.
+- After restarting, choose **Reconnect file…** on the restored tab or in
+  **AI Features**. Check the full path and click **Reconnect**. If the file
+  is missing, choose its replacement. For older tabs without a saved path,
+  the picker opens first. Reconnecting keeps your SQL and displayed rows
+  intact. Confirm **Share open files…** separately to grant access again.
+  Restoring or editing SQL never grants access.
 
 Agent integration is available on macOS and Linux.
 

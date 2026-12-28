@@ -1488,7 +1488,17 @@ fn render_ai_connections(
 ) -> AnyElement {
     let mut rows: Vec<AnyElement> = Vec::new();
     for (index, profile) in workspace.profiles.iter().enumerate() {
-        if !profile.agent_visible && !workspace.ai_listed_profiles.contains(&profile.id) {
+        let files = profile.config.lives_with_its_connection();
+        let reconnect = files
+            && profile
+                .session
+                .queries
+                .iter()
+                .any(crate::session::QueryTab::can_reconnect);
+        if !reconnect
+            && !profile.agent_visible
+            && !workspace.ai_listed_profiles.contains(&profile.id)
+        {
             continue;
         }
         let id = profile.id.clone();
@@ -1497,7 +1507,7 @@ fn render_ai_connections(
         let subtitle = format!(
             "{} \u{b7} {}",
             profile.config.engine().label(),
-            profile.mode.label()
+            workspace.agent_mode(profile).label()
         );
         let privileged_warning = workspace.agent_privileged_warning(profile);
         rows.push(
@@ -1555,32 +1565,29 @@ fn render_ai_connections(
                             )
                         }),
                 )
-                .when(
-                    visible && profile.config.lives_with_its_connection(),
-                    |row| {
-                        row.child(
-                            button(
-                                ("share-open-files", index),
-                                "Share open files…",
-                                Tone::Quiet,
-                                Control::Compact,
-                                t,
-                            )
-                            .disabled(
-                                !profile
-                                    .session
-                                    .queries
-                                    .iter()
-                                    .any(|tab| tab.data_file.is_some() && !tab.file_shared),
-                            )
-                            .on_click(cx.listener(
-                                move |workspace, _: &ClickEvent, _, cx| {
-                                    workspace.open_agent_visibility(index, cx);
-                                },
-                            )),
+                .when(visible && files, |row| {
+                    row.child(
+                        button(
+                            ("share-open-files", index),
+                            "Share open files…",
+                            Tone::Quiet,
+                            Control::Compact,
+                            t,
                         )
-                    },
-                )
+                        .disabled(
+                            !profile
+                                .session
+                                .queries
+                                .iter()
+                                .any(|tab| tab.data_file().is_some() && !tab.file_shared),
+                        )
+                        .on_click(cx.listener(
+                            move |workspace, _: &ClickEvent, _, cx| {
+                                workspace.open_agent_visibility(index, cx);
+                            },
+                        )),
+                    )
+                })
                 .child(
                     div()
                         .debug_selector(move || format!("settings-ai-conn-switch-{index}"))
@@ -1615,6 +1622,55 @@ fn render_ai_connections(
                 )
                 .into_any_element(),
         );
+        if reconnect {
+            for tab in profile
+                .session
+                .queries
+                .iter()
+                .filter(|tab| tab.can_reconnect())
+            {
+                let editor = tab.editor.entity_id();
+                let id = profile.id.clone();
+                let number = tab.id + 1;
+                let mut title = format!("Query {number}");
+                if let Some(path) = tab.data_file_hint() {
+                    title.push_str(" · ");
+                    title.push_str(&crate::ui::visible(&crate::sql_file::file_name(path)).display);
+                }
+                rows.push(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(layout::SPACE_SM))
+                        .px(px(layout::SPACE_MD))
+                        .py(px(layout::SPACE_XS))
+                        .text_size(px(layout::chrome(layout::TEXT_SM)))
+                        .child(div().flex_1().min_w_0().truncate().child(title))
+                        .child(
+                            div()
+                                .debug_selector(move || {
+                                    format!("settings-reconnect-{index}-{number}")
+                                })
+                                .child(
+                                    button(
+                                        ("reconnect", editor),
+                                        "Reconnect file…",
+                                        Tone::Quiet,
+                                        Control::Compact,
+                                        t,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |w, _: &ClickEvent, window, cx| {
+                                            w.ai_listed_profiles.insert(id.clone());
+                                            w.reconnect_data_file(editor, window, cx);
+                                        },
+                                    )),
+                                ),
+                        )
+                        .into_any_element(),
+                );
+            }
+        }
     }
 
     let addable: Vec<(usize, String)> = workspace
