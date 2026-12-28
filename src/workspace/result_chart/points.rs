@@ -213,7 +213,7 @@ impl Domain {
         }
         // Inspect short lists only. For dense plots reserve room for a
         // truncated label without scanning every band on each hover.
-        let chars = if labels.len() as f32 * 3. * font <= width {
+        let chars = if labels.len() <= 32 {
             labels
                 .iter()
                 .map(|s| s.chars().take(12).count())
@@ -722,6 +722,11 @@ mod tests {
         );
         assert_eq!(Domain(0., 5.).band_ticks(&months, 80., 12.), [0., 5.]);
         assert_eq!(Domain(4., 4.).band_ticks(&months, 0., 12.), [4.]);
+        let seven = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul"].map(String::from);
+        assert_eq!(
+            Domain(0., 6.).band_ticks(&seven, 250., 12.),
+            [0., 2., 4., 6.]
+        );
         let dense = vec!["long label".to_string(); 2_000];
         let ticks = Domain(2., 1_999.).band_ticks(&dense, 650., 12.);
         assert!((3..=6).contains(&ticks.len()));
