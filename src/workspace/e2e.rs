@@ -59374,7 +59374,7 @@ fn dashboard_rows_reflow_without_losing_the_range_or_hiding_the_last_card(cx: &m
 /// Timings include GPUI event dispatch, projection, layout and paint in the
 /// normal workspace. The headless platform does not present to a GPU.
 #[gpui::test]
-#[ignore = "measures release dashboard scrolling and linked filters at the combined row limit"]
+#[ignore = "measures dashboard scrolling and linked filters across 2,000 rows"]
 fn benchmark_full_board(cx: &mut TestAppContext) {
     use super::board_data::{self, Board, Dataset};
     use gpui::{Modifiers, MouseButton, ScrollDelta, ScrollWheelEvent, TouchPhase, point, px};
@@ -59419,10 +59419,7 @@ fn benchmark_full_board(cx: &mut TestAppContext) {
         cx.simulate_resize(gpui::size(px(1440.), px(960.)));
         settle(cx);
         let data: Vec<_> = (0..8).map(dataset).collect();
-        assert_eq!(
-            data.iter().map(|d| d.data.rows.len()).sum::<usize>(),
-            board_data::LIMIT
-        );
+        assert_eq!(data.iter().map(|d| d.data.rows.len()).sum::<usize>(), 2_000);
         let heatmap =
             json!({"kind":"heatmap","x":"day","group":"site","y":"value","aggregate":"avg"});
         let mixed = [
@@ -59583,6 +59580,7 @@ fn benchmark_full_board(cx: &mut TestAppContext) {
                 report(&label, "clear", clear);
                 cx.simulate_keystrokes("secondary-w");
                 settle(cx);
+                click_selector(cx, "board-leave-discard");
                 assert!(workspace.read_with(cx, |w, _| w.board().is_none()));
             }
         }
