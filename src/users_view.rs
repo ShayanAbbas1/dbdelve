@@ -6,20 +6,20 @@
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, Context, Corners, EventEmitter, FocusHandle, FontWeight, InteractiveElement,
+    AnyElement, App, Context, Corners, EventEmitter, FocusHandle, FontWeight, InteractiveElement,
     IntoElement, ParentElement, Pixels, Render, ScrollHandle, SharedString,
     StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px, relative,
 };
 use gpui_component::{
     Disableable as _, Icon,
     button::Button,
-    menu::{ContextMenuExt as _, PopupMenuItem},
+    menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem},
 };
 
 use crate::actions::{UsersListFirst, UsersListLast, UsersListNext, UsersListPrevious};
 use crate::db::roles::{Reach, Reports, Role, Roles};
 use crate::icons::icon;
-use crate::theme::{ConnectionColor, Theme, fonts, layout, theme};
+use crate::theme::{ConnectionColor, Theme, fonts, layout, popup_theme, theme};
 use crate::ui::{self, Control, Tone};
 
 /// What has been read of something, for a part of the tab that waits on it.
@@ -90,6 +90,33 @@ impl RoleAction {
         }
     }
 
+    fn icon(self) -> &'static str {
+        match self {
+            RoleAction::NewUser => icon::NEW_USER,
+            RoleAction::NewRole => icon::USERS,
+            RoleAction::Edit => icon::EDIT,
+            RoleAction::ResetPassword => icon::PASSWORD,
+            RoleAction::ShowGrants => icon::SHIELD,
+            RoleAction::Deactivate => icon::DEACTIVATE,
+            RoleAction::Reactivate | RoleAction::AllowLogin => icon::ALLOW_LOGIN,
+            // Not the trash: it copies the statement and drops nothing.
+            RoleAction::CopyDropRole | RoleAction::CopyDropUser => icon::COPY,
+        }
+    }
+
+    /// Whether a menu puts a separator above it: what only copies and what
+    /// turns a login on or off each stand apart from the rest.
+    fn starts_section(self) -> bool {
+        matches!(
+            self,
+            RoleAction::CopyDropRole
+                | RoleAction::CopyDropUser
+                | RoleAction::Deactivate
+                | RoleAction::Reactivate
+                | RoleAction::AllowLogin
+        )
+    }
+
     /// What the tab is asked for `name`, which the two New ones ignore.
     pub fn event(self, name: &str) -> UsersEvent {
         let name = name.to_string();
@@ -104,6 +131,36 @@ impl RoleAction {
             RoleAction::Reactivate | RoleAction::AllowLogin => UsersEvent::SetLogin(name, true),
         }
     }
+}
+
+/// `actions` as menu items, each running `run`: the one menu a right click
+/// opens in the tab and on the connections tree's Users and roles rows.
+pub fn action_items(
+    mut menu: PopupMenu,
+    actions: &[RoleAction],
+    cx: &App,
+    run: impl Fn(RoleAction, &mut Window, &mut App) + Clone + 'static,
+) -> PopupMenu {
+    let danger = popup_theme(cx).danger;
+    for &action in actions {
+        if action.starts_section() {
+            menu = menu.separator();
+        }
+        // The margin doubles the menu's own gap. Every item here has an icon,
+        // so the labels stay in line.
+        let glyph = icon(action.icon())
+            .mr_1()
+            .when(action == RoleAction::Deactivate, |glyph| {
+                glyph.text_color(danger)
+            });
+        let run = run.clone();
+        menu = menu.item(
+            PopupMenuItem::new(action.label())
+                .icon(glyph)
+                .on_click(move |_, window, cx| run(action, window, cx)),
+        );
+    }
+    menu
 }
 
 /// What a group row and the Users and roles row offer where roles are
@@ -132,17 +189,16 @@ pub fn role_actions(role: &Role, edits: bool) -> Vec<RoleAction> {
         };
         return vec![RoleAction::ShowGrants, drop];
     }
-    let mut actions = vec![RoleAction::Edit];
+    let mut actions = vec![RoleAction::Edit, RoleAction::ShowGrants];
     if is_login(role) {
         actions.push(RoleAction::ResetPassword);
     }
-    actions.push(RoleAction::ShowGrants);
+    actions.push(RoleAction::CopyDropRole);
     match (role.login, role.deactivated()) {
         (true, _) => actions.push(RoleAction::Deactivate),
         (false, true) => actions.push(RoleAction::Reactivate),
         (false, false) => actions.push(RoleAction::AllowLogin),
     }
-    actions.push(RoleAction::CopyDropRole);
     actions
 }
 
@@ -743,10 +799,10 @@ impl UsersView {
                         }
                     }),
                 )
-                .context_menu(move |menu, _, _| {
+                .context_menu(move |menu, _, cx| {
                     let (view, name) = (menu_view.clone(), menu_name.clone());
-                    actions.iter().fold(menu, |menu, action| {
-                        menu.item(action_item(*action, &name, &view))
+                    action_items(menu, &actions, cx, move |action, _, cx| {
+                        _ = view.update(cx, |_, cx| cx.emit(action.event(&name)));
                     })
                 })
         });
@@ -1223,19 +1279,6 @@ fn status_pill(status: Status, t: Theme) -> impl IntoElement {
     )
 }
 
-/// A menu item running `action` on `name` through the tab's own event, the
-/// code path its button takes.
-fn action_item(
-    action: RoleAction,
-    name: &str,
-    view: &gpui::WeakEntity<UsersView>,
-) -> PopupMenuItem {
-    let (view, name) = (view.clone(), name.to_string());
-    PopupMenuItem::new(action.label()).on_click(move |_, _, cx| {
-        _ = view.update(cx, |_, cx| cx.emit(action.event(&name)));
-    })
-}
-
 /// A button drawn as a hairline outline, its label in `ink`.
 fn outline_button(
     id: &'static str,
@@ -1447,16 +1490,16 @@ mod tests {
         };
         assert_eq!(
             role_actions(&role("ana", true), true),
-            [Edit, ResetPassword, ShowGrants, Deactivate, CopyDropRole]
+            [Edit, ShowGrants, ResetPassword, CopyDropRole, Deactivate]
         );
         assert_eq!(
             role_actions(&off, true),
-            [Edit, ResetPassword, ShowGrants, Reactivate, CopyDropRole],
+            [Edit, ShowGrants, ResetPassword, CopyDropRole, Reactivate],
             "a turned off login is brought back, not deactivated again"
         );
         assert_eq!(
             role_actions(&role("reporting", false), true),
-            [Edit, ShowGrants, AllowLogin, CopyDropRole],
+            [Edit, ShowGrants, CopyDropRole, AllowLogin],
             "a NOLOGIN role has nothing to switch off and no password to reset"
         );
         assert_eq!(new_actions(true), [NewUser, NewRole]);
