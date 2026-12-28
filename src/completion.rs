@@ -2422,8 +2422,28 @@ fn room_for_value(mut rest: &str, engine: Engine) -> bool {
                 || tail.starts_with([')', ',', ';'])
                 || tail.starts_with("::") && engine.spec().sql.postfix_cast();
         }
-        if word.eq_ignore_ascii_case("straight_join") {
-            return engine.spec().sql.straight_join();
+        if let Some(required) = engine.spec().sql.following_clause(word) {
+            rest = tail;
+            for expected in required {
+                let Some((word, next)) = next_word(rest, engine) else {
+                    return false;
+                };
+                if !word.eq_ignore_ascii_case(expected) {
+                    return false;
+                }
+                rest = next;
+            }
+            return true;
+        }
+        if word.eq_ignore_ascii_case("collate") {
+            return next_word(tail, engine).is_some_and(|(name, rest)| {
+                if name.is_empty() {
+                    return rest.starts_with(['`', '"']) && name_end(rest, 0, engine).is_some();
+                }
+                name.starts_with(|c: char| c.is_alphabetic() || c == '_')
+                    && !is_keyword(name)
+                    && !opens_clause(name)
+            });
         }
         if word.eq_ignore_ascii_case("qualify") {
             // Skip unary NOT, but keep rejecting a column followed by NOT IN,
@@ -3350,14 +3370,20 @@ fn sources(statement: &str, engine: Engine) -> Vec<Source> {
         let function = arguments.is_some_and(changes_columns);
         // A table function's alias follows the closing parenthesis and
         // optional WITH ORDINALITY. No argument can be its alias.
-        let mut after = match arguments {
-            Some(args) => {
-                let end = statement.len() - args.len()
-                    + reach_ahead(args, engine).1.unwrap_or(args.len());
-                ranges.partition_point(|range| range.start < end)
-            }
-            None => index + 2,
+        let after_list = |args: &str| {
+            let end =
+                statement.len() - args.len() + reach_ahead(args, engine).1.unwrap_or(args.len());
+            ranges.partition_point(|range| range.start < end)
         };
+        let mut after = arguments.map_or(index + 2, after_list);
+        let partition = |token: &str| token.eq_ignore_ascii_case("partition");
+        if arguments.is_none()
+            && engine.spec().sql.partition_selection()
+            && tokens.get(after).is_some_and(|token| partition(token))
+            && let Some(partitions) = list(after)
+        {
+            after = after_list(partitions);
+        }
         if function
             && let Some([with, ordinality]) = tokens.get(after..after + 2)
             && with.eq_ignore_ascii_case("with")
@@ -3369,7 +3395,9 @@ fn sources(statement: &str, engine: Engine) -> Vec<Source> {
             .get(after)
             .is_some_and(|token| token.eq_ignore_ascii_case("as"));
         let at = after + usize::from(named);
-        let alias = tokens.get(at).filter(|alias| !is_keyword(alias));
+        let alias = tokens
+            .get(at)
+            .filter(|alias| !is_keyword(alias) || (partition(alias) && list(at).is_some()));
         let doubtful = !named && alias.is_some_and(|alias| opens_clause(alias));
         let pivots = |alias: &&&str| {
             ["pivot", "unpivot"]
@@ -4796,6 +4824,58 @@ mod tests {
                 .joins("SELECT * FROM orders() o JOIN ", &mut Vec::new())
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn a_complete_clause_after_an_enum_leaves_room_for_its_value() {
+        for engine in [Engine::MySql, Engine::MariaDb] {
+            for sql in [
+                "INSERT INTO accounts SET status = | ON DUPLICATE KEY UPDATE note = 'existing'",
+                "INSERT INTO accounts SET status = | ON /* keep */ DUPLICATE KEY UPDATE note = 'x'",
+                "SELECT * FROM accounts WHERE status = | COLLATE utf8mb4_bin",
+                "SELECT * FROM accounts WHERE status = | LOCK IN SHARE MODE",
+                "SELECT * FROM accounts WHERE status = | LOCK IN /* keep */ SHARE MODE",
+            ] {
+                assert_eq!(
+                    accepted_on(engine, sql),
+                    Some(sql.replace('|', "'draft'")),
+                    "{sql}"
+                );
+            }
+            for suffix in [
+                "ON",
+                "ON DUPLICATE KEY",
+                "LOCK IN SHARE",
+                "LOCK(id)",
+                "COLLATE(id)",
+                "DEFAULT ON DUPLICATE KEY UPDATE note = 'x'",
+                "note COLLATE utf8mb4_bin",
+            ] {
+                let sql = format!("SELECT * FROM accounts WHERE status = | {suffix}");
+                assert!(values_on(engine, &sql).is_empty(), "{sql}");
+            }
+        }
+        assert!(values("SELECT * FROM accounts WHERE status = | LOCK IN SHARE MODE").is_empty());
+    }
+
+    #[test]
+    fn partition_selection_precedes_the_alias_and_keeps_the_table_columns() {
+        for engine in [Engine::MySql, Engine::MariaDb] {
+            for sql in [
+                "SELECT accounts.| FROM accounts PARTITION (p0)",
+                "SELECT a.| FROM accounts PARTITION (p0) a",
+                "SELECT orders.| FROM accounts PARTITION (p0, p1) AS orders",
+            ] {
+                let fields = labels_on(engine, sql);
+                assert!(fields.iter().any(|s| s == "email"), "{sql}");
+                assert!(!fields.iter().any(|s| s == "total"), "{sql}");
+            }
+            let sql = "SELECT * FROM accounts PARTITION (p0) AS a WHERE a.status = |";
+            assert_eq!(values_on(engine, sql), ["'draft'", "'in progress'"]);
+            assert!(labels_on(engine, "SELECT a.| FROM accounts(1) AS a").is_empty());
+        }
+        assert!(labels("SELECT accounts.| FROM accounts partition (p0)").is_empty());
+        assert!(labels("SELECT a.| FROM accounts AS a (id, address)").is_empty());
     }
 
     #[test]

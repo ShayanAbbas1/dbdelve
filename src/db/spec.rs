@@ -701,8 +701,25 @@ impl SqlSpec {
             && (word.eq_ignore_ascii_case("format") || word.eq_ignore_ascii_case("settings"))
     }
 
-    /// Whether STRAIGHT_JOIN is a join keyword in its own right.
-    pub fn straight_join(&self) -> bool {
+    /// Remaining words required for a dialect-specific clause that can
+    /// follow an expression. A lone ON or LOCK is not enough.
+    pub fn following_clause(&self, first: &str) -> Option<&'static [&'static str]> {
+        if !matches!(self.parser_dialect, ParserDialect::MySql) {
+            return None;
+        }
+        if first.eq_ignore_ascii_case("straight_join") {
+            Some(&[])
+        } else if first.eq_ignore_ascii_case("on") {
+            Some(&["duplicate", "key", "update"])
+        } else if first.eq_ignore_ascii_case("lock") {
+            Some(&["in", "share", "mode"])
+        } else {
+            None
+        }
+    }
+
+    /// Whether PARTITION (...) selects partitions before a table alias.
+    pub fn partition_selection(&self) -> bool {
         matches!(self.parser_dialect, ParserDialect::MySql)
     }
 

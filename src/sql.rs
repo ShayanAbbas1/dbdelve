@@ -2966,6 +2966,7 @@ struct TsqlScan {
     words: Vec<Range<usize>>,
     brackets: Vec<Range<usize>>,
     nested_comments: Vec<Range<usize>>,
+    unfinished_nested: Option<Range<usize>>,
 }
 
 /// Only bare words can be GO, BEGIN or END. Keep the spans the grammar
@@ -2997,9 +2998,11 @@ fn tsql_scan(text: &str) -> TsqlScan {
                 let close = block_comment_end(text, index, true);
                 let end = close.unwrap_or(text.len());
                 if text[index + 2..end].contains("/*") {
-                    // Leave an unclosed opener visible to the grammar.
-                    let start = if close.is_some() { index } else { index + 2 };
-                    scan.nested_comments.push(start..end);
+                    if close.is_some() {
+                        scan.nested_comments.push(index..end);
+                    } else {
+                        scan.unfinished_nested = Some(index + 2..end);
+                    }
                 }
                 end - index
             }
@@ -3070,6 +3073,11 @@ fn tsql_masked(text: &str) -> (Vec<Range<usize>>, String) {
     // so a semicolon after an inner close cannot expose a statement in it.
     for comment in scan.nested_comments {
         masked[comment].fill(b' ');
+    }
+    // Keep the opening /* and a nonblank tail on an unfinished comment.
+    // With whitespace alone the grammar can drop the surrounding BEGIN.
+    if let Some(body) = scan.unfinished_nested {
+        masked[body].fill(b'x');
     }
     for bracket in scan.brackets {
         masked[bracket.clone()].fill(b'_');
@@ -8838,6 +8846,23 @@ mod tests {
             tsql("SELECT [x]]y;z], [ünï;code] FROM t; SELECT 2"),
             ["SELECT [x]]y;z], [ünï;code] FROM t", "SELECT 2"]
         );
+    }
+
+    #[test]
+    fn an_unfinished_nested_comment_does_not_drop_its_batch() {
+        for sql in [
+            "BEGIN SELECT 1 /* a /* b */; SELECT 2; END",
+            "BEGIN SELECT 1 /* a /* b */; SELECT 2; END\nGO",
+            "BEGIN SELECT 1; SELECT 2 /* a /* b */; SELECT 3; END",
+        ] {
+            assert_eq!(one_batch(Engine::SqlServer, sql).unwrap(), sql);
+            assert_eq!(tsql(sql), [sql]);
+            assert_eq!(
+                queued_batches(sql).as_slice(),
+                std::slice::from_ref(&(0..sql.len()))
+            );
+        }
+        assert!(tsql("/* a /* b */; SELECT 2; END */").is_empty());
     }
 
     #[test]
