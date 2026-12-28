@@ -2045,7 +2045,9 @@ impl Connection {
         // query through it, so the lock has to go before the question is asked.
         drop(held);
         drop(client);
-        (result.edit, result.read_only_reason) = self.edit_target(sql, &probed);
+        if !fetch.skip_edit_target {
+            (result.edit, result.read_only_reason) = self.edit_target(sql, &probed);
+        }
 
         Ok(result)
     }

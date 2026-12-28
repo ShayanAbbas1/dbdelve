@@ -225,6 +225,14 @@ fn sample_into(
     result: &db::QueryResult,
     budget: &mut Budget,
 ) -> Result<Arc<db::QueryResult>, String> {
+    // Spatial rendering can shrink the raw bytes that stopped a preview.
+    // Never accept that shorter prefix as a successful refresh.
+    if result.bytes >= MAX_DATA
+        && result.rows.len() < LIMIT
+        && (result.capped_from.is_some() || result.stopped.is_some())
+    {
+        return Err(LARGE.into());
+    }
     let rows = &result.rows[..result.rows.len().min(LIMIT)];
     let bytes = rows.iter().map(db::Row::text_len).sum::<usize>();
     if result.columns.len() > MAX_COLUMNS
@@ -1285,6 +1293,19 @@ mod tests {
                 .get(1),
             Some("42")
         );
+    }
+
+    #[test]
+    fn a_byte_stop_cannot_be_hidden_by_shorter_rendered_cells() {
+        let mut data = db::result(&["location"], &[&[Some("POINT(1 2)")]]);
+        data.bytes = MAX_DATA;
+        data.stopped = Some(db::Stopped::AtLimit);
+        assert!(bounded(&data).is_err());
+        data.stopped = None;
+        data.capped_from = Some(10);
+        assert!(bounded(&data).is_err());
+        data.bytes = 10;
+        assert!(bounded(&data).is_ok());
     }
 
     #[test]

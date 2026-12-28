@@ -3394,6 +3394,9 @@ impl Workspace {
         for profile in &self.profiles {
             *ids.entry(profile.id.as_str()).or_default() += 1;
         }
+        for missing in &self.unavailable {
+            *ids.entry(missing.id.as_str()).or_default() += 1;
+        }
         self.profiles.iter().filter(move |profile| {
             profile.agent_visible
                 && profile.agent_session_available()
@@ -3424,6 +3427,9 @@ impl Workspace {
 
     /// The profile with this id, when exactly one has it.
     pub(crate) fn sole_profile(&self, id: &str) -> Option<&Profile> {
+        if self.unavailable.iter().any(|entry| entry.id == id) {
+            return None;
+        }
         let mut same = self.profiles.iter().filter(|profile| profile.id == id);
         match (same.next(), same.next()) {
             (Some(profile), None) => Some(profile),

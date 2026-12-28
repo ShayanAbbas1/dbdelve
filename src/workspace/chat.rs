@@ -100,6 +100,19 @@ fn attached_columns(columns: &[db::Column]) -> Option<String> {
 const CHART: &str = "```dbdelve-chart";
 const DASHBOARD: &str = "```dbdelve-dashboard";
 
+fn proposal_markers<'a>(
+    text: &'a str,
+    marker: &'a str,
+) -> impl Iterator<Item = (&'a str, &'a str)> {
+    text.match_indices(marker).filter_map(move |(at, _)| {
+        let prefix = &text[..at];
+        let suffix = &text[at + marker.len()..];
+        ((prefix.is_empty() || prefix.ends_with('\n'))
+            && (suffix.is_empty() || suffix.starts_with(['\r', '\n'])))
+        .then_some((prefix, suffix))
+    })
+}
+
 // A literal triple backtick in a title or a Luau string is not a closing fence.
 fn split_proposal(block: &str) -> Option<(&str, &str)> {
     if !block.starts_with(['\r', '\n']) {
@@ -119,7 +132,7 @@ fn split_proposal(block: &str) -> Option<(&str, &str)> {
 }
 
 fn chart_spec(text: &str, columns: &[db::Column]) -> Option<Spec> {
-    let (json, _) = split_proposal(text.rsplit_once(CHART)?.1)?;
+    let (json, _) = split_proposal(proposal_markers(text, CHART).last()?.1)?;
     let mut object = visual::chart_fields(json).ok()?;
     visual::resolve_columns(&mut object, &["x", "y"], columns).ok()?;
     let spec: Spec = serde_json::from_value(object).ok()?;
@@ -129,7 +142,7 @@ fn chart_spec(text: &str, columns: &[db::Column]) -> Option<Spec> {
 fn proposal_prose(text: &str, marker: &str) -> String {
     let mut prose = String::new();
     let mut tail = text;
-    while let Some((before, block)) = tail.split_once(marker) {
+    while let Some((before, block)) = proposal_markers(tail, marker).next() {
         let Some((_, after)) = split_proposal(block) else {
             break;
         };
@@ -141,8 +154,8 @@ fn proposal_prose(text: &str, marker: &str) -> String {
 }
 
 fn dashboard_block(text: &str) -> Option<&str> {
-    let (prefix, fenced) = text.rsplit_once(DASHBOARD)?;
-    if prefix.contains(CHART) {
+    let (prefix, fenced) = proposal_markers(text, DASHBOARD).last()?;
+    if proposal_markers(prefix, CHART).next().is_some() {
         return None;
     }
     Some(split_proposal(fenced)?.0)
@@ -894,10 +907,12 @@ Use bar, line, area or scatter. Use distinct exact names or zero-based indexes f
                         turn.results = results;
                     } else if !chat.connections.is_empty()
                         && turn.source.is_none()
-                        && turn.text.contains(DASHBOARD)
+                        && proposal_markers(&turn.text, DASHBOARD).next().is_some()
                     {
                         turn.bind_query_dashboard(verified.take());
-                    } else if turn.source.is_some() && turn.text.contains(DASHBOARD) {
+                    } else if turn.source.is_some()
+                        && proposal_markers(&turn.text, DASHBOARD).next().is_some()
+                    {
                         if let Some(grid) =
                             grid.filter(|g| Some(g.fetched_revision()) == turn.source)
                             && let Some(source) = dashboard_proposal(&turn.text, grid.columns())
@@ -908,7 +923,9 @@ Use bar, line, area or scatter. Use distinct exact names or zero-based indexes f
                                 "\nCannot open this dashboard. Check the proposal and active result.",
                             );
                         }
-                    } else if turn.source.is_some() && turn.text.contains(CHART) {
+                    } else if turn.source.is_some()
+                        && proposal_markers(&turn.text, CHART).next().is_some()
+                    {
                         if let Some(grid) =
                             grid.filter(|g| Some(g.fetched_revision()) == turn.source)
                             && let Some(spec) = chart_spec(&turn.text, grid.columns())
@@ -2331,6 +2348,12 @@ mod tests {
 
     #[test]
     fn proposals_keep_trailing_examples_and_literal_backticks() {
+        let query = "Warning: ```dbdelve-chart\n```sql\nSELECT '```dbdelve-dashboard';\n```";
+        assert!(dashboard_block(query).is_none());
+        assert_eq!(proposal_prose(query, CHART), query);
+        let mixed = format!("{CHART}\n{{\"kind\":\"line\",\"x\":0,\"y\":1}}\n```\n{query}");
+        assert!(chart_spec(&mixed, &columns(2)).is_some());
+        assert_eq!(proposal_prose(&mixed, CHART), query);
         let layout = r#"{"title":"```","cards":[{"kind":"table","title":"Rows"}]}"#;
         let reply = format!("Here\n{DASHBOARD}\r\n{layout}\r\n```\r\nCheck totals.");
         assert_eq!(dashboard_block(&reply), Some(layout));

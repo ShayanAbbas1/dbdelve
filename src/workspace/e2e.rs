@@ -18923,6 +18923,16 @@ fn a_repeated_id_is_never_offered_to_agents(cx: &mut TestAppContext) {
                 Ok("solo")
             );
         });
+        workspace.update(cx, |w, _| {
+            w.unavailable = store::decode_profiles(
+                "[[profiles]]\nid = \"solo\"\nname = \"Future\"\nengine = \"future\"\n",
+                &[],
+            )
+            .unwrap()
+            .unavailable;
+            assert!(w.sole_profile("solo").is_none());
+            assert!(w.agent_choices().is_empty());
+        });
         quit(workspace, cx);
     });
 }
