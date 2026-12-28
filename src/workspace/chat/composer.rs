@@ -12,6 +12,22 @@ fn picker_menu(menu: PopupMenu, scrollable: bool) -> PopupMenu {
         .scrollable(scrollable)
 }
 
+// GPUI measures tooltips independently of the panel. Give long connection
+// names and model IDs a line width even in a narrow window.
+fn picker_tip(text: String) -> impl Fn(&mut Window, &mut gpui::App) -> gpui::AnyView {
+    let text = gpui::SharedString::from(text);
+    move |window, cx| {
+        let text = text.clone();
+        let width = px(layout::AGENT_PANEL_WIDTH)
+            .min(window.viewport_size().width - px(4. * layout::SPACE_LG))
+            .max(px(1.));
+        gpui_component::tooltip::Tooltip::element(move |_, _| {
+            div().max_w(width).whitespace_normal().child(text.clone())
+        })
+        .build(window, cx)
+    }
+}
+
 fn choice(selector: String, title: String, detail: String, checked: bool) -> PopupMenuItem {
     let label = if detail.is_empty() {
         title.clone()
@@ -21,7 +37,6 @@ fn choice(selector: String, title: String, detail: String, checked: bool) -> Pop
     PopupMenuItem::element(move |_, cx| {
         let t = popup_theme(cx);
         let selector = selector.clone();
-        let full_title = title.clone();
         div()
             .id(gpui::SharedString::from(selector.clone()))
             .debug_selector(move || selector.clone())
@@ -30,9 +45,7 @@ fn choice(selector: String, title: String, detail: String, checked: bool) -> Pop
             // The menu also reserves room for the checkmark and padding.
             // Bound both lines so a long title cannot widen its own row.
             .max_w(px(layout::AGENT_PANEL_WIDTH - 5. * layout::SPACE_LG))
-            .tooltip(move |window, cx| {
-                gpui_component::tooltip::Tooltip::new(full_title.clone()).build(window, cx)
-            })
+            .tooltip(picker_tip(title.clone()))
             .flex()
             .flex_col()
             .py(px(layout::SPACE_XS))
@@ -115,12 +128,13 @@ impl Chat {
         ui::control("chat-mcp", Tone::Quiet, Control::Compact)
             .debug_selector(|| "chat-mcp".into())
             .accessibility_label(format!("Database access for this chat, {label}"))
-            .tooltip(tip)
             .min_w_0()
             .max_w_full()
             .px(px(layout::SPACE_XS))
             .child(
                 div()
+                    .id("chat-database-label")
+                    .tooltip(picker_tip(tip))
                     .flex()
                     .w_full()
                     .min_w_0()
@@ -305,6 +319,12 @@ impl Chat {
             .px(px(layout::SPACE_SM))
             .child(
                 div()
+                    .id("chat-model-label")
+                    .tooltip(picker_tip(if locked {
+                        format!("{title} · Start a new chat to change models.")
+                    } else {
+                        format!("Choose model · {title}")
+                    }))
                     .w_full()
                     .min_w_0()
                     .flex()
@@ -328,7 +348,6 @@ impl Chat {
             return trigger
                 .debug_selector(|| "chat-model-current".into())
                 .accessibility_label(format!("Model, {title}"))
-                .tooltip(format!("{title} · Start a new chat to change models."))
                 .into_any_element();
         }
         let models = self.models.clone();
@@ -337,7 +356,6 @@ impl Chat {
         trigger
             .debug_selector(|| "chat-model".into())
             .accessibility_label(format!("Choose model, currently {title}"))
-            .tooltip(format!("Choose model · {title}"))
             .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, _| {
                 let mut menu = picker_menu(menu, models.len() > 3);
                 for index in 0..=models.len() + 1 {
@@ -548,7 +566,7 @@ impl Chat {
             let tip = if attached {
                 "Remove column names and types from this message"
             } else {
-                "Share only the column names and types of this result with your next message"
+                "Share only column names and types with your next message"
             };
             let columns = ui::control("chat-columns", Tone::Quiet, Control::Compact)
                 .debug_selector(|| "chat-columns".into())
