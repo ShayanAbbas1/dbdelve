@@ -2677,6 +2677,16 @@ const STATEMENT_KINDS: [&str; 3] = ["statement", "block", "transaction"];
 
 fn collect_statements(tree: &Tree, sql: &str) -> Vec<Range<usize>> {
     let root = tree.root_node();
+    if root.is_error()
+        && root
+            .children(&mut root.walk())
+            .any(|child| child.kind() == "keyword_with")
+    {
+        // ERROR in place of a program: children can be arbitrary fragments
+        // of a VALUES CTE and even omit the tail of a following DELETE.
+        // Account for every source byte, including gaps between children.
+        return unread_pieces(sql, root).0;
+    }
     let mut cursor = root.walk();
     let mut statements: Vec<Range<usize>> = Vec::new();
     // Whether a `;` has closed the statement before this node. Read off the
@@ -2694,17 +2704,12 @@ fn collect_statements(tree: &Tree, sql: &str) -> Vec<Range<usize>> {
             continue;
         }
 
-        // A failed parse can return an ERROR root instead of a program.
-        // Its bare tokens (e.g. WITH and SELECT around a VALUES fragment)
-        // still belong to the statement. Keep recognized statements and
-        // blocks intact and ignore comment extras as for a normal root.
-        if node.is_error()
-            || (root.is_error() && !node.is_extra() && !STATEMENT_KINDS.contains(&node.kind()))
-        {
+        // Whatever the grammar could not read lands in a sibling ERROR node.
+        if node.is_error() {
             // It can swallow the `;` that ends it -- and whole statements
             // after that, readable ones included -- so it is cut at its own
             // separators before anything is made of it.
-            let (pieces, closed) = unread_pieces(sql, node.byte_range());
+            let (pieces, closed) = unread_pieces(sql, node);
             let mut opened = false;
             for (index, piece) in pieces.into_iter().enumerate() {
                 // After a statement with no `;` between, the first piece is
@@ -2776,7 +2781,13 @@ fn collect_statements(tree: &Tree, sql: &str) -> Vec<Range<usize>> {
 /// server then rejects. Reading them would break Postgres, where `#` is an
 /// operator and `\` is not an escape -- the fix is a dialect here, not a
 /// bigger scanner, and it can wait for someone who hits it.
-fn unread_pieces(sql: &str, range: Range<usize>) -> (Vec<Range<usize>>, bool) {
+fn unread_pieces(sql: &str, node: Node<'_>) -> (Vec<Range<usize>>, bool) {
+    let whole = node.parent().is_none();
+    let range = if whole {
+        0..sql.len()
+    } else {
+        node.byte_range()
+    };
     let text = sql.get(range.clone()).unwrap_or_default();
     let bytes = text.as_bytes();
     let mut pieces = Vec::new();
@@ -2784,8 +2795,32 @@ fn unread_pieces(sql: &str, range: Range<usize>) -> (Vec<Range<usize>>, bool) {
     let mut index = 0;
     let mut closed = false;
 
+    // A broken root can still contain complete statements or transactions.
+    // Step over those children as units, never splitting their internal ';'s.
+    let mut cursor = node.walk();
+    let mut parsed = node
+        .children(&mut cursor)
+        .filter(|n| STATEMENT_KINDS.contains(&n.kind()) && !n.has_error())
+        .peekable();
     while index < bytes.len() {
+        if whole {
+            while parsed.peek().is_some_and(|n| n.start_byte() < index) {
+                parsed.next();
+            }
+            if let Some(child) = parsed.next_if(|n| n.start_byte() == index) {
+                index = child.end_byte();
+                continue;
+            }
+        }
         let rest = &text[index..];
+        // Comments between statements are gaps, never standalone commands.
+        // Preserve comments inside a statement, as well as executable ones.
+        let gap = whole
+            && (rest.starts_with("--")
+                || (rest.starts_with("/*")
+                    && !rest.starts_with("/*!")
+                    && !rest.starts_with("/*M!")))
+            && text[start..index].trim().is_empty();
         index += match bytes[index] {
             b';' => {
                 pieces.extend(trim_range(sql, range.start + start..range.start + index));
@@ -2830,6 +2865,9 @@ fn unread_pieces(sql: &str, range: Range<usize>) -> (Vec<Range<usize>>, bool) {
             // next `&text[index..]` panics.
             _ => rest.chars().next().map_or(1, char::len_utf8),
         };
+        if gap {
+            start = index;
+        }
     }
 
     match trim_range(sql, range.start + start..range.end) {
@@ -2861,7 +2899,7 @@ fn as_grammar_reads(engine: Engine, sql: &str) -> Cow<'_, str> {
     };
     // A buffer still being typed may stop tokenizing at an open quote; what
     // came before it is blanked all the same.
-    let (tokens, _) = located_prefix(dialect.as_ref(), sql);
+    let (tokens, complete) = located_prefix(dialect.as_ref(), sql);
     let mut masked: Option<Vec<u8>> = None;
     for (token, range) in tokens {
         let text = &sql[range.clone()];
@@ -2877,9 +2915,20 @@ fn as_grammar_reads(engine: Engine, sql: &str) -> Cow<'_, str> {
         // inside it. Let the grammar see one ordinary quoted identifier.
         let bracketed = matches!(&token, Token::Word(word) if word.quote_style == Some('['))
             && text.starts_with('[')
-            && text.ends_with(']');
+            && text.ends_with(']')
+            && complete;
         let blank = match token {
             _ if bracketed || dollar_quote => range.clone(),
+            // The PostgreSQL lexer knows where a nested comment ends.
+            // Leave its outer delimiters but hide every inner separator.
+            Token::Whitespace(Whitespace::MultiLineComment(_))
+                if engine.spec().sql.parser_dialect == ParserDialect::PostgreSql
+                    && text.starts_with("/*")
+                    && text.ends_with("*/")
+                    && text[2..].contains("/*") =>
+            {
+                range.start + 2..range.end - 2
+            }
             Token::Whitespace(Whitespace::SingleLineComment { prefix, .. })
                 if prefix != "--" && text.starts_with(prefix.as_str()) =>
             {
@@ -8519,6 +8568,32 @@ mod tests {
     }
 
     #[test]
+    fn root_recovery_never_drops_the_tail_of_a_following_statement() {
+        let cte = "WITH x(y) AS (VALUES (1)) SELECT * FROM x";
+        for tail in [
+            "DELETE FROM t AND",
+            r#"DELETE FROM t WHERE id = "a"";b""#,
+            r#"SELECT 1 AS "a""b""#,
+        ] {
+            for ending in ["", ";"] {
+                let sql = format!("{cte}; {tail}{ending}");
+                assert_eq!(texts(&sql), [cte, tail]);
+            }
+        }
+        assert_eq!(
+            texts(&format!("{cte}; /* gap */; SELECT 1")),
+            [cte, "SELECT 1"]
+        );
+        let nested = "SELECT /* x /* nested */ ; still a comment */ 1";
+        let sql = format!("{cte}; {nested}; SELECT 2");
+        let buffer = Buffer::for_engine(Engine::Postgres, &sql);
+        assert_eq!(
+            queued_texts(&sql, buffer.statements()),
+            [cte, nested, "SELECT 2"]
+        );
+    }
+
+    #[test]
     fn sqlite_bracketed_names_keep_embedded_semicolons() {
         let cte = "WITH x(y) AS (VALUES (1)) SELECT y AS [a;b] FROM x";
         let sql = format!("{cte}; SELECT 2");
@@ -8952,11 +9027,23 @@ mod tests {
                 .into_iter()
                 .filter(|e| !matches!(e, Engine::SqlServer | Engine::MongoDb | Engine::Redis))
             {
-                assert_eq!(
-                    Buffer::for_engine(engine, sql).statements(),
-                    Buffer::parse(sql).statements(),
-                    "{engine:?}: {sql}"
-                );
+                let buffer = Buffer::for_engine(engine, sql);
+                if engine.spec().sql.parser_dialect == ParserDialect::Sqlite
+                    && sql.starts_with("SELECT [it's]")
+                {
+                    // SQLite also recognizes bracketed names. The apostrophe
+                    // inside one cannot swallow the next statement.
+                    assert_eq!(
+                        queued_texts(sql, buffer.statements()),
+                        ["SELECT [it's] FROM t", "DELETE FROM u WHERE id = 1"]
+                    );
+                } else {
+                    assert_eq!(
+                        buffer.statements(),
+                        Buffer::parse(sql).statements(),
+                        "{engine:?}: {sql}"
+                    );
+                }
             }
         }
     }
