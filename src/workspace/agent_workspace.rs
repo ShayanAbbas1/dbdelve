@@ -484,7 +484,7 @@ impl Workspace {
                             text: if args.layout.as_deref().is_some_and(|s| s.trim_start().starts_with('{')) {
                                 "Dashboard validated and opened in a tab."
                             } else {
-                                "User opened the dashboard in a tab. Luau evaluation is pending. Live editing enables inspection."
+                                "User opened the dashboard in a tab. Full snapshot evaluation is pending. Live editing enables inspection."
                             }.into(),
                         },
                         Err(text) => Reply {

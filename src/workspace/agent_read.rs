@@ -710,16 +710,19 @@ fn shaped(
     };
     let mut capture = None;
     let (text, shown) = match outcome {
-        Some(Ok(read)) => {
-            let receipt = read.receipt();
-            capture = Some(read);
-            result::chat_text(table, note, &receipt)
+        Some(outcome) => {
+            let receipt = match &outcome {
+                Ok(read) => read.receipt(),
+                Err(reason) => format!("DBDelve result_id: none ({reason})\n"),
+            };
+            let (text, sample) = result::chat_text(table, note, &receipt);
+            let shown = sample.rows.len();
+            if let Ok(mut read) = outcome {
+                read.record_sample(sample);
+                capture = Some(read);
+            }
+            (text, shown)
         }
-        Some(Err(reason)) => result::chat_text(
-            table,
-            note,
-            &format!("DBDelve result_id: none ({reason})\n"),
-        ),
         None => result::text_shown(&[table], result.rest.len(), note),
     };
     Shaped {
@@ -3307,6 +3310,22 @@ mod tests {
             audited_open_error("no route to db.internal", &["db.internal".to_string()]),
             "no route to [hidden]"
         );
+    }
+
+    #[test]
+    fn sandbox_sample_is_shortened_by_the_actual_reply_budget() {
+        let long = "🦉".repeat(result::CELL_CAP);
+        let result = db::result(&["amount"], &[&[Some(long.as_str())][..]; 5]);
+        let mut read = chat_result::ResultSet::for_test(1, "unused");
+        read.data = std::sync::Arc::new(result);
+        let data = read.data.clone();
+        let reply = shaped(Engine::Sqlite, &data, Some(Ok(Box::new(read))), true);
+        let sample = reply.capture.unwrap().sample_input();
+        let sent = reply.text.matches(&long).count();
+        assert!((1..5).contains(&sent));
+        assert_eq!(sample.rows.len(), sent);
+        assert_eq!(sample.data.rows.len(), sent);
+        assert_eq!(data.rows.len(), 5);
     }
 
     #[test]

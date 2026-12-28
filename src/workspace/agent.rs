@@ -10,6 +10,8 @@
 //! thread has handed it over. Everything a call does happens here, on the
 //! foreground, reached only through [`Workspace::on_agent_message`].
 
+mod samples;
+
 use std::{
     collections::{HashMap, VecDeque},
     sync::mpsc::SyncSender,
@@ -98,6 +100,10 @@ pub(crate) struct AgentState {
     // per-session limits are enforced together in chat_result::remember.
     pub(super) mcp_results: VecDeque<(String, chat_result::ResultSet)>,
     pub(super) dashboard_jobs: HashSet<String>,
+    // Testing is cancellable like an approval but never appears in the queue.
+    testing: Vec<PendingCall>,
+    test_slots: std::sync::Arc<()>,
+    pub(super) sample_reports: HashMap<u64, String>,
     /// What opens an agent's connection; `None` is the real open. Tests put
     /// one here to stand in for an open that never returns.
     pub(crate) opener: Option<agent_read::Opener>,
@@ -359,6 +365,7 @@ impl AgentState {
         status: Status,
         facts: CallFacts,
     ) {
+        self.sample_reports.remove(&id.0);
         self.chat_calls.remove(&id.0);
         self.chat_reads.remove(&id.0);
         // What the in-memory log keeps of the statement and of an error that
@@ -1114,6 +1121,7 @@ impl Workspace {
             .agent
             .calls
             .iter()
+            .chain(&self.agent.testing)
             .filter(|call| call.profile_id.as_deref() == Some(profile_id))
             .map(|call| call.id)
             .collect();
@@ -2186,7 +2194,13 @@ impl Workspace {
     /// Every waiting call and queued action answered as turned off, and every
     /// agent connection closed.
     fn reject_every_call(&mut self, cx: &mut Context<Self>) {
-        let pending: Vec<CallId> = self.agent.calls.iter().map(|call| call.id).collect();
+        let pending: Vec<CallId> = self
+            .agent
+            .calls
+            .iter()
+            .chain(&self.agent.testing)
+            .map(|call| call.id)
+            .collect();
         for id in pending {
             self.finish_call(id, Status::Rejected, TURNED_OFF.to_string(), cx);
         }
@@ -2979,42 +2993,48 @@ impl Workspace {
                     }
                 };
                 if tool == Tool::RenderDashboard {
-                    // Script staging answers the tool immediately. Never let
-                    // code enter the automatic tab-opening queue.
-                    let answer = match self.prepare_dashboard_tool(&resolved.id, &args) {
-                        Ok(None) => None,
-                        Ok(Some(text)) => Some(Reply {
-                            status: Status::Executed,
-                            text,
-                        }),
-                        Err(text) => Some(Reply {
-                            status: Status::Failed,
-                            text,
-                        }),
-                    };
-                    if let Some(answer) = answer {
-                        self.agent_answered(
-                            id,
-                            tool,
-                            Some(resolved.name),
-                            None,
-                            &reply,
-                            answer,
-                            CallFacts {
-                                elapsed_ms: elapsed_ms(arrived),
-                                ..CallFacts::default()
-                            },
-                        );
-                        return;
+                    match self.prepare_dashboard_tool(&resolved.id, &args) {
+                        Ok(None) => {}
+                        Ok(Some(inputs)) => {
+                            let call = PendingCall {
+                                id,
+                                tool,
+                                profile_id: Some(resolved.id),
+                                profile_name: Some(resolved.name),
+                                reply,
+                                arrived,
+                                _expiry: self.expiry_of(id, cx),
+                                approval: Approval::Tool(ToolApproval {
+                                    args,
+                                    config: Some(resolved.config),
+                                    server_version: None,
+                                    gone,
+                                }),
+                            };
+                            self.test_dashboard(call, inputs, cx);
+                            return;
+                        }
+                        Err(text) => {
+                            self.agent_answered(
+                                id,
+                                tool,
+                                Some(resolved.name),
+                                None,
+                                &reply,
+                                Reply {
+                                    status: Status::Failed,
+                                    text,
+                                },
+                                CallFacts {
+                                    elapsed_ms: elapsed_ms(arrived),
+                                    ..Default::default()
+                                },
+                            );
+                            return;
+                        }
                     }
                 }
-                // A new external Luau dashboard always needs the user's click.
-                let script = tool == Tool::RenderDashboard
-                    && args
-                        .layout
-                        .as_deref()
-                        .is_some_and(|s| !s.trim_start().starts_with('{'));
-                if policy == PolicyLevel::Ask || script {
+                if policy == PolicyLevel::Ask {
                     let expiry = self.expiry_of(id, cx);
                     self.agent.calls.push(PendingCall {
                         id,
@@ -3086,7 +3106,7 @@ impl Workspace {
     ) {
         let status = answer.status;
         // The caller may have hung up, and then nobody reads this.
-        let _ = reply.send(answer);
+        let _ = reply.send(self.with_sample_report(id, answer));
         self.agent.record(id, tool, resolved, asked, status, facts);
     }
 
@@ -3151,6 +3171,11 @@ impl Workspace {
         decision: Option<Decision>,
         cx: &mut Context<Self>,
     ) -> bool {
+        if let Some(i) = self.agent.testing.iter().position(|c| c.id == id) {
+            let call = self.agent.testing.swap_remove(i);
+            self.finish_test(call, Reply { status, text });
+            return true;
+        }
         let Some(index) = self.agent.calls.iter().position(|call| call.id == id) else {
             if let Some(pos) = self
                 .agent
@@ -3160,7 +3185,9 @@ impl Workspace {
                 && let Some(action) = self.agent.pending_ui_actions.remove(pos)
             {
                 if status != Status::Cancelled {
-                    let _ = action.reply.send(Reply { status, text });
+                    let _ = action
+                        .reply
+                        .send(self.with_sample_report(id, Reply { status, text }));
                 }
                 self.agent.record(
                     id,
@@ -3199,7 +3226,9 @@ impl Workspace {
         let call = self.agent.calls.remove(index);
         if status != Status::Cancelled {
             // The caller may have hung up, and then nobody reads this.
-            let _ = call.reply.send(Reply { status, text });
+            let _ = call
+                .reply
+                .send(self.with_sample_report(id, Reply { status, text }));
         }
         let approval = call.approval;
         let engine = approval.engine();

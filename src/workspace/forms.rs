@@ -5081,6 +5081,14 @@ impl Workspace {
                     .when(arg_rows.is_empty(), |box_el| {
                         box_el.child(div().text_color(t.text_muted).child("(no arguments)"))
                     })
+                    .when_some(self.agent.sample_reports.get(&id.0), |body, report| {
+                        body.child(
+                            div()
+                                .debug_selector(|| "dashboard-sample-report".into())
+                                .flex_shrink_0()
+                                .child(ui::visible(report).display),
+                        )
+                    })
                     .children(arg_rows.into_iter().map(|(label, value)| {
                         div()
                             .flex()

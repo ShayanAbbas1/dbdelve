@@ -395,14 +395,21 @@ for a partial result before using a total.
 The agent can call `render_dashboard` with `connection`, `result_ids`
 in dataset order and `layout` containing a JSON or Luau string. DBDelve
 checks JSON, applies the **Open tabs** policy and reports whether the tab
-opened. For Luau, the tool checks syntax only. The last successfully
-staged script in a completed turn appears for review. Even with
-**Auto-approve**, it runs only when you click **Open dashboard**.
-The agent can correct validation errors using the same IDs. Starting a
-new chat clears the IDs. Keep the original
-connection selected and shared, with read access.
+opened. For Luau, DBDelve first runs a sandbox test using only the cells
+sent to the agent, including any clipping. The reply gives the sample size
+and any errors. A script failure lets the agent retry with the same IDs.
+If only individual cards fail, you can still review the proposal at the end
+of the turn. A larger dataset can change the result.
 
-Fenced proposals also work. Review the SQL, row count and layout in the
+Even with **Auto-approve**, only **Open dashboard** opens the tab and runs
+the script on the full snapshot. If that run fails or a card has an error,
+**Ask agent to fix** copies the layout and errors into the current chat’s
+composer. Review and edit the draft before sending. Errors can include
+values from rows the agent has never seen. Starting a new chat clears the
+IDs and removes this action. Keep the original connection selected and
+shared, with read access.
+
+Fenced proposals skip the sample test. Review the SQL, row count and layout in the
 panel and choose **Open dashboard**. Save a board before clearing the chat
 or opening enough new proposals to expire the old ones.
 
@@ -477,9 +484,11 @@ last received a preview longest ago. Each process can
 reuse only its own IDs, on the same active shared connection, database
 and schema. Restarting the client ends that session.
 
-For a new Luau tab the client waits while you review the source and click
-**Open dashboard** in DBDelve. The client can have its own permission
-prompts. The dashboard runs in the desktop app.
+The same Luau sample test runs before any approval. Script errors return
+immediately. Otherwise the client waits while you review the source and
+any sample card errors in DBDelve. Opening, dismissing and expiry all
+return the sample report. Disconnecting withdraws the request. The client
+can have its own permission prompts.
 
 ### Combine up to eight queries
 

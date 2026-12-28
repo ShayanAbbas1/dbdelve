@@ -27,7 +27,7 @@ pub(in crate::workspace) struct Output {
     pub layout: Json,
     pub invalid_number: bool,
     pub computed: Vec<Arc<db::QueryResult>>,
-    // Preserve all indexes, including a null placeholder for a failed card.
+    // Preserve all indexes, including a placeholder for each failed card.
     pub errors: Vec<(usize, String)>,
 }
 
@@ -607,7 +607,19 @@ fn extract(
             Ok(item) => items.push(item),
             Err(error) => {
                 errors.push((i, message(&error)));
-                items.push(Json::Null);
+                // Preserve a valid title even if extraction failed before
+                // the shared card validator could build its placeholder.
+                let title = cards
+                    .raw_get::<Table>(i + 1)
+                    .ok()
+                    .and_then(|card| card.raw_get::<mlua::LuaString>("title").ok())
+                    .and_then(|s| {
+                        s.to_str()
+                            .ok()
+                            .filter(|s| super::title_ok(s))
+                            .map(|s| s.to_string())
+                    });
+                items.push(title.map_or(Json::Null, |title| serde_json::json!({"title": title})));
             }
         }
     }
@@ -1097,7 +1109,12 @@ mod tests {
             output.errors.iter().map(|e| e.0).collect::<Vec<_>>(),
             [1, 2, 3, 4, 5, 6]
         );
-        assert!(cards[1..=6].iter().all(Json::is_null));
+        assert_eq!(cards[1]["title"], "Forged");
+        assert!(
+            cards[1..=6]
+                .iter()
+                .all(|card| card.get("dataset").is_none())
+        );
         assert_eq!(cards[7]["body"], "A note");
         assert_eq!(cards[8]["dataset"], 1);
         assert_eq!(cards[8]["stacked"], true);
@@ -1169,7 +1186,7 @@ mod tests {
         let output = run(source, &[sales()]).unwrap();
         assert_eq!(output.errors.len(), 11, "{:?}", output.errors);
         let cards = output.layout["cards"].as_array().unwrap();
-        assert!(cards[..11].iter().all(Json::is_null));
+        assert!(cards[..11].iter().all(|card| card.get("shapes").is_none()));
         assert_eq!(cards[11]["shapes"][0]["label"], "🌍".repeat(200));
         assert_eq!(cards[12]["body"], "🌍".repeat(2_000));
     }

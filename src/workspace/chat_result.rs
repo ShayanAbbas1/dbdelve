@@ -10,6 +10,9 @@ use std::collections::VecDeque;
 pub(super) struct ResultSet {
     pub(super) id: String,
     pub(super) data: Arc<db::QueryResult>,
+    // Separate allocation, never a view into retained rows. Script errors
+    // can quote any string the VM sees.
+    sample: Arc<db::QueryResult>,
     // Measured once on the query worker including JSON escaping and headers.
     serialized_bytes: usize,
     pub(super) sql: String,
@@ -21,12 +24,49 @@ pub(super) struct ResultSet {
 }
 
 impl ResultSet {
+    pub(super) fn sample_input(&self) -> visual::script::Input {
+        visual::script::Input {
+            data: self.sample.clone(),
+            rows: (0..self.sample.rows.len()).collect(),
+        }
+    }
+
+    pub(super) fn record_sample(&mut self, table: crate::agent::result::Table) {
+        use crate::agent::result::Cell;
+        let rows: Vec<_> = table
+            .rows
+            .into_iter()
+            .map(|row| {
+                db::Row::new(row.into_iter().map(|cell| {
+                    cell.map(|c| match c {
+                        Cell::Text(s) | Cell::Json(s) => s,
+                    })
+                }))
+                .expect("a reply row fits in the result budget")
+            })
+            .collect();
+        self.sample = Arc::new(db::QueryResult {
+            columns: table
+                .heads
+                .into_iter()
+                .map(|h| db::Column {
+                    name: h.name,
+                    data_type: h.data_type,
+                })
+                .collect(),
+            bytes: rows.iter().map(db::Row::text_len).sum(),
+            rows,
+            ..Default::default()
+        });
+    }
+
     #[cfg(test)]
     pub(super) fn for_test(id: usize, value: &str) -> Self {
         let result = db::result(&["name"], &[&[Some(value)]]);
         let (data, serialized_bytes) = board_data::bounded_with_size(&result).unwrap();
         Self {
             id: format!("{id:032x}"),
+            sample: Arc::default(),
             data,
             serialized_bytes,
             sql: "SELECT name FROM birds".into(),
@@ -73,6 +113,7 @@ impl ResultSet {
         let (database, schema) = board_data::read_scope(config, connection);
         Ok(Self {
             id: hex::encode(nonce),
+            sample: Arc::default(),
             data,
             serialized_bytes,
             sql: sql.to_owned(),

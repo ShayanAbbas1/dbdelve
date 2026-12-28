@@ -60,8 +60,9 @@ pub(super) struct Chat {
     // not extend a conversation's access.
     connections: HashSet<String>,
     mcp_session: Option<String>,
-    // A tool can stage code, but only the user's Open dashboard action may
-    // give it rows. Promote the last proposal only on a completed turn.
+    // A tool tests delivered cells only. Opening grants the full snapshot.
+    // A weak reference ties the repair action to this conversation.
+    conversation: Rc<()>,
     pending_script: Option<(String, Vec<ResultSet>)>,
     attachment: Option<(u64, u64)>,
     session: Option<Live>,
@@ -126,7 +127,7 @@ fn dashboard_block(text: &str) -> Option<&str> {
     Some(source.trim())
 }
 
-// An agent's Luau source stays inert until the user opens the proposal.
+// Fenced Luau stays inert until the user opens the proposal.
 fn dashboard_layout<'a>(source: &'a str, columns: &[&[db::Column]]) -> Option<&'a str> {
     if source.is_empty()
         || source.len() > visual::MAX_SOURCE
@@ -303,6 +304,7 @@ impl Workspace {
                     probe: None,
                     connections: HashSet::new(),
                     mcp_session: None,
+                    conversation: Rc::new(()),
                     pending_script: None,
                     attachment: None,
                     session: None,
@@ -645,6 +647,7 @@ Use bar, line, area or scatter. Use distinct exact names or zero-based indexes f
         args: &crate::agent::CallArgs,
     ) -> Result<Vec<ResultSet>, String> {
         if !self.dashboard_session_matches(args)
+            || !self.in_chat_scope(args, profile_id)
             || self.profile().is_none_or(|p| p.id != profile_id)
         {
             return Err("Use the active shared connection in this conversation.".into());
@@ -666,14 +669,11 @@ Use bar, line, area or scatter. Use distinct exact names or zero-based indexes f
         Ok(results)
     }
 
-    // JSON is data-only and can proceed to the normal Open Tabs policy.
-    // For Luau the compiler can check syntax without creating a VM or
-    // evaluating a single instruction, even if auto-approval is enabled.
     pub(super) fn prepare_dashboard_tool(
         &mut self,
         profile_id: &str,
         args: &crate::agent::CallArgs,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<Option<Vec<visual::script::Input>>, String> {
         let results = self.dashboard_request(profile_id, args)?;
         let layout = args.layout.as_deref().unwrap_or_default();
         if layout.trim_start().starts_with('{') {
@@ -681,15 +681,15 @@ Use bar, line, area or scatter. Use distinct exact names or zero-based indexes f
             visual::parse_columns(layout, &columns)?;
             return Ok(None);
         }
-        visual::check_script(layout)?;
-        if args.mcp_session.is_some() {
-            // The standalone client has no chat proposal surface. The
-            // workspace holds this request for the Open dashboard click.
-            return Ok(None);
+        Ok(Some(
+            results.into_iter().map(|r| r.sample_input()).collect(),
+        ))
+    }
+
+    pub(super) fn stage_script(&mut self, proposal: Option<(String, Vec<ResultSet>)>) {
+        if let Some(chat) = &mut self.chat {
+            chat.pending_script = proposal;
         }
-        let chat = self.chat.as_mut().ok_or("Chat ended.")?;
-        chat.pending_script = Some((layout.trim().to_string(), results));
-        Ok(Some("Luau syntax checked. The last script in this turn will be offered for review. It has not run. Ask the user to click Open dashboard.".into()))
     }
 
     pub(super) fn chat_session_matches(&self, args: &crate::agent::CallArgs) -> bool {
@@ -703,11 +703,23 @@ Use bar, line, area or scatter. Use distinct exact names or zero-based indexes f
         if self.adopt_saved_visibility(cx) || !self.settings.ai_features {
             return;
         }
-        let Some(turn) = self.chat.as_ref().and_then(|c| c.turns.get(index)) else {
+        let Some(chat) = self.chat.as_ref() else {
+            return;
+        };
+        let Some(turn) = chat.turns.get(index) else {
             return;
         };
         let Some(source) = turn.dashboard.clone() else {
             return;
+        };
+        let origin = Rc::downgrade(&chat.conversation);
+        let previous = self.board().map(|b| b.dashboard_id());
+        let mark = |workspace: &mut Self| {
+            if let Some(board) = workspace.board_mut()
+                && Some(board.dashboard_id()) != previous
+            {
+                board.origin_chat = origin;
+            }
         };
         if let Some(revision) = turn.source {
             if self
@@ -715,6 +727,7 @@ Use bar, line, area or scatter. Use distinct exact names or zero-based indexes f
                 .is_some_and(|g| g.fetched_revision() == revision)
             {
                 self.open_board(source, window, cx);
+                mark(self);
                 return;
             }
         } else if let Some(profile) = self.result_profile(&turn.results)
@@ -723,12 +736,37 @@ Use bar, line, area or scatter. Use distinct exact names or zero-based indexes f
             let results = turn.results.clone();
             let refs = results.iter().collect::<Vec<_>>();
             self.open_agent_boards(&refs, source, window, cx);
+            mark(self);
             return;
         }
         self.note(
             "This result is no longer available on the active connection.".into(),
             cx,
         );
+    }
+
+    pub(super) fn draft_dashboard_fix(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(draft) = self.board().and_then(|b| b.repair_draft()) else {
+            return;
+        };
+        if !self.chat_open {
+            self.toggle_chat(&ToggleAgentPanel, window, cx);
+        }
+        if self.chat_open
+            && let Some(chat) = self.chat.as_mut()
+        {
+            chat.attachment = None;
+            chat.input.update(cx, |input, cx| {
+                let mut text = input.value().to_string();
+                if !text.is_empty() {
+                    text.push_str("\n\n");
+                }
+                text.push_str(&draft);
+                input.set_value(text, window, cx);
+            });
+            chat.input.focus_handle(cx).focus(window, cx);
+            cx.notify();
+        }
     }
 
     pub(super) fn hidden_chat_permission(&self) -> bool {
@@ -1040,6 +1078,7 @@ impl Chat {
         self.session = None;
         self.setup = false;
         self.permission = None;
+        self.conversation = Rc::new(());
         self.turns.clear();
         self.recent.clear();
         self.history_page = 0;
@@ -1651,7 +1690,7 @@ impl Turn {
             let hint = unavailable.unwrap_or(if grammar == "json" {
                 "Review the layout before opening the dashboard."
             } else {
-                "Review the Luau code. Opening runs it in a local sandbox."
+                "Review the Luau code. Opening runs it on the full snapshot in a local sandbox."
             });
             let code = |text: &str, language| {
                 forms::agent_code(text, language, cx)

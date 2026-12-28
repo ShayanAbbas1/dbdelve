@@ -529,8 +529,16 @@ space, including in the outstanding delivery queue. For external
 reads only preview requests capture results. Check the private shim
 session, active shared connection, database, schema and permissions
 again when using a result. JSON can follow the Open tabs policy. For
-a new Luau dashboard, stage a syntax-checked script on successful chat
-completion or hold the external request for Open dashboard.
+a new Luau tool call, run visual::evaluate once on a blocking worker with
+only the delivered cells from the budgeted reply. Never include retained
+rows or full-run errors in the test report. Revalidate the session, target,
+grants and receipts on return and on approval. Script errors end the call.
+Report card errors but allow opening. Chat replies immediately and offers
+the last proposal after successful turn completion. External MCP holds
+the original call through Open dashboard, dismissal or expiry and attaches
+the sample report to the reply. Hangup withdraws it. Fences skip testing.
+Only an explicit Ask agent to fix action drafts full-run errors for review
+in the originating chat.
 
 Live editing is an explicit grant for the open tab and current target.
 It authorizes inspection and in-place edits, including running revised

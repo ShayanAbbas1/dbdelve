@@ -57606,7 +57606,9 @@ fn dashboard_tools_validate_reuse_and_render_only_in_their_chat(cx: &mut TestApp
 
 #[cfg(unix)]
 #[gpui::test]
-fn auto_approval_never_runs_a_dashboard_script_without_a_click(cx: &mut TestAppContext) {
+fn auto_approval_tests_samples_but_never_opens_a_dashboard_without_a_click(
+    cx: &mut TestAppContext,
+) {
     exercise_dashboard_tool(cx, true)
 }
 
@@ -57699,7 +57701,7 @@ fn exercise_dashboard_tool(cx: &mut TestAppContext, auto_scripts: bool) {
             cx,
             &session,
             "execute_sql",
-            json!({"connection":"Birds","sql":"WITH n(i) AS (VALUES(1),(2),(3),(4),(5),(6)) SELECT i AS amount FROM n ORDER BY i","preview":true}),
+            json!({"connection":"Birds","sql":"WITH n(i) AS (VALUES(1),(2),(3),(4),(5),(6)) SELECT i AS amount, CASE WHEN i=6 THEN 'hidden-row' WHEN i=1 THEN printf('%02000d',i)||'hidden-tail' ELSE 'shown' END AS note FROM n ORDER BY i","preview":true}),
             false,
         );
         assert!(
@@ -57731,19 +57733,45 @@ fn exercise_dashboard_tool(cx: &mut TestAppContext, auto_scripts: bool) {
             workspace.update(cx, |w, cx| {
                 w.set_agent_policy(PolicyRow::OpenTabs, PolicyLevel::Auto, cx);
             });
+            assert!(answer.contains("[clipped from") && !answer.contains("hidden-"));
+            // The same invalid filter on all six rows would quote both secrets.
+            let probe = r#"local r = rows(0)
+                local tail = substring(r[1].note,2001,2040)
+                local last = r[6] and r[6].note or "sample"
+                return dashboard {title="Test", filter=last .. tail,
+                    cards={data_table {title="Data"}}}"#;
+            let error = render(cx, &session, probe, false);
+            assert!(
+                error.starts_with("status: failed")
+                    && error.contains("sample [clipped from")
+                    && !error.contains("hidden-"),
+                "{error}"
+            );
             let bad = render(cx, &session, "return dashboard {", false);
             assert!(
-                bad.starts_with("status: failed") && bad.contains("Luau syntax"),
+                bad.starts_with("status: failed") && bad.contains("5 sample rows"),
                 "{bad}"
             );
 
-            // Execution would exhaust the sandbox budget. The MCP reply
-            // acknowledges a syntax check, then an interrupted turn discards it.
-            let inert = render(cx, &session, "while true do end", false);
+            let failed = render(cx, &session, "local x = nil\nreturn x.value", false);
             assert!(
-                inert.contains("syntax checked") && inert.contains("not run"),
-                "{inert}"
+                failed.starts_with("status: failed")
+                    && failed.contains(":2")
+                    && failed.contains("5 sample rows"),
+                "{failed}"
             );
+            let mixed = r#"return dashboard {title="Mixed",cards={
+                kpi {title="Count",aggregate="count"},
+                bar {title="Missing",x="absent",y="amount"}
+            }}"#;
+            let feedback = render(cx, &session, mixed, false);
+            assert!(
+                feedback.contains("Sample card 1")
+                    && feedback.contains("Missing")
+                    && feedback.contains("Unknown column"),
+                "{feedback}"
+            );
+            assert!(feedback.contains("Open dashboard"));
             assert!(cx.debug_bounds("board").is_none());
             assert!(cx.debug_bounds("open-chat-dashboard").is_none());
             adapter.try_send(Event::Done(false)).unwrap();
@@ -57757,8 +57785,33 @@ fn exercise_dashboard_tool(cx: &mut TestAppContext, auto_scripts: bool) {
                 title = "Rows " .. #rows(0), filter = "amount",
                 cards = {kpi {title="Total", aggregate="sum", y="amount"}},
             }"#;
-            let staged = render(cx, &session, script, false);
-            assert!(staged.contains("Open dashboard"), "{staged}");
+            let inject = |cx: &mut VisualTestContext, layout: &str| {
+                inject_call_with(
+                    &workspace,
+                    cx,
+                    crate::agent::tools::Tool::RenderDashboard,
+                    Some("Birds"),
+                    crate::agent::CallArgs {
+                        chat_session: Some(session.clone()),
+                        result_ids: Some(vec![id.to_owned()]),
+                        layout: Some(layout.to_owned()),
+                        ..Default::default()
+                    },
+                )
+                .1
+            };
+            let replaced = inject(cx, mixed);
+            let newer = inject(cx, script);
+            settle(cx);
+            assert_eq!(
+                replaced.try_recv().unwrap().status,
+                crate::agent::Status::Rejected
+            );
+            let staged = newer.try_recv().unwrap().text;
+            assert!(
+                staged.contains("Test passed") && staged.contains("Open dashboard"),
+                "{staged}"
+            );
             assert!(cx.debug_bounds("open-chat-dashboard").is_none());
             adapter.try_send(Event::Done(true)).unwrap();
             settle(cx);
@@ -57780,6 +57833,49 @@ fn exercise_dashboard_tool(cx: &mut TestAppContext, auto_scripts: bool) {
                 sent.try_recv().is_err(),
                 "local runs never prompt the agent"
             );
+            send(cx, "Show problems");
+            let _ = sent.try_recv().unwrap();
+            let partial = r#"return dashboard {title="Needs review",cards={
+                data_table {title="Details"},
+                bar {title="Bad",x=rows(0)[6] and rows(0)[6].note or "missing",y="amount"}
+            }}"#;
+            let report = render(cx, &session, partial, false);
+            assert!(
+                report.contains("Sample card 1") && !report.contains("hidden-row"),
+                "{report}"
+            );
+            adapter.try_send(Event::Done(true)).unwrap();
+            settle(cx);
+            click_selector(cx, "open-chat-dashboard");
+            wait_for_board_script(&workspace, cx);
+            assert_eq!(title(cx), "Needs review");
+            click_selector(cx, "board-ask-fix");
+            assert!(sent.try_recv().is_err());
+            cx.simulate_keystrokes("secondary-a secondary-c");
+            settle(cx);
+            let draft = clipboard_text(cx);
+            assert!(
+                draft.contains(partial)
+                    && draft.contains("Unknown column")
+                    && draft.contains("hidden-row"),
+                "{draft}"
+            );
+            cx.simulate_keystrokes("secondary-a backspace");
+            send(cx, "Again");
+            let _ = sent.try_recv().unwrap();
+            let ended = inject(cx, script);
+            workspace.update(cx, |w, cx| {
+                w.end_chat_turn(cx);
+                w.end_chat();
+            });
+            settle(cx);
+            assert_eq!(
+                ended.try_recv().unwrap().status,
+                crate::agent::Status::Rejected
+            );
+            click_selector(cx, "agent-chat");
+            assert!(cx.debug_bounds("open-chat-dashboard").is_none());
+            assert!(cx.debug_bounds("board-ask-fix").is_none());
             quit(workspace, cx);
             return;
         }
@@ -57919,13 +58015,96 @@ fn standalone_mcp_auto_opens_json_but_waits_for_approval_to_run_luau(cx: &mut Te
             assert_eq!(title(cx), "First");
             task
         };
-        // A syntax check is safe before review. Executing this layout
-        // would instead exhaust the script budget.
-        let rejected = held(cx, "while true do end");
+        let failed = dashboard_mcp_reply(&workspace, cx, render("while true do end"));
+        assert!(
+            failed.starts_with("status: failed")
+                && failed.contains("execution limit")
+                && failed.contains("2 sample rows"),
+            "{failed}"
+        );
+        let valid = r#"return dashboard {title="Birds", cards={data_table{title="Rows"}}}"#;
+        let key = workspace.read_with(cx, |w, _| {
+            w.agent
+                .mcp_results
+                .iter()
+                .find(|(_, r)| r.id == result)
+                .unwrap()
+                .0
+                .clone()
+        });
+        let inject = |cx: &mut VisualTestContext| {
+            inject_call_with(
+                &workspace,
+                cx,
+                crate::agent::tools::Tool::RenderDashboard,
+                Some("Birds"),
+                crate::agent::CallArgs {
+                    mcp_session: Some(key.clone()),
+                    result_ids: Some(vec![result.to_owned()]),
+                    layout: Some(valid.into()),
+                    ..Default::default()
+                },
+            )
+        };
+        let (gone, receiver) = inject(cx);
+        workspace.update(cx, |w, cx| {
+            w.on_agent_message(crate::agent::Inbound::Hangup { id: gone }, cx)
+        });
+        settle(cx);
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        ));
+        assert!(pending_calls(&workspace, cx).is_empty());
+        let (id, during) = inject(cx);
+        workspace.update(cx, |w, cx| {
+            w.finish_call(id, crate::agent::Status::Expired, "Expired".into(), cx);
+        });
+        settle(cx);
+        assert_eq!(
+            during.try_recv().unwrap().status,
+            crate::agent::Status::Expired
+        );
+        assert!(pending_calls(&workspace, cx).is_empty());
+
+        // A disconnected caller must also withdraw an already-visible request.
+        let (pending, reply) = inject(cx);
+        settle(cx);
+        assert_eq!(pending_calls(&workspace, cx).len(), 1);
+        workspace.update(cx, |w, cx| {
+            w.on_agent_message(crate::agent::Inbound::Hangup { id: pending }, cx);
+        });
+        settle(cx);
+        assert!(pending_calls(&workspace, cx).is_empty());
+        assert!(reply.try_recv().is_err());
+        assert!(workspace.read_with(cx, |w, _| w.agent.sample_reports.is_empty()));
+
+        let rejected = held(cx, valid);
         press(cx, "escape");
         let refusal = dashboard_mcp_reply(&workspace, cx, rejected);
-        assert!(refusal.starts_with("status: rejected"), "{refusal}");
+        assert!(
+            refusal.starts_with("status: rejected") && refusal.contains("Test passed"),
+            "{refusal}"
+        );
         assert_eq!(title(cx), "First");
+        let invalid_card = held(
+            cx,
+            r#"return dashboard {title="Check",cards={
+            data_table {title="Rows"}, bar {title="Problem",x="missing",y="id"}
+        }}"#,
+        );
+        assert!(cx.debug_bounds("dashboard-sample-report").is_some());
+        workspace.update(cx, |w, cx| {
+            let id = w.front_approval_id().unwrap();
+            w.finish_call(id, crate::agent::Status::Expired, "Expired".into(), cx);
+        });
+        let expired = dashboard_mcp_reply(&workspace, cx, invalid_card);
+        assert!(
+            expired.contains("status: expired")
+                && expired.contains("Sample card 1")
+                && expired.contains("Problem"),
+            "{expired}"
+        );
 
         // Changing a filter binding after a selection is a script error.
         let script = r#"return dashboard {title="Birds " .. rows(0)[1].name .. " " .. #rows(0),
@@ -57936,6 +58115,10 @@ fn standalone_mcp_auto_opens_json_but_waits_for_approval_to_run_luau(cx: &mut Te
         let answer = dashboard_mcp_reply(&workspace, cx, request);
         assert!(answer.starts_with("status: executed"), "{answer}");
         wait_for_board_script(&workspace, cx);
+        assert!(
+            answer.contains("Test passed") && answer.contains("2 sample rows"),
+            "{answer}"
+        );
         assert_eq!(title(cx), "Birds wren 2");
         assert!(workspace.read_with(cx, |w, _| !w.board().unwrap().live_editing()));
         // A title can contain arbitrary values from the source data.
@@ -58001,6 +58184,14 @@ fn standalone_mcp_auto_opens_json_but_waits_for_approval_to_run_luau(cx: &mut Te
         assert_eq!(restored["cards"][0]["value"], 3.);
         assert!(restored.get("error").is_none());
 
+        let (_, revoked) = inject(cx);
+        workspace.update(cx, |w, cx| w.reject_calls_for("birds", cx));
+        settle(cx);
+        assert_eq!(
+            revoked.try_recv().unwrap().status,
+            crate::agent::Status::Rejected
+        );
+        assert!(pending_calls(&workspace, cx).is_empty());
         policy(cx, PolicyLevel::Deny);
         assert!(cx.debug_bounds("board-live-editing").is_none());
         assert!(!inspection(cx).starts_with("status: executed"));
