@@ -16659,6 +16659,12 @@ engine = "redis"
             workspace.read_with(cx, |workspace, _| workspace.profiles.len()),
             1
         );
+        // Nothing opens on a save, so it needs no driver.
+        click_selector(cx, "save-connection");
+        workspace.read_with(cx, |workspace, _| {
+            assert_eq!(workspace.profiles.len(), 2);
+            assert!(matches!(workspace.profiles[1].state, ProfileState::Idle));
+        });
         quit(workspace, cx);
     });
 }
@@ -51092,6 +51098,79 @@ fn a_script_the_mode_refuses_is_not_saved(cx: &mut TestAppContext) {
             assert_eq!(profile.behaviour.startup_script, "PRAGMA cache_size = 4000");
             let connection = profile.connection().expect("it connected");
             assert_eq!(cache_size(&connection).as_deref(), Some("4000"));
+        });
+        quit(workspace, cx);
+    });
+}
+
+/// Save on a new connection leaves it idle in the list, and the connection in
+/// front as it was with the keyboard back in it.
+#[gpui::test]
+fn saving_a_new_connection_leaves_the_one_in_front_alone(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        crate::IGNORE_ENVIRONMENT.set(true);
+        let (workspace, cx) = launch_on_sqlite(cx);
+        let generation =
+            workspace.read_with(cx, |workspace, _| workspace.profile().unwrap().generation);
+
+        let script = "PRAGMA cache_size = 4000";
+        fill_sqlite_form(&workspace, cx, crate::sql::Mode::Full, script);
+        settle(cx);
+        // A session that writes no profiles says so instead of seeming to save.
+        workspace.update(cx, |workspace, _| workspace.store_unreadable = true);
+        click_selector(cx, "save-connection");
+        workspace.update(cx, |workspace, _| {
+            let form = workspace.form.as_ref().expect("the form stays open");
+            assert!(form.error.is_some(), "the refusal is shown");
+            assert_eq!(workspace.profiles.len(), 1);
+            workspace.store_unreadable = false;
+        });
+        click_selector(cx, "save-connection");
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.form.is_none(), "the form saved");
+            assert_eq!(workspace.profiles.len(), 2);
+            let added = &workspace.profiles[1];
+            assert!(matches!(added.state, ProfileState::Idle));
+            assert_eq!(added.generation, 0, "no connect was attempted");
+            let front = workspace.profile().unwrap();
+            assert_eq!(front.id, "e2e");
+            assert_eq!(front.generation, generation, "nothing reconnected");
+            assert!(front.connection().is_some());
+            let notice = front.session.notice.as_deref();
+            assert!(notice.is_some_and(|notice| notice.starts_with("Saved ")));
+        });
+        assert!(editor_has_keyboard(&workspace, cx));
+        let saved = store::peek_profiles(&[]).unwrap();
+        assert_eq!(saved.active.as_deref(), Some("e2e"));
+        assert_eq!(saved.profiles[1].startup_script.as_deref(), Some(script));
+        quit(workspace, cx);
+    });
+}
+
+/// With nothing in front, the welcome surface stays and lists it to open.
+#[gpui::test]
+fn saving_the_first_connection_lists_it_on_the_welcome_surface(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        crate::IGNORE_ENVIRONMENT.set(true);
+        let (workspace, cx) = launch_connections(cx, "", "", "");
+        fill_sqlite_form(&workspace, cx, crate::sql::Mode::ReadOnly, "");
+        settle(cx);
+        click_selector(cx, "save-connection");
+        cx.update(|window, cx| {
+            let workspace = workspace.read(cx);
+            assert!(workspace.form.is_none() && workspace.profile().is_none());
+            assert!(workspace.welcome_notice.is_none(), "the list says it");
+            assert!(matches!(workspace.profiles[0].state, ProfileState::Idle));
+            let field = workspace.welcome_url.focus_handle(cx);
+            assert!(field.is_focused(window), "the keyboard is handed back");
+        });
+        // The next launch starts here too, connecting nothing.
+        let saved = store::peek_profiles(&[]).unwrap();
+        assert_eq!((saved.active, saved.profiles.len()), (None, 1));
+
+        click_selector(cx, "welcome-connection-0");
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.profile().unwrap().connection().is_some());
         });
         quit(workspace, cx);
     });

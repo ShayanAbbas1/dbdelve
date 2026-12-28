@@ -2004,8 +2004,8 @@ An optional native driver keeps its original engine and profile format.
 speaking that dialect still uses its own executable. A missing native driver
 never puts a profile into the unavailable-profile fallback. It stays editable
 and idle, and `begin_connect` stops before reading secrets or opening tunnels.
-The connection form also gates Test and submitting a new connection while an
-installation is missing. Saving an existing profile remains possible.
+The connection form also gates Test and Connect while an installation is
+missing. Saving a profile, new or existing, remains possible.
 
 The in-app updater prepares installed drivers for the new app release.
 After an external upgrade the workspace checks the installed inventory
@@ -2044,6 +2044,9 @@ the form first, finds no handler there and lets it through
 (`keybindings::INERT_IN` is what tells the conflict check so). **Test** opens
 the connection the way **Connect** would (keychain password, Read-only hold)
 and throws it away, so a profile can be checked before it is saved.
+**Save**, on a new connection, checks and writes everything **Connect** does
+and leaves the profile idle: what was in front stays there, the welcome
+surface included, which lists the new profile to open later.
 **Tunnel** picks one way in, `Transport`: None, SSH, AWS SSM
 (`Target::takes_ssm_tunnel`), Proxy (`Target::takes_proxy`), Kubernetes
 (`Target::takes_k8s_tunnel`) or Cloud SQL (`Target::takes_cloud_sql`). One selector
