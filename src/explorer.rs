@@ -239,7 +239,7 @@ pub enum ExplorerTarget {
 /// What kind of object a row stands for. The sidebar draws an icon from this;
 /// the kind lives here rather than an `IconName` so the tree stays comparable
 /// in tests and free of the widget library's types.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ObjectKind {
     Relation(RelationKind),
     Routine(RoutineKind),
@@ -680,7 +680,7 @@ fn nested_row(parent: &str, row: &str) -> String {
 
 /// What a folder or the Pinned group lists: a shortcut, so the row it
 /// repeats stays where it is.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Member {
     /// A saved query, by name alone: queries are the profile's, not a
     /// database's.
@@ -710,7 +710,7 @@ impl Member {
 
 /// A database object by name, as a restored tab is, so a shortcut outlives
 /// the catalog it was made from.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ObjectRef {
     /// Where the catalog is one database's (`Target::catalog_is_per_database`),
     /// the database it is in: `public.users` is in every Postgres database.
@@ -797,7 +797,7 @@ impl ObjectRef {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Pin {
     Member(Member),
     /// A folder, by name. Pinned, it is listed in the Pinned group instead of
@@ -1088,6 +1088,14 @@ pub fn landing(
     }
 }
 
+/// The same validity and case folding on restore as on creation or rename.
+pub(crate) fn folder_name_key(name: &str) -> Result<String, &'static str> {
+    if name.is_empty() {
+        return Err("A folder needs a name.");
+    }
+    Ok(name.to_lowercase())
+}
+
 /// Why `name` cannot be a folder's, if it cannot. `keeping` is the folder's
 /// own name on a rename, which it may keep in another case.
 pub fn folder_name_refusal(
@@ -1095,16 +1103,17 @@ pub fn folder_name_refusal(
     keeping: Option<&str>,
     folders: &[Folder],
 ) -> Option<String> {
-    if name.is_empty() {
-        return Some("A folder needs a name.".to_string());
-    }
+    let key = match folder_name_key(name) {
+        Ok(key) => key,
+        Err(reason) => return Some(reason.into()),
+    };
     // Any case, as saved queries are: two folders that differ only by case
     // sort as one and read as one.
     folders
         .iter()
         .find(|folder| {
             Some(folder.name.as_str()) != keeping
-                && folder.name.to_lowercase() == name.to_lowercase()
+                && folder_name_key(&folder.name).is_ok_and(|held| held == key)
         })
         .map(|folder| format!("A folder named {} already exists.", folder.name))
 }
