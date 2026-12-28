@@ -2778,25 +2778,26 @@ impl Render for Workspace {
         // status line in green shouts about being connected, which is the
         // least interesting thing dbdelve can tell you.
         let status_group = div()
+            .id("status-connection")
             .flex()
             .items_center()
             .gap(px(layout::SPACE_SM))
             .min_w_0()
+            // On the dot too, which is all that is left of it in a narrow bar.
+            .tooltip({
+                let full = status.clone();
+                move |window, cx| {
+                    gpui_component::tooltip::Tooltip::new(full.clone()).build(window, cx)
+                }
+            })
             .child(ui::status_dot(t, &profile.state))
             .child(
                 div()
-                    .id("status-connection")
                     .debug_selector(|| "status-connection".into())
                     .min_w_0()
                     .overflow_hidden()
                     .text_ellipsis()
                     .whitespace_nowrap()
-                    .tooltip({
-                        let full = status.clone();
-                        move |window, cx| {
-                            gpui_component::tooltip::Tooltip::new(full.clone()).build(window, cx)
-                        }
-                    })
                     .text_color(if failed { t.danger } else { t.text_muted })
                     .child(status),
             )
