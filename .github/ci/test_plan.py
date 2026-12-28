@@ -58,9 +58,12 @@ class Selection(unittest.TestCase):
             for versions in ((feature, marker), (marker, feature)):
                 self.assertEqual(self.choose("src/db/redis.rs", versions=versions), APP)
         for path in ("src/sidebar.rs", "src/db/mssql.rs"):
-            for gate in (b'#[cfg(remote_drivers)]', b'#[cfg(not(feature = "native-redis"))]'):
+            for gate in (b'#[cfg(remote_drivers)]', b'#[cfg(not(feature = "native-redis"))]',
+                         b'#[cfg(all(remote_drivers, windows))]'):
                 for versions in ((gate, b""), (b"", gate)):
-                    self.assertTrue(self.selection(path, versions=versions).packaged)
+                    selected = self.selection(path, versions=versions)
+                    self.assertTrue(DESKTOP <= selected.suites)
+                    self.assertTrue(selected.packaged and selected.native_host)
         missing = subprocess.CalledProcessError(1, "git")
         self.assertEqual(self.choose("src/sidebar.rs", versions=(missing,), draft=True), HOST)
 

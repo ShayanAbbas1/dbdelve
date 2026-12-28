@@ -196,7 +196,8 @@ platforms. Code pushes to main keep all three platform caches warm.
 
 CI uses nextest for the app on all three platforms. Changes to driver
 installation, the remote driver host or its build configuration also run
-the packaged driver tests on each selected platform. Linux skips the
+the packaged driver tests on each selected platform. The same applies
+when a normally portable file fails the platform check. Linux skips the
 SQLite and DuckDB catalog regeneration helpers and checks the committed
 catalogs against the bundled engines. Full CI also covers plugins and
 vendored renderers.

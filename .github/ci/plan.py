@@ -257,8 +257,8 @@ def plan(event, base, force=False, draft=False):
                 draft = False
             if path.endswith(".rs") and "linux" in jobs and "macos" not in jobs:
                 if not portable(path, "live" in jobs, affected):
-                    # An unexpected predicate can also be packaged-only.
-                    packaged = True
+                    # A gate can require both an OS and the packaged host.
+                    native_host = True
                     if native_driver(path):
                         jobs = APP
                     else:
