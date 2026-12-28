@@ -141,6 +141,7 @@ impl Ranking {
         &self,
         id: usize,
         color: Srgb,
+        input: Option<&Rc<()>>,
         t: Theme,
         cx: &Context<Workspace>,
     ) -> gpui::Div {
@@ -196,8 +197,15 @@ impl Ranking {
                     .max_h(px(layout::chrome(58.)))
                     .px(px(5.))
                     .rounded(px(5.))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(t.element_hover))
+                    .when_some(input.cloned(), |row, generation| {
+                        row.cursor_pointer()
+                            .hover(|s| s.bg(t.element_hover))
+                            .on_click(cx.listener(move |w, _, _, cx| {
+                                if w.accepts_board_input(&generation) {
+                                    w.board_select(Some(key), cx);
+                                }
+                            }))
+                    })
                     .child(line((i + 1).to_string()).text_color(t.text_muted).w(px(
                         layout::chrome(if self.entries.len() > 9 { 24. } else { 14. }),
                     )))
@@ -209,8 +217,7 @@ impl Ranking {
                             .w(relative(0.3))
                             .font_weight(FontWeight::SEMIBOLD),
                     )
-                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                    .on_click(cx.listener(move |w, _, _, cx| w.board_select(Some(key), cx))),
+                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)),
             );
         }
         body
@@ -489,7 +496,13 @@ impl Heatmap {
         Some(label.child(bands).child(line(key.high.clone())))
     }
 
-    pub(super) fn render(&self, id: usize, t: Theme, cx: &Context<Workspace>) -> gpui::Div {
+    pub(super) fn render(
+        &self,
+        id: usize,
+        input: Option<&Rc<()>>,
+        t: Theme,
+        cx: &Context<Workspace>,
+    ) -> gpui::Div {
         if self.x.is_empty() {
             return line("No rows to display").text_color(t.text_muted);
         }
@@ -549,6 +562,7 @@ impl Heatmap {
             let columns = columns.clone();
             let (key, name) = (group.key, group.label.clone());
             let workspace = cx.weak_entity();
+            let generation = input.cloned();
             let strip = visible_cells(width, move |i| {
                 let frame = div()
                     .size_full()
@@ -575,13 +589,19 @@ impl Heatmap {
                     .font_weight(FontWeight::MEDIUM)
                     .border_1()
                     .border_color(bg)
-                    .cursor_pointer()
-                    .hover(|s| s.border_color(t.text))
+                    .when_some(generation.clone(), |cell, generation| {
+                        cell.cursor_pointer()
+                            .hover(|s| s.border_color(t.text))
+                            .on_click(move |_, _, cx| {
+                                _ = workspace.update(cx, |w, cx| {
+                                    if w.accepts_board_input(&generation) {
+                                        w.board_select_keys(&keys, cx);
+                                    }
+                                });
+                            })
+                    })
                     .child(line(text))
                     .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                    .on_click(move |_, _, cx| {
-                        _ = workspace.update(cx, |w, cx| w.board_select_keys(&keys, cx));
-                    })
                     .into_any_element()
             });
             grid = grid.child(band.child(strip));

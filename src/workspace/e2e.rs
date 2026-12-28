@@ -58837,6 +58837,7 @@ fn dashboard_tabs_keep_their_own_filters_and_return_focus_to_the_query(cx: &mut 
         open(cx, "First board");
         click_selector(cx, "board-filter-0");
         assert_eq!(rows(cx), 1);
+        let stale = workspace.read_with(cx, |w, _| w.board().unwrap().queued_filter());
         let chips = strip_chips(&workspace, cx);
         assert_eq!(chips.len(), 2);
         let query = chip_part(cx, "", &chips[0].0, chips[0].1).unwrap();
@@ -58848,6 +58849,7 @@ fn dashboard_tabs_keep_their_own_filters_and_return_focus_to_the_query(cx: &mut 
         assert_eq!(buffer(&workspace, cx), sql);
 
         open(cx, "Second board");
+        workspace.update(cx, stale);
         assert_eq!(rows(cx), 2);
         assert_eq!(strip_chips(&workspace, cx).len(), 3);
         click_selector(cx, "board-save");

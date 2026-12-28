@@ -211,13 +211,14 @@ impl Series {
     pub(super) fn render(
         &self,
         id: usize,
-        busy: bool,
+        input: Option<&Rc<()>>,
         t: Theme,
         cx: &Context<Workspace>,
     ) -> gpui::Div {
         let palette = palette(t);
         let mut legend = strip().flex_wrap().gap(px(4.));
         for &(slot, key) in &self.keys {
+            let generation = input.cloned();
             let color = palette[slot];
             let label = self.points.groups[slot].clone();
             legend = legend.child(
@@ -228,13 +229,20 @@ impl Series {
                 )
                 .debug_selector(move || format!("board-series-{id}-{slot}"))
                 .tooltip("Filter to this series")
-                .disabled(busy)
+                .disabled(input.is_none())
                 .child(
                     strip()
                         .child(div().size(px(8.)).rounded_full().bg(color))
                         .child(line(label)),
                 )
-                .on_click(cx.listener(move |w, _, _, cx| w.board_select(Some(key), cx))),
+                .on_click(cx.listener(move |w, _, _, cx| {
+                    if generation
+                        .as_ref()
+                        .is_some_and(|g| w.accepts_board_input(g))
+                    {
+                        w.board_select(Some(key), cx);
+                    }
+                })),
             );
         }
         div().flex().flex_col().gap(px(6.)).child(legend).child(

@@ -12,6 +12,7 @@ impl Projection {
     pub(super) fn table(
         &self,
         dataset: usize,
+        input: Option<&Rc<()>>,
         id: usize,
         t: Theme,
         cx: &Context<Workspace>,
@@ -83,14 +84,20 @@ impl Projection {
                     self.column_page + 1,
                 ),
             ] {
+                let generation = input.cloned();
                 footer = footer.child(
                     icon_button((name, id), path, Tone::Quiet, Control::Compact, t)
                         .debug_selector(move || format!("board-{name}-{id}"))
                         .tooltip(tip)
                         .accessibility_label(tip)
-                        .disabled(disabled)
+                        .disabled(disabled || input.is_none())
                         .on_click(cx.listener(move |w, _, window, cx| {
-                            w.board_action(Action::Columns(dataset, page), window, cx)
+                            if generation
+                                .as_ref()
+                                .is_some_and(|g| w.accepts_board_input(g))
+                            {
+                                w.board_action(Action::Columns(dataset, page), window, cx);
+                            }
                         })),
                 );
             }
@@ -116,11 +123,17 @@ impl Projection {
                         t,
                     )
                     .tooltip("Previous rows")
-                    .disabled(start == 0)
+                    .disabled(start == 0 || input.is_none())
                     .on_click(cx.listener({
+                        let generation = input.cloned();
                         let page = self.page.saturating_sub(1);
                         move |w, _, window, cx| {
-                            w.board_action(Action::Rows(dataset, page), window, cx)
+                            if generation
+                                .as_ref()
+                                .is_some_and(|g| w.accepts_board_input(g))
+                            {
+                                w.board_action(Action::Rows(dataset, page), window, cx);
+                            }
                         }
                     })),
                 )
@@ -133,11 +146,17 @@ impl Projection {
                         t,
                     )
                     .tooltip("Next rows")
-                    .disabled(end >= self.rows.len())
+                    .disabled(end >= self.rows.len() || input.is_none())
                     .on_click(cx.listener({
+                        let generation = input.cloned();
                         let page = self.page + 1;
                         move |w, _, window, cx| {
-                            w.board_action(Action::Rows(dataset, page), window, cx)
+                            if generation
+                                .as_ref()
+                                .is_some_and(|g| w.accepts_board_input(g))
+                            {
+                                w.board_action(Action::Rows(dataset, page), window, cx);
+                            }
                         }
                     })),
                 ),

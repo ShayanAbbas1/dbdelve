@@ -957,6 +957,20 @@ impl Workspace {
         studio.mount_range(cx);
         cx.notify();
     }
+    // Virtual rows, popups and pointer releases can outlive the projection
+    // they were drawn from, including when another dashboard takes focus.
+    fn accepts_board_input(&self, generation: &Rc<()>) -> bool {
+        self.board().is_some_and(|studio| {
+            studio.page == Page::View
+                && studio.pending.is_none()
+                && !studio.edits.pending()
+                && studio
+                    .canvas
+                    .as_ref()
+                    .is_some_and(|c| Rc::ptr_eq(generation, &c.generation))
+        })
+    }
+
     fn board_select(&mut self, choice: Option<Selection>, cx: &mut Context<Self>) {
         self.board_select_keys(choice.as_slice(), cx);
     }
@@ -979,15 +993,18 @@ impl Workspace {
     }
     fn change_board_filter(
         &mut self,
+        generation: &Rc<()>,
         dataset: usize,
         column: usize,
         row: Option<usize>,
         cx: &mut Context<Self>,
     ) {
-        if let Some(studio) = self.board_mut()
-            && studio.page == Page::View
-            && studio.pending.is_none()
+        if self.accepts_board_input(generation)
+            && let Some(studio) = self.board_mut()
             && let Some(canvas) = studio.canvas.as_mut()
+            && let Some(set) = canvas.sets.get(dataset)
+            && column < set.data.columns.len()
+            && row.is_none_or(|r| r < set.data.rows.len())
         {
             if let Some(row) = row {
                 canvas.toggle(Selection {
@@ -1269,12 +1286,10 @@ fn category_menu(
                         .checked(checked.as_ref().is_some_and(|active| active.contains(&i)))
                         .on_click(move |_, _, cx| {
                             _ = workspace.update(cx, |w, cx| {
-                                if w.board()
-                                    .and_then(|s| s.canvas.as_ref())
-                                    .is_some_and(|c| Rc::ptr_eq(&generation, &c.generation))
-                                {
+                                if w.accepts_board_input(&generation) {
                                     if filter {
                                         w.change_board_filter(
+                                            &generation,
                                             key.dataset,
                                             key.column,
                                             Some(key.row),
@@ -1332,6 +1347,7 @@ impl Canvas {
         for (dataset, set) in self.sets.iter().enumerate() {
             let Some(column) = set.filter else { continue };
 
+            let generation = self.generation.clone();
             let all = !self
                 .selections
                 .iter()
@@ -1344,13 +1360,14 @@ impl Canvas {
                         .disabled(busy)
                         .on_click(cx.listener(move |w, _, _, cx| {
                             if !all {
-                                w.change_board_filter(dataset, column, None, cx);
+                                w.change_board_filter(&generation, dataset, column, None, cx);
                             }
                         })),
                 );
             // Keep common choices inline. Every other value remains in More.
             for (i, category) in set.filters.iter().take(5).enumerate() {
                 let key = category.key;
+                let generation = self.generation.clone();
                 let matched = self.matching(key);
                 let selected = matched.is_some();
                 shown.extend(matched);
@@ -1368,7 +1385,7 @@ impl Canvas {
                 .debug_selector(move || control_id(&format!("board-filter-{i}"), dataset))
                 .disabled(busy)
                 .on_click(cx.listener(move |w, _, _, cx| {
-                    w.change_board_filter(key.dataset, key.column, Some(key.row), cx)
+                    w.change_board_filter(&generation, key.dataset, key.column, Some(key.row), cx)
                 }));
                 #[cfg(test)]
                 let button = if dataset == 0
@@ -1423,6 +1440,7 @@ impl Canvas {
             if shown.contains(&index) {
                 continue;
             }
+            let generation = self.generation.clone();
             let data = &self.sets[s.dataset].data;
             let selector = if self.sets.len() == 1 {
                 format!("board-selection-{}", s.column)
@@ -1447,7 +1465,7 @@ impl Canvas {
                 .debug_selector(move || selector.clone())
                 .disabled(busy)
                 .on_click(cx.listener(move |w, _, _, cx| {
-                    w.change_board_filter(s.dataset, s.column, Some(s.row), cx)
+                    w.change_board_filter(&generation, s.dataset, s.column, Some(s.row), cx)
                 })),
             );
         }
@@ -1741,12 +1759,14 @@ impl Canvas {
             );
             head = head.child(div().key_context("BoardDrill").child(menu));
         }
+        let input = (!busy && self.program.ready()).then_some(&self.generation);
         match &view.content {
             Content::Drawing(measurements, _) => {
                 item = item.child(head).child(drawing::render(
                     i,
                     card,
                     measurements.clone(),
+                    input,
                     chart_height,
                     t,
                     cx,
@@ -1791,22 +1811,25 @@ impl Canvas {
                     );
             }
             Content::Series(series) => {
-                item = item.child(head).child(series.render(i, busy, t, cx));
+                item = item.child(head).child(series.render(i, input, t, cx));
             }
             Content::Map(map) => {
                 let set = self.projection(card.dataset);
                 item = item.child(head).child(map.render(set, t));
             }
             Content::Ranking(ranking) => {
-                item = item.child(head).child(ranking.render(i, color, t, cx));
+                item = item
+                    .child(head)
+                    .child(ranking.render(i, color, input, t, cx));
             }
             Content::Heatmap(matrix) => {
                 head = head.children(matrix.legend(i, t));
-                item = item.child(head).child(matrix.render(i, t, cx));
+                item = item.child(head).child(matrix.render(i, input, t, cx));
             }
             Content::Table => {
                 item = item.child(head).child(self.projection(card.dataset).table(
                     card.dataset,
+                    input,
                     i,
                     t,
                     cx,
@@ -1856,6 +1879,14 @@ impl Studio {
     #[cfg(test)]
     pub(super) fn hold_refresh(&mut self, revision: u64) {
         self.pending = Some(revision);
+    }
+
+    #[cfg(test)]
+    pub(super) fn queued_filter(&self) -> impl Fn(&mut Workspace, &mut Context<Workspace>) + use<> {
+        let canvas = self.canvas.as_ref().unwrap();
+        let generation = canvas.generation.clone();
+        let key = canvas.sets[0].filters[0].key;
+        move |w, cx| w.change_board_filter(&generation, key.dataset, key.column, Some(key.row), cx)
     }
 
     #[cfg(test)]
@@ -2114,11 +2145,18 @@ impl Studio {
                     true,
                 ),
             ] {
+                let generation = canvas.generation.clone();
                 navigation = navigation.child(
-                    filter_button(id, path, label, canvas.can_navigate(forward))
-                        .on_click(cx.listener(move |w, _, _, cx| w.navigate_board(forward, cx))),
+                    filter_button(id, path, label, canvas.can_navigate(forward)).on_click(
+                        cx.listener(move |w, _, _, cx| {
+                            if w.accepts_board_input(&generation) {
+                                w.navigate_board(forward, cx);
+                            }
+                        }),
+                    ),
                 );
             }
+            let generation = canvas.generation.clone();
             navigation = navigation.child(
                 filter_button(
                     "board-clear",
@@ -2126,7 +2164,11 @@ impl Studio {
                     "Clear filters and reset controls to defaults",
                     canvas.has_filters(),
                 )
-                .on_click(cx.listener(|w, _, _, cx| w.board_select(None, cx))),
+                .on_click(cx.listener(move |w, _, _, cx| {
+                    if w.accepts_board_input(&generation) {
+                        w.board_select(None, cx);
+                    }
+                })),
             );
             header = header
                 .child(navigation)

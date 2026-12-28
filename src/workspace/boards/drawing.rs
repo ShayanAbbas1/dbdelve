@@ -356,12 +356,14 @@ pub(super) fn render(
     id: usize,
     card: &Card,
     measurements: Measurements,
+    input: Option<&Rc<()>>,
     height: f32,
     t: Theme,
     cx: &Context<Workspace>,
 ) -> impl IntoElement + use<> {
     let shapes = card.shapes.clone().unwrap_or_default();
     let data = shapes.clone();
+    let generation = input.cloned();
     let dataset = card.dataset;
     let placed = Rc::new(std::cell::RefCell::new(Plot::default()));
     let bounds = placed.clone();
@@ -377,12 +379,15 @@ pub(super) fn render(
         })
         .on_click(cx.listener(move |w, event: &gpui::ClickEvent, _, cx| {
             // Late events must still target the exact shapes the user saw.
-            if w.board()
-                .and_then(|s| s.canvas.as_ref())
-                .filter(|c| c.program.ready())
-                .and_then(|c| c.spec.cards.get(id))
-                .and_then(|c| c.shapes.as_ref())
-                .is_some_and(|current| Arc::ptr_eq(current, &data))
+            if generation
+                .as_ref()
+                .is_some_and(|g| w.accepts_board_input(g))
+                && w.board()
+                    .and_then(|s| s.canvas.as_ref())
+                    .filter(|c| c.program.ready())
+                    .and_then(|c| c.spec.cards.get(id))
+                    .and_then(|c| c.shapes.as_ref())
+                    .is_some_and(|current| Arc::ptr_eq(current, &data))
                 && let Some((column, row)) = placed
                     .borrow()
                     .hit(event.position(), &data)
