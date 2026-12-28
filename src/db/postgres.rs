@@ -2871,13 +2871,25 @@ fn describe_columns(client: &mut Client, sql: &str) -> Vec<ProbedColumn> {
                 .columns()
                 .iter()
                 .map(|column| ProbedColumn {
-                    type_name: column.type_().name().to_string(),
+                    type_name: result_type_name(column.type_().schema(), column.type_().name()),
                     table: column.table_oid(),
                     attribute: column.column_id(),
                 })
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// A type's name as a result carries it. A type of the user's own that is
+/// named as the built-in boolean is, such as an enum `"Boolean"`, is quoted, or
+/// the grid would read it as that boolean and write `f` for `false`. Not told
+/// apart by its schema: `blob_store.bool` would read as a binary type.
+fn result_type_name(schema: &str, name: &str) -> String {
+    if schema != "pg_catalog" && super::Engine::Postgres.boolean_values(name).is_some() {
+        format!("\"{name}\"")
+    } else {
+        name.to_string()
+    }
 }
 
 /// The one table every column that came from a table came from.
@@ -4085,6 +4097,20 @@ mod tests {
             .iter()
             .map(|column| column.data_type.as_deref())
             .collect()
+    }
+
+    #[test]
+    fn only_a_users_type_named_as_the_boolean_is_quoted() {
+        for (schema, name, shown) in [
+            ("pg_catalog", "bool", "bool"),
+            ("public", "Boolean", "\"Boolean\""),
+            ("blob_store", "bool", "\"bool\""),
+            ("public", "mood", "mood"),
+        ] {
+            let named = result_type_name(schema, name);
+            assert_eq!(named, shown);
+            assert!(!Engine::Postgres.is_binary_type(&named));
+        }
     }
 
     fn probed(columns: &[(&str, Option<u32>, Option<i16>)]) -> Vec<ProbedColumn> {
@@ -9427,6 +9453,43 @@ wait $relay
                 ("id".to_string(), Some("The row's key".to_string())),
                 ("note".to_string(), None),
             ]
+        );
+    }
+
+    #[test]
+    #[ignore = "requires the repository development database configured through PG*"]
+    fn live_a_type_named_as_the_boolean_is_not_read_as_one() {
+        let connection = Connection::open(&live_config()).expect("connection should open");
+        let drop = "DROP SCHEMA IF EXISTS dbdelve_test_booleans CASCADE";
+        for statement in [
+            drop,
+            "CREATE SCHEMA dbdelve_test_booleans; \
+             CREATE TYPE dbdelve_test_booleans.\"Boolean\" AS ENUM ('true', 'false', 'unknown'); \
+             CREATE TYPE dbdelve_test_booleans.bool AS ENUM ('true', 'false'); \
+             CREATE TYPE dbdelve_test_booleans.mood AS ENUM ('sad'); \
+             CREATE TABLE dbdelve_test_booleans.t (done boolean, \
+                 \"cased\" dbdelve_test_booleans.\"Boolean\", \
+                 same dbdelve_test_booleans.bool, mood dbdelve_test_booleans.mood)",
+        ] {
+            connection
+                .query(statement, Fetch::default())
+                .expect("the fixture should be created");
+        }
+        let result = connection.query("SELECT * FROM dbdelve_test_booleans.t", Fetch::default());
+        connection
+            .query(drop, Fetch::default())
+            .expect("the fixture should be cleaned up");
+        let types: Vec<_> = result
+            .expect("the table should read")
+            .columns
+            .into_iter()
+            .map(|column| column.data_type.expect("a described type"))
+            .collect();
+        assert_eq!(types, ["bool", "\"Boolean\"", "\"bool\"", "mood"]);
+        let boolean = |name: &String| Engine::Postgres.boolean_values(name).is_some();
+        assert_eq!(
+            types.iter().map(boolean).collect::<Vec<_>>(),
+            [true, false, false, false]
         );
     }
 

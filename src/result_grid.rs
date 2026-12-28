@@ -535,6 +535,10 @@ pub struct ResultGrid {
     /// list an input on one of its cells offers. Filled from a relation's
     /// structure like the lists above, so a query result offers none.
     choices: Vec<(usize, Vec<SharedString>)>,
+    /// The columns a relation's structure names as booleans, by index into
+    /// `columns`, each with its true and false. Beside the result's own type,
+    /// which can say less: MySQL's is `tinyint` for a `tinyint(1)`.
+    booleans: Vec<(usize, [&'static str; 2])>,
     /// The rows the user added in a Draft view, in the order they were added,
     /// after every fetched row: the display index of `added[i]` is
     /// `fetched_rows() + i`. Kept apart from `pending` because a `(row, col)`
@@ -887,6 +891,7 @@ impl ResultGrid {
             not_nullable: Vec::new(),
             has_default: Vec::new(),
             choices: Vec::new(),
+            booleans: Vec::new(),
             added: Vec::new(),
             marked: std::collections::BTreeSet::new(),
             generated: Vec::new(),
@@ -2245,17 +2250,35 @@ impl ResultGrid {
             .collect();
     }
 
+    /// Tell the grid which columns the relation declares as booleans, by name
+    /// for the reason `mark_columns` is.
+    pub fn mark_booleans(&mut self, columns: &[db::ColumnDefinition]) {
+        self.booleans = self
+            .result
+            .columns
+            .iter()
+            .enumerate()
+            .filter_map(|(index, column)| {
+                let defined = columns.iter().find(|defined| defined.name == column.name)?;
+                Some((index, self.engine.boolean_values(&defined.data_type)?))
+            })
+            .collect();
+    }
+
     /// The list an input on a cell of `col` offers, opened on `seed`: the
     /// column's values, and `NULL` and `DEFAULT` where the cell's own menu
-    /// offers them. `None` for a column that is no enum.
+    /// offers them. `None` for a column that is neither an enum nor a boolean.
     pub fn choices_for(&self, col: usize, seed: SharedString) -> Option<Choices> {
-        let (_, values) = self.choices.iter().find(|(index, _)| *index == col)?;
-        Choices::new(
-            values,
-            self.offers_null(col),
-            self.offers_default(col),
-            seed,
-        )
+        let (null, default) = (self.offers_null(col), self.offers_default(col));
+        if let Some((_, values)) = self.choices.iter().find(|(index, _)| *index == col) {
+            return Choices::new(values, null, default, seed);
+        }
+        let marked = self.booleans.iter().find(|(index, _)| *index == col);
+        let values = marked.map(|(_, values)| *values).or_else(|| {
+            let data_type = self.result.columns.get(col)?.data_type.as_deref()?;
+            self.engine.boolean_values(data_type)
+        })?;
+        Choices::boolean(values, null, default, seed)
     }
 
     /// Record which columns are enums and what they hold, by name for the
@@ -4899,6 +4922,12 @@ impl ResultGrid {
             {
                 follow_choices(&input, cx);
                 self.editing.as_mut()?.input.as_mut()?.choices = Some(choices);
+            }
+            // And under a list the result's type opened, which then learns
+            // the keywords the column takes.
+            let (null, default) = (self.offers_null(col), self.offers_default(col));
+            if let Some(choices) = &mut self.editing.as_mut()?.input.as_mut()?.choices {
+                choices.offer(null, default);
             }
             return Some(input);
         }
