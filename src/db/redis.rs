@@ -118,7 +118,7 @@ pub fn config_from_url(url: &str) -> Result<ServerConfig, String> {
 
 /// The database a profile names, as the number Redis knows it by. Blank is 0,
 /// and so is `db0`, the spelling [`Connection::databases`] lists.
-fn database_number(database: &str) -> Result<i64, DbError> {
+pub(super) fn database_number(database: &str) -> Result<i64, DbError> {
     let digits = database.trim();
     let digits = digits.strip_prefix("db").unwrap_or(digits);
     match digits {

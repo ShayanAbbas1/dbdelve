@@ -1669,6 +1669,9 @@ impl Workspace {
                 // taller one pushes the tunnel choice below a small window.
                 None,
                 ui::switch("only-database", form.only_database && named, t)
+                    // The title is beside the button, not in it.
+                    .accessibility_label("List only this database")
+                    .toggled(form.only_database && named)
                     .disabled(!named)
                     // The switch paints its own track, which the button's
                     // disabled style does not reach.

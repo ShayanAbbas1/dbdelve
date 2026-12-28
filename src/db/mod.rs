@@ -2219,10 +2219,11 @@ impl ConnectionConfig {
             Self::Postgres(postgres) if database.is_empty() && postgres.service.is_none() => {
                 Some("postgres".into())
             }
-            Self::Redis(_) => Some(format!(
-                "db{}",
-                if database.is_empty() { "0" } else { database }
-            )),
+            // One that is no number is refused at connect, which names it as typed.
+            Self::Redis(_) => Some(match redis::database_number(database) {
+                Ok(number) => format!("db{number}"),
+                Err(_) => database.to_string(),
+            }),
             _ => Some(database.to_string()).filter(|name| !name.is_empty()),
         }
     }
@@ -10013,6 +10014,17 @@ mod tests {
             ..PostgresConfig::default()
         });
         assert_eq!(config.database_name(), None);
+    }
+
+    #[test]
+    fn a_redis_database_is_named_as_the_server_lists_it_however_it_was_typed() {
+        for (typed, listed) in [("", "db0"), ("3", "db3"), ("db3", "db3"), ("03", "db3")] {
+            let config = ConnectionConfig::Redis(ServerConfig {
+                database: typed.into(),
+                ..ServerConfig::default()
+            });
+            assert_eq!(config.database_name().as_deref(), Some(listed), "{typed:?}");
+        }
     }
 
     #[test]
