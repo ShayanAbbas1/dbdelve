@@ -83,23 +83,27 @@ local function group_by(input, key, value, op)
     for i = 1, #input do
         local row = input[i]
         local label = row[key]
-        local n = op == "count" and 1 or num(row[value])
-        if n ~= nil then
-            local group = label == nil and null or label
-            local at = groups[group]
-            if not at then
-                at = #out + 1
-                groups[group] = at
-                out[at] = {label, n}
-                counts[at], errors[at] = 1, 0
-            else
+        local group = label == nil and null or label
+        local at = groups[group]
+        if not at then
+            at = #out + 1
+            groups[group] = at
+            out[at] = {label}
+            counts[at], errors[at] = 0, 0
+        end
+        if op == "count" then
+            if value == nil or row[value] ~= nil then counts[at] += 1 end
+            out[at][2] = counts[at]
+        else
+            local n = num(row[value])
+            if n ~= nil then
                 local total = out[at][2]
                 if op == "min" then
-                    if n < total then out[at][2] = n end
+                    if not total or n < total then out[at][2] = n end
                 elseif op == "max" then
-                    if n > total then out[at][2] = n end
+                    if not total or n > total then out[at][2] = n end
                 else
-                    out[at][2], errors[at] = accumulate(total, errors[at], n)
+                    out[at][2], errors[at] = accumulate(total or 0, errors[at], n)
                 end
                 counts[at] += 1
             end
@@ -107,8 +111,10 @@ local function group_by(input, key, value, op)
     end
     if op == "avg" or op == "sum" then
         for i = 1, #out do
-            local sum = out[i][2] + errors[i]
-            out[i][2] = op == "avg" and sum / counts[i] or sum
+            if counts[i] > 0 then
+                local sum = out[i][2] + errors[i]
+                out[i][2] = op == "avg" and sum / counts[i] or sum
+            end
         end
     end
     return series({"key", "value"}, out)
@@ -840,6 +846,29 @@ mod tests {
     }
 
     #[test]
+    fn groups_keep_all_null_keys_and_count_only_non_null_column_values() {
+        let output = run(
+            r#"local input={{"a",1},{"a",nil},{"a",nil},{"b",nil},{"c",false}}
+            return {title="Nullable", cards={
+                data_table{title="Count", data=group_by(input,1,2,"count")},
+                data_table{title="All", data=group_by(input,1)},
+                data_table{title="Total", data=group_by(input,1,2,"sum")}
+            }}"#,
+            &[sales()],
+        )
+        .unwrap();
+        assert_eq!(
+            values(&output.computed[0], 1),
+            [Some("1"), Some("0"), Some("1")]
+        );
+        assert_eq!(
+            values(&output.computed[1], 1),
+            [Some("3"), Some("1"), Some("1")]
+        );
+        assert_eq!(values(&output.computed[2], 1), [Some("1"), None, None]);
+    }
+
+    #[test]
     fn helpers_preserve_time_order_and_aggregate_filtered_values() {
         let source = r#"
             if num("NaN") or num("inf") or num(false) or num(1/0) or num(nil) then return nil end
@@ -874,7 +903,7 @@ mod tests {
         );
         assert_eq!(values(&data[3], 0), [Some("b"), Some("d"), Some("Other")]);
         assert_eq!(values(&data[3], 1), [Some("20"), Some("20"), Some("15")]);
-        assert_eq!(values(&data[4], 1), [Some("15")]);
+        assert_eq!(values(&data[4], 1), [Some("15"), None]);
         assert_eq!(values(&data[5], 1), [Some("2"), Some("1")]);
     }
 

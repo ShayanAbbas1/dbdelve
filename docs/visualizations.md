@@ -246,7 +246,7 @@ use the same compensated addition as dashboard totals.
 
 | Function | Result |
 | --- | --- |
-| `group_by(rows(0), "sensor", "temperature_c", "avg")` | Two columns named `key` and `value`, in first-seen order. Accepts `sum`, `avg`, `count`, `min` or `max`. SQL NULL keys form their own group. Omit the measure to count all rows in each group. |
+| `group_by(rows(0), "sensor", "temperature_c", "avg")` | Two columns named `key` and `value`, in first-seen order. Accepts `sum`, `avg`, `count`, `min` or `max`. SQL NULL keys form their own group. Count with a measure counts non-null cells. Omit the measure to count all rows. Other operations keep groups with no numeric cells and return null for their value. |
 | `running_total(s)` | First column and cumulative sum of the second. |
 | `moving_average(s, n)` | Average over the last n positions, skipping missing numbers. |
 | `period_change(s)` | Fractional change, `(current - previous) / abs(previous)`. A rise from −10 to −5 gives +0.5. Missing or zero baselines give a null. |
