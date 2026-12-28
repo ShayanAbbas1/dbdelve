@@ -1797,6 +1797,9 @@ pub(crate) struct InsertField {
     pub(crate) sends_empty: bool,
     /// The values offered under the field, where the column has any.
     pub(crate) choices: Option<crate::choices::Choices>,
+    /// The calendar and time field under it, where the column holds dates or
+    /// times.
+    pub(crate) date_card: Option<Entity<crate::date_card::DateCard>>,
 }
 
 /// A catalog a database switch kept, with the configuration the switch

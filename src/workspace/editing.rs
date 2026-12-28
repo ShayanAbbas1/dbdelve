@@ -6,6 +6,7 @@
 use super::*;
 use crate::actions::StepPastEdge;
 use crate::choices::{Choice, Choices};
+use crate::date_card::{self, DateCard, DateCardEvent, holds_keyboard};
 use crate::db::{StepKind, VerifiedStep};
 use crate::result_grid::{DraftRow, RowDeletes};
 use crate::session::{
@@ -200,6 +201,18 @@ impl Workspace {
                 .iter()
                 .find(|(name, _)| *name == column)
                 .map(|(_, choices)| choices.clone());
+            let date_card = engine
+                .temporal(&data_type)
+                .filter(|_| choices.is_none())
+                .map(|kind| {
+                    let card = cx.new(|cx| DateCard::new(kind, "".into(), window, cx));
+                    cx.observe(&card, |_, _, cx| cx.notify()).detach();
+                    cx.subscribe_in(&card, window, move |workspace, card, event, window, cx| {
+                        workspace.on_insert_date_card(index, card, event, window, cx)
+                    })
+                    .detach();
+                    card
+                });
             fields.push(InsertField {
                 column,
                 data_type,
@@ -208,6 +221,7 @@ impl Workspace {
                 touched: false,
                 sends_empty,
                 choices,
+                date_card,
             });
         }
 
@@ -259,9 +273,89 @@ impl Workspace {
         });
     }
 
+    /// What a date card under field `index` of the New row form asks for. A
+    /// card of a form closed since names no field.
+    fn on_insert_date_card(
+        &mut self,
+        index: usize,
+        card: &Entity<DateCard>,
+        event: &DateCardEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(input) = self
+            .profile()
+            .and_then(|profile| profile.session.insert_form.as_ref()?.fields.get(index))
+            .filter(|field| field.date_card.as_ref() == Some(card))
+            .map(|field| field.input.clone())
+        else {
+            return;
+        };
+        match event {
+            DateCardEvent::Picked(text) => {
+                self.set_insert_input(index, text.clone(), window, cx);
+                // Set from code, the input raises no change event to do this.
+                self.touch_insert_field(index, window, cx);
+            }
+            DateCardEvent::Entered => card.update(cx, |card, cx| card.close(window, cx)),
+            DateCardEvent::Left => input.update(cx, |input, cx| input.focus(window, cx)),
+        }
+    }
+
+    /// What a date card under a row panel field asks for. A pick is staged at
+    /// once, as one from a list of choices is.
+    pub(super) fn on_row_date_card(
+        &mut self,
+        card: &Entity<DateCard>,
+        event: &DateCardEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(input) = self.row_panel.inputs.as_ref().and_then(|inputs| {
+            let mut fields = inputs.fields.iter().flatten();
+            let field = fields.find(|field| field.date_card.as_ref() == Some(card))?;
+            Some(field.input.clone())
+        }) else {
+            return;
+        };
+        match event {
+            DateCardEvent::Picked(text) => {
+                input.update(cx, |input, cx| input.set_value(text.clone(), window, cx));
+                self.commit_row_input(&input, cx);
+                cx.notify();
+            }
+            DateCardEvent::Entered => {
+                self.commit_row_input(&input, cx);
+                card.update(cx, |card, cx| card.close(window, cx));
+            }
+            DateCardEvent::Left => input.update(cx, |input, cx| input.focus(window, cx)),
+        }
+    }
+
+    /// The date card under the field being typed in, while it shows.
+    fn shown_date_card(&self, cx: &App) -> Option<Entity<DateCard>> {
+        let form = self
+            .profile()
+            .and_then(|profile| profile.session.insert_form.as_ref());
+        let inserting = form.and_then(|form| form.fields.get(form.typing?)?.date_card.as_ref());
+        let editing = || {
+            let inputs = self.row_panel.inputs.as_ref()?;
+            let field = inputs.fields.get(self.row_panel.typing?)?.as_ref()?;
+            field.date_card.as_ref()
+        };
+        inserting
+            .or_else(editing)
+            .filter(|card| card.read(cx).is_shown())
+            .cloned()
+    }
+
     /// `escape` in a field of the New row form or the row panel: put its list
-    /// away. `false` where none shows.
-    pub(crate) fn close_field_choices(&mut self, cx: &mut Context<Self>) -> bool {
+    /// or date card away. `false` where none shows.
+    pub(crate) fn close_field_choices(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+        if let Some(card) = self.shown_date_card(cx) {
+            card.update(cx, |card, cx| card.close(window, cx));
+            return true;
+        }
         let inserting = self
             .profile()
             .and_then(|profile| profile.session.insert_form.as_ref()?.typing);
@@ -290,19 +384,38 @@ impl Workspace {
     /// and goes as it is left. Read here rather than from the input's focus
     /// events, which gpui raises only in an active window, and a test's is
     /// not one until the test activates it.
-    pub(crate) fn sync_insert_choices(&mut self, window: &Window, cx: &mut Context<Self>) {
+    pub(crate) fn sync_insert_choices(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(form) = self
             .profile_mut()
             .and_then(|profile| profile.session.insert_form.as_mut())
         else {
             return;
         };
-        let typing = form
-            .fields
-            .iter()
-            .position(|field| field.input.focus_handle(cx).is_focused(window));
+        let typing = form.fields.iter().position(|field| {
+            field.input.focus_handle(cx).is_focused(window)
+                || holds_keyboard(&field.date_card, window, cx)
+        });
         let entered = typing != form.typing;
+        if entered
+            && let Some(left) = form.typing.and_then(|index| form.fields.get(index))
+            && let Some(card) = left.date_card.clone()
+        {
+            let text = left.input.read(cx).value();
+            card.update(cx, |card, cx| card.settle(text, cx));
+        }
         form.typing = typing;
+        if let Some(field) = typing.and_then(|index| form.fields.get(index))
+            && let Some(card) = field.date_card.clone()
+        {
+            let text = field.input.read(cx).value();
+            card.update(cx, |card, cx| {
+                card.follow(&text, window, cx);
+                if entered {
+                    card.open(window, cx);
+                }
+            });
+            return;
+        }
         if let Some(field) = typing.and_then(|index| form.fields.get_mut(index))
             && let Some(choices) = &mut field.choices
         {
@@ -360,6 +473,19 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if let Some(card) = self.shown_date_card(cx) {
+            let field = self
+                .profile()
+                .and_then(|profile| profile.session.insert_form.as_ref()?.fields.get(index));
+            let text = field.map(|field| field.input.read(cx).value());
+            card.update(cx, |card, cx| {
+                if let Some(text) = text {
+                    card.settle(text, cx);
+                }
+                card.close(window, cx);
+            });
+            return true;
+        }
         let Some((choices, input)) = self.shown_insert_choices(index, cx) else {
             return false;
         };
@@ -489,7 +615,8 @@ impl Workspace {
             .fields
             .iter()
             .filter_map(|field| {
-                insert_value(field.nulled, field.touched, &field.input.read(cx).value())
+                let text = date_card::taken(&field.date_card, field.input.read(cx).value(), cx);
+                insert_value(field.nulled, field.touched, &text)
                     .map(|value| (field.column.clone(), value))
             })
             .collect();
@@ -1413,15 +1540,18 @@ impl Workspace {
         let Some(inputs) = &self.row_panel.inputs else {
             return true;
         };
-        let Some((col, seed)) = inputs.fields.iter().enumerate().find_map(|(col, field)| {
-            let field = field.as_ref().filter(|field| field.input == *input)?;
-            Some((col, field.seed.clone()))
-        }) else {
+        let Some((col, seed, typed, text)) =
+            inputs.fields.iter().enumerate().find_map(|(col, field)| {
+                let field = field.as_ref().filter(|field| field.input == *input)?;
+                let typed = input.read(cx).value();
+                let text = date_card::taken(&field.date_card, typed.clone(), cx);
+                Some((col, field.seed.clone(), typed, text))
+            })
+        else {
             return true;
         };
         let (grid, row, rows) = (inputs.grid.clone(), inputs.row, inputs.rows);
         let owner = (inputs.profile.clone(), inputs.tab);
-        let text = input.read(cx).value();
         // Rows replaced or reordered since: another record is at `row` now,
         // and the text goes the way the grid's own open input does.
         if text == seed || grid.read(cx).delegate().rows_id() != rows {
@@ -1431,7 +1561,7 @@ impl Workspace {
             .profile()
             .and_then(|profile| profile.session.active_results())
             == Some(&grid);
-        let value = NewValue::Value(text.clone());
+        let value = NewValue::Value(text);
         let staged = match in_front {
             true => self.stage_cell(row, col, value, cx),
             false => self.stage_behind(&grid, owner, row, col, value, cx),
@@ -1443,7 +1573,9 @@ impl Workspace {
                 .as_mut()
                 .and_then(|inputs| inputs.fields.get_mut(col)?.as_mut())
         {
-            field.seed = text;
+            // What the input holds, so it is refilled where the cell was given
+            // more than that.
+            field.seed = typed;
         }
         staged
     }
@@ -1529,6 +1661,17 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        // Put away, and Enter is still the field's: it stages the text. Staged
+        // here first, while the card is there to say what the text is taken as.
+        if let Some(card) = self.shown_date_card(cx) {
+            if let Some(input) = self.row_input((row, col), cx)
+                && !self.commit_row_input(&input, cx)
+            {
+                return true;
+            }
+            card.update(cx, |card, cx| card.close(window, cx));
+            return false;
+        }
         let Some((choices, input)) = self.shown_row_choices(col, cx) else {
             return false;
         };

@@ -16,6 +16,7 @@ mod channel;
 mod choices;
 mod completion;
 mod connection_form;
+mod date_card;
 mod db;
 mod diagram;
 mod diagram_view;

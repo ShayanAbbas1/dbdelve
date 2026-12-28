@@ -201,6 +201,9 @@ pub struct RowInput {
     /// The values offered under the input, where the column has any, from
     /// when the field is first entered.
     pub choices: Option<crate::choices::Choices>,
+    /// The calendar and time field under it, where the column holds dates or
+    /// times, from then too.
+    pub date_card: Option<Entity<crate::date_card::DateCard>>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2075,6 +2078,15 @@ fn render_new_row_panel(
                         .child(Input::new(&field.input).small())
                         .children(
                             field
+                                .date_card
+                                .as_ref()
+                                .filter(|card| {
+                                    form.typing == Some(index) && card.read(cx).is_shown()
+                                })
+                                .map(|card| crate::date_card::under_input(card, &t, cx)),
+                        )
+                        .children(
+                            field
                                 .choices
                                 .as_ref()
                                 .filter(|choices| form.typing == Some(index) && choices.is_shown())
@@ -3133,14 +3145,14 @@ fn render_result_body(
                 // handler steps from its stale column.
                 .capture_action({
                     let results = results.clone();
-                    move |_: &SelectNextColumn, _, cx| {
-                        results.update(cx, |table, cx| result_grid::step_col(table, 1, cx))
+                    move |_: &SelectNextColumn, window, cx| {
+                        results.update(cx, |table, cx| result_grid::step_col(table, 1, window, cx))
                     }
                 })
                 .capture_action({
                     let results = results.clone();
-                    move |_: &SelectPrevColumn, _, cx| {
-                        results.update(cx, |table, cx| result_grid::step_col(table, -1, cx))
+                    move |_: &SelectPrevColumn, window, cx| {
+                        results.update(cx, |table, cx| result_grid::step_col(table, -1, window, cx))
                     }
                 })
                 .capture_action(ring_to_library_first::<SelectDown>(results))
@@ -4104,12 +4116,19 @@ fn render_row_inspector(
                                                 pick,
                                             )
                                         });
+                                    let card = inputs
+                                        .and_then(|inputs| inputs.fields.get(col_ix)?.as_ref())
+                                        .filter(|_| row_panel.typing == Some(col_ix))
+                                        .and_then(|field| field.date_card.as_ref())
+                                        .filter(|card| card.read(cx).is_shown())
+                                        .map(|card| crate::date_card::under_input(card, &t, cx));
                                     // Lines as typed, not as wrapped: a long
                                     // value on one line steps off at once.
                                     row.child(
                                         div()
                                             .relative()
                                             .children(list)
+                                            .children(card)
                                             // Ahead of the field's own keys
                                             // while its list shows: Enter
                                             // takes the highlighted value, and

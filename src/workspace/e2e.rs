@@ -33,6 +33,7 @@ use crate::{
 };
 
 mod boolean;
+mod date_card;
 mod nested_projects;
 
 /// What `main` sets up before the window opens, minus the menu bar and the
