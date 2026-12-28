@@ -333,7 +333,7 @@ struct View {
     caption: String,
 }
 
-fn caption(data: &db::QueryResult, card: &Card, skipped: usize) -> String {
+fn caption(data: &db::QueryResult, card: &Card) -> String {
     let mut caption = match card.aggregate {
         Aggregate::Count => "Row count",
         Aggregate::Ratio => "Ratio",
@@ -349,9 +349,6 @@ fn caption(data: &db::QueryResult, card: &Card, skipped: usize) -> String {
     }
     if let Some(column) = card.denominator {
         caption.push_str(&format!(" / {}", short(&data.columns[column].name)));
-    }
-    if skipped > 0 {
-        caption.push_str(&format!(" · {skipped} skipped"));
     }
     caption
 }
@@ -411,7 +408,7 @@ fn project(data: &db::QueryResult, card: &Card, rows: &[usize]) -> View {
             skipped += 1;
         }
     }
-    let mut caption = caption(data, card, skipped);
+    let mut caption = caption(data, card);
     let content = if card.kind == Kind::Kpi {
         let total = &totals[0];
         if aggregate == Aggregate::Ratio && total.count != 0 && total.denominator() == 0. {
@@ -2605,7 +2602,7 @@ mod tests {
             };
             assert_eq!(value, expected);
         }
-        assert!(canvas.views[2].caption.contains("1 skipped"));
+        assert_eq!(canvas.views[2].skipped, 1);
         let Content::Plot(orders, _) = &canvas.views[4].content else {
             panic!()
         };

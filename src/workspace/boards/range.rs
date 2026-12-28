@@ -405,7 +405,7 @@ mod tests {
             &[Some("Q4"), Some("West"), Some("1"), Some("4")],
         ]);
         assert_eq!(rate(&c), "75%");
-        assert!(c.views[0].caption.contains("2 skipped"));
+        assert_eq!(c.views[0].skipped, 2);
         let r = c.sets[0].range.as_mut().unwrap();
         assert_eq!(r.labels.len(), 3);
         assert_ne!(r.labels[0].label, r.labels[1].label);

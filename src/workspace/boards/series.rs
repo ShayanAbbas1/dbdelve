@@ -174,7 +174,7 @@ pub(super) fn grouped(data: &db::QueryResult, card: &Card, rows: &[usize]) -> Vi
     } else {
         format!(
             "{} by {}",
-            caption(data, card, skipped),
+            caption(data, card),
             short(&data.columns[x].name)
         )
     };
@@ -320,7 +320,7 @@ mod tests {
         )
         .unwrap();
         let view = project(&data, &card, &[0, 1, 2, 3, 4]);
-        assert!(view.caption.contains("1 skipped"));
+        assert_eq!(view.skipped, 1);
         let Content::Series(lines) = view.content else {
             panic!()
         };

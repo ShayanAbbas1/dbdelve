@@ -58149,6 +58149,7 @@ fn chat_attachments_stay_on_the_chosen_result_and_stop_cancels_permission(cx: &m
             .try_recv()
             .expect("only the original result may be sent");
         assert!(prompt.contains("Chart this result"));
+        assert!(prompt.contains("first 256 valid points"));
         assert!(prompt.contains("orders"));
         assert!(!prompt.contains("private row"));
         assert!(!prompt.contains("salary"));
@@ -59367,7 +59368,7 @@ fn dashboard_exports_and_filters_series_after_empty_groups(cx: &mut TestAppConte
                 let svg = std::fs::read_to_string(path).unwrap();
                 assert!(svg.contains("Direct") && svg.contains("Retail"));
                 assert!(!svg.contains("Missing"));
-                assert!(svg.contains("6 skipped"));
+                assert_eq!(svg.matches("6 skipped").count(), 3, "one warning per card");
             } else {
                 let image = resvg::tiny_skia::Pixmap::load_png(path).unwrap();
                 assert!(image.width() >= 1000);

@@ -316,7 +316,7 @@ pub(super) fn heatmap(data: &db::QueryResult, card: &Card, rows: &[usize]) -> Vi
             skipped += 1;
         }
     }
-    let mut caption = caption(data, card, skipped);
+    let mut caption = caption(data, card);
     note_undefined(&mut caption, &totals, card);
     let mut floor = f64::INFINITY;
     let mut peak = 0_f64;
@@ -684,7 +684,7 @@ mod tests {
         }).unwrap();
         for view in &canvas.views {
             assert!(view.caption.starts_with("2 undefined"));
-            assert!(view.caption.contains("3 skipped"));
+            assert_eq!(view.skipped, 3);
         }
         let Content::Ranking(ranking) = &canvas.views[0].content else {
             panic!()
@@ -743,7 +743,7 @@ mod tests {
                 Some((0., "$0.00".into()))
             ]
         );
-        assert!(canvas.views[0].caption.contains("1 skipped"));
+        assert_eq!(canvas.views[0].skipped, 1);
         assert_eq!(matrix.peak, 3.);
         let keys = [matrix.x[0].key, matrix.groups[0].key];
         let Content::Ranking(ranks) = &canvas.views[1].content else {
