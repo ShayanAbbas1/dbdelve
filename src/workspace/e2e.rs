@@ -6823,7 +6823,7 @@ fn filter_tables_on_a_schema_menu_saves_a_ticked_list_and_rereads_without_reconn
         assert!(cx.debug_bounds("filter-picker-list-tables").is_some());
         workspace.read_with(cx, |workspace, _| {
             let picker = workspace.filter_picker.as_ref().expect("the picker is up");
-            assert_eq!(picker.heading(), "Filter Tables");
+            assert_eq!(picker.heading(), "Filter tables");
             assert_eq!(
                 picker.databases.listing,
                 Listing::Loaded(vec![
@@ -7032,7 +7032,7 @@ fn filter_tables_in_the_palette_opens_the_picker_and_carries_the_count(cx: &mut 
         assert_eq!(front_dialog(&workspace, cx), Some("filter-picker"));
         workspace.read_with(cx, |workspace, _| {
             let picker = workspace.filter_picker.as_ref().expect("the picker is up");
-            assert_eq!(picker.heading(), "Filter Tables");
+            assert_eq!(picker.heading(), "Filter tables");
             assert_eq!(picker.databases.ticked, ["orders", "users"]);
             assert!(matches!(
                 &picker.databases.listing,
@@ -7276,7 +7276,7 @@ fn a_connection_that_is_not_open_offers_no_filter_until_it_connects(cx: &mut Tes
             let has = |wanted: &str| labels.iter().any(|label| label == wanted);
             (
                 has("Refresh"),
-                has("Filter Databases"),
+                has("Filter Databases…"),
                 has("Filter databases…"),
             )
         };
@@ -19682,7 +19682,7 @@ fn file_exports_from_the_menu_ask_for_the_selected_formats_file(cx: &mut TestApp
                 .expect("Export button is drawn");
             cx.simulate_click(bounds.center(), gpui::Modifiers::default());
             settle(cx);
-            // "Copy to clipboard", then "Export to file".
+            // "Copy to clipboard", then "Export to file…".
             cx.simulate_keystrokes("down down");
             press(cx, "enter");
             let path = directory.join(format!("{format:?}-{name}"));
@@ -20331,7 +20331,7 @@ fn ctrl_c_in_csv_ignores_the_csv_options(cx: &mut TestAppContext) {
             .expect("Export button is drawn");
         cx.simulate_click(bounds.center(), gpui::Modifiers::default());
         settle(cx);
-        // "Copy to clipboard", then "Export to file".
+        // "Copy to clipboard", then "Export to file…".
         cx.simulate_keystrokes("down down");
         press(cx, "enter");
         let chosen = path.clone();

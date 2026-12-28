@@ -547,8 +547,8 @@ impl NodeAction {
             NodeAction::ShowDdl => "Show DDL",
             NodeAction::ShowGrants => "Show Grants",
             NodeAction::Refresh => "Refresh",
-            NodeAction::FilterDatabases => "Filter Databases",
-            NodeAction::FilterTables => "Filter Tables",
+            NodeAction::FilterDatabases => "Filter Databases…",
+            NodeAction::FilterTables => "Filter Tables…",
         }
     }
 }

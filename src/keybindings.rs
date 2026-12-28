@@ -291,7 +291,7 @@ registry! {
     ("collapse_all_schemas", "Collapse All Schemas", None, [], CollapseAllSchemas),
     ("expand_all_schemas", "Expand All Schemas", None, [], ExpandAllSchemas),
     ("open_sidebar_item", "Sidebar: Open Selected", Some("Explorer"), ["enter"], OpenSidebarItem),
-    ("quit", "Quit dbdelve", None, ["secondary-q"], Quit),
+    ("quit", "Quit DBDelve", None, ["secondary-q"], Quit),
     // AppKit only wires Window > Minimize through the application menu on
     // macOS. Like every `@macos` default, it is omitted when a configured
     // binding already owns its chord (`chords_for`).
@@ -613,7 +613,7 @@ mod tests {
         overrides.insert("quit".to_string(), "cmd-enter".to_string());
         assert_eq!(
             conflict("cmd-enter", None, "run_query", &overrides),
-            Some("Quit dbdelve")
+            Some("Quit DBDelve")
         );
     }
 
