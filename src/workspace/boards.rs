@@ -45,6 +45,25 @@ fn dataset_summary(board: &Board) -> String {
     }
 }
 
+fn coverage(data: &db::QueryResult, visible: usize) -> String {
+    let shown = group_thousands(visible as u64);
+    let total = group_thousands(data.rows.len() as u64);
+    let loaded = if let Some(n) = data.capped_from.filter(|n| *n > data.rows.len()) {
+        format!("{total} of {} rows loaded", group_thousands(n as u64))
+    } else if data.stopped.is_some() || data.capped_from.is_some() {
+        format!("{total} rows loaded · Partial result")
+    } else if visible != data.rows.len() {
+        return format!("{shown} of {total} rows");
+    } else {
+        return format!("{total} rows");
+    };
+    if visible == data.rows.len() {
+        loaded
+    } else {
+        format!("{shown} shown · {loaded}")
+    }
+}
+
 fn starter(data: &db::QueryResult) -> String {
     let (x, y, second) = chart::suggested_columns(data);
     let name = |i: usize| short(&data.columns[i].name);
@@ -1319,17 +1338,11 @@ impl Canvas {
         }
         row = row.child(div().flex_1());
         for (i, set) in self.sets.iter().enumerate() {
-            let partial = if set.data.capped_from.is_some() || set.data.stopped.is_some() {
-                " · Partial result"
-            } else {
-                ""
-            };
-            let shown = group_thousands(set.rows.len() as u64);
-            let total = group_thousands(set.data.rows.len() as u64);
+            let counts = coverage(&set.data, set.rows.len());
             let text = if self.sets.len() == 1 {
-                format!("{shown} of {total} rows{partial}")
+                counts
             } else {
-                format!("D{i}  {shown}/{total}{partial}")
+                format!("D{i}  {counts}")
             };
             row = row.child(
                 line(text)
@@ -2237,6 +2250,17 @@ mod tests {
         })
         .unwrap()
     }
+    #[test]
+    fn coverage_distinguishes_known_result_size_from_filtered_and_stopped_rows() {
+        let mut data = db::result(&["name"], &[&[Some("a")], &[Some("b")]]);
+        data.capped_from = Some(42);
+        assert_eq!(coverage(&data, 2), "2 of 42 rows loaded");
+        assert_eq!(coverage(&data, 1), "1 shown · 2 of 42 rows loaded");
+        data.capped_from = None;
+        data.stopped = Some(db::Stopped::AtLimit);
+        assert_eq!(coverage(&data, 2), "2 rows loaded · Partial result");
+    }
+
     #[test]
     fn starter_ignores_identifier_measures_and_preserves_small_contributions() {
         let data = db::result(
