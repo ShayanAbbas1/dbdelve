@@ -1140,7 +1140,7 @@ impl Profile {
         // other half of the session.
         open_objects.extend(self.session.pending_objects.iter().cloned());
 
-        // A file engine writes no server fields and a server engine writes no
+        // A local file writes no server fields and a server engine writes no
         // path, rather than either writing a blank the loader would have to
         // decide the meaning of.
         let server = self.config.server();
@@ -1168,6 +1168,10 @@ impl Profile {
                 .map(|server| server.host.clone())
                 .or_else(|| snowflake.and_then(|account| account.host.clone()))
                 .or_else(|| warehouse.map(|config| config.host.clone()))
+                .or_else(|| match &self.config {
+                    ConnectionConfig::SshFile { host, .. } => Some(host.clone()),
+                    _ => None,
+                })
                 .unwrap_or_default(),
             port: server.and_then(|server| server.port),
             database: self.config.database().unwrap_or_default().to_string(),
@@ -1183,15 +1187,21 @@ impl Profile {
             service: self.config.service().map(str::to_string),
             // A plugin profile's engine is the plugin, and its dialect is
             // `speaks`: `engine()` answers with the dialect.
-            engine: Some(match external {
-                Some(external) => format!("{}{}", store::PLUGIN_TAG, external.plugin.id).into(),
-                None => engine.as_str().into(),
+            engine: Some(match &self.config {
+                ConnectionConfig::External(external) => {
+                    format!("{}{}", store::PLUGIN_TAG, external.plugin.id).into()
+                }
+                ConnectionConfig::SshFile { .. } => store::StoredEngine::SshFile {
+                    ssh_file: engine.as_str().into(),
+                },
+                _ => engine.as_str().into(),
             }),
             speaks: external.map(|external| external.speaks.as_str().to_string()),
             connection: external.map(|external| external.connection.clone()),
             path: match &self.config {
                 ConnectionConfig::Sqlite { path, .. }
                 | ConnectionConfig::Turso { path, .. }
+                | ConnectionConfig::SshFile { path, .. }
                 | ConnectionConfig::DuckDb { path, .. } => Some(path.clone()),
                 _ => None,
             },
@@ -6722,12 +6732,11 @@ mod tests {
             EditMode::Row.on(Target::built_in(Engine::MongoDb)),
             EditMode::Row
         );
-        for engine in [
-            Engine::Redis,
-            Engine::ClickHouse,
-            Engine::Snowflake,
-            Engine::Turso,
-        ] {
+        assert_eq!(
+            EditMode::Row.on(Target::built_in(Engine::Turso)),
+            EditMode::Row
+        );
+        for engine in [Engine::Redis, Engine::ClickHouse, Engine::Snowflake] {
             assert_eq!(
                 EditMode::Row.on(Target::built_in(engine)),
                 EditMode::Draft,

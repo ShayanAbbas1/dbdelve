@@ -1,15 +1,52 @@
 use super::*;
 #[cfg(not(feature = "native-turso"))]
+pub type Turso = FileSession;
 #[derive(Clone)]
-pub struct Turso(Session);
-#[cfg(not(feature = "native-turso"))]
-impl Turso {
+pub struct FileSession(Session);
+impl FileSession {
+    pub(in crate::db) fn ssh(
+        engine: Engine,
+        host: &str,
+        path: &str,
+        timeout: u32,
+        read_only: bool,
+    ) -> Result<Self, DbError> {
+        Session::ssh(engine, host, path, timeout, read_only).map(Self)
+    }
+    pub(in crate::db) fn apply_verified(
+        &self,
+        steps: &[VerifiedStep],
+        proceed: &dyn Fn() -> bool,
+    ) -> ApplyOutcome {
+        let fetch = Fetch {
+            held: Some(proceed),
+            ..Fetch::default()
+        };
+        self.0
+            .call("apply_verified", (steps,), None, Some(fetch))
+            .unwrap_or_else(|error| {
+                if error.lost_reply() {
+                    ApplyOutcome::Unknown(error)
+                } else {
+                    ApplyOutcome::Failed {
+                        stage: ApplyStage::Begin,
+                        error,
+                    }
+                }
+            })
+    }
+    #[cfg(test)]
+    pub(in crate::db) fn disconnect_for_test(&self) {
+        self.0.disconnect_for_test();
+    }
     pub(in crate::db) fn is_lost(&self) -> bool {
         self.0.is_lost()
     }
+    #[cfg(not(feature = "native-turso"))]
     pub fn open(path: &str, timeout: u32) -> Result<Self, DbError> {
         Session::turso(path, timeout, false).map(Self)
     }
+    #[cfg(not(feature = "native-turso"))]
     pub fn open_query_only(path: &str, timeout: u32) -> Result<Self, DbError> {
         Session::turso(path, timeout, true).map(Self)
     }

@@ -16307,6 +16307,68 @@ fn form_error(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Opti
 }
 
 #[gpui::test]
+fn file_locations_keep_local_and_remote_paths_separate(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        workspace.update_in(cx, |w, window, cx| {
+            w.new_connection_on(crate::db::Target::built_in(Engine::Sqlite), window, cx);
+        });
+        settle(cx);
+        set_form_value(&workspace, cx, |form| &form.path, "/tmp/local.db");
+        click_selector(cx, "file-location-1");
+        assert!(cx.update(|window, cx| {
+            let form = workspace.read(cx).form.as_ref().unwrap();
+            form.file_host.focus_handle(cx).is_focused(window)
+        }));
+        assert!(form_value(&workspace, cx, |form| &form.remote_path).is_empty());
+        set_form_value(&workspace, cx, |form| &form.file_host, "reader@vps");
+        set_form_value(&workspace, cx, |form| &form.remote_path, "/srv/live.db");
+        assert_eq!(form_error(&workspace, cx), None);
+        click_selector(cx, "file-location-0");
+        assert_eq!(
+            form_value(&workspace, cx, |form| &form.path),
+            "/tmp/local.db"
+        );
+        click_selector(cx, "file-location-1");
+        assert_eq!(
+            form_value(&workspace, cx, |form| &form.remote_path),
+            "/srv/live.db"
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn remote_file_profiles_reopen_at_the_same_location(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        workspace.update_in(cx, |w, window, cx| {
+            for config in [
+                ConnectionConfig::from_url("sqlite+ssh://reader@vps/srv/data.db").unwrap(),
+                ConnectionConfig::from_url("turso+ssh://vps/srv/data.db%20").unwrap(),
+            ] {
+                let profile = w.profile_mut().unwrap();
+                profile.config = config.clone();
+                let mut profiles = store::decode_profiles("", &[]).unwrap();
+                profiles.profiles.push(profile.stored(cx));
+                let encoded = store::encode_profiles(&profiles).unwrap();
+                let data = store::decode_profiles(&encoded, &[]).unwrap();
+                assert_eq!(data.profiles.len(), 1);
+                let stored = &data.profiles[0];
+                assert_eq!(
+                    super::profiles::stored_target(stored, &[]),
+                    Some(config.clone())
+                );
+                let form = ConnectionForm::editing(profile, window, cx);
+                assert_eq!(form.target().driver_id(), None);
+                assert_eq!(form.config(cx).unwrap().1, config);
+            }
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn welcome_urls_for_manual_connections_explain_what_to_enter(cx: &mut TestAppContext) {
     crate::IGNORE_ENVIRONMENT.set(true);
     store::tests::with_home(|| {
@@ -42686,13 +42748,7 @@ fn a_profile_saved_onto_a_target_without_row_mode_takes_its_tables_out_of_it(
             // Idle, so the edited config waits for the next connect rather
             // than opening one here.
             profile.state = ProfileState::Idle;
-            let ConnectionConfig::Sqlite { path, .. } = &profile.config else {
-                panic!("the profile is SQLite");
-            };
-            let config = ConnectionConfig::Turso {
-                path: path.clone(),
-                statement_timeout: 0,
-            };
+            let config = ConnectionConfig::Redis(crate::db::ServerConfig::default());
             let (profile_id, name) = (profile.id.clone(), profile.name.clone());
             workspace.save_profile(&profile_id, name, config, None, window, cx);
         });

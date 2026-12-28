@@ -232,10 +232,10 @@ fn downloadable_drivers_cover_their_apply_models() {
         Engine::Snowflake,
     ] {
         let target = Target::built_in(engine);
-        assert!(!target.row_edits(), "{engine:?}");
+        assert_eq!(target.row_edits(), engine == Engine::Turso, "{engine:?}");
         assert_eq!(
             target.verifies_applies(),
-            engine == Engine::MongoDb,
+            matches!(engine, Engine::MongoDb | Engine::Turso),
             "{engine:?}"
         );
         assert_eq!(
@@ -245,7 +245,7 @@ fn downloadable_drivers_cover_their_apply_models() {
         );
         assert_eq!(
             target.edits_relations(),
-            !matches!(engine, Engine::Snowflake | Engine::Turso | Engine::Oracle),
+            !matches!(engine, Engine::Snowflake | Engine::Oracle),
             "{engine:?}"
         );
     }

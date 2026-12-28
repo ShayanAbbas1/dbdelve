@@ -856,13 +856,13 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   (`Target::edits_relations()`, `views::view_edit_mode`). Row is among its
   modes only where `Target::keeps_edits()` holds (`EditMode::on` turns Row
   into Draft anywhere else, and `EditMode::offered` is what it leaves):
-  Postgres, MySQL, MariaDB, SQLite, DuckDB, SQL Server and a MongoDB
+  Postgres, MySQL, MariaDB, SQLite files, Turso, DuckDB, SQL Server and a MongoDB
   collection (the verified send is one `updateOne` re-read by its `_id`,
   `sql::row_read`'s MongoDB arm). Every target that offers Row verifies its
   applies, so a Row send has one path: a `Refresh::Row` with no
   `Verification` is refused in `execute_unchecked` and nothing is sent. A
-  Snowflake or Turso table has no menu, for the reason in the next bullet, and
-  neither has a MongoDB query tab, which never offers Row. A profile saved
+  Snowflake table has no menu because its keys are unenforced. A MongoDB
+  query tab never offers Row. A profile saved
   onto another target puts each open table in a mode that target offers
   (`Workspace::save_profile`). Staged edits are never turned into Row sends by
   a switch: a switch into Row is refused while the grid holds edits, so a
@@ -1051,13 +1051,10 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   query's projection by real column name); nothing is appended to the buffer and
   the history leaves out that generated run, where a recalled copy would run
   unverified. On every other target (ClickHouse, Databricks, Redis, Generic SQL, a plugin,
-  Snowflake, Turso) an edit send clears the grid as it starts and a failure
+  Snowflake) an edit send clears the grid as it starts and a failure
   is `QueryState::Failed`: a batch with no transaction that failed part way has
   already applied some of a draft, and keeping it would send those rows again.
   MongoDB's is the exception the bullet above describes.
-  Snowflake and Turso are out of the Row-mode set (no Draft or Row control on
-  their tables) because their results are never editable: Snowflake's keys are
-  not enforced, and Turso's driver names no column's table.
 - **A grant review is over the tab, not run by it.** Show Grants' Review
   changes… (`Workspace::review_grant_changes`) puts an `ApplyReview` whose
   `grants` is set over whatever tab is in front, since a Show Grants opened

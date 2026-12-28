@@ -64,8 +64,11 @@ pub(crate) struct ConnectionForm {
     /// profile is connecting, and it pushes into that profile's live grids,
     /// which a profile still being typed into does not have.
     pub(crate) mode: Mode,
-    /// SQLite's entire connection. No host, no credentials, no transport.
+    /// Separate inputs keep a remote path from becoming a local open when
+    /// switching locations or picking a local-only engine.
     pub(crate) path: Entity<InputState>,
+    pub(crate) file_host: Entity<InputState>,
+    pub(crate) remote_path: Entity<InputState>,
     /// A plugin's DSN or connection string, stored as typed.
     pub(crate) connection: Entity<InputState>,
     pub(crate) host: Entity<InputState>,
@@ -332,10 +335,40 @@ impl ConnectionForm {
         }
     }
 
+    pub(crate) fn file_locations(&self) -> Vec<(&'static str, Target)> {
+        let target = self.target();
+        let mut choices = vec![("Local", Target::built_in(self.engine))];
+        if target.takes_ssh_file() {
+            choices.push((
+                "SSH",
+                Target {
+                    driver: Driver::SshFile,
+                    ..target
+                },
+            ));
+        }
+        choices
+    }
+
+    pub(crate) fn ssh_file(&self) -> bool {
+        self.driver == Driver::SshFile
+    }
+
+    pub(crate) fn file_hint(&self) -> Option<SharedString> {
+        match self.driver {
+            Driver::SshFile => Some(
+                "Uses your SSH config and key. Install dbdelve-file-worker on the server’s PATH."
+                    .into(),
+            ),
+            _ => None,
+        }
+    }
+
     /// The first field the form draws for its target.
     pub(crate) fn lead_field(&self) -> Entity<InputState> {
         match self.target().fields() {
             Fields::Server => self.url.clone(),
+            Fields::File if self.driver == Driver::SshFile => self.file_host.clone(),
             Fields::File => self.path.clone(),
             Fields::Account => self.account.clone(),
             Fields::Warehouse => self.host.clone(),
@@ -354,27 +387,28 @@ impl ConnectionForm {
     pub(crate) fn set_target(&mut self, target: Target) {
         // The plugin's tile picked again keeps the dialect already chosen
         // under it, which the tile itself would reset to Generic SQL.
-        if target.driver != Driver::BuiltIn && target.driver == self.driver {
+        if matches!(target.driver, Driver::Plugin(_)) && target.driver == self.driver {
             return;
         }
         // Only when the field set actually changes: Postgres and MySQL show
         // the same fields, so a switch between them leaves focus where the
         // palette hands it back (the lead field). Only a change of field set
         // moves it, to the new set's first field.
-        if self.target().fields() != target.fields() {
-            self.needs_focus = Some(match target.fields() {
-                Fields::Server => self.host.clone(),
-                Fields::File => self.path.clone(),
-                Fields::Account => self.account.clone(),
-                Fields::Warehouse => self.host.clone(),
-                Fields::ConnectionString => self.connection.clone(),
-            });
-        }
-        if (self.target().fields() == Fields::Warehouse) != (target.fields() == Fields::Warehouse) {
+        let previous = self.target();
+        if (previous.fields() == Fields::Warehouse) != (target.fields() == Fields::Warehouse) {
             std::mem::swap(&mut self.password, &mut self.other_password);
         }
         self.engine = target.engine;
         self.driver = target.driver;
+        if previous.fields() != target.fields()
+            || (target.fields() == Fields::File && previous != target)
+        {
+            self.needs_focus = Some(if target.fields() == Fields::Server {
+                self.host.clone()
+            } else {
+                self.lead_field()
+            });
+        }
         // Both belonged to the fields that just left the screen.
         self.error = None;
         self.test = None;
@@ -447,6 +481,12 @@ impl ConnectionForm {
             ) => Some(path.as_str()),
             _ => None,
         };
+        let remote = match config {
+            Some(ConnectionConfig::SshFile { host, path, .. }) => {
+                Some((host.as_str(), path.as_str()))
+            }
+            _ => None,
+        };
         let mongo = match config {
             Some(ConnectionConfig::MongoDb(mongo)) => Some(mongo),
             _ => None,
@@ -472,6 +512,16 @@ impl ConnectionForm {
             InputState::new(window, cx)
                 .placeholder("/path/to/app.sqlite")
                 .default_value(value(file))
+        });
+        let file_host = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("SSH alias or user@host")
+                .default_value(value(remote.map(|(host, _)| host)))
+        });
+        let remote_path = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("/absolute/path/on/server.db")
+                .default_value(value(remote.map(|(_, path)| path)))
         });
         let connection = cx.new(|cx| {
             InputState::new(window, cx)
@@ -792,6 +842,8 @@ impl ConnectionForm {
         // Save or Test last refused.
         for input in [
             &path,
+            &file_host,
+            &remote_path,
             &connection,
             &host,
             &port,
@@ -891,6 +943,8 @@ impl ConnectionForm {
             color: None,
             mode: starting_mode(None),
             path,
+            file_host,
+            remote_path,
             connection,
             host,
             port,
@@ -1233,6 +1287,15 @@ impl ConnectionForm {
             return self.named(ConnectionConfig::External(self.external(plugin, cx)?), cx);
         }
         let statement_timeout = self.statement_timeout(cx)?;
+        if self.driver == Driver::SshFile {
+            let config = ConnectionConfig::ssh_file(
+                self.engine,
+                read(&self.file_host),
+                self.remote_path.read(cx).value().to_string(),
+                statement_timeout,
+            )?;
+            return self.named(config, cx);
+        }
         let file = || match read(&self.path) {
             path if path.is_empty() => Err("Database file is required.".to_string()),
             path => Ok(path),
@@ -1776,6 +1839,11 @@ impl ConnectionForm {
     /// Where the form points, for the line under its title.
     pub(crate) fn summary(&self, cx: &App) -> Option<String> {
         let read = |input: &Entity<InputState>| input.read(cx).value().trim().to_string();
+        if self.driver == Driver::SshFile {
+            let host = read(&self.file_host);
+            let path = self.remote_path.read(cx).value().to_string();
+            return (!host.is_empty() || !path.is_empty()).then(|| format!("{host}:{path}"));
+        }
         let transport = self.active_transport();
         let tunnel = match transport {
             Transport::Ssh => Some(read(&self.ssh_host)),
@@ -2028,7 +2096,7 @@ pub(crate) fn placeholders(target: Target) -> Placeholders {
     let hints = engine.spec().hints;
     let plugin = match target.driver {
         Driver::Plugin(plugin) => Some(plugin),
-        Driver::BuiltIn => None,
+        Driver::BuiltIn | Driver::SshFile => None,
     };
     Placeholders {
         name: match (target.fields(), plugin) {
@@ -2524,6 +2592,7 @@ pub(crate) fn default_profile_name(config: &ConnectionConfig) -> String {
             server.database.as_str()
         }
         .to_string(),
+        ConnectionConfig::SshFile { host, path, .. } => format!("{} on {host}", file_stem(path)),
         ConnectionConfig::DuckDb { path, .. } if path == crate::db::DUCKDB_IN_MEMORY => {
             "DuckDB".to_string()
         }

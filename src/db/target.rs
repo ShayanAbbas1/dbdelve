@@ -13,6 +13,7 @@ use super::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Driver {
     BuiltIn,
+    SshFile,
     Plugin(&'static Plugin),
 }
 
@@ -52,14 +53,14 @@ impl Target {
     pub(crate) fn native_driver_id(self) -> Option<&'static str> {
         match self.driver {
             Driver::BuiltIn => self.engine.native_driver_id(),
-            Driver::Plugin(_) => None,
+            Driver::SshFile | Driver::Plugin(_) => None,
         }
     }
 
     pub fn driver_id(self) -> Option<&'static str> {
         match self.driver {
             Driver::BuiltIn => self.engine.driver_id(),
-            Driver::Plugin(_) => None,
+            Driver::SshFile | Driver::Plugin(_) => None,
         }
     }
 
@@ -75,7 +76,9 @@ impl Target {
     /// the form picked under it.
     pub fn is_tile_of(self, current: Self) -> bool {
         match self.driver {
-            Driver::BuiltIn => current == self,
+            Driver::BuiltIn | Driver::SshFile => {
+                current.engine == self.engine && !matches!(current.driver, Driver::Plugin(_))
+            }
             Driver::Plugin(_) => current.driver == self.driver,
         }
     }
@@ -102,7 +105,7 @@ impl Target {
     /// exactly, which each result says.
     pub fn abilities(self) -> Abilities {
         match self.driver {
-            Driver::BuiltIn => self.engine.spec().abilities,
+            Driver::BuiltIn | Driver::SshFile => self.engine.spec().abilities,
             Driver::Plugin(_) if external::writes_rows(self.engine) => Abilities {
                 edits: true,
                 inserts: true,
@@ -116,7 +119,7 @@ impl Target {
     /// its connection string, whatever dialect it speaks.
     pub fn fields(self) -> Fields {
         match self.driver {
-            Driver::BuiltIn => self.engine.fields(),
+            Driver::BuiltIn | Driver::SshFile => self.engine.fields(),
             Driver::Plugin(_) => Fields::ConnectionString,
         }
     }
@@ -212,7 +215,8 @@ impl Target {
     /// replays it on every session it opens for the user, and a plugin's
     /// process is its own.
     pub fn takes_startup_script(self) -> bool {
-        self.driver == Driver::BuiltIn && self.engine.spec().takes_startup_script
+        matches!(self.driver, Driver::BuiltIn | Driver::SshFile)
+            && self.engine.spec().takes_startup_script
     }
 
     /// Whether a profile can keep its sessions alive with a ping: DBDelve's
@@ -225,7 +229,7 @@ impl Target {
     /// to the one field it names, and a plugin's process takes none.
     pub fn driver_properties(self) -> &'static [Property] {
         match self.driver {
-            Driver::BuiltIn => self.engine.spec().driver_properties,
+            Driver::BuiltIn | Driver::SshFile => self.engine.spec().driver_properties,
             Driver::Plugin(_) => &[],
         }
     }
@@ -257,7 +261,7 @@ impl Target {
     /// third-party plugin.
     pub fn logo(self) -> &'static str {
         match self.driver {
-            Driver::BuiltIn => self.engine.logo(),
+            Driver::BuiltIn | Driver::SshFile => self.engine.logo(),
             Driver::Plugin(_) => "icons/plugin.svg",
         }
     }
@@ -265,8 +269,14 @@ impl Target {
     pub fn label(self) -> String {
         match self.driver {
             Driver::BuiltIn => self.engine.label().to_string(),
+            Driver::SshFile => format!("{} over SSH", self.engine.label()),
             Driver::Plugin(plugin) => format!("{} via {}", self.engine.label(), plugin.name),
         }
+    }
+
+    pub fn takes_ssh_file(self) -> bool {
+        !matches!(self.driver, Driver::Plugin(_))
+            && matches!(self.engine, Engine::Sqlite | Engine::Turso)
     }
 
     /// Whether a grid's cells and rows may be written back at all, which a
@@ -279,7 +289,7 @@ impl Target {
     /// engine's own literal ([`Engine::binary_literal`]): only through a
     /// built-in driver, the one each literal is proven against.
     pub fn edits_bytes(self) -> bool {
-        self.driver == Driver::BuiltIn
+        !matches!(self.driver, Driver::Plugin(_))
             && self.edits_rows()
             && self.engine.spec().sql.binary_literal.is_some()
     }
@@ -289,7 +299,7 @@ impl Target {
     pub fn unwritable(self) -> Option<String> {
         match self.driver {
             Driver::Plugin(_) => external::unwritable(self.engine),
-            Driver::BuiltIn => {
+            Driver::BuiltIn | Driver::SshFile => {
                 (!self.edits_rows()).then(|| format!("{} rows are read-only here.", self.label()))
             }
         }
@@ -303,7 +313,7 @@ impl Target {
     /// Either way a copy left in the buffer would run without that guard.
     pub fn reviews_query_edits(self) -> bool {
         match self.driver {
-            Driver::BuiltIn => self.engine.reviews_query_edits(),
+            Driver::BuiltIn | Driver::SshFile => self.engine.reviews_query_edits(),
             Driver::Plugin(_) => true,
         }
     }
@@ -311,13 +321,10 @@ impl Target {
     /// Whether a relation's rows can be edited on this target at all, which
     /// is where a view has an edit mode to choose. Snowflake's keys are
     /// declared and not enforced, so no result of it is editable
-    /// (`QueryResult::edit` is always `None`); Turso's driver names no
-    /// column's table (`docs/agents/engines.md`), so none of its results is
-    /// editable either.
+    /// (`QueryResult::edit` is always `None`).
     pub fn edits_relations(self) -> bool {
         self.edits_rows()
-            && !(matches!(self.driver, Driver::BuiltIn)
-                && matches!(self.engine, Engine::Snowflake | Engine::Turso))
+            && (matches!(self.driver, Driver::Plugin(_)) || self.engine != Engine::Snowflake)
     }
 
     /// Whether a query tab's Apply is shown in the review dialog, as an object
@@ -341,7 +348,7 @@ impl Target {
     /// identity and the rest is kept (`ResultGrid::drop_applied`), where a
     /// transactional engine's rolled-back draft is kept whole.
     pub fn ordered_edits(self) -> bool {
-        matches!(self.driver, Driver::BuiltIn)
+        !matches!(self.driver, Driver::Plugin(_))
             && self.engine.syntax() == Syntax::Mongo
             && self.edits_rows()
     }
@@ -365,9 +372,9 @@ impl Target {
     pub fn row_edits(self) -> bool {
         // ClickHouse reviews a query tab's edits (`reviews_query_edits`): its
         // one-row guard is not in the statement text, so a batch there is not
-        // one the draft can be kept behind. Snowflake and Turso have no
+        // one the draft can be kept behind. Snowflake has no
         // editable row for Row mode to send (`edits_relations`).
-        matches!(self.driver, Driver::BuiltIn)
+        !matches!(self.driver, Driver::Plugin(_))
             && self.engine.syntax() == Syntax::Sql
             && self.edits_relations()
             && !self.reviews_query_edits()
@@ -379,7 +386,7 @@ impl Target {
     /// all. Every other target applies through `Connection::generated` as it
     /// did, so no apply is refused for want of an arm.
     pub fn verifies_applies(self) -> bool {
-        matches!(self.driver, Driver::BuiltIn)
+        !matches!(self.driver, Driver::Plugin(_))
             && self.engine.verifies_applies()
             && self.edits_rows()
     }
@@ -387,7 +394,7 @@ impl Target {
     /// What the review of a generated write says beyond its statements.
     pub fn review_notes(self, sql: &str) -> Vec<String> {
         match self.driver {
-            Driver::BuiltIn => self.engine.review_notes(sql),
+            Driver::BuiltIn | Driver::SshFile => self.engine.review_notes(sql),
             Driver::Plugin(_) => vec![
                 "Runs as one transaction through the driver. Each statement must change exactly \
                  one row, or nothing is saved."
@@ -554,7 +561,7 @@ impl Target {
 pub fn is_cancel(target: Target, error: &DbError) -> bool {
     let message = error.message.as_str();
     let engine = match target.driver {
-        Driver::BuiltIn => target.engine,
+        Driver::BuiltIn | Driver::SshFile => target.engine,
         Driver::Plugin(_) => return message.starts_with(external::CANCELLED),
     };
     match engine {
@@ -596,7 +603,7 @@ pub fn cancel_cost(
     statement: &str,
 ) -> Option<String> {
     let engine = match target.driver {
-        Driver::BuiltIn => target.engine,
+        Driver::BuiltIn | Driver::SshFile => target.engine,
         Driver::Plugin(_) => {
             return Some(
                 "A cancel through a plugin driver may abort the transaction it lands in.".into(),
@@ -777,6 +784,7 @@ mod tests {
                         | Engine::MySql
                         | Engine::MariaDb
                         | Engine::Sqlite
+                        | Engine::Turso
                         | Engine::DuckDb
                         | Engine::SqlServer
                 ),
@@ -794,12 +802,12 @@ mod tests {
     }
 
     #[test]
-    fn every_target_that_edits_rows_edits_a_relations_but_snowflake_and_turso() {
+    fn every_target_that_edits_rows_edits_a_relations_but_snowflake() {
         for engine in Engine::ALL {
             let target = Target::built_in(engine);
             assert_eq!(
                 target.edits_relations(),
-                target.edits_rows() && !matches!(engine, Engine::Snowflake | Engine::Turso),
+                target.edits_rows() && !matches!(engine, Engine::Snowflake),
                 "{engine:?}"
             );
         }
@@ -834,6 +842,7 @@ mod tests {
                         | Engine::MySql
                         | Engine::MariaDb
                         | Engine::Sqlite
+                        | Engine::Turso
                         | Engine::DuckDb
                         | Engine::SqlServer
                         | Engine::MongoDb

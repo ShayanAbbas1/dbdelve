@@ -9,8 +9,8 @@ use turso_sdk_kit::rsapi::{
 
 use crate::db::sqlite::{Schema, render_real};
 use crate::db::{
-    Catalog, Column, DbError, Engine, Fetch, IncomingKey, QueryResult, RowBuilder, SchemaGraph,
-    Stopped, Structure, plain_error,
+    ApplyOutcome, ApplyStage, Catalog, Column, DbError, EditTarget, Engine, Fetch, IncomingKey,
+    QueryResult, RowBuilder, SchemaGraph, Sending, Stopped, Structure, VerifiedStep, plain_error,
 };
 
 #[cfg(test)]
@@ -30,6 +30,29 @@ pub struct Connection {
     /// Opened by [`Self::open_query_only`]: every handle [`Self::alongside`]
     /// derives sets the pragma again, since it is per connection.
     query_only: bool,
+}
+
+/// Drivers without origin metadata can prove the column mapping only for a
+/// wildcard over a single, fully qualified table. `table_read` alone would
+/// accept the last statement of a batch.
+fn wildcard_table(engine: Engine, sql: &str) -> Option<[String; 2]> {
+    let read = crate::sql::table_read(engine, sql)?;
+    if read.columns != [crate::sql::Projected::Every]
+        || !crate::sql::is_generated_select(engine, sql)
+    {
+        return None;
+    }
+    read.table.try_into().ok()
+}
+
+/// A quoted predicate cannot distinguish the number 1 from the text '1'
+/// without an affinity that coerces both sides alike. An untyped column,
+/// BLOB, or strict ANY may contain both as *different* primary keys.
+fn exact_key_type(declared: &str) -> bool {
+    matches!(
+        declared.trim().to_ascii_uppercase().as_str(),
+        "INTEGER" | "INT" | "BIGINT" | "SMALLINT" | "TEXT" | "VARCHAR" | "CHAR"
+    )
 }
 
 impl Connection {
@@ -158,7 +181,13 @@ impl Connection {
     }
 
     fn internal_query(&self, sql: &str) -> Result<QueryResult, DbError> {
-        self.run(sql, Fetch::default())
+        self.run(
+            sql,
+            Fetch {
+                skip_edit_target: true,
+                ..Fetch::default()
+            },
+        )
     }
 
     fn run(&self, sql: &str, fetch: Fetch) -> Result<QueryResult, DbError> {
@@ -167,7 +196,114 @@ impl Connection {
             position: None,
         })?;
         let _held = fetch.hold()?;
+        let mut unmatchable = Vec::new();
+        let target = (!fetch.skip_edit_target && !self.query_only)
+            .then(|| wildcard_table(Engine::Turso, sql))
+            .flatten();
+        let mut result = self.run_locked(sql, fetch, target.as_ref().map(|_| &mut unmatchable))?;
+        if !fetch.skip_edit_target && !self.query_only && !result.columns.is_empty() {
+            result.edit =
+                target.and_then(|table| self.edit_target(table, &result.columns, &unmatchable));
+            if result.edit.is_none() {
+                result.read_only_reason = Some(
+                    "To edit Turso rows, select * from one schema-qualified table with a primary key.".into(),
+                );
+            }
+        }
+        Ok(result)
+    }
 
+    // The SDK gives no origins. A wildcard on one qualified table has no
+    // projections to resolve, and the stored definition proves the complete
+    // column order and primary key. Unqualified pragma functions would read
+    // a same-named temp table first.
+    fn edit_target(
+        &self,
+        [schema, table]: [String; 2],
+        columns: &[Column],
+        unmatchable: &[bool],
+    ) -> Option<EditTarget> {
+        let engine = Engine::Turso;
+        let catalog = format!(
+            "SELECT sql FROM {}.sqlite_master WHERE type = 'table' AND name = {} AND rootpage > 0",
+            engine.quote_identifier(&schema),
+            engine.quote_literal(&table),
+        );
+        let found = self.run_locked(&catalog, Fetch::default(), None).ok()?;
+        let [row] = found.rows.as_slice() else {
+            return None;
+        };
+        let definition = turso_core::schema::BTreeTable::from_sql(row.get(0)?, 0).ok()?;
+        if definition.primary_key_columns.is_empty()
+            || definition.columns().len() != columns.len()
+            || !definition.name.eq_ignore_ascii_case(&table)
+        {
+            return None;
+        }
+        let mut origins = Vec::with_capacity(columns.len());
+        for (actual, declared) in columns.iter().zip(definition.columns()) {
+            let name = declared.name.as_ref()?;
+            if !name.eq_ignore_ascii_case(&actual.name) {
+                return None;
+            }
+            origins.push((!declared.is_generated()).then(|| actual.name.clone()));
+        }
+        let keys = definition
+            .primary_key_columns
+            .iter()
+            .map(|(key, _)| {
+                let (index, column) = definition.get_column(key)?;
+                (!column.is_generated() && !unmatchable[index] && exact_key_type(&column.ty_str))
+                    .then_some(index)
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(EditTarget {
+            schema,
+            table,
+            columns: origins,
+            keys,
+            ..EditTarget::default()
+        })
+    }
+
+    pub fn apply_verified(
+        &self,
+        steps: &[VerifiedStep],
+        proceed: &dyn Fn() -> bool,
+    ) -> ApplyOutcome {
+        let Ok(_running) = self.running.lock() else {
+            return ApplyOutcome::Failed {
+                stage: ApplyStage::Begin,
+                error: plain_error(
+                    "The connection is unavailable after an earlier internal failure.".into(),
+                ),
+            };
+        };
+        let mut send = |sql: &str, sending: Sending| {
+            if sending == Sending::Open && !self.connection.get_auto_commit() {
+                return Err(crate::db::in_a_transaction());
+            }
+            if sending == Sending::Abandon && self.connection.get_auto_commit() {
+                return Ok(QueryResult::default());
+            }
+            self.run_locked(sql, Fetch::default(), None)
+        };
+        crate::db::run_verified(
+            Engine::Turso,
+            steps,
+            &mut send,
+            proceed,
+            &|_| false,
+            &|_| false,
+        )
+    }
+
+    fn run_locked(
+        &self,
+        sql: &str,
+        fetch: Fetch,
+        mut unmatchable: Option<&mut Vec<bool>>,
+    ) -> Result<QueryResult, DbError> {
         let mut result = QueryResult::default();
         let mut filled = None;
         let mut past_limit = false;
@@ -200,6 +336,9 @@ impl Connection {
                     continue;
                 }
 
+                if let Some(flags) = unmatchable.as_deref_mut() {
+                    flags.resize(columns.len(), false);
+                }
                 if let Some(feed) = fetch.feed {
                     feed.begin(columns.clone());
                 }
@@ -236,6 +375,18 @@ impl Connection {
                     }
                     for index in 0..columns.len() {
                         let value = statement.row_value(index).map_err(query_error)?;
+                        // A blob or infinity can spell the same predicate as
+                        // a TEXT key. Remember it even when the row leaves
+                        // through a feed before we read the primary key.
+                        if let Some(flags) = unmatchable.as_deref_mut() {
+                            flags[index] |= match &value {
+                                Value::Blob(_) | Value::Null => true,
+                                Value::Numeric(Numeric::Float(real)) => {
+                                    !f64::from(*real).is_finite()
+                                }
+                                _ => false,
+                            };
+                        }
                         builder.push(render(&value).as_deref());
                     }
                     let cells = builder.finish()?;
@@ -825,12 +976,80 @@ mod tests {
     }
 
     #[test]
-    fn a_result_is_never_editable() {
-        let connection = memory("CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT);");
-        let result = connection
-            .query("SELECT id, a FROM t", Fetch::default())
-            .unwrap();
-        assert!(result.edit.is_none());
+    fn a_wildcard_preview_uses_only_the_qualified_tables_own_key() {
+        let connection = memory(
+            "CREATE TABLE t (id INTEGER, a TEXT, PRIMARY KEY (a, id));
+             CREATE TABLE keyless (id INTEGER, a TEXT);
+             CREATE TABLE mixed (k PRIMARY KEY, note TEXT);
+             INSERT INTO mixed VALUES (1, 'number'), ('1', 'text');
+             CREATE VIEW v AS SELECT * FROM t;
+             INSERT INTO t VALUES (1, x'AB'), (2, 'safe');
+             CREATE TEMP TABLE t (id INTEGER PRIMARY KEY, a TEXT);",
+        );
+        let edit = |sql| connection.query(sql, Fetch::default()).unwrap().edit;
+        let preview =
+            crate::explorer::preview_sql(Engine::Turso, "main", "t", "id > 1", Some(10), 0);
+        let target = edit(&preview).unwrap();
+        assert_eq!(target.keys, [1, 0]);
+        assert_eq!(target.columns, [Some("id".into()), Some("a".into())]);
+        for sql in [
+            "SELECT * FROM t",
+            "SELECT * FROM main.t",
+            "SELECT * FROM main.v",
+            "SELECT * FROM main.keyless",
+            "SELECT * FROM main.mixed WHERE k = 1",
+            "SELECT a AS id, id AS a FROM main.t",
+            "SELECT * FROM main.t JOIN main.keyless ON t.id = keyless.id",
+            "SELECT * FROM main.t UNION ALL SELECT * FROM main.keyless",
+            "SELECT * FROM main.keyless; SELECT * FROM main.t",
+        ] {
+            assert!(edit(sql).is_none(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_verified_edit_reads_back_and_refuses_a_stale_row() {
+        use crate::db::{Drift, FetchedCell, StepKind};
+
+        let connection = memory(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT);
+             INSERT INTO t VALUES (1, 'old');",
+        );
+        let sql = r#"UPDATE "main"."t" SET "a" = 'new' WHERE "id" = '1'"#;
+        let steps = [VerifiedStep {
+            sql: sql.into(),
+            kind: StepKind::Update,
+            reread: crate::sql::row_reread(Engine::Turso, sql),
+            before: vec![FetchedCell {
+                column: "a".into(),
+                text: Some("old".into()),
+                cell_type: None,
+                column_type: None,
+            }],
+            read_back: crate::sql::row_read(Engine::Turso, sql),
+            by_key: true,
+        }];
+        let apply = || connection.apply_verified(&steps, &|| true);
+        connection.query("BEGIN", Fetch::default()).unwrap();
+        assert!(matches!(
+            apply(),
+            ApplyOutcome::Failed {
+                stage: ApplyStage::Begin,
+                ..
+            }
+        ));
+        connection.query("ROLLBACK", Fetch::default()).unwrap();
+        let ApplyOutcome::Applied {
+            affected,
+            read_backs,
+        } = apply()
+        else {
+            panic!("the row should be updated");
+        };
+        assert_eq!(affected, 1);
+        assert_eq!(read_backs[0].1.rows[0].get(1), Some("new"));
+        assert_eq!(apply(), ApplyOutcome::Drifted(vec![(0, Drift::Changed)]));
+        assert!(connection.connection.get_auto_commit());
     }
 
     fn count(connection: &Connection) -> String {

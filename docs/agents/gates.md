@@ -99,8 +99,8 @@ mode, always where the user can read it before it runs:
   deletes alone (`sql::draft_batch`), verified as a draft's marks are, one
   step per selected row.
 - A relation tab's Draft apply on a target that verifies it
-  (`Target::verifies_applies`: SQLite, DuckDB, Postgres, MySQL, MariaDB and SQL Server so
-  far, widened an engine at a time as each one's arm of `Connection::apply_verified` lands) is not sent as the text
+  (`Target::verifies_applies` for SQLite files, Turso, DuckDB, Postgres,
+  MySQL, MariaDB and SQL Server) is not sent as the text
   the user read. The text is still what the user reads, and it is gated as it
   always was (`sql::is_generated_write_on`, `sql::draft_deletes_match`); the
   apply then cuts its statements out of that text (`sql::generated_writes`,
@@ -141,7 +141,7 @@ mode, always where the user can read it before it runs:
   (`session::APPLY_IN_TRANSACTION`), because its own `BEGIN` and `COMMIT`
   would end that transaction; the draft is kept. The arm asks the server too,
   under the lock it holds, before its `BEGIN` (`Sending::Open`): SQLite and
-  DuckDB `is_autocommit`, MySQL and MariaDB `@@autocommit` and a `SET
+  DuckDB `is_autocommit`, Turso files `get_auto_commit`, MySQL and MariaDB `@@autocommit` and a `SET
   TRANSACTION` refused with 1568 inside one, SQL Server `@@TRANCOUNT` and
   `@@OPTIONS & 2`, Postgres the 25001 warning its `BEGIN` raises inside one.
   There is no `FOR UPDATE`: the pinned grammar cannot read it.
@@ -280,8 +280,8 @@ passes first. It admits exactly five shapes:
   (`sql::draft_sequence`). The count of `delete` nodes in the whole tree must
   equal the count of top-level statements that are such a `DELETE`, so one
   hidden in a CTE beside an `UPDATE` is refused. Admitted only on a spec whose
-  grid writes a draft (`SqlSpec::drafts`: the six verified engines), so refused
-  on Snowflake, Turso and Generic, and on ClickHouse, whose one-row guard a
+  grid writes a draft (`SqlSpec::drafts`), so refused
+  on Snowflake and Generic, and on ClickHouse, whose one-row guard a
   sequence cannot carry. A sequence's `UPDATE`s are read as a batch's are:
   every set value one the first shape admits (the bytes literal included), and
   the predicate not read on an engine that names a row by its key, so

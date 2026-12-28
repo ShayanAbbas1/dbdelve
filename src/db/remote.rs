@@ -93,11 +93,13 @@ struct Options {
 
 // Tunnel credentials are deliberately omitted by the settings serializers.
 // They travel only on the verified child's stdin, never in argv or a file.
+#[cfg(any(remote_drivers, test))]
 #[derive(Serialize, Deserialize, Default)]
 struct Secrets {
     ssh: Option<(String, String)>,
     proxy: Option<String>,
 }
+#[cfg(any(remote_drivers, test))]
 impl Secrets {
     fn from_server(s: &ServerConfig) -> Self {
         Self {
@@ -118,6 +120,31 @@ impl Secrets {
             v.password = self.proxy
         }
     }
+}
+
+pub(super) fn validate_file(engine: Engine, host: &str, path: &str) -> Result<(), String> {
+    if !matches!(engine, Engine::Sqlite | Engine::Turso) {
+        return Err("Choose SQLite or Turso for an SSH file.".into());
+    }
+    // SSH config can interpolate the destination into ProxyCommand. Accept
+    // aliases and user@host only. Ports and identity files belong in config.
+    if host
+        .rsplit('@')
+        .next()
+        .is_none_or(|name| name.is_empty() || name.starts_with('-'))
+        || host.starts_with(['-', '@'])
+        || !host
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"@._-+".contains(&c))
+    {
+        return Err(
+            "Enter an SSH host alias or user@host. Configure the port in SSH config.".into(),
+        );
+    }
+    if !path.starts_with('/') || path.ends_with('/') || path.chars().any(char::is_control) {
+        return Err("Enter an absolute remote database file path.".into());
+    }
+    Ok(())
 }
 
 mod methods;

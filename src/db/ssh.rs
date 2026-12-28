@@ -624,6 +624,35 @@ fn spawn_bridge(args: &[String], askpass: Option<&Askpass>) -> io::Result<Proces
     }
 }
 
+/// Only the fixed command goes through a remote shell. The database name,
+/// file path and SQL travel in frames on the worker's standard input.
+pub(super) fn file_worker(host: &str) -> Result<Command, DbError> {
+    let args = under_test_config(session_args(
+        &SshTunnel {
+            host: host.into(),
+            ..Default::default()
+        },
+        [
+            "-oClearAllForwardings=yes",
+            "-oForwardAgent=no",
+            "-oForwardX11=no",
+            "-oConnectTimeout=15",
+        ]
+        .map(String::from),
+    )?);
+    let mut command = ssh_command();
+    // A file session trusts the server with database contents. Always
+    // require a previously verified key, including through ProxyJump.
+    let config = cfg!(target_os = "macos").then(|| resolved(&args)).flatten();
+    for option in host_key_options(config.as_deref(), true) {
+        command.arg("-o").arg(option);
+    }
+    command.args(args).arg("dbdelve-file-worker --driver-stdio");
+    #[cfg(unix)]
+    unmask_signals(&mut command);
+    Ok(command)
+}
+
 /// ssh's arguments for a forward, bar the program name and what `configured`
 /// adds.
 fn ssh_args(

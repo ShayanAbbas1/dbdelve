@@ -859,11 +859,16 @@ impl Workspace {
 
         // Switch credential slots before taking references to the fields.
         // A pasted server password must never replace a warehouse token.
-        form.set_target(crate::db::Target::built_in(config.engine()));
+        form.set_target(config.target());
         // Only the fields the URL's own engine has. Blanking the others would
         // throw away a half-typed connection to a different database, which the
         // user never asked to lose by pasting a URL.
         let filled = match &config {
+            ConnectionConfig::SshFile { host, path, .. } => vec![
+                (&form.name, name.clone()),
+                (&form.file_host, host.clone()),
+                (&form.remote_path, path.clone()),
+            ],
             ConnectionConfig::Sqlite { path, .. }
             | ConnectionConfig::Turso { path, .. }
             | ConnectionConfig::DuckDb { path, .. } => {
@@ -4662,9 +4667,22 @@ fn restored_config(
         + usize::from(stored.ssm.is_some())
         + usize::from(stored.proxy.is_some())
         + usize::from(stored.kubernetes.is_some())
-        + usize::from(stored.cloud_sql.is_some());
+        + usize::from(stored.cloud_sql.is_some())
+        + usize::from(matches!(
+            &stored.engine,
+            Some(store::StoredEngine::SshFile { .. })
+        ));
     if transports > 1 {
         return Err(crate::db::ONE_WAY_IN.into());
+    }
+    if let Some(store::StoredEngine::SshFile { ssh_file }) = &stored.engine {
+        let config = ConnectionConfig::ssh_file(
+            Engine::parse(ssh_file)?,
+            stored.host.clone(),
+            stored.path.clone().unwrap_or_default(),
+            stored.statement_timeout.unwrap_or_default(),
+        )?;
+        return Ok((config, None));
     }
     // A plugin's connection string carries its own address, so a Cloud SQL
     // table beside it would be dropped and the plugin would connect directly.
@@ -4683,6 +4701,9 @@ fn restored_config(
         && let Ok(engine) = Engine::parse(tag)
     {
         let target = Target::built_in(engine);
+        if stored.ssh.is_some() && target.takes_ssh_file() {
+            return Err("Choose SSH under Location to open a database file on a server.".into());
+        }
         if stored.kubernetes.is_some() && !target.takes_k8s_tunnel() {
             return Err(
                 "Kubernetes port forwarding needs a supported TCP database connection.".into(),
@@ -5128,6 +5149,39 @@ mod tests {
             .find(|(_, config)| config.engine() == Engine::Sqlite)
             .expect("the fixture has a SQLite profile");
         assert_eq!(sqlite.1.ssh(), None);
+    }
+
+    #[test]
+    fn remote_profiles_cannot_fall_back_to_local_or_use_a_second_transport() {
+        let mut stored = store::decode_profiles(
+            r#"[[profiles]]
+id = 'remote'
+name = 'Remote file'
+engine = { ssh_file = 'sqlite' }
+host = 'vps'
+path = '/srv/app.db'
+database = ''
+user = ''
+"#,
+            &[],
+        )
+        .unwrap()
+        .profiles
+        .remove(0);
+        assert!(matches!(
+            stored_target(&stored, &[]),
+            Some(ConnectionConfig::SshFile { .. })
+        ));
+        stored.ssh = Some(crate::db::SshTunnel::default());
+        assert!(stored_target(&stored, &[]).is_none());
+        stored.engine = Some("sqlite".into());
+        assert!(stored_target(&stored, &[]).is_none());
+        stored.ssh = None;
+        stored.engine = Some(store::StoredEngine::SshFile {
+            ssh_file: "sqlite".into(),
+        });
+        stored.host.clear();
+        assert!(stored_target(&stored, &[]).is_none());
     }
 
     #[test]
