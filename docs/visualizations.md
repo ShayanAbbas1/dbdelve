@@ -431,7 +431,11 @@ database access for new queries, saving or refreshing.
    datasets keep their indexes. Optional `result_ids` append snapshots
    from that agent’s own session, within the same combined limits. An
    appended snapshot without a repeatable query disables refresh for
-   the combined board. The tool returns the new revision and card results.
+   the combined board. The tool returns the new revision, card results
+   and a `changes` summary. Added and changed cards use the new zero-based
+   indexes. Removed cards use the old indexes. The menu beside **Undo**
+   shows these cards by name. Matching uses the card definition first,
+   then the title. A rename appears as a removal and an addition.
 
 One update can run per tab. Invalid edits and outdated revisions leave
 the current dashboard intact. Inspect again after a conflict. **Undo**

@@ -76,6 +76,9 @@ impl Studio {
             return report;
         }
         report["render_status"] = "projected".into();
+        if let Some(changes) = self.edits.shared_changes() {
+            report["changes"] = json!(changes);
+        }
         report["cards"] = Value::Array(
             canvas
                 .spec

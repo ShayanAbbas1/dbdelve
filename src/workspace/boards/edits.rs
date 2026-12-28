@@ -146,7 +146,135 @@ enum Change {
     Redo,
 }
 
+#[derive(serde::Serialize)]
+struct CardRef {
+    index: usize,
+    title: String,
+}
+
+#[derive(Default, serde::Serialize)]
+pub(super) struct Changes {
+    added: Vec<CardRef>,
+    removed: Vec<CardRef>,
+    changed: Vec<CardRef>,
+}
+
+impl Changes {
+    fn between(before: &Canvas, after: &Canvas) -> Self {
+        let old = &before.spec.cards;
+        let new = &after.spec.cards;
+        let entry = |index, card: &Card| CardRef {
+            index,
+            title: card.title.clone(),
+        };
+        let mut matched = vec![None; new.len()];
+        let mut taken = vec![false; old.len()];
+        // Layouts have no persistent card IDs. Reserve exact matches first
+        // so inserting a duplicate title cannot hide a deletion or edit.
+        for exact in [true, false] {
+            for (i, card) in new.iter().enumerate() {
+                if matched[i].is_some() {
+                    continue;
+                }
+                if let Some(j) = old.iter().enumerate().position(|(j, prior)| {
+                    !taken[j]
+                        && if exact {
+                            prior == card
+                        } else {
+                            prior.title == card.title
+                        }
+                }) {
+                    matched[i] = Some(j);
+                    taken[j] = true;
+                }
+            }
+        }
+        let mut changes = Self::default();
+        for (i, card) in new.iter().enumerate() {
+            let Some(j) = matched[i] else {
+                changes.added.push(entry(i, card));
+                continue;
+            };
+            let moved = matched
+                .iter()
+                .enumerate()
+                .any(|(k, &prior)| prior.is_some_and(|n| (k < i) != (n < j)));
+            // A script can keep every binding and replace a computed series.
+            let different_data = || {
+                let dataset = card.dataset;
+                let data = &after.projection(dataset).data;
+                // A failed refresh can still carry the previous layout but
+                // have no computed rows. A repairing edit must remain possible.
+                let prior = before
+                    .sets
+                    .get(dataset)
+                    .or_else(|| before.program.computed.get(dataset - before.sets.len()));
+                prior.is_none_or(|p| {
+                    !Arc::ptr_eq(data, &p.data)
+                        && (data.columns != p.data.columns || data.rows != p.data.rows)
+                })
+            };
+            if moved
+                || old[j] != *card
+                || before.spec.tone != after.spec.tone && card.tone.is_none()
+                || different_data()
+            {
+                changes.changed.push(entry(i, card));
+            }
+        }
+        for (j, card) in old.iter().enumerate() {
+            if !taken[j] {
+                changes.removed.push(entry(j, card));
+            }
+        }
+        changes
+    }
+
+    fn control(&self, t: Theme, cx: &Context<Workspace>) -> AnyElement {
+        let mut counts = vec![];
+        let mut details = vec![];
+        for (label, cards) in [
+            ("added", &self.added),
+            ("removed", &self.removed),
+            ("changed", &self.changed),
+        ] {
+            if cards.is_empty() {
+                continue;
+            }
+            counts.push(format!("{} {label}", cards.len()));
+            details.extend(
+                cards
+                    .iter()
+                    .map(|c| format!("{} · {} ({label})", c.index + 1, short(&c.title))),
+            );
+        }
+        if counts.is_empty() {
+            return line("Layout edited")
+                .text_color(t.text_muted)
+                .into_any_element();
+        }
+        choice_button(
+            "board-changes",
+            format!("{}  ▾", counts.join(" · ")),
+            false,
+            t,
+            cx,
+        )
+        .debug_selector(|| "board-changes".into())
+        .dropdown_menu(move |mut menu, _, _| {
+            menu = menu.scrollable(true).label("Last edit");
+            for detail in &details {
+                menu = menu.label(detail.clone());
+            }
+            menu
+        })
+        .into_any_element()
+    }
+}
+
 pub(super) struct Edits {
+    changes: Option<Changes>,
+    share_changes: bool,
     id: u64,
     scope: Option<String>,
     review: Option<(String, u64)>,
@@ -158,6 +286,8 @@ pub(super) struct Edits {
 impl Default for Edits {
     fn default() -> Self {
         Self {
+            changes: None,
+            share_changes: false,
             id: next_id(),
             scope: None,
             review: None,
@@ -169,6 +299,10 @@ impl Default for Edits {
 }
 
 impl Edits {
+    pub(super) fn shared_changes(&self) -> Option<&Changes> {
+        self.changes.as_ref().filter(|_| self.share_changes)
+    }
+
     fn remember(&mut self, change: Change, before: &Canvas, after: &Board) {
         if change == Change::Edit
             && before.board.source == after.source
@@ -301,6 +435,7 @@ impl Studio {
     pub(in crate::workspace) fn revoke_live_editing(&mut self) {
         if self.live_editing() || self.edits.review.is_some() {
             self.edits.scope = None;
+            self.edits.share_changes = false;
             self.invalidate_review();
         }
     }
@@ -379,6 +514,8 @@ impl Studio {
         let next = current.edited(board, result, change)?;
         // No mutation before every check has passed. A failed undo leaves
         // both navigation stacks and the displayed dashboard untouched.
+        self.edits.changes = Some(Changes::between(current, &next));
+        self.edits.share_changes = self.live_editing();
         self.edits.remember(change, current, &next.board);
         self.canvas = Some(next);
         self.feedback = None;
@@ -543,6 +680,9 @@ impl Studio {
                         "Redo layout edit"
                     }),
                 );
+            }
+            if let Some(changes) = &self.edits.changes {
+                controls = controls.child(changes.control(t, cx));
             }
         } else if !available && !active {
             return None;
@@ -754,6 +894,22 @@ mod tests {
         let inputs = canvas.edit_inputs(&board, Some(step));
         let result = evaluate_edit(&board.source, &inputs).unwrap();
         studio.install_edit(change, board, result).unwrap();
+    }
+
+    #[test]
+    fn live_edit_identifies_added_removed_and_changed_cards() {
+        let mut s = studio();
+        s.edits.scope = Some("scope".into());
+        let source = r#"{"title":"Readings","cards":[{"title":"Details","kind":"table","span":5},{"title":"Count","kind":"kpi","aggregate":"count"}]}"#;
+        edit(&mut s, source, vec![]).unwrap();
+        let changes = &s.live_feedback()["changes"];
+        assert_eq!(changes["changed"][0]["title"], "Details");
+        assert_eq!(changes["added"][0]["title"], "Count");
+        restore(&mut s, Change::Undo);
+        assert_eq!(s.live_feedback()["changes"]["removed"][0]["title"], "Count");
+        s.revoke_live_editing();
+        s.edits.scope = Some("new".into());
+        assert!(s.live_feedback().get("changes").is_none());
     }
 
     #[test]

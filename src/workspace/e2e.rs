@@ -58011,6 +58011,9 @@ fn exercise_live_dashboard(cx: &mut TestAppContext, chat: bool) {
         assert_eq!(edited["dashboard_id"], id);
         assert_ne!(edited["revision"], first["revision"]);
         assert_eq!(edited["render_status"], "projected");
+        assert_eq!(edited["changes"]["added"][0]["title"], "Sum");
+        assert_eq!(edited["changes"]["removed"][0]["title"], "Count");
+        assert!(cx.debug_bounds("board-changes").is_some());
         assert_eq!(edited["cards"][0]["value"], 2.0);
         assert_eq!(edited["cards"][0]["display"], "$2.00");
         let current = parsed(&inspect(cx));
