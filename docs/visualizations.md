@@ -18,6 +18,12 @@ to see every region in December. This clears only the named column across
 linked datasets and keeps the date range and other filters. To reset the
 entire board, use **Clear all filters** beside the history arrows.
 
+Use **Tab** to reach **Drill down** on a chart, ranking, heatmap or
+interactive drawing. Press **Enter**, choose an entry with the arrow
+keys and press **Enter** again. **Escape** closes the menu. Drawing
+choices identify the shape number, column and value. Repeated shapes
+with the same action share an entry.
+
 **Partial data** means at least one input was capped or stopped. A total
 covers the available rows only. For JSON boards the warning follows the
 affected dataset. Luau can mix sources in any card, so the warning appears

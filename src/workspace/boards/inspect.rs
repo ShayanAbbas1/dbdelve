@@ -230,7 +230,7 @@ impl Canvas {
                 let (rows, columns, populated) = matrix.counts();
                 item["matrix"] = json!({"rows":rows,"columns":columns,"populated":populated});
             }
-            Content::Drawing(measurements) => {
+            Content::Drawing(measurements, _) => {
                 item["shapes"] = card.shapes.as_ref().map_or(0, |s| s.len()).into();
                 item["drawing"] = measurements.report();
             }

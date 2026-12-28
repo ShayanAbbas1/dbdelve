@@ -156,9 +156,11 @@ struct Selection {
     row: usize,
 }
 
+#[derive(Clone)]
 struct Category {
     label: String,
     key: Selection,
+    second: Option<Selection>,
 }
 
 fn categories(
@@ -204,6 +206,7 @@ fn categories(
         }
         choices.push(Category {
             label,
+            second: None,
             key: Selection {
                 dataset,
                 column,
@@ -300,7 +303,7 @@ impl Measure {
 enum Content {
     Error(String),
     Prose,
-    Drawing(drawing::Measurements),
+    Drawing(drawing::Measurements, Arc<Vec<Category>>),
     Kpi(String, Option<f64>),
     Plot(Snapshot, Arc<Vec<Category>>),
     Scatter(chart::points::Data),
@@ -353,7 +356,10 @@ fn project(data: &db::QueryResult, card: &Card, rows: &[usize]) -> View {
         Kind::Draw => {
             return View {
                 skipped: 0,
-                content: Content::Drawing(Default::default()),
+                content: Content::Drawing(
+                    Default::default(),
+                    Arc::new(drawing::choices(card, data)),
+                ),
                 caption: String::new(),
             };
         }
@@ -1204,6 +1210,7 @@ fn category_menu(
             let filter = checked.is_some();
             for (i, category) in choices.iter().enumerate() {
                 let key = category.key;
+                let second = category.second;
                 let generation = generation.clone();
                 let workspace = workspace.clone();
                 menu = menu.item(
@@ -1222,6 +1229,8 @@ fn category_menu(
                                             Some(key.row),
                                             cx,
                                         );
+                                    } else if let Some(other) = second {
+                                        w.board_select_keys(&[key, other], cx);
                                     } else {
                                         w.board_select(Some(key), cx);
                                     }
@@ -1655,8 +1664,27 @@ impl Canvas {
                     .text_color(t.text_muted),
             );
         }
+        let choices = match &view.content {
+            Content::Drawing(_, choices) | Content::Plot(_, choices) => Some(choices.clone()),
+            Content::Ranking(ranking) => Some(Arc::new(ranking.choices())),
+            Content::Heatmap(matrix) => Some(Arc::new(matrix.choices())),
+            _ => None,
+        };
+        if let Some(choices) = choices.filter(|c| !c.is_empty()) {
+            let menu = category_menu(
+                choice_button(("board-drill", i), "Drill down  ▾", false, t, cx)
+                    .accessibility_label(format!("Drill down in {}", card.title))
+                    .debug_selector(move || format!("board-drill-{i}")),
+                &choices,
+                &self.generation,
+                None,
+                busy || !self.program.ready(),
+                cx,
+            );
+            head = head.child(div().key_context("BoardDrill").child(menu));
+        }
         match &view.content {
-            Content::Drawing(measurements) => {
+            Content::Drawing(measurements, _) => {
                 item = item.child(head).child(drawing::render(
                     i,
                     card,
@@ -1690,16 +1718,7 @@ impl Canvas {
                     .child(self.motion.value(i, card, value))
                     .child(line(view.caption.clone()).text_color(t.text_muted));
             }
-            Content::Plot(plot, choices) => {
-                head = head.child(category_menu(
-                    choice_button(("board-drill", i), "Drill down  ▾", false, t, cx)
-                        .debug_selector(move || format!("board-drill-{i}")),
-                    choices,
-                    &self.generation,
-                    None,
-                    busy,
-                    cx,
-                ));
+            Content::Plot(plot, _) => {
                 item = item
                     .child(head)
                     .child(div().h(px(chart_height)).child(plot.plot_in(i + 100, t)));

@@ -275,6 +275,33 @@ impl Plot {
     }
 }
 
+pub(super) fn choices(card: &Card, data: &db::QueryResult) -> Vec<Category> {
+    let mut seen = HashSet::new();
+    card.shapes
+        .iter()
+        .flat_map(|s| s.iter())
+        .enumerate()
+        .filter_map(|(i, shape)| {
+            let (column, row) = shape.filter?;
+            let key = Selection {
+                dataset: card.dataset,
+                column,
+                row,
+            };
+            if !seen.insert(key) {
+                return None;
+            }
+            let name = short(&data.columns[column].name);
+            let value = short(data.rows[row].get(column)?);
+            Some(Category {
+                key,
+                second: None,
+                label: format!("{} · {name} · {value}", i + 1),
+            })
+        })
+        .collect()
+}
+
 pub(super) fn render(
     id: usize,
     card: &Card,

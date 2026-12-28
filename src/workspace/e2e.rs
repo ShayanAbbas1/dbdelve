@@ -57278,6 +57278,66 @@ fn dashboard_inspection_reports_draw_problems_after_paint(cx: &mut TestAppContex
 }
 
 #[gpui::test]
+fn dashboard_drawing_and_drill_down_work_from_the_keyboard(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        resize_to(&workspace, cx, 1480., false);
+        run_in_front(
+            &workspace,
+            cx,
+            "SELECT 'Europe' AS region UNION ALL SELECT 'Asia'",
+        );
+        let source = r#"return dashboard {title="Regions",cards={
+            draw { title="Click", shapes={
+                {kind="rect",x=20,y=35,w=10,h=10,filter="region",value="Europe"}
+            }},
+            bar {title="By region",x="region",aggregate="count"}
+        }}"#;
+        workspace.update_in(cx, |w, win, cx| w.open_board(source.into(), win, cx));
+        wait_for_board_script(&workspace, cx);
+        for i in 0..2 {
+            assert!(
+                cx.debug_bounds(if i == 0 {
+                    "board-drill-0"
+                } else {
+                    "board-drill-1"
+                })
+                .is_some()
+            );
+            let in_menu = |cx: &mut VisualTestContext| {
+                cx.update(|window, _| {
+                    window
+                        .context_stack()
+                        .iter()
+                        .any(|k| k.contains("BoardDrill"))
+                })
+            };
+            for _ in 0..80 {
+                if in_menu(cx) {
+                    break;
+                }
+                cx.update(|window, cx| window.focus_next(cx));
+                settle(cx);
+            }
+            assert!(in_menu(cx));
+            press(cx, "enter");
+            assert!(menu_is_up(cx));
+            press(cx, "down");
+            press(cx, "enter");
+            wait_for_board_script(&workspace, cx);
+            workspace.read_with(cx, |w, _| assert_eq!(w.board().unwrap().visible_rows(), 1));
+            if i == 0 {
+                click_selector(cx, "board-back");
+                wait_for_board_script(&workspace, cx);
+                cx.update(|window, cx| window.focus_next(cx));
+                settle(cx);
+            }
+        }
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn sensor_dashboard_example_filters_a_drawing_and_recalculates_on_reopen(cx: &mut TestAppContext) {
     const DEMO: &str = include_str!("../../dev/sqlite/001-dbdelve-demo.sql");
     const SOURCE: &str = include_str!("../../docs/examples/sensor-dashboard.luau");
