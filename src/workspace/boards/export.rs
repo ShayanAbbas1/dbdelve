@@ -7,6 +7,8 @@ use chart::points::{Bars, Cadence, Data, Domain, Mark};
 use std::fmt::Write as _;
 use visual::drawing::Geometry;
 
+mod html;
+
 struct Rows {
     data: Arc<db::QueryResult>,
     visible: Vec<usize>,
@@ -45,9 +47,19 @@ impl Rows {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Format {
+    Png,
+    Html,
+    Svg,
+    Csv(usize),
+}
+
 enum File {
     Csv(Rows),
     Png(Report),
+    Svg(Report),
+    Html(Report),
 }
 
 impl Canvas {
@@ -94,19 +106,21 @@ impl Canvas {
             .collect();
         button
             .dropdown_menu(move |mut menu, _, _| {
-                let item = |label: String, index: Option<usize>| {
+                let item = |label: String, format: Format| {
                     let workspace = workspace.clone();
                     PopupMenuItem::new(label).on_click(move |_, _, cx| {
-                        _ = workspace.update(cx, |w, cx| w.export_board(revision, index, cx));
+                        _ = workspace.update(cx, |w, cx| w.export_board(revision, format, cx));
                     })
                 };
                 menu = menu
                     .scrollable(true)
-                    .item(item("Dashboard as PNG".into(), None));
+                    .item(item("Dashboard as PNG".into(), Format::Png))
+                    .item(item("Dashboard as HTML".into(), Format::Html))
+                    .item(item("Dashboard as SVG".into(), Format::Svg));
                 if !cards.is_empty() {
                     menu = menu.separator().label("CSV · Filtered rows, all columns");
                     for (i, label) in &cards {
-                        menu = menu.item(item(label.clone(), Some(*i)));
+                        menu = menu.item(item(label.clone(), Format::Csv(*i)));
                     }
                 }
                 menu
@@ -116,7 +130,7 @@ impl Canvas {
 }
 
 impl Workspace {
-    fn export_board(&mut self, revision: u64, index: Option<usize>, cx: &mut Context<Self>) {
+    fn export_board(&mut self, revision: u64, format: Format, cx: &mut Context<Self>) {
         let Some(canvas) = self
             .board()
             .filter(|s| s.page == Page::View && s.pending.is_none() && !s.edits.pending())
@@ -125,9 +139,11 @@ impl Workspace {
         else {
             return;
         };
-        let (stem, extension, file) = match index {
-            None => ("dashboard".into(), "png", File::Png(Report::from(canvas))),
-            Some(i) => {
+        let (stem, extension, file) = match format {
+            Format::Png => ("dashboard".into(), "png", File::Png(Report::from(canvas))),
+            Format::Html => ("dashboard".into(), "html", File::Html(Report::from(canvas))),
+            Format::Svg => ("dashboard".into(), "svg", File::Svg(Report::from(canvas))),
+            Format::Csv(i) => {
                 let Some(card) = canvas.spec.cards.get(i) else {
                     return;
                 };
@@ -173,6 +189,8 @@ impl File {
     fn write(self, path: &std::path::Path) -> Result<String, String> {
         let bytes = match self {
             Self::Csv(rows) => rows.csv(),
+            Self::Html(report) => report.html()?.into_bytes(),
+            Self::Svg(report) => report.svg()?.into_bytes(),
             Self::Png(report) => png::render(&report.svg()?)?.bytes,
         };
         write_replacing(path, |out| {
@@ -231,6 +249,15 @@ impl From<&Canvas> for Report {
         }
         if c.selections.len() > 12 {
             summary.push(format!("+{} selections", c.selections.len() - 12));
+        }
+        for control in &c.program.controls {
+            use visual::controls::Setting;
+            let value = match &control.value {
+                Setting::Select(s) => s.clone(),
+                Setting::Slider(n) => n.to_string(),
+                Setting::Toggle(on) => if *on { "On" } else { "Off" }.into(),
+            };
+            summary.push(format!("{} = {value}", control.label));
         }
         Self {
             title: c.spec.title.clone(),
@@ -293,7 +320,26 @@ fn text(out: &mut String, x: f32, y: f32, width: f32, size: f32, color: &str, va
     .unwrap();
 }
 
+fn check_size(body: &str) -> Result<(), String> {
+    if body.len() > 12 * 1024 * 1024 {
+        return Err("Too many marks for one file. Filter the dashboard first.".into());
+    }
+    Ok(())
+}
+
 impl Report {
+    fn view(&self, i: usize, card: &Card, set: &Rows) -> View {
+        if let Some(error) = &self.errors[i] {
+            View {
+                content: Content::Error(error.clone()),
+                caption: String::new(),
+                skipped: 0,
+            }
+        } else {
+            project(&set.data, card, &set.visible)
+        }
+    }
+
     fn svg(&self) -> Result<String, String> {
         let layout: Vec<_> = self
             .cards
@@ -316,8 +362,22 @@ impl Report {
             .collect();
         let mut body = String::new();
         text(&mut body, 36., 52., 1190., 28., INK, &self.title);
-        text(&mut body, 36., 81., 1190., 15., MUTED, &self.summary);
-        let mut y = 110.;
+        let mut y = 81.;
+        // Controls and filters can both be long. One truncated line could
+        // make reports with very different selections look identical.
+        for chunk in self.summary.chars().collect::<Vec<_>>().chunks(115) {
+            text(
+                &mut body,
+                36.,
+                y,
+                1190.,
+                15.,
+                MUTED,
+                &chunk.iter().collect::<String>(),
+            );
+            y += 21.;
+        }
+        y += 8.;
         let width = 1200.;
         for row in grid_rows(&layout, width) {
             // Measure once, then draw at a shared height like the live grid.
@@ -331,15 +391,7 @@ impl Report {
                         .map_or(1. / row.len() as f32, |n| n as f32 / 12.)
                     - GAP;
                 let set = &self.sets[card.dataset];
-                let view = if let Some(error) = &self.errors[i] {
-                    View {
-                        content: Content::Error(error.clone()),
-                        caption: String::new(),
-                        skipped: 0,
-                    }
-                } else {
-                    project(&set.data, card, &set.visible)
-                };
+                let view = self.view(i, card, set);
                 let required = match &view.content {
                     Content::Kpi(..) => 146.,
                     Content::Prose if card.kind == Kind::Section => 66.,
@@ -395,18 +447,14 @@ impl Report {
                 };
                 panel.draw(card, set, &view.content)?;
                 body.push_str("</g></g></g>");
-                if body.len() > 12 * 1024 * 1024 {
-                    return Err(
-                        "Too many marks for a single image. Filter the dashboard first.".into(),
-                    );
-                }
+                check_size(&body)?;
                 x += w + GAP;
             }
             y += height + GAP;
         }
         Ok(format!(
-            "<svg xmlns='http://www.w3.org/2000/svg' width='1272' height='{}' font-family='sans-serif'><rect width='100%' height='100%' fill='#edf1f7'/>{body}</svg>",
-            y + 22.
+            "<svg xmlns='http://www.w3.org/2000/svg' width='1272' height='{height}' viewBox='0 0 1272 {height}' font-family='sans-serif'><rect width='100%' height='100%' fill='#edf1f7'/>{body}</svg>",
+            height = y + 22.
         ))
     }
 }
@@ -800,7 +848,7 @@ impl Panel<'_> {
             vertices += shape.coords().count();
             if vertices > 50000 {
                 return Err(
-                    "This map is too detailed for PNG. Filter to fewer locations first.".into(),
+                    "This map is too detailed to export. Filter to fewer locations first.".into(),
                 );
             }
             let path = |out: &mut String, line: &[Vec2]| {
@@ -862,7 +910,17 @@ mod tests {
         let result = visual::evaluate(source, &c.inputs()).unwrap();
         c.spec = result.spec;
         c.project_evaluated(result.computed, result.errors);
-        let svg = Report::from(&c).svg().unwrap();
+        let mut report = Report::from(&c);
+        report.title = "</title><script>alert(1)</script>".into();
+        let html = report.html().unwrap();
+        assert!(html.contains("&lt;/title&gt;&lt;script&gt;"));
+        assert!(!html.contains("<script") && !html.contains("local monthly"));
+        assert!(html.contains("default-src 'none'") && html.contains("&lt;Coast&gt;"));
+        assert!(html.contains("$350.00") && html.contains("2025-02"));
+        assert_eq!(html.matches("Partial data").count(), 5);
+        report.summary = format!("{} · Last control = On", "a".repeat(230));
+        let svg = report.svg().unwrap();
+        assert!(svg.contains("control = On"));
         assert!(svg.contains("East &amp; West"));
         assert!(svg.contains("&lt;Coast&gt;"));
         assert!(svg.contains("$350.00") && svg.contains("2025-02"));

@@ -57378,7 +57378,7 @@ fn dashboard_drawing_and_drill_down_work_from_the_keyboard(cx: &mut TestAppConte
 }
 
 #[gpui::test]
-fn dashboard_exports_a_png_and_only_the_filtered_card_rows(cx: &mut TestAppContext) {
+fn dashboard_exports_only_the_filtered_snapshot_in_each_format(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite(cx);
         resize_to(&workspace, cx, 1480., false);
@@ -57401,7 +57401,12 @@ fn dashboard_exports_a_png_and_only_the_filtered_card_rows(cx: &mut TestAppConte
         cx.simulate_new_path_selection(|_| None);
         settle(cx);
         assert_eq!(profile_notice(&workspace, cx), before);
-        for (file, keys) in [("orders.png", "down enter"), ("orders.csv", "up enter")] {
+        for (file, keys) in [
+            ("orders.png", "down enter"),
+            ("orders.html", "down down enter"),
+            ("orders.svg", "down down down enter"),
+            ("orders.csv", "up enter"),
+        ] {
             let path = dir.path().join(file);
             click_selector(cx, "board-export");
             cx.simulate_keystrokes(keys);
@@ -57412,6 +57417,16 @@ fn dashboard_exports_a_png_and_only_the_filtered_card_rows(cx: &mut TestAppConte
             if file.ends_with("png") {
                 let image = resvg::tiny_skia::Pixmap::load_png(path).unwrap();
                 assert!(image.width() >= 1000 && image.height() >= 200);
+            } else if file.ends_with("html") || file.ends_with("svg") {
+                let document = std::fs::read_to_string(path).unwrap();
+                assert!(document.contains("tea, hot") && document.contains("Europe"));
+                assert!(!document.contains("coffee") && !document.contains("SELECT"));
+                if file.ends_with("html") {
+                    assert!(document.starts_with("<!doctype html>"));
+                    assert!(document.contains("<td>tea, hot</td>"));
+                } else {
+                    resvg::usvg::Tree::from_str(&document, &Default::default()).unwrap();
+                }
             } else {
                 let csv = std::fs::read_to_string(path).unwrap();
                 assert_eq!(

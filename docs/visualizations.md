@@ -576,11 +576,18 @@ unrelated columns happen to have the same name.
 
 ## Export a dashboard
 
-Open **Export** in the dashboard toolbar. Choose **Dashboard as PNG** for
-a light, print-friendly layout containing every card, including those below
-the viewport. Tables show their current page. Maps fit the filtered geometry
-without street tiles. The image includes filter context and warnings about
-partial data. Long labels may be shortened.
+Open **Export** in the dashboard toolbar. Choose **Dashboard as HTML** for
+a single file that opens offline in a browser. Use **Jump to a card** to
+navigate, search the text or print the report. The layout adapts to narrow
+screens. The snapshot summarizes the first 12 filter selections, counts any
+remaining selections and lists the control settings.
+It contains no scripts, refresh queries or live database connection.
+
+Choose **Dashboard as SVG** for a scalable illustration or **Dashboard as PNG**
+for a raster image. All three formats include every card, including those
+below the viewport, and warn about partial data. Tables show their current
+page of rows and columns. Maps fit the filtered geometry without street tiles.
+Long labels may be shortened. Review the displayed data before sharing.
 
 For CSV, choose a card by name. The menu shows the number of rows and
 columns. The file contains the card’s **filtered input rows and all their
@@ -589,8 +596,8 @@ exports its computed dataset. Table paging does not limit the CSV. Notes
 and drawings have no tabular export. CSV writes NULL as an empty field.
 Review the data before sharing or opening untrusted values in a spreadsheet.
 
-Both exports capture the current selection before opening the save dialog.
-Neither runs SQL or Luau again or shares the file with an agent.
+All exports capture the current selection before opening the save dialog.
+No export runs SQL or Luau again or shares the file with an agent.
 
 ## Save and refresh
 
