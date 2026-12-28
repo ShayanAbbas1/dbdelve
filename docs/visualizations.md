@@ -19,6 +19,14 @@ to see every region in December. This clears only the named column across
 linked datasets and keeps the date range and other filters. To reset the
 entire board, use **Clear all filters** beside the history arrows.
 
+**Partial data** means at least one input was capped or stopped. A total
+covers the available rows only. For JSON boards the warning follows the
+affected dataset. Luau can mix sources in any card, so the warning appears
+across that dashboard, including custom drawings. **Skipped** counts cells
+or rows the card could not measure. **Invalid numeric input** means a Luau
+conversion of a non-null value failed. Check the source before relying on
+these numbers. For larger results, calculate totals in SQL before fetching.
+
 Use the **Back** and **Forward** arrows beside the dashboard title to revisit
 your last 32 filter changes. One click on a heatmap cell sets both dimensions
 in a single step. Dragging a range handle also counts as one step. After
@@ -189,6 +197,24 @@ return dashboard {
 Both formats accept up to 64 KiB of source. A source starting with `{` is
 JSON. Use Luau when the dashboard needs to compute a measure, take a
 different shape after a selection or draw a chart of its own.
+
+### Monthly revenue by region
+
+Use the [monthly revenue dashboard](examples/monthly-revenue.luau) with
+one row per order. This SQLite query projects the month alongside the raw
+date, region and USD amount. It leaves aggregation to the dashboard.
+
+```sql
+SELECT ordered_at, date(ordered_at, 'start of month') AS month, region, amount
+FROM orders
+ORDER BY ordered_at, region
+```
+
+Open **Chart**, choose **New board**, then paste the Luau into **Edit**
+and apply it. Pick a region to recalculate revenue, order count, average
+order value, monthly lines and regional totals. A missing month leaves a
+gap. If the orders exceed the snapshot budget, aggregate in SQL and compute
+average order value as total revenue divided by total orders.
 
 ### Try the sensor dashboard
 
