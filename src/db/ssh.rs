@@ -704,8 +704,14 @@ fn pin_file_login(args: &mut Vec<String>, config: &str) -> Option<()> {
         // Keep the second pass for Match canonical (e.g. IdentityFile),
         // but never append another domain or follow another CNAME.
         "-oCanonicalDomains=none".into(),
-        "-oCanonicalizePermittedCNAMEs=none".into(),
     ];
+    // ssh before 8.8 refuses `none` here, so override with a rule nothing
+    // matches. Only where rules are set: any rule makes ssh look the host up.
+    if value_of(config, "canonicalizePermittedcnames")
+        .is_some_and(|rules| !rules.eq_ignore_ascii_case("none"))
+    {
+        fixed.push("-oCanonicalizePermittedCNAMEs=none.invalid:none.invalid".into());
+    }
     if let Some(jump) = value_of(config, "proxyjump").filter(|s| !s.eq_ignore_ascii_case("none")) {
         fixed.extend(["-J".into(), jump.into()]);
     } else if value_of(config, "proxycommand").is_none() {
@@ -2047,16 +2053,21 @@ mod tests {
                 "-p",
                 "2222",
                 "-oCanonicalDomains=none",
-                "-oCanonicalizePermittedCNAMEs=none",
                 "-oProxyCommand=none",
                 "--",
                 "reports"
             ]
         );
         let jump = pinned(format!("{config}proxyjump bastion,exit\n")).unwrap();
-        assert_eq!(&jump[8..], ["-J", "bastion,exit", "--", "reports"]);
+        assert_eq!(&jump[7..], ["-J", "bastion,exit", "--", "reports"]);
         let proxy = pinned(format!("{config}proxycommand helper secret\n")).unwrap();
-        assert_eq!(&proxy[8..], ["--", "reports"]);
+        assert_eq!(&proxy[7..], ["--", "reports"]);
+        let rule = "-oCanonicalizePermittedCNAMEs=none.invalid:none.invalid";
+        for (rules, overridden) in [("none", false), ("*.a.test:*.b.test", true)] {
+            let config = format!("{config}canonicalizePermittedcnames {rules}\n");
+            let args = pinned(config).unwrap();
+            assert_eq!(args.iter().any(|arg| arg == rule), overridden, "{rules}");
+        }
         assert!(pinned(host("reader", "bad host", 22, None)).is_none());
         assert!(pinned(host("reader", "db.example", 0, None)).is_none());
     }
