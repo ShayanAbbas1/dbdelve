@@ -5797,16 +5797,23 @@ pub fn applied(engine: Engine, error: &DbError) -> u64 {
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct PreviewBudget {
+    pub bytes: usize,
+    pub columns: usize,
+    pub sample_rows: usize,
+}
+
 /// How a user statement's rows are taken: how many are kept, where they go as
 /// they arrive, and whether the statement may be stopped once there are
 /// enough of them.
 #[derive(Clone, Copy, Default)]
 pub struct Fetch<'a> {
     pub limit: Option<usize>,
-    /// On drivers with `bounds_preview_bytes`, stop keeping rows after the
-    /// first one to reach this many bytes. Keep that row so an oversized
-    /// snapshot fails validation rather than silently losing its tail.
-    pub preview_bytes: Option<usize>,
+    /// On drivers with `bounds_preview_bytes`, keep the row that hits the
+    /// byte budget so oversized snapshots fail validation. If the schema
+    /// alone is too wide, keep only the sample the reply can use.
+    pub preview: Option<PreviewBudget>,
     pub feed: Option<&'a Feed>,
     /// The submission is one statement that only reads, as `sql::stoppable`
     /// judges it, so stopping it at the limit loses nothing it was going to
@@ -5828,9 +5835,11 @@ pub struct Fetch<'a> {
 }
 
 impl<'a> Fetch<'a> {
-    fn full(&self, rows: usize, bytes: usize) -> bool {
+    fn full(&self, rows: usize, bytes: usize, columns: usize) -> bool {
         self.limit.is_some_and(|limit| rows >= limit)
-            || self.preview_bytes.is_some_and(|limit| bytes >= limit)
+            || self
+                .preview
+                .is_some_and(|p| bytes >= p.bytes || (columns > p.columns && rows >= p.sample_rows))
     }
 
     /// [`Fetch::held`], as the error an engine returns before sending. What it

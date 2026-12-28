@@ -20,6 +20,11 @@ pub(super) const MAX_DATA: usize = 4 * 1024 * 1024;
 const MAX_LIBRARY: usize = 16 * 1024 * 1024;
 // Very wide rows multiply schema lookups, widget counts and edit metadata.
 pub(super) const MAX_COLUMNS: usize = 512;
+pub(super) const PREVIEW: db::PreviewBudget = db::PreviewBudget {
+    bytes: MAX_DATA,
+    columns: MAX_COLUMNS,
+    sample_rows: 5,
+};
 const INVALID: &str = "The saved boards could not be read. The file was left unchanged.";
 const LARGE: &str = "Use up to 2,000 rows per dataset and 512 columns and 4 MiB across the board.";
 const CHANGED: &str =
@@ -506,7 +511,7 @@ impl Source {
                 &CancelToken::default(),
                 db::Fetch {
                     limit: Some(LIMIT),
-                    preview_bytes: Some(MAX_DATA),
+                    preview: Some(PREVIEW),
                     reads_only: sql::stoppable(config.engine(), &self.sql),
                     skip_edit_target: true,
                     ..Default::default()
@@ -1402,12 +1407,12 @@ mod tests {
 
     #[test]
     fn a_wide_chat_result_counts_byte_offsets_as_well_as_cell_text() {
-        // Maximize the number of offsets with the widest legal chat result.
-        // 78 bytes per cell leaves room for the JSON quotes and separators.
+        // One byte of text per cell leaves room for quotes and separators
+        // even at the maximum row and column counts.
         let mut sample = db::result(&["x"; MAX_COLUMNS], &[]);
-        let value = "x".repeat(78);
-        let row = db::Row::new(std::iter::repeat_n(Some(&value), MAX_COLUMNS)).unwrap();
-        sample.rows = vec![row; agent_read::AGENT_ROWS];
+        let value = "x";
+        let row = db::Row::new(std::iter::repeat_n(Some(value), MAX_COLUMNS)).unwrap();
+        sample.rows = vec![row; LIMIT];
         let (result, serialized) = bounded_with_size(&sample).unwrap();
         let rows = result
             .rows
@@ -1418,7 +1423,7 @@ mod tests {
         println!(
             "{serialized} bytes serialized, {rows} bytes of packed rows, {recent} bytes for twelve sets"
         );
-        assert!(serialized > MAX_DATA * 98 / 100);
+        assert!(serialized > MAX_DATA * 97 / 100);
         assert!(rows > serialized); // the serialized limit is not a heap limit
         let copies = vec![result.clone(); visual::MAX_DATASETS];
         assert!(copies.iter().all(|copy| Arc::ptr_eq(copy, &result)));

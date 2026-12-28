@@ -2189,7 +2189,7 @@ impl Connection {
                         Err(error) => return Err(query_error(&error)),
                     };
                     returned += 1;
-                    if fetch.full(kept, bytes) {
+                    if fetch.full(kept, bytes, columns.len()) {
                         if fetch.reads_only && !procedure && !stopping && returned == kept + 1 {
                             stopping = self.stop_at_limit();
                         }

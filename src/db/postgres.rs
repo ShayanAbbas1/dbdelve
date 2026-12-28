@@ -3354,7 +3354,10 @@ impl<'a> Assembly<'a> {
                 }
                 SimpleQueryMessage::Row(row) => {
                     self.returned += 1;
-                    if self.fetch.full(self.kept, self.result.bytes) {
+                    if self
+                        .fetch
+                        .full(self.kept, self.result.bytes, self.result.columns.len())
+                    {
                         if pause && self.returned == self.kept + 1 {
                             return Ok(true);
                         }

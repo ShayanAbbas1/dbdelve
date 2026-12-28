@@ -2016,17 +2016,21 @@ fn ran(
                     data_type: column.decl_type().map(str::to_lowercase),
                 })
                 .collect();
-            let mut described: Vec<ProbedColumn> = statement
-                .columns_with_metadata()
-                .iter()
-                .map(|column| ProbedColumn {
-                    schema: column.database_name().map(str::to_string),
-                    table: column.table_name().map(str::to_string),
-                    column: column.origin_name().map(str::to_string),
-                    blob: false,
-                    infinite: false,
-                })
-                .collect();
+            let mut described: Vec<ProbedColumn> = if fetch.skip_edit_target {
+                Vec::new()
+            } else {
+                statement
+                    .columns_with_metadata()
+                    .iter()
+                    .map(|column| ProbedColumn {
+                        schema: column.database_name().map(str::to_string),
+                        table: column.table_name().map(str::to_string),
+                        column: column.origin_name().map(str::to_string),
+                        blob: false,
+                        infinite: false,
+                    })
+                    .collect()
+            };
 
             // No columns is a command rather than a query, and only a
             // command has rows to have affected.
@@ -2057,7 +2061,7 @@ fn ran(
                 .map_err(|error| query_error(&error, sql))?;
             while let Some(row) = stepped.next().map_err(|error| query_error(&error, sql))? {
                 returned += 1;
-                if fetch.full(kept, bytes) {
+                if fetch.full(kept, bytes, columns.len()) {
                     // There is no server to tell: a read is stopped by
                     // stepping it no further. Dropping `stepped` resets the
                     // statement, which ends the read transaction it opened
@@ -3663,6 +3667,27 @@ CREATE TRIGGER accounts_touch AFTER INSERT ON Accounts BEGIN SELECT 1; END;"
             .query("SELECT name FROM accounts WHERE id = 1", Fetch::default())
             .expect("the connection should still be usable");
         assert_eq!(after.rows, vec![vec![Some("Ada".to_string())]]);
+    }
+
+    #[test]
+    fn overwide_previews_keep_only_the_sample_even_with_null_values() {
+        let result = memory("")
+            .query(
+                "SELECT NULL, NULL UNION ALL SELECT NULL, NULL",
+                Fetch {
+                    preview: Some(super::super::PreviewBudget {
+                        bytes: 1024,
+                        columns: 1,
+                        sample_rows: 1,
+                    }),
+                    reads_only: true,
+                    skip_edit_target: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(result.stopped, Some(Stopped::AtLimit));
     }
 
     #[test]

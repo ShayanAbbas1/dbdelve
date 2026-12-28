@@ -681,7 +681,7 @@ fn shaped(
     let rows = result.rows.len();
     let total = row_total(&result);
     if preview {
-        result.rows.truncate(5);
+        result.rows.truncate(board_data::PREVIEW.sample_rows);
     }
     let mut table = table_of(engine, &result);
     table.total = total;
@@ -1602,7 +1602,7 @@ fn read_on(
             } else {
                 AGENT_ROWS
             }),
-            preview_bytes: extended.then_some(board_data::MAX_DATA),
+            preview: extended.then_some(board_data::PREVIEW),
             reads_only,
             skip_edit_target: true,
             ..Fetch::default()

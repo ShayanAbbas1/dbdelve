@@ -1076,7 +1076,7 @@ fn run(connection: &duckdb::Connection, sql: &str, fetch: Fetch) -> Result<Query
         let nulls: Vec<_> = arrays.iter().map(|array| array.logical_nulls()).collect();
         for row in 0..batch.len() {
             returned += 1;
-            if fetch.full(kept, result.bytes) {
+            if fetch.full(kept, result.bytes, result.columns.len()) {
                 // Dropping the statement at the end of this call ends the
                 // read; there is no server to tell.
                 if fetch.reads_only {

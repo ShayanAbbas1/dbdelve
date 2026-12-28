@@ -2405,7 +2405,7 @@ async fn collect(
                     continue;
                 };
                 returned += 1;
-                if fetch.full(kept, result.bytes) {
+                if fetch.full(kept, result.bytes, result.columns.len()) {
                     continue;
                 }
                 kept += 1;
