@@ -502,6 +502,18 @@ Only a signed-out Codex or Claude Code CLI offers Sign in. Clicking it
 starts a cancellable CLI process. The CLI handles the browser callback.
 Always recheck status after completion, even on a successful exit.
 
+Chat history keeps only completed question and answer text with the
+agent label. The default store belongs to the panel and lives in memory.
+Only an explicit retention confirmation may copy it to disk. Serialize
+SQLite work on the blocking pool and use the saved exchange count for
+conflict checks. Interrupted turns never advance that count. An expired
+or deleted conversation must never be recreated by a late response.
+Restoring text cannot restore provider sessions, billing, database grants,
+attachments, result references or runnable actions. Sharing prior messages
+requires a fresh opt-in on the next send. Clear it on provider changes.
+Within history, Escape backs out of the current edit before returning to
+the composer and Enter in search opens the first current match.
+
 Database tools start off for each conversation. A provider change, retry or
 new chat clears the grant together with its session. Hiding the panel keeps
 the conversation and its scope. The composer’s database picker captures

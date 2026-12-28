@@ -478,10 +478,43 @@ Prompts, attachments and tool results can reach its provider.
   The agent icon highlights when an adapter permission needs your attention.
   Use **Show earlier messages** and **Show newer messages** to page through
   longer chats.
-  **Stop agent** ends the session. **New chat** clears the panel history and lets
-  you switch agents. Each chat with database tools gets a fresh session ID.
+  **Stop agent** ends the session. **New chat** starts a separate conversation
+  and lets you switch agents. Each chat with database tools gets a fresh session ID.
   Switching agents keeps your unsent draft. A new chat, switching agents or
   restoring a question clears attached columns and turns database tools off.
+
+### Find or continue a chat
+
+Open **Chat history** (the clock in the Agent panel) to search titles,
+questions and replies. A conversation takes its title from the first
+completed question. Press Enter to open the first match or Escape to go
+back. You can rename a chat, export a Markdown copy or delete it. **Delete
+all chats** is available when the search field is empty.
+
+By default, **This window only** keeps completed exchanges in memory.
+Closing the window, disconnecting agents or disabling AI clears this
+temporary history. Hiding the panel preserves it. To keep conversations
+between launches, choose **Keep chats** and confirm **7 days**, **30 days**,
+**90 days** or **Until deleted**. This also saves the current window’s
+existing chats. Expiration runs when history opens or is used, based on
+the last completed reply. Switching back to **This window only** deletes
+saved chats after confirmation.
+
+DBDelve stores the questions you typed, agent names and completed reply
+text in a local, unencrypted SQLite file. These messages and exported
+Markdown can include sensitive database values. Attached columns, tool
+events and result snapshots are excluded unless quoted in the text.
+Deleting a conversation leaves exported copies and the provider’s own
+records alone.
+
+Selecting the active chat returns to its live session with the current
+permissions. Switching to another saved chat or reopening one after a
+restart preserves your current draft and starts with database tools off.
+Choose an agent and approve any required billing again.
+To send earlier messages with your next question, check **Include last
+…**. DBDelve includes only the most recent complete exchanges that fit
+in 64 KiB. Leave it unchecked to send just your new question and any
+attachments you choose. Opening a chat sends no messages or SQL.
 
 ### If a conversation stops
 

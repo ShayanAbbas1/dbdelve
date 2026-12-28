@@ -3,6 +3,7 @@
 
 mod answer;
 mod composer;
+mod history;
 mod setup;
 
 use self::setup::{Availability, Probe};
@@ -29,6 +30,7 @@ const MAX_REPLY: usize = 128 * 1024;
 const MAX_COLUMNS_BYTES: usize = 64 * 1024;
 
 struct Turn {
+    agent: String,
     question: String,
     text: String,
     tools: Vec<String>,
@@ -69,6 +71,7 @@ pub(super) struct Chat {
     turns: Vec<Turn>,
     recent: std::collections::VecDeque<ResultSet>,
     history_page: usize,
+    history: Box<history::History>,
     busy: bool,
     permission: Option<Rc<acp::Permission>>,
     scroll: gpui::ScrollHandle,
@@ -311,6 +314,7 @@ impl Workspace {
                     turns: vec![],
                     recent: Default::default(),
                     history_page: 0,
+                    history: Box::new(history::History::new(cx)),
                     busy: false,
                     permission: None,
                     scroll: gpui::ScrollHandle::new(),
@@ -322,7 +326,11 @@ impl Workspace {
             } else if chat.turns.is_empty() && chat.error.is_none() && chat.probe.is_none() {
                 chat.probe_agent(Probe::Selected, cx);
             }
-            chat.input.focus_handle(cx).focus(window, cx);
+            if let Some(list) = &chat.history.list {
+                list.focus(window, cx);
+            } else {
+                chat.input.focus_handle(cx).focus(window, cx);
+            }
         } else {
             self.refocus_front();
         }
@@ -340,6 +348,11 @@ impl Workspace {
         self.chat_open
             && self.chat.as_ref().is_some_and(|chat| {
                 chat.input.focus_handle(cx).contains_focused(window, cx)
+                    || chat
+                        .history
+                        .list
+                        .as_ref()
+                        .is_some_and(|list| list.focus.contains_focused(window, cx))
                     || matches!(&chat.model, setup::Model::Custom(input)
                         if input.focus_handle(cx).contains_focused(window, cx))
             })
@@ -408,7 +421,7 @@ impl Workspace {
             })
     }
 
-    fn send_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn dispatch_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.chat_open
             || self.settings_open
             || self.adopt_saved_visibility(cx)
@@ -419,7 +432,7 @@ impl Workspace {
         let Some(chat) = self.chat.as_ref() else {
             return;
         };
-        if chat.busy || chat.error.is_some() || !chat.installed() {
+        if chat.history.list.is_some() || chat.busy || chat.error.is_some() || !chat.installed() {
             return;
         }
         let Ok(model) = chat.model.id(cx) else {
@@ -439,6 +452,7 @@ impl Workspace {
             return;
         }
         let mut prompt = question.clone();
+        chat.history.add_context(&mut prompt);
         // Never send a dashboard title, layout or values as ambient context.
         // Tool access and a per-tab grant are both required even for its ID.
         if self
@@ -530,7 +544,9 @@ Use bar, line, area or scatter. Use distinct exact names or zero-based indexes f
             // Sending unmounts the custom model field, which may still have focus.
             chat.input.focus_handle(cx).focus(window, cx);
             chat.pending_script = None;
+            chat.history.sent();
             chat.turns.push(Turn {
+                agent: chat.adapter.label().into(),
                 question,
                 text: String::new(),
                 tools: vec![],
@@ -755,6 +771,7 @@ Use bar, line, area or scatter. Use distinct exact names or zero-based indexes f
         if self.chat_open
             && let Some(chat) = self.chat.as_mut()
         {
+            chat.history.list = None;
             chat.attachment = None;
             chat.input.update(cx, |input, cx| {
                 let mut text = input.value().to_string();
@@ -787,6 +804,7 @@ Use bar, line, area or scatter. Use distinct exact names or zero-based indexes f
             None
         };
         let grid = if complete { self.shared_grid(cx) } else { None };
+        let mut completed = None;
         let tools_available = self.chat_tools_available();
         let Some(chat) = self.chat.as_mut().filter(|c| c.busy) else {
             return false;
@@ -827,6 +845,13 @@ Use bar, line, area or scatter. Use distinct exact names or zero-based indexes f
                 }
                 Event::Done(complete) => {
                     chat.busy = false;
+                    if complete {
+                        completed = Some(store::chats::Message {
+                            agent: turn.agent.clone(),
+                            question: turn.question.clone(),
+                            answer: turn.text.clone(),
+                        });
+                    }
                     if !complete {
                         turn.text.push_str("\nTurn interrupted.");
                     } else if let Some((source, results)) = chat.pending_script.take() {
@@ -876,6 +901,9 @@ Use bar, line, area or scatter. Use distinct exact names or zero-based indexes f
                 break;
             }
         }
+        if let Some(message) = completed {
+            chat.history.record(message, cx);
+        }
         if !chat.busy {
             chat.pending_script = None;
             Turn::expire_results(&mut chat.turns);
@@ -904,6 +932,29 @@ Use bar, line, area or scatter. Use distinct exact names or zero-based indexes f
         }
         let chat = self.chat.as_ref()?;
         let t = *theme(cx);
+        let panel = div()
+            .id("agent-panel")
+            .debug_selector(|| "agent-panel".into())
+            .on_action(|_: &RunQuery, _, _| {})
+            .on_action(|_: &ExplainQuery, _, _| {})
+            .on_action(|_: &ApplyEdits, _, _| {})
+            .on_action(|_: &FormatQuery, _, _| {})
+            .on_action(|_: &ToggleAutoCommit, _, _| {})
+            .on_action(|_: &CommitTransaction, _, _| {})
+            .on_action(|_: &RollbackTransaction, _, _| {})
+            .size_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .text_size(px(layout::chrome(layout::TEXT_MD)))
+            .text_color(t.text);
+        if let Some(list) = &chat.history.list {
+            return Some(
+                panel
+                    .child(list.render(&chat.history, t, cx))
+                    .into_any_element(),
+            );
+        }
         let grid = self.shared_grid(cx);
         let profiles = self.chat_profiles();
         let selected = profiles
@@ -937,30 +988,12 @@ Use bar, line, area or scatter. Use distinct exact names or zero-based indexes f
         // Copy, edit and dashboard actions address the original turn, even
         // when only the most recent page is mounted.
         for index in range.clone() {
-            history =
-                history.child(chat.turns[index].render(index, current, chat.adapter, self, t, cx));
+            history = history.child(chat.turns[index].render(index, current, self, t, cx));
         }
         if chat.availability.needs_setup() {
             history = history.child(chat.sign_in(t, cx));
         }
-        let mut panel = div()
-            .id("agent-panel")
-            .debug_selector(|| "agent-panel".into())
-            // The panel is chrome over the window frost, like the sidebar.
-            // Don't let a command in the composer run SQL or apply grid edits.
-            .on_action(|_: &RunQuery, _, _| {})
-            .on_action(|_: &ExplainQuery, _, _| {})
-            .on_action(|_: &ApplyEdits, _, _| {})
-            .on_action(|_: &FormatQuery, _, _| {})
-            .on_action(|_: &ToggleAutoCommit, _, _| {})
-            .on_action(|_: &CommitTransaction, _, _| {})
-            .on_action(|_: &RollbackTransaction, _, _| {})
-            .size_full()
-            .flex()
-            .flex_col()
-            .overflow_hidden()
-            .text_size(px(layout::chrome(layout::TEXT_MD)))
-            .text_color(t.text)
+        let mut panel = panel
             .child(chat.header(t, cx))
             .when(chat.turns.len() > PAGE_TURNS, |panel| {
                 let arrow = |id: &'static str, path, label: &'static str, target: Option<usize>| {
@@ -1040,6 +1073,7 @@ Use bar, line, area or scatter. Use distinct exact names or zero-based indexes f
         }
         Some(
             panel
+                .children(chat.history.status(chat.installed(), t, cx))
                 .child(chat.composer(grid, self, &profiles, valid, t, cx))
                 .into_any_element(),
         )
@@ -1074,14 +1108,25 @@ impl Chat {
         });
     }
 
+    fn configurable(&self) -> bool {
+        self.turns.is_empty() || (self.history.awaiting_send() && self.session.is_none())
+    }
+
     fn clear_session(&mut self) {
+        self.reset_access();
+        self.turns.clear();
+        self.history.reset();
+        self.history_page = 0;
+        self.scroll = gpui::ScrollHandle::new();
+    }
+
+    fn reset_access(&mut self) {
+        self.history.unshare();
         self.session = None;
         self.setup = false;
         self.permission = None;
         self.conversation = Rc::new(());
-        self.turns.clear();
         self.recent.clear();
-        self.history_page = 0;
         self.error = None;
         self.attachment = None;
         // A grant belongs to the conversation, including its provider.
@@ -1089,7 +1134,6 @@ impl Chat {
         self.resolved_model = None;
         self.mcp_session = None;
         self.pending_script = None;
-        self.scroll = gpui::ScrollHandle::new();
     }
 
     fn provider_mark(t: Theme, size: f32) -> gpui::Div {
@@ -1122,7 +1166,7 @@ impl Chat {
                     .truncate()
                     .child(current.label()),
             );
-        if !self.turns.is_empty() || self.busy {
+        if !self.configurable() || self.busy {
             return row.px(px(layout::SPACE_SM)).into_any_element();
         }
         let workspace = cx.weak_entity();
@@ -1180,11 +1224,11 @@ impl Chat {
                                 if w.chat_open
                                     && w.chat_enabled(cx)
                                     && let Some(chat) = w.chat.as_mut()
-                                    && chat.turns.is_empty()
+                                    && chat.configurable()
                                     && !chat.busy
                                 {
                                     if adapter != chat.adapter {
-                                        chat.clear_session();
+                                        chat.reset_access();
                                         chat.model = setup::Model::Default;
                                         chat.models.clear();
                                         chat.adapter = adapter;
@@ -1229,6 +1273,16 @@ impl Chat {
                     .gap(px(layout::SPACE_XS))
                     .child(self.adapter_picker(t, cx))
                     .child(div().flex_1())
+                    .child(
+                        icon_button("chat-history", icon::HISTORY, Tone::Quiet, Control::Compact, t)
+                            .debug_selector(|| "chat-history".into())
+                            .tooltip("Chat history")
+                            .accessibility_label("Chat history")
+                            .disabled(self.busy)
+                            .on_click(cx.listener(|w, _, window, cx| {
+                                w.history_action(history::Action::Show, window, cx)
+                            }))
+                    )
                     .child(
                         icon_button("chat-setup", icon::INFO, Tone::Quiet, Control::Compact, t)
                             .debug_selector(|| "chat-setup".into())
@@ -1555,7 +1609,6 @@ impl Turn {
         &self,
         index: usize,
         current: Option<(u64, u64)>,
-        adapter: Adapter,
         workspace: &Workspace,
         t: Theme,
         cx: &Context<Workspace>,
@@ -1615,7 +1668,7 @@ impl Turn {
                             .child(
                                 div()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child(adapter.label()),
+                                    .child(self.agent.clone()),
                             )
                             .child(div().flex_1())
                             .when(!self.text.is_empty(), |row| {
@@ -2057,6 +2110,7 @@ mod tests {
             assert!(query_layout(&answer.replace(id, &invalid)).is_none());
         }
         let mut turn = Turn {
+            agent: "Test".into(),
             question: "Build a board".into(),
             text: answer.clone(),
             tools: vec![],
@@ -2157,6 +2211,7 @@ mod tests {
                 r#"{{"title":"Birds","cards":[{{"title":"Birds","kind":"table","dataset":{last}}}]}}"#
             );
             let mut turn = Turn {
+                agent: "Test".into(),
                 question: String::new(),
                 text: format!("{DASHBOARD}\nresult_id: {ids}\n{layout}\n```"),
                 tools: vec![],

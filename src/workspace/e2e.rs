@@ -55741,6 +55741,350 @@ fn chat_prefers_native_acp_over_connectors_and_api_billing(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+fn chat_history_recovers_from_interruption_and_conflicting_appends(cx: &mut TestAppContext) {
+    use super::acp::{Connection, Event};
+    use store::chats::{Library, Retention};
+    use tokio::sync::mpsc;
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        resize_to(&workspace, cx, 1060., false);
+        let mut other = Library::open().unwrap();
+        other.set_retention(Retention::Forever).unwrap();
+        workspace.update(cx, |w, cx| w.set_ai_features(true, cx));
+        settle(cx);
+        click_selector(cx, "agent-chat");
+        let (prompts, mut sent) = mpsc::channel(5);
+        let (peer, events) = mpsc::channel(8);
+        workspace.update(cx, |w, cx| {
+            w.chat
+                .as_mut()
+                .unwrap()
+                .listen(Connection { prompts, events }, cx)
+        });
+        for (question, complete) in [
+            ("First", true),
+            ("Interrupted", false),
+            ("Retry", true),
+            ("Conflict", true),
+            ("Still stale", true),
+        ] {
+            cx.simulate_input(question);
+            click_selector(cx, "send-chat");
+            assert_eq!(sent.try_recv().unwrap(), question);
+            peer.try_send(Event::Text(format!("Reply to {question}")))
+                .unwrap();
+            peer.try_send(Event::Done(complete)).unwrap();
+            settle(cx);
+            if question == "Retry" {
+                let id = other.search("retry", 1).unwrap()[0].id;
+                assert_eq!(other.count(id), Ok(2));
+                other
+                    .append(Some(id), 2, "Agent", "Other window", "Other answer")
+                    .unwrap();
+            }
+        }
+        let chats = other.search("", 3).unwrap();
+        assert_eq!(chats.len(), 1);
+        assert_eq!(chats[0].count, 3);
+        click_selector(cx, "chat-history");
+        cx.simulate_input("Other answer");
+        press(cx, "enter");
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(150));
+        settle(cx);
+        assert_eq!(workspace.read_with(cx, |w, _| w.chat_read_turn()), Some(3));
+        click_selector(cx, "copy-response-2");
+        assert_eq!(clipboard_text(cx), "Other answer");
+        let (prompts, mut sent) = mpsc::channel(2);
+        let (_peer, events) = mpsc::channel(2);
+        workspace.update(cx, |w, cx| {
+            w.chat
+                .as_mut()
+                .unwrap()
+                .listen(Connection { prompts, events }, cx)
+        });
+        click_selector(cx, "share-chat-context");
+        cx.simulate_input("Do not forward");
+        other.delete(None).unwrap();
+        click_selector(cx, "send-chat");
+        assert!(sent.try_recv().is_err());
+        assert_eq!(workspace.read_with(cx, |w, _| w.chat_read_turn()), Some(3));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn chat_history_requires_fresh_billing_and_forgets_expired_conversations(cx: &mut TestAppContext) {
+    use super::acp::discovery::Login;
+    use store::chats::{Library, Retention};
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        resize_to(&workspace, cx, 1060., false);
+        let mut other = Library::open().unwrap();
+        other.set_retention(Retention::Forever).unwrap();
+        other
+            .append(None, 0, "Test", "Old thread", "Old reply")
+            .unwrap();
+        let db = rusqlite::Connection::open(
+            store::dbdelve_directory().unwrap().join(store::chats::FILE),
+        )
+        .unwrap();
+        db.execute("UPDATE chats SET updated=unixepoch('subsec')-86400*120", [])
+            .unwrap();
+        workspace.update(cx, |w, cx| {
+            cx.set_global(InstalledAgents {
+                codex: Some(Login::ApiKey),
+                ..Default::default()
+            });
+            w.set_ai_features(true, cx)
+        });
+        settle(cx);
+        click_selector(cx, "agent-chat");
+        click_selector(cx, "use-api-key");
+        click_selector(cx, "chat-history");
+        click_selector(cx, "chat-open-0");
+        click_selector(cx, "use-api-key");
+        click_selector(cx, "share-chat-context");
+        click_selector(cx, "chat-adapter");
+        click_selector(cx, "chat-option-1");
+        let (prompts, mut sent) = tokio::sync::mpsc::channel(2);
+        let (peer, events) = tokio::sync::mpsc::channel(4);
+        workspace.update(cx, |w, cx| {
+            w.chat
+                .as_mut()
+                .unwrap()
+                .listen(super::acp::Connection { prompts, events }, cx)
+        });
+        click_selector(cx, "agent-chat-input");
+        cx.simulate_input("Switched agent");
+        click_selector(cx, "send-chat");
+        assert_eq!(sent.try_recv().unwrap(), "Switched agent");
+        peer.try_send(super::acp::Event::Done(false)).unwrap();
+        settle(cx);
+        assert_eq!(workspace.read_with(cx, |w, _| w.chat_read_turn()), Some(2));
+        click_selector(cx, "chat-history");
+        click_selector(cx, "chat-keep");
+        cx.simulate_keystrokes("down down enter");
+        settle(cx);
+        click_selector(cx, "chat-history-confirm");
+        assert!(cx.debug_bounds("chat-open-0").is_none());
+        click_selector(cx, "chat-history-back");
+        assert!(cx.debug_bounds("share-chat-context").is_none());
+        assert_eq!(workspace.read_with(cx, |w, _| w.chat_read_turn()), Some(0));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn chat_history_searches_renames_exports_and_restores_without_sending(cx: &mut TestAppContext) {
+    use super::acp::{Connection, Event};
+    use tokio::sync::mpsc;
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        resize_to(&workspace, cx, 1060., false);
+        workspace.update(cx, |w, cx| w.set_ai_features(true, cx));
+        settle(cx);
+        click_selector(cx, "agent-chat");
+        let (prompts, mut sent) = mpsc::channel(3);
+        let (peer, events) = mpsc::channel(6);
+        workspace.update(cx, |w, cx| {
+            w.chat
+                .as_mut()
+                .unwrap()
+                .listen(Connection { prompts, events }, cx)
+        });
+        let answer = "Here is the query for finches.\n\n```sql\nSELECT 42;\n```";
+        cx.simulate_input("Bird counts");
+        click_selector(cx, "send-chat");
+        assert_eq!(sent.try_recv().unwrap(), "Bird counts");
+        peer.try_send(Event::Tool("tool-secret".into())).unwrap();
+        peer.try_send(Event::Text(answer.into())).unwrap();
+        peer.try_send(Event::Done(true)).unwrap();
+        settle(cx);
+        click_selector(cx, "reset-chat");
+        cx.simulate_input("Keep this draft");
+        click_selector(cx, "chat-history");
+        let panel = cx.debug_bounds("agent-panel").unwrap();
+        for s in [
+            "chat-history-back",
+            "chat-keep",
+            "chat-search",
+            "chat-open-0",
+            "chat-rename-0",
+            "chat-export-0",
+            "chat-delete-0",
+        ] {
+            let bounds = cx.debug_bounds(s).unwrap_or_else(|| panic!("missing {s}"));
+            assert_eq!(bounds.intersect(&panel), bounds, "{s} clipped");
+        }
+        cx.simulate_input("unmatched");
+        settle(cx);
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(150));
+        settle(cx);
+        assert!(cx.debug_bounds("chat-open-0").is_none());
+        cx.simulate_keystrokes("secondary-a");
+        cx.simulate_input("FINCHES");
+        settle(cx);
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(150));
+        settle(cx);
+        click_selector(cx, "chat-rename-0");
+        press(cx, "escape");
+        assert!(cx.debug_bounds("chat-search").is_some());
+        click_selector(cx, "chat-rename-0");
+        cx.simulate_keystrokes("secondary-a");
+        cx.simulate_input("Field notes");
+        press(cx, "enter");
+        // Confirming a rename returns focus to search.
+        cx.simulate_keystrokes("secondary-a secondary-c");
+        assert_eq!(clipboard_text(cx), "FINCHES");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("birds.md");
+        click_selector(cx, "chat-export-0");
+        cx.simulate_new_path_selection(|_| Some(path.clone()));
+        drive_until(cx, |_| path.exists());
+        let text = std::fs::read_to_string(path).unwrap();
+        assert!(text.starts_with("# Field notes\n"));
+        assert!(text.contains(answer) && text.contains("Bird counts"));
+        assert!(!text.contains("tool-secret") && !text.contains("Keep this draft"));
+        click_selector(cx, "chat-open-0");
+        assert!(sent.try_recv().is_err());
+        assert!(cx.debug_bounds("share-chat-context").is_some());
+        assert_eq!(workspace.read_with(cx, |w, _| w.chat_read_turn()), Some(1));
+        cx.simulate_keystrokes("secondary-a secondary-c");
+        assert_eq!(clipboard_text(cx), "Keep this draft");
+        click_selector(cx, "copy-response-0");
+        assert_eq!(clipboard_text(cx), answer);
+        let (prompts, mut resent) = mpsc::channel(3);
+        let (peer, events) = mpsc::channel(6);
+        workspace.update(cx, |w, cx| {
+            w.chat
+                .as_mut()
+                .unwrap()
+                .listen(Connection { prompts, events }, cx)
+        });
+        click_selector(cx, "share-chat-context");
+        click_selector(cx, "send-chat");
+        let prompt = resent.try_recv().unwrap();
+        assert!(prompt.starts_with("Keep this draft"));
+        assert!(
+            prompt.contains("Bird counts")
+                && prompt.contains("finches")
+                && !prompt.contains("tool-secret")
+        );
+        peer.try_send(Event::Text("Second".into())).unwrap();
+        peer.try_send(Event::Done(true)).unwrap();
+        settle(cx);
+        assert!(cx.debug_bounds("share-chat-context").is_none());
+        click_selector(cx, "chat-history");
+        click_selector(cx, "chat-delete-0");
+        press(cx, "escape");
+        assert!(cx.debug_bounds("chat-search").is_some());
+        press(cx, "escape");
+        assert!(cx.debug_bounds("chat-history").is_some());
+        click_selector(cx, "chat-history");
+        click_selector(cx, "chat-delete-0");
+        click_selector(cx, "chat-history-confirm");
+        assert!(cx.debug_bounds("chat-open-0").is_none());
+        click_selector(cx, "chat-history-back");
+        assert_eq!(workspace.read_with(cx, |w, _| w.chat_read_turn()), Some(0));
+        assert!(history_sql(&workspace, cx).is_empty());
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn chat_history_survives_panel_teardown_only_after_opt_in(cx: &mut TestAppContext) {
+    use super::acp::{Connection, Event};
+    use tokio::sync::mpsc;
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        resize_to(&workspace, cx, 1150., false);
+        workspace.update(cx, |w, cx| {
+            w.set_ai_features(true, cx);
+            w.open_agent_visibility(0, cx);
+            w.confirm_agent_visibility(cx);
+        });
+        settle(cx);
+        run_in_front(&workspace, cx, "SELECT name AS private_column FROM birds");
+        click_selector(cx, "agent-chat");
+        let (prompts, mut sent) = mpsc::channel(2);
+        let (peer, events) = mpsc::channel(3);
+        workspace.update(cx, |w, cx| {
+            w.chat
+                .as_mut()
+                .unwrap()
+                .listen(Connection { prompts, events }, cx)
+        });
+        click_selector(cx, "chat-columns");
+        cx.simulate_input("Explain this result");
+        click_selector(cx, "send-chat");
+        assert!(sent.try_recv().unwrap().contains("private_column"));
+        peer.try_send(Event::Text("First answer".into())).unwrap();
+        peer.try_send(Event::Done(true)).unwrap();
+        settle(cx);
+        click_selector(cx, "chat-history");
+        cx.simulate_input("answer");
+        settle(cx);
+        click_selector(cx, "chat-keep");
+        cx.simulate_keystrokes("down down enter");
+        settle(cx);
+        press(cx, "escape");
+        assert!(cx.debug_bounds("chat-open-0").is_some());
+        click_selector(cx, "chat-keep");
+        cx.simulate_keystrokes("down down enter");
+        settle(cx);
+        click_selector(cx, "chat-history-confirm");
+        let restart = |cx: &mut VisualTestContext| {
+            workspace.update(cx, |w, cx| {
+                w.end_chat();
+                cx.notify()
+            });
+            settle(cx);
+            click_selector(cx, "agent-chat");
+            click_selector(cx, "chat-history");
+        };
+        restart(cx);
+        click_selector(cx, "chat-open-0");
+        let (prompts, mut resumed) = mpsc::channel(2);
+        let (peer, events) = mpsc::channel(3);
+        workspace.update(cx, |w, cx| {
+            w.chat
+                .as_mut()
+                .unwrap()
+                .listen(Connection { prompts, events }, cx)
+        });
+        cx.simulate_input("Question only");
+        click_selector(cx, "share-chat-context");
+        // Change the attachment before the queued validation can complete.
+        cx.update(|window, cx| {
+            workspace.update(cx, |w, cx| {
+                w.send_chat(window, cx);
+                w.toggle_chat_columns(window, cx);
+            })
+        });
+        settle(cx);
+        assert!(resumed.try_recv().is_err());
+        click_selector(cx, "chat-columns");
+        click_selector(cx, "send-chat");
+        assert_eq!(resumed.try_recv().unwrap(), "Question only");
+        peer.try_send(Event::Text("Second answer".into())).unwrap();
+        peer.try_send(Event::Done(true)).unwrap();
+        settle(cx);
+        restart(cx);
+        click_selector(cx, "chat-open-0");
+        assert_eq!(workspace.read_with(cx, |w, _| w.chat_read_turn()), Some(2));
+        click_selector(cx, "chat-history");
+        click_selector(cx, "chat-delete-all");
+        click_selector(cx, "chat-history-confirm");
+        restart(cx);
+        assert!(cx.debug_bounds("chat-open-0").is_none());
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn chat_code_is_copyable_only_when_complete_and_never_runs(cx: &mut TestAppContext) {
     use super::acp::{Connection, Event};
     use tokio::sync::mpsc;
@@ -56132,7 +56476,13 @@ fn chat_picker_fits_a_narrow_panel_and_switching_keeps_only_the_draft(cx: &mut T
             }
             click_selector(cx, row);
             let mut right = header.left();
-            for selector in ["chat-adapter", "chat-setup", "reset-chat", "hide-chat"] {
+            for selector in [
+                "chat-adapter",
+                "chat-history",
+                "chat-setup",
+                "reset-chat",
+                "hide-chat",
+            ] {
                 let button = cx.debug_bounds(selector).unwrap();
                 assert_eq!(button.intersect(&header), button, "{selector} clipped");
                 assert!(button.left() >= right, "{selector} overlaps its neighbor");

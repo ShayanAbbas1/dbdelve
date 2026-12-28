@@ -107,6 +107,7 @@ impl Chat {
         if self.session.is_some() {
             return;
         }
+        self.history.unshare();
         let retry = self.availability.missing();
         if !retry {
             self.availability = Availability::Unknown;
@@ -319,7 +320,7 @@ impl Chat {
                         .text_color(t.text_muted)
                         .child(account),
                 )
-                .when(!connector && self.turns.is_empty(), |row| {
+                .when(!connector && self.configurable(), |row| {
                     row.child(
                         icon_button(
                             "check-account",
@@ -346,7 +347,7 @@ impl Chat {
         if w.chat_open
             && w.chat_enabled(cx)
             && let Some(chat) = w.chat.as_mut()
-            && (chat.turns.is_empty() || chat.availability.missing())
+            && (chat.configurable() || chat.availability.missing())
             && chat.probe.is_none()
         {
             chat.probe_agent(Probe::Selected, cx);
@@ -364,7 +365,7 @@ impl Chat {
             return;
         }
         let Some(chat) = &mut w.chat else { return };
-        if !chat.turns.is_empty()
+        if !chat.configurable()
             || chat.login != Some(Login::SignedOut)
             || !matches!(chat.adapter, CODEX | CLAUDE)
         {
@@ -527,7 +528,7 @@ impl Chat {
                                 if let Some(chat) = w.chat.as_mut()
                                     && chat.login == Some(Login::ApiKey)
                                     && chat.availability == Availability::SignIn
-                                    && chat.turns.is_empty()
+                                    && chat.configurable()
                                 {
                                     chat.availability = Availability::Ready(match chat.adapter {
                                         CODEX => acp::Source::CodexApiKey,

@@ -52,7 +52,7 @@ fn choice(selector: String, title: String, detail: String, checked: bool) -> Pop
 
 impl Chat {
     fn locked(&self) -> bool {
-        !self.turns.is_empty() || self.busy || self.error.is_some()
+        !self.configurable() || self.busy || self.error.is_some()
     }
 
     pub(super) fn access_hint(&self) -> &'static str {
@@ -538,16 +538,7 @@ impl Chat {
                     .child(ui::button_label(label, Tone::Quiet, Control::Compact, t))
                     .when(attached, |b| b.child(ui::row_icon(t, icon::CLOSE)))
                     .on_click(cx.listener(|w, _, window, cx| {
-                        let revision = w.shared_grid(cx).map(ResultGrid::fetched_revision);
-                        if let Some(chat) = &mut w.chat {
-                            chat.attachment = if chat.attachment.is_some() {
-                                None
-                            } else {
-                                revision
-                            };
-                            chat.input.focus_handle(cx).focus(window, cx);
-                            cx.notify();
-                        }
+                        w.toggle_chat_columns(window, cx);
                     })),
             );
         }
@@ -687,6 +678,25 @@ fn model_name(name: &str) -> String {
         return label;
     }
     name.to_owned()
+}
+
+impl Workspace {
+    pub(in crate::workspace) fn toggle_chat_columns(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let revision = self.shared_grid(cx).map(ResultGrid::fetched_revision);
+        if let Some(chat) = &mut self.chat {
+            chat.attachment = if chat.attachment.is_some() {
+                None
+            } else {
+                revision
+            };
+            chat.input.focus_handle(cx).focus(window, cx);
+            cx.notify();
+        }
+    }
 }
 
 #[cfg(test)]
