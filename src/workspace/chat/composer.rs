@@ -21,16 +21,25 @@ fn choice(selector: String, title: String, detail: String, checked: bool) -> Pop
     PopupMenuItem::element(move |_, cx| {
         let t = popup_theme(cx);
         let selector = selector.clone();
+        let full_title = title.clone();
         div()
+            .id(gpui::SharedString::from(selector.clone()))
             .debug_selector(move || selector.clone())
             .flex_1()
             .min_w_0()
+            // The menu also reserves room for the checkmark and padding.
+            // Bound both lines so a long title cannot widen its own row.
+            .max_w(px(layout::AGENT_PANEL_WIDTH - 5. * layout::SPACE_LG))
+            .tooltip(move |window, cx| {
+                gpui_component::tooltip::Tooltip::new(full_title.clone()).build(window, cx)
+            })
             .flex()
             .flex_col()
             .py(px(layout::SPACE_XS))
             .child(
                 div()
                     .truncate()
+                    .text_ellipsis_middle()
                     .font_weight(FontWeight::MEDIUM)
                     .child(title.clone()),
             )
@@ -38,7 +47,6 @@ fn choice(selector: String, title: String, detail: String, checked: bool) -> Pop
                 row.child(
                     div()
                         .min_w_0()
-                        .max_w(px(layout::AGENT_PANEL_WIDTH - 5. * layout::SPACE_LG))
                         .whitespace_normal()
                         .text_size(px(layout::chrome(layout::TEXT_SM)))
                         .text_color(t.text_muted)
@@ -135,6 +143,7 @@ impl Chat {
                     .child(
                         div()
                             .truncate()
+                            .text_ellipsis_middle()
                             .min_w_0()
                             .text_size(px(layout::chrome(layout::TEXT_SM)))
                             .text_color(if enabled { t.text } else { t.text_muted })
@@ -305,6 +314,7 @@ impl Chat {
                         div()
                             .min_w_0()
                             .truncate()
+                            .text_ellipsis_middle()
                             .text_size(px(layout::chrome(layout::TEXT_SM)))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(t.text)

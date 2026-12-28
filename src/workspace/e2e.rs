@@ -61514,8 +61514,10 @@ fn chat_database_picker_limits_discovery_and_calls_to_the_chosen_connections(
     use tokio::sync::mpsc;
 
     store::tests::with_home(|| {
+        let sales =
+            "Sales warehouse for international retail and enterprise reporting — Production";
         let profiles = sqlite_profile("birds", "Birds", "agent_visible = true")
-            + &sqlite_profile("sales", "Sales", "agent_visible = true")
+            + &sqlite_profile("sales", sales, "agent_visible = true")
             + &sqlite_profile("private", "Private", "");
         let (workspace, cx) = launch_connections(cx, BIRDS, "ai_features = true", &profiles);
         cx.executor().allow_parking();
@@ -61529,6 +61531,11 @@ fn chat_database_picker_limits_discovery_and_calls_to_the_chosen_connections(
             cx.simulate_input("Keep my draft");
             click_selector(cx, "chat-mcp");
             assert!(cx.debug_bounds("chat-connection-2").is_none());
+            let option = cx.debug_bounds("chat-connection-1").unwrap();
+            assert!(
+                option.right() <= cx.debug_bounds("agent-panel").unwrap().right(),
+                "{option:?}"
+            );
             click_selector(cx, "chat-connection-0");
             click_selector(cx, "chat-mcp");
             click_selector(cx, "chat-no-database");
@@ -61542,6 +61549,12 @@ fn chat_database_picker_limits_discovery_and_calls_to_the_chosen_connections(
                     "chat-connection-1"
                 },
             );
+            resize_to(&workspace, cx, 560., true);
+            let database = cx.debug_bounds("chat-mcp").unwrap();
+            let card = cx.debug_bounds("chat-composer").unwrap();
+            assert_eq!(database.intersect(&card), database);
+            assert!(!database.intersects(&cx.debug_bounds("send-chat").unwrap()));
+            resize_to(&workspace, cx, 1400., false);
             let (prompts, mut sent) = mpsc::channel(1);
             let (peer, events) = mpsc::channel(4);
             workspace.update(cx, |w, cx| {
@@ -61567,7 +61580,7 @@ fn chat_database_picker_limits_discovery_and_calls_to_the_chosen_connections(
             };
             let listed = call(cx, "list_connections", json!({}));
             assert!(
-                listed.contains("Sales") && !listed.contains("Private"),
+                listed.contains(sales) && !listed.contains("Private"),
                 "{listed}"
             );
             assert_eq!(listed.contains("Birds"), all, "{listed}");
