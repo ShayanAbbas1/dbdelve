@@ -1276,8 +1276,8 @@ impl Workspace {
         })
         .detach();
         // Finish the buffers and profiles synchronously: the process is going,
-        // and nothing would wait for background work to finish (the keychain's
-        // queue alone is waited for, by `main`). The profiles only when a
+        // and only keychain and chat history writes register quit handlers
+        // for their background queues. The profiles only when a
         // write is pending: written unasked, they would put this session's
         // copy over one another instance saved since.
         //

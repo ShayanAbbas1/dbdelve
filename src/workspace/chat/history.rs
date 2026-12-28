@@ -22,10 +22,16 @@ struct Archive {
     tail: Option<tokio::sync::oneshot::Receiver<chats::Result<Library>>>,
 }
 
+enum Access {
+    Read,
+    Write,
+}
+
 impl Archive {
     fn run<T: Send + 'static>(
         &mut self,
         cx: &mut Context<Workspace>,
+        access: Access,
         work: impl FnOnce(&mut Library) -> chats::Result<T> + Send + 'static,
     ) -> gpui::Task<chats::Result<T>> {
         let previous = self.tail.take();
@@ -33,27 +39,42 @@ impl Archive {
         let (send, next) = tokio::sync::oneshot::channel();
         self.tail = Some(next);
         let (reply, result) = tokio::sync::oneshot::channel();
-        // Writes finish even if the user opens a new conversation.
-        cx.spawn(async move |_, cx| {
-            let db = match previous {
-                Some(previous) => match previous.await {
-                    Ok(Err(_)) if retry => {
-                        spawn_blocking(cx.background_executor(), Library::open).await
-                    }
-                    result => result.unwrap_or(Err(chats::FAILED)),
-                },
-                None => spawn_blocking(cx.background_executor(), Library::open).await,
+        // Never depend on the window or foreground executor to advance
+        // the queue. Both may already be gone during app shutdown.
+        let executor = cx.background_executor().clone();
+        let worker = cx.background_executor().spawn(async move {
+            let previous = match previous {
+                Some(previous) => Some(previous.await.unwrap_or(Err(chats::FAILED))),
+                None => None,
             };
-            let db = spawn_blocking(cx.background_executor(), move || {
-                let mut db = db;
+            let db = spawn_blocking(&executor, move || {
+                let mut db = match previous {
+                    Some(Err(_)) if retry => Library::open(),
+                    Some(db) => db,
+                    None => Library::open(),
+                };
                 let value = db.as_mut().map_err(|e| *e).and_then(work);
                 _ = reply.send(value);
                 db
             })
             .await;
             _ = send.send(db);
-        })
-        .detach();
+        });
+        if matches!(access, Access::Write) {
+            use futures_util::FutureExt;
+            // Give pending writes GPUI's bounded quit interval, even after
+            // closing the window. Unsubscribe as soon as the write finishes.
+            let worker = worker.shared();
+            let pending = worker.clone();
+            let drain = App::on_app_quit(cx, move |_| pending.clone());
+            cx.spawn(async move |_, _| {
+                worker.await;
+                drop(drain);
+            })
+            .detach();
+        } else {
+            worker.detach();
+        }
         cx.spawn(async move |_, _| result.await.unwrap_or(Err(chats::FAILED)))
     }
 }
@@ -138,7 +159,7 @@ impl History {
     pub(super) fn new(cx: &mut Context<Workspace>) -> Self {
         let mut history = Self::default();
         // Capture the persistence choice when this panel opens.
-        history.archive.run(cx, |_| Ok(())).detach();
+        history.archive.run(cx, Access::Read, |_| Ok(())).detach();
         history
     }
 
@@ -184,7 +205,7 @@ impl History {
             answer: text,
         } = turn;
         let cursor = saved.clone();
-        let result = self.archive.run(cx, move |db| {
+        let result = self.archive.run(cx, Access::Write, move |db| {
             let previous = *cursor.lock().unwrap();
             let count = previous.map_or(0, |p| p.1);
             let id = db.append(previous.map(|p| p.0), count, &agent, &question, &text)?;
@@ -225,7 +246,7 @@ impl History {
             let live = std::sync::Arc::downgrade(&active);
             let Ok(Some(task)) = workspace.update(cx, |w, cx| {
                 let chat = w.chat.as_mut()?;
-                Some(chat.history.archive.run(cx, move |db| {
+                Some(chat.history.archive.run(cx, Access::Read, move |db| {
                     Ok((
                         db.retention,
                         db.search_while(&query, limit, || live.strong_count() > 0)?,
@@ -401,7 +422,10 @@ impl Workspace {
         };
         let origin = chat.conversation.clone();
         let question = chat.input.read(cx).value();
-        let check = chat.history.archive.run(cx, move |db| db.count(id));
+        let check = chat
+            .history
+            .archive
+            .run(cx, Access::Read, move |db| db.count(id));
         let choices = self.send_choices(cx);
         cx.spawn_in(window, async move |workspace, cx| {
             let result = check.await;
@@ -507,7 +531,10 @@ impl Workspace {
                 list.busy = true;
                 list.focus.focus(window, cx);
                 let input = list.search.clone();
-                let task = chat.history.archive.run(cx, move |db| db.load(id));
+                let task = chat
+                    .history
+                    .archive
+                    .run(cx, Access::Read, move |db| db.load(id));
                 cx.spawn_in(window, async move |workspace, cx| {
                     let result = task.await;
                     _ = workspace.update_in(cx, |w, window, cx| {
@@ -569,7 +596,7 @@ impl Workspace {
                 let title = list.title.read(cx).value().to_string();
                 let saved = chat.history.saved.clone();
                 let cursor = saved.clone();
-                let task = chat.history.archive.run(cx, move |db| {
+                let task = chat.history.archive.run(cx, Access::Write, move |db| {
                     let id = cursor.lock().unwrap().map(|p| p.0);
                     match edit {
                         Edit::Rename(id) => db.rename(id, &title)?,

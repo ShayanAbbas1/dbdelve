@@ -57127,6 +57127,48 @@ fn chat_prefers_native_acp_over_connectors_and_api_billing(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+fn chat_history_finishes_a_completed_turn_on_immediate_quit(cx: &mut TestAppContext) {
+    use super::acp::{Connection, Event};
+    use store::chats::{Library, Retention};
+    use tokio::sync::mpsc;
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        resize_to(&workspace, cx, 1060., false);
+        let mut other = Library::open().unwrap();
+        other.set_retention(Retention::Forever).unwrap();
+        workspace.update(cx, |w, cx| w.set_ai_features(true, cx));
+        settle(cx);
+        click_selector(cx, "agent-chat");
+        let (prompts, mut sent) = mpsc::channel(1);
+        let (_peer, events) = mpsc::channel(1);
+        workspace.update(cx, |w, cx| {
+            w.chat
+                .as_mut()
+                .unwrap()
+                .listen(Connection { prompts, events }, cx)
+        });
+        cx.simulate_input("Last question");
+        click_selector(cx, "send-chat");
+        assert_eq!(sent.try_recv().unwrap(), "Last question");
+        // Deliver the final batch and quit without giving detached tasks
+        // another tick. Read from a second connection before pumping GPUI.
+        workspace.update(cx, |w, cx| {
+            w.chat_events(
+                &mut vec![Event::Text("Last answer".into()), Event::Done(true)],
+                cx,
+            );
+            w.end_chat();
+        });
+        drop(workspace);
+        cx.cx.update(|cx| cx.shutdown());
+        let chats = other.search("Last answer", 2).unwrap();
+        assert_eq!(chats.len(), 1);
+        assert_eq!(chats[0].count, 1);
+        cx.cx.run_until_parked();
+    });
+}
+
+#[gpui::test]
 fn chat_history_recovers_from_interruption_and_conflicting_appends(cx: &mut TestAppContext) {
     use super::acp::{Connection, Event};
     use store::chats::{Library, Retention};

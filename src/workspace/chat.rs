@@ -840,7 +840,7 @@ Use bar, line, area or scatter. Use distinct exact names or zero-based indexes f
             && self.chat.as_ref().is_some_and(|c| c.permission.is_some())
     }
 
-    fn chat_events(&mut self, batch: &mut Vec<Event>, cx: &mut Context<Self>) -> bool {
+    pub(super) fn chat_events(&mut self, batch: &mut Vec<Event>, cx: &mut Context<Self>) -> bool {
         if self.adopt_saved_visibility_for_read(cx) || !self.settings.ai_features {
             return false;
         }
