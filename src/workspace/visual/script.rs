@@ -147,7 +147,7 @@ local function transform(input, op, window)
                 total, correction = accumulate(total, correction, n)
                 count += 1
             end
-            if count > 0 then result = (total + correction) / count end
+            if i >= window and count > 0 then result = (total + correction) / count end
         else
             if n then total, correction = accumulate(total, correction, n) count += 1 end
             if count > 0 then result = total + correction end
@@ -869,6 +869,20 @@ mod tests {
     }
 
     #[test]
+    fn moving_average_waits_for_a_full_window_of_rows() {
+        let output = run(
+            r#"local s=series({"k","v"},{{1,6},{2,9},{3,3},{4,nil}})
+            return {title="Mean", cards={data_table{title="Mean",data=moving_average(s,3)}}}"#,
+            &[sales()],
+        )
+        .unwrap();
+        assert_eq!(
+            values(&output.computed[0], 1),
+            [None, None, Some("6"), Some("6")]
+        );
+    }
+
+    #[test]
     fn helpers_preserve_time_order_and_aggregate_filtered_values() {
         let source = r#"
             if num("NaN") or num("inf") or num(false) or num(1/0) or num(nil) then return nil end
@@ -891,7 +905,7 @@ mod tests {
         assert_eq!(answer.layout["cards"][6]["dataset"], 6);
         assert_eq!(
             values(&data[0], 1),
-            [Some("10"), Some("15"), Some("10"), Some("10"), Some("12.5")]
+            [None, Some("15"), Some("10"), Some("10"), Some("12.5")]
         );
         assert_eq!(
             values(&data[1], 1),
