@@ -401,7 +401,7 @@ pub(crate) struct Workspace {
     pub(crate) settings_tab: SettingsTab,
     pub(crate) settings_list: gpui::ListState,
     pub(crate) shortcut_cursor: Option<crate::settings_panel::ShortcutCursor>,
-    pub(crate) shortcut_save_failed: bool,
+    pub(crate) shortcut_error: Option<String>,
     pub(crate) settings_search: Entity<InputState>,
     /// What the settings search finds, worked out as it is typed into rather
     /// than every frame. `None` while it is empty.
@@ -764,7 +764,7 @@ impl Workspace {
             settings_open: false,
             settings_tab: SettingsTab::default(),
             shortcut_cursor: None,
-            shortcut_save_failed: false,
+            shortcut_error: None,
             settings_list: gpui::ListState::new(
                 0,
                 gpui::ListAlignment::Top,

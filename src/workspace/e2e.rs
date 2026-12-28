@@ -10324,7 +10324,19 @@ fn shortcut_saves_keep_another_windows_edits_and_resets(cx: &mut TestAppContext)
         // A stale window must not steal the other window's new chord.
         workspace.update(cx, |w, cx| w.apply_rebind("run_query", theirs.clone(), cx));
         assert!(!read().contains_key("run_query"));
+        workspace.read_with(cx, |w, _| {
+            assert_eq!(
+                w.shortcut_error.as_deref(),
+                Some("Already used by Open Settings.")
+            );
+            let notice = w.profile().unwrap().session.notice.as_deref().unwrap();
+            assert!(
+                notice.contains("already bound to Open Settings"),
+                "{notice}"
+            );
+        });
         workspace.update(cx, |w, cx| w.apply_rebind("run_query", ours.clone(), cx));
+        assert!(workspace.read_with(cx, |w, _| w.shortcut_error.is_none()));
         assert_eq!(read().get("open_settings"), Some(&theirs));
         assert_eq!(read().get("run_query"), Some(&ours));
         press(cx, "secondary-alt-9");
@@ -10377,6 +10389,10 @@ fn settings_keeps_the_live_shortcut_when_a_save_fails(cx: &mut TestAppContext) {
             std::fs::create_dir(&path).unwrap();
             workspace.update(cx, change);
             workspace.read_with(cx, |w, _| {
+                assert_eq!(
+                    w.shortcut_error.as_deref(),
+                    Some("Shortcut not saved. Try again.")
+                );
                 assert_eq!(w.settings.custom_keybindings.contains_key(id), reset);
                 assert!(
                     w.profile()

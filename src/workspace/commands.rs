@@ -814,8 +814,8 @@ impl Workspace {
         self.opacity_input
             .update(cx, |input, cx| input.set_value(percent, window, cx));
         self.shortcut_cursor = None;
+        self.shortcut_error = None;
         self.settings_open = false;
-        self.shortcut_save_failed = false;
         self.settings_search_needs_focus = false;
         self.rebinding = None;
         if matches!(self.custom_limit, Some((LimitTarget::Default, _))) {
@@ -834,6 +834,7 @@ impl Workspace {
         self.rebinding = None;
         self.clear_settings_search(window, cx);
         self.shortcut_cursor = None;
+        self.shortcut_error = None;
         self.settings_list.reset(0);
         cx.notify();
     }
@@ -851,6 +852,7 @@ impl Workspace {
                 .update(cx, |input, cx| input.set_value("", window, cx));
             self.settings_matches = None;
             self.shortcut_cursor = None;
+            self.shortcut_error = None;
             self.settings_list.reset(0);
             cx.notify();
         }
@@ -863,6 +865,7 @@ impl Workspace {
         self.refilter_settings(cx);
         self.rebinding = None;
         self.shortcut_cursor = None;
+        self.shortcut_error = None;
         self.settings_list.reset(0);
         cx.notify();
     }
@@ -889,6 +892,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.shortcut_cursor = None;
+        self.shortcut_error = None;
         self.rebinding = Some(Rebinding {
             id,
             prefix: String::new(),
@@ -947,10 +951,11 @@ impl Workspace {
         context: Option<&str>,
         cx: &mut Context<Self>,
     ) -> bool {
+        const SAVE_FAILED: &str = "Shortcut not saved. Try again.";
         // A protected profile store skips writes. Never advertise a shortcut
         // that will silently revert on the next launch.
         if self.store_unreadable {
-            self.shortcut_save_failed = true;
+            self.shortcut_error = Some("Cannot save shortcuts in this session.".into());
             self.note(
                 "Could not save the shortcut because profiles.toml could not be read.".into(),
                 cx,
@@ -960,10 +965,12 @@ impl Workspace {
         // Another process may have edited or reset an unrelated shortcut
         // since launch. Check conflicts and edit one action under the same
         // lock as the write, then activate exactly the map that was saved.
+        let mut conflict = None;
         let result = self.remember_profiles_after(
             |_, bindings| {
                 if let Some(chord) = chord {
                     if let Some(owner) = keybindings::conflict(chord, context, id, bindings) {
+                        conflict = Some(owner);
                         return Err(format!("\"{chord}\" is already bound to {owner}."));
                     }
                     bindings.insert(id.to_owned(), chord.to_owned());
@@ -974,15 +981,20 @@ impl Workspace {
             },
             cx,
         );
-        self.shortcut_save_failed = result.is_err();
         self.settings.custom_keybindings = match result {
             Ok(bindings) => bindings,
             Err(message) => {
+                // The workspace notice can sit behind Settings.
+                self.shortcut_error = Some(match conflict {
+                    Some(owner) => format!("Already used by {owner}."),
+                    None => SAVE_FAILED.into(),
+                });
                 self.note(message, cx);
                 return false;
             }
         };
         self.shortcut_cursor = None;
+        self.shortcut_error = None;
         keybindings::rebind(&self.settings.custom_keybindings, cx);
         // AppKit reads key equivalents when the menu is installed.
         cx.set_menus(crate::app_menus(self.menu_imports_rows));

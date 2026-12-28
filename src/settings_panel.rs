@@ -918,19 +918,21 @@ fn render_header(
         .child(
             div()
                 .text_size(px(layout::chrome(layout::TEXT_SM)))
-                .text_color(if workspace.shortcut_save_failed {
+                .text_color(if workspace.shortcut_error.is_some() {
                     t.danger
                 } else {
                     t.text_muted
                 })
-                .child(match matches {
-                    _ if workspace.shortcut_save_failed => {
-                        "Shortcut not saved. Try again.".to_string()
-                    }
-                    None => "Saves automatically".to_string(),
-                    Some(1) => "1 match".to_string(),
-                    Some(count) => format!("{count} matches"),
-                }),
+                .child(
+                    workspace
+                        .shortcut_error
+                        .clone()
+                        .unwrap_or_else(|| match matches {
+                            None => "Saves automatically".to_string(),
+                            Some(1) => "1 match".to_string(),
+                            Some(count) => format!("{count} matches"),
+                        }),
+                ),
         )
         .child(
             icon_button(
