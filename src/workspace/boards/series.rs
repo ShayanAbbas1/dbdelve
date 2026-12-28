@@ -158,12 +158,18 @@ pub(super) fn grouped(data: &db::QueryResult, card: &Card, rows: &[usize]) -> Vi
             }
         }
         points.marks.sort_by_key(|p| (p.group, p.x as usize));
-        let used = points
-            .marks
-            .iter()
-            .map(|p| p.x as usize + 1)
-            .max()
-            .unwrap_or(0);
+        // Lines preserve the entire ordered axis, even when either end
+        // has no usable measures. Bars retain only the drawn bands.
+        let used = if card.kind == Kind::Line {
+            bands.len()
+        } else {
+            points
+                .marks
+                .iter()
+                .map(|p| p.x as usize + 1)
+                .max()
+                .unwrap_or(0)
+        };
         points.bands = bands.into_iter().take(used).map(|b| b.label).collect();
         if card.kind == Kind::Line {
             points.use_time_axis();

@@ -951,7 +951,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_grouped_line_keeps_its_empty_first_band_in_exports() {
+    fn a_grouped_line_keeps_both_empty_end_bands_in_exports() {
         let card: Card = serde_json::from_str(
             r#"{"kind":"line","title":"Revenue","x":0,"group":1,"y":2,"aggregate":"sum"}"#,
         )
@@ -962,13 +962,14 @@ mod tests {
                 &[Some("Jan"), Some("Direct"), None],
                 &[Some("Feb"), Some("Direct"), Some("10")],
                 &[Some("Mar"), Some("Direct"), Some("20")],
+                &[Some("Apr"), Some("Direct"), None],
             ],
         );
-        let Content::Series(series) = project(&data, &card, &[0, 1, 2]).content else {
+        let Content::Series(series) = project(&data, &card, &[0, 1, 2, 3]).content else {
             panic!()
         };
         let points = &series.points;
-        assert_eq!(points.x_domain().position(points.marks[0].x), 0.5);
+        assert_eq!(points.x_domain().position(points.marks[0].x), 1. / 3.);
         let mut out = String::new();
         Panel {
             out: &mut out,
@@ -977,7 +978,7 @@ mod tests {
             color: INK,
         }
         .chart(&card, points);
-        for label in ["Jan", "Feb", "Mar"] {
+        for label in ["Jan", "Feb", "Mar", "Apr"] {
             assert!(out.contains(&format!(">{label}</text>")));
         }
     }
