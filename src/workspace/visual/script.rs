@@ -65,13 +65,21 @@ local function scale(v, lo, hi, first, last)
     if lo == hi then return (first + last) / 2 end
     return first + (last - first) * ((v - lo) / (hi - lo))
 end
+-- Match the cards' Neumaier sum, including when a term is removed.
+local function accumulate(total, correction, n)
+    local sum = total + n
+    local a = total < 0 and -total or total
+    local b = n < 0 and -n or n
+    local lost = a >= b and ((total - sum) + n) or ((n - sum) + total)
+    return sum, correction + lost
+end
 local function group_by(input, key, value, op)
     op = op or (value and "sum" or "count")
     if op ~= "sum" and op ~= "count" and op ~= "avg" and op ~= "min" and op ~= "max" then
         return {}
     end
     -- A nil key can't index a table. Keep SQL NULL distinct from "NULL".
-    local groups, counts, out, null = {}, {}, {}, {}
+    local groups, counts, out, null, errors = {}, {}, {}, {}, {}
     for i = 1, #input do
         local row = input[i]
         local label = row[key]
@@ -83,7 +91,7 @@ local function group_by(input, key, value, op)
                 at = #out + 1
                 groups[group] = at
                 out[at] = {label, n}
-                counts[at] = 1
+                counts[at], errors[at] = 1, 0
             else
                 local total = out[at][2]
                 if op == "min" then
@@ -91,24 +99,19 @@ local function group_by(input, key, value, op)
                 elseif op == "max" then
                     if n > total then out[at][2] = n end
                 else
-                    out[at][2] = total + n
+                    out[at][2], errors[at] = accumulate(total, errors[at], n)
                 end
                 counts[at] += 1
             end
         end
     end
-    if op == "avg" then
-        for i = 1, #out do out[i][2] /= counts[i] end
+    if op == "avg" or op == "sum" then
+        for i = 1, #out do
+            local sum = out[i][2] + errors[i]
+            out[i][2] = op == "avg" and sum / counts[i] or sum
+        end
     end
     return series({"key", "value"}, out)
-end
--- TwoSum tracks what rounding lost in each addition and subtraction.
--- A small observation must survive a larger one leaving the window.
-local function accumulate(total, correction, n)
-    local sum = total + n
-    local part = sum - total
-    local lost = (total - (sum - part)) + (n - part)
-    return sum, correction + lost
 end
 local function transform(input, op, window)
     local values, out, total, count, previous = input.rows, {}, 0, 0, nil
@@ -137,8 +140,8 @@ local function transform(input, op, window)
             end
             if count > 0 then result = (total + correction) / count end
         else
-            if n then total += n count += 1 end
-            if count > 0 then result = total end
+            if n then total, correction = accumulate(total, correction, n) count += 1 end
+            if count > 0 then result = total + correction end
         end
         out[i] = {values[i][1], result}
     end
@@ -176,15 +179,18 @@ local function top_n(input, n)
         width *= 2
     end
     if n < size then
-        local rest = 0
-        for i = n + 1, size do rest += sorted[i][2] sorted[i] = nil end
+        local rest, correction = 0, 0
+        for i = n + 1, size do
+            rest, correction = accumulate(rest, correction, sorted[i][2])
+            sorted[i] = nil
+        end
         -- A real category with this name would absorb the tail on aggregation.
         local label, suffix = "Other", 2
         while labels[label] do
             label = "Other (" .. suffix .. ")"
             suffix += 1
         end
-        sorted[n + 1] = {label, rest}
+        sorted[n + 1] = {label, rest + correction}
     end
     return series({input.columns[1], input.columns[2]}, sorted)
 end
@@ -789,6 +795,31 @@ mod tests {
             "local x=rows(0)[1].region return {title='Rows',cards={data_table{title='Test'}}}";
         assert!(run(source, std::slice::from_ref(&input)).is_err());
         assert!(run(&source.replace(".region", "[1]"), &[input]).is_ok());
+    }
+
+    #[test]
+    fn totals_recover_small_contributions_in_groups_running_totals_and_other() {
+        let output = run(
+            r#"
+            local rows = {{"A",1e16},{"A",1},{"A",-1e16}}
+            local s = series({"k","v"},rows)
+            local tail = series({"k","v"},{{"big",2e16},{"x",1e16},{"y",1},{"z",-1e16}})
+            local tenths = {}
+            for i = 1,10 do tenths[i] = {"A",0.1} end
+            return dashboard {title="Sums", cards={
+                data_table {title="Sum", data=group_by(rows,1,2)},
+                data_table {title="Running", data=running_total(s)},
+                data_table {title="Other", data=top_n(tail,1)},
+                data_table {title="Tenths", data=group_by(tenths,1,2)}
+            }}
+        "#,
+            &[sales()],
+        )
+        .unwrap();
+        assert!(output.errors.is_empty());
+        for table in &output.computed {
+            assert_eq!(table.rows.last().unwrap().get(1), Some("1"));
+        }
     }
 
     #[test]

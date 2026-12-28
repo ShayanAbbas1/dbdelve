@@ -241,6 +241,9 @@ separate combined allowance of 2,000 computed rows, 512 columns and
 4 MiB serialized. A calculated category can filter original data when
 its unique column name and exact value match a source cell.
 
+Grouped sums and averages, running totals, moving averages and the Other row
+use the same compensated addition as dashboard totals.
+
 | Function | Result |
 | --- | --- |
 | `group_by(rows(0), "sensor", "temperature_c", "avg")` | Two columns named `key` and `value`, in first-seen order. Accepts `sum`, `avg`, `count`, `min` or `max`. SQL NULL keys form their own group. Omit the measure to count all rows in each group. |
