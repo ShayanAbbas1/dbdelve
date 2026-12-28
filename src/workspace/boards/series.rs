@@ -111,6 +111,9 @@ pub(super) fn lines(data: &db::QueryResult, card: &Card, rows: &[usize]) -> View
         .max()
         .unwrap_or(0);
     points.bands = bands.into_iter().take(used).map(|b| b.label).collect();
+    if card.kind == Kind::Line {
+        points.use_time_axis();
+    }
     let mut caption = caption(data, card, skipped);
     caption.push_str(&format!(
         " by {} · {}",
@@ -185,6 +188,31 @@ impl Lines {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn date_lines_measure_elapsed_days_and_leave_missing_dates_open() {
+        let data = db::result(
+            &["day", "region", "sales"],
+            &[
+                &[Some("2025-06-01"), Some("East"), Some("12")],
+                &[Some("2025-01-01"), Some("East"), Some("10")],
+                &[Some("2025-01-02"), Some("East"), Some("11")],
+            ],
+        );
+        let card: Card = serde_json::from_str(
+            r#"{"title":"Revenue","kind":"line","x":0,"group":1,"y":2,"aggregate":"sum"}"#,
+        )
+        .unwrap();
+        let Content::Lines(lines) = project(&data, &card, &[0, 1, 2]).content else {
+            panic!()
+        };
+        let marks = &lines.points.marks;
+        assert_eq!(marks[1].x - marks[0].x, 1.);
+        assert_eq!(marks[2].x - marks[1].x, 150.);
+        assert_eq!(marks[0].y, 10.);
+        assert!(lines.points.connects(&marks[0], &marks[1]));
+        assert!(!lines.points.connects(&marks[1], &marks[2]));
+    }
 
     #[test]
     fn grouped_lines_align_categories_preserve_gaps_and_keep_series_colors() {

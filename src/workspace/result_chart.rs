@@ -479,6 +479,30 @@ impl Snapshot {
     }
 
     pub(super) fn plot_in(&self, id: usize, t: Theme) -> AnyElement {
+        if self.kind == Kind::Line
+            && self
+                .points
+                .first()
+                .is_some_and(|(label, _)| matches!(label.len(), 7 | 10))
+        {
+            let mut series = points::Data {
+                bands: self.points.iter().map(|(label, _)| label.clone()).collect(),
+                marks: self
+                    .points
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (_, y))| points::Mark {
+                        x: i as f64,
+                        y: *y,
+                        group: 0,
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            if series.use_time_axis() {
+                return Rc::new(series).series_plot(id, t, None);
+            }
+        }
         let color = gpui::Hsla::from(t.accent);
         // The chart reads the x scale in layout, paint and hover. Avoid
         // allocating a fresh String for each label on every pass.

@@ -38,6 +38,33 @@ pub(in crate::workspace) struct Data {
     // positions so missing observations leave a gap instead of shifting a line.
     pub bands: Vec<String>,
     pub groups: Vec<String>,
+    pub cadence: Option<Cadence>,
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::workspace) enum Cadence {
+    Day,
+    Month,
+}
+
+// Accept canonical calendar dates only. Never guess whether the first
+// number is a month or day or reinterpret arbitrary numeric identifiers.
+fn date(label: &str) -> Option<time::Date> {
+    let bytes = label.as_bytes();
+    if !matches!(bytes.len(), 7 | 10)
+        || bytes[4] != b'-'
+        || (bytes.len() == 10 && bytes[7] != b'-')
+        || !bytes
+            .iter()
+            .enumerate()
+            .all(|(i, c)| matches!(i, 4 | 7) || c.is_ascii_digit())
+    {
+        return None;
+    }
+    let year = label[..4].parse().ok()?;
+    let month = label[5..7].parse::<u8>().ok()?.try_into().ok()?;
+    let day = label.get(8..).unwrap_or("01").parse().ok()?;
+    time::Date::from_calendar_date(year, month, day).ok()
 }
 
 // Imported themes may reuse several syntax colors. Pick the most distinct
@@ -74,6 +101,39 @@ pub(in crate::workspace) fn palette(t: Theme) -> [Srgb; SERIES] {
 }
 
 impl Data {
+    // Keep only observed dates. Even a gap of several centuries costs
+    // one comparison and allocates no intermediate buckets.
+    pub(in crate::workspace) fn use_time_axis(&mut self) -> bool {
+        if self.bands.is_empty() {
+            return false;
+        }
+        let Some(dates) = self
+            .bands
+            .iter()
+            .map(|label| date(label))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return false;
+        };
+        self.cadence = Some(if dates.iter().all(|d| d.day() == 1) {
+            Cadence::Month
+        } else {
+            Cadence::Day
+        });
+        for mark in &mut self.marks {
+            mark.x = dates[mark.x as usize].to_julian_day() as f64;
+        }
+        self.marks
+            .sort_by(|a, b| a.group.cmp(&b.group).then_with(|| a.x.total_cmp(&b.x)));
+        true
+    }
+
+    pub(in crate::workspace) fn connects(&self, a: &Mark, b: &Mark) -> bool {
+        a.group == b.group
+            && (b.x - a.x <= 1.
+                || (matches!(self.cadence, Some(Cadence::Month)) && b.x - a.x <= 31.))
+    }
+
     pub(in crate::workspace) fn scatter(pairs: impl Iterator<Item = (f64, f64)>) -> Self {
         Self {
             marks: pairs.map(|(x, y)| Mark { x, y, group: 0 }).collect(),
@@ -98,7 +158,7 @@ impl Data {
                 .child("No numeric points to plot.")
                 .into_any_element();
         }
-        let x = if self.bands.is_empty() {
+        let x = if self.cadence.is_some() || self.bands.is_empty() {
             Domain::of(self.marks.iter().map(|p| p.x))
         } else {
             Domain(0., (self.bands.len() - 1) as f64)
@@ -243,7 +303,12 @@ impl Points {
     }
 
     fn label(&self, x: f64) -> SharedString {
-        if self.data.bands.is_empty() {
+        if self.data.cadence.is_some() {
+            time::Date::from_julian_day(x as i32)
+                .expect("tick in date domain")
+                .to_string()
+                .into()
+        } else if self.data.bands.is_empty() {
             tooltip_number(x)
         } else {
             self.data.bands[x as usize].clone().into()
@@ -372,11 +437,7 @@ impl Plot for Points {
                 );
             }
         } else {
-            for run in self
-                .data
-                .marks
-                .chunk_by(|a, b| a.group == b.group && b.x - a.x <= 1.)
-            {
+            for run in self.data.marks.chunk_by(|a, b| self.data.connects(a, b)) {
                 let color = gpui::Hsla::from(self.inks[run[0].group]);
                 let line = Line::new()
                     .data(run.iter().map(|m| self.local(m)))
@@ -500,6 +561,7 @@ mod tests {
     #[test]
     fn bar_lanes_are_compact_and_signed_stacks_have_separate_baselines() {
         let data = Data {
+            cadence: None,
             bands: vec!["A".into(), "B".into()],
             groups: vec!["".into(), "North".into(), "South".into(), "East".into()],
             marks: vec![
@@ -559,6 +621,7 @@ mod tests {
     fn zero_and_extreme_bar_stacks_keep_finite_coordinates() {
         for value in [0., f32::MAX as f64 / 4., -(f32::MAX as f64 / 4.)] {
             let data = Data {
+                cadence: None,
                 bands: vec!["Q1".into()],
                 groups: (0..SERIES).map(|i| i.to_string()).collect(),
                 marks: (0..SERIES)

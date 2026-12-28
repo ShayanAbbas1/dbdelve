@@ -77,8 +77,11 @@ a region and a range of months to recalculate the whole board.
   distinct values.
 - `bar`, `line` and `area` require `x`. Supply a numeric `y` for each row,
   or group by `x` with `aggregate` set to `sum`, `avg`, `min` or `max`. The
-  default `none` keeps the original row order. Order your query for time
-  series. Check the caption for skipped values or omitted points.
+  default `none` keeps the original row order for categories. Lines with
+  ISO dates (`YYYY-MM-DD` or `YYYY-MM`) sort chronologically and use elapsed
+  days for spacing. A missing day breaks the line. If all dates are month
+  starts, a missing month breaks it instead. Use month starts for monthly
+  series. Other labels follow query order.
 - A `kpi` needs an aggregate and has no `x`. On charts and KPIs,
   `"aggregate": "count"` counts rows, including nulls. Omit `y` for counts.
 - Use `"aggregate": "ratio"` on a KPI, ranking or heatmap to divide the
