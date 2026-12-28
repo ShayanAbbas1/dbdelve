@@ -440,6 +440,19 @@ pub enum BinaryLiteral {
     ZeroX,
 }
 
+/// What a letter right before a string literal's quote does to its end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StringPrefix {
+    /// Nothing: no letter moves it.
+    None,
+    /// `E'…'` reads the backslash escapes a plain literal does not.
+    Escape,
+    /// `r'…'` reads none of those a plain literal does.
+    Raw,
+    /// `q'[…]'` ends at its own delimiter, whatever quotes stand before it.
+    Delimited,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct SqlSpec {
     pub identifier_quote: IdentifierQuote,
@@ -584,6 +597,12 @@ pub struct SqlSpec {
     /// and MariaDB's default `sql_mode`. Not read off `identifier_quote`:
     /// ClickHouse quotes with backticks and still reads `"x"` as a name.
     pub double_quoted_strings: bool,
+    /// Whether `#` opens a comment that runs to the end of its line.
+    pub hash_comments: bool,
+    /// Whether a block comment opened inside another has an end of its own.
+    pub nested_comments: bool,
+    /// The letter before a literal that changes where it ends.
+    pub string_prefix: StringPrefix,
     /// What completion offers beside the catalog: the functions and value
     /// expressions the dialect has built in.
     pub builtins: &'static [Builtin],
@@ -644,6 +663,9 @@ impl SqlSpec {
         null_terms: false,
         drafts: false,
         double_quoted_strings: false,
+        hash_comments: false,
+        nested_comments: false,
+        string_prefix: StringPrefix::None,
         builtins: &[],
     };
 
@@ -1165,6 +1187,8 @@ pub(crate) const POSTGRES: EngineSpec = EngineSpec {
         ..Hints::DEFAULT
     },
     sql: SqlSpec {
+        nested_comments: true,
+        string_prefix: StringPrefix::Escape,
         null_terms: true,
         drafts: true,
         params: Params::Dollar,
@@ -1461,6 +1485,7 @@ pub(crate) const MYSQL: EngineSpec = EngineSpec {
         null_terms: true,
         drafts: true,
         double_quoted_strings: true,
+        hash_comments: true,
         identifier_quote: IdentifierQuote::Backtick,
         // Unless `NO_BACKSLASH_ESCAPES` is set, which is not dbdelve's to know
         // or to set.
@@ -1574,6 +1599,7 @@ pub(crate) const MARIADB: EngineSpec = EngineSpec {
         null_terms: true,
         drafts: true,
         double_quoted_strings: true,
+        hash_comments: true,
         identifier_quote: IdentifierQuote::Backtick,
         backslash_escapes: true,
         // Refused even into a `timestamp`, which MariaDB reads in the
@@ -1827,6 +1853,8 @@ pub(crate) const DUCKDB: EngineSpec = EngineSpec {
         ..Hints::DEFAULT
     },
     sql: SqlSpec {
+        nested_comments: true,
+        string_prefix: StringPrefix::Escape,
         null_terms: true,
         drafts: true,
         break_text: BreakText::PipedChr,
@@ -2104,6 +2132,8 @@ pub(crate) const DATABRICKS: EngineSpec = EngineSpec {
         ..Hints::DEFAULT
     },
     sql: SqlSpec {
+        string_prefix: StringPrefix::Raw,
+        nested_comments: true,
         identifier_quote: IdentifierQuote::Backtick,
         backslash_escapes: true,
         unicode_apostrophe: true,
@@ -2168,6 +2198,7 @@ pub(crate) const SQL_SERVER: EngineSpec = EngineSpec {
         ..Hints::DEFAULT
     },
     sql: SqlSpec {
+        nested_comments: true,
         null_terms: true,
         drafts: true,
         break_text: BreakText::AddedNchar,
@@ -2414,10 +2445,12 @@ pub(crate) const CLICKHOUSE: EngineSpec = EngineSpec {
         ..Hints::DEFAULT
     },
     sql: SqlSpec {
+        nested_comments: true,
         identifier_quote: IdentifierQuote::Backtick,
         backslash_escapes: true,
         // Quoted identifiers read backslash escapes as strings do.
         identifier_backslash_escapes: true,
+        hash_comments: true,
         literal_offsets: false,
         paging: Paging::LimitOffsetByKey,
         generated_defaults: &[
@@ -2636,6 +2669,7 @@ pub(crate) const ORACLE: EngineSpec = EngineSpec {
         ..Hints::DEFAULT
     },
     sql: SqlSpec {
+        string_prefix: StringPrefix::Delimited,
         // Oracle reads a bare name as upper case, so `emp` is `EMP` and a
         // quoted `"emp"` is another table.
         identifier_folds_upper: true,

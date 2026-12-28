@@ -615,7 +615,12 @@ impl Workspace {
     fn filter_completions(&self, id: u64) -> Option<Rc<dyn CompletionProvider>> {
         let session = &self.profile()?.session;
         let tab = session.objects.iter().find(|tab| tab.id == id)?;
-        session.filter_completions(self.engine(), &tab.schema, &tab.name)
+        session.filter_completions(
+            self.engine(),
+            tab.database.as_deref(),
+            &tab.schema,
+            &tab.name,
+        )
     }
 
     /// What `ValueCompletions` reads for the bar of object tab `id` whose
