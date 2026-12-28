@@ -13,7 +13,7 @@
 //!
 //! [`Connection::databases`]: super::Connection::databases
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::{Catalog, Databases, Engine, Levels, Relation, RelationKind, Schema, Sizes};
 
@@ -273,6 +273,17 @@ impl Shown {
         self.is_own_database(name) || entries.iter().any(|entry| matches(entry, name))
     }
 
+    pub(crate) fn count_databases(&self, names: &[String]) -> usize {
+        let Some(entries) = &self.databases else {
+            return names.len();
+        };
+        let admits = list_matcher(entries);
+        names
+            .iter()
+            .filter(|name| self.is_own_database(name) || admits(name))
+            .count()
+    }
+
     fn is_own_database(&self, name: &str) -> bool {
         self.own_database
             .as_deref()
@@ -372,7 +383,7 @@ impl Shown {
         let Some(entries) = self.table_entries(&schema.name) else {
             return;
         };
-        let admits = |name: &str| entries.iter().any(|entry| matches(entry, name));
+        let admits = list_matcher(entries);
         // A parent the catalog did not list leaves its partition standing
         // alone, as the tree draws it.
         let by_name: HashMap<&str, usize> = schema
@@ -514,6 +525,25 @@ impl Shown {
         databases.names.retain(|name| self.shows_database(name));
         databases.left_out = listed - databases.names.len();
         databases
+    }
+}
+
+fn list_matcher(entries: &[String]) -> impl Fn(&str) -> bool + '_ {
+    // Each tick in the picker adds a literal name. Fold these once per
+    // list instead of folding both sides of every comparison. Use the
+    // matcher's per-character lowercase even for a word-final sigma.
+    let mut exact = HashSet::new();
+    let mut globs = Vec::new();
+    for entry in entries {
+        if entry.contains(['*', '?']) {
+            globs.push(entry);
+        } else if !entry.is_empty() {
+            exact.insert(lowered(entry).collect::<String>());
+        }
+    }
+    move |name: &str| {
+        (!exact.is_empty() && exact.contains(&lowered(name).collect::<String>()))
+            || globs.iter().any(|entry| matches(entry, name))
     }
 }
 
@@ -1096,6 +1126,29 @@ mod tests {
         assert!(shown.shows_schema("anything") && shown.shows_database("anything"));
         let narrowed = shown.narrow_catalog(catalog_of("main", vec![table("t"), table("u")]));
         assert_eq!(relation_names(&narrowed, "main"), ["t"]);
+    }
+
+    #[test]
+    fn bulk_table_filtering_agrees_with_individual_name_checks() {
+        let include = Include::default().with_tables(vec![table_list(
+            None,
+            "main",
+            &["ΟΣ", "İ", "Sales_%", "log_?", "audit*"],
+        )]);
+        let shown = include.resolve(Levels::Flat, None, None);
+        let names = [
+            "οσ", "ος", "i\u{307}", "I", "sales_%", "sales_x", "log_a", "log_ab", "AUDIT",
+        ];
+        let expected: Vec<_> = names
+            .iter()
+            .copied()
+            .filter(|name| shown.shows_relation("main", name))
+            .collect();
+        let read = catalog_of("main", names.into_iter().map(table).collect());
+        assert_eq!(
+            relation_names(&shown.narrow_catalog(read), "main"),
+            expected
+        );
     }
 
     #[test]

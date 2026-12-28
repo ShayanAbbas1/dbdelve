@@ -1,23 +1,21 @@
-//! The settings panel: a card docked at the window's right edge, beside the
-//! workspace rather than over it, so the change a setting makes can be watched
-//! as it is made.
+//! Settings opens over the workspace without resizing the editor or grid.
 //!
 //! Every row is listed once, as data, in [`setting_rows`]: the categories the
 //! tabs show and the search box narrows are both read off that one list. A
 //! control calls the same `Workspace` method a keystroke or the palette does,
 //! which applies the change and writes it to disk at once; there is no Save.
 
-use std::{collections::HashMap, ops::Range};
+use std::{collections::HashMap, ops::Range, sync::LazyLock};
 
 use gpui::{
-    AnyElement, ClickEvent, Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px, relative,
+    AnyElement, ClickEvent, Context, FontWeight, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder,
+    px, relative,
 };
 use gpui_component::{
     Disableable, Sizable,
     input::Input,
     menu::{DropdownMenu, PopupMenuItem},
-    tooltip::Tooltip,
 };
 
 use crate::{
@@ -91,39 +89,16 @@ impl SettingsTab {
         }
     }
 
-    fn title(self) -> &'static str {
+    fn notice(self) -> Option<&'static str> {
         match self {
-            Self::General => "Results, sorting and updates",
-            Self::Appearance => "Theme, glass and titlebar",
-            Self::Fonts => "Faces and sizes",
-            Self::Keyboard => "Shortcuts",
-            Self::Drivers => "Database drivers",
-            Self::AiFeatures => "AI Features",
-        }
-    }
-
-    fn description(self) -> &'static str {
-        match self {
-            Self::General => {
-                "How much a query brings back, how a header click sorts, \
-                 whether DBDelve looks for a new release, and how much it logs."
-            }
-            Self::Appearance => {
-                "What DBDelve looks like, and how much of the desktop shows \
-                 through it."
-            }
-            Self::Fonts => "The chrome, the editor and the grid each have their own face and size.",
-            Self::Keyboard => {
-                "Every action you can bind. A change takes effect the next \
-                 time DBDelve starts."
-            }
-            Self::Drivers => {
-                "Installed drivers update with DBDelve. Removing a driver keeps your connections and passwords."
-            }
-            Self::AiFeatures => {
-                "Let an agent such as Claude Code read your databases over MCP. Off by \
-                 default; every connection stays hidden until you share it."
-            }
+            Self::Keyboard => Some("Restart DBDelve to apply shortcut changes."),
+            Self::AiFeatures => Some(
+                "AI access is off by default. Agents can only see connections you share over MCP.",
+            ),
+            Self::Drivers => Some(
+                "Installed drivers update with DBDelve. Removing a driver keeps your connections and passwords.",
+            ),
+            _ => None,
         }
     }
 
@@ -174,7 +149,7 @@ enum SettingId {
 
 /// A row the search found, and the characters of its title it matched.
 pub(crate) struct SettingMatch {
-    id: SettingId,
+    row: &'static SettingRow,
     title: Vec<Range<usize>>,
 }
 
@@ -193,7 +168,12 @@ const FONT_KEYWORDS: &[&str] = &["font", "family", "face", "typeface", "size"];
 
 /// Every row the panel can show, in the order it shows them: by category,
 /// then by group, then as listed.
-fn setting_rows() -> Vec<SettingRow> {
+fn setting_rows() -> &'static [SettingRow] {
+    static ROWS: LazyLock<Vec<SettingRow>> = LazyLock::new(build_rows);
+    &ROWS
+}
+
+fn build_rows() -> Vec<SettingRow> {
     let row = |id, tab, group, title, description, keywords| SettingRow {
         id,
         tab,
@@ -208,8 +188,7 @@ fn setting_rows() -> Vec<SettingRow> {
             SettingsTab::General,
             "Results",
             "Row limit",
-            "The most rows a new tab keeps from one statement. Tabs already \
-             open keep theirs.",
+            "Maximum rows per statement in new tabs.",
             &["rows", "limit", "default", "page"],
         ),
         row(
@@ -217,10 +196,7 @@ fn setting_rows() -> Vec<SettingRow> {
             SettingsTab::General,
             "Results",
             "Default sorting",
-            "How a new tab sorts on a header click. Server runs the query \
-             again, sorted by the database; Client reorders the rows already \
-             loaded, so a table sorts only the page on screen. Tabs already \
-             open keep theirs; each can be switched from its status bar.",
+            "Server reruns the query. Client sorts only the loaded rows. Change this per tab in the status bar.",
             &["sort", "order", "server", "client"],
         ),
         row(
@@ -228,13 +204,7 @@ fn setting_rows() -> Vec<SettingRow> {
             SettingsTab::General,
             "Results",
             "Default edit mode",
-            "When a new table tab sends its edits. Classic holds cell edits \
-             until Save, which shows the UPDATE statements first; New row \
-             opens a form and Delete row shows the one DELETE. Draft holds \
-             every edit, added row and deleted row until Apply, which shows \
-             the statements first. Row sends a row's UPDATE when the row is \
-             left or saved, with no dialog. Tabs already open keep theirs; \
-             each can be switched from its status bar.",
+            "Classic previews cell updates on Save. Draft previews all changes on Apply. Row saves immediately when you leave or save a row, without confirmation.",
             &["edit", "row", "draft", "classic", "save"],
         ),
         row(
@@ -242,7 +212,7 @@ fn setting_rows() -> Vec<SettingRow> {
             SettingsTab::General,
             "Results",
             "Show column types",
-            "Column headers show each column's type beside its name.",
+            "Show data types in grid headers.",
             &["data type", "header", "grid", "label", "hide"],
         ),
         row(
@@ -648,22 +618,22 @@ pub(crate) fn filter_settings(
     let mut fuzzy = Fuzzy::new();
     let mut found = Vec::new();
     for row in setting_rows() {
-        let mut fields: Vec<String> = [row.title, row.group, row.tab.name()]
-            .into_iter()
-            .chain(row.keywords.iter().copied())
-            .map(str::to_string)
-            .collect();
+        let mut chords = Vec::new();
         if let SettingId::Keybinding(id) = row.id
             && let Some(spec) = keybinding(id)
         {
             for chord in keybindings::chords_for(spec, overrides) {
-                fields.push(keycap_text(chord));
-                fields.push(chord.replace("secondary", SECONDARY_KEY));
+                chords.push(keycap_text(chord));
+                chords.push(chord.replace("secondary", SECONDARY_KEY));
             }
         }
         // fzf's `!word` excludes: it holds only when no field has the word.
         let matches = words.iter().all(|(word, excludes)| {
-            let mut matched = fields.iter().map(|field| fuzzy.matches(word, field));
+            let mut matched = [row.title, row.group, row.tab.name()]
+                .into_iter()
+                .chain(row.keywords.iter().copied())
+                .chain(chords.iter().map(String::as_str))
+                .map(|field| fuzzy.matches(word, field));
             if *excludes {
                 matched.all(|kept| kept)
             } else {
@@ -679,7 +649,7 @@ pub(crate) fn filter_settings(
             .flat_map(|(word, _)| fuzzy.highlights(word, row.title))
             .collect();
         found.push(SettingMatch {
-            id: row.id,
+            row,
             title: merged(title),
         });
     }
@@ -702,7 +672,12 @@ fn merged(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
 }
 
 fn keybinding(id: &str) -> Option<&'static KeybindingSpec> {
-    keybindings::available_registry().find(|spec| spec.id == id)
+    static BINDINGS: LazyLock<HashMap<&str, &KeybindingSpec>> = LazyLock::new(|| {
+        keybindings::available_registry()
+            .map(|spec| (spec.id, spec))
+            .collect()
+    });
+    BINDINGS.get(id).copied()
 }
 
 /// Whether a row is on offer as things are set: the one theme while the
@@ -728,28 +703,28 @@ struct Shown<'a> {
 
 pub(crate) fn render_settings_panel(
     workspace: &Workspace,
+    window: &gpui::Window,
     cx: &mut Context<Workspace>,
-) -> AnyElement {
+) -> Option<AnyElement> {
+    if !workspace.settings_open {
+        return None;
+    }
     let t = popup_theme(cx);
+    // Keep enough room for the longest segmented controls beside their labels.
+    let wide = window.viewport_size().width >= px(800.);
     let searching = workspace.settings_matches.is_some();
-    let rows: Vec<SettingRow> = setting_rows()
-        .into_iter()
-        .filter(|row| applies(row.id, &workspace.settings))
-        .collect();
     let shown: Vec<Shown> = match &workspace.settings_matches {
-        Some(found) => rows
+        Some(found) => found
             .iter()
-            .filter_map(|row| {
-                let found = found.iter().find(|found| found.id == row.id)?;
-                Some(Shown {
-                    row,
-                    matched: &found.title,
-                })
+            .filter(|item| applies(item.row.id, &workspace.settings))
+            .map(|item| Shown {
+                row: item.row,
+                matched: &item.title,
             })
             .collect(),
-        None => rows
+        None => setting_rows()
             .iter()
-            .filter(|row| row.tab == workspace.settings_tab)
+            .filter(|row| row.tab == workspace.settings_tab && applies(row.id, &workspace.settings))
             .map(|row| Shown { row, matched: &[] })
             .collect(),
     };
@@ -769,19 +744,91 @@ pub(crate) fn render_settings_panel(
             .into_any_element()
     };
 
-    // Inset from the window's edges rather than flush with them, so it reads
-    // as a sheet set down beside the workspace rather than a column of it.
-    div()
+    let matches = searching.then_some(shown.len());
+    let navigation = div()
+        .flex()
+        .flex_col()
         .flex_shrink_0()
-        .w(px(layout::SETTINGS_PANEL_WIDTH + layout::SPACE_SM))
-        .max_w(relative(layout::SETTINGS_PANEL_MAX_SHARE))
-        .h_full()
-        .pt(px(layout::SPACE_SM))
-        .pr(px(layout::SPACE_SM))
-        .pb(px(layout::SPACE_SM))
+        .when(wide, |nav| {
+            nav.debug_selector(|| "settings-navigation".into())
+                .w(px(layout::SETTINGS_NAV_WIDTH))
+                .border_r_1()
+                .border_color(t.border)
+                .bg(t.element_hover)
+                .child(settings_title(t))
+        })
+        .when(!wide, |nav| {
+            nav.child(render_header(workspace, wide, matches, t, cx))
+        })
+        .child(
+            div()
+                .flex_shrink_0()
+                .px(px(layout::SPACE_MD))
+                .pb(px(layout::SPACE_MD))
+                .child(
+                    Input::new(&workspace.settings_search)
+                        .cleanable(true)
+                        .prefix(
+                            icon(icon::SEARCH)
+                                .size(px(layout::chrome(layout::ICON_SIZE)))
+                                .text_color(t.text_muted),
+                        ),
+                ),
+        )
+        .child(render_tabs(workspace, wide, searching, t, cx));
+
+    let inset = if wide {
+        layout::SPACE_LG * 1.5
+    } else {
+        layout::SPACE_LG
+    };
+    let content = div()
+        .flex_1()
+        .min_h_0()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .when(wide, |pane| {
+            pane.child(render_header(workspace, wide, matches, t, cx))
+        })
+        .child(
+            div()
+                .id("settings-body")
+                .debug_selector(|| "settings-body".into())
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .smooth_scroll(&smooth("settings-body", cx))
+                .px(px(inset))
+                // Keep padding inside the scrolled child so scroll_to lands at zero.
+                .child(
+                    div()
+                        .pt(px(layout::SPACE_MD))
+                        .pb(px(layout::SPACE_LG * 2.))
+                        .child(body),
+                ),
+        );
+
+    let panel = div()
+        .debug_selector(|| "settings-scrim".into())
+        .absolute()
+        .inset_0()
+        .occlude()
+        .bg(t.scrim())
+        .flex()
+        .items_center()
+        .justify_center()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|workspace, _, window, cx| {
+                workspace.close_settings(window, cx);
+            }),
+        )
         .child(
             div()
                 .id("settings-panel")
+                .debug_selector(|| "settings-panel".into())
+                .occlude()
                 .track_focus(&workspace.settings_focus)
                 .capture_key_up(cx.listener(|workspace, event: &gpui::KeyUpEvent, _, _| {
                     // XKB translates releases with the modifiers still down.
@@ -793,9 +840,11 @@ pub(crate) fn render_settings_panel(
                         capture.held_key = None;
                     }
                 }))
-                .size_full()
+                .w(px(layout::SETTINGS_PANEL_WIDTH))
+                .max_w(relative(0.94))
+                .h(relative(if wide { 0.84 } else { 0.92 }))
                 .flex()
-                .flex_col()
+                .when(!wide, |card| card.flex_col())
                 .overflow_hidden()
                 .text_size(px(layout::chrome(layout::TEXT_MD)))
                 .text_color(t.text)
@@ -803,58 +852,24 @@ pub(crate) fn render_settings_panel(
                 .border_color(t.border_strong)
                 .rounded(px(layout::RADIUS_CARD))
                 .map(|card| raised_card(card, t))
-                .child(render_header(workspace, t, cx))
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .px(px(layout::SPACE_LG))
-                        .pb(px(layout::SPACE_MD))
-                        .child(
-                            Input::new(&workspace.settings_search).prefix(
-                                icon(icon::SEARCH)
-                                    .size(px(layout::chrome(layout::ICON_SIZE)))
-                                    .text_color(t.text_muted),
-                            ),
-                        ),
-                )
-                .child(render_tabs(workspace, searching, t, cx))
-                .child(
-                    div()
-                        .id("settings-body")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .smooth_scroll(&smooth("settings-body", cx))
-                        .px(px(layout::SPACE_LG))
-                        // On the one child rather than here, so scrolling it
-                        // to the top (`scroll_to`) lands at offset zero.
-                        .child(
-                            div()
-                                .pt(px(layout::SPACE_LG))
-                                .pb(px(layout::SPACE_LG * 2.))
-                                .child(body),
-                        ),
-                ),
+                .child(navigation)
+                .child(content),
         )
-        .into_any_element()
+        .into_any_element();
+    Some(panel)
 }
 
-fn render_header(workspace: &Workspace, t: Theme, cx: &mut Context<Workspace>) -> impl IntoElement {
+fn settings_title(t: Theme) -> gpui::Div {
     let tile = layout::chrome(layout::PALETTE_TILE_SIZE);
-    let close = match chord_hint("show_editor", &workspace.settings.custom_keybindings) {
-        hint if hint.is_empty() => "Close".to_string(),
-        hint => format!("Close ({hint})"),
-    };
     div()
-        .flex_shrink_0()
         .flex()
+        .flex_shrink_0()
         .items_center()
-        .gap(px(layout::SPACE_MD))
-        .min_h(px(layout::chrome(layout::SETTINGS_HEADER_HEIGHT)))
+        .gap(px(layout::SPACE_SM))
         .px(px(layout::SPACE_LG))
+        .min_h(px(layout::chrome(layout::SETTINGS_HEADER_HEIGHT)))
         .child(
             div()
-                .flex_shrink_0()
                 .size(px(tile))
                 .flex()
                 .items_center()
@@ -867,12 +882,50 @@ fn render_header(workspace: &Workspace, t: Theme, cx: &mut Context<Workspace>) -
                         .text_color(t.on_accent),
                 ),
         )
+        .text_size(px(layout::chrome(layout::TEXT_LG)))
+        .font_weight(FontWeight::MEDIUM)
+        .child("Settings")
+}
+
+fn render_header(
+    workspace: &Workspace,
+    wide: bool,
+    matches: Option<usize>,
+    t: Theme,
+    cx: &mut Context<Workspace>,
+) -> impl IntoElement {
+    let close = match chord_hint("show_editor", &workspace.settings.custom_keybindings) {
+        hint if hint.is_empty() => "Close".to_string(),
+        hint => format!("Close ({hint})"),
+    };
+    div()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap(px(layout::SPACE_MD))
+        .min_h(px(layout::chrome(layout::SETTINGS_HEADER_HEIGHT)))
+        .pr(px(layout::SPACE_LG))
+        .when(!wide, |bar| bar.child(settings_title(t)))
+        .child(div().flex_1().when(wide, |title| {
+            title
+                .pl(px(layout::SPACE_LG * 1.5))
+                .text_size(px(layout::chrome(layout::TEXT_LG + 2.)))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(if matches.is_some() {
+                    "Search results"
+                } else {
+                    workspace.settings_tab.name()
+                })
+        }))
         .child(
             div()
-                .flex_1()
-                .text_size(px(layout::chrome(layout::TEXT_LG)))
-                .font_weight(FontWeight::MEDIUM)
-                .child("Settings"),
+                .text_size(px(layout::chrome(layout::TEXT_SM)))
+                .text_color(t.text_muted)
+                .child(match matches {
+                    None => "Saves automatically".to_string(),
+                    Some(1) => "1 match".to_string(),
+                    Some(count) => format!("{count} matches"),
+                }),
         )
         .child(
             icon_button(
@@ -882,6 +935,8 @@ fn render_header(workspace: &Workspace, t: Theme, cx: &mut Context<Workspace>) -
                 Control::Compact,
                 t,
             )
+            .accessibility_label("Close settings")
+            .tab_stop(!wide || matches.is_none())
             .tooltip(close)
             .on_click(cx.listener(|workspace, _: &ClickEvent, window, cx| {
                 workspace.close_settings(window, cx);
@@ -889,58 +944,67 @@ fn render_header(workspace: &Workspace, t: Theme, cx: &mut Context<Workspace>) -
         )
 }
 
-/// The categories as icons, the one in front underlined in the accent. None
-/// is while searching: the results come from all of them.
+/// Search spans categories, so no single tab is active during a search.
 fn render_tabs(
     workspace: &Workspace,
+    wide: bool,
     searching: bool,
     t: Theme,
     cx: &mut Context<Workspace>,
 ) -> impl IntoElement {
     let size = layout::chrome(layout::SETTINGS_TAB_SIZE);
-    let underline = layout::SETTINGS_TAB_UNDERLINE_WIDTH;
     let tabs = SettingsTab::ALL.into_iter().map(|tab| {
         let active = !searching && tab == workspace.settings_tab;
-        div()
-            .id(("settings-tab", tab as usize))
-            .relative()
-            .size(px(size))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(layout::RADIUS_CONTROL))
-            .cursor_pointer()
-            .when(!active, |tab| tab.hover(|style| style.bg(t.element_hover)))
-            .child(
-                icon(tab.icon())
-                    .size(px(layout::chrome(layout::ICON_SIZE)))
-                    .text_color(if active { t.accent } else { t.text_muted }),
-            )
-            .when(active, |tab| {
-                tab.child(
+        let id = ("settings-tab", tab as usize);
+        if wide {
+            crate::ui::control(id, Tone::Quiet, Control::Compact)
+                .p_0()
+                .w_full()
+                .child(
                     div()
-                        .absolute()
-                        .bottom_0()
-                        .left(px((size - underline) / 2.))
-                        .w(px(underline))
-                        .h(px(layout::SETTINGS_TAB_UNDERLINE_HEIGHT))
-                        .rounded_full()
-                        .bg(t.accent),
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .gap(px(layout::SPACE_SM))
+                        .px(px(layout::SPACE_MD))
+                        .rounded(px(layout::RADIUS_CONTROL))
+                        .text_size(px(layout::chrome(layout::TEXT_MD)))
+                        .text_color(if active { t.text } else { t.text_muted })
+                        .when(active, |row| {
+                            row.bg(t.element_active).font_weight(FontWeight::MEDIUM)
+                        })
+                        .child(
+                            icon(tab.icon())
+                                .size(px(layout::chrome(layout::ICON_SIZE)))
+                                .text_color(if active { t.accent } else { t.text_muted }),
+                        )
+                        .child(tab.name()),
                 )
-            })
-            .tooltip(move |window, cx| Tooltip::new(tab.name()).build(window, cx))
-            .on_click(cx.listener(move |workspace, _: &ClickEvent, window, cx| {
-                workspace.set_settings_tab(tab, window, cx);
-            }))
+        } else {
+            segmented_icon_choice(id, tab.icon(), tab.name(), active, true, t)
+        }
+        .flex_shrink_0()
+        .accessibility_label(tab.name())
+        .h(px(size))
+        // A search spans all categories. Tab goes straight to its first result.
+        .tab_stop(!searching)
+        .on_click(cx.listener(move |workspace, _: &ClickEvent, window, cx| {
+            workspace.set_settings_tab(tab, window, cx);
+        }))
     });
     div()
-        .flex_shrink_0()
+        .id("settings-categories")
         .flex()
-        .flex_wrap()
         .gap(px(layout::SPACE_XS))
-        .px(px(layout::SPACE_LG))
-        .border_b_1()
-        .border_color(t.border)
+        .px(px(layout::SPACE_MD))
+        .pb(px(layout::SPACE_SM))
+        .when(wide, |tabs| tabs.flex_col().min_h_0().overflow_y_scroll())
+        .when(!wide, |tabs| {
+            tabs.flex_shrink_0()
+                .flex_wrap()
+                .border_b_1()
+                .border_color(t.border)
+        })
         .children(tabs)
 }
 
@@ -956,7 +1020,7 @@ fn render_no_match(t: Theme) -> impl IntoElement {
             div()
                 .text_size(px(layout::chrome(layout::TEXT_SM)))
                 .text_color(t.text_muted)
-                .child("Try another word."),
+                .child("Try a category, setting name or keyboard shortcut."),
         )
 }
 
@@ -968,7 +1032,7 @@ fn render_section(
 ) -> AnyElement {
     let t = popup_theme(cx);
     let tab = rows[0].row.tab;
-    let mono = fonts(cx).family(FontSlot::Editor).clone();
+    let searching = workspace.settings_matches.is_some();
     let groups: Vec<AnyElement> = rows
         .chunk_by(|a, b| a.row.group == b.row.group)
         .map(|group| render_group(workspace, group, cx))
@@ -976,35 +1040,25 @@ fn render_section(
     div()
         .flex()
         .flex_col()
-        .child(
-            div()
-                .font_family(mono)
-                .text_size(px(layout::chrome(layout::TEXT_XS)))
-                .text_color(t.accent)
-                .child(tab.eyebrow()),
-        )
-        .child(
-            div()
-                .mt(px(layout::SPACE_XS))
-                .text_size(px(layout::chrome(layout::TEXT_LG)))
-                .font_weight(FontWeight::MEDIUM)
-                .child(tab.title()),
-        )
-        .child(
-            div()
-                .mt(px(layout::SPACE_XS))
-                .text_size(px(layout::chrome(layout::TEXT_SM)))
-                .text_color(t.text_muted)
-                .child(tab.description()),
-        )
-        .child(
-            div()
-                .mt(px(layout::SPACE_LG))
-                .flex()
-                .flex_col()
-                .gap(px(layout::SPACE_LG))
-                .children(groups),
-        )
+        .gap(px(layout::SPACE_MD))
+        .when(searching, |section| {
+            section.child(
+                div()
+                    .font_family(fonts(cx).family(FontSlot::Editor).clone())
+                    .text_size(px(layout::chrome(layout::TEXT_XS)))
+                    .text_color(t.accent)
+                    .child(tab.eyebrow()),
+            )
+        })
+        .when_some(tab.notice(), |section, notice| {
+            section.child(
+                div()
+                    .text_size(px(layout::chrome(layout::TEXT_SM)))
+                    .text_color(t.text_muted)
+                    .child(notice),
+            )
+        })
+        .children(groups)
         .into_any_element()
 }
 
@@ -1901,7 +1955,7 @@ mod tests {
     use super::*;
 
     fn ids(found: Vec<SettingMatch>) -> Vec<SettingId> {
-        found.into_iter().map(|found| found.id).collect()
+        found.into_iter().map(|found| found.row.id).collect()
     }
 
     fn found(query: &str) -> Vec<SettingId> {
@@ -2014,7 +2068,7 @@ mod tests {
             ]
         );
         let non_keyboard = setting_rows()
-            .into_iter()
+            .iter()
             .filter(|row| row.tab != SettingsTab::Keyboard)
             .map(|row| row.id)
             .collect::<Vec<_>>();
@@ -2026,7 +2080,7 @@ mod tests {
         let found = filter_settings("color bar", &HashMap::new());
         let titlebar = found
             .iter()
-            .find(|found| found.id == SettingId::ColorTitlebar)
+            .find(|found| found.row.id == SettingId::ColorTitlebar)
             .unwrap();
         assert_eq!(titlebar.title, [0..5, 15..18]);
         assert_eq!(merged(vec![4..6, 0..2, 1..3, 6..7]), [0..3, 4..7]);
@@ -2070,7 +2124,7 @@ mod tests {
         };
         let offered = |settings: &Settings| -> Vec<SettingId> {
             setting_rows()
-                .into_iter()
+                .iter()
                 .filter(|row| row.group == "Theme" && applies(row.id, settings))
                 .map(|row| row.id)
                 .collect()

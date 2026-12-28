@@ -2026,8 +2026,8 @@ impl Workspace {
 
     pub(crate) fn open_ai_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.agent_popover_open = false;
-        self.settings_tab = crate::settings_panel::SettingsTab::AiFeatures;
-        self.open_settings(&crate::actions::OpenSettings, window, cx);
+        self.set_settings_tab(crate::settings_panel::SettingsTab::AiFeatures, window, cx);
+        self.show_settings(window, cx);
     }
 
     /// The registration command or config snippet for the selected agent client.

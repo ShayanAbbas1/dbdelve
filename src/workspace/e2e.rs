@@ -1384,6 +1384,21 @@ fn a_query_typed_and_run_from_the_keyboard_lands_its_rows(cx: &mut TestAppContex
 }
 
 #[gpui::test]
+fn idle_results_open_history_and_return_to_the_editor(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        settle(cx);
+        click_selector(cx, "idle-history");
+        settle(cx);
+        assert!(palette_mode(&workspace, cx) == Some(PaletteMode::Search(Scope::History)));
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        assert!(editor_has_keyboard(&workspace, cx));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn hidden_results_come_back_from_the_keyboard_and_for_a_refused_run(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite(cx);
@@ -2942,6 +2957,36 @@ fn text_typed_in_an_open_cell_keeps_its_tab_open_for_the_discard_question(cx: &m
             assert_eq!(discard.tab, session.active);
             assert!(discard.also.is_empty());
         });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn clearing_a_palette_search_keeps_the_field_ready_for_typing(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_keystrokes("secondary-shift-p");
+        settle(cx);
+        cx.simulate_input("zzzzzzzz");
+        settle(cx);
+        assert_palette_matches(&workspace, cx, &[]);
+        for key in ["up", "down", "enter"] {
+            cx.simulate_keystrokes(key);
+            settle(cx);
+            workspace.read_with(cx, |workspace, cx| {
+                let palette = workspace.palette.as_ref().expect("the palette stays open");
+                assert_eq!(palette.read(cx).selected_row(), None, "after {key}");
+            });
+        }
+        assert_palette_matches(&workspace, cx, &[]);
+
+        click_selector(cx, "palette-clear");
+        assert!(cx.debug_bounds("palette-clear").is_none());
+        cx.simulate_input("^Settings$");
+        settle(cx);
+        assert_palette_matches(&workspace, cx, &["Settings"]);
+        cx.simulate_keystrokes("escape");
+        settle(cx);
         quit(workspace, cx);
     });
 }
@@ -8239,8 +8284,19 @@ fn typing_in_the_connections_filter_never_connects_or_loads_anything(cx: &mut Te
         assert_eq!(profile_state(&workspace, cx, "b"), "idle");
         assert_eq!(state(cx), untouched);
 
+        type_in("zzzzzz", cx);
+        assert!(cx.debug_bounds("sidebar-no-matches").is_some());
+
         // Cleared, the tree is the user's again: every fold as it was.
-        type_in("", cx);
+        // The button must restore focus even if the field has already lost it.
+        cx.update(|window, cx| window.blur(cx));
+        click_selector(cx, "sidebar-clear-filter");
+        cx.update(|window, cx| {
+            let filter = &workspace.read(cx).connections.filter;
+            assert!(filter.read(cx).value().is_empty());
+            assert!(filter.focus_handle(cx).is_focused(window));
+        });
+        assert!(cx.debug_bounds("sidebar-no-matches").is_none());
         assert_eq!(shown(cx), before);
         assert_eq!(profile_state(&workspace, cx, "b"), "idle");
         assert_eq!(state(cx), untouched);
@@ -9433,7 +9489,7 @@ fn the_street_map_answer_is_saved_once_given_from_the_map_or_settings(cx: &mut T
             workspace.show_settings(window, cx)
         });
         settle(cx);
-        click_selector(cx, "street-map");
+        click_setting(cx, "street-map");
         assert_eq!(saved().as_deref(), Some("allowed"));
 
         quit(workspace, cx);
@@ -10049,29 +10105,271 @@ fn references_listed_for_one_key_never_open_from_another(cx: &mut TestAppContext
 fn escape_closes_the_reference_arrows_list(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite(cx);
-        workspace.update(cx, |workspace, cx| {
-            workspace.reference_popup = Some(super::ReferencePopup {
-                at: Some(gpui::point(gpui::px(10.), gpui::px(10.))),
-                source: super::ReferenceSource {
-                    profile: String::new(),
-                    tab: 0,
-                    column: String::new(),
-                    value: String::new(),
-                    referenced_by: Vec::new(),
-                },
-                choices: Some(Vec::new()),
-                check: 0,
+        for over_settings in [false, true] {
+            workspace.update(cx, |workspace, cx| {
+                workspace.reference_popup = Some(super::ReferencePopup {
+                    at: Some(gpui::point(gpui::px(10.), gpui::px(10.))),
+                    source: super::ReferenceSource {
+                        profile: String::new(),
+                        tab: 0,
+                        column: String::new(),
+                        value: String::new(),
+                        referenced_by: Vec::new(),
+                    },
+                    choices: Some(Vec::new()),
+                    check: 0,
+                });
+                cx.notify();
             });
+            settle(cx);
+            if over_settings {
+                cx.simulate_keystrokes("secondary-,");
+                settle(cx);
+                assert!(workspace.read_with(cx, |w, _| w.reference_popup.is_some()));
+            }
+            cx.simulate_keystrokes("escape");
+            settle(cx);
+            workspace.read_with(cx, |workspace, _| {
+                assert!(workspace.reference_popup.is_none())
+            });
+            if over_settings {
+                assert_eq!(front_dialog(&workspace, cx), Some("settings"));
+                cx.simulate_keystrokes("escape");
+                settle(cx);
+            }
+            assert!(editor_has_keyboard(&workspace, cx));
+        }
+
+        quit(workspace, cx);
+    });
+}
+
+/// The scrollable body can lay out controls below the modal's bottom edge.
+fn click_setting(cx: &mut VisualTestContext, selector: &'static str) {
+    let body = cx.debug_bounds("settings-body").expect("settings list");
+    let control = cx.debug_bounds(selector).expect("setting");
+    if !body.contains(&control.center()) {
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position: body.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(
+                gpui::px(0.),
+                body.center().y - control.center().y,
+            )),
+            modifiers: gpui::Modifiers::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+        });
+        settle(cx);
+    }
+    assert!(body.contains(&cx.debug_bounds(selector).unwrap().center()));
+    click_selector(cx, selector);
+}
+
+#[gpui::test]
+fn palette_focus_commands_reach_the_workspace_from_settings(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, "create table birds (name text);");
+        let focus = |command: &str, cx: &mut VisualTestContext| {
+            cx.simulate_keystrokes("secondary-,");
+            settle(cx);
+            assert_eq!(front_dialog(&workspace, cx), Some("settings"));
+            cx.simulate_keystrokes("secondary-shift-p");
+            settle(cx);
+            cx.simulate_input(command);
+            settle(cx);
+            cx.simulate_keystrokes("enter");
+            settle(cx);
+            assert_eq!(front_dialog(&workspace, cx), None);
+        };
+        focus("Focus sidebar", cx);
+        assert!(sidebar_has_keyboard(&workspace, cx));
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        cx.simulate_input("select 1");
+        cx.simulate_keystrokes("secondary-enter");
+        settle(cx);
+        focus("Focus results", cx);
+        assert!(grid_has_keyboard(&workspace, cx));
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        let first = strip_chips(&workspace, cx)[0].1;
+        cx.simulate_keystrokes("secondary-k right");
+        settle(cx);
+        focus("Focus pane left", cx);
+        workspace.read_with(cx, |w, _| assert_eq!(w.pane().unwrap().selected.tab, first));
+        assert!(editor_has_keyboard(&workspace, cx));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn settings_centers_over_the_editor_and_returns_focus_on_dismissal(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_input("select 1");
+        cx.simulate_keystrokes("secondary-k s");
+        settle(cx);
+        let sibling = cx.debug_bounds("focus-other-pane").expect("split pane");
+        assert!(editor_has_keyboard(&workspace, cx));
+        cx.simulate_keystrokes("secondary-,");
+        settle(cx);
+        let scrim = cx.debug_bounds("settings-scrim").expect("modal backdrop");
+        let panel = cx.debug_bounds("settings-panel").expect("settings card");
+        assert!(panel.size.width <= gpui::px(840.));
+        assert!(panel.size.height >= scrim.size.height * 0.8);
+        assert!(panel.size.height < scrim.size.height);
+        assert!((panel.center().x - scrim.center().x).abs() <= gpui::px(1.));
+        assert!((panel.center().y - scrim.center().y).abs() <= gpui::px(1.));
+
+        // Unscoped shortcuts must not run a covered query or hide its sibling.
+        cx.simulate_keystrokes("secondary-enter secondary-k s");
+        settle(cx);
+        assert_eq!(cx.debug_bounds("focus-other-pane"), Some(sibling));
+        query_tab(&workspace, cx, |tab, _, _| {
+            assert!(matches!(tab.query, QueryState::Idle));
+        });
+
+        cx.simulate_input("sorting");
+        settle(cx);
+        assert!(workspace.read_with(cx, |w, _| w.settings_matches.is_some()));
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("settings"));
+        assert!(workspace.read_with(cx, |w, _| w.settings_matches.is_none()));
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        assert!(editor_has_keyboard(&workspace, cx));
+
+        cx.simulate_keystrokes("secondary-,");
+        settle(cx);
+        cx.simulate_click(
+            gpui::point(scrim.origin.x + gpui::px(2.), scrim.center().y),
+            gpui::Modifiers::default(),
+        );
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), None);
+        assert!(editor_has_keyboard(&workspace, cx));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn settings_moves_navigation_above_the_content_on_narrow_windows(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_resize(gpui::size(gpui::px(1500.), gpui::px(960.)));
+        cx.simulate_keystrokes("secondary-,");
+        settle(cx);
+        let nav = cx.debug_bounds("settings-navigation").expect("sidebar");
+        let body = cx.debug_bounds("settings-body").unwrap();
+        assert!(nav.right() <= body.left());
+        assert!(body.size.height > gpui::px(650.));
+        cx.simulate_input("sorting");
+        settle(cx);
+
+        cx.simulate_resize(gpui::size(gpui::px(620.), gpui::px(520.)));
+        settle(cx);
+        assert!(cx.debug_bounds("settings-navigation").is_none());
+        let panel = cx.debug_bounds("settings-panel").unwrap();
+        let body = cx.debug_bounds("settings-body").unwrap();
+        assert!(panel.size.width < gpui::px(620.));
+        assert!(body.size.height > gpui::px(200.));
+        assert!(workspace.read_with(cx, |w, _| w.settings_matches.is_some()));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn settings_on_home_keeps_its_search_when_the_palette_closes(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        workspace.update(cx, |workspace, cx| {
+            workspace.active = None;
+            workspace.welcome_needs_focus = true;
             cx.notify();
         });
         settle(cx);
+        cx.simulate_keystrokes("secondary-,");
+        settle(cx);
+        cx.simulate_input("font");
+        settle(cx);
+        cx.simulate_keystrokes("secondary-shift-p");
+        settle(cx);
+        assert!(workspace.read_with(cx, |w, _| w.palette.is_some()));
         cx.simulate_keystrokes("escape");
         settle(cx);
-        workspace.read_with(cx, |workspace, _| {
-            assert!(workspace.reference_popup.is_none())
+        assert_eq!(front_dialog(&workspace, cx), Some("settings"));
+        cx.update(|window, cx| {
+            let search = &workspace.read(cx).settings_search;
+            assert!(search.focus_handle(cx).is_focused(window));
+            assert_eq!(search.read(cx).value().as_ref(), "font");
         });
-        assert!(editor_has_keyboard(&workspace, cx));
+        cx.simulate_keystrokes("secondary-,");
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), None);
+        quit(workspace, cx);
+    });
+}
 
+#[gpui::test]
+fn settings_custom_row_limit_accepts_typing_immediately(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_keystrokes("secondary-,");
+        settle(cx);
+        cx.dispatch_action(crate::actions::CustomRowLimit {
+            target: crate::actions::LimitTarget::Default,
+        });
+        settle(cx);
+        cx.simulate_input("173");
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("settings"));
+        assert_eq!(
+            workspace.read_with(cx, |w, _| w.settings.row_limit),
+            Some(173)
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn tab_reaches_the_cleanup_notice_from_settings(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        workspace.update(cx, |w, _| {
+            w.cleanup.add(cleanup_result(
+                crate::db::ssm::cleanup::Outcome::Unconfirmed,
+                Some("tabbed"),
+            ));
+        });
+        cx.simulate_keystrokes("secondary-,");
+        settle(cx);
+        cx.simulate_input("Default sorting");
+        settle(cx);
+        let in_notice = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                workspace
+                    .read(cx)
+                    .cleanup_focus
+                    .contains_focused(window, cx)
+            })
+        };
+        for _ in 0..10 {
+            cx.simulate_keystrokes("tab");
+            settle(cx);
+            if in_notice(cx) {
+                break;
+            }
+        }
+        assert!(in_notice(cx));
+        cx.simulate_keystrokes("shift-tab");
+        settle(cx);
+        assert!(cx.update(|window, cx| {
+            workspace
+                .read(cx)
+                .settings_focus
+                .contains_focused(window, cx)
+        }));
         quit(workspace, cx);
     });
 }
@@ -13441,6 +13739,7 @@ fn users_tab_with_roles(
                 UsersEvent::Select(name, _) => format!("select {name}"),
                 UsersEvent::Edit(name) => format!("edit {name}"),
                 UsersEvent::ShowGrants(name) => format!("grants {name}"),
+                UsersEvent::SetLogin(name, login) => format!("login {name} {login}"),
                 _ => "other".into(),
             })
         })
@@ -13579,15 +13878,20 @@ fn a_right_click_on_a_users_row_offers_the_detail_panels_actions_for_that_row(
             }
             press(cx, "enter");
         };
-        // bo: Edit…, Reset Password…, Show Grants, Deactivate…. The right
-        // click picks the row first, as a left one does.
+        // bo: Edit…, Show Grants, Reset Password…, Copy DROP ROLE,
+        // Deactivate…. The right click picks the row first, as a left one
+        // does.
         menu_item(cx, "users-row-bo", 0);
         assert_eq!(*events.borrow(), ["select bo", "edit bo"]);
         events.borrow_mut().clear();
-        menu_item(cx, "users-row-bo", 2);
+        menu_item(cx, "users-row-bo", 1);
         assert_eq!(*events.borrow(), ["grants bo"]);
         events.borrow_mut().clear();
-        // A role has no password to reset: Edit…, Show Grants, Allow Login….
+        menu_item(cx, "users-row-bo", 4);
+        assert_eq!(*events.borrow(), ["login bo false"]);
+        events.borrow_mut().clear();
+        // A role has no password to reset: Edit…, Show Grants, Copy DROP ROLE,
+        // Allow Login….
         menu_item(cx, "users-row-reporting", 1);
         assert_eq!(*events.borrow(), ["select reporting", "grants reporting"]);
         view.read_with(cx, |view, _| assert_eq!(view.selected(), Some("reporting")));
@@ -15541,9 +15845,7 @@ fn an_odbc_profile_saves_and_restores_as_it_was(cx: &mut TestAppContext) {
         cx.update(|window, cx| {
             workspace.update(cx, |workspace, cx| {
                 workspace.profiles.clear();
-                for stored in list.profiles {
-                    workspace.restore_profile(stored, window, cx);
-                }
+                workspace.restore_profiles(list.profiles, window, cx);
             });
         });
         assert_eq!(cx.update(|_, cx| external(workspace.read(cx))), restored);
@@ -16301,6 +16603,58 @@ fn form_error(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Opti
         let form = workspace.read(cx).form.as_ref().unwrap();
         form.config(cx).err()
     })
+}
+
+#[gpui::test]
+fn welcome_urls_for_manual_connections_explain_what_to_enter(cx: &mut TestAppContext) {
+    crate::IGNORE_ENVIRONMENT.set(true);
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        for url in [
+            "snowflake://user:dummy-secret@account",
+            "databricks://user:dummy-secret@workspace",
+        ] {
+            workspace.update_in(cx, |w, window, cx| {
+                w.welcome_url
+                    .update(cx, |input, cx| input.set_value(url, window, cx));
+                w.submit_welcome_url(window, cx);
+            });
+            settle(cx);
+            workspace.update(cx, |w, cx| {
+                assert!(w.welcome_url.read(cx).value().is_empty());
+                let form = w.form.as_mut().unwrap();
+                let guidance = form.error.as_ref().unwrap();
+                assert_eq!(guidance, &ConnectionConfig::from_url(url).unwrap_err());
+                assert!(!guidance.contains("dummy-secret"));
+                assert!(form.url.read(cx).value().is_empty());
+                assert!(form.last_url.is_empty());
+                form.set_target(crate::db::Target::built_in(Engine::Postgres));
+                assert!(form.url.read(cx).value().is_empty());
+                assert!(form.last_url.is_empty());
+                w.close_form(cx);
+            });
+        }
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn long_connection_errors_keep_the_actions_visible_on_short_windows(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        cx.simulate_resize(gpui::size(gpui::px(600.), gpui::px(320.)));
+        workspace.update_in(cx, |w, window, cx| {
+            w.new_connection_in(None, window, cx);
+            w.form.as_mut().unwrap().error = Some("Connection error\n".repeat(20));
+        });
+        settle(cx);
+        let cancel = cx.debug_bounds("cancel-connection").unwrap();
+        let card = cx.debug_bounds("connection-card").unwrap();
+        assert!(cancel.bottom() <= card.bottom() && cancel.bottom() <= gpui::px(320.));
+        click_selector(cx, "cancel-connection");
+        assert!(workspace.update(cx, |w, _| w.form.is_none()));
+        quit(workspace, cx);
+    });
 }
 
 /// A pasted URL that asks for AWS IAM selects it, since the picker reads the
@@ -17122,6 +17476,34 @@ fn hovering_the_idle_horizontal_track_lets_a_mouse_reach_more_columns(cx: &mut T
         cx.simulate_click(at, gpui::Modifiers::default());
         settle(cx);
         assert!(scroll.offset().x < gpui::px(0.));
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn glass_shows_the_resize_grip_only_between_visible_panes(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.set_match_system_appearance(false, window, cx);
+            workspace.set_theme(None, theme::Theme::glass(), window, cx);
+        });
+        settle(cx);
+        let grip = cx.debug_bounds("query-split-grip").expect("resize grip");
+        cx.simulate_keystrokes("secondary-j");
+        settle(cx);
+        assert!(cx.debug_bounds("query-split-grip").is_none());
+        cx.simulate_keystrokes("secondary-j");
+        settle(cx);
+        assert_eq!(cx.debug_bounds("query-split-grip"), Some(grip));
+        // A second tab also exercises the inactive tab's hover styling.
+        cx.dispatch_action(crate::actions::NewQuery);
+        settle(cx);
+        assert_eq!(
+            workspace.read_with(cx, |w, _| w.profile().unwrap().session.queries.len()),
+            2
+        );
         quit(workspace, cx);
     });
 }
@@ -18908,7 +19290,7 @@ fn agent_access_rows(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) 
     workspace.read_with(cx, |workspace, _| {
         crate::palette::agent_items(workspace)
             .into_iter()
-            .map(|item| item.label)
+            .map(|item| item.label.to_string())
             .filter(|label| label != "Copy Claude Code registration")
             .collect()
     })
@@ -19872,7 +20254,7 @@ fn csv_options_are_set_from_the_keyboard_and_escape_keeps_the_ones_in_force(
             ..Delimited::default()
         };
         assert_eq!(in_force(cx), applied);
-        // What the selector's button reads, `Export as: …`; the label is read
+        // The selector's format label is read
         // off the workspace because the test platform draws no text to read.
         assert!(cx.debug_bounds("export-format").is_some());
         assert_eq!(label(cx), "CSV ; •");
@@ -23717,6 +24099,35 @@ fn the_agent_popover_turns_access_off(cx: &mut TestAppContext) {
         assert!(workspace.read_with(cx, |workspace, _| workspace.agent.presence.is_empty()));
         assert!(!agent_mark_drawn(cx));
         assert_eq!(saved_agent_access(), Some(false));
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn reviewing_a_pending_call_from_settings_reveals_it_without_answering(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) =
+            launch_with_profiles(cx, &sqlite_profile("orders", "Orders", VISIBLE_RW));
+        cx.executor().allow_parking();
+        workspace.update(cx, |workspace, cx| workspace.activate(0, cx));
+        settle(cx);
+        run_command(&workspace, cx, Command::TurnOnAgentAccess);
+        cx.simulate_keystrokes("secondary-,");
+        settle(cx);
+        let (id, answers) = inject_update(&workspace, cx, Some("Orders"));
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("settings"));
+
+        click_selector(cx, "agent-mark-connected");
+        click_selector(cx, "agent-popover-review");
+        assert!(cx.debug_bounds("agent-popover").is_none());
+        assert_eq!(front_dialog(&workspace, cx), Some("agent-approval"));
+        assert_eq!(pending_calls(&workspace, cx), [id]);
+        assert_eq!(
+            answers.try_recv().err(),
+            Some(std::sync::mpsc::TryRecvError::Empty)
+        );
         quit(workspace, cx);
     });
 }
@@ -31285,32 +31696,24 @@ fn switching_the_view_mode_moves_no_tab_and_no_connection(cx: &mut TestAppContex
 fn the_every_connection_switch_flips_the_sidebar_and_persists(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = zoo_and_a(cx, "");
-        // Tall enough to draw the General tab's rows, which are drawn only
-        // while in view.
-        cx.simulate_resize(gpui::size(gpui::px(1024.), gpui::px(2000.)));
         workspace.update_in(cx, |workspace, window, cx| {
             workspace.show_settings(window, cx)
         });
         settle(cx);
-        let click = |selector: &'static str, cx: &mut VisualTestContext| {
-            let bounds = cx.debug_bounds(selector).expect("the switch is drawn");
-            cx.simulate_click(bounds.center(), gpui::Modifiers::default());
-            settle(cx);
-        };
         let saved = || {
             store::peek_profiles(&[])
                 .and_then(|list| list.settings)
                 .expect("the settings are saved")
         };
 
-        click("sidebar-every-connection", cx);
+        click_setting(cx, "sidebar-every-connection");
         assert_eq!(view_mode_in_effect(&workspace, cx), ViewMode::Complex);
         assert_eq!(saved().view_mode.as_deref(), Some("complex"));
-        click("sidebar-every-connection", cx);
+        click_setting(cx, "sidebar-every-connection");
         assert_eq!(view_mode_in_effect(&workspace, cx), ViewMode::Simple);
         assert_eq!(saved().view_mode.as_deref(), Some("simple"));
 
-        click("sidebar-current-project", cx);
+        click_setting(cx, "sidebar-current-project");
         assert_eq!(
             workspace.read_with(cx, |workspace, _| workspace.listing_scope()),
             ListingScope::Current
@@ -35027,6 +35430,33 @@ fn connections_row_open(
 }
 
 #[gpui::test]
+fn the_initial_connections_tree_restores_idle_rows_without_a_front_profile(
+    cx: &mut TestAppContext,
+) {
+    store::tests::with_home(|| {
+        let directory = store::dbdelve_directory().unwrap();
+        std::fs::create_dir_all(&directory).unwrap();
+        let (a, b) = (connection_row("a"), connection_row("b"));
+        let mut file =
+            String::from("[settings]\ncheck_for_updates = false\nview_mode = 'complex'\n");
+        for (id, row) in [("a", &a), ("b", &b)] {
+            let extra = format!("open_rows = [{row:?}]\nselected_rows = [{row:?}]");
+            file.push_str(&sqlite_profile(id, id, &extra).replace("DB_PATH", "'unused.db'"));
+        }
+        std::fs::write(directory.join("profiles.toml"), file).unwrap();
+
+        let (workspace, cx) = launch(cx);
+        assert_eq!(selected_rows(&workspace, cx).0, [a, b]);
+        for id in ["a", "b"] {
+            assert_eq!(profile_state(&workspace, cx, id), "idle");
+            assert!(connections_row(&workspace, cx, &connection_row(id)).is_some());
+            assert!(!connections_row_open(&workspace, cx, &connection_row(id)));
+        }
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn folds_and_the_selection_in_the_connections_tree_come_back_after_a_relaunch(
     cx: &mut TestAppContext,
 ) {
@@ -35832,6 +36262,24 @@ fn the_save_chord_in_the_grid_applies_edits(cx: &mut TestAppContext) {
         });
         cx.simulate_keystrokes("secondary-s");
         assert_eq!(*resolved.borrow(), ["apply"]);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn only_the_first_profile_to_restore_a_file_keeps_it_bound(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let path = user_sql_file("shared.sql", "SELECT 1;");
+        let tab = format!("[[profiles.open_queries]]\nid = 0\npath = {path:?}");
+        let profiles = sqlite_profile("a", "A", &tab) + &sqlite_profile("b", "B", &tab);
+        let (workspace, cx) = launch_connections(cx, "", "", &profiles);
+        workspace.read_with(cx, |workspace, cx| {
+            let first = &workspace.profiles[0].session.queries[0];
+            let later = &workspace.profiles[1].session.queries[0];
+            assert_eq!(first.file.as_ref().unwrap().path, path);
+            assert!(later.file.is_none());
+            assert_eq!(later.editor.read(cx).value().as_str(), "SELECT 1;");
+        });
         quit(workspace, cx);
     });
 }
@@ -37796,7 +38244,7 @@ fn history_sql(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec
             .session
             .history
             .iter()
-            .map(|entry| entry.sql.clone())
+            .map(|entry| entry.sql.to_string())
             .collect()
     })
 }
@@ -37823,7 +38271,7 @@ fn a_row_send_is_recorded_in_history(cx: &mut TestAppContext) {
         assert!(held[1].contains("'robin'"), "{held:?}");
         let on_file: Vec<String> = store::history("e2e")
             .into_iter()
-            .map(|entry| entry.sql)
+            .map(|entry| entry.sql.to_string())
             .collect();
         assert_eq!(on_file, held, "newest first, as the file reads back");
         let notice = shown_notice(&workspace, cx).expect("the last send is on the status line");
@@ -53138,11 +53586,7 @@ fn the_ai_settings_tab_sets_what_agents_may_do(cx: &mut TestAppContext) {
                 assert!(cx.debug_bounds(selector).is_some(), "{selector}");
             }
         }
-        let deny = cx
-            .debug_bounds("settings-policy-open_tabs-deny")
-            .expect("the Open tabs row offers Deny");
-        cx.simulate_click(deny.center(), gpui::Modifiers::default());
-        settle(cx);
+        click_setting(cx, "settings-policy-open_tabs-deny");
         workspace.read_with(cx, |workspace, _| {
             assert_eq!(
                 workspace.settings.agent_policy.get(PolicyRow::OpenTabs),

@@ -1,6 +1,7 @@
 //! Which file column feeds which table column, and the check of every row
 //! against that choice. Pure state: nothing here touches a database.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::{Cell, Format, Json, Options, Problem, Rule, Table, Value};
@@ -61,29 +62,32 @@ pub(crate) fn auto_map(
     engine: Engine,
 ) -> Vec<Mapping> {
     let mut claimed = vec![false; targets.len()];
-    let mut new_fields: Vec<&str> = Vec::new();
+    let mut new_fields = HashSet::new();
     let mut by_position = targets
         .iter()
         .enumerate()
         .filter(|(_, target)| !target.generated)
         .map(|(i, _)| i);
+    // A collision always names the first writable target, even after
+    // it is claimed. A repeat skips rather than falling through to another.
+    let mut by_name = HashMap::new();
+    if header {
+        for i in by_position.clone() {
+            by_name.entry(normalized(&targets[i].name)).or_insert(i);
+        }
+    }
     columns
         .iter()
         .map(|name| {
             let target = if header {
-                let wanted = normalized(name);
-                let found = targets
-                    .iter()
-                    .position(|t| !t.generated && normalized(&t.name) == wanted);
-                match found {
+                match by_name.get(&normalized(name)).copied() {
                     Some(i) if !claimed[i] => {
                         claimed[i] = true;
                         Target::Column(i)
                     }
                     // A repeat of a name already mapped must not become a second field of that name.
                     Some(_) => Target::Skip,
-                    None if engine.takes_new_fields() && !new_fields.contains(&name.as_str()) => {
-                        new_fields.push(name);
+                    None if engine.takes_new_fields() && new_fields.insert(name.as_str()) => {
                         Target::NewField
                     }
                     None => Target::Skip,
@@ -469,6 +473,26 @@ mod tests {
         assert_eq!(
             targets_of(&auto_map(&file, &targets, true, Engine::MongoDb)),
             [Target::Column(0), Target::NewField, Target::Skip]
+        );
+    }
+
+    #[test]
+    fn normalized_collisions_keep_the_first_writable_target_and_exact_new_fields() {
+        let targets = [
+            col("Å-id", "int", false, false, true),
+            col("å_id", "int", false, false, false),
+            col("ÅID", "int", false, false, false),
+        ];
+        let file = ["Å ID", "ÅID", "Tag", "tag", "Tag"].map(String::from);
+        assert_eq!(
+            targets_of(&auto_map(&file, &targets, true, Engine::MongoDb)),
+            [
+                Target::Column(1),
+                Target::Skip,
+                Target::NewField,
+                Target::NewField,
+                Target::Skip
+            ]
         );
     }
 

@@ -6671,17 +6671,32 @@ mod tests {
     #[test]
     #[ignore = "requires the repository development database configured through dbdelve_MSSQL_URL"]
     fn live_a_startup_statement_past_the_timeout_says_so() {
+        // SQL Server can end WAITFOR early under load. Hold an exclusive
+        // lock on another session, with a longer server-side bound in case
+        // the client's timer stops working.
+        let locker = live();
+        let lock = format!(
+            "DECLARE @rc int; \
+             EXEC @rc = sys.sp_getapplock @Resource = N'dbdelve_startup_timeout_{}', \
+                 @LockMode = 'Exclusive', @LockOwner = 'Session', @LockTimeout = 10000; \
+             IF @rc < 0 THROW 50000, 'Could not acquire the startup test lock', 1;",
+            std::process::id()
+        );
+        locker.query(&lock, Fetch::default()).unwrap();
+
         let connection = Connection::open(&ServerConfig {
             statement_timeout: 1,
             ..live_config()
         })
         .expect("connection should open");
         let error = connection
-            .with_startup(vec!["WAITFOR DELAY '00:00:03'".into()])
+            .with_startup(vec![lock])
             .err()
             .expect("the timeout stops it");
         assert!(
-            error.message.contains("1-second statement timeout"),
+            error
+                .message
+                .contains("A startup statement ran past the 1-second statement timeout"),
             "{}",
             error.message
         );

@@ -1537,14 +1537,16 @@ fn decode_mixed(text: &str, unavailable: &[bool]) -> Result<ProfileList, String>
 /// Each supported profile above an unavailable one, as its id and how many
 /// above it share that id: where [`interleaved`] puts it back.
 fn follows<'a>(ids: impl Iterator<Item = &'a str>) -> Vec<(String, usize)> {
-    let ids = ids.collect::<Vec<_>>();
-    ids.iter()
-        .enumerate()
-        .map(|(at, id)| {
-            let before = ids[..at].iter().filter(|earlier| *earlier == id).count();
-            (id.to_string(), before)
-        })
-        .collect()
+    // A missing plugin can leave many profiles to place. Count each id as
+    // it passes rather than searching the whole prefix for every occurrence.
+    let mut seen = HashMap::with_capacity(ids.size_hint().0);
+    ids.map(|id| {
+        let count = seen.entry(id).or_insert(0);
+        let before = *count;
+        *count += 1;
+        (id.to_owned(), before)
+    })
+    .collect()
 }
 
 /// The profile file the way `ProfileFile`'s derive reads it, but with its
@@ -2274,7 +2276,9 @@ const HISTORY_ERROR_CHARS: usize = 500;
 /// whose answer never came back (the app quit under it) has only its start.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoryEntry {
-    pub sql: String,
+    /// The start, outcome, palette and its recall command can keep the same
+    /// statement alive at once. A shared string still serializes as plain text.
+    pub sql: gpui::SharedString,
     /// When the run was sent, in milliseconds since the epoch. With `sql`, what
     /// names the run: its outcome is written under the same pair.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2302,14 +2306,14 @@ pub struct HistoryEntry {
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum HistoryLine {
-    Bare(String),
+    Bare(gpui::SharedString),
     Entry(HistoryEntry),
 }
 
 impl HistoryEntry {
     /// A run about to be sent, stamped with the wall clock: it is read back
     /// across launches, which an `Instant` cannot be.
-    pub fn started(sql: impl Into<String>) -> Self {
+    pub fn started(sql: impl Into<gpui::SharedString>) -> Self {
         let at = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |since| since.as_millis() as u64);
@@ -2437,7 +2441,7 @@ pub fn history(profile_id: &str) -> Vec<HistoryEntry> {
 /// run's line is, newest first, which is the order
 /// [`crate::sql::remember_statement`] keeps them in as they are run.
 fn decode_history(text: &str) -> Vec<HistoryEntry> {
-    let mut latest: HashMap<String, (usize, HistoryEntry)> = HashMap::new();
+    let mut latest: HashMap<gpui::SharedString, (usize, HistoryEntry)> = HashMap::new();
     let lines = text.lines().enumerate().filter_map(|(at_line, line)| {
         let entry = match serde_json::from_str(line).ok()? {
             HistoryLine::Bare(sql) => HistoryEntry {

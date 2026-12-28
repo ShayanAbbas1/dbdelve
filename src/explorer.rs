@@ -4,7 +4,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use gpui_component::tree::TreeItem;
+use gpui_component::tree::{TreeItem, TreeState};
 
 use crate::db::{
     Catalog, Engine, EngineSpec, ForeignTable, MaterializedViewDrop, RelationKind, Routine,
@@ -104,16 +104,23 @@ pub fn root_folds(
         .collect()
 }
 
+/// Borrow roots for a rebuild. Cloning a TreeItem would copy its entire
+/// subtree just to read the expansion state of a few folders.
+pub(crate) fn roots(state: &TreeState) -> impl Iterator<Item = &TreeItem> {
+    (0..)
+        .map_while(|ix| state.entry(ix))
+        .filter(|entry| entry.is_root())
+        .map(|entry| entry.item())
+}
+
 /// Whether each folder in `items` is open, by row id, to put back on a
 /// rebuild with [`with_folds`].
-pub fn folds(items: &[TreeItem]) -> HashMap<String, bool> {
+pub fn folds<'a>(items: impl IntoIterator<Item = &'a TreeItem>) -> HashMap<String, bool> {
     let mut folds = HashMap::new();
-    let mut stack: Vec<&TreeItem> = items.iter().collect();
+    let mut stack: Vec<_> = items.into_iter().filter(|item| item.is_folder()).collect();
     while let Some(item) = stack.pop() {
-        if item.is_folder() {
-            folds.insert(item.id.to_string(), item.is_expanded());
-        }
-        stack.extend(&item.children);
+        folds.insert(item.id.to_string(), item.is_expanded());
+        stack.extend(item.children.iter().filter(|child| child.is_folder()));
     }
     folds
 }
@@ -192,7 +199,9 @@ pub fn object_row(catalog: &Catalog, schema: &str, name: &str, kind: ObjectKind)
         ObjectKind::Routine(kind) => schema
             .routines
             .iter()
-            .find(|routine| routine.kind == kind && crate::session::routine_name(routine) == name)
+            .find(|routine| {
+                routine.kind == kind && crate::session::matches_routine_name(routine, name)
+            })
             .map(|routine| routine_row(&schema.name, routine)),
         ObjectKind::Sequence => schema
             .sequences
@@ -232,7 +241,7 @@ pub enum ExplorerTarget {
 /// What kind of object a row stands for. The sidebar draws an icon from this;
 /// the kind lives here rather than an `IconName` so the tree stays comparable
 /// in tests and free of the widget library's types.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ObjectKind {
     Relation(RelationKind),
     Routine(RoutineKind),
@@ -317,7 +326,7 @@ impl ExplorerTree {
 /// it keeps record as they are built.
 pub(crate) struct Builder {
     query: Query,
-    fuzzy: Fuzzy,
+    fuzzy: Option<Fuzzy>,
     lowercase: String,
     leaves: HashMap<String, ExplorerLeaf>,
     highlights: HashMap<String, Vec<Range<usize>>>,
@@ -327,26 +336,40 @@ impl Builder {
     pub(crate) fn new(filter: &str) -> Self {
         Self {
             query: Query::new(filter),
-            fuzzy: Fuzzy::new(),
+            // A matcher owns a large scratch buffer. Empty searches and
+            // trees without candidates never need it.
+            fuzzy: None,
             lowercase: filter.trim().to_lowercase(),
             leaves: HashMap::new(),
             highlights: HashMap::new(),
         }
     }
 
+    pub(crate) fn matches(&mut self, name: &str) -> bool {
+        self.query.is_empty()
+            || self
+                .fuzzy
+                .get_or_insert_with(Fuzzy::new)
+                .matches(&self.query, name)
+    }
+
     /// Whether the row `id`'s own name matches, noting which characters did.
     pub(crate) fn name_matches(&mut self, id: &str, name: &str) -> bool {
-        if self.query.is_empty() {
-            return true;
-        }
-        if !self.fuzzy.matches(&self.query, name) {
+        if !self.matches(name) {
             return false;
         }
-        let ranges = self.fuzzy.highlights(&self.query, name);
+        self.mark(id, name);
+        true
+    }
+
+    fn mark(&mut self, id: &str, name: &str) {
+        let Some(fuzzy) = &mut self.fuzzy else {
+            return;
+        };
+        let ranges = fuzzy.highlights(&self.query, name);
         if !ranges.is_empty() {
             self.highlights.insert(id.to_string(), ranges);
         }
-        true
     }
 
     /// The characters each matched name had matched, by the row id given.
@@ -427,10 +450,13 @@ pub fn tree(catalog: &Catalog, filter: &str) -> ExplorerTree {
                     .enumerate()
                     .filter(|(_, routine)| routine.kind == kind)
                     .filter_map(|(routine_index, routine)| {
-                        let id = routine_row(&schema.name, routine);
-                        let name_matches = builder.name_matches(&id, &routine.name);
+                        let name_matches = builder.matches(&routine.name);
                         if !(schema_matches || name_matches || builder.signature_matches(routine)) {
                             return None;
+                        }
+                        let id = routine_row(&schema.name, routine);
+                        if name_matches {
+                            builder.mark(&id, &routine.name);
                         }
                         builder.leaves.insert(
                             id.clone(),
@@ -460,9 +486,13 @@ pub fn tree(catalog: &Catalog, filter: &str) -> ExplorerTree {
                 .iter()
                 .enumerate()
                 .filter_map(|(sequence_index, name)| {
-                    let id = sequence_row(&schema.name, name);
-                    if !(builder.name_matches(&id, name) || schema_matches) {
+                    let name_matches = builder.matches(name);
+                    if !(name_matches || schema_matches) {
                         return None;
+                    }
+                    let id = sequence_row(&schema.name, name);
+                    if name_matches {
+                        builder.mark(&id, name);
                     }
                     builder.leaves.insert(
                         id.clone(),
@@ -611,10 +641,38 @@ pub fn files(
 /// Each of `files` by its name, and by its folder too where another listed
 /// beside it has the same name.
 pub fn file_labels(files: &[PathBuf]) -> Vec<String> {
-    files
-        .iter()
-        .map(|path| file_label(path, files.iter().map(PathBuf::as_path)))
-        .collect()
+    if let [only] = files {
+        return vec![crate::sql_file::file_name(only)];
+    }
+    let paths = files.iter().map(PathBuf::as_path);
+    paths.clone().map(file_labeler(paths)).collect()
+}
+
+/// Labels for a batch of files, disambiguated against the whole listing.
+/// Build the index only if needed: a strip can show no file tabs even when
+/// other profiles have files open.
+pub(crate) fn file_labeler<'a>(
+    listed: impl Iterator<Item = &'a Path> + 'a,
+) -> impl Fn(&Path) -> String + 'a {
+    let names = std::cell::LazyCell::new(move || {
+        let mut names = HashMap::with_capacity(listed.size_hint().0);
+        for path in listed {
+            // Repeated copies of the same path need no folder. None means
+            // two distinct paths share this display name.
+            let first = names
+                .entry(crate::sql_file::file_name(path))
+                .or_insert(Some(path));
+            if *first != Some(path) {
+                *first = None;
+            }
+        }
+        names
+    });
+    move |path| {
+        let own = crate::sql_file::file_name(path);
+        let shared = names.get(&own).is_some_and(|first| *first != Some(path));
+        qualified_file_label(path, own, shared)
+    }
 }
 
 /// `path` by its name, and by its folder too where another of `listed` has
@@ -623,6 +681,10 @@ pub fn file_label<'a>(path: &Path, mut listed: impl Iterator<Item = &'a Path>) -
     let name = crate::sql_file::file_name;
     let own = name(path);
     let shared = listed.any(|other| other != path && name(other) == own);
+    qualified_file_label(path, own, shared)
+}
+
+fn qualified_file_label(path: &Path, own: String, shared: bool) -> String {
     match path.parent().and_then(Path::file_name) {
         Some(folder) if shared => format!("{own} — {}", folder.to_string_lossy()),
         _ => own,
@@ -652,7 +714,7 @@ fn nested_row(parent: &str, row: &str) -> String {
 
 /// What a folder or the Pinned group lists: a shortcut, so the row it
 /// repeats stays where it is.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Member {
     /// A saved query, by name alone: queries are the profile's, not a
     /// database's.
@@ -682,7 +744,7 @@ impl Member {
 
 /// A database object by name, as a restored tab is, so a shortcut outlives
 /// the catalog it was made from.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ObjectRef {
     /// Where the catalog is one database's (`Target::catalog_is_per_database`),
     /// the database it is in: `public.users` is in every Postgres database.
@@ -743,7 +805,8 @@ impl ObjectRef {
                 .routines
                 .iter()
                 .position(|routine| {
-                    routine.kind == kind && crate::session::routine_name(routine) == self.name
+                    routine.kind == kind
+                        && crate::session::matches_routine_name(routine, &self.name)
                 })
                 .map(|routine_index| ExplorerLeaf {
                     target: ExplorerTarget::Routine {
@@ -769,7 +832,7 @@ impl ObjectRef {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Pin {
     Member(Member),
     /// A folder, by name. Pinned, it is listed in the Pinned group instead of
@@ -1060,6 +1123,14 @@ pub fn landing(
     }
 }
 
+/// The same validity and case folding on restore as on creation or rename.
+pub(crate) fn folder_name_key(name: &str) -> Result<String, &'static str> {
+    if name.is_empty() {
+        return Err("A folder needs a name.");
+    }
+    Ok(name.to_lowercase())
+}
+
 /// Why `name` cannot be a folder's, if it cannot. `keeping` is the folder's
 /// own name on a rename, which it may keep in another case.
 pub fn folder_name_refusal(
@@ -1067,16 +1138,17 @@ pub fn folder_name_refusal(
     keeping: Option<&str>,
     folders: &[Folder],
 ) -> Option<String> {
-    if name.is_empty() {
-        return Some("A folder needs a name.".to_string());
-    }
+    let key = match folder_name_key(name) {
+        Ok(key) => key,
+        Err(reason) => return Some(reason.into()),
+    };
     // Any case, as saved queries are: two folders that differ only by case
     // sort as one and read as one.
     folders
         .iter()
         .find(|folder| {
             Some(folder.name.as_str()) != keeping
-                && folder.name.to_lowercase() == name.to_lowercase()
+                && folder_name_key(&folder.name).is_ok_and(|held| held == key)
         })
         .map(|folder| format!("A folder named {} already exists.", folder.name))
 }
@@ -1193,6 +1265,8 @@ pub fn shortcuts(
         rows: HashMap::new(),
         catalog,
         queries,
+        // A single pin needs no separate pass to check the library order.
+        binary_lookup: (shortcuts.pins.len() <= 1 && shortcuts.folders.is_empty()).then_some(false),
         database,
         shown,
     };
@@ -1243,11 +1317,25 @@ struct ShortcutBuilder<'a> {
     rows: HashMap<String, Shortcut>,
     catalog: Option<&'a Catalog>,
     queries: &'a [String],
+    binary_lookup: Option<bool>,
     database: &'a ShortcutDatabase,
     shown: &'a Shown,
 }
 
 impl ShortcutBuilder<'_> {
+    // The store sorts the library. Check that once per build, and only if a
+    // query is pinned or in a folder. Other callers may supply any order.
+    fn has_query(&mut self, name: &String) -> bool {
+        if *self
+            .binary_lookup
+            .get_or_insert_with(|| self.queries.is_sorted())
+        {
+            self.queries.binary_search(name).is_ok()
+        } else {
+            self.queries.contains(name)
+        }
+    }
+
     fn folder(&mut self, parent: Option<&str>, folder: &Folder) -> Option<TreeItem> {
         let id = match parent {
             Some(parent) => nested_row(parent, &folder_row(&folder.name)),
@@ -1280,12 +1368,7 @@ impl ShortcutBuilder<'_> {
     ) -> Option<TreeItem> {
         let id = nested_row(parent, &member.id());
         let (label, leaf, present, hidden) = match member {
-            Member::Query(name) => (
-                query_file_name(name),
-                None,
-                self.queries.contains(name),
-                false,
-            ),
+            Member::Query(name) => (query_file_name(name), None, self.has_query(name), false),
             Member::Object(object) => {
                 let here = match (self.database, object.database.as_deref()) {
                     (ShortcutDatabase::Unnamed, _) => true,
@@ -1340,6 +1423,13 @@ impl ShortcutBuilder<'_> {
 /// Built once per schema rather than searched per relation: a table split a
 /// thousand ways is the case this whole feature exists for.
 fn partitions_by_parent(schema: &Schema) -> HashMap<&str, Vec<usize>> {
+    if !schema
+        .relations
+        .iter()
+        .any(|relation| relation.partition_of.is_some())
+    {
+        return HashMap::new();
+    }
     let names: HashSet<&str> = schema
         .relations
         .iter()
@@ -1378,8 +1468,10 @@ fn relation_item(
     inherited: bool,
 ) -> Option<TreeItem> {
     let relation = &schema.relations[relation_index];
-    let id = relation_row(&schema.name, &relation.name);
-    let matched = builder.name_matches(&id, &relation.name) || inherited;
+    // Most rows in a large schema miss a typed filter. Build an id only
+    // after the row (or one of its partitions) earns a place in the tree.
+    let name_matches = builder.matches(&relation.name);
+    let matched = name_matches || inherited;
 
     let children: Vec<TreeItem> = partitions
         .get(relation.name.as_str())
@@ -1394,6 +1486,10 @@ fn relation_item(
         return None;
     }
 
+    let id = relation_row(&schema.name, &relation.name);
+    if name_matches {
+        builder.mark(&id, &relation.name);
+    }
     builder.leaves.insert(
         id.clone(),
         ExplorerLeaf {
@@ -2086,6 +2182,17 @@ mod tests {
     }
 
     #[test]
+    fn repeated_paths_only_need_folders_when_a_different_path_shares_the_name() {
+        let a = PathBuf::from("work/a/query.sql");
+        let b = PathBuf::from("work/b/query.sql");
+        assert_eq!(file_labels(&[a.clone(), a.clone()]), ["query.sql"; 2]);
+        assert_eq!(
+            file_labels(&[a.clone(), b, a]),
+            ["query.sql — a", "query.sql — b", "query.sql — a"]
+        );
+    }
+
+    #[test]
     fn a_listed_file_is_named_by_its_file_and_by_its_folder_too_where_names_meet() {
         let files_listed = [
             PathBuf::from("/work/reports/orders.sql"),
@@ -2481,6 +2588,27 @@ mod tests {
         for item in items {
             into.push(item.id.to_string());
             every_id(&item.children, into);
+        }
+    }
+
+    #[test]
+    fn query_pins_match_exact_names_even_when_the_library_is_out_of_order() {
+        let shortcuts = Shortcuts {
+            pins: vec![Pin::Member(query("daily")), Pin::Member(query("Daily"))],
+            folders: vec![],
+        };
+        for names in [["daily", "weekly"], ["weekly", "daily"]] {
+            let tree = super::shortcuts(
+                &shortcuts,
+                None,
+                &names.map(String::from),
+                &ShortcutDatabase::Unnamed,
+                &Shown::everything(),
+                "",
+            );
+            let rows = &tree.items[0].children;
+            assert_eq!(tree.shortcuts[rows[0].id.as_ref()].query(), Some("daily"));
+            assert_eq!(tree.shortcuts[rows[1].id.as_ref()].query(), None);
         }
     }
 

@@ -30,7 +30,7 @@ use gpui_base::{
     },
 };
 use gpui_component::{
-    ActiveTheme, Disableable, ElementExt, FocusableExt, IconName, RopeExt, Sizable, ThemeStyled,
+    ActiveTheme, Disableable, ElementExt, FocusableExt, RopeExt, Sizable, ThemeStyled,
     button::Button,
     highlighter::{HighlightTheme, SyntaxHighlighter},
     input::{
@@ -40,7 +40,6 @@ use gpui_component::{
     menu::{DropdownMenu, PopupMenuItem},
     resizable::{ResizableState, h_resizable, resizable_panel, v_resizable},
     scroll::Scrollbar,
-    spinner::Spinner,
     table::{DataTable, TableDelegate, TableState},
     tooltip::Tooltip,
 };
@@ -82,9 +81,9 @@ use crate::{
     tab_drag::{DragTab, TabStrip},
     theme::{ConnectionColor, Theme, fonts, layout, theme},
     ui::{
-        Code, Control, Tone, button, choice_button, chord_hint, code_highlights, compact_count,
-        group_thousands, icon_button, icon_label_button, key_hint, keycap_text, kind_color,
-        object_icon, reconnect_button, row_icon, section_label,
+        Code, Control, Tone, button, choice_button, chord_for, chord_hint, code_highlights,
+        compact_count, group_thousands, icon_button, icon_label_button, keycap_text, keycaps,
+        kind_color, object_icon, reconnect_button, row_icon, section_label,
     },
     workspace::{DdlText, error_in_buffer},
 };
@@ -274,6 +273,7 @@ pub fn render_main_content(
                 row_panel,
                 plan_copied,
                 custom_limit,
+                keybindings,
                 bottom_corners,
                 window,
                 cx,
@@ -682,8 +682,15 @@ fn render_editor_surface(
                         .menu("Toggle Line Comment", Box::new(ToggleComment))
                 }),
         );
+    // Leave the full resize band clear of the toolbar and header buttons.
+    let gutter = if t.is_glass && bottom.is_some() {
+        layout::SPACE_XS
+    } else {
+        0.
+    };
     let top = div()
         .size_full()
+        .pb(px(gutter))
         .flex()
         .flex_col()
         .children(banner)
@@ -705,8 +712,47 @@ fn render_editor_surface(
 
     // The panel holds the toolbar as well, so its bounds grow by the bar and
     // the buffer keeps the room the constants were tuned for.
-    let bar = layout::chrome(layout::TAB_HEIGHT);
-    v_resizable((split, if expanded { "expanded" } else { "compact" }))
+    let bar = layout::chrome(layout::TAB_HEIGHT) + gutter;
+    let bottom = if t.is_glass {
+        div()
+            .size_full()
+            .pt(px(gutter))
+            .child(bottom)
+            .into_any_element()
+    } else {
+        bottom
+    };
+    let mut panes = v_resizable((split, if expanded { "expanded" } else { "compact" }));
+    if t.is_glass {
+        panes = panes.with_handle_appearance(Rc::new(move |handle, _, _| {
+            use gpui_base::ResizeHandleState::*;
+            let (width, ink) = match handle.state() {
+                Idle => (32., t.text.alpha(0.32)),
+                Hovered => (40., t.accent.alpha(0.8)),
+                Pressed | Dragging => (48., t.accent.alpha(1.)),
+            };
+            Some(
+                div()
+                    .debug_selector(|| "query-split-grip".into())
+                    .flex_none()
+                    .w_full()
+                    .h(px(1.))
+                    .flex()
+                    .justify_center()
+                    .items_start()
+                    .child(
+                        div()
+                            .mt(px(-1.))
+                            .w(px(width))
+                            .h(px(3.))
+                            .rounded_full()
+                            .bg(ink),
+                    )
+                    .into_any_element(),
+            )
+        }));
+    }
+    panes
         .child(
             resizable_panel()
                 .size(px(editor_height + bar))
@@ -718,7 +764,7 @@ fn render_editor_surface(
         .child(
             resizable_panel()
                 .size(px(results_height))
-                .size_range(px(layout::RESULTS_MIN_HEIGHT)..gpui::Pixels::MAX)
+                .size_range(px(layout::RESULTS_MIN_HEIGHT + gutter)..gpui::Pixels::MAX)
                 .child(bottom),
         )
         .into_any_element()
@@ -735,6 +781,7 @@ fn render_query_surface(
     row_panel: Option<&RowPanel>,
     plan_copied: bool,
     custom_limit: Option<&(LimitTarget, Entity<InputState>)>,
+    keybindings: &HashMap<String, String>,
     bottom_corners: gpui::Corners<gpui::Pixels>,
     window: &mut Window,
     cx: &mut Context<Workspace>,
@@ -786,6 +833,7 @@ fn render_query_surface(
             shown_state,
             shown_grid,
             Some(tab),
+            matches!(shown_state, QueryState::Idle).then(|| idle_results(keybindings, cx)),
             &profile.session,
             tab.row_panel_folded,
             tab.row_panel_editing,
@@ -1583,12 +1631,7 @@ fn render_object(
         .flex()
         .flex_col()
         .child(render_filter_bar(
-            filters,
-            results.read(cx).delegate().columns(),
-            engine,
-            *next_join,
-            controls,
-            t,
+            filters, results, engine, *next_join, controls, t,
         ))
         .child(div().flex_1().min_h_0().child(render_results(
             pane,
@@ -1597,6 +1640,7 @@ fn render_object(
             disconnected,
             query,
             results,
+            None,
             None,
             &profile.session,
             *row_panel_folded,
@@ -1622,17 +1666,12 @@ fn render_object(
 /// or the user's own SQL where the column dropdown says so (spec §2.4).
 fn render_filter_bar(
     filters: &[FilterRow],
-    columns: &[db::Column],
+    results: &Entity<TableState<ResultGrid>>,
     engine: Engine,
     next_join: Conjunction,
     controls: AnyElement,
     t: Theme,
 ) -> AnyElement {
-    let names: Vec<SharedString> = columns
-        .iter()
-        .filter(|column| crate::filter::filters_on(engine, &column.name))
-        .map(|column| SharedString::from(column.name.clone()))
-        .collect();
     div()
         .w_full()
         .flex_shrink_0()
@@ -1641,9 +1680,76 @@ fn render_filter_bar(
         // Between the filters and the headers of the grid under them.
         .border_b_1()
         .border_color(t.border)
+        .when(!filters.is_empty(), |bar| {
+            bar.child(filter_conditions(filters, results, engine, t))
+        })
+        .child(
+            control_row()
+                .when(t.is_glass && !filters.is_empty(), |line| {
+                    line.pl(px(2. * layout::SPACE_SM))
+                })
+                // The joiner the next bar will carry, so it is chosen where the
+                // bar is added rather than after it lands.
+                .children((!filters.is_empty()).then(|| {
+                    join_button("next-join", next_join, t).on_click(|_, window, cx| {
+                        window.dispatch_action(Box::new(ToggleNextJoin), cx);
+                    })
+                }))
+                .child(
+                    icon_label_button(
+                        "add-filter",
+                        icon::PLUS,
+                        "Add filter",
+                        Tone::Quiet,
+                        Control::Compact,
+                        t,
+                    )
+                    .debug_selector(|| "add-filter".into())
+                    .on_click(|_, window, cx| {
+                        window.dispatch_action(Box::new(AddFilter), cx);
+                    }),
+                )
+                .child(div().flex_1())
+                .child(controls),
+        )
+        .into_any_element()
+}
+
+// Keep the column pickers in place when a join switches between AND and OR.
+const FILTER_JOIN_WIDTH: f32 = 44.;
+
+fn filter_conditions(
+    filters: &[FilterRow],
+    results: &Entity<TableState<ResultGrid>>,
+    engine: Engine,
+    t: Theme,
+) -> Div {
+    div()
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .when(t.is_glass, |group| {
+            group
+                .mx(px(layout::SPACE_SM))
+                .mt(px(layout::SPACE_SM))
+                .rounded(px(layout::RADIUS_PANEL))
+                .border_1()
+                .border_color(t.border)
+                .bg(t.element_hover)
+        })
         .children(filters.iter().enumerate().map(|(row, filter)| {
             control_row()
+                .when(t.is_glass && row > 0, |line| {
+                    line.border_t_1().border_color(t.border)
+                })
                 // The first bar joins to nothing above it.
+                .when(row == 0 && filters.len() > 1, |line| {
+                    line.child(
+                        div()
+                            .flex_shrink_0()
+                            .w(px(layout::chrome(FILTER_JOIN_WIDTH))),
+                    )
+                })
                 .children((row > 0).then(|| {
                     join_button(("filter-join", row), filter.conjunction, t).on_click(
                         move |_, window, cx| {
@@ -1678,21 +1784,26 @@ fn render_filter_bar(
                     // dbdelve's `SELECT *` and a header is the server's word for
                     // the column rather than an alias.
                     .dropdown_menu({
-                        let names = names.clone();
+                        let results = results.clone();
                         let chosen = filter.column.clone();
                         let raw = filter.raw;
-                        move |menu, _, _| {
-                            names
+                        move |menu, _, cx| {
+                            results
+                                .read(cx)
+                                .delegate()
+                                .columns()
                                 .iter()
+                                .filter(|column| crate::filter::filters_on(engine, &column.name))
+                                .map(|column| &column.name)
                                 .fold(
                                     menu.scrollable(true).max_h(px(layout::MENU_MAX_HEIGHT)),
                                     |menu, name| {
                                         menu.menu_with_check(
                                             name.clone(),
-                                            !raw && chosen.as_deref() == Some(name.as_ref()),
+                                            !raw && chosen.as_ref() == Some(name),
                                             Box::new(SetFilterColumn {
                                                 row,
-                                                column: name.to_string(),
+                                                column: name.clone(),
                                             }),
                                         )
                                     },
@@ -1751,6 +1862,7 @@ fn render_filter_bar(
                     editor: filter.value.clone(),
                     raw: filter.raw,
                 }))
+                .when(!filter.shows_value(), |line| line.child(div().flex_1()))
                 .child(
                     icon_button(
                         ("remove-filter", row),
@@ -1766,32 +1878,17 @@ fn render_filter_bar(
                     }),
                 )
         }))
-        .child(
-            control_row()
-                // The joiner the next bar will carry, so it is chosen where the
-                // bar is added rather than after it lands.
-                .children((!filters.is_empty()).then(|| {
-                    join_button("next-join", next_join, t).on_click(|_, window, cx| {
-                        window.dispatch_action(Box::new(ToggleNextJoin), cx);
-                    })
-                }))
-                .child(
-                    button("add-filter", "Add filter", Tone::Quiet, Control::Compact, t)
-                        .debug_selector(|| "add-filter".into())
-                        .on_click(|_, window, cx| {
-                            window.dispatch_action(Box::new(AddFilter), cx);
-                        }),
-                )
-                .child(div().flex_1())
-                .child(controls),
-        )
-        .into_any_element()
 }
 
 /// `AND` or `OR`, as the two-state button it is. A dropdown of two rows is a
 /// menu to open for something a click already says.
 fn join_button(id: impl Into<gpui::ElementId>, conjunction: Conjunction, t: Theme) -> Button {
-    button(id, conjunction.as_str(), Tone::Quiet, Control::Compact, t).tooltip("AND or OR")
+    button(id, conjunction.as_str(), Tone::Quiet, Control::Compact, t)
+        .min_w(px(layout::chrome(FILTER_JOIN_WIDTH)))
+        .tooltip(match conjunction {
+            Conjunction::And => "Switch to OR",
+            Conjunction::Or => "Switch to AND",
+        })
 }
 
 /// A filter bar's value box: a code editor, dressed as the small one-line
@@ -1810,6 +1907,7 @@ struct FilterValue {
 impl RenderOnce for FilterValue {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let focused = self.editor.read(cx).focus_handle(cx).is_focused(window);
+        let t = *theme(cx);
         let font = match self.raw {
             true => fonts(cx).editor.clone(),
             false => fonts(cx).chrome.clone(),
@@ -1841,6 +1939,9 @@ impl RenderOnce for FilterValue {
                     .h(height)
                     .overflow_hidden()
                     .bg(cx.theme().input_background())
+                    .when(t.is_glass, |field| {
+                        field.bg(t.element_active).border_color(t.border_strong)
+                    })
                     .when(focused, |this| this.border_color(cx.theme().ring))
                     .font_family(font)
                     .text_sm()
@@ -2239,6 +2340,7 @@ fn render_results(
     query: &QueryState,
     results: &Entity<TableState<ResultGrid>>,
     query_tab: Option<&QueryTab>,
+    idle: Option<AnyElement>,
     session: &Session,
     folded: bool,
     editing: bool,
@@ -2336,6 +2438,7 @@ fn render_results(
             query,
             results,
             query_tab,
+            idle,
             folded,
             editing,
             split,
@@ -2800,6 +2903,48 @@ fn render_json_results(
         .into_any_element()
 }
 
+/// Keep the shortcut in sync with remapped and unbound Run commands.
+fn idle_results(bindings: &HashMap<String, String>, cx: &mut Context<Workspace>) -> AnyElement {
+    let t = *theme(cx);
+    div()
+        .flex()
+        .flex_wrap()
+        .justify_center()
+        .items_center()
+        .gap(px(layout::SPACE_MD))
+        .text_size(px(layout::chrome(layout::TEXT_SM)))
+        .text_color(t.text_muted)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(layout::SPACE_SM))
+                .when_some(chord_for("run_query", bindings), |row, chord| {
+                    row.child(keycaps(&chord, t))
+                })
+                .child("Run the selection or current statement"),
+        )
+        .child(
+            icon_label_button(
+                "idle-history",
+                icon::HISTORY,
+                "Query history",
+                Tone::Quiet,
+                Control::Compact,
+                t,
+            )
+            .debug_selector(|| "idle-history".into())
+            .on_click(cx.listener(|workspace, _, window, cx| {
+                workspace.open_palette(
+                    crate::PaletteMode::Search(crate::Scope::History),
+                    window,
+                    cx,
+                );
+            })),
+        )
+        .into_any_element()
+}
+
 /// What the pane says of a run that left no rows to show. An engine that names
 /// its columns before the first row ends a cancelled read here, not as an error.
 fn empty_outcome(cancelled: bool, rows_affected: Option<u64>) -> String {
@@ -2817,6 +2962,7 @@ fn render_result_body(
     query: &QueryState,
     results: &Entity<TableState<ResultGrid>>,
     query_tab: Option<&QueryTab>,
+    idle: Option<AnyElement>,
     folded: bool,
     editing: bool,
     split: &Entity<ResizableState>,
@@ -2849,56 +2995,8 @@ fn render_result_body(
             .child(line)
             .into_any_element()
     };
-    // The default `Loader` icon names a file dbdelve's asset source does not
-    // serve, so the spinner has to be pointed at the one it does.
-    let spinner = || {
-        Spinner::new()
-            .icon(IconName::LoaderCircle)
-            .color(t.text_muted.into())
-            .small()
-            .into_any_element()
-    };
-
-    let (started, cancelling) = match query {
-        QueryState::Running {
-            started,
-            cancelling,
-            ..
-        } => (Some(*started), *cancelling),
-        _ => (None, None),
-    };
-    let cancel = move |cx: &mut Context<Workspace>| {
-        // A word rather than an icon: a square or a cross beside a status line
-        // reads as "close this", and the quiet tone is what keeps it from
-        // competing with rows that are still coming.
-        //
-        // Once the request is out the label is the only acknowledgement the
-        // click gets, and the statement is still running, so the button goes
-        // inert rather than away.
-        let label = match cancelling {
-            Some(sent) if sent.elapsed() >= CANCEL_PATIENCE => "Still waiting on server…",
-            Some(_) => "Cancelling…",
-            None => "Cancel",
-        };
-        let timer = started.map(|started| quiet_line(clock(started.elapsed())));
-        div()
-            .flex()
-            .items_center()
-            .gap(px(layout::SPACE_SM))
-            .children(timer)
-            .child(
-                button("cancel-query", label, Tone::Quiet, Control::Compact, t)
-                    .disabled(cancelling.is_some())
-                    .on_click(cx.listener(|workspace, _, window, cx| {
-                        workspace.cancel_query(&CancelQuery, window, cx);
-                    })),
-            )
-    };
-    // A refresh keeps the rows it is replacing (`execute_and_then`'s
-    // `keep_rows`), and a centred spinner over rows the user is still reading
-    // hides the data this pane is for. So every state that has rows behind it
-    // falls through to the grid, and the status bar says the run is going.
-    // The spinner is only for the wait before the first row.
+    // A refresh leaves the old rows readable. Only the status bar shows
+    // progress once there are rows on screen.
     let has_rows = results.read(cx).delegate().rows_count(cx) > 0;
 
     // The two loading states, overlaid on the grid rather than replacing it
@@ -2907,20 +3005,10 @@ fn render_result_body(
     // handle names -- the window is left with a focused handle no element
     // tracks, and no dispatch path for anything, `secondary-w` included.
     let loading = match query {
-        // A preview runs the moment its tab is shown, so an idle one is a
-        // tab that is about to run rather than one waiting to be asked. It has
-        // nothing to cancel yet, though, which is the whole difference here.
-        QueryState::Idle if query_tab.is_none() && !has_rows => Some(centered(spinner())),
-        QueryState::Running { .. } if !has_rows => Some(centered(
-            div()
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap(px(layout::SPACE_MD))
-                .child(spinner())
-                .child(cancel(cx))
-                .into_any_element(),
-        )),
+        QueryState::Idle if query_tab.is_none() && !has_rows => {
+            Some(centered(quiet_line("Waiting for preview…".into())))
+        }
+        QueryState::Running { .. } if !has_rows => render_running(query, None, cx).map(centered),
         _ => None,
     };
 
@@ -2932,14 +3020,7 @@ fn render_result_body(
     });
     let message = match query {
         _ if run_messages.is_some() => run_messages,
-        QueryState::Idle if query_tab.is_some() => Some(centered(
-            key_hint(
-                t,
-                "secondary-enter",
-                "runs the selection or statement under the cursor",
-            )
-            .into_any_element(),
-        )),
+        QueryState::Idle => idle.map(centered),
         QueryState::Failed(error) => {
             let at = query_tab
                 .and_then(|tab| error_in_buffer(tab, cx))
@@ -2954,6 +3035,7 @@ fn render_result_body(
                 &error.message,
                 &position,
                 jump,
+                scope,
                 disconnected,
                 cx,
             ))
@@ -3410,37 +3492,61 @@ fn render_query_error(
     message: &str,
     position: &str,
     jump: Option<String>,
+    scope: &str,
     disconnected: bool,
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
     let t = *theme(cx);
     let code = fonts(cx).editor.clone();
     let copied = message.to_string();
+    let danger: Hsla = t.danger.into();
+    // Keep recovery actions in reach even for a long server diagnostic.
     selectable_text_floor(div(), cx)
         .size_full()
-        .p(px(layout::SPACE_LG))
+        .min_h_0()
         .flex()
         .flex_col()
-        .gap(px(layout::SPACE_MD))
         .child(
             div()
-                .font_family(code)
-                .text_color(t.danger)
-                .child(SelectableText::new(
-                    "query-error",
-                    format!("{message}{position}"),
-                )),
-        )
-        .child(
-            div()
+                .flex_shrink_0()
                 .flex()
+                .flex_wrap()
+                .items_center()
+                .bg(danger.opacity(0.075))
+                .border_b_1()
+                .border_color(danger.opacity(0.20))
+                .px(px(layout::SPACE_MD))
+                .py(px(layout::SPACE_XS))
                 .gap(px(layout::SPACE_SM))
                 .child(
-                    button("copy-error", "Copy error", Tone::Quiet, Control::Compact, t)
-                        .debug_selector(|| "copy-error".into())
-                        .on_click(move |_, _, cx| {
-                            copy_to_clipboard(ClipboardItem::new_string(copied.clone()), cx)
+                    icon(icon::INFO)
+                        .size(px(layout::chrome(layout::ICON_SIZE)))
+                        .text_color(t.danger),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.danger)
+                        .child(if disconnected {
+                            "Connection failed"
+                        } else {
+                            "Query failed"
                         }),
+                )
+                .child(
+                    icon_label_button(
+                        "copy-error",
+                        icon::COPY,
+                        "Copy error",
+                        Tone::Quiet,
+                        Control::Compact,
+                        t,
+                    )
+                    .debug_selector(|| "copy-error".into())
+                    .on_click(move |_, _, cx| {
+                        copy_to_clipboard(ClipboardItem::new_string(copied.clone()), cx)
+                    }),
                 )
                 .when_some(jump, |row, label| {
                     row.child(
@@ -3454,6 +3560,21 @@ fn render_query_error(
                 .when(disconnected, |row| {
                     row.child(reconnect_button("reconnect-from-error", t))
                 }),
+        )
+        .child(
+            div()
+                .id("query-error-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .smooth_scroll(&smooth_scoped("query-error-scroll", scope, cx))
+                .p(px(layout::SPACE_MD))
+                .font_family(code)
+                .text_color(t.text)
+                .child(SelectableText::new(
+                    "query-error",
+                    format!("{message}{position}"),
+                )),
         )
         .into_any_element()
 }
@@ -4441,8 +4562,9 @@ fn relation_preview(session: &Session) -> Option<(Option<usize>, usize, bool)> {
     })
 }
 
-/// A run in flight, in the status bar in place of the pager: how long
-/// it has taken, the rows that have streamed in so far, and the way to stop it.
+/// The status bar and the empty grid share the elapsed clock and Cancel.
+/// The clock ticks once a second. A repeating spinner here would redraw the
+/// whole window at display speed for the duration of a query.
 pub(crate) fn render_running(
     query: &QueryState,
     results: Option<&Entity<TableState<ResultGrid>>>,
@@ -4890,12 +5012,27 @@ pub(crate) fn render_transaction(
     Some(control.into_any_element())
 }
 
+/// Give each chip its first position in the dragged order, falling back to
+/// the default order for unplaced chips. Closed tabs leave gaps in the ranks
+/// but have no element to draw.
+fn flat_chips<T>(keys: &[TabKey], chips: Vec<T>, order: &[TabKey]) -> Vec<(usize, T)> {
+    let mut positions = HashMap::with_capacity(keys.len());
+    for (rank, key) in order.iter().chain(keys).enumerate() {
+        positions.entry(key).or_insert(rank);
+    }
+    let mut placed: Vec<_> = keys
+        .iter()
+        .zip(chips)
+        .map(|(key, chip)| (positions[key], chip))
+        .collect();
+    placed.sort_by_key(|(rank, _)| *rank);
+    placed
+}
+
 /// The tab strip. It sits directly above the tab's surface and starts where the
 /// editor's text does, so a tab labels the surface under it rather than the
-/// window. No tab has a fill: every toggle under the strip is a pill, and a
-/// tab drawn as one more pill would read as one more toggle. The tab in front
-/// is its name at full ink over a rail on the strip's hairline; the rest are
-/// muted names that show a faint rail under the pointer.
+/// window. The active tab sits over a rail on the strip's hairline. Glass
+/// adds a tint to keep the active label legible against the backdrop.
 #[allow(clippy::too_many_arguments)]
 fn render_tab_strip(
     front: &Profile,
@@ -4937,10 +5074,17 @@ fn render_tab_strip(
             .pl(px(layout::SPACE_SM))
             .pr(px(layout::SPACE_XS))
             .map(|tab| match active {
-                true => tab.text_color(t.text),
-                false => tab
-                    .text_color(t.text_muted)
-                    .hover(|style| style.text_color(t.text)),
+                true => tab.text_color(t.text).when(t.is_glass, |tab| {
+                    tab.bg(t.element_active).font_weight(FontWeight::MEDIUM)
+                }),
+                false => tab.text_color(t.text_muted).hover(|style| {
+                    let style = style.text_color(t.text);
+                    if t.is_glass {
+                        style.bg(t.element_hover)
+                    } else {
+                        style
+                    }
+                }),
             })
     };
     // Colour marks the one tab that matters: behind it, every icon is the
@@ -5158,6 +5302,14 @@ fn render_tab_strip(
             .into_any_element()
     };
 
+    let file_label = crate::explorer::file_labeler(
+        profiles
+            .iter()
+            .flat_map(|profile| &profile.session.queries)
+            .filter_map(|tab| tab.file.as_ref())
+            .map(|file| file.path.as_path()),
+    );
+
     // The chips of one connection, in the order its strip keeps them.
     let chips_of = |index: usize, profile: &Profile| -> Vec<(usize, AnyElement)> {
         let session = &profile.session;
@@ -5252,14 +5404,7 @@ fn render_tab_strip(
                         this,
                         saved_query_icon(profile.config.engine().syntax()),
                     ))
-                    .child(name_label(crate::explorer::file_label(
-                        &path,
-                        profiles
-                            .iter()
-                            .flat_map(|profile| &profile.session.queries)
-                            .filter_map(|tab| tab.file.as_ref())
-                            .map(|file| file.path.as_path()),
-                    )))
+                    .child(name_label(file_label(&path)))
                     .children(context_label(profile, this))
                     .child(
                         // An unsaved file's dot sits where the close button
@@ -5381,26 +5526,19 @@ fn render_tab_strip(
                 .map(|chip| wire(chip, TabKey::Object(id), index, this))
         }));
 
-        // Left to right as the user dragged them; a chip they have not placed yet
-        // follows the placed ones.
         let default_keys = session.default_chips();
-        let order = session.strip_order();
-        let mut placed: Vec<(TabKey, AnyElement)> = default_keys.into_iter().zip(tabs).collect();
-
-        if pane.is_none() {
-            placed.sort_by_key(|(key, _)| order.iter().position(|placed| placed == key));
-        }
-        placed
+        let Some(pane) = pane else {
+            return flat_chips(&default_keys, tabs, &session.tab_order);
+        };
+        default_keys
             .into_iter()
+            .zip(tabs)
             .filter_map(|(key, chip)| {
-                let position = if let Some(p) = pane {
-                    let tab = session.tab_of(&key)?;
-                    p.tabs
-                        .iter()
-                        .position(|v| v.profile == profile.id && v.tab == tab)?
-                } else {
-                    0
-                };
+                let tab = session.tab_of(&key)?;
+                let position = pane
+                    .tabs
+                    .iter()
+                    .position(|v| v.profile == profile.id && v.tab == tab)?;
                 Some((position, chip))
             })
             .collect()
@@ -5690,6 +5828,7 @@ fn render_query_toolbar(
         .gap(px(layout::SPACE_SM))
         .id("query-toolbar")
         .overflow_x_scroll()
+        .when(t.is_glass, |bar| bar.bg(t.surface.alpha(0.42)).border_b_1())
         // Between the buffer and this bar; the split's handle is under it.
         .border_t_1()
         .border_color(t.border)
@@ -5726,7 +5865,14 @@ fn query_actions(
     // Tab ids repeat across connections. Never run a different buffer
     // if the target changed between pointer down and release.
     let owns_buffer = move |workspace: &Workspace| workspace.owns_query_editor(editor);
-    let run = if split {
+    let run = if t.is_glass {
+        let enabled = !split || !matches!(tab.query, QueryState::Running { .. });
+        crate::ui::accent_button("run-query", "Run", enabled, Control::Compact, t, cx).child(
+            icon(icon::RUN)
+                .size(px(layout::chrome(layout::TEXT_SM)))
+                .text_color(t.on_accent),
+        )
+    } else if split {
         icon_label_button(
             "run-query",
             icon::RUN,
@@ -6267,6 +6413,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn flat_strip_keeps_the_first_placement_then_the_unplaced_chips_in_default_order() {
+        use TabKey::{File, Object, Unsaved};
+        let keys = [Unsaved(1), Unsaved(2), File("daily.sql".into()), Object(1)];
+        let order = [Object(4), Object(1), Unsaved(2), Object(1)];
+        let placed = flat_chips(&keys, vec!["one", "two", "daily", "table"], &order);
+        let chips: Vec<_> = placed.into_iter().map(|(_, chip)| chip).collect();
+        assert_eq!(chips, ["table", "two", "one", "daily"]);
+    }
+
+    #[test]
     fn a_read_cancelled_before_its_first_row_never_says_it_completed() {
         assert_eq!(
             empty_outcome(true, None),
@@ -6429,6 +6585,7 @@ mod tests {
         cx.update(|cx| {
             gpui_component::init(cx);
             cx.set_global(crate::theme::Fonts::default());
+            cx.set_global(crate::theme::Theme::glass());
             cx.bind_keys(crate::keybindings::build_bindings(&overrides));
         });
         cx.add_window_view(|window, cx| {

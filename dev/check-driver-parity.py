@@ -56,10 +56,10 @@ EDITS = {
 }
 
 
-def build(downloaded):
+def build(mode):
     command = ["cargo", "test", "--profile", "release", "--locked", "--bin", "dbdelve",
                "--no-run", "--message-format=json-render-diagnostics"]
-    if downloaded:
+    if mode == "desktop":
         command += ["--no-default-features", "--features", "desktop"]
     output = subprocess.check_output(command, text=True)
     artifacts = [json.loads(line) for line in output.splitlines()]
@@ -67,6 +67,17 @@ def build(downloaded):
                if item["reason"] == "compiler-artifact" and item.get("executable")
                and item["target"]["name"] == "dbdelve" and item["profile"]["test"]]
     return binary
+
+
+def binaries(directory):
+    if directory is None:
+        bundled, desktop = build("bundled"), build("desktop")
+    else:
+        directory = directory.resolve(strict=True)
+        bundled, desktop = directory / "bundled", directory / "desktop"
+    if os.path.samefile(bundled, desktop):
+        raise RuntimeError("Both builds point to the same executable")
+    return bundled, desktop
 
 
 def select(tests, driver):
@@ -107,10 +118,20 @@ def run(binary, cases, env):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--workers", type=Path, required=True)
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--build-only", choices=("bundled", "desktop"),
+                        help="compile one release test executable and print its path")
+    source.add_argument("--binaries", type=Path,
+                        help="use prebuilt bundled and desktop executables from this directory")
+    parser.add_argument("--workers", type=Path)
     parser.add_argument("--driver", choices=["all", *EXTRA], default="all")
-    parser.add_argument("--results", type=Path, required=True)
+    parser.add_argument("--results", type=Path)
     args = parser.parse_args()
+    if args.build_only:
+        print(build(args.build_only))
+        return
+    if not args.workers or not args.results:
+        parser.error("--workers and --results are required for the comparison")
     drivers = list(EXTRA) if args.driver == "all" else [args.driver]
     workers = args.workers.resolve(strict=True)
     for driver in drivers:
@@ -118,9 +139,7 @@ def main():
         if subprocess.check_output([path, "--driver-check"], text=True, timeout=10).strip() != driver:
             raise RuntimeError(f"Invalid worker: {path}")
     args.results.mkdir(parents=True, exist_ok=True)
-    bundled, desktop = build(False), build(True)
-    if os.path.samefile(bundled, desktop):
-        raise RuntimeError("Both builds point to the same executable")
+    bundled, desktop = binaries(args.binaries)
     cases = {}
     for mode, binary in [("bundled", bundled), ("downloaded", desktop)]:
         env = os.environ.copy()

@@ -38,7 +38,8 @@ use crate::{
     },
     explain::{self, Plan, analysis::Analysis},
     explorer::{
-        ExplorerLeaf, Member, ObjectKind, ObjectRef, Pin, Shortcut, ShortcutDatabase, Shortcuts,
+        ExplorerLeaf, Folder, Member, ObjectKind, ObjectRef, Pin, Shortcut, ShortcutDatabase,
+        Shortcuts, folder_name_key,
     },
     filter::{
         Conjunction, FilterBar, FilterRow, applied_filters, filter_bars, restored_filter,
@@ -1330,6 +1331,31 @@ fn restored_member(stored: &store::StoredShortcut) -> Option<Member> {
     }))
 }
 
+fn unique_shortcuts<T: Eq + std::hash::Hash>(
+    stored: &[store::StoredShortcut],
+    restore: impl Fn(&store::StoredShortcut) -> Option<T>,
+) -> Vec<T> {
+    let mut items = Vec::with_capacity(stored.len());
+    // A small folder costs less to scan than to index.
+    if stored.len() <= 32 {
+        for item in stored.iter().filter_map(restore) {
+            if !items.contains(&item) {
+                items.push(item);
+            }
+        }
+        return items;
+    }
+
+    // Borrow the restored entries instead of cloning every object name
+    // into the index. Release the borrows before compacting the vector.
+    items.extend(stored.iter().filter_map(restore));
+    let mut seen = HashSet::with_capacity(items.len());
+    let keep: Vec<_> = items.iter().map(|item| seen.insert(item)).collect();
+    let mut keep = keep.into_iter();
+    items.retain(|_| keep.next().expect("one decision per shortcut"));
+    items
+}
+
 /// A profile's folders and pins as read back, less any entry this build
 /// cannot read and any that repeats one before it, which a hand-edited file
 /// can hold and the tree cannot: an id may be in it once.
@@ -1338,32 +1364,29 @@ pub(crate) fn restored_shortcuts(
     pins: &[store::StoredShortcut],
 ) -> Shortcuts {
     let mut shortcuts = Shortcuts::default();
+    // Folder names are unique ignoring case, but a pin must name the
+    // folder exactly. Keep the first spelling for both checks.
+    let mut names = HashSet::new();
+    let mut spellings = HashSet::new();
     for folder in folders {
-        if shortcuts.add_folder(folder.name.trim()).is_err() {
+        let name = folder.name.trim();
+        let Ok(key) = folder_name_key(name) else {
+            continue;
+        };
+        if !names.insert(key) {
             continue;
         }
-        let name = folder.name.trim();
-        for member in folder.members.iter().filter_map(restored_member) {
-            if !shortcuts.holds(name, &member) {
-                shortcuts.toggle(name, member);
-            }
-        }
+        spellings.insert(name);
+        shortcuts.folders.push(Folder {
+            name: name.to_string(),
+            members: unique_shortcuts(&folder.members, restored_member),
+        });
     }
-    for stored in pins {
-        let pin = match &stored.folder {
-            Some(name) if shortcuts.folder(name.trim()).is_some() => {
-                Pin::Folder(name.trim().to_string())
-            }
-            Some(_) => continue,
-            None => match restored_member(stored) {
-                Some(member) => Pin::Member(member),
-                None => continue,
-            },
-        };
-        if !shortcuts.pinned(&pin) {
-            shortcuts.toggle_pin(pin);
-        }
-    }
+    shortcuts.pins = unique_shortcuts(pins, |stored| match &stored.folder {
+        Some(name) if spellings.contains(name.trim()) => Some(Pin::Folder(name.trim().to_string())),
+        Some(_) => None,
+        None => restored_member(stored).map(Pin::Member),
+    });
     shortcuts
 }
 
@@ -2048,8 +2071,7 @@ impl Session {
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) -> Self {
-        let explorer_filter =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Filter queries and objects…"));
+        let explorer_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter…"));
         cx.subscribe(&explorer_filter, {
             let id = id.clone();
             move |workspace, _, event: &InputEvent, cx| {
@@ -2427,7 +2449,7 @@ impl Session {
     /// it, when anything was unbound.
     pub(crate) fn unbind_duplicates(
         &mut self,
-        mut held: HashSet<PathBuf>,
+        held: &mut HashSet<PathBuf>,
         cx: &App,
     ) -> Option<String> {
         let mut unbound = None;
@@ -5113,7 +5135,7 @@ impl OpenedObject {
             let routine = schema
                 .routines
                 .iter()
-                .find(|routine| routine_name(routine) == stored.name)?;
+                .find(|routine| matches_routine_name(routine, &stored.name))?;
             Some(Self::Routine {
                 schema: schema.name.clone(),
                 routine: routine.clone(),
@@ -5194,6 +5216,16 @@ pub(crate) fn catalog_relation<'a>(
 /// several routines with the same name and nothing else to tell them apart.
 pub(crate) fn routine_name(routine: &Routine) -> String {
     format!("{}({})", routine.name, routine.identity_arguments)
+}
+
+/// Compare with [`routine_name`] without allocating a label for every candidate.
+/// Strip the known name whole, since the identifier itself can contain '('.
+pub(crate) fn matches_routine_name(routine: &Routine, label: &str) -> bool {
+    label
+        .strip_prefix(&routine.name)
+        .and_then(|rest| rest.strip_prefix('('))
+        .and_then(|rest| rest.strip_suffix(')'))
+        == Some(routine.identity_arguments.as_str())
 }
 
 // One per open tab, and a routine tab is the rarity: boxing the relation's
@@ -6031,6 +6063,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn routine_labels_match_whole_names_and_arguments() {
+        let mut routine = Routine {
+            name: "測(試)".into(),
+            kind: crate::db::RoutineKind::Function,
+            identity_arguments: String::new(),
+            result_type: String::new(),
+            language: String::new(),
+            definition: String::new(),
+        };
+        for arguments in ["", "x numeric(12,2)", "x text"] {
+            routine.identity_arguments = arguments.into();
+            for label in [
+                "測(試)()",
+                "測(試)(x numeric(12,2))",
+                "測(試)(x text)",
+                "測(試)",
+                "測(試)(x text) ",
+            ] {
+                assert_eq!(
+                    matches_routine_name(&routine, label),
+                    routine_name(&routine) == label
+                );
+            }
+        }
+    }
+
+    #[test]
     fn a_postgres_failure_ahead_of_the_end_keeps_the_transaction_open() {
         let failed = DbError {
             message: "division by zero".into(),
@@ -6454,6 +6513,24 @@ mod tests {
     }
 
     #[test]
+    fn large_pin_lists_keep_the_first_occurrence_in_saved_order() {
+        let pins: Vec<_> = (0..40)
+            .rev()
+            .cycle()
+            .take(100)
+            .map(|n| store::StoredShortcut {
+                query: Some(n.to_string()),
+                ..Default::default()
+            })
+            .collect();
+        let expected: Vec<_> = (0..40)
+            .rev()
+            .map(|n| Pin::Member(Member::Query(n.to_string())))
+            .collect();
+        assert_eq!(restored_shortcuts(&[], &pins).pins, expected);
+    }
+
+    #[test]
     fn shortcuts_read_back_less_what_cannot_be_read_or_repeats() {
         let entry =
             |query: Option<&str>, folder: Option<&str>, kind: Option<&str>| store::StoredShortcut {
@@ -6470,6 +6547,7 @@ mod tests {
                 members: vec![
                     entry(None, None, Some("table")),
                     entry(None, None, Some("view")),
+                    entry(None, None, Some("table")),
                     entry(None, None, Some("trigger")),
                     entry(Some("daily"), None, None),
                 ],
@@ -6480,7 +6558,8 @@ mod tests {
             },
         ];
         let pins = [
-            entry(None, Some("Hot"), None),
+            entry(None, Some("hot"), None),
+            entry(None, Some(" Hot "), None),
             entry(None, Some("Gone"), None),
             entry(Some("daily"), None, None),
             entry(Some("daily"), None, None),

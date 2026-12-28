@@ -89,9 +89,9 @@ impl Stream {
         batch.started = false;
         write(self.0, COLUMNS, &encode(&columns).unwrap());
     }
-    pub(in crate::db) fn push(&self, row: Row) {
+    pub(in crate::db) fn push(&self, text: &str, ends: &[u32]) {
         let mut batch = self.1.lock().unwrap();
-        batch.rows.push(row);
+        batch.rows.push(text, ends);
         if !batch.started || batch.rows.full() {
             batch.started = true;
             self.flush(&mut batch);
@@ -118,7 +118,7 @@ impl Call {
             let mut batch = rows::Batch::default();
             let mut tags = std::mem::take(&mut result.cell_types).into_iter();
             for row in std::mem::take(&mut result.rows) {
-                batch.push(row);
+                batch.push(&row.text, &row.ends);
                 if let Some(types) = tags.next() {
                     batch.tags.0.push(types);
                 }

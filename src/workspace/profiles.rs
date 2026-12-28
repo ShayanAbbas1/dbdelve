@@ -26,7 +26,7 @@ use crate::sidebar::OPEN_ROWS_CAP;
 use crate::sql::{Destructive, Mode};
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// How long [`Workspace::remember_profiles_soon`] waits after the last change.
 const PROFILES_SETTLE: std::time::Duration = std::time::Duration::from_millis(500);
@@ -402,9 +402,29 @@ impl Workspace {
         Ok(())
     }
 
-    pub(crate) fn restore_profile(
+    pub(super) fn restore_profiles(
+        &mut self,
+        profiles: Vec<store::StoredProfile>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // The first tab on a file keeps it. Carry those paths across the
+        // restore so later profiles need not revisit every earlier tab.
+        let mut held = self
+            .profiles
+            .iter()
+            .flat_map(|profile| &profile.session.queries)
+            .filter_map(|tab| Some(tab.file.as_ref()?.path.clone()))
+            .collect();
+        for stored in profiles {
+            self.restore_profile(stored, &mut held, window, cx);
+        }
+    }
+
+    fn restore_profile(
         &mut self,
         stored: store::StoredProfile,
+        held: &mut HashSet<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -501,12 +521,6 @@ impl Workspace {
         if !notice.is_empty() {
             session.notice = Some(notice.join(" "));
         }
-        let held = self
-            .profiles
-            .iter()
-            .flat_map(|profile| &profile.session.queries)
-            .filter_map(|tab| Some(tab.file.as_ref()?.path.clone()))
-            .collect();
         if let Some(message) = session.unbind_duplicates(held, cx) {
             session.notice.get_or_insert(message);
         }
@@ -635,7 +649,9 @@ impl Workspace {
             session,
         });
         // The saved queries are listed before anything has connected.
-        self.refresh_explorer(&id, cx);
+        // Workspace::new builds the shared tree once the projects and the
+        // active profile are known. Only this session's tree is ready now.
+        self.rebuild_profile_tree(&id, false, None, cx);
     }
 
     // Eight, because a connection is eight things and a struct holding them for
@@ -4320,8 +4336,22 @@ impl Workspace {
         opening: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        // Once the window is live, catalog and query changes must reach
+        // both trees together.
+        if self.rebuild_profile_tree(id, keep, opening, cx) {
+            self.rebuild_connections(cx);
+        }
+    }
+
+    fn rebuild_profile_tree(
+        &mut self,
+        id: &str,
+        keep: bool,
+        opening: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(profile) = self.profiles.iter().find(|profile| profile.id == id) else {
-            return;
+            return false;
         };
         let filter = profile.session.explorer_filter.read(cx).value();
         let explorer = explorer_content(profile, &filter, self.settings.files_order);
@@ -4330,13 +4360,8 @@ impl Workspace {
         let (mut folds, selected) = match keep {
             true => {
                 let state = tree.read(cx);
-                let roots: Vec<_> = (0..)
-                    .map_while(|ix| state.entry(ix))
-                    .filter(|entry| entry.depth() == 0)
-                    .map(|entry| entry.item().clone())
-                    .collect();
                 let selected = state.selected_item().map(|item| item.id.clone());
-                (explorer::folds(&roots), selected)
+                (explorer::folds(explorer::roots(state)), selected)
             }
             false => (HashMap::new(), None),
         };
@@ -4370,10 +4395,7 @@ impl Workspace {
                 .or_else(|| super::tabs::front_index(tree, front.as_deref(), &shortcuts));
             tree.set_selected_index(row, cx);
         });
-        // Every landing of a catalog, routines, sizes, shortcuts or queries
-        // and every connect starting comes through here, so the connections
-        // tree is rebuilt from the same moments as this one and nowhere else.
-        self.rebuild_connections(cx);
+        true
     }
 
     pub(crate) fn activate(&mut self, index: usize, cx: &mut Context<Self>) {

@@ -4912,11 +4912,19 @@ impl RowBuilder {
 
     /// The row pushed since the last finish, and a fresh start either way.
     pub fn finish(&mut self) -> Result<Row, DbError> {
+        self.finish_with(Self::owned)
+    }
+
+    fn owned(text: &str, ends: &[u32]) -> Row {
+        Row {
+            text: text.into(),
+            ends: ends.into(),
+        }
+    }
+
+    fn finish_with<T>(&mut self, take: impl FnOnce(&str, &[u32]) -> T) -> Result<T, DbError> {
         let row = match std::mem::take(&mut self.overflowed) {
-            false => Ok(Row {
-                text: self.text.as_str().into(),
-                ends: self.ends.as_slice().into(),
-            }),
+            false => Ok(take(&self.text, &self.ends)),
             true => Err(plain_error(
                 "A row holds more than 2 GB of text, more than DBDelve can show.".into(),
             )),
@@ -4925,12 +4933,37 @@ impl RowBuilder {
         self.ends.clear();
         row
     }
+
+    #[cfg(feature = "native-clickhouse")]
+    fn finish_into(
+        &mut self,
+        feed: Option<&Feed>,
+        result: &mut QueryResult,
+        filled: bool,
+    ) -> Result<(), DbError> {
+        self.finish_with(|text, ends| {
+            result.bytes += text.len();
+            let Some(feed) = feed else {
+                return result.rows.push(Self::owned(text, ends));
+            };
+            if filled {
+                feed.fill();
+            }
+            // The outgoing batch copies both buffers before the builder
+            // resets. Owning them first would cost two allocations per row.
+            #[cfg(driver_worker)]
+            if let Some(stream) = &feed.0.stream {
+                return stream.push(text, ends);
+            }
+            feed.push(Self::owned(text, ends));
+        })
+    }
 }
 
 /// Serialized because a restored tab has to know which kind it is before the
 /// catalog that would say so has loaded -- and a table is what a profile
 /// written before the kind was stored gets read back as.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RelationKind {
     #[default]
@@ -4964,7 +4997,7 @@ pub struct Relation {
     pub rows: Option<u64>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum RoutineKind {
     Function,
     Procedure,
@@ -5141,26 +5174,52 @@ impl Catalog {
             (&self.database, &other.database),
             (Some(mine), Some(theirs)) if mine != theirs
         );
-        for mut schema in other.schemas {
+        self.merge_schemas(other.schemas, elsewhere, |existing, schema| {
+            existing.routines = schema.routines;
+            if !elsewhere {
+                existing.sequences = schema.sequences;
+            }
+        });
+    }
+
+    fn merge_schemas(
+        &mut self,
+        incoming: Vec<Schema>,
+        elsewhere: bool,
+        update: impl Fn(&mut Schema, Schema),
+    ) {
+        // A handful of lookups costs less than indexing every schema.
+        // Index by position so appending a new schema cannot invalidate it.
+        let mut positions = (incoming.len() >= 64).then(|| {
+            let mut positions = std::collections::HashMap::with_capacity(self.schemas.len());
+            for (i, schema) in self.schemas.iter().enumerate() {
+                positions.entry(schema.name.clone()).or_insert(i);
+            }
+            positions
+        });
+        for mut schema in incoming {
+            let at = match &positions {
+                Some(index) => index.get(&schema.name).copied(),
+                None => self
+                    .schemas
+                    .iter()
+                    .position(|held| held.name == schema.name),
+            };
+            if let Some(i) = at {
+                update(&mut self.schemas[i], schema);
+                continue;
+            }
             if elsewhere {
+                // A schema holding only another database's sequences is absent here.
+                if schema.routines.is_empty() {
+                    continue;
+                }
                 schema.sequences.clear();
             }
-            match self
-                .schemas
-                .iter_mut()
-                .find(|existing| existing.name == schema.name)
-            {
-                Some(existing) => {
-                    existing.routines = schema.routines;
-                    if !elsewhere {
-                        existing.sequences = schema.sequences;
-                    }
-                }
-                // A schema that held only those sequences is not this
-                // database's.
-                None if elsewhere && schema.routines.is_empty() => {}
-                None => self.schemas.push(schema),
+            if let Some(index) = &mut positions {
+                index.insert(schema.name.clone(), self.schemas.len());
             }
+            self.schemas.push(schema);
         }
     }
 
@@ -5205,16 +5264,9 @@ impl Catalog {
     /// holds only sequences.
     pub fn join_sequences(&mut self, sequences: Self) {
         self.database = self.database.take().or(sequences.database);
-        for schema in sequences.schemas {
-            match self
-                .schemas
-                .iter_mut()
-                .find(|existing| existing.name == schema.name)
-            {
-                Some(existing) => existing.sequences = schema.sequences,
-                None => self.schemas.push(schema),
-            }
-        }
+        self.merge_schemas(sequences.schemas, false, |existing, schema| {
+            existing.sequences = schema.sequences;
+        });
     }
 
     /// Write sizes and row estimates onto the relations already here, leaving
@@ -5666,7 +5718,7 @@ impl Feed {
     pub(crate) fn push(&self, row: Row) {
         #[cfg(driver_worker)]
         if let Some(stream) = &self.0.stream {
-            return stream.push(row);
+            return stream.push(&row.text, &row.ends);
         }
         let mut fed = self.lock();
         if let Some(bound) = self.0.bound {
@@ -9883,6 +9935,25 @@ mod tests {
                 .collect(),
             sequences: Vec::new(),
         }
+    }
+
+    #[test]
+    fn repeated_schema_names_update_the_first_match_even_after_appending() {
+        let mut catalog = Catalog {
+            schemas: vec![schema("one", &["a"], &[]), schema("one", &["b"], &[])],
+            ..Default::default()
+        };
+        let mut incoming = vec![schema("two", &[], &["old"]); 100];
+        incoming.push(schema("one", &[], &["first"]));
+        incoming.push(schema("two", &[], &["last"]));
+        catalog.merge(Catalog {
+            schemas: incoming,
+            ..Default::default()
+        });
+        assert_eq!(catalog.schemas.len(), 3);
+        assert_eq!(catalog.schemas[0].routines[0].name, "first");
+        assert!(catalog.schemas[1].routines.is_empty());
+        assert_eq!(catalog.schemas[2].routines[0].name, "last");
     }
 
     #[test]
