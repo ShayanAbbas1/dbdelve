@@ -59332,6 +59332,25 @@ fn dashboard_drawing_and_drill_down_work_from_the_keyboard(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+fn a_values_cte_runs_whole_from_the_editor_without_a_selection(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        let query = "WITH sales(month,revenue) AS (VALUES ('Jan',1),('Feb',2)) SELECT * FROM sales";
+        run_in_front(&workspace, cx, query);
+        assert_eq!(history_sql(&workspace, cx), [query]);
+        assert_eq!(buffer(&workspace, cx), query);
+        click_selector(cx, "chart-results");
+        click_selector(cx, "new-board");
+        assert_eq!(
+            workspace.read_with(cx, |w, _| w.board().unwrap().visible_rows()),
+            2
+        );
+        assert_eq!(history_sql(&workspace, cx), [query]);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn dashboard_exports_and_filters_series_after_empty_groups(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite_holding(cx, "

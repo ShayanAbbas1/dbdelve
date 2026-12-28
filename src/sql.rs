@@ -2677,6 +2677,12 @@ const STATEMENT_KINDS: [&str; 3] = ["statement", "block", "transaction"];
 
 fn collect_statements(tree: &Tree, sql: &str) -> Vec<Range<usize>> {
     let root = tree.root_node();
+    // A failed parse can return ERROR in place of the whole program.
+    // Its children may be just fragments of a CTE (even a bare VALUES).
+    // Recover the original statements, including their unread tails.
+    if root.is_error() {
+        return unread_pieces(sql, root).0;
+    }
     let mut cursor = root.walk();
     let mut statements: Vec<Range<usize>> = Vec::new();
     // Whether a `;` has closed the statement before this node. Read off the
@@ -2699,7 +2705,7 @@ fn collect_statements(tree: &Tree, sql: &str) -> Vec<Range<usize>> {
             // It can swallow the `;` that ends it -- and whole statements
             // after that, readable ones included -- so it is cut at its own
             // separators before anything is made of it.
-            let (pieces, closed) = unread_pieces(sql, node.byte_range());
+            let (pieces, closed) = unread_pieces(sql, node);
             let mut opened = false;
             for (index, piece) in pieces.into_iter().enumerate() {
                 // After a statement with no `;` between, the first piece is
@@ -2771,7 +2777,8 @@ fn collect_statements(tree: &Tree, sql: &str) -> Vec<Range<usize>> {
 /// server then rejects. Reading them would break Postgres, where `#` is an
 /// operator and `\` is not an escape -- the fix is a dialect here, not a
 /// bigger scanner, and it can wait for someone who hits it.
-fn unread_pieces(sql: &str, range: Range<usize>) -> (Vec<Range<usize>>, bool) {
+fn unread_pieces(sql: &str, node: Node<'_>) -> (Vec<Range<usize>>, bool) {
+    let range = node.byte_range();
     let text = sql.get(range.clone()).unwrap_or_default();
     let bytes = text.as_bytes();
     let mut pieces = Vec::new();
@@ -2783,7 +2790,18 @@ fn unread_pieces(sql: &str, range: Range<usize>) -> (Vec<Range<usize>>, bool) {
         let rest = &text[index..];
         index += match bytes[index] {
             b';' => {
-                pieces.extend(trim_range(sql, range.start + start..range.start + index));
+                // The surrounding parse can fail after recognizing an
+                // entire transaction or procedural block. Its internal
+                // separators must never make its statements run alone.
+                let pos = range.start + index;
+                if let Some(child) = node.first_child_for_byte(pos)
+                    && child.start_byte() <= pos
+                    && matches!(child.kind(), "transaction" | "block")
+                {
+                    index = child.end_byte() - range.start;
+                    continue;
+                }
+                pieces.extend(trim_range(sql, range.start + start..pos));
                 start = index + 1;
                 1
             }
@@ -8463,6 +8481,19 @@ mod tests {
             texts("PRAGMA note = 1 /*/ ; */; PRAGMA other"),
             vec!["PRAGMA note = 1 /*/ ; */", "PRAGMA other"]
         );
+    }
+
+    #[test]
+    fn a_values_cte_survives_an_error_at_the_root_of_the_tree() {
+        let cte = "WITH x(y) AS (VALUES ('a;b')) SELECT * FROM x";
+        let transaction = "BEGIN; SELECT 1; COMMIT";
+        assert_eq!(texts(cte), [cte]);
+        assert_eq!(texts(&format!("SELECT 9; {cte}")), ["SELECT 9", cte]);
+        assert_eq!(texts(&format!("{cte}; SELECT 42")), [cte, "SELECT 42"]);
+        assert_eq!(texts(&format!("{cte}; {cte}")), [cte, cte]);
+        assert_eq!(texts(&format!("{transaction}; {cte}")), [transaction, cte]);
+        let unfinished = format!("{cte} WHERE");
+        assert_eq!(texts(&unfinished), [unfinished.as_str()]);
     }
 
     #[test]
