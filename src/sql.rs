@@ -66,6 +66,29 @@ impl Buffer {
         }
     }
 
+    /// Completion needs each query's aliases, even inside a block or
+    /// procedure that must run as one unit. Keep GO boundaries and mask
+    /// bracketed names just as the execution parser does.
+    pub(crate) fn for_completion(engine: Engine, sql: &str) -> Self {
+        if !batches_on(engine) {
+            return Self::parse(sql);
+        }
+        let mut statements = Vec::new();
+        for batch in batches(sql) {
+            let (_, masked) = tsql_masked(&sql[batch.clone()]);
+            // Keep boundaries the grammar finds without a semicolon. It
+            // can also group a whole BEGIN ... END block, so look inside
+            // each range for separators outside names, strings and comments.
+            for range in statements_in(&masked) {
+                let (queries, _) = unread_pieces(&masked, range);
+                for query in queries {
+                    statements.push(batch.start + query.start..batch.start + query.end);
+                }
+            }
+        }
+        Self { statements }
+    }
+
     /// T-SQL is read a batch at a time, the way the server reads it: `GO`
     /// lines are hard boundaries that are never part of a statement, `[names]`
     /// are quoted, a routine's body runs to the end of its batch, and a
@@ -3005,14 +3028,10 @@ fn batches(sql: &str) -> Vec<Range<usize>> {
     batches
 }
 
-/// One batch's statements. The grammar finds the boundaries, reading each
-/// `[name]` as a `"name"` of the same length so a `;` or a `'` inside one
-/// separates nothing and every offset still points into `sql`. Then what T-SQL
-/// holds together is put back together: a routine's body to the end of the
-/// batch, and a `BEGIN … END` block (`CASE … END` counted too, as it closes on
-/// the same word) whole.
-fn tsql_statements(sql: &str, batch: Range<usize>) -> Vec<Range<usize>> {
-    let text = &sql[batch.clone()];
+/// One batch's words and text with bracketed names masked. The grammar reads
+/// each `[name]` as a `"name"` of the same length so a `;` or a `'` inside one
+/// separates nothing and every offset still points into `text`.
+fn tsql_masked(text: &str) -> (Vec<Range<usize>>, String) {
     let (words, brackets) = tsql_scan(text);
     let mut masked = text.as_bytes().to_vec();
     for bracket in brackets {
@@ -3025,7 +3044,15 @@ fn tsql_statements(sql: &str, batch: Range<usize>) -> Vec<Range<usize>> {
     // Every byte of a bracket is overwritten, continuation bytes included, so
     // what is left is still UTF-8.
     let masked = String::from_utf8(masked).unwrap_or_else(|_| text.to_string());
+    (words, masked)
+}
 
+/// For execution, put back together what T-SQL holds together: a routine's
+/// body to the end of the batch, and a `BEGIN … END` block (`CASE … END`
+/// counted too, as it closes on the same word) whole.
+fn tsql_statements(sql: &str, batch: Range<usize>) -> Vec<Range<usize>> {
+    let text = &sql[batch.clone()];
+    let (words, masked) = tsql_masked(text);
     let word = |index: usize| {
         words
             .get(index)

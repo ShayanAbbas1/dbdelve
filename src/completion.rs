@@ -939,7 +939,7 @@ impl SchemaCompletions {
         // Read with a literal in the gap, as it will be: without one, or with
         // its quote still open, the statement may end anywhere.
         let filled = format!("{}''{}", &sql[..gap.start], &sql[gap.end..]);
-        let statement = completion_buffer(&filled, self.engine)
+        let statement = sql::Buffer::for_completion(self.engine, &filled)
             .statement_at(gap.start)
             .filter(|range| range.start <= gap.start && range.end >= gap.start + 2)
             .unwrap_or(0..filled.len());
@@ -1317,7 +1317,7 @@ impl SchemaCompletions {
             return (Vec::new(), wanted);
         }
 
-        let statement = completion_buffer(sql, self.engine)
+        let statement = sql::Buffer::for_completion(self.engine, sql)
             .statement_at(offset)
             .filter(|range| range.contains(&word.start) || range.end >= word.start)
             .unwrap_or(0..sql.len());
@@ -2115,16 +2115,6 @@ fn qualifier_before(sql: &str, word_start: usize) -> Option<&str> {
     (start < dot).then(|| &sql[start..dot])
 }
 
-/// A bracketed name can contain a semicolon or a comment opener after
-/// an escaped bracket. Use the dialect's statement boundaries for it.
-fn completion_buffer(sql: &str, engine: Engine) -> sql::Buffer {
-    if engine.spec().sql.bracketed_names() && sql.contains('[') {
-        sql::Buffer::for_engine(engine, sql)
-    } else {
-        sql::Buffer::parse(sql)
-    }
-}
-
 /// What a caret inside no code is inside of.
 #[derive(Debug, PartialEq, Eq)]
 enum Enclosing {
@@ -2492,6 +2482,7 @@ fn room_for_value(mut rest: &str, engine: Engine) -> bool {
             "join",
             "and",
             "or",
+            "is",
             "then",
             "else",
             "end",
@@ -4554,6 +4545,22 @@ mod tests {
     }
 
     #[test]
+    fn a_postfix_is_predicate_leaves_room_for_the_missing_value() {
+        for predicate in ["IS TRUE", "IS NULL", "IS NOT NULL", "/*keep*/ IS NOT FALSE"] {
+            let sql = format!("SELECT status = | {predicate} FROM accounts");
+            assert_eq!(accepted(&sql), Some(sql.replace('|', "'draft'")), "{sql}");
+            assert_eq!(
+                values_on(Engine::DuckDb, &sql),
+                ["'draft'", "'in progress'"]
+            );
+        }
+        for value in ["NULL", "'draft'", "$1", "other_column"] {
+            let sql = format!("SELECT status = | {value} IS NULL FROM accounts");
+            assert!(values(&sql).is_empty(), "{sql}");
+        }
+    }
+
+    #[test]
     fn a_postfix_cast_leaves_room_for_the_value_it_casts() {
         for suffix in ["::ast", " ::ast", " /* cast */ ::ast"] {
             let sql = format!("UPDATE accounts SET status = |{suffix} WHERE id = 1");
@@ -4681,6 +4688,25 @@ mod tests {
         let sql = format!("INSERT INTO accounts(note) VALUES {rows}($$b$$)");
         let clean = code_with_routines(&sql, Engine::Postgres, true);
         assert_eq!(clean.matches("('')").count(), 4_001);
+    }
+
+    #[test]
+    fn queries_in_a_procedure_have_their_own_aliases() {
+        for sql in [
+            "CREATE PROC [p] AS SELECT a.id FROM accounts a; SELECT a.| FROM orders a",
+            "CREATE PROC p AS SELECT a.id FROM accounts a; SELECT a.| FROM orders a",
+            "CREATE PROC p AS SELECT a.id FROM accounts a; SELECT a.| FROM orders a WHERE note = '['",
+            "CREATE PROC [p] AS BEGIN SELECT a.id FROM accounts a; SELECT a.| FROM [orders] a; END",
+            "BEGIN SELECT a.id FROM accounts a; SELECT a.| FROM orders a WHERE note = '['; END",
+            "BEGIN SELECT a.id FROM accounts a; SELECT a.|, [x]];b], ';' /* ; */ FROM orders a; END",
+            "SELECT * FROM accounts a\nGO\nSELECT a.| FROM orders a",
+            "SELECT a.id FROM accounts a\nSELECT a.| FROM orders a",
+            "SELECT a.id FROM accounts a -- still separate\nSELECT a.| FROM [orders] a",
+        ] {
+            let fields = labels_on(Engine::SqlServer, sql);
+            assert!(fields.iter().any(|s| s == "total"), "{sql}");
+            assert!(!fields.iter().any(|s| s == "email"), "{sql}");
+        }
     }
 
     #[test]
