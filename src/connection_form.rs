@@ -17,9 +17,9 @@ use crate::{
     Workspace,
     db::{
         CloudSqlIp, CloudSqlTunnel, ConnectionConfig, Driver, Engine, ExternalConfig, Fields,
-        K8sResourceKind, K8sTunnel, Levels, MongoConfig, PasswordCommand, Plugin, PostgresConfig,
-        Properties, ServerConfig, SnowflakeConfig, SshTunnel, SslMode, SsmTunnel, Target,
-        check_time_zone, cloudsql, k8s, lists_only_itself, odbc_string,
+        K8sResourceKind, K8sTunnel, Levels, MongoConfig, PasswordCommand, PasswordPreset, Plugin,
+        PostgresConfig, PresetInputs, Properties, ServerConfig, SnowflakeConfig, SshTunnel,
+        SslMode, SsmTunnel, Target, check_time_zone, cloudsql, k8s, lists_only_itself, odbc_string,
         proxy::{self, Proxy, ProxyKind},
     },
     explorer::Shortcuts,
@@ -253,8 +253,8 @@ pub(crate) struct ConnectionForm {
     pub(crate) backdrop_shown: bool,
     /// The target the target-dependent placeholders were last written for,
     /// whether a service was typed then, the root certificate's, the secret
-    /// fields', and whether the host is an SRV name.
-    pub(crate) placeholders_for: Option<(Target, bool, &'static str, [&'static str; 4], bool)>,
+    /// fields', whether the host is an SRV name, and the user a preset names.
+    pub(crate) placeholders_for: Option<PlaceholdersFor>,
     /// The URL field as of its last change, to tell a URL pasted whole from
     /// one being typed.
     pub(crate) last_url: SharedString,
@@ -266,6 +266,13 @@ pub(crate) struct ConnectionForm {
     /// target for as long as the field still holds it. `None` when the host
     /// came from a profile or a URL, which nothing rewrites.
     pub(crate) auto_host: Option<&'static str>,
+    /// The command a preset last wrote into Password command, which follows
+    /// the fields it was made from while the field still holds it.
+    pub(crate) auto_password_command: Option<String>,
+    /// The command the form was opened on, where it was just what a preset
+    /// writes from the fields saved beside it. Not followed, only known again
+    /// once those fields have changed.
+    opened_preset_command: Option<String>,
     /// What a duplicate takes from the connection it copies, given on save.
     pub(crate) shortcuts: Shortcuts,
     pub(crate) folds: BTreeMap<String, bool>,
@@ -891,6 +898,7 @@ impl ConnectionForm {
             &k8s_kubeconfig,
             &k8s_kubectl,
             &cloud_sql_instance,
+            &cloud_sql_gcloud,
             &cloud_sql_proxy,
             &cloud_sql_credentials,
             &cloud_sql_impersonate,
@@ -1055,6 +1063,8 @@ impl ConnectionForm {
             last_url: SharedString::default(),
             auto_name: String::new(),
             auto_host,
+            auto_password_command: None,
+            opened_preset_command: None,
             shortcuts: Shortcuts::default(),
             folds: BTreeMap::new(),
             _subscriptions: subscriptions,
@@ -1064,6 +1074,9 @@ impl ConnectionForm {
         // a field is clicked. So the field the user is meant to start in asks
         // for focus the moment it is mounted.
         form.needs_focus = Some(form.lead_field());
+        if form.holds_unedited_preset(cx) {
+            form.opened_preset_command = form.typed_password_command(cx);
+        }
         form
     }
 
@@ -1700,6 +1713,7 @@ impl ConnectionForm {
     /// Written whenever any of that has changed since, along with a new
     /// form's Host while it still holds the one the app wrote.
     pub(crate) fn sync_placeholders(&mut self, window: &mut Window, cx: &mut App) {
+        self.follow_password_preset(window, cx);
         if self
             .auto_host
             .is_some_and(|written| self.host.read(cx).value().trim() != written)
@@ -1744,12 +1758,17 @@ impl ConnectionForm {
             }
         });
         let srv_name = self.host_is_srv_name();
+        let preset_user = self
+            .current_password_preset(cx)
+            .and_then(|preset| self.target().preset_user(preset))
+            .filter(|_| !beside_a_service);
         let written = (
             self.target(),
             beside_a_service,
             root_certificate,
             secrets,
             srv_name,
+            preset_user,
         );
         let host = prefilled_host(self.target(), beside_a_service, srv_name);
         if let Some(written_host) = self.auto_host
@@ -1800,7 +1819,7 @@ impl ConnectionForm {
             (&self.host, blank.host.into()),
             (&self.port, blank.port.into()),
             (&self.database, blank.database.into()),
-            (&self.user, blank.user.into()),
+            (&self.user, preset_user.unwrap_or(blank.user).into()),
             (&self.path, blank.path.into()),
         ] {
             input.update(cx, |input, cx| {
@@ -1822,6 +1841,183 @@ impl ConnectionForm {
     /// The command typed, where the target runs one.
     pub(crate) fn typed_password_command(&self, cx: &App) -> Option<String> {
         typed_command(self.target(), &self.password_command.read(cx).value())
+    }
+
+    /// The password commands on offer for the engine and tunnel picked.
+    pub(crate) fn password_presets(&self) -> Vec<PasswordPreset> {
+        self.target()
+            .password_presets(self.active_transport() == Transport::CloudSql)
+    }
+
+    /// The preset on offer that the command typed is.
+    pub(crate) fn current_password_preset(&self, cx: &App) -> Option<PasswordPreset> {
+        let command = self.typed_password_command(cx)?;
+        PasswordPreset::of(&command).filter(|preset| self.password_presets().contains(preset))
+    }
+
+    /// What a preset's command takes from the form. A tunnel's own fields
+    /// only while it is picked: under another they are out of sight.
+    fn preset_inputs(&self, cx: &App) -> PresetInputs {
+        let read = |field: &Entity<InputState>| field.read(cx).value().trim().to_string();
+        let under = |transport: Transport, field: &Entity<InputState>| match self.active_transport()
+            == transport
+        {
+            true => read(field),
+            false => String::new(),
+        };
+        PresetInputs {
+            host: read(&self.host),
+            gcloud: under(Transport::CloudSql, &self.cloud_sql_gcloud),
+            aws: under(Transport::Ssm, &self.ssm_aws_cli),
+            aws_profile: under(Transport::Ssm, &self.ssm_profile),
+            aws_region: under(Transport::Ssm, &self.ssm_region),
+        }
+    }
+
+    /// Fills in `preset`'s command and expiry over what the fields hold.
+    pub(crate) fn apply_password_preset(
+        &mut self,
+        preset: PasswordPreset,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.test = None;
+        self.error = None;
+        let filled = match preset.command(&self.preset_inputs(cx)) {
+            Ok(filled) => filled,
+            Err(error) => {
+                self.error = Some(error);
+                return;
+            }
+        };
+        self.auto_password_command = Some(filled.command.clone());
+        self.password_command
+            .update(cx, |input, cx| input.set_value(filled.command, window, cx));
+        self.password_expires.update(cx, |input, cx| {
+            input.set_value(filled.expires.to_string(), window, cx)
+        });
+        self.needs_focus = Some(match self.user.read(cx).value().trim().is_empty() {
+            true => self.user.clone(),
+            false => self.password_command.clone(),
+        });
+    }
+
+    /// Keeps a command a preset wrote in step with the fields it was made
+    /// from, until the user edits it: a gcloud path or a host is as likely
+    /// typed after the pick as before.
+    fn follow_password_preset(&mut self, window: &mut Window, cx: &mut App) {
+        let Some(written) = &self.auto_password_command else {
+            return;
+        };
+        if self.password_command.read(cx).value() != written.as_str() {
+            self.auto_password_command = None;
+            return;
+        }
+        let Some(filled) = self
+            .current_password_preset(cx)
+            .and_then(|preset| preset.command(&self.preset_inputs(cx)).ok())
+            .filter(|filled| filled.command != *written)
+        else {
+            return;
+        };
+        self.auto_password_command = Some(filled.command.clone());
+        self.password_command
+            .update(cx, |input, cx| input.set_value(filled.command, window, cx));
+        self.test = None;
+    }
+
+    /// Whether the command is exactly what a preset writes, now or when the
+    /// form was opened on it, so nothing is lost with it that picking the
+    /// preset does not bring back. One typed by hand to the same letters counts.
+    pub(crate) fn holds_unedited_preset(&self, cx: &App) -> bool {
+        let Some(command) = self.typed_password_command(cx) else {
+            return false;
+        };
+        [&self.auto_password_command, &self.opened_preset_command]
+            .into_iter()
+            .any(|written| written.as_deref() == Some(command.as_str()))
+            || PasswordPreset::of(&command).is_some_and(|preset| {
+                [self.preset_inputs(cx), PresetInputs::default()]
+                    .iter()
+                    .filter_map(|inputs| preset.command(inputs).ok())
+                    .any(|filled| filled.command == command)
+            })
+    }
+
+    /// What to know about a preset's command before it runs, for the lines
+    /// under the field. Asked of the command alone: one kept over a switch of
+    /// engine or tunnel still runs, on offer there or not.
+    pub(crate) fn password_preset_notes(&self, cx: &App) -> Vec<String> {
+        let Some(command) = self.typed_password_command(cx) else {
+            return Vec::new();
+        };
+        let Some(preset) = PasswordPreset::of(&command) else {
+            return Vec::new();
+        };
+        // Not offered there, but one typed for an ODBC driver may well work.
+        if self.target().fields() == Fields::ConnectionString {
+            return vec![
+                "The token goes to whatever server answers, unless the connection string has \
+                 the driver check its certificate."
+                    .into(),
+            ];
+        }
+        let mut notes = Vec::new();
+        let offered = self.password_presets().contains(&preset);
+        if !offered {
+            notes.push(format!(
+                "A {} token does not work with this engine and tunnel. Clear the command to sign \
+                 in another way.",
+                preset.label()
+            ));
+        }
+        notes.extend(self.unchecked_server_note(cx).map(String::from));
+        if offered {
+            let inputs = self.preset_inputs(cx);
+            notes.extend(preset.region_note(&command, &inputs.host));
+            // Followed until now, so the user has no reason to look at it.
+            if self.auto_password_command.as_deref() == Some(command.as_str())
+                && let Err(error) = preset.command(&inputs)
+            {
+                notes.push(format!("{error} The command was left as it was."));
+            }
+        }
+        notes
+    }
+
+    /// The warning that a token goes out before anything says who gets it.
+    /// Quiet through a tunnel, whose far end the user picked: dialled directly
+    /// or through a proxy, whoever answers at the address gets it.
+    fn unchecked_server_note(&self, cx: &App) -> Option<&'static str> {
+        if !matches!(
+            self.active_transport(),
+            Transport::Direct | Transport::Proxy
+        ) {
+            return None;
+        }
+        let checks_name = self.sslmode == SslMode::VerifyFull;
+        // Verify CA reads no name, so without a CA of its own any server with
+        // a publicly trusted certificate passes.
+        let pinned = self.sslmode == SslMode::VerifyCa
+            && !self.root_certificate.read(cx).value().trim().is_empty();
+        if checks_name || pinned {
+            return None;
+        }
+        Some(match (self.typed_service(cx), self.sslmode) {
+            // The service may set either, which the form cannot see.
+            (Some(_), _) => {
+                "Unless the service checks the server's certificate against the cloud's CA, the \
+                 token goes to whatever server answers."
+            }
+            (None, SslMode::VerifyCa) => {
+                "Verify CA without a Root certificate accepts any server with a publicly trusted \
+                 certificate, and the token goes to it. Set the cloud's CA as Root certificate."
+            }
+            (None, _) => {
+                "The token goes to whatever server answers. To check it first, choose Verify CA \
+                 or Verify Full under Encryption, with the cloud's CA as Root certificate."
+            }
+        })
     }
 
     /// Whether the login is signed with credentials the AWS SDK resolves,
@@ -2130,6 +2326,16 @@ pub(crate) fn keep_schema(config: &mut ConnectionConfig, current: &ConnectionCon
 pub(crate) fn starting_mode(copied_from: Option<Mode>) -> Mode {
     copied_from.unwrap_or(Mode::ReadOnly)
 }
+
+/// See `placeholders_for`.
+type PlaceholdersFor = (
+    Target,
+    bool,
+    &'static str,
+    [&'static str; 4],
+    bool,
+    Option<&'static str>,
+);
 
 /// What a blank field means, field by field.
 pub(crate) struct Placeholders {

@@ -33985,6 +33985,360 @@ fn cloud_sql_advanced_collapse_restores_focus_and_keeps_paths(cx: &mut TestAppCo
 }
 
 #[gpui::test]
+fn the_iam_login_button_fills_the_command_and_moves_the_focus(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(1800.)));
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.new_connection_in(None, window, cx);
+            let form = workspace.form.as_mut().unwrap();
+            form.transport = Transport::CloudSql;
+            form.cloud_sql_gcloud
+                .update(cx, |input, cx| input.set_value("/opt/g/gcloud", window, cx));
+            form.user
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            form.test = Some(ConnectionTest::Passed(None));
+            cx.notify();
+        });
+        settle(cx);
+        assert!(cx.debug_bounds("cloud-sql-iam-set").is_none());
+        let bounds = cx.debug_bounds("cloud-sql-iam").expect("button drawn");
+        cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+        settle(cx);
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            let form = workspace.form.as_ref().unwrap();
+            let command = form.password_command.read(cx).value().to_string();
+            assert!(command.contains("/opt/g/gcloud"), "{command}");
+            assert!(command.ends_with(" sql generate-login-token"), "{command}");
+            assert_eq!(form.password_expires.read(cx).value(), "3000");
+            assert!(form.test.is_none());
+            assert!(form.user.focus_handle(cx).is_focused(window));
+            assert_eq!(
+                form.user.read(cx).presentation().placeholder().to_string(),
+                "Required: Google account email"
+            );
+        });
+        assert!(cx.debug_bounds("cloud-sql-iam").is_none());
+        assert!(cx.debug_bounds("cloud-sql-iam-set").is_some());
+
+        // Another command names no Google account.
+        workspace.update_in(cx, |workspace, window, cx| {
+            let form = workspace.form.as_ref().unwrap();
+            form.password_command
+                .update(cx, |input, cx| input.set_value("printf token", window, cx));
+            cx.notify();
+        });
+        settle(cx);
+        workspace.read_with(cx, |workspace, cx| {
+            let form = workspace.form.as_ref().unwrap();
+            assert_eq!(
+                form.user.read(cx).presentation().placeholder().to_string(),
+                "System login name"
+            );
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_password_preset_picked_from_the_menu_replaces_the_command(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(1800.)));
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.new_connection_in(None, window, cx);
+            let form = workspace.form.as_mut().unwrap();
+            for (input, value) in [
+                (&form.user, "reader"),
+                (&form.password_command, "printf old"),
+                // Hidden without the Cloud SQL tunnel, so left out.
+                (&form.cloud_sql_gcloud, "/opt/g/gcloud"),
+            ] {
+                input.update(cx, |input, cx| input.set_value(value, window, cx));
+            }
+            cx.notify();
+        });
+        settle(cx);
+        for (downs, command, expires) in [
+            (1, "gcloud sql generate-login-token", "3000"),
+            (
+                2,
+                "aws rds generate-db-auth-token --hostname %HOSTNAME% --port %PORT% \
+                 --username %USERNAME%",
+                "840",
+            ),
+        ] {
+            let bounds = cx.debug_bounds("password-presets").expect("menu drawn");
+            cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+            settle(cx);
+            for _ in 0..downs {
+                cx.simulate_keystrokes("down");
+            }
+            cx.simulate_keystrokes("enter");
+            settle(cx);
+            workspace.update_in(cx, |workspace, window, cx| {
+                let form = workspace.form.as_ref().unwrap();
+                assert_eq!(form.password_command.read(cx).value(), command);
+                assert_eq!(form.password_expires.read(cx).value(), expires);
+                assert!(form.password_command.focus_handle(cx).is_focused(window));
+            });
+        }
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_preset_command_follows_the_fields_it_came_from_until_it_is_edited(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        let command = |cx: &mut VisualTestContext| {
+            settle(cx);
+            form_value(&workspace, cx, |form| &form.password_command)
+        };
+        let pick = |cx: &mut VisualTestContext, transport, preset| {
+            workspace.update_in(cx, |workspace, window, cx| {
+                let form = workspace.form.as_mut().unwrap();
+                form.transport = transport;
+                form.apply_password_preset(preset, window, cx);
+                cx.notify();
+            });
+        };
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.new_connection_in(None, window, cx)
+        });
+        pick(
+            cx,
+            Transport::CloudSql,
+            crate::db::PasswordPreset::CloudSqlIam,
+        );
+        assert_eq!(command(cx), "gcloud sql generate-login-token");
+        set_form_value(
+            &workspace,
+            cx,
+            |form| &form.cloud_sql_gcloud,
+            "/opt/g/gcloud",
+        );
+        assert!(command(cx).contains("/opt/g/gcloud"));
+
+        pick(cx, Transport::Ssm, crate::db::PasswordPreset::RdsIam);
+        assert!(!command(cx).contains("--region"));
+        set_form_value(&workspace, cx, |form| &form.ssm_profile, "prod");
+        set_form_value(
+            &workspace,
+            cx,
+            |form| &form.host,
+            "db.abc.eu-west-1.rds.amazonaws.com",
+        );
+        let followed = command(cx);
+        assert!(followed.contains("--region eu-west-1"), "{followed}");
+        assert!(followed.contains("prod"), "{followed}");
+
+        // Edited, it is the user's.
+        let edited = format!("{followed} --debug");
+        set_form_value(&workspace, cx, |form| &form.password_command, &edited);
+        settle(cx);
+        set_form_value(&workspace, cx, |form| &form.ssm_profile, "staging");
+        assert_eq!(command(cx), edited);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_direct_preset_says_the_server_is_not_checked(cx: &mut TestAppContext) {
+    use crate::db::SslMode;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.new_connection_in(None, window, cx);
+            let form = workspace.form.as_mut().unwrap();
+            assert!(form.password_preset_notes(cx).is_empty());
+            form.apply_password_preset(crate::db::PasswordPreset::CloudSqlIam, window, cx);
+            for (transport, sslmode, root, warned) in [
+                (Transport::Direct, SslMode::Prefer, "", true),
+                (Transport::Direct, SslMode::Require, "", true),
+                (Transport::Proxy, SslMode::Require, "", true),
+                // Any publicly trusted server passes this one.
+                (Transport::Direct, SslMode::VerifyCa, "", true),
+                (Transport::Direct, SslMode::VerifyCa, "/ca.pem", false),
+                (Transport::Direct, SslMode::VerifyFull, "", false),
+                (Transport::CloudSql, SslMode::Prefer, "", false),
+            ] {
+                form.transport = transport;
+                form.sslmode = sslmode;
+                form.root_certificate
+                    .update(cx, |input, cx| input.set_value(root, window, cx));
+                assert_eq!(
+                    form.password_preset_notes(cx).len(),
+                    usize::from(warned),
+                    "{sslmode:?} {root:?}"
+                );
+            }
+
+            // The command outlives a switch of engine, and so does the warning.
+            form.transport = Transport::Direct;
+            form.sslmode = SslMode::Prefer;
+            for engine in [Engine::Redis, Engine::MariaDb, Engine::SqlServer] {
+                form.set_target(crate::db::Target::built_in(engine));
+                let notes = form.password_preset_notes(cx).join(" ");
+                assert!(notes.contains("does not work"), "{engine:?}: {notes}");
+                assert!(
+                    notes.contains("whatever server answers"),
+                    "{engine:?}: {notes}"
+                );
+            }
+            // An ODBC driver's TLS is not the form's to set.
+            form.set_target(crate::db::Target {
+                engine: Engine::Postgres,
+                driver: crate::db::Driver::Plugin(Box::leak(Box::new(crate::db::Plugin {
+                    id: "odbc".into(),
+                    name: "ODBC".into(),
+                    version: "1".into(),
+                    executable: "dbdelve-odbc".into(),
+                }))),
+            });
+            let notes = form.password_preset_notes(cx);
+            assert!(
+                notes.len() == 1 && notes[0].contains("connection string"),
+                "{notes:?}"
+            );
+            // Nor does this engine sign in with it through the tunnel.
+            form.set_target(crate::db::Target::built_in(Engine::MySql));
+            form.transport = Transport::CloudSql;
+            let notes = form.password_preset_notes(cx);
+            assert!(
+                notes.len() == 1 && notes[0].contains("does not work"),
+                "{notes:?}"
+            );
+            form.transport = Transport::Direct;
+            cx.notify();
+        });
+        settle(cx);
+        assert!(cx.debug_bounds("password-preset-notes").is_some());
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_pasted_password_clears_only_a_command_that_is_exactly_a_presets(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        let gcloud = "gcloud sql generate-login-token";
+        for (command, url, kept) in [
+            (gcloud, "postgres://app:secret@other.example.test/db", false),
+            (gcloud, "postgres://app@other.example.test/db", true),
+            (
+                "gcloud sql generate-login-token --quiet",
+                "postgres://app:secret@other.example.test/db",
+                true,
+            ),
+            (
+                "printf token",
+                "postgres://app:secret@other.example.test/db",
+                true,
+            ),
+        ] {
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.new_connection_in(None, window, cx)
+            });
+            set_form_value(&workspace, cx, |form| &form.password_command, command);
+            set_form_value(&workspace, cx, |form| &form.url, url);
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.fill_from_url(window, cx)
+            });
+            settle(cx);
+            assert_eq!(
+                form_value(&workspace, cx, |form| &form.password_command),
+                if kept { command } else { "" },
+                "{command} {url}"
+            );
+        }
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_reopened_preset_is_known_after_its_tunnel_is_gone(cx: &mut TestAppContext) {
+    use crate::connection_form::ConnectionForm;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        for url in [
+            "postgres://app:secret@other.example.test/db",
+            "redis://:secret@cache.example.test/0",
+        ] {
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.new_connection_in(None, window, cx);
+                let form = workspace.form.as_mut().unwrap();
+                form.transport = Transport::CloudSql;
+                for (input, value) in [
+                    (&form.cloud_sql_instance, "project:europe-west6:main"),
+                    (&form.cloud_sql_gcloud, "/opt/g/gcloud"),
+                ] {
+                    input.update(cx, |input, cx| input.set_value(value, window, cx));
+                }
+                form.apply_password_preset(crate::db::PasswordPreset::CloudSqlIam, window, cx);
+                let config = form.config(cx).unwrap().1;
+                let mut reopened = ConnectionForm::new(Some(&config), window, cx);
+                assert!(
+                    reopened
+                        .password_command
+                        .read(cx)
+                        .value()
+                        .contains("/opt/g/gcloud")
+                );
+                reopened.transport = Transport::Direct;
+                workspace.form = Some(reopened);
+                cx.notify();
+            });
+            settle(cx);
+            set_form_value(&workspace, cx, |form| &form.url, url);
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.fill_from_url(window, cx)
+            });
+            settle(cx);
+            assert_eq!(
+                form_value(&workspace, cx, |form| &form.password_command),
+                "",
+                "{url}"
+            );
+        }
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn the_iam_login_button_brings_the_field_it_focuses_into_a_short_window(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(700.)));
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.new_connection_in(None, window, cx);
+            workspace.form.as_mut().unwrap().transport = Transport::CloudSql;
+            cx.notify();
+        });
+        settle(cx);
+        let user_at_the_top = cx.debug_bounds("user").expect("User drawn").origin.y;
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position: gpui::point(gpui::px(600.), gpui::px(350.)),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(-600.))),
+            modifiers: gpui::Modifiers::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+        });
+        settle(cx);
+        let user = |cx: &mut VisualTestContext| cx.debug_bounds("user").unwrap().origin.y;
+        assert!(user(cx) < user_at_the_top - gpui::px(300.));
+        let bounds = cx.debug_bounds("cloud-sql-iam").expect("button drawn");
+        cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+        settle(cx);
+        // Not to the pixel: the card is still rising into place at the first look.
+        assert!((user(cx) - user_at_the_top).abs() < gpui::px(20.));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn ssm_setup_advanced_collapse_restores_focus_and_keeps_paths(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch(cx);

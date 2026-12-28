@@ -331,6 +331,17 @@ Decided, and not to be re-litigated:
   ignores it. The key file's permissions are not checked as libpq's are: the
   check refuses a working file without securing it. PEM files only, the key
   unencrypted: libpq's DER keys and `sslpassword` are not read.
+- **A password command preset only fills in the form** (`PasswordPreset`,
+  offered by `Target::password_presets`): the command stays the user's text and
+  is saved as any other, so nothing records which preset wrote it. It never
+  changes Encryption, and the form warns where that leaves the server
+  unchecked, also when the command is kept on an engine that does not offer it. It takes a tunnel's gcloud path, or AWS CLI path, profile and
+  region, only while that tunnel is picked and its fields are on screen, and an
+  RDS host's own region before the tunnel's. While the form stays open the
+  command follows those fields until the user edits it
+  (`ConnectionForm::auto_password_command`). A pasted URL that brings a
+  password clears one that is exactly a preset's, which would otherwise send the last
+  server's token to the new one.
 - **A password command is run at every login, inside `src/db/`**
   (`ServerConfig::login_password`, `password_command.rs`), never once at
   connect: an IAM token lasts minutes, and a side session, MySQL's `KILL QUERY`
