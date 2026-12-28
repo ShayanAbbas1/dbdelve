@@ -1118,7 +1118,7 @@ impl Profile {
     pub(crate) fn agent_session_available(&self) -> bool {
         !self.config.session_only_visibility()
             || matches!(&self.state, ProfileState::Connected(connection)
-                if matches!(connection.as_ref(), Connection::SshFile(..)) && !connection.is_lost())
+                if connection.supports_session_grant())
     }
 
     pub(crate) fn connection(&self) -> Option<Connection> {

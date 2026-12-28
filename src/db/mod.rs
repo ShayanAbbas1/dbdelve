@@ -4608,6 +4608,11 @@ impl Connection {
         }
     }
 
+    /// A session-scoped agent grant needs the original live SSH transport.
+    pub(crate) fn supports_session_grant(&self) -> bool {
+        matches!(self, Self::SshFile(..)) && !self.is_lost()
+    }
+
     /// A late Cancel can retire an Oracle session even on success. Checking
     /// the flag costs no round trip and cannot wait on the next statement.
     pub fn lost_after_query(&self, failed: bool, alongside: bool) -> bool {

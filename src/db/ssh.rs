@@ -655,7 +655,15 @@ pub(super) fn file_worker(host: &str, share: bool) -> Result<(Command, Option<St
         Some(resolved(&args)
             .and_then(|config| {
                 pin_file_login(&mut args, &config)?;
-                file_worker_key(host, config, resolved_hop)
+                // Match rules can change when the command line pins a login.
+                // Key the worker by the options SSH will actually use.
+                let launch = resolved(&args)?;
+                if ["hostname", "user", "port"].iter().any(|field| {
+                    value_of(&launch, field) != value_of(&config, field)
+                }) {
+                    return None;
+                }
+                file_worker_key(host, launch, resolved_hop)
             })
             .ok_or_else(|| plain_error(
                 "Could not resolve the SSH destination and login for this Turso file. Check the SSH configuration.".into(),
@@ -693,7 +701,10 @@ fn pin_file_login(args: &mut Vec<String>, config: &str) -> Option<()> {
         user.into(),
         "-p".into(),
         port.to_string(),
-        "-oCanonicalizeHostname=no".into(),
+        // Keep the second pass for Match canonical (e.g. IdentityFile),
+        // but never append another domain or follow another CNAME.
+        "-oCanonicalDomains=none".into(),
+        "-oCanonicalizePermittedCNAMEs=none".into(),
     ];
     if let Some(jump) = value_of(config, "proxyjump").filter(|s| !s.eq_ignore_ascii_case("none")) {
         fixed.extend(["-J".into(), jump.into()]);
@@ -2035,18 +2046,45 @@ mod tests {
                 "reader@example",
                 "-p",
                 "2222",
-                "-oCanonicalizeHostname=no",
+                "-oCanonicalDomains=none",
+                "-oCanonicalizePermittedCNAMEs=none",
                 "-oProxyCommand=none",
                 "--",
                 "reports"
             ]
         );
         let jump = pinned(format!("{config}proxyjump bastion,exit\n")).unwrap();
-        assert_eq!(&jump[7..], ["-J", "bastion,exit", "--", "reports"]);
+        assert_eq!(&jump[8..], ["-J", "bastion,exit", "--", "reports"]);
         let proxy = pinned(format!("{config}proxycommand helper secret\n")).unwrap();
-        assert_eq!(&proxy[7..], ["--", "reports"]);
+        assert_eq!(&proxy[8..], ["--", "reports"]);
         assert!(pinned(host("reader", "bad host", 22, None)).is_none());
         assert!(pinned(host("reader", "db.example", 0, None)).is_none());
+    }
+
+    #[test]
+    #[ignore = "requires an ssh executable"]
+    fn live_ssh_pinned_turso_login_preserves_canonical_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config");
+        std::fs::write(&config,
+            "Host reports\n HostName 127.0.0.1\n CanonicalizeHostname yes\nMatch canonical\n IdentityFile ~/.ssh/only-canonical\n",
+        ).unwrap();
+        let mut args = vec![
+            "-F".into(),
+            config.display().to_string(),
+            "--".into(),
+            "reports".into(),
+        ];
+        let original = resolved(&args).unwrap();
+        pin_file_login(&mut args, &original).unwrap();
+        let launch = resolved(&args).unwrap();
+        for config in [&original, &launch] {
+            assert_eq!(
+                value_of(config, "identityfile"),
+                Some("~/.ssh/only-canonical")
+            );
+            assert_eq!(value_of(config, "hostname"), Some("127.0.0.1"));
+        }
     }
 
     #[test]
