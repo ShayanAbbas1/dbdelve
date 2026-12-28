@@ -5302,6 +5302,14 @@ fn render_tab_strip(
             .into_any_element()
     };
 
+    let file_label = crate::explorer::file_labeler(
+        profiles
+            .iter()
+            .flat_map(|profile| &profile.session.queries)
+            .filter_map(|tab| tab.file.as_ref())
+            .map(|file| file.path.as_path()),
+    );
+
     // The chips of one connection, in the order its strip keeps them.
     let chips_of = |index: usize, profile: &Profile| -> Vec<(usize, AnyElement)> {
         let session = &profile.session;
@@ -5396,14 +5404,7 @@ fn render_tab_strip(
                         this,
                         saved_query_icon(profile.config.engine().syntax()),
                     ))
-                    .child(name_label(crate::explorer::file_label(
-                        &path,
-                        profiles
-                            .iter()
-                            .flat_map(|profile| &profile.session.queries)
-                            .filter_map(|tab| tab.file.as_ref())
-                            .map(|file| file.path.as_path()),
-                    )))
+                    .child(name_label(file_label(&path)))
                     .children(context_label(profile, this))
                     .child(
                         // An unsaved file's dot sits where the close button
