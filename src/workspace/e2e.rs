@@ -43222,6 +43222,56 @@ fn the_staged_edit_buttons_are_drawn_whole_in_a_narrow_window(cx: &mut TestAppCo
     });
 }
 
+/// The buttons at the right end of the bar do not reach over the paging
+/// controls when the window is narrow or the connection's path is long: Next
+/// page still answers a click, and the path gives way before a button is cut.
+/// With nothing else on the bar the path keeps its width.
+#[gpui::test]
+fn the_export_buttons_leave_the_paging_controls_clear_in_a_narrow_window(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(
+            cx,
+            "create table birds (id integer primary key, name text not null); \
+             with recursive ids(id) as (select 1 union all select id + 1 from ids where id < 5000) \
+             insert into birds select id, 'wren' from ids;",
+        );
+        let path = [1920., 1000.].map(|width| {
+            resize_to(&workspace, cx, width, true);
+            let path = cx.debug_bounds("status-connection");
+            path.expect("the path is drawn").size.width
+        });
+        assert_eq!(path[0], path[1], "the path is cut beside an empty bar");
+
+        let id = open_own_table(&workspace, cx, "birds");
+        for (page, (width, hidden, whole)) in [
+            (700., true, &["export-results"][..]),
+            (860., false, &["export-results"]),
+            (1000., true, &["import-rows", "export-results"]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            resize_to(&workspace, cx, width, hidden);
+            click_selector(cx, "next-page");
+            assert_eq!(
+                relation_view(&workspace, cx, id).3,
+                (page + 1) * 1_000,
+                "Next page is covered at {width}px, sidebar hidden {hidden}"
+            );
+            let side = cx.debug_bounds("status-right").expect("the side is drawn");
+            for item in whole {
+                let bounds = cx.debug_bounds(item).expect("the button is drawn");
+                assert_eq!(
+                    bounds.intersect(&side),
+                    bounds,
+                    "{item} is cut off at {width}px, sidebar hidden {hidden}"
+                );
+            }
+        }
+        quit(workspace, cx);
+    });
+}
+
 #[gpui::test]
 fn a_cell_put_back_while_its_row_is_saving_stays_staged_after_the_save(cx: &mut TestAppContext) {
     use crate::result_grid::NewValue;
