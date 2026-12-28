@@ -1945,15 +1945,22 @@ impl ConnectionConfig {
         ) || self.engine().holds_read_only()
     }
 
-    /// Why an agent's approved write may not run on this profile, when it may
-    /// not: DuckDB, file or in-memory. A write from a second connection to the
+    /// Agent writes use a fresh connection. An SSH alias can be repointed
+    /// between review and execution without changing the saved profile.
+    /// For DuckDB, a write from a second connection to the
     /// file succeeds and is then lost -- the probe found a second writable
     /// instance in one process silently dropping the agent's write -- and a
     /// second process is refused by the file lock. The user's own instance is
     /// never shared with the agent (Phase 5 D-23), so there is no connection a
     /// write could ride on instead. Asked before anything is shown or opened.
     pub fn agent_write_refusal(&self) -> Option<&'static str> {
-        matches!(self, Self::DuckDb { .. }).then_some(DUCKDB_WRITE_REFUSED)
+        match self {
+            Self::DuckDb { .. } => Some(DUCKDB_WRITE_REFUSED),
+            Self::SshFile { .. } => Some(
+                "Agent writes cannot verify that the SSH destination is unchanged. Check the connection and run the statement in the SQL editor.",
+            ),
+            _ => None,
+        }
     }
 
     /// Whether an agent's read of this connection can make the user's commit
@@ -4586,9 +4593,9 @@ impl Connection {
     /// A late Cancel can retire an Oracle session even on success. Checking
     /// the flag costs no round trip and cannot wait on the next statement.
     pub fn lost_after_query(&self, failed: bool, alongside: bool) -> bool {
-        // An SSH sibling uses the same process, so transport loss also
+        // SSH files and worker-backed Turso share a process across tabs. Loss
         // ends the main session, including any transaction it held.
-        if failed && (!alongside || matches!(self, Self::SshFile(..))) {
+        if failed && (!alongside || matches!(self, Self::SshFile(..) | Self::Turso(_))) {
             self.is_lost()
         } else {
             matches!(self, Self::Oracle(connection) if connection.retired())
@@ -10871,7 +10878,7 @@ mod tests {
     }
 
     #[test]
-    fn only_duckdb_refuses_an_agent_write() {
+    fn among_non_ssh_file_profiles_only_duckdb_refuses_an_agent_write() {
         let in_memory = ConnectionConfig::duckdb(DUCKDB_IN_MEMORY.to_string(), 0);
         for config in every_shape().into_iter().chain([in_memory]) {
             let expected = (config.engine() == Engine::DuckDb).then_some(DUCKDB_WRITE_REFUSED);

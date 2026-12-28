@@ -2,7 +2,34 @@ use super::*;
 #[cfg(not(feature = "native-turso"))]
 pub type Turso = FileSession;
 #[derive(Clone)]
-pub struct FileSession(Session);
+pub struct FileSession {
+    session: Session,
+    edit_refusal: Option<&'static str>,
+}
+
+// Pre-typed signed Turso workers return this exact terminal error for an
+// unknown method. Lost and undecodable replies never authorize a fallback.
+#[cfg(any(not(feature = "native-turso"), test))]
+fn local_edit_refusal(probe: Result<(), DbError>) -> Result<Option<&'static str>, DbError> {
+    match probe {
+        Ok(()) => Ok(None),
+        Err(error) if error == protocol() => Ok(Some(
+            "Update the Turso driver in Settings → Drivers to edit rows safely.",
+        )),
+        Err(error) => Err(error),
+    }
+}
+
+fn disable_edits(result: &mut QueryResult, reason: &'static str) {
+    result.edit = None;
+    if !result.columns.is_empty() {
+        result.read_only_reason = Some(reason.into());
+    }
+    for other in &mut result.rest {
+        disable_edits(other, reason);
+    }
+}
+
 impl FileSession {
     pub(in crate::db) fn ssh(
         engine: Engine,
@@ -17,18 +44,28 @@ impl FileSession {
                 "Cannot confirm Turso editing support. Check the SSH connection and install the matching dbdelve-file-worker.".into()
             ))?;
         }
-        Ok(Self(session))
+        Ok(Self {
+            session,
+            edit_refusal: None,
+        })
     }
     pub(in crate::db) fn apply_verified(
         &self,
         steps: &[VerifiedStep],
         proceed: &dyn Fn() -> bool,
     ) -> ApplyOutcome {
+        // A restored draft or another tab may predate the capability check.
+        if let Some(reason) = self.edit_refusal {
+            return ApplyOutcome::Failed {
+                stage: ApplyStage::Begin,
+                error: plain_error(reason.into()),
+            };
+        }
         let fetch = Fetch {
             held: Some(proceed),
             ..Fetch::default()
         };
-        self.0
+        self.session
             .call("apply_verified", (steps,), None, Some(fetch))
             .unwrap_or_else(|error| {
                 if error.lost_reply() {
@@ -43,53 +80,97 @@ impl FileSession {
     }
     #[cfg(test)]
     pub(in crate::db) fn disconnect_for_test(&self) {
-        self.0.disconnect_for_test();
+        self.session.disconnect_for_test();
     }
     pub(in crate::db) fn is_lost(&self) -> bool {
-        self.0.retired() || self.0.is_lost()
+        self.session.retired() || self.session.is_lost()
     }
     #[cfg(not(feature = "native-turso"))]
     pub fn open(path: &str, timeout: u32) -> Result<Self, DbError> {
         let session = Session::turso(path, timeout, false)?;
         // An older signed worker may still be active if an upgrade was skipped.
-        session.simple::<()>("require_typed_verified_edits", ())?;
-        Ok(Self(session))
+        let edit_refusal = local_edit_refusal(session.simple("require_typed_verified_edits", ()))?;
+        Ok(Self {
+            session,
+            edit_refusal,
+        })
     }
     #[cfg(not(feature = "native-turso"))]
     pub fn open_query_only(path: &str, timeout: u32) -> Result<Self, DbError> {
-        Session::turso(path, timeout, true).map(Self)
+        Ok(Self {
+            session: Session::turso(path, timeout, true)?,
+            edit_refusal: Some("This Turso connection is open for reads only."),
+        })
     }
     pub fn alongside(&self) -> Result<Self, DbError> {
-        self.0.branch("alongside", ()).map(Self)
+        Ok(Self {
+            session: self.session.branch("alongside", ())?,
+            edit_refusal: self.edit_refusal,
+        })
     }
     pub fn with_startup(self, statements: Vec<String>) -> Result<Self, DbError> {
-        self.0.branch("with_startup", (statements,)).map(Self)
+        Ok(Self {
+            session: self.session.branch("with_startup", (statements,))?,
+            edit_refusal: self.edit_refusal,
+        })
     }
     pub fn cancel(&self) -> Result<(), DbError> {
-        self.0.cancel(None)
+        self.session.cancel(None)
     }
     pub fn query(&self, sql: &str, fetch: Fetch) -> Result<QueryResult, DbError> {
         let mut fetch = fetch;
-        fetch.skip_edit_target |= fetch.feed.is_some_and(|f| f.0.bound.is_some());
-        self.0.query("query", (sql,), None, fetch)
+        fetch.skip_edit_target |=
+            self.edit_refusal.is_some() || fetch.feed.is_some_and(|f| f.0.bound.is_some());
+        let mut result = self.session.query("query", (sql,), None, fetch)?;
+        if let Some(reason) = self.edit_refusal {
+            disable_edits(&mut result, reason);
+        }
+        Ok(result)
     }
     pub fn catalog(&self) -> Result<Catalog, DbError> {
-        self.0.call("catalog", (), None, None)
+        self.session.call("catalog", (), None, None)
     }
     pub fn routines(&self) -> Result<Catalog, DbError> {
-        self.0.call("routines", (), None, None)
+        self.session.call("routines", (), None, None)
     }
     pub fn references(&self, schema: &str, relation: &str) -> Result<Vec<IncomingKey>, DbError> {
-        self.0.call("references", (schema, relation), None, None)
+        self.session
+            .call("references", (schema, relation), None, None)
     }
     pub fn structure(&self, schema: &str, relation: &str) -> Result<Structure, DbError> {
-        self.0.call("structure", (schema, relation), None, None)
+        self.session
+            .call("structure", (schema, relation), None, None)
     }
     pub fn ddl(&self, schema: &str, relation: &str) -> Result<String, DbError> {
-        self.0.call("ddl", (schema, relation), None, None)
+        self.session.call("ddl", (schema, relation), None, None)
     }
     pub fn schema_graph(&self, schemas: &[String]) -> Result<SchemaGraph, DbError> {
-        self.0.call("schema_graph", (schemas,), None, None)
+        self.session.call("schema_graph", (schemas,), None, None)
+    }
+}
+#[test]
+fn only_a_known_legacy_local_worker_can_continue_without_typed_edits() {
+    assert_eq!(local_edit_refusal(Ok(())).unwrap(), None);
+    for error in [
+        lost_reply(&protocol().message),
+        plain_error("driver failed".into()),
+    ] {
+        assert_eq!(local_edit_refusal(Err(error.clone())), Err(error));
+    }
+    let reason = local_edit_refusal(Err(protocol())).unwrap().unwrap();
+    let mut result = QueryResult {
+        columns: vec![Column {
+            name: "id".into(),
+            data_type: None,
+        }],
+        edit: Some(EditTarget::default()),
+        ..Default::default()
+    };
+    result.rest.push(result.clone());
+    disable_edits(&mut result, reason);
+    for grid in [&result, &result.rest[0]] {
+        assert!(grid.edit.is_none());
+        assert_eq!(grid.read_only_reason.as_deref(), Some(reason));
     }
 }
 #[cfg(not(feature = "native-redis"))]

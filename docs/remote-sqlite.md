@@ -11,6 +11,10 @@ Choose **Test** to check the connection. New connections start read-only.
 For editing, grant the login write access and change the profile to **Read-write**.
 Use a dedicated login with only the access you need.
 
+Agents can read SSH files. Agent writes are disabled because a fresh connection
+could follow an SSH alias that changed after approval. Check the destination
+and run any proposed writes in the SQL editor yourself.
+
 ## Files over SSH
 
 Use the same DBDelve source revision as the desktop app. Build the worker

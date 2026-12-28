@@ -53,6 +53,13 @@ fn host_with_release_workers() {
         assert_eq!(result.rows[1233].get(2), Some("1234"));
         db.catalog().unwrap();
         paused_export(&tab, &db);
+        #[cfg(not(feature = "native-turso"))]
+        {
+            let main = crate::db::Connection::Turso(db.clone());
+            assert!(!main.lost_after_query(true, true));
+            tab.disconnect_for_test();
+            assert!(main.lost_after_query(true, true));
+        }
         drop((tab, agent, db));
 
         // Immediately reopen a file whose last session held a write lock.

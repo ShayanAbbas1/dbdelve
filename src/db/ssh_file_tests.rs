@@ -24,6 +24,12 @@ fn ssh_files_keep_their_own_destination_and_native_capabilities() {
         assert!(target.takes_imports(RelationKind::Table));
         assert!(target.takes_startup_script());
         assert!(profile.agent_reads_are_held());
+        let refusal = profile.agent_write_refusal().unwrap();
+        assert!(refusal.contains("SSH destination"));
+        let error = Connection::open_for_approved_write(profile.clone(), 5)
+            .err()
+            .unwrap();
+        assert_eq!(error.message, refusal);
         assert!(!profile.retargets(&profile.clone().with_statement_timeout(5)));
         for other in [
             url.replace("reader@vps", "reader@other"),
