@@ -2122,6 +2122,17 @@ impl Studio {
                         .overflow_y_scroll()
                         .child(canvas.filters(busy, t, cx)),
                 );
+                if canvas.board.refresh.is_some()
+                    && canvas
+                        .sets
+                        .iter()
+                        .any(|s| s.data.capped_from.is_some() || s.data.stopped.is_some())
+                {
+                    body = body.child(div()
+                        .debug_selector(|| "board-refresh-limits".into())
+                        .text_color(visual::Tone::Warning.apply(t).accent)
+                        .child("This sample may grow on refresh. Each query can load 2,000 rows. All results must fit in 4 MiB."));
+                }
                 canvas.grid(&self.page_id, &self.viewport, busy, app, cx)
             }
             Page::Edit => self.editor(current?, t, cx),
@@ -2186,7 +2197,7 @@ impl Studio {
                     ));
                 } else {
                     review = review.child(format!(
-                        "Run {} on {}. Replace rows only if all reads succeed. The board holds up to {} rows across all reads.",
+                        "Run {} on {}. Replace rows only if all reads succeed. Load up to {} rows per query, with 512 columns and 4 MiB across the board.",
                         if board.extra.is_empty() {"this query".into()} else {format!("{} queries", board.extra.len()+1)}, connection, group_thousands(board_data::LIMIT as u64)
                     ));
                     review=review.child("Matching filters and undo history stay. Refresh turns off Live editing until you share the new rows.");

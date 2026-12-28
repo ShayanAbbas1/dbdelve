@@ -8,7 +8,7 @@ use crate::result_grid::ResultScope;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-// Combined across datasets to bound repeated filter scans and card projections.
+// Match the per-query fetch limit so adding a second read cannot shrink the first.
 pub(super) const LIMIT: usize = 2_000;
 // A hard limit per file on read and across both files when saving a board.
 pub(super) const MAX_BOARDS: usize = 24;
@@ -21,7 +21,7 @@ const MAX_LIBRARY: usize = 16 * 1024 * 1024;
 // Very wide rows multiply schema lookups, widget counts and edit metadata.
 pub(super) const MAX_COLUMNS: usize = 512;
 const INVALID: &str = "The saved boards could not be read. The file was left unchanged.";
-const LARGE: &str = "Select fewer columns or rows. A board holds up to 2,000 rows, 512 columns and 4 MiB across all results.";
+const LARGE: &str = "Use up to 2,000 rows per dataset and 512 columns and 4 MiB across the board.";
 const CHANGED: &str =
     "The connection, database or schema changed. Reopen the original connection to refresh.";
 const NO_OWNER: &str =
@@ -78,33 +78,30 @@ impl Board {
             ));
         }
         let mut budget = Budget::default();
-        self.datasets().try_for_each(|data| budget.include(data))
+        self.datasets()
+            .enumerate()
+            .try_for_each(|(i, data)| budget.include(data).map_err(|e| format!("D{i} · {e}")))
     }
 }
 
 #[derive(Default)]
 struct Budget {
-    rows: usize,
     columns: usize,
     bytes: usize,
 }
 
 impl Budget {
     fn include(&mut self, data: &db::QueryResult) -> Result<(), String> {
-        if data.rows.len() > LIMIT - self.rows || data.columns.len() > MAX_COLUMNS - self.columns {
+        if data.rows.len() > LIMIT || data.columns.len() > MAX_COLUMNS - self.columns {
             return Err(LARGE.into());
         }
         self.charge(data.rows.len(), data.columns.len(), dataset::size(data)?)
     }
 
     fn charge(&mut self, rows: usize, columns: usize, bytes: usize) -> Result<(), String> {
-        if rows > LIMIT - self.rows
-            || columns > MAX_COLUMNS - self.columns
-            || bytes > MAX_DATA - self.bytes
-        {
+        if rows > LIMIT || columns > MAX_COLUMNS - self.columns || bytes > MAX_DATA - self.bytes {
             return Err(LARGE.into());
         }
-        self.rows += rows;
         self.columns += columns;
         self.bytes += bytes;
         Ok(())
@@ -114,10 +111,16 @@ impl Budget {
 // Preflight a chat proposal on the UI thread using sizes already measured
 // by the read workers. No serialization or second copy of the rows here.
 pub(super) fn check_combined(
-    mut sizes: impl Iterator<Item = (usize, usize, usize)>,
+    sizes: impl Iterator<Item = (usize, usize, usize)>,
 ) -> Result<(), String> {
     let mut budget = Budget::default();
-    sizes.try_for_each(|(rows, columns, bytes)| budget.charge(rows, columns, bytes))
+    sizes
+        .enumerate()
+        .try_for_each(|(i, (rows, columns, bytes))| {
+            budget
+                .charge(rows, columns, bytes)
+                .map_err(|e| format!("D{i} · {e}"))
+        })
 }
 
 // Persist labels, type tags, visible data and coverage only. In particular,
@@ -580,7 +583,9 @@ impl Workspace {
                         if !active {
                             return Err(CHANGED.to_string());
                         }
-                        let result = request.read(&config, &connection, &mut budget)?;
+                        let result = request
+                            .read(&config, &connection, &mut budget)
+                            .map_err(|e| format!("D{index} · {e}"))?;
                         Ok((more.then_some((connection, config, budget)), result))
                     })
                     .await?;
@@ -1397,14 +1402,31 @@ mod tests {
             dataset::size(&db::result(&["n"], &[&[Some(&escaped)]])).unwrap_err(),
             LARGE
         );
-        let raised = [(LIMIT / 8, MAX_COLUMNS / 8, MAX_DATA / 8); 8];
+        let raised = [(LIMIT, MAX_COLUMNS / 8, MAX_DATA / 8); 8];
         assert_eq!(check_combined(raised.into_iter()), Ok(()));
-        for excess in [(1, 0, 0), (0, 1, 0), (0, 0, 1)] {
+        for excess in [
+            (LIMIT + 1, 1, 1),
+            (1, MAX_COLUMNS / 8 + 1, 1),
+            (1, 1, MAX_DATA / 8 + 1),
+        ] {
+            let mut sizes = raised;
+            sizes[7] = excess;
             assert_eq!(
-                check_combined(raised.into_iter().chain([excess])).unwrap_err(),
-                LARGE
+                check_combined(sizes.into_iter()).unwrap_err(),
+                format!("D7 · {LARGE}")
             );
         }
+    }
+
+    #[test]
+    fn each_dashboard_dataset_has_its_own_row_allowance() {
+        assert!(check_combined([(2000, 1, 1000), (1, 1, 10)].into_iter()).is_ok());
+        assert!(check_combined([(251, 1, 1000); 8].into_iter()).is_ok());
+        let message = check_combined([(1, 1, 1), (2001, 1, 1000)].into_iter()).unwrap_err();
+        assert!(
+            message.contains("D1") && message.contains("2,000"),
+            "{message}"
+        );
     }
 
     #[test]
@@ -1421,13 +1443,13 @@ mod tests {
         assert!(b.validate_size().is_err());
         b.extra.truncate(1);
         b.extra[0].data = bounded(&db::result(&["n"], &vec![&[Some("0")][..]; LIMIT])).unwrap();
-        assert_eq!(b.validate_size().unwrap_err(), LARGE);
+        assert!(b.validate_size().is_ok());
         b.extra[0].data = bounded(&db::result(&["n"; MAX_COLUMNS], &[])).unwrap();
-        assert_eq!(b.validate_size().unwrap_err(), LARGE);
+        assert_eq!(b.validate_size().unwrap_err(), format!("D1 · {LARGE}"));
         let large = "x".repeat(MAX_DATA / 2);
         b.data = bounded(&db::result(&["n"], &[&[Some(&large)]])).unwrap();
         b.extra[0].data = b.data.clone();
-        assert_eq!(b.validate_size().unwrap_err(), LARGE);
+        assert_eq!(b.validate_size().unwrap_err(), format!("D1 · {LARGE}"));
     }
 
     #[test]

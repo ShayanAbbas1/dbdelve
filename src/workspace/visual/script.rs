@@ -632,6 +632,11 @@ struct Computed {
 
 impl Computed {
     fn check(&self, rows: usize, width: usize, bytes: usize) -> LuaResult<()> {
+        // Computed series can be referenced by many cards. Keep their own
+        // combined cap independent of how many raw datasets the board has.
+        if rows + self.sizes.iter().map(|s| s.0).sum::<usize>() > board_data::LIMIT {
+            return Err(Error::runtime(TOO_LARGE));
+        }
         board_data::check_combined(self.sizes.iter().copied().chain([(rows, width, bytes)]))
             .map_err(|_| Error::runtime(TOO_LARGE))
     }
@@ -1238,6 +1243,38 @@ mod tests {
         );
         assert_eq!(output.computed.len(), 2);
         assert_eq!(values(&output.computed[1], 0), [Some("42")]);
+    }
+
+    #[test]
+    #[ignore = "local timing comparison, run with --ignored --nocapture"]
+    fn benchmark_dashboard_input_sizes() {
+        let data = Arc::new(db::result(
+            &["region", "amount"],
+            &vec![&[Some("Europe"), Some("100")][..]; 2000],
+        ));
+        for datasets in [1, 2, 4, 8] {
+            let inputs = (0..datasets)
+                .map(|_| Input {
+                    data: data.clone(),
+                    rows: (0..2000).collect(),
+                })
+                .collect::<Vec<_>>();
+            let source = format!(
+                r#"local total=0
+                for d=0,{} do
+                    for _,row in rows(d) do total+=num(row.amount) end
+                end
+                return dashboard {{title="Orders",cards={{kpi {{title="Rows",aggregate="count"}}}}}}"#,
+                datasets - 1
+            );
+            let start = Instant::now();
+            let outcome = run(&source, &inputs);
+            println!(
+                "{datasets} x 2000 rows including numeric reads in {:?}, error {:?}",
+                start.elapsed(),
+                outcome.err()
+            );
+        }
     }
 
     #[test]

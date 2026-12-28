@@ -133,8 +133,8 @@ a region and a range of months to recalculate the whole board.
   Formatting affects only the display and never converts currencies.
 - A `table` shows six rows and 12 columns per page. Use **Previous columns**
   and **Next columns** for wide results. Omit `x`, `y` and `aggregate`.
-- A board accepts one to eight datasets sharing a budget of 2,000 fetched rows, 512 columns and 4 MiB of
-  serialized data across all datasets. Lines and areas use up to 2,000
+- A board accepts one to eight datasets of up to 2,000 fetched rows each.
+  Together they can have up to 512 columns and 4 MiB of serialized data. Lines and areas use up to 2,000
   observations. Single lines above 256 points omit dots. Bars show up to
   256 categories and scatter uses the first 256 rows. Totals apply to the
   board rows in the current selection. For whole-table totals, aggregate in
@@ -436,8 +436,8 @@ explicitly to keep changes on disk. Turn off **Live editing** in the tab
 to stop access. Closing the tab, switching databases or schemas, hiding
 the connection, disconnecting agents or denying schema, read or open-tab
 access also ends the grant.
-Refreshing the data or loading another snapshot starts a fresh edit
-history and requires a new grant.
+Refreshing preserves layout history and ends the grant. Opening a saved
+snapshot starts a new history and requires a new grant.
 
 Inspection abbreviates column names, types, selected values, captions and
 errors longer than 160 characters. Use the column index if a name was
@@ -560,5 +560,5 @@ To update a linked board, choose **Refresh**, review the SQL and choose
 runs the reads separately from your editor. A changed column list requires
 a new board. A refresh can fetch up to 2,000 rows per read, so a board
 created from an MCP read may show more data after a refresh. If any read
-fails or the combined results exceed the board limits, all original
-snapshots remain in place. Save again to keep the updated rows.
+fails or the combined results exceed the board limits, the message names
+the dataset (D0, D1, …) and all original snapshots remain in place. Save again to keep the updated rows.
