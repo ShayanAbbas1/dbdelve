@@ -706,16 +706,40 @@ impl SqlSpec {
         matches!(self.parser_dialect, ParserDialect::MySql)
     }
 
+    /// Whether square brackets quote an identifier.
+    pub fn bracketed_names(&self) -> bool {
+        matches!(
+            self.parser_dialect,
+            ParserDialect::MsSql | ParserDialect::Sqlite
+        )
+    }
+
+    /// Whether an expression can be followed by a `::type` cast.
+    pub fn postfix_cast(&self) -> bool {
+        matches!(
+            self.parser_dialect,
+            ParserDialect::PostgreSql
+                | ParserDialect::DuckDb
+                | ParserDialect::Snowflake
+                | ParserDialect::ClickHouse
+                | ParserDialect::Databricks
+        )
+    }
+
     /// SQL Server allows a single table hint without WITH. Read from
     /// just after the opening parenthesis in comment-free SQL.
     pub fn bare_table_hint(&self, rest: &str) -> bool {
         if !matches!(self.parser_dialect, ParserDialect::MsSql) {
             return false;
         }
-        let Some((word, _)) = rest.split_once(')') else {
+        let rest = rest.trim_start();
+        let Some(end) = rest.find(|c: char| !c.is_ascii_alphabetic()) else {
             return false;
         };
-        let word = word.trim();
+        let (word, tail) = rest.split_at(end);
+        if !tail.trim_start().starts_with(')') {
+            return false;
+        }
         [
             "nolock",
             "readuncommitted",

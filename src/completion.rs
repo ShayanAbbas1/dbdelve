@@ -617,7 +617,7 @@ impl SchemaCompletions {
         let ctes = ctes(&code);
         // A CTE hides the table it shares a name with, and has none of its
         // keys.
-        let sources = sources(&spelled_out(&reach(&code)), self.engine)
+        let sources = sources(&spelled_out(&reach(&code, self.engine)), self.engine)
             .into_iter()
             .filter(|source| !source.unknown_columns)
             .filter(|source| {
@@ -734,7 +734,10 @@ impl SchemaCompletions {
             .into_iter()
             .flat_map(|source| std::iter::once(source.relation).chain(source.alias))
             .collect::<Vec<_>>();
-        let here = sources(&reach(&code(around.head, self.engine)), self.engine);
+        let here = sources(
+            &reach(&code(around.head, self.engine), self.engine),
+            self.engine,
+        );
         // A relation the statement already reaches into by name keeps it:
         // `SELECT orders.id FROM orders o` no longer has an `orders`.
         let words = tokens(&rest);
@@ -936,7 +939,7 @@ impl SchemaCompletions {
         // Read with a literal in the gap, as it will be: without one, or with
         // its quote still open, the statement may end anywhere.
         let filled = format!("{}''{}", &sql[..gap.start], &sql[gap.end..]);
-        let statement = sql::Buffer::parse(&filled)
+        let statement = completion_buffer(&filled, self.engine)
             .statement_at(gap.start)
             .filter(|range| range.start <= gap.start && range.end >= gap.start + 2)
             .unwrap_or(0..filled.len());
@@ -971,7 +974,7 @@ impl SchemaCompletions {
     ) -> Option<Vec<String>> {
         let whole = format!("{head} {tail}");
         let ctes = ctes(&whole);
-        let mut levels = scopes(head, tail)
+        let mut levels = scopes(head, tail, self.engine)
             .iter()
             .map(|query| {
                 let query = spelled_out(query);
@@ -1314,7 +1317,7 @@ impl SchemaCompletions {
             return (Vec::new(), wanted);
         }
 
-        let statement = sql::Buffer::parse(sql)
+        let statement = completion_buffer(sql, self.engine)
             .statement_at(offset)
             .filter(|range| range.contains(&word.start) || range.end >= word.start)
             .unwrap_or(0..sql.len());
@@ -2112,6 +2115,16 @@ fn qualifier_before(sql: &str, word_start: usize) -> Option<&str> {
     (start < dot).then(|| &sql[start..dot])
 }
 
+/// A bracketed name can contain a semicolon or a comment opener after
+/// an escaped bracket. Use the dialect's statement boundaries for it.
+fn completion_buffer(sql: &str, engine: Engine) -> sql::Buffer {
+    if engine.spec().sql.bracketed_names() && sql.contains('[') {
+        sql::Buffer::for_engine(engine, sql)
+    } else {
+        sql::Buffer::parse(sql)
+    }
+}
+
 /// What a caret inside no code is inside of.
 #[derive(Debug, PartialEq, Eq)]
 enum Enclosing {
@@ -2158,6 +2171,10 @@ fn enclosing(sql: &str, at: usize, engine: Engine) -> Option<Enclosing> {
             b'"' if spec.double_quoted_strings => match string_end(sql, index, engine) {
                 Some(end) if end <= at => index = end,
                 _ => return Some(Enclosing::Silent),
+            },
+            b'[' if spec.bracketed_names() => match bracket_end(sql, index) {
+                Some(end) if end <= at => index = end,
+                _ => return Some(Enclosing::Name),
             },
             b'"' | b'`' => match name_end(sql, index, engine) {
                 Some(end) if end <= at => index = end,
@@ -2294,6 +2311,18 @@ fn string_end(sql: &str, open: usize, engine: Engine) -> Option<usize> {
         .map(|offset| text + offset + close.len())
 }
 
+/// A doubled closing bracket belongs to the identifier, as in `[a]]--b]`.
+fn bracket_end(sql: &str, open: usize) -> Option<usize> {
+    let mut index = open + 1;
+    loop {
+        let end = index + sql[index..].find(']')? + 1;
+        if sql.as_bytes().get(end) != Some(&b']') {
+            return Some(end);
+        }
+        index = end + 1;
+    }
+}
+
 /// Past the quote that closes the name opened at `open`, in which a `#`, a `--`
 /// or another quote is the name's own. `None` for a stray quote, which must not
 /// take what is behind it for a name: one nothing closes on its line, or one
@@ -2397,6 +2426,7 @@ fn after_option_name(rest: &str, engine: Engine) -> Option<(&str, &str)> {
 /// right-hand sides. A comment can hide the existing value from a space check.
 fn room_for_value(mut rest: &str, engine: Engine) -> bool {
     if rest.starts_with(|c: char| !c.is_whitespace() && !"),;".contains(c))
+        && !rest.starts_with("::")
         && !rest.starts_with("/*")
         && !engine.spec().sql.opens_line_comment(rest.as_bytes())
     {
@@ -2414,7 +2444,9 @@ fn room_for_value(mut rest: &str, engine: Engine) -> bool {
             return word.eq_ignore_ascii_case("join");
         }
         if word.is_empty() {
-            return tail.is_empty() || tail.starts_with([')', ',', ';']);
+            return tail.is_empty()
+                || tail.starts_with([')', ',', ';'])
+                || tail.starts_with("::") && engine.spec().sql.postfix_cast();
         }
         if word.eq_ignore_ascii_case("straight_join") {
             return engine.spec().sql.straight_join();
@@ -2749,24 +2781,30 @@ fn is_join_modifier(token: &str) -> bool {
 /// every parenthesis already closed, and from the one the caret is inside.
 /// A subquery's relations, or a CTE's, are out of reach of the query around
 /// it, and the reverse.
-fn reach(head: &str) -> String {
+fn reach(head: &str, engine: Engine) -> String {
     let mut reach = String::new();
     let mut opened = Vec::new();
-    for character in head.chars() {
+    for (index, character) in head.char_indices() {
         match character {
-            '(' => opened.push(reach.len()),
-            ')' => reach.truncate(opened.pop().unwrap_or(0)),
-            _ => {}
-        }
-        // An empty group where one closed: the words around it stay two, and
-        // `spelled_out` sees a subquery stood there.
-        match character {
-            ')' => reach.push_str("()"),
+            '(' => {
+                opened.push((reach.len(), index));
+                reach.push('(');
+            }
+            ')' => match opened.pop() {
+                Some((start, open)) => {
+                    reach.truncate(start);
+                    reach.push_str(reached_group(&head[open..=index], engine));
+                }
+                None => {
+                    reach.clear();
+                    reach.push_str("()");
+                }
+            },
             _ => reach.push(character),
         }
     }
     let mut reach = match opened.last() {
-        Some(&open) => reach.split_off(open),
+        Some(&(open, _)) => reach.split_off(open),
         None => reach,
     };
     // The query on the other side of a `UNION` is as far out of reach.
@@ -2776,24 +2814,39 @@ fn reach(head: &str) -> String {
     }
 }
 
+/// A closed group keeps the words on either side apart. Keep a lone
+/// table hint too, or `orders (NOLOCK)` would read as `orders()`.
+fn reached_group(group: &str, engine: Engine) -> &str {
+    if engine.spec().sql.bare_table_hint(&group[1..]) {
+        group
+    } else {
+        "()"
+    }
+}
+
 /// [`reach`] for the text behind the caret: what of `tail` belongs to the
 /// query the caret is in, and where the parenthesis around that query closes.
-fn reach_ahead(tail: &str) -> (String, Option<usize>) {
+fn reach_ahead(tail: &str, engine: Engine) -> (String, Option<usize>) {
     let mut reach = String::new();
     let mut depth = 0;
+    let mut open = 0;
     let mut close = None;
     for (index, character) in tail.char_indices() {
         match character {
-            '(' => depth += 1,
+            '(' => {
+                if depth == 0 {
+                    open = index;
+                }
+                depth += 1;
+            }
             ')' if depth == 0 => {
                 close = Some(index);
                 break;
             }
-            // An empty group where one closed, for the reasons `reach` gives.
             ')' => {
                 depth -= 1;
                 if depth == 0 {
-                    reach.push_str("()");
+                    reach.push_str(reached_group(&tail[open..=index], engine));
                 }
             }
             _ if depth == 0 => reach.push(character),
@@ -2961,11 +3014,11 @@ fn spelled_out(query: &str) -> String {
 /// The text of each query around a caret between `head` and `tail`, innermost
 /// first, without the queries nested in it. A parenthesis that holds no query,
 /// an `IN` list's say, is one here that names no relation.
-fn scopes(mut head: &str, mut tail: &str) -> Vec<String> {
+fn scopes(mut head: &str, mut tail: &str, engine: Engine) -> Vec<String> {
     let mut scopes = Vec::new();
     loop {
-        let (ahead, close) = reach_ahead(tail);
-        scopes.push(format!("{} {ahead}", reach(head)));
+        let (ahead, close) = reach_ahead(tail, engine);
+        scopes.push(format!("{} {ahead}", reach(head, engine)));
         let Some(open) = open_parenthesis(head) else {
             return scopes;
         };
@@ -3010,14 +3063,23 @@ fn code_with_routines(sql: &str, engine: Engine, keep_routines: bool) -> String 
             quote if quote == b'\'' || (quote == b'"' && spec.double_quoted_strings) => {
                 (string_end(sql, index, engine).unwrap_or(bytes.len()), "''")
             }
-            b'"' | b'`' => {
-                if let Some(end) = name_end(sql, index, engine) {
+            quote @ (b'"' | b'`' | b'[') if quote != b'[' || spec.bracketed_names() => {
+                let end = if quote == b'[' {
+                    bracket_end(sql, index)
+                } else {
+                    name_end(sql, index, engine)
+                };
+                if let Some(end) = end {
                     let name = &sql[index + 1..end - 1];
-                    code.push_str(&sql[copied..=index]);
+                    // Readers below understand symmetric quotes.
+                    let quote = if quote == b'[' { '"' } else { quote as char };
+                    code.push_str(&sql[copied..index]);
+                    code.push(quote);
                     let name = name.replace(['(', ')', '\'', '"', '`', '\\'], "?");
                     // Its dots are its own, and put back below.
                     code.push_str(&name.replace('.', "\0"));
-                    (index, copied) = (end, end - 1);
+                    code.push(quote);
+                    (index, copied) = (end, end);
                 } else {
                     // A stray quote, as in [5" pipe], must not open a
                     // quoted name again when spelled_out reads the result.
@@ -3315,7 +3377,8 @@ fn sources(statement: &str, engine: Engine) -> Vec<Source> {
         // optional WITH ORDINALITY. No argument can be its alias.
         let mut after = match arguments {
             Some(args) => {
-                let end = statement.len() - args.len() + reach_ahead(args).1.unwrap_or(args.len());
+                let end = statement.len() - args.len()
+                    + reach_ahead(args, engine).1.unwrap_or(args.len());
                 ranges.partition_point(|range| range.start < end)
             }
             None => index + 2,
@@ -4491,6 +4554,23 @@ mod tests {
     }
 
     #[test]
+    fn a_postfix_cast_leaves_room_for_the_value_it_casts() {
+        for suffix in ["::ast", " ::ast", " /* cast */ ::ast"] {
+            let sql = format!("UPDATE accounts SET status = |{suffix} WHERE id = 1");
+            assert_eq!(accepted(&sql), Some(sql.replace('|', "'draft'")), "{sql}");
+            assert_eq!(
+                values_on(Engine::DuckDb, &sql),
+                ["'draft'", "'in progress'"]
+            );
+            assert!(values_on(Engine::MySql, &sql).is_empty());
+        }
+        for suffix in [":parameter", "DEFAULT::ast", "$1::ast", "'draft'::ast"] {
+            let sql = format!("UPDATE accounts SET status = | {suffix}");
+            assert!(values(&sql).is_empty(), "{sql}");
+        }
+    }
+
+    #[test]
     fn a_comment_can_separate_an_enum_value_from_the_next_clause() {
         let sql = "UPDATE accounts SET status =|--1";
         assert_eq!(values(sql), ["'draft'", "'in progress'"]);
@@ -4601,6 +4681,34 @@ mod tests {
         let sql = format!("INSERT INTO accounts(note) VALUES {rows}($$b$$)");
         let clean = code_with_routines(&sql, Engine::Postgres, true);
         assert_eq!(clean.matches("('')").count(), 4_001);
+    }
+
+    #[test]
+    fn brackets_protect_a_names_own_quotes_and_comments() {
+        for sql in [
+            "SELECT a.|, [a--b] FROM accounts a",
+            "SELECT a.|, [a]]--b] FROM accounts a",
+            "SELECT a.|, [a]];b] FROM accounts a; SELECT * FROM orders",
+            "SELECT [a]]--b], a.| FROM accounts a",
+            "SELECT [a/*b] FROM [accounts] [a] WHERE a.|",
+            "SELECT [it's] FROM accounts a WHERE a.|",
+        ] {
+            assert!(
+                labels_on(Engine::SqlServer, sql)
+                    .iter()
+                    .any(|s| s == "email"),
+                "{sql}"
+            );
+        }
+        assert!(
+            labels_on(
+                Engine::SqlServer,
+                "SELECT o.|, [from orders o] FROM accounts a"
+            )
+            .is_empty()
+        );
+        assert!(values_on(Engine::SqlServer, "SELECT [status = |] FROM accounts").is_empty());
+        assert!(values("SELECT * FROM accounts WHERE status = ANY(ARRAY[|])").is_empty());
     }
 
     #[test]
@@ -5668,6 +5776,24 @@ mod tests {
 
     fn first(sql: &str) -> String {
         offered(&shop(), sql).remove(0)
+    }
+
+    #[test]
+    fn table_hints_keep_join_keys_while_calls_hide_them() {
+        let mut tables = shop();
+        tables.engine = Engine::SqlServer;
+        for table in [
+            "orders (NOLOCK)",
+            "orders AS o (UPDLOCK)",
+            "[orders] o ( /* read */ TABLOCK )",
+        ] {
+            let sql = format!("SELECT * FROM {table} JOIN ");
+            assert_eq!(tables.joins(&sql, &mut Vec::new()).len(), 2, "{sql}");
+        }
+        for table in ["orders()", "orders(1)", "orders(lower('x'))"] {
+            let sql = format!("SELECT * FROM {table} JOIN ");
+            assert!(tables.joins(&sql, &mut Vec::new()).is_empty(), "{sql}");
+        }
     }
 
     #[test]
