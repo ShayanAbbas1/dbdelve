@@ -5127,7 +5127,7 @@ impl OpenedObject {
             let routine = schema
                 .routines
                 .iter()
-                .find(|routine| routine_name(routine) == stored.name)?;
+                .find(|routine| matches_routine_name(routine, &stored.name))?;
             Some(Self::Routine {
                 schema: schema.name.clone(),
                 routine: routine.clone(),
@@ -5208,6 +5208,16 @@ pub(crate) fn catalog_relation<'a>(
 /// several routines with the same name and nothing else to tell them apart.
 pub(crate) fn routine_name(routine: &Routine) -> String {
     format!("{}({})", routine.name, routine.identity_arguments)
+}
+
+/// Compare with [`routine_name`] without allocating a label for every candidate.
+/// Strip the known name whole, since the identifier itself can contain '('.
+pub(crate) fn matches_routine_name(routine: &Routine, label: &str) -> bool {
+    label
+        .strip_prefix(&routine.name)
+        .and_then(|rest| rest.strip_prefix('('))
+        .and_then(|rest| rest.strip_suffix(')'))
+        == Some(routine.identity_arguments.as_str())
 }
 
 // One per open tab, and a routine tab is the rarity: boxing the relation's
@@ -6043,6 +6053,33 @@ fn schema_in(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn routine_labels_match_whole_names_and_arguments() {
+        let mut routine = Routine {
+            name: "測(試)".into(),
+            kind: crate::db::RoutineKind::Function,
+            identity_arguments: String::new(),
+            result_type: String::new(),
+            language: String::new(),
+            definition: String::new(),
+        };
+        for arguments in ["", "x numeric(12,2)", "x text"] {
+            routine.identity_arguments = arguments.into();
+            for label in [
+                "測(試)()",
+                "測(試)(x numeric(12,2))",
+                "測(試)(x text)",
+                "測(試)",
+                "測(試)(x text) ",
+            ] {
+                assert_eq!(
+                    matches_routine_name(&routine, label),
+                    routine_name(&routine) == label
+                );
+            }
+        }
+    }
 
     #[test]
     fn a_postgres_failure_ahead_of_the_end_keeps_the_transaction_open() {
