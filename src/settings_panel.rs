@@ -918,8 +918,15 @@ fn render_header(
         .child(
             div()
                 .text_size(px(layout::chrome(layout::TEXT_SM)))
-                .text_color(t.text_muted)
+                .text_color(if workspace.shortcut_save_failed {
+                    t.danger
+                } else {
+                    t.text_muted
+                })
                 .child(match matches {
+                    _ if workspace.shortcut_save_failed => {
+                        "Shortcut not saved. Try again.".to_string()
+                    }
                     None => "Saves automatically".to_string(),
                     Some(1) => "1 match".to_string(),
                     Some(count) => format!("{count} matches"),
@@ -1022,10 +1029,49 @@ fn render_no_match(t: Theme) -> impl IntoElement {
         )
 }
 
+/// The button that held focus before a wheel scroll unmounted its row.
+pub(crate) struct ShortcutCursor {
+    pub(crate) index: usize,
+    pub(crate) button: gpui::FocusHandle,
+    reset: bool,
+    pub(crate) resume_backward: Option<bool>,
+}
+
+// GPUI builds the Tab order from painted controls. Leave room for neighbours
+// on both sides, but only when focus enters so a wheel scroll can move away.
+fn focus_row(
+    item: gpui::Div,
+    key: (&'static str, usize),
+    window: &mut gpui::Window,
+    cx: &mut Context<Workspace>,
+) -> (gpui::Div, gpui::FocusHandle) {
+    let state = window.use_keyed_state(key, cx, |_, cx| (cx.focus_handle(), Cell::new(false)));
+    let (focus, had_focus) = state.read(cx);
+    let focused = focus.contains_focused(window, cx);
+    let entered = !had_focus.replace(focused) && focused;
+    let item = item
+        .track_focus(focus)
+        .when(entered && window.last_input_was_keyboard(), |item| {
+            item.on_children_prepainted(|children, window, _| {
+                if let (Some(first), Some(last)) = (children.first(), children.last()) {
+                    let row = first.union(last);
+                    let spare = window.content_mask().bounds.size.height - row.size.height;
+                    // An oversized group leaves scrolling to its individual rows.
+                    if spare >= px(0.) {
+                        let margin =
+                            px(layout::chrome(layout::SETTINGS_ROW_COMPACT_HEIGHT)).min(spare / 2.);
+                        window.request_autoscroll(row.dilate(margin));
+                    }
+                }
+            })
+        });
+    (item, focus.clone())
+}
+
 /// Headings and well edges travel with their rows so filtering and scrolling
 /// through the middle of a group don't require building the whole group.
 fn render_item(
-    workspace: &Workspace,
+    workspace: &mut Workspace,
     shown: &[SettingMatch],
     index: usize,
     inset: f32,
@@ -1041,40 +1087,70 @@ fn render_item(
     let last = shown
         .get(index + 1)
         .is_none_or(|next| next.row.tab != row.tab || next.row.group != row.group);
+    let reset = if let SettingId::Keybinding(id) = row.id
+        && workspace.settings.custom_keybindings.contains_key(id)
+    {
+        Some(
+            window
+                .use_keyed_state(("settings-reset", index), cx, |_, cx| cx.focus_handle())
+                .read(cx)
+                .clone(),
+        )
+    } else {
+        None
+    };
+    let (container, anchor) = focus_row(div(), ("setting-row", index), window, cx);
+    if matches!(row.id, SettingId::Keybinding(_)) {
+        if anchor.contains_focused(window, cx)
+            && let Some(button) = window.focused(cx)
+        {
+            workspace.shortcut_cursor = Some(ShortcutCursor {
+                index,
+                button,
+                resume_backward: None,
+                reset: reset
+                    .as_ref()
+                    .is_some_and(|h| h.contains_focused(window, cx)),
+            });
+        } else if let Some(cursor) = &workspace.shortcut_cursor
+            && cursor.index == index
+            && let Some(backward) = cursor.resume_backward
+        {
+            // The marker precedes its button in the tab order. Wait until
+            // the row and its neighbours have actually been painted.
+            let marker = reset.clone().filter(|_| cursor.reset).unwrap_or(anchor);
+            workspace.shortcut_cursor = None;
+            cx.defer_in(window, move |workspace, window, cx| {
+                if workspace.settings_focus.is_focused(window)
+                    && workspace.settings_focus.contains(&marker, window)
+                {
+                    marker.focus(window, cx);
+                    window.focus_next(cx);
+                    workspace.step_dialog_focus(backward, window, cx);
+                }
+            });
+        }
+    }
     let content = match row.id {
-        SettingId::AiConnections => render_ai_connections(workspace, t, cx),
-        SettingId::AgentPolicy => render_agent_policy(workspace, t, cx),
+        SettingId::AiConnections => render_ai_connections(workspace, t, window, cx),
+        SettingId::AgentPolicy => render_agent_policy(workspace, t, window, cx),
         SettingId::ConnectClaudeCode => render_connect_claude_code(workspace, t, cx),
         _ => well_part(
             t,
-            [render_row(workspace, row, &item.title, t, cx)],
+            [render_row(
+                workspace,
+                row,
+                &item.title,
+                t,
+                reset.as_ref(),
+                cx,
+            )],
             first,
             last,
         )
         .into_any_element(),
     };
-    // GPUI builds the Tab order from painted controls. Leave a margin on
-    // both sides of the focused row so its neighbours are already painted
-    // for the next Tab or Shift+Tab. A wheel scroll must not snap back.
-    let state = window.use_keyed_state(("setting-row", index), cx, |_, cx| {
-        (cx.focus_handle(), Cell::new(false))
-    });
-    let (focus, had_focus) = state.read(cx);
-    let focused = focus.contains_focused(window, cx);
-    let entered = !had_focus.replace(focused) && focused;
-    let item = div()
-        .track_focus(focus)
-        .when(entered && window.last_input_was_keyboard(), |item| {
-            item.on_children_prepainted(|children, window, _| {
-                if let (Some(first), Some(last)) = (children.first(), children.last()) {
-                    let row = first.union(last);
-                    let spare = window.content_mask().bounds.size.height - row.size.height;
-                    let margin = px(layout::chrome(layout::SETTINGS_ROW_COMPACT_HEIGHT))
-                        .min((spare / 2.).max(px(0.)));
-                    window.request_autoscroll(row.dilate(margin));
-                }
-            })
-        })
+    let item = container
         .w_full()
         .px(px(inset))
         .when(index + 1 == shown.len(), |item| {
@@ -1132,6 +1208,7 @@ fn render_row(
     row: &SettingRow,
     matched: &[Range<usize>],
     t: Theme,
+    reset: Option<&gpui::FocusHandle>,
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
     let glass_only = row.id == SettingId::Opacity && !t.is_glass;
@@ -1169,7 +1246,7 @@ fn render_row(
         }),
     };
     let title = highlighted(row.title, matched, t);
-    let control = render_control(workspace, row.id, t, cx);
+    let control = render_control(workspace, row.id, t, reset, cx);
     if let SettingId::Driver(engine) = row.id {
         let brand = crate::theme::engine_brand(engine, t, &t.logo_planes());
         let title = div()
@@ -1194,6 +1271,7 @@ fn render_control(
     workspace: &Workspace,
     id: SettingId,
     t: Theme,
+    reset: Option<&gpui::FocusHandle>,
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
     let settings = &workspace.settings;
@@ -1436,7 +1514,7 @@ fn render_control(
         SettingId::Opacity => render_opacity(workspace, t, cx),
         SettingId::Font(slot) => render_font(workspace, slot, t, cx),
         SettingId::Keybinding(id) => match keybinding(id) {
-            Some(spec) => render_keybinding(workspace, spec, t, cx),
+            Some(spec) => render_keybinding(workspace, spec, t, reset, cx),
             None => div().into_any_element(),
         },
         SettingId::AiFeatures => div()
@@ -1490,7 +1568,12 @@ fn render_control(
 
 /// The six policy rows, the same ones the titlebar's MCP popover shows: the
 /// catalog tools, `execute_sql` by kind of statement, and the window tools.
-fn render_agent_policy(workspace: &Workspace, t: Theme, cx: &mut Context<Workspace>) -> AnyElement {
+fn render_agent_policy(
+    workspace: &Workspace,
+    t: Theme,
+    window: &mut gpui::Window,
+    cx: &mut Context<Workspace>,
+) -> AnyElement {
     use crate::agent::policy::PolicyRow;
 
     let rows: Vec<AnyElement> = [PolicyRow::Schema]
@@ -1501,11 +1584,13 @@ fn render_agent_policy(workspace: &Workspace, t: Theme, cx: &mut Context<Workspa
             (PolicyRow::ReadQueryTab, false),
             (PolicyRow::OpenTabs, false),
         ])
-        .map(|(row, indented)| {
+        .enumerate()
+        .map(|(index, (row, indented))| {
             div()
                 .px(px(layout::SPACE_MD))
                 .py(px(layout::SPACE_SM))
                 .child(workspace.render_policy_row(row, indented, "settings-policy", cx))
+                .map(|row| focus_row(row, ("settings-policy-row", index), window, cx).0)
                 .into_any_element()
         })
         .collect();
@@ -1515,6 +1600,7 @@ fn render_agent_policy(workspace: &Workspace, t: Theme, cx: &mut Context<Workspa
 fn render_ai_connections(
     workspace: &Workspace,
     t: Theme,
+    window: &mut gpui::Window,
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
     let mut rows: Vec<AnyElement> = Vec::new();
@@ -1618,6 +1704,7 @@ fn render_ai_connections(
                         },
                     )),
                 )
+                .map(|row| focus_row(row, ("settings-ai-row", index), window, cx).0)
                 .into_any_element(),
         );
     }
@@ -1669,6 +1756,15 @@ fn render_ai_connections(
                     ),
             )
             .child(add_button)
+            .map(|row| {
+                focus_row(
+                    row,
+                    ("settings-ai-row", workspace.profiles.len()),
+                    window,
+                    cx,
+                )
+                .0
+            })
             .into_any_element(),
     );
 
@@ -1916,6 +2012,7 @@ fn render_keybinding(
     workspace: &Workspace,
     spec: &'static KeybindingSpec,
     t: Theme,
+    reset: Option<&gpui::FocusHandle>,
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
     let id = spec.id;
@@ -1967,18 +2064,20 @@ fn render_keybinding(
                 workspace.start_rebind(id, window, cx);
             })),
         )
-        .children(overrides.contains_key(id).then(|| {
-            button(
-                SharedString::from(format!("keybind-reset-{id}")),
-                "Reset",
-                Tone::Quiet,
-                Control::Compact,
-                t,
+        .children(reset.map(|focus| {
+            div().track_focus(focus).child(
+                button(
+                    SharedString::from(format!("keybind-reset-{id}")),
+                    "Reset",
+                    Tone::Quiet,
+                    Control::Compact,
+                    t,
+                )
+                .debug_selector(move || format!("keybind-reset-{id}"))
+                .on_click(cx.listener(move |workspace, _: &ClickEvent, _, cx| {
+                    workspace.reset_keybinding(id, cx);
+                })),
             )
-            .debug_selector(move || format!("keybind-reset-{id}"))
-            .on_click(cx.listener(move |workspace, _: &ClickEvent, _, cx| {
-                workspace.reset_keybinding(id, cx);
-            }))
         }))
         .into_any_element()
 }

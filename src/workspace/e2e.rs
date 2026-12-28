@@ -10220,6 +10220,136 @@ fn settings_tabs_through_shortcuts_beyond_both_viewport_edges(cx: &mut TestAppCo
 }
 
 #[gpui::test]
+fn settings_resumes_tabbing_from_a_shortcut_scrolled_out_of_view(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        for (key, target, custom) in [
+            ("tab", "explain_query", false),
+            ("shift-tab", "run_query", false),
+            ("tab", "explain_query", true),
+            ("shift-tab", "run_query", true),
+        ] {
+            if custom {
+                let chord = gpui::Keystroke::parse("secondary-alt-9").unwrap().unparse();
+                workspace.update(cx, |w, cx| w.apply_rebind("run_query", chord, cx));
+            }
+            press(cx, "secondary-,");
+            cx.simulate_input("keyboard");
+            settle(cx);
+            press(cx, "tab");
+            // With an override the second button is Reset on Run Query.
+            if custom || key == "shift-tab" {
+                press(cx, "tab");
+            }
+            scroll_settings(cx, gpui::px(-1400.));
+            assert!(cx.debug_bounds("keybind-edit-explain_query").is_none());
+            press(cx, key);
+            press(cx, "space");
+            assert_eq!(
+                workspace.read_with(cx, |w, _| w.rebinding.as_ref().map(|capture| capture.id)),
+                Some(target)
+            );
+            press(cx, "escape");
+            press(cx, "secondary-,");
+        }
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn settings_keeps_each_focused_connection_in_view(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let profiles = (0..12)
+            .map(|i| sqlite_profile(&format!("db{i}"), "Test", "agent_visible = true"))
+            .collect::<String>();
+        let (workspace, cx) = launch_with_profiles(cx, &profiles);
+        cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(540.)));
+        workspace.update_in(cx, |w, window, cx| {
+            w.set_ai_features(true, cx);
+            w.open_ai_settings(window, cx);
+        });
+        settle(cx);
+        cx.simulate_input("connections agents can reach");
+        settle(cx);
+        let body = cx.debug_bounds("settings-body").unwrap();
+        press(cx, "tab");
+        assert!(
+            body.contains(
+                &cx.debug_bounds("settings-ai-conn-switch-0")
+                    .unwrap()
+                    .center()
+            )
+        );
+        for _ in 0..11 {
+            // Remove on this connection, then the switch on the next.
+            press(cx, "tab");
+            press(cx, "tab");
+        }
+        assert!(
+            body.contains(
+                &cx.debug_bounds("settings-ai-conn-switch-11")
+                    .unwrap()
+                    .center()
+            )
+        );
+        press(cx, "space");
+        assert!(!agent_visible(&workspace, cx, "db11"));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn settings_keeps_the_live_shortcut_when_a_save_fails(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        let path = store::dbdelve_directory().unwrap().join("profiles.toml");
+        let aside = path.with_extension("aside");
+        let id = "open_settings";
+        let chord = gpui::Keystroke::parse("secondary-alt-9").unwrap().unparse();
+        for reset in [false, true] {
+            let change = |w: &mut Workspace, cx: &mut gpui::Context<Workspace>| {
+                if reset {
+                    w.reset_keybinding(id, cx);
+                } else {
+                    w.apply_rebind(id, chord.clone(), cx);
+                }
+            };
+            std::fs::rename(&path, &aside).unwrap();
+            std::fs::create_dir(&path).unwrap();
+            workspace.update(cx, change);
+            workspace.read_with(cx, |w, _| {
+                assert_eq!(w.settings.custom_keybindings.contains_key(id), reset);
+                assert!(
+                    w.profile()
+                        .unwrap()
+                        .session
+                        .notice
+                        .as_deref()
+                        .unwrap()
+                        .contains("profiles.toml")
+                );
+            });
+            let old = if reset {
+                "secondary-alt-9"
+            } else {
+                "secondary-,"
+            };
+            press(cx, old);
+            assert!(workspace.read_with(cx, |w, _| w.settings_open));
+            press(cx, old);
+            std::fs::remove_dir(&path).unwrap();
+            std::fs::rename(&aside, &path).unwrap();
+            workspace.update(cx, change);
+            assert_eq!(
+                workspace.read_with(cx, |w, _| w.settings.custom_keybindings.contains_key(id)),
+                !reset
+            );
+        }
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn settings_edits_and_resets_the_active_shortcut(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite(cx);

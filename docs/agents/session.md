@@ -1861,7 +1861,9 @@ bar restored, put back or waiting on the tab's edits opens nothing.
 - **Keybindings** are spelled `secondary-`, which GPUI reads as Cmd on macOS and
   Ctrl elsewhere. Never `cmd-`: on Linux that is Super, which the window manager
   takes first. Every binding is rebindable from Settings (`keybindings.rs`), and
-  a rebind or reset takes effect immediately. `keybindings::rebind` preserves
+  a rebind or reset takes effect as soon as the profile write succeeds.
+  A failed save leaves the previous shortcut and menus in place and shows
+  an error in Settings. `keybindings::rebind` preserves
   the widgets' bindings ahead of the registry's and the workspace reinstalls
   the menu bar so AppKit picks up the new shortcuts. The recorder intercepts keys
   before GPUI can assemble a chord, so it waits for another stroke when

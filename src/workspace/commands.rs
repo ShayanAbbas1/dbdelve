@@ -813,7 +813,9 @@ impl Workspace {
         let percent = opacity_percent(theme::theme(cx).opacity).to_string();
         self.opacity_input
             .update(cx, |input, cx| input.set_value(percent, window, cx));
+        self.shortcut_cursor = None;
         self.settings_open = false;
+        self.shortcut_save_failed = false;
         self.settings_search_needs_focus = false;
         self.rebinding = None;
         if matches!(self.custom_limit, Some((LimitTarget::Default, _))) {
@@ -831,6 +833,7 @@ impl Workspace {
         self.settings_tab = tab;
         self.rebinding = None;
         self.clear_settings_search(window, cx);
+        self.shortcut_cursor = None;
         self.settings_list.reset(0);
         cx.notify();
     }
@@ -847,6 +850,7 @@ impl Workspace {
             self.settings_search
                 .update(cx, |input, cx| input.set_value("", window, cx));
             self.settings_matches = None;
+            self.shortcut_cursor = None;
             self.settings_list.reset(0);
             cx.notify();
         }
@@ -858,6 +862,7 @@ impl Workspace {
     pub(crate) fn search_settings(&mut self, cx: &mut Context<Self>) {
         self.refilter_settings(cx);
         self.rebinding = None;
+        self.shortcut_cursor = None;
         self.settings_list.reset(0);
         cx.notify();
     }
@@ -883,6 +888,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.shortcut_cursor = None;
         self.rebinding = Some(Rebinding {
             id,
             prefix: String::new(),
@@ -913,10 +919,9 @@ impl Workspace {
             self.note(format!("\"{chord}\" is already bound to {owner}."), cx);
             return;
         }
-        self.settings
-            .custom_keybindings
-            .insert(id.to_string(), chord.clone());
-        self.keybindings_changed(cx);
+        if !self.save_keybinding(id, Some(chord.clone()), cx) {
+            return;
+        }
         let bindings = &self.settings.custom_keybindings;
         let shorter = chord.match_indices(' ').find_map(|(end, _)| {
             let prefix = &chord[..end];
@@ -934,20 +939,42 @@ impl Workspace {
 
     /// Drop `id`'s override and fall back to its shipped default(s).
     pub(crate) fn reset_keybinding(&mut self, id: &'static str, cx: &mut Context<Self>) {
-        if self.settings.custom_keybindings.remove(id).is_none() {
-            return;
+        if self.settings.custom_keybindings.contains_key(id) && self.save_keybinding(id, None, cx) {
+            self.note("Reset to default.".into(), cx);
         }
-        self.keybindings_changed(cx);
-        self.note("Reset to default.".into(), cx);
     }
 
-    fn keybindings_changed(&mut self, cx: &mut Context<Self>) {
+    fn save_keybinding(&mut self, id: &str, chord: Option<String>, cx: &mut Context<Self>) -> bool {
+        // A protected profile store skips writes. Never advertise a shortcut
+        // that will silently revert on the next launch.
+        if self.store_unreadable {
+            self.shortcut_save_failed = true;
+            self.note(
+                "Could not save the shortcut because profiles.toml could not be read.".into(),
+                cx,
+            );
+            return false;
+        }
+        let previous = self.settings.custom_keybindings.clone();
+        match chord {
+            Some(chord) => self
+                .settings
+                .custom_keybindings
+                .insert(id.to_owned(), chord),
+            None => self.settings.custom_keybindings.remove(id),
+        };
+        self.shortcut_save_failed = !self.remember_profiles(cx);
+        if self.shortcut_save_failed {
+            self.settings.custom_keybindings = previous;
+            return false;
+        }
+        self.shortcut_cursor = None;
         keybindings::rebind(&self.settings.custom_keybindings, cx);
         // AppKit reads key equivalents when the menu is installed.
         cx.set_menus(crate::app_menus(self.menu_imports_rows));
         self.refilter_settings(cx);
-        self.remember_profiles(cx);
         cx.notify();
+        true
     }
 
     /// Every row runs through the method its button or keystroke already calls.

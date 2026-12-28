@@ -400,6 +400,8 @@ pub(crate) struct Workspace {
     /// [`SettingsTab`].
     pub(crate) settings_tab: SettingsTab,
     pub(crate) settings_list: gpui::ListState,
+    pub(crate) shortcut_cursor: Option<crate::settings_panel::ShortcutCursor>,
+    pub(crate) shortcut_save_failed: bool,
     pub(crate) settings_search: Entity<InputState>,
     /// What the settings search finds, worked out as it is typed into rather
     /// than every frame. `None` while it is empty.
@@ -761,6 +763,8 @@ impl Workspace {
             pending_project_deletion: None,
             settings_open: false,
             settings_tab: SettingsTab::default(),
+            shortcut_cursor: None,
+            shortcut_save_failed: false,
             settings_list: gpui::ListState::new(
                 0,
                 gpui::ListAlignment::Top,
@@ -1225,10 +1229,17 @@ impl Workspace {
         // so the panel takes the keyboard back for it.
         cx.on_focus_lost(window, |workspace, window, cx| {
             if workspace.settings_open
-                && window
-                    .focus_lost_restore_target(cx)
-                    .is_some_and(|target| workspace.settings_focus.contains(&target, window))
+                && let Some(target) = window.focus_lost_restore_target(cx)
+                && workspace.settings_focus.contains(&target, window)
             {
+                if target != workspace.settings_focus
+                    || !workspace
+                        .shortcut_cursor
+                        .as_ref()
+                        .is_some_and(|cursor| cursor.button.is_focused(window))
+                {
+                    workspace.shortcut_cursor = None;
+                }
                 workspace.settings_focus.focus(window, cx);
             }
         })
@@ -1487,6 +1498,7 @@ impl Workspace {
 
     fn apply_chrome_size(&self, cx: &mut App) {
         layout::set_chrome_font_size(zoomed(self.settings.chrome_font_size, self.chrome_zoom));
+        self.settings_list.remeasure();
         let theme = *theme(cx);
         theme.apply_to_components(cx);
     }
