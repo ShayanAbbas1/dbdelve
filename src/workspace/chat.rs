@@ -1647,13 +1647,14 @@ impl Turn {
             } else {
                 None
             };
-            let hint = unavailable.unwrap_or(if source.starts_with('{') {
+            let grammar = ui::dashboard_grammar(source.chars());
+            let hint = unavailable.unwrap_or(if grammar == "json" {
                 "Review the layout before opening the dashboard."
             } else {
                 "Review the Luau code. Opening runs it in a local sandbox."
             });
             let code = |text: &str, language| {
-                answer::code_body(text, language, cx)
+                forms::agent_code(text, language, cx)
                     .bg(t.data_glass())
                     .p(px(layout::SPACE_SM))
                     .rounded(px(layout::RADIUS_CONTROL))
@@ -1719,7 +1720,7 @@ impl Turn {
                                 )),
                         )
                         .child(
-                            code(&result.sql, Language::Sql)
+                            code(&result.sql, Language::Sql.name())
                                 .id(("dashboard-sql", index * RECENT_RESULTS + dataset))
                                 .debug_selector(move || {
                                     if dataset == 0 {
@@ -1735,26 +1736,21 @@ impl Turn {
             }
             entry = entry.child(
                 review
-                    .child(div().font_weight(FontWeight::MEDIUM).child(
-                        if source.starts_with('{') {
-                            "JSON layout"
-                        } else {
-                            "Luau layout"
-                        },
-                    ))
                     .child(
-                        code(
-                            source,
-                            if source.starts_with('{') {
-                                Language::Json
+                        div()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(if grammar == "json" {
+                                "JSON layout"
                             } else {
-                                Language::Plain
-                            },
-                        )
-                        .id(("dashboard-source", index))
-                        .debug_selector(|| "chat-dashboard-source".into())
-                        .max_h(px(160.))
-                        .overflow_scroll(),
+                                "Luau layout"
+                            }),
+                    )
+                    .child(
+                        code(source, grammar)
+                            .id(("dashboard-source", index))
+                            .debug_selector(|| "chat-dashboard-source".into())
+                            .max_h(px(160.))
+                            .overflow_scroll(),
                     )
                     .child(
                         div()

@@ -48,6 +48,9 @@ tree-sitter-sequel = "=0.3.13"
 # links one copy, not two.
 tree-sitter-javascript = "=0.23.1"
 
+# Presentation only. Dashboard validation and execution stay with mlua.
+tree-sitter-luau = "=1.2.0"
+
 # The vocabulary gpui-component's completion provider speaks, and nothing more:
 # no language server is started, and none could be -- the completions come from
 # the catalog DBDelve already loaded. The library re-exports `Position` but not

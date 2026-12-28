@@ -57550,6 +57550,24 @@ fn chat_proposes_luau_without_opening_a_board_until_clicked(cx: &mut TestAppCont
         assert_eq!(front_dialog(&workspace, cx), None);
         assert!(cx.debug_bounds("board-filter-0").is_some());
         click_selector(cx, "board-edit");
+        let editor = workspace.read_with(cx, |w, _| w.board().unwrap().source_input().clone());
+        let check_editor = |cx: &mut VisualTestContext, language: &str| {
+            cx.update(|window, cx| {
+                assert!(editor.focus_handle(cx).is_focused(window));
+                assert_eq!(editor.read(cx).language_name(), language);
+            });
+        };
+        check_editor(cx, "luau");
+        let before = editor.read_with(cx, |input, _| input.value());
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("  {}".into()));
+        cx.simulate_keystrokes("secondary-a secondary-v");
+        settle(cx);
+        check_editor(cx, "json");
+        assert_eq!(editor.read_with(cx, |input, _| input.value()), "  {}");
+        cx.simulate_keystrokes("secondary-z");
+        settle(cx);
+        check_editor(cx, "luau");
+        assert_eq!(editor.read_with(cx, |input, _| input.value()), before);
         click_selector(cx, "agent-chat-input");
         cx.simulate_input("Follow up");
         press(cx, "escape");

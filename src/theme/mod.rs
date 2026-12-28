@@ -2316,6 +2316,40 @@ mod tests {
     }
 
     #[test]
+    fn luau_examples_follow_the_editor_palette_in_every_theme() {
+        let text =
+            "local n: number = 12 -- count\nreturn dashboard {title = \"π\", animate = true}";
+        let grammar = crate::ui::dashboard_grammar(text.chars());
+        for theme in Theme::built_in() {
+            let highlight = theme.highlight_theme();
+            let lines = crate::ui::example_lines(text, grammar, &highlight, Default::default());
+            for (line, token, role) in [
+                (0, "local", "keyword"),
+                (0, "number", "type"),
+                (0, "12", "number"),
+                (0, "-- count", "comment"),
+                (1, "return", "keyword"),
+                (1, "dashboard", "function"),
+                (1, "title", "property"),
+                (1, "π", "string"),
+                (1, "true", "boolean"),
+            ] {
+                let (source, styles) = &lines[line];
+                let offset = source.find(token).unwrap();
+                assert_eq!(
+                    styles
+                        .iter()
+                        .find(|(range, _)| range.contains(&offset))
+                        .and_then(|(_, style)| style.color),
+                    highlight.style.syntax.style(role).unwrap().color,
+                    "{}: {token}",
+                    theme.name,
+                );
+            }
+        }
+    }
+
+    #[test]
     fn json_tokens_use_distinct_roles_in_light_and_dark_themes() {
         use gpui_component::{highlighter::SyntaxHighlighter, input::Rope};
 

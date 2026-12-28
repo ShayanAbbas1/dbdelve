@@ -178,6 +178,10 @@ and whether DBDelve follows system appearance.
 
 ## Luau layouts
 
+Chat examples, dashboard previews and the source editor use the active
+theme’s syntax colors. The editor switches between JSON and Luau as you
+paste or edit a layout. Highlighting never runs the script.
+
 Choose **Copy Luau example** in the editor or paste this equivalent layout.
 Luau is useful for generating repeated cards. The constructor `data_table`
 creates a card of kind `table`.

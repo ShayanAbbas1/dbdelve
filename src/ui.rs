@@ -15,7 +15,7 @@ use gpui::{
 use gpui_component::{
     Disableable, InteractiveElementExt, POPOVER_BLUR, Selectable,
     button::{Button, ButtonCustomVariant, ButtonVariants},
-    highlighter::{HighlightTheme, SyntaxHighlighter},
+    highlighter::{GrammarConfig, HighlightTheme, LanguageRegistry, SyntaxHighlighter},
     input::{Input, InputState, Rope},
     kbd::Kbd,
 };
@@ -338,18 +338,44 @@ fn visible_lines(
     )
 }
 
+pub(crate) fn luau_grammar() -> &'static str {
+    static REGISTER: std::sync::Once = std::sync::Once::new();
+    REGISTER.call_once(|| {
+        // The upstream query uses Lua-specific predicates and gives generic
+        // identifiers priority over calls in GPUI. Use the editor's token roles.
+        let grammar = GrammarConfig::new(
+            "luau",
+            tree_sitter_luau::LANGUAGE.into(),
+            vec![],
+            include_str!("ui/luau.scm"),
+            "",
+            "",
+        );
+        LanguageRegistry::singleton().register("luau", &grammar);
+    });
+    "luau"
+}
+
+pub(crate) fn dashboard_grammar(mut source: impl Iterator<Item = char>) -> &'static str {
+    if source.find(|c| !c.is_whitespace()) == Some('{') {
+        "json"
+    } else {
+        luau_grammar()
+    }
+}
+
 /// A fenced example can use any bundled grammar, independently of the
 /// connected database. Never cache a grammar name supplied by a message.
 pub(crate) fn example_lines(
     text: &str,
-    language: gpui_component::highlighter::Language,
+    grammar: &'static str,
     theme: &HighlightTheme,
     marker: HighlightStyle,
 ) -> Vec<(String, Highlights)> {
-    let styles = if language == gpui_component::highlighter::Language::Plain {
+    let styles = if grammar == "text" {
         Vec::new()
     } else {
-        grammar_highlights(text, language.name(), "", "", theme)
+        grammar_highlights(text, grammar, "", "", theme)
     };
     marked_lines(text, &styles, marker)
 }

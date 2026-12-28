@@ -7,7 +7,7 @@ use super::visual::{self, Aggregate, Card, Kind};
 use super::*;
 use crate::ui::{choice_button, icon_label_button};
 use gpui::SharedString;
-use gpui_component::input::{Textarea, TextareaState};
+use gpui_component::input::{Editor, EditorState, InputEvent, Textarea, TextareaState};
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
@@ -531,7 +531,7 @@ pub(crate) struct Studio {
     // every open tab would multiply its memory and miss another tab's saves.
     library: Option<Library>,
     canvas: Option<Canvas>,
-    editor: Option<Entity<TextareaState>>,
+    editor: Option<Entity<EditorState>>,
     page: Page,
     // A delayed click must never confirm a different tab or a reopened review.
     page_id: Rc<()>,
@@ -1004,11 +1004,28 @@ impl Workspace {
                         && let Some(canvas) = studio.canvas.as_ref()
                     {
                         let input = cx.new(|cx| {
-                            TextareaState::new(window, cx)
+                            EditorState::new(window, cx)
+                                .language(ui::dashboard_grammar(canvas.board.source.chars()))
+                                .folding(false)
+                                .soft_wrap(false)
                                 .default_value(canvas.board.source.clone())
                         });
                         input.focus_handle(cx).focus(window, cx);
-                        cx.observe(&input, |_, _, cx| cx.notify()).detach();
+                        // Pasting a different layout can switch languages. Keep the
+                        // same input so the cursor, focus and undo history survive.
+                        cx.subscribe(&input, |_, input, event: &InputEvent, cx| {
+                            if matches!(event, InputEvent::Change) {
+                                let editor = input.read(cx);
+                                let grammar = ui::dashboard_grammar(editor.text().chars());
+                                if editor.language_name() != grammar {
+                                    input.update(cx, |editor, cx| {
+                                        editor.set_highlighter(grammar, cx)
+                                    });
+                                }
+                                cx.notify();
+                            }
+                        })
+                        .detach();
                         studio.editor = Some(input);
                     } else if matches!(page, Page::Save | Page::Refresh) {
                         studio.queries = studio
@@ -1782,6 +1799,11 @@ impl Studio {
     }
 
     #[cfg(test)]
+    pub(super) fn source_input(&self) -> &Entity<EditorState> {
+        self.editor.as_ref().unwrap()
+    }
+
+    #[cfg(test)]
     pub(super) fn refresh_pending(&self) -> bool {
         self.pending.is_some()
     }
@@ -1925,9 +1947,12 @@ impl Studio {
                     .min_h_0()
                     .flex_1()
                     .child(
-                        Textarea::new(input)
-                            .h(gpui::relative(1.))
+                        Editor::new(input)
+                            .h_full()
                             .appearance(false)
+                            .bordered(false)
+                            .font_family(fonts(cx).editor.clone())
+                            .text_size(px(layout::chrome(layout::TEXT_SM)))
                             .aria_label("Board source"),
                     ),
             );

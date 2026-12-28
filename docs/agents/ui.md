@@ -473,6 +473,10 @@ on the whole panel would obscure the user's opacity setting.
 
 The panel uses GPUI Base’s Markdown view for replies. Its code block
 renderer shares the editor grammars and shows invisible characters.
+Use the same Luau grammar for fenced code, dashboard proposals, tool
+approvals and the source editor. When a paste or undo switches between
+JSON and Luau, change the highlighter on the existing editor to retain
+focus and undo history.
 Copy the original snippet only after the closing fence arrives. Keep
 response copying and proposal validation on the original turn text so
 display formatting cannot alter either. Messages can contain query

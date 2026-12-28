@@ -5091,7 +5091,16 @@ impl Workspace {
                                     .text_color(t.text_muted)
                                     .child(format!("{label}:")),
                             )
-                            .child(div().min_w_0().child(ui::visible(&value).display))
+                            .child(
+                                if label == "layout"
+                                    && tool == crate::agent::tools::Tool::RenderDashboard
+                                {
+                                    agent_code(&value, ui::dashboard_grammar(value.chars()), cx)
+                                        .whitespace_normal()
+                                } else {
+                                    div().min_w_0().child(ui::visible(&value).display)
+                                },
+                            )
                     }));
                 (
                     header,
@@ -7960,10 +7969,37 @@ fn first_choice(dialog: Option<&str>) -> usize {
     }
 }
 
+pub(super) fn agent_code(text: &str, language: &'static str, cx: &App) -> gpui::Div {
+    let body = div()
+        .min_w_0()
+        .font_family(fonts(cx).editor.clone())
+        .text_size(px(layout::chrome(layout::TEXT_SM)))
+        .line_height(gpui::relative(1.55))
+        .whitespace_nowrap();
+    if text.len() <= 8192 && text.lines().count() <= 128 {
+        let lines = ui::example_lines(
+            text,
+            language,
+            &cx.theme().highlight_theme,
+            approval_marker(*theme(cx)),
+        );
+        body.children(lines.into_iter().enumerate().map(|(i, (line, runs))| {
+            div()
+                .min_h(px(layout::chrome(layout::TEXT_SM) * 1.55))
+                .child(
+                    crate::selectable::SelectableStyledText::new(("line", i), line.into(), runs)
+                        .document_order(i as u64),
+                )
+        }))
+    } else {
+        body.child(ui::visible(text).display)
+    }
+}
+
 /// How a `[U+XXXX]` marker in the approval's statement is drawn: DBDelve's own,
 /// on the accent so it cannot pass for the statement's text, in the ink every
 /// other label on the accent wears.
-pub(super) fn approval_marker(t: Theme) -> gpui::HighlightStyle {
+fn approval_marker(t: Theme) -> gpui::HighlightStyle {
     gpui::HighlightStyle {
         color: Some(t.on_accent.into()),
         background_color: Some(t.accent.into()),

@@ -2,23 +2,20 @@
 //! copying, retries and the separate dashboard and chart proposal checks.
 
 use super::*;
-use crate::selectable::SelectableStyledText;
 use gpui::{HighlightStyle, StyleRefinement, rems};
 use gpui_base::text::{
     MarkdownExtensions, MarkdownNode, MarkdownParseContext, TextView, TextViewStyle,
     markdown_ast::Node,
 };
-use gpui_component::{
-    ActiveTheme, clipboard::Clipboard, highlighter::Language, scroll::ScrollableElement,
-};
+use gpui_component::{clipboard::Clipboard, highlighter::Language, scroll::ScrollableElement};
 
 struct Example {
     label: String,
-    language: Language,
+    language: &'static str,
     complete: bool,
 }
 
-fn language(tag: &str) -> (String, Language) {
+fn language(tag: &str, body: &str) -> (String, &'static str) {
     let tag = tag.to_ascii_lowercase();
     let (label, grammar) = match tag.as_str() {
         "sql" => ("SQL", Language::Sql),
@@ -30,8 +27,15 @@ fn language(tag: &str) -> (String, Language) {
         "mongo" | "mongosh" | "mongodb" => ("MongoDB", Language::JavaScript),
         "bash" | "sh" | "shell" | "zsh" => ("Shell", Language::Bash),
         "redis" | "redis-cli" => ("Redis", Language::Bash),
-        "luau" => ("Luau", Language::Plain),
-        "dbdelve-dashboard" => ("Dashboard", Language::Plain),
+        "luau" => return ("Luau".into(), ui::luau_grammar()),
+        "lua" => return ("Lua".into(), ui::luau_grammar()),
+        "dbdelve-dashboard" => {
+            let layout = body
+                .strip_prefix("result_id:")
+                .and_then(|s| s.split_once('\n'))
+                .map_or(body, |(_, layout)| layout);
+            return ("Dashboard".into(), ui::dashboard_grammar(layout.chars()));
+        }
         "dbdelve-chart" => ("Chart", Language::Json),
         "py" | "python" => ("Python", Language::from_str("python")),
         "text" | "plaintext" | "plain" => ("Text", Language::Plain),
@@ -41,11 +45,11 @@ fn language(tag: &str) -> (String, Language) {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"_+-#.".contains(&b)) =>
         {
-            return (tag, Language::Plain);
+            return (tag, Language::Plain.name());
         }
         _ => ("Code", Language::Plain),
     };
-    (label.into(), grammar)
+    (label.into(), grammar.name())
 }
 
 // CommonMark also produces a Code node at the end of a partial stream.
@@ -72,7 +76,7 @@ fn example(node: &Node, context: &MarkdownParseContext<'_>) -> Option<MarkdownNo
         return None;
     };
     let source = context.node_source(node)?;
-    let (label, language) = language(code.lang.as_deref().unwrap_or_default());
+    let (label, language) = language(code.lang.as_deref().unwrap_or_default(), &code.value);
     let example = Example {
         label,
         language,
@@ -85,39 +89,12 @@ fn example(node: &Node, context: &MarkdownParseContext<'_>) -> Option<MarkdownNo
     )
 }
 
-pub(super) fn code_body(text: &str, language: Language, cx: &App) -> gpui::Div {
-    let body = div()
-        .min_w_0()
-        .font_family(fonts(cx).editor.clone())
-        .text_size(px(layout::chrome(layout::TEXT_SM)))
-        .line_height(gpui::relative(1.55))
-        .whitespace_nowrap();
-    if text.len() <= 8192 && text.lines().count() <= 128 {
-        let lines = ui::example_lines(
-            text,
-            language,
-            &cx.theme().highlight_theme,
-            forms::approval_marker(*theme(cx)),
-        );
-        body.children(lines.into_iter().enumerate().map(|(i, (line, runs))| {
-            div()
-                .min_h(px(layout::chrome(layout::TEXT_SM) * 1.55))
-                .child(
-                    SelectableStyledText::new(("line", i), line.into(), runs)
-                        .document_order(i as u64),
-                )
-        }))
-    } else {
-        body.child(ui::visible(text).display)
-    }
-}
-
 fn code_block(id: &str, node: &MarkdownNode, cx: &App) -> gpui::Div {
     let example = node.data::<Example>().unwrap();
     let start = node.source_range().unwrap().start;
     let t = *theme(cx);
     let text = node.as_text();
-    let body = code_body(text, example.language, cx)
+    let body = forms::agent_code(text, example.language, cx)
         // Keep the last line above the scrollbar, even for a single long query.
         .pb(px(layout::SPACE_MD))
         .max_h(px(layout::DIALOG_TEXT_MAX_HEIGHT))
@@ -136,7 +113,7 @@ fn code_block(id: &str, node: &MarkdownNode, cx: &App) -> gpui::Div {
         .when(example.complete, |row| {
             let snippet = node.clone();
             let selector = format!("copy-{id}-{start}");
-            let label = if example.language == Language::Sql {
+            let label = if example.language == Language::Sql.name() {
                 "Copy SQL"
             } else {
                 "Copy code"
@@ -299,11 +276,29 @@ mod tests {
         assert!(marks.any(|(_, m)| m.code));
         assert_eq!(children.len(), 2);
         assert!(sql.data::<Example>().unwrap().complete);
-        assert_eq!(sql.data::<Example>().unwrap().language, Language::Sql);
+        assert_eq!(sql.data::<Example>().unwrap().language, "sql");
         assert_eq!(sql.as_text(), "  SELECT 'π```'; -- retain  \r\nSELECT 2;");
         assert!(json.data::<Example>().unwrap().complete);
-        assert_eq!(json.data::<Example>().unwrap().language, Language::Json);
+        assert_eq!(json.data::<Example>().unwrap().language, "json");
         assert_eq!(json.as_text(), r#"{"c":"*unchanged*"}"#);
+    }
+
+    #[test]
+    fn luau_and_dashboard_fences_pick_the_layout_grammar_without_changing_the_source() {
+        for (tag, body, grammar) in [
+            ("Luau", "local total: number = 42", "luau"),
+            ("lua", "-- example\nreturn true", "luau"),
+            ("dbdelve-dashboard", "  return dashboard {}", "luau"),
+            ("dbdelve-dashboard", "  { \"cards\": [] }", "json"),
+            ("dbdelve-dashboard", "result_id: abc\n  {}", "json"),
+        ] {
+            let blocks = parse(&format!("```{tag}\n{body}\n```"));
+            let [BlockNode::Custom { node, .. }] = blocks.as_slice() else {
+                panic!("missing code block for {tag}")
+            };
+            assert_eq!(node.data::<Example>().unwrap().language, grammar);
+            assert_eq!(node.as_text(), body);
+        }
     }
 
     #[test]
@@ -329,7 +324,7 @@ mod tests {
         ));
         let nested = parse("```dbdelve-dashboard\n```sql\nSELECT 1\n```");
         assert!(
-            matches!(&nested[..], [BlockNode::Custom { node, .. }] if node.data::<Example>().unwrap().language != Language::Sql)
+            matches!(&nested[..], [BlockNode::Custom { node, .. }] if node.data::<Example>().unwrap().language != "sql")
         );
     }
 
