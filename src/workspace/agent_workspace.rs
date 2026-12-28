@@ -395,7 +395,7 @@ impl Workspace {
                 self.adopt_saved_visibility_for_read(cx) || self.agent.access_choice == Some(false);
             let still_ok = self
                 .sole_profile(&profile_id)
-                .is_some_and(|p| p.agent_visible && p.config == expected_config);
+                .is_some_and(|p| p.agent_accessible() && p.config == expected_config);
             if turned_off || !still_ok {
                 self.agent_answered(
                     id,
@@ -568,7 +568,10 @@ impl Workspace {
     }
 
     fn list_tabs_json(&self, profile_id: &str, cx: &App) -> Result<String, (Status, String)> {
-        let Some(profile) = self.sole_profile(profile_id).filter(|p| p.agent_visible) else {
+        let Some(profile) = self
+            .sole_profile(profile_id)
+            .filter(|p| p.agent_accessible())
+        else {
             return Err((Status::Rejected, NO_LONGER_AVAILABLE.to_string()));
         };
         let mut tabs = Vec::new();
@@ -641,7 +644,10 @@ impl Workspace {
         tab_id: &str,
         cx: &App,
     ) -> Result<String, (Status, String)> {
-        let Some(profile) = self.sole_profile(profile_id).filter(|p| p.agent_visible) else {
+        let Some(profile) = self
+            .sole_profile(profile_id)
+            .filter(|p| p.agent_accessible())
+        else {
             return Err((Status::Rejected, NO_LONGER_AVAILABLE.to_string()));
         };
         let Some(Tab::Query(id)) = parse_tab_id(tab_id) else {
@@ -691,7 +697,7 @@ impl Workspace {
 
     fn visible_profile_index(&self, profile_id: &str) -> Option<usize> {
         let sole = self.sole_profile(profile_id)?;
-        if !sole.agent_visible {
+        if !sole.agent_accessible() {
             return None;
         }
         self.profiles.iter().position(|p| p.id == profile_id)

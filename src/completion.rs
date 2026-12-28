@@ -20,7 +20,7 @@
 //! error by definition — `SELECT * FROM ` is exactly the text a user most
 //! wants completed and exactly the text `tree_sitter_sequel` returns an
 //! `ERROR` node for. The one job a scan genuinely cannot do is know it is
-//! inside a string literal, and [`suppressed`] does that job on its own.
+//! inside a string literal, and [`enclosing`] does that job on its own.
 
 use std::{
     cell::{Cell, RefCell},
@@ -30,9 +30,9 @@ use std::{
     sync::Arc,
 };
 
-use gpui::{App, EntityId, Result, Task, WeakEntity, Window};
+use gpui::{App, Context, Entity, EntityId, Result, Task, WeakEntity, Window};
 use gpui_component::input::{
-    CompletionProvider, DefinitionProvider, Rope, RopeExt, ShowDocumentHandler,
+    CompletionProvider, DefinitionProvider, EditorState, Rope, RopeExt, ShowDocumentHandler,
 };
 use lsp_types::{
     CompletionContext, CompletionItem, CompletionItemKind, CompletionResponse, CompletionTextEdit,
@@ -44,7 +44,7 @@ use crate::{
     Workspace,
     db::{
         Builtin, BuiltinKind, Catalog, Engine, ForeignKey, Reference, Relation, RelationKind,
-        Schema, Structure, Syntax,
+        Schema, StringPrefix, Structure, Syntax,
     },
     filter::Operator,
     fuzzy::{Fuzzy, Query},
@@ -87,6 +87,8 @@ pub enum ColumnState {
 #[derive(Clone, Debug, Default)]
 pub struct Described {
     pub columns: Vec<String>,
+    /// The values each enum column holds, by its name. No other column is here.
+    pub choices: HashMap<String, Vec<String>>,
     pub foreign_keys: Vec<ForeignKey>,
     /// Empty when the describe did not ask who points back, which it only
     /// does while joins are being suggested.
@@ -100,6 +102,12 @@ impl From<&Structure> for Described {
                 .columns
                 .iter()
                 .map(|column| column.name.clone())
+                .collect(),
+            choices: structure
+                .columns
+                .iter()
+                .filter(|column| !column.choices.is_empty())
+                .map(|column| (column.name.clone(), column.choices.clone()))
                 .collect(),
             foreign_keys: structure.foreign_keys.clone(),
             referenced_by: structure.referenced_by.clone(),
@@ -121,6 +129,29 @@ const FETCHES_IN_FLIGHT: usize = 4;
 /// on the foreground thread; the fetch itself is a background task that hands
 /// its result back before it touches this.
 pub type ColumnCache = Rc<RefCell<HashMap<(String, String), ColumnState>>>;
+
+/// A connection's column caches, one per database: a relation of the same
+/// schema and name in two of them has columns and enum values of its own in
+/// each.
+#[derive(Default)]
+pub struct ColumnCaches(RefCell<HashMap<Option<String>, ColumnCache>>);
+
+impl ColumnCaches {
+    /// The cache of `database`, `None` for the connection's own.
+    pub fn of(&self, database: Option<&str>) -> ColumnCache {
+        let mut caches = self.0.borrow_mut();
+        caches
+            .entry(database.map(str::to_string))
+            .or_default()
+            .clone()
+    }
+
+    /// Start `database` on a new cache, its catalog having been read again. A
+    /// fetch still out writes into the one left behind.
+    pub fn forget(&self, database: &str) {
+        self.0.borrow_mut().remove(&Some(database.to_string()));
+    }
+}
 
 /// Schema and relation pairs whose columns a completion wanted and the cache
 /// did not hold.
@@ -221,6 +252,39 @@ const DEFINITION_WORDS: &[&str] = &[
 
 /// Keywords after which an identifier names a relation.
 const SOURCE_KEYWORDS: &[&str] = &["from", "join", "update", "into", "table"];
+
+/// What can stand right behind a table's name and open the next clause or join,
+/// where `sources` reads an alias. Kept out of `is_keyword`: most of these are
+/// free to be an alias on some engine, whose columns that would lose.
+const CLAUSE_OPENERS: &[&str] = &[
+    "all",
+    "anti",
+    "any",
+    "array",
+    "asof",
+    "default",
+    "fetch",
+    "final",
+    "for",
+    "force",
+    "format",
+    "global",
+    "ignore",
+    "lock",
+    "natural",
+    "pivot",
+    "positional",
+    "prewhere",
+    "qualify",
+    "sample",
+    "semi",
+    "settings",
+    "straight_join",
+    "tablesample",
+    "unpivot",
+    "use",
+    "window",
+];
 
 /// A completion the popup can offer, before it is ranked.
 struct Candidate {
@@ -335,6 +399,8 @@ pub struct SchemaCompletions {
     engine: Engine,
     catalog: Arc<Catalog>,
     columns: ColumnCache,
+    /// The database `columns` are of, where that is not the catalog's.
+    other: Option<String>,
     qualify: bool,
     /// Whether a relation completed after `FROM` or `JOIN` is given an alias,
     /// and one after `JOIN` the condition its foreign keys imply.
@@ -362,9 +428,24 @@ impl SchemaCompletions {
             engine,
             catalog,
             columns,
+            other: None,
             qualify,
             alias,
             workspace: Some(workspace),
+            fuzzy: RefCell::new(Fuzzy::new()),
+        }
+    }
+
+    /// This source over the columns of `database`, another one.
+    pub fn over(&self, database: &str, columns: ColumnCache) -> Self {
+        Self {
+            engine: self.engine,
+            catalog: self.catalog.clone(),
+            columns,
+            other: Some(database.to_string()),
+            qualify: self.qualify,
+            alias: self.alias,
+            workspace: self.workspace.clone(),
             fuzzy: RefCell::new(Fuzzy::new()),
         }
     }
@@ -470,23 +551,58 @@ impl SchemaCompletions {
         None
     }
 
+    /// Whether the catalog's filter hides a relation called `name`.
+    fn hides(&self, name: &str) -> bool {
+        self.catalog
+            .hidden_relations
+            .values()
+            .flatten()
+            .any(|(hidden, _)| hidden.eq_ignore_ascii_case(name))
+    }
+
     /// The catalog's own listing of a relation a foreign key names. A key
     /// that names no schema finds its relation when only one has that name.
-    fn listed(&self, schema: &str, relation: &str) -> Option<(String, String)> {
+    fn listed<'a>(
+        &'a self,
+        schema: &str,
+        relation: &str,
+        index: Option<&HashMap<String, Vec<CatalogName<'a>>>>,
+    ) -> Option<CatalogName<'a>> {
+        let matches = |name: &CatalogName<'_>| {
+            (schema.is_empty() || name.schema == schema) && name.label == relation
+        };
+        if let Some(index) = index {
+            let mut named = index.get(relation)?.iter().copied().filter(matches);
+            let first = named.next()?;
+            return named.next().is_none().then_some(first);
+        }
         let mut named = self
-            .catalog
-            .schemas
-            .iter()
-            .filter(|listed| schema.is_empty() || listed.name == schema)
-            .flat_map(|listed| {
-                listed
-                    .relations
-                    .iter()
-                    .filter(|named| named.name == relation)
-                    .map(|named| (listed.name.clone(), named.name.clone()))
-            });
+            .relation_names((!schema.is_empty()).then_some(schema))
+            .filter(matches);
         let first = named.next()?;
         named.next().is_none().then_some(first)
+    }
+
+    /// The catalog's relations a statement's source may be: one, unless it
+    /// names no schema and several hold the name.
+    fn named(&self, source: &Source) -> Vec<(String, String)> {
+        self.catalog
+            .schemas
+            .iter()
+            .filter(|schema| {
+                source
+                    .schema
+                    .as_ref()
+                    .is_none_or(|named| named.eq_ignore_ascii_case(&schema.name))
+            })
+            .flat_map(|schema| {
+                schema
+                    .relations
+                    .iter()
+                    .filter(|named| named.name.eq_ignore_ascii_case(&source.relation))
+                    .map(|named| (schema.name.clone(), named.name.clone()))
+            })
+            .collect()
     }
 
     /// The relations a foreign key joins to the ones `head`, the statement up
@@ -496,8 +612,8 @@ impl SchemaCompletions {
     /// oi` every key between the two would offer the other one again. A key
     /// from a relation to itself is the exception, being the only way to ask
     /// for a self-join.
-    fn joins(&self, head: &str, wanted: &mut Wanted) -> Vec<Join> {
-        let code = code(head);
+    fn joins(&self, head: &str, wanted: &mut Wanted) -> Vec<Join<'_>> {
+        let code = code(head, self.engine);
         let ctes = ctes(&code);
         // A CTE hides the table it shares a name with, and has none of its
         // keys.
@@ -510,7 +626,7 @@ impl SchemaCompletions {
                         .any(|cte| cte.eq_ignore_ascii_case(&source.relation))
             })
             .collect::<Vec<_>>();
-        let held = |(schema, relation): &(String, String)| {
+        let held = |schema: &str, relation: &str| {
             sources.iter().any(|source| {
                 source.relation.eq_ignore_ascii_case(relation)
                     && source
@@ -519,27 +635,9 @@ impl SchemaCompletions {
                         .is_none_or(|named| named.eq_ignore_ascii_case(schema))
             })
         };
-        let mut joins: Vec<Join> = Vec::new();
+        let mut joins: Vec<Join<'_>> = Vec::new();
         for source in &sources {
-            let keys = self
-                .catalog
-                .schemas
-                .iter()
-                .filter(|schema| {
-                    source
-                        .schema
-                        .as_ref()
-                        .is_none_or(|named| named.eq_ignore_ascii_case(&schema.name))
-                })
-                .flat_map(|schema| {
-                    schema
-                        .relations
-                        .iter()
-                        .filter(|named| named.name.eq_ignore_ascii_case(&source.relation))
-                        .map(|named| (schema.name.clone(), named.name.clone()))
-                })
-                .collect::<Vec<_>>();
-            for key in keys {
+            for key in self.named(source) {
                 let found = self.described(key.clone(), wanted, |described| {
                     let mut found = foreign_keys(&described.foreign_keys);
                     found.extend(described.referenced_by.iter().map(|reference| {
@@ -553,11 +651,29 @@ impl SchemaCompletions {
                     }));
                     found
                 });
-                for ((schema, relation), columns) in found.unwrap_or_default() {
-                    let Some(target) = self.listed(&schema, &relation) else {
+                let Some(found) = found else { continue };
+                // A heavily referenced table can have thousands of joins.
+                // Scan the catalog once for their names, keeping every hit
+                // so an ambiguous unqualified reference is still refused.
+                let index = (found.len() > 32).then(|| {
+                    let mut index: HashMap<_, Vec<_>> = found
+                        .iter()
+                        .map(|((_, name), _)| (name.clone(), Vec::new()))
+                        .collect();
+                    for entry in self.relation_names(None) {
+                        if let Some(names) = index.get_mut(entry.label) {
+                            names.push(entry);
+                        }
+                    }
+                    index
+                });
+                for ((schema, relation), columns) in found {
+                    let Some(target) = self.listed(&schema, &relation, index.as_ref()) else {
                         continue;
                     };
-                    if held(&target) && target != key {
+                    if held(target.schema, target.label)
+                        && (target.schema != key.0 || target.label != key.1)
+                    {
                         continue;
                     }
                     let join = Join {
@@ -574,10 +690,7 @@ impl SchemaCompletions {
         joins
     }
 
-    fn relation_names<'a>(
-        &'a self,
-        schema: Option<&'a str>,
-    ) -> impl Iterator<Item = CatalogName<'a>> {
+    fn relation_names<'a>(&'a self, schema: Option<&str>) -> impl Iterator<Item = CatalogName<'a>> {
         self.catalog
             .schemas
             .iter()
@@ -615,12 +728,12 @@ impl SchemaCompletions {
         }
         // Without the word being typed, which `FROM o` would otherwise bind
         // as a relation called `o` and cost `orders` its alias.
-        let rest = code(&format!("{} {}", around.head, around.tail));
+        let rest = code(&format!("{} {}", around.head, around.tail), self.engine);
         let taken = bindings(&rest)
             .into_iter()
             .map(|(binding, _)| binding)
             .collect::<Vec<_>>();
-        let here = sources(&reach(&code(around.head)));
+        let here = sources(&reach(&code(around.head, self.engine)));
         // A relation the statement already reaches into by name keeps it:
         // `SELECT orders.id FROM orders o` no longer has an `orders`.
         let words = tokens(&rest);
@@ -641,9 +754,8 @@ impl SchemaCompletions {
         let mut candidates = Vec::new();
         if around.takes_condition() {
             for join in self.joins(around.head, wanted) {
-                let Some(relation) = self.relation_names(schema).find(|relation| {
-                    relation.label == join.target.1 && relation.schema == join.target.0
-                }) else {
+                let relation = join.target;
+                if schema.is_some_and(|name| !relation.schema.eq_ignore_ascii_case(name)) {
                     continue;
                 };
                 let alias = alias(relation.label);
@@ -792,6 +904,258 @@ impl SchemaCompletions {
         candidates
     }
 
+    /// The values of the enum column that the text over `gap` is compared with
+    /// or assigned to, each spelled as a literal. Empty where no column is, or
+    /// where it cannot be told which one: a wrong list is worse than none.
+    fn values(
+        &self,
+        sql: &str,
+        gap: Range<usize>,
+        scope: Option<&(String, String)>,
+        wanted: &mut Wanted,
+    ) -> Vec<Candidate> {
+        let Some(site) = value_site(self.engine, &code(&sql[..gap.start], self.engine)) else {
+            return Vec::new();
+        };
+        // Read with a literal in the gap, as it will be: without one, or with
+        // its quote still open, the statement may end anywhere.
+        let filled = format!("{}''{}", &sql[..gap.start], &sql[gap.end..]);
+        let statement = sql::Buffer::parse(&filled)
+            .statement_at(gap.start)
+            .filter(|range| range.start <= gap.start && range.end >= gap.start + 2)
+            .unwrap_or(0..filled.len());
+        let head = code(&filled[statement.start..gap.start], self.engine);
+        let tail = code(&filled[gap.start + 2..statement.end], self.engine);
+        self.choices(&site, &head, &tail, scope, wanted)
+            .unwrap_or_default()
+            .iter()
+            .map(|value| {
+                Candidate::new(
+                    self.engine.quote_literal(value),
+                    Some(site.column.clone()),
+                    CompletionItemKind::ENUM_MEMBER,
+                )
+            })
+            .collect()
+    }
+
+    /// The values `site`'s column holds, found as the server finds the column:
+    /// in the innermost query around the caret that has it.
+    ///
+    /// `None` when that is not certain. A source completion does not know, or
+    /// has not been told the columns of yet, may be the one that has it, and
+    /// two that do must agree on the values.
+    fn choices(
+        &self,
+        site: &ValueSite,
+        head: &str,
+        tail: &str,
+        scope: Option<&(String, String)>,
+        wanted: &mut Wanted,
+    ) -> Option<Vec<String>> {
+        let whole = format!("{head} {tail}");
+        let ctes = ctes(&whole);
+        let mut levels = scopes(head, tail)
+            .iter()
+            .map(|query| {
+                let query = spelled_out(query);
+                (sources(&query), query)
+            })
+            .collect::<Vec<_>>();
+        levels.extend(scope.map(|(schema, relation)| {
+            let source = Source {
+                database: None,
+                schema: Some(schema.clone()),
+                relation: relation.clone(),
+                alias: None,
+                doubtful: false,
+                renamed: false,
+            };
+            (vec![source], String::new())
+        }));
+        // Written both ways, in quotes and without, a name may be two.
+        let quoted = quoted_names(&whole);
+        let both = |name: &str| {
+            let times = quoted.iter().filter(|quoted| **quoted == name).count();
+            let written = words(&whole).into_iter().map(|word| &whole[word]);
+            times > 0 && written.filter(|word| *word == name).count() > times
+        };
+
+        let mut levels = levels.into_iter();
+        while let Some((mut level, query)) = levels.next() {
+            if let Some(qualifier) = &site.qualifier {
+                let is = |name: &str| name.eq_ignore_ascii_case(qualifier);
+                let aliased = |source: &Source| source.alias.as_deref().is_some_and(is);
+                // Named more often than its tables account for, it may be an
+                // alias `sources` missed. A source in a parenthesis may hold it
+                // too.
+                let tables = level
+                    .iter()
+                    .filter(|source| source.schema.is_none() && is(&source.relation));
+                let missed = !level.is_empty()
+                    && (tokens(&query).into_iter().filter(|token| is(token)).count()
+                        > tables.count()
+                        || level.iter().any(|source| {
+                            source.relation.is_empty()
+                                && source.database.is_none()
+                                && source.alias.is_none()
+                        }));
+                // An alias hides the name it stands for.
+                let bare = |source: &Source| {
+                    (source.alias.is_none() || source.doubtful) && is(&source.relation)
+                };
+                let hidden = |table: &Source| {
+                    level.iter().any(|source| {
+                        aliased(source) && source.alias.as_ref() != Some(&table.relation)
+                    })
+                };
+                // A table and another's alias, told apart by case.
+                if site.schema.is_none()
+                    && level
+                        .iter()
+                        .any(|source| !aliased(source) && bare(source) && hidden(source))
+                {
+                    return None;
+                }
+                match site.schema.is_none() && level.iter().any(aliased) {
+                    true => level.retain(aliased),
+                    // Two schemas may each have one of the name.
+                    false => level.retain(|source| {
+                        bare(source)
+                            && site.schema.as_ref().is_none_or(|schema| {
+                                source
+                                    .schema
+                                    .as_ref()
+                                    .is_none_or(|named| named.eq_ignore_ascii_case(schema))
+                            })
+                    }),
+                }
+                if level.is_empty() {
+                    match missed {
+                        true => return None,
+                        false => continue,
+                    }
+                }
+                // An outer query's may be meant instead: where this one is no
+                // table but a clause, or where the two differ in case or in
+                // quotes, which the engines fold differently.
+                let named = |source: &Source| match aliased(source) {
+                    true => source.alias.clone().unwrap_or_default(),
+                    false => source.relation.clone(),
+                };
+                let other = |inner: &Source, outer: &Source| {
+                    let name = named(inner);
+                    (inner.doubtful && !aliased(inner)) || name != named(outer) || both(&name)
+                };
+                let outer = levels.as_slice().iter().flat_map(|(level, _)| level);
+                if outer
+                    .filter(|outer| aliased(outer) || bare(outer))
+                    .any(|outer| level.iter().any(|inner| other(inner, outer)))
+                {
+                    return None;
+                }
+            }
+            let mut found: Option<Vec<String>> = None;
+            let mut certain = true;
+            let mut spelled = Vec::new();
+            for source in &level {
+                let is_cte = source.schema.is_none()
+                    && ctes
+                        .iter()
+                        .any(|cte| cte.eq_ignore_ascii_case(&source.relation));
+                // The columns are one database's, and say nothing of another's.
+                let elsewhere = source.database.as_ref().is_some_and(|database| {
+                    self.other
+                        .as_ref()
+                        .or(self.catalog.database.as_ref())
+                        .is_none_or(|own| !own.eq_ignore_ascii_case(database))
+                });
+                // Without its schema a name may be a table the catalog does not
+                // show: one its filter hides, or one only the other database
+                // has.
+                let unseen = source.schema.is_none()
+                    && (self.other.is_some() || self.hides(&source.relation));
+                let keys = match is_cte || elsewhere || unseen || source.renamed {
+                    true => Vec::new(),
+                    false => self.named(source),
+                };
+                certain &= !keys.is_empty();
+                for key in keys {
+                    let mut several = false;
+                    let held = self.described(key, wanted, |described| {
+                        let mut columns = described
+                            .columns
+                            .iter()
+                            .filter(|column| column.eq_ignore_ascii_case(&site.column));
+                        let column = columns.next()?;
+                        // Which of two that differ in case is meant is the
+                        // server's to fold.
+                        several = columns.next().is_some();
+                        spelled.push(column.clone());
+                        Some(described.choices.get(column).cloned().unwrap_or_default())
+                    });
+                    certain &= !several;
+                    match held {
+                        None => certain = false,
+                        Some(None) => {}
+                        Some(Some(choices)) => {
+                            certain &= found.as_ref().is_none_or(|found| *found == choices);
+                            found = Some(choices);
+                        }
+                    }
+                }
+            }
+            if !certain {
+                return None;
+            }
+            if site.qualifier.is_none() && !spelled.is_empty() {
+                // One of an outer query's that differs in case may be meant.
+                // One not known to have it is let pass: a CTE never is.
+                let outer = levels.as_slice().iter().flat_map(|(level, _)| level);
+                for key in outer.flat_map(|source| self.named(source)) {
+                    let differs = self.described(key, wanted, |described| {
+                        described.columns.iter().any(|column| {
+                            column.eq_ignore_ascii_case(&site.column) && !spelled.contains(column)
+                        })
+                    });
+                    if differs == Some(true) {
+                        return None;
+                    }
+                }
+            }
+            if found.is_some() || site.qualifier.is_some() {
+                return found;
+            }
+        }
+        None
+    }
+
+    /// The values to put in place of the literal opened at `open`, around the
+    /// caret at `offset`. Nothing where [`Self::values`] has none, and nothing
+    /// where the literal's end is in doubt: the edit covers the literal whole,
+    /// and a wrong end takes some of the statement with it.
+    fn values_in_literal(
+        &self,
+        sql: &str,
+        open: usize,
+        offset: usize,
+        scope: Option<&(String, String)>,
+        wanted: &mut Wanted,
+    ) -> (Range<usize>, Vec<Candidate>) {
+        let (end, sure) = literal_extent(sql, open, offset, reads_escapes(sql, open, self.engine));
+        let literal = open..end;
+        let mut values = self.values(sql, literal.clone(), scope, wanted);
+        // One that already is a value is whole, whatever it holds.
+        if !sure
+            && !values
+                .iter()
+                .any(|value| value.label == sql[literal.clone()])
+        {
+            values.clear();
+        }
+        (literal, values)
+    }
+
     /// [`Self::candidates`] for a MongoDB buffer: what `mql::completing` says
     /// the word is, from the catalog and the field names sampled for the
     /// collection's structure.
@@ -841,6 +1205,12 @@ impl SchemaCompletions {
         }
     }
 
+    /// [`Self::items_in`] for an editor's text, asked by typing in it.
+    #[cfg(test)]
+    fn items(&self, sql: &str, offset: usize) -> (Vec<(Range<usize>, Candidate)>, Wanted) {
+        self.items_in(sql, offset, None, CompletionTriggerKind::TRIGGER_CHARACTER)
+    }
+
     /// The whole decision, from buffer text to the rows the popup shows.
     ///
     /// Separate from [`CompletionProvider::completions`] and taking `&str`
@@ -848,17 +1218,15 @@ impl SchemaCompletions {
     /// Returns the rows to show, and the relations whose columns are wanted and
     /// not yet held — which the caller fetches, because this one is `&self` and
     /// has no window to spawn from.
-    fn items(&self, sql: &str, offset: usize) -> (Vec<(Range<usize>, Candidate)>, Wanted) {
-        self.items_in(sql, offset, None)
-    }
-
-    /// [`Self::items`] for text about one relation it does not name: its
-    /// `(schema, relation)` is `scope`, whose columns are offered first.
+    ///
+    /// `scope` is the `(schema, relation)` of text about one relation it does
+    /// not name, whose columns are offered first.
     fn items_in(
         &self,
         sql: &str,
         offset: usize,
         scope: Option<&(String, String)>,
+        trigger: CompletionTriggerKind,
     ) -> (Vec<(Range<usize>, Candidate)>, Wanted) {
         let mut wanted = Vec::new();
         let offset = offset.min(sql.len());
@@ -871,7 +1239,8 @@ impl SchemaCompletions {
             Syntax::Sql => {}
             Syntax::Redis => {
                 let (word, candidates) = redis_candidates(sql, offset);
-                let ranked = rank(candidates, &sql[word.clone()], &mut self.fuzzy.borrow_mut())
+                let typed = Query::new(&sql[word.clone()]);
+                let ranked = rank(candidates, &typed, &mut self.fuzzy.borrow_mut())
                     .into_iter()
                     .map(|candidate| (word.clone(), candidate))
                     .collect();
@@ -879,24 +1248,62 @@ impl SchemaCompletions {
             }
             Syntax::Mongo => {
                 let candidates = self.mongo_candidates(sql, word.clone(), scope, &mut wanted);
-                let ranked = rank(candidates, &sql[word.clone()], &mut self.fuzzy.borrow_mut())
+                let typed = Query::new(&sql[word.clone()]);
+                let ranked = rank(candidates, &typed, &mut self.fuzzy.borrow_mut())
                     .into_iter()
                     .map(|candidate| (word.clone(), candidate))
                     .collect();
                 return (ranked, wanted);
             }
         }
-        if suppressed(sql, word.start) {
-            return (Vec::new(), wanted);
+        let mut in_name = false;
+        match enclosing(sql, word.start, self.engine) {
+            None => {}
+            Some(Enclosing::Name) => in_name = true,
+            Some(Enclosing::Silent) => return (Vec::new(), wanted),
+            Some(Enclosing::Literal { open }) => {
+                let (literal, values) =
+                    self.values_in_literal(sql, open, offset, scope, &mut wanted);
+                // The labels are spelled as literals, so what is typed of one
+                // is matched as it is spelled, and as it stands: a value may
+                // hold a `$` or a `!`, which the palette reads as an operator.
+                let typed = Query::literal(&sql[open + 1..offset]);
+                let ranked = rank(values, &typed, &mut self.fuzzy.borrow_mut())
+                    .into_iter()
+                    .map(|candidate| (literal.clone(), candidate))
+                    .collect();
+                return (ranked, wanted);
+            }
         }
+
+        // Only where a literal can stand by itself. The edit ends at the
+        // caret, so what follows it directly would be glued to the value, and
+        // a literal already there would make two side by side, which read as
+        // one or as an error.
+        let rest = &sql[offset..];
+        let room = rest
+            .chars()
+            .next()
+            .is_none_or(|next| next.is_whitespace() || "),;".contains(next))
+            && !rest.trim_start().starts_with(['\'', '"']);
+        // Straight behind a list's parenthesis or comma Enter breaks the line,
+        // and a menu nobody asked for would take it for its first row.
+        let breaks = trigger != CompletionTriggerKind::INVOKED
+            && word.is_empty()
+            && sql[..offset].ends_with(['(', ',']);
+        let values = match room && !breaks && !in_name {
+            true => self.values(sql, word.clone(), scope, &mut wanted),
+            false => Vec::new(),
+        };
 
         let prefix = &sql[word.clone()];
         let qualifier = qualifier_before(sql, word.start);
 
         // Nothing typed and nothing to qualify is not a question. Opening the
         // whole catalog on every space would put a popup over the buffer for
-        // most of the time anyone is writing in it.
-        if prefix.is_empty() && qualifier.is_none() {
+        // most of the time anyone is writing in it. A column's values are few,
+        // and wanted before the first letter of one is.
+        if prefix.is_empty() && qualifier.is_none() && values.is_empty() {
             return (Vec::new(), wanted);
         }
 
@@ -911,9 +1318,14 @@ impl SchemaCompletions {
             tail: &sql[offset..statement.end.max(offset)],
         };
 
-        let candidates =
-            self.candidates(&around, qualifier, &Query::new(prefix), scope, &mut wanted);
-        let ranked = rank(candidates, prefix, &mut self.fuzzy.borrow_mut())
+        let query = Query::new(prefix);
+        let candidates = self.candidates(&around, qualifier, &query, scope, &mut wanted);
+        let fuzzy = &mut self.fuzzy.borrow_mut();
+        // The values lead, matched as they stand like those inside a literal.
+        let mut ranked = rank(values, &Query::literal(prefix), fuzzy);
+        ranked.extend(rank(candidates, &query, fuzzy));
+        ranked.truncate(MAX_ITEMS);
+        let ranked = ranked
             .into_iter()
             .map(|candidate| (word.clone(), candidate))
             .collect();
@@ -922,7 +1334,7 @@ impl SchemaCompletions {
 }
 
 impl CompletionProvider for SchemaCompletions {
-    /// Every edit asks, and [`SchemaCompletions::items`] decides.
+    /// Every edit asks, and [`SchemaCompletions::items_in`] decides.
     ///
     /// Answering `false` here would leave an open popup standing, because the
     /// input only reconsiders the menu when the provider is consulted. An
@@ -936,18 +1348,19 @@ impl CompletionProvider for SchemaCompletions {
         &self,
         text: &Rope,
         offset: usize,
-        _: CompletionContext,
+        context: CompletionContext,
         _: &mut Window,
         cx: &mut App,
     ) -> Task<Result<CompletionResponse>> {
-        // SQL can only complete an identifier or a dot. On whitespace
-        // and delimiters an empty response still dismisses the old menu,
+        // SQL can only complete an identifier, a dot or a column's value.
+        // Anywhere else an empty response still dismisses the old menu,
         // without flattening a large rope or scanning for SQL literals.
         let offset = offset.min(text.len());
         if self.engine.syntax() == Syntax::Sql && !sql_completion_possible(text, offset) {
             return self.respond(text, Vec::new(), Vec::new(), cx);
         }
-        let (items, wanted) = self.items(&std::borrow::Cow::from(text), offset);
+        let sql = std::borrow::Cow::from(text);
+        let (items, wanted) = self.items_in(&sql, offset, None, context.trigger_kind);
         self.respond(text, items, wanted, cx)
     }
 }
@@ -1074,18 +1487,26 @@ impl FilterCompletions {
         })
     }
 
-    /// [`SchemaCompletions::items`] for the bar's own text, with the ranges
+    /// [`SchemaCompletions::items_in`] for the bar's own text, with the ranges
     /// back in that text.
-    fn items(&self, text: &str, offset: usize) -> (Vec<(Range<usize>, Candidate)>, Wanted) {
+    fn items(
+        &self,
+        text: &str,
+        offset: usize,
+        trigger: CompletionTriggerKind,
+    ) -> (Vec<(Range<usize>, Candidate)>, Wanted) {
         let shift = self.prefix.len();
         let (items, wanted) = self.schema.items_in(
             &format!("{}{text}", self.prefix),
             shift + offset,
             Some(&self.relation),
+            trigger,
         );
         let items = items
             .into_iter()
             .filter(|(word, _)| word.start >= shift)
+            // The bar shows one line, so a value with another would hide it.
+            .filter(|(_, candidate)| !candidate.label.contains(['\n', '\r']))
             // Qualifying is an editor setting, and the bar is not the editor.
             .map(|(word, candidate)| {
                 let candidate = Candidate {
@@ -1109,11 +1530,12 @@ impl CompletionProvider for FilterCompletions {
         &self,
         text: &Rope,
         offset: usize,
-        _: CompletionContext,
+        context: CompletionContext,
         _: &mut Window,
         cx: &mut App,
     ) -> Task<Result<CompletionResponse>> {
-        let (items, wanted) = self.items(&std::borrow::Cow::from(text), offset);
+        let sql = std::borrow::Cow::from(text);
+        let (items, wanted) = self.items(&sql, offset, context.trigger_kind);
         self.schema.respond(text, items, wanted, cx)
     }
 }
@@ -1493,6 +1915,44 @@ fn relation_named<'a>(
     }
 }
 
+/// Close `editor`'s completion menu once the caret is past the literal it is
+/// for.
+///
+/// Typing the closing quote over the one the editor wrote by itself moves the
+/// caret and edits nothing, so the input asks no provider and leaves the menu
+/// standing: the next Enter would replace the finished literal instead of
+/// breaking the line or applying the filter.
+pub fn close_past_literal(editor: &Entity<EditorState>, cx: &mut Context<Workspace>) {
+    cx.observe(editor, |workspace, editor, cx| {
+        let state = editor.read(cx);
+        let menu = state.completion_menu_state();
+        let Some(CompletionTextEdit::Edit(edit)) = menu
+            .items
+            .first()
+            .filter(|_| menu.open)
+            .and_then(|item| item.text_edit.as_ref())
+        else {
+            return;
+        };
+        let text = state.text();
+        let (start, caret) = (text.position_to_offset(&edit.range.start), state.cursor());
+        // Asked each time, since editing a connection can change its engine
+        // under an open editor.
+        let escapes = workspace.engine().backslash_escapes();
+        // Read to its end, since the quote before the caret may be the first
+        // half of a doubled one.
+        let past = caret > start
+            && caret >= text.position_to_offset(&edit.range.end)
+            && text.char_at(start) == Some('\'')
+            && literal_end(&text.slice(start..text.len()).to_string(), 0, escapes)
+                == Some(caret - start);
+        if past {
+            editor.update(cx, |editor, cx| editor.dismiss_completion_overlay(cx));
+        }
+    })
+    .detach();
+}
+
 fn relation_kind(kind: RelationKind) -> CompletionItemKind {
     match kind {
         RelationKind::Table
@@ -1505,6 +1965,7 @@ fn relation_kind(kind: RelationKind) -> CompletionItemKind {
 
 /// Borrow names while matching. The catalog may hold tens of thousands
 /// of relations, but the popup will never use more than MAX_ITEMS of them.
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct CatalogName<'a> {
     label: &'a str,
     schema: &'a str,
@@ -1558,24 +2019,36 @@ fn catalog_matches<'a>(
 /// Not [`Fuzzy::rank`]: that gives a tie to the shorter label, and here a tie
 /// keeps the order [`SchemaCompletions::candidates`] built, which puts the
 /// statement's own columns ahead of keywords.
-fn rank(candidates: Vec<Candidate>, prefix: &str, fuzzy: &mut Fuzzy) -> Vec<Candidate> {
-    let query = Query::new(prefix);
+fn rank(candidates: Vec<Candidate>, query: &Query, fuzzy: &mut Fuzzy) -> Vec<Candidate> {
     let mut scored = candidates
         .into_iter()
-        .filter_map(|candidate| Some((fuzzy.score(&query, &candidate.label)?, candidate)))
+        .filter_map(|candidate| Some((fuzzy.score(query, &candidate.label)?, candidate)))
         .collect::<Vec<_>>();
     // A join the schema declares leads whatever its score: it has matched
-    // what was typed like every other row, and there are only ever a few.
-    scored.sort_by_key(|(score, candidate)| std::cmp::Reverse((candidate.on.is_some(), *score)));
+    // what was typed like every other row, and there are only ever a few. So
+    // does a value of the column being compared.
+    scored.sort_by_key(|(score, candidate)| {
+        let leads = candidate.on.is_some() || candidate.kind == CompletionItemKind::ENUM_MEMBER;
+        std::cmp::Reverse((leads, *score))
+    });
     scored.truncate(MAX_ITEMS);
     scored.into_iter().map(|(_, candidate)| candidate).collect()
 }
 
+/// Whether anything can be offered at `offset`, told from the few bytes before
+/// it: a name or a dot, what a column's value follows, or a quote on the same
+/// line, inside which a value holds any character.
 fn sql_completion_possible(text: &Rope, offset: usize) -> bool {
-    offset > 0 && {
-        let last = text.byte(offset - 1);
-        last == b'.' || is_ident_byte(last)
-    }
+    let before = || (0..offset).rev().map(|at| text.byte(at));
+    before()
+        .next()
+        .is_some_and(|last| last == b'.' || is_ident_byte(last))
+        || before()
+            .find(|byte| !byte.is_ascii_whitespace())
+            .is_some_and(|last| b"=>(,".contains(&last))
+        || before()
+            .take_while(|byte| *byte != b'\n')
+            .any(|byte| byte == b'\'')
 }
 
 fn is_ident_byte(byte: u8) -> bool {
@@ -1632,71 +2105,319 @@ fn qualifier_before(sql: &str, word_start: usize) -> Option<&str> {
     (start < dot).then(|| &sql[start..dot])
 }
 
-/// Whether `at` falls inside a string literal or a comment.
+/// What a caret inside no code is inside of.
+#[derive(Debug, PartialEq, Eq)]
+enum Enclosing {
+    /// A string literal, and where its quote opens.
+    Literal { open: usize },
+    /// A quoted name, in which a name is completed and no value.
+    Name,
+    /// A comment, or a string no value is completed in.
+    Silent,
+}
+
+/// The string literal or comment `at` falls inside, if it does.
 ///
 /// The one thing a keyword scan cannot get right by itself, and the one place
 /// a wrong completion does real damage: accepting a row inside a literal
 /// rewrites data rather than a query.
 ///
-/// ponytail: `'` for strings, `--` and the block form for comments, and
-/// nothing else. Double quotes are deliberately absent -- Postgres reads them
-/// as a quoted identifier, where completing is exactly right, and MySQL reads
-/// them as a string, where it is not, and no scan can tell which server is
-/// listening. Dollar-quoted bodies are absent for a smaller reason: the text
-/// inside one is SQL too. Teach it the engine if a MySQL user is ever bitten.
-fn suppressed(sql: &str, at: usize) -> bool {
+/// Double quotes count only where the engine reads a string in them: elsewhere
+/// they hold a name, where completing is exactly right. Dollar-quoted bodies
+/// are absent because the text inside one is SQL too.
+fn enclosing(sql: &str, at: usize, engine: Engine) -> Option<Enclosing> {
+    let spec = &engine.spec().sql;
     let bytes = sql.as_bytes();
     let at = at.min(bytes.len());
     let mut index = 0;
 
     while index < at {
         match bytes[index] {
-            b'\'' => {
-                index += 1;
-                loop {
-                    if index >= at || index >= bytes.len() {
-                        return true;
-                    }
-                    if bytes[index] == b'\'' {
-                        // Doubled, so it is an escaped quote and not the end.
-                        if bytes.get(index + 1) == Some(&b'\'') {
-                            index += 2;
-                            continue;
-                        }
-                        index += 1;
-                        break;
-                    }
-                    index += 1;
+            b'\'' => match string_end(sql, index, engine) {
+                Some(end) if end <= at => index = end,
+                _ if delimiter(sql, index, engine).is_some() => return Some(Enclosing::Silent),
+                _ => return Some(Enclosing::Literal { open: index }),
+            },
+            b'"' if spec.double_quoted_strings => match string_end(sql, index, engine) {
+                Some(end) if end <= at => index = end,
+                _ => return Some(Enclosing::Silent),
+            },
+            b'"' | b'`' => match name_end(sql, index, engine) {
+                Some(end) if end <= at => index = end,
+                // What opens a literal or a comment says this quote is a stray
+                // one, paired with the next name's.
+                Some(_)
+                    if !["'", "--", "/*", "#"]
+                        .iter()
+                        .any(|opener| sql[index..at].contains(opener)) =>
+                {
+                    return Some(Enclosing::Name);
                 }
-            }
-            b'-' if bytes.get(index + 1) == Some(&b'-') => {
+                _ => index += 1,
+            },
+            byte if opens_line_comment(byte, bytes.get(index + 1), engine) => {
                 let end = sql[index..]
                     .find('\n')
                     .map_or(bytes.len(), |offset| index + offset);
                 if at <= end {
-                    return true;
+                    return Some(Enclosing::Silent);
                 }
                 index = end + 1;
             }
-            b'/' if bytes.get(index + 1) == Some(&b'*') => {
-                let end = sql[index + 2..]
-                    .find("*/")
-                    .map_or(bytes.len(), |offset| index + 2 + offset + 2);
-                if at < end {
-                    return true;
-                }
-                index = end;
-            }
+            b'/' if bytes.get(index + 1) == Some(&b'*') => match comment_end(sql, index, engine) {
+                Some(end) if end <= at => index = end,
+                _ => return Some(Enclosing::Silent),
+            },
             _ => index += 1,
         }
     }
 
-    false
+    None
+}
+
+/// Whether `byte`, with `next` behind it, opens a comment to the line's end.
+fn opens_line_comment(byte: u8, next: Option<&u8>, engine: Engine) -> bool {
+    match byte {
+        b'-' => next == Some(&b'-'),
+        b'#' => engine.spec().sql.hash_comments,
+        _ => false,
+    }
+}
+
+/// Past the end of the block comment opened at `open`, or `None` when nothing
+/// ends it.
+fn comment_end(sql: &str, open: usize, engine: Engine) -> Option<usize> {
+    let nests = engine.spec().sql.nested_comments;
+    let bytes = sql.as_bytes();
+    let (mut index, mut depth) = (open + 2, 1);
+    while depth > 0 {
+        index += match bytes.get(index..index + 2)? {
+            b"*/" => {
+                depth -= 1;
+                2
+            }
+            b"/*" if nests => {
+                depth += 1;
+                2
+            }
+            _ => 1,
+        };
+    }
+    Some(index)
+}
+
+/// Whether a backslash escapes in the literal opened at `open`.
+fn reads_escapes(sql: &str, open: usize, engine: Engine) -> bool {
+    let prefixed = |letter| literal_prefix(sql, open).eq_ignore_ascii_case(letter);
+    match engine.spec().sql.string_prefix {
+        StringPrefix::Escape if prefixed("e") => true,
+        StringPrefix::Raw if prefixed("r") => false,
+        _ => engine.backslash_escapes(),
+    }
+}
+
+/// The word right before the quote at `open`.
+fn literal_prefix(sql: &str, open: usize) -> &str {
+    &sql[name_start(&sql[..open])..open]
+}
+
+/// The delimiter that ends the literal opened at `open`, where one it names
+/// itself does, as in Oracle's `q'[it's]'`.
+fn delimiter(sql: &str, open: usize, engine: Engine) -> Option<char> {
+    let prefix = literal_prefix(sql, open);
+    let named = engine.spec().sql.string_prefix == StringPrefix::Delimited
+        && ["q", "nq"].iter().any(|q| prefix.eq_ignore_ascii_case(q));
+    match sql[open + 1..].chars().next().filter(|_| named)? {
+        '[' => Some(']'),
+        '(' => Some(')'),
+        '{' => Some('}'),
+        '<' => Some('>'),
+        other => Some(other),
+    }
+}
+
+/// [`literal_end`] for a string, by the rules its prefix sets on `engine`.
+fn string_end(sql: &str, open: usize, engine: Engine) -> Option<usize> {
+    let Some(delimiter) = delimiter(sql, open, engine) else {
+        return literal_end(sql, open, reads_escapes(sql, open, engine));
+    };
+    let text = open + 1 + sql[open + 1..].chars().next()?.len_utf8();
+    let close = format!("{delimiter}'");
+    sql[text..]
+        .find(&close)
+        .map(|offset| text + offset + close.len())
+}
+
+/// Past the quote that closes the name opened at `open`, in which a `#`, a `--`
+/// or another quote is the name's own. `None` for a stray quote, which must not
+/// take what is behind it for a name: one nothing closes on its line, or one
+/// right behind a word, as in SQL Server's `[5" pipe]`.
+fn name_end(sql: &str, open: usize, engine: Engine) -> Option<usize> {
+    let word = &sql[name_start(&sql[..open])..open];
+    if !word.is_empty() && !is_keyword(word) {
+        return None;
+    }
+    let escapes = engine.spec().sql.identifier_backslash_escapes;
+    literal_end(sql, open, escapes).filter(|end| !sql[open..*end].contains('\n'))
+}
+
+/// Past the quote that closes the literal opened at `open`, or `None` when
+/// nothing does. A doubled quote is one of the text's own, and so, where the
+/// engine `escapes`, is one behind a backslash.
+fn literal_end(sql: &str, open: usize, escapes: bool) -> Option<usize> {
+    let bytes = sql.as_bytes();
+    let quote = bytes[open];
+    let mut index = open + 1;
+    loop {
+        index += match bytes.get(index)? {
+            b'\\' if escapes => 2,
+            byte if *byte == quote && bytes.get(index + 1) == Some(&quote) => 2,
+            byte if *byte == quote => return Some(index + 1),
+            _ => 1,
+        };
+    }
+}
+
+/// Where the literal opened at `open` ends, for a caret at `offset` inside it,
+/// and whether that is sure.
+///
+/// The next quote is not always its own: in `status = 'dr AND name = 'x'` it
+/// opens another literal. So it is taken for another's opening one when what
+/// follows it could not follow a literal, as in `IN ('dr'open')`, and for the
+/// closing one when no more than the rest of a word stands before it. In
+/// between there is no telling, nor where a keyword stands right behind the
+/// quote (`'dr 'AND`), or nothing before it calls for a literal.
+/// A literal nothing closes ends with the word the caret is in, unless a quote
+/// is next, which would double the one that closes the value.
+fn literal_extent(sql: &str, open: usize, offset: usize, escapes: bool) -> (usize, bool) {
+    let rest = &sql[offset..];
+    let word = rest
+        .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .unwrap_or(rest.len());
+    let unclosed = (offset + word, !rest[word..].starts_with('\''));
+    let Some(end) = literal_end(sql, open, escapes) else {
+        return unclosed;
+    };
+    let follows = |c: char| c.is_whitespace() || "),;:=<>!|+-*/".contains(c);
+    match sql[end..].chars().next().is_none_or(follows) {
+        true => (end, end == offset + word + 1),
+        false => {
+            let (word_end, sure) = unclosed;
+            let before = sql[word_end..end - 1].trim_end();
+            let calls = before.ends_with(|c: char| "(,[=<>|+-*/%:".contains(c))
+                || is_keyword(&before[name_start(before)..]);
+            let behind = &sql[end..];
+            let next = behind
+                .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .unwrap_or(behind.len());
+            (word_end, sure && calls && !is_keyword(&behind[..next]))
+        }
+    }
+}
+
+/// A column whose value is being written.
+#[derive(Debug, PartialEq, Eq)]
+struct ValueSite {
+    /// The schema in front of the qualifier, where one is written.
+    schema: Option<String>,
+    qualifier: Option<String>,
+    column: String,
+}
+
+/// The column whose value belongs at the end of `head`, which is [`code`]:
+/// after `=`, `<>` or `!=`, a `SET`'s among them, and in an `IN` list after
+/// its parenthesis and each comma.
+fn value_site(engine: Engine, head: &str) -> Option<ValueSite> {
+    let head = head.trim_end();
+    let compared = ["<>", "!=", "="]
+        .iter()
+        .find_map(|operator| head.strip_suffix(operator));
+    let column = match compared {
+        Some(column) => column,
+        None if head.ends_with(['(', ',']) => {
+            let open = open_parenthesis(head)?;
+            let (before, list) = (&head[..open], &head[open + 1..]);
+            let subquery = tokens(list).first().is_some_and(|first| {
+                ["select", "with", "values", "from"]
+                    .iter()
+                    .any(|keyword| first.eq_ignore_ascii_case(keyword))
+            });
+            let before = without_word(before, "in").filter(|_| !subquery)?;
+            without_word(before, "not").unwrap_or(before)
+        }
+        None => return None,
+    };
+
+    let (before, column) = name_before(engine, column.trim_end())?;
+    // Space may stand on either side of a dot, or a comment did.
+    let owner = |before: &'_ str| match before.trim_end().strip_suffix('.') {
+        Some(before) => {
+            name_before(engine, before.trim_end()).map(|(before, name)| (before.len(), Some(name)))
+        }
+        None => Some((before.len(), None)),
+    };
+    let (end, qualifier) = owner(before)?;
+    let (end, schema) = owner(&before[..end])?;
+    let before = &before[..end];
+    // The database is in front of that, which `Source::database` is not
+    // compared with.
+    if before.trim_end().ends_with('.') {
+        return None;
+    }
+    // A variable, a parameter or a cast's type is no column, and one behind an
+    // operator is not what is compared: `note || status = `.
+    let operand = before
+        .trim_end()
+        .ends_with(|c: char| "|+-*/%^&#~<>=!".contains(c));
+    (!operand && !before.ends_with(['@', ':'])).then_some(ValueSite {
+        schema,
+        qualifier,
+        column,
+    })
+}
+
+/// `text` less `word` at its end, when that is the whole of its last word.
+fn without_word<'a>(text: &'a str, word: &str) -> Option<&'a str> {
+    let text = text.trim_end();
+    let start = name_start(text);
+    text[start..]
+        .eq_ignore_ascii_case(word)
+        .then(|| &text[..start])
+}
+
+/// The name `text` ends with, bare or quoted as the engine quotes one, and
+/// what is in front of it.
+fn name_before(engine: Engine, text: &str) -> Option<(&str, String)> {
+    let Some(quote) = text.chars().next_back().filter(|c| matches!(c, '"' | '`')) else {
+        let start = name_start(text);
+        return (start < text.len()).then(|| (&text[..start], text[start..].to_string()));
+    };
+    let open = text[..text.len() - 1].rfind(quote)?;
+    let name = engine.unquote_identifier(&text[open..]);
+    // Not a name on this engine, or one holding the quote, cut in half.
+    let whole = name != text[open..] && !text[..open].ends_with(quote);
+    whole.then(|| (&text[..open], name))
+}
+
+/// Where the bare word `text` ends with starts. Unlike [`word_before`] it
+/// takes a letter outside ASCII, or `größe` would read as a column called `e`.
+fn name_start(text: &str) -> usize {
+    text.bytes()
+        .rposition(|byte| !(is_ident_byte(byte) || !byte.is_ascii()))
+        .map_or(0, |before| before + 1)
 }
 
 /// The word-shaped tokens of a statement, in order. Dots are kept inside a
 /// token so `public.accounts` stays one name rather than becoming two.
 fn tokens(sql: &str) -> Vec<&str> {
+    token_ranges(sql)
+        .into_iter()
+        .map(|range| &sql[range])
+        .collect()
+}
+
+/// Where each of [`tokens`] sits.
+fn token_ranges(sql: &str) -> Vec<Range<usize>> {
     let bytes = sql.as_bytes();
     let mut tokens = Vec::new();
     let mut index = 0;
@@ -1707,13 +2428,19 @@ fn tokens(sql: &str) -> Vec<&str> {
             while index < bytes.len() && (is_ident_byte(bytes[index]) || bytes[index] == b'.') {
                 index += 1;
             }
-            tokens.push(&sql[start..index]);
+            tokens.push(start..index);
         } else {
             index += 1;
         }
     }
 
     tokens
+}
+
+fn opens_clause(word: &str) -> bool {
+    CLAUSE_OPENERS
+        .iter()
+        .any(|opener| opener.eq_ignore_ascii_case(word))
 }
 
 fn is_keyword(token: &str) -> bool {
@@ -1844,65 +2571,302 @@ fn reach(head: &str) -> String {
             ')' => reach.truncate(opened.pop().unwrap_or(0)),
             _ => {}
         }
-        // A space where a group closed, so the words around it stay two.
-        reach.push(if character == ')' { ' ' } else { character });
+        // An empty group where one closed: the words around it stay two, and
+        // `spelled_out` sees a subquery stood there.
+        match character {
+            ')' => reach.push_str("()"),
+            _ => reach.push(character),
+        }
     }
     let mut reach = match opened.last() {
         Some(&open) => reach.split_off(open),
         None => reach,
     };
     // The query on the other side of a `UNION` is as far out of reach.
-    let operand = words(&reach)
-        .into_iter()
-        .filter(|word| {
-            ["union", "intersect", "except"]
-                .iter()
-                .any(|operator| reach[word.clone()].eq_ignore_ascii_case(operator))
-        })
-        .map(|word| word.end)
-        .next_back();
-    match operand {
-        Some(start) => reach.split_off(start),
+    match set_operators(&reach).last() {
+        Some(operator) => reach.split_off(operator.end),
         None => reach,
     }
 }
 
-/// `sql` with each string literal and comment blanked, so that the words in
-/// one are not read as the statement's own.
-fn code(sql: &str) -> String {
+/// [`reach`] for the text behind the caret: what of `tail` belongs to the
+/// query the caret is in, and where the parenthesis around that query closes.
+fn reach_ahead(tail: &str) -> (String, Option<usize>) {
+    let mut reach = String::new();
+    let mut depth = 0;
+    let mut close = None;
+    for (index, character) in tail.char_indices() {
+        match character {
+            '(' => depth += 1,
+            ')' if depth == 0 => {
+                close = Some(index);
+                break;
+            }
+            // An empty group where one closed, for the reasons `reach` gives.
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    reach.push_str("()");
+                }
+            }
+            _ if depth == 0 => reach.push(character),
+            _ => {}
+        }
+    }
+    if let Some(operator) = set_operators(&reach).first() {
+        reach.truncate(operator.start);
+    }
+    (reach, close)
+}
+
+/// Where each word that sets one query beside another sits.
+fn set_operators(code: &str) -> Vec<Range<usize>> {
+    words(code)
+        .into_iter()
+        .filter(|word| {
+            ["union", "intersect", "except"]
+                .iter()
+                .any(|operator| code[word.clone()].eq_ignore_ascii_case(operator))
+        })
+        .collect()
+}
+
+/// Where the parenthesis `text` ends inside of opens.
+fn open_parenthesis(text: &str) -> Option<usize> {
+    let mut closed = 0;
+    text.bytes().rposition(|byte| {
+        match byte {
+            b')' => closed += 1,
+            b'(' if closed == 0 => return true,
+            b'(' => closed -= 1,
+            _ => {}
+        }
+        false
+    })
+}
+
+/// `query`, one of [`scopes`], with everything it reads from where [`sources`]
+/// finds it: a `FROM` of its own for each relation behind a comma, and a `.`,
+/// which names nothing in the catalog, for each source that is no bare name, or
+/// `..` where it is a name all the same. A
+/// source passed over, or taken for another's alias, would leave the ones that
+/// are read looking like all there is.
+fn spelled_out(query: &str) -> String {
+    const ENDS_LIST: &[&str] = &[
+        "where",
+        "group",
+        "having",
+        "window",
+        "order",
+        "limit",
+        "offset",
+        "fetch",
+        "for",
+        "set",
+        "select",
+        "values",
+        "returning",
+    ];
+    let named = |byte: u8| is_ident_byte(byte) || !byte.is_ascii();
+    let bytes = query.as_bytes();
+    let alters = tokens(query)
+        .first()
+        .is_some_and(|first| first.eq_ignore_ascii_case("alter"));
+    let mut spelled = String::with_capacity(query.len());
+    // Whether a comma here sets two sources apart, and whether one is due.
+    let (mut list, mut due) = (false, false);
+    let mut index = 0;
+    while index < bytes.len() {
+        let start = index;
+        index += 1;
+        match bytes[start] {
+            quote @ (b'"' | b'`') => {
+                index = literal_end(query, start, false).unwrap_or(bytes.len());
+                let name = query[start..index].trim_matches(quote as char);
+                let bare = name.bytes().all(is_ident_byte) && !is_keyword(name);
+                // Without its quotes, at which `sources` would cut the schema
+                // from the relation and read it as one.
+                if !spelled.ends_with('.') {
+                    spelled.push(' ');
+                }
+                spelled.push_str(if bare { name } else { ".." });
+                if bytes.get(index) != Some(&b'.') {
+                    spelled.push(' ');
+                }
+                due = false;
+            }
+            // A file, read by its path.
+            b'\'' if due => {
+                spelled.push_str(" . '");
+                due = false;
+            }
+            b',' if list => {
+                spelled.push_str(" from ");
+                due = true;
+            }
+            b'(' if due => {
+                spelled.push_str(" . (");
+                due = false;
+            }
+            byte if named(byte) => {
+                while index < bytes.len() && named(bytes[index]) {
+                    index += 1;
+                }
+                let word = &query[start..index];
+                let is = |keyword: &str| word.eq_ignore_ascii_case(keyword);
+                // `IS DISTINCT FROM` compares, and reads from nothing. The two
+                // stand side by side: a `SELECT DISTINCT * FROM` reads.
+                let compares = is("from") && without_word(&query[..start], "distinct").is_some();
+                if compares || (due && is("lateral")) {
+                    continue;
+                }
+                // What follows `FOR UPDATE` is a lock's option, and a column
+                // follows `ON DUPLICATE KEY UPDATE` and an `ALTER TABLE`'s.
+                let assigns = is("update")
+                    && (alters
+                        || ["for", "key"]
+                            .iter()
+                            .any(|word| without_word(&query[..start], word).is_some()));
+                if assigns {
+                    spelled.push_str("set");
+                    (list, due) = (false, false);
+                    continue;
+                }
+                if due && is_keyword(word) {
+                    spelled.push_str(" . ");
+                }
+                // A `DELETE` or a `MERGE` reads from what its `USING` names. A
+                // join's lists columns, in a parenthesis.
+                let reads = is("using") && !query[index..].trim_start().starts_with('(');
+                // Before the `FROM`, MySQL's is a hint.
+                let straight = is("straight_join") && list;
+                due = is("from") || is("join") || straight || reads;
+                list = (list || due || is("update")) && !ENDS_LIST.iter().any(|end| is(end));
+                spelled.push_str(match word {
+                    _ if reads => "from",
+                    _ if straight => "join",
+                    word if word.is_ascii() => word,
+                    _ => "..",
+                });
+            }
+            _ => spelled.push_str(&query[start..index]),
+        }
+    }
+    if due {
+        spelled.push_str(" .");
+    }
+    spelled
+}
+
+/// The text of each query around a caret between `head` and `tail`, innermost
+/// first, without the queries nested in it. A parenthesis that holds no query,
+/// an `IN` list's say, is one here that names no relation.
+fn scopes(mut head: &str, mut tail: &str) -> Vec<String> {
+    let mut scopes = Vec::new();
+    loop {
+        let (ahead, close) = reach_ahead(tail);
+        scopes.push(format!("{} {ahead}", reach(head)));
+        let Some(open) = open_parenthesis(head) else {
+            return scopes;
+        };
+        head = &head[..open];
+        tail = close.map_or("", |close| &tail[close + 1..]);
+    }
+}
+
+/// `sql` with each comment blanked and each string literal emptied, so that
+/// the words in one are not read as the statement's own. A literal keeps its
+/// quotes, or `status = 'x' ` would read as still waiting for its value. A
+/// quoted name keeps its text but for what the readers of this would take for a
+/// quote or a parenthesis of the statement's, so a column named with one is not
+/// found by it.
+fn code(sql: &str, engine: Engine) -> String {
+    let double_quoted = engine.spec().sql.double_quoted_strings;
     let bytes = sql.as_bytes();
     let mut code = String::with_capacity(sql.len());
     let (mut index, mut copied) = (0, 0);
     while index < bytes.len() {
-        let end = match bytes[index] {
-            b'\'' => {
-                let mut end = index + 1;
-                loop {
-                    match bytes.get(end) {
-                        None => break end,
-                        Some(b'\'') if bytes.get(end + 1) == Some(&b'\'') => end += 2,
-                        Some(b'\'') => break end + 1,
-                        Some(_) => end += 1,
-                    }
-                }
+        let (end, blank) = match bytes[index] {
+            quote if quote == b'\'' || (quote == b'"' && double_quoted) => {
+                (string_end(sql, index, engine).unwrap_or(bytes.len()), "''")
             }
-            b'-' if bytes.get(index + 1) == Some(&b'-') => sql[index..]
-                .find('\n')
-                .map_or(bytes.len(), |offset| index + offset),
-            b'/' if bytes.get(index + 1) == Some(&b'*') => sql[index + 2..]
-                .find("*/")
-                .map_or(bytes.len(), |offset| index + 2 + offset + 2),
+            b'"' | b'`' => {
+                if let Some(end) = name_end(sql, index, engine) {
+                    let name = &sql[index + 1..end - 1];
+                    code.push_str(&sql[copied..=index]);
+                    let name = name.replace(['(', ')', '\'', '"', '`', '\\'], "?");
+                    // Its dots are its own, and put back below.
+                    code.push_str(&name.replace('.', "\0"));
+                    (index, copied) = (end, end - 1);
+                } else {
+                    index += 1;
+                }
+                continue;
+            }
+            byte if opens_line_comment(byte, bytes.get(index + 1), engine) => (
+                sql[index..]
+                    .find('\n')
+                    .map_or(bytes.len(), |offset| index + offset),
+                " ",
+            ),
+            b'/' if bytes.get(index + 1) == Some(&b'*') => {
+                (comment_end(sql, index, engine).unwrap_or(bytes.len()), " ")
+            }
             _ => {
                 index += 1;
                 continue;
             }
         };
         code.push_str(&sql[copied..index]);
-        code.push(' ');
+        code.push_str(blank);
         (index, copied) = (end, end);
     }
     code.push_str(&sql[copied..]);
-    code
+    closed_up(&code).replace('\0', ".")
+}
+
+/// `code` without the space that may stand on either side of a dot between two
+/// names, at which they would read as two. Not before a keyword: that dot is
+/// still waiting for its name (`SELECT o. FROM orders o`).
+fn closed_up(code: &str) -> String {
+    let mut parts = code.split('.');
+    let mut closed = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        let owner = closed.trim_end();
+        let word = &owner[name_start(owner)..];
+        let decimal = owner.len() < closed.len() && part.starts_with(|c: char| c.is_ascii_digit());
+        let named = !decimal
+            && (owner.ends_with(['"', '`'])
+                || word.starts_with(|c: char| !c.is_ascii_digit() && !is_keyword(word)));
+        let member = part.trim_start();
+        let next = member
+            .find(|c: char| c.is_ascii() && !is_ident_byte(c as u8))
+            .unwrap_or(member.len());
+        if named {
+            closed.truncate(owner.len());
+        }
+        closed.push('.');
+        closed.push_str(match named && !is_keyword(&member[..next]) {
+            true => member,
+            false => part,
+        });
+    }
+    closed
+}
+
+/// The names `code` writes in quotes.
+fn quoted_names(code: &str) -> Vec<&str> {
+    let mut names = Vec::new();
+    let mut rest = code;
+    while let Some(open) = rest.find(['"', '`']) {
+        let quote = &rest[open..open + 1];
+        let Some(end) = rest[open + 1..].find(quote) else {
+            break;
+        };
+        names.push(&rest[open + 1..open + 1 + end]);
+        rest = &rest[open + end + 2..];
+    }
+    names
 }
 
 /// Where each word of `sql` sits.
@@ -1923,7 +2887,8 @@ fn words(sql: &str) -> Vec<Range<usize>> {
     words
 }
 
-/// The names a `WITH` gives its queries: each word followed by `AS (`.
+/// The names a `WITH` gives its queries: each word followed by `AS (`, or by
+/// the list of its columns and then that.
 fn ctes(code: &str) -> Vec<&str> {
     let words = words(code);
     let mut ctes = Vec::new();
@@ -1943,7 +2908,14 @@ fn ctes(code: &str) -> Vec<&str> {
             .unwrap_or(word)
             .end;
         if code[body..].trim_start().starts_with('(') {
-            ctes.push(&code[words[index - 1].clone()]);
+            let before = code[..word.start].trim_end();
+            let name = match before.strip_suffix(')').map(open_parenthesis) {
+                Some(open) => words
+                    .iter()
+                    .rfind(|word| open.is_some_and(|open| word.end <= open)),
+                None => words.get(index - 1),
+            };
+            ctes.extend(name.map(|name| &code[name.clone()]));
         }
     }
     ctes
@@ -1961,9 +2933,9 @@ enum Next {
 
 /// A relation a foreign key joins to one the statement holds.
 #[derive(PartialEq, Eq)]
-struct Join {
+struct Join<'a> {
     /// Its schema and name, as the catalog spells them.
-    target: (String, String),
+    target: CatalogName<'a>,
     /// The name the statement knows the held relation by.
     onto: String,
     /// Its column and the held relation's, for each column of the key.
@@ -2082,13 +3054,20 @@ fn bindings(statement: &str) -> Vec<(String, String)> {
 
 /// A relation a statement reads from or writes to, as it names it.
 struct Source {
+    database: Option<String>,
     schema: Option<String>,
     relation: String,
     alias: Option<String>,
+    /// Whether the alias may be no alias but the word that opens the next
+    /// clause.
+    doubtful: bool,
+    /// Whether the alias comes with names of its own for the columns.
+    renamed: bool,
 }
 
 /// Every relation named after a source keyword, in order.
 fn sources(statement: &str) -> Vec<Source> {
+    let ranges = token_ranges(statement);
     let tokens = tokens(statement);
     let mut sources = Vec::new();
     let mut index = 0;
@@ -2113,21 +3092,30 @@ fn sources(statement: &str) -> Vec<Source> {
         let mut segments = name.rsplit('.');
         let relation = segments.next().unwrap_or(name).to_string();
         let schema = segments.next().map(str::to_string);
+        let database = segments.next().map(str::to_string);
 
-        let alias = if tokens
+        let named = tokens
             .get(index + 2)
-            .is_some_and(|token| token.eq_ignore_ascii_case("as"))
-        {
-            tokens.get(index + 3)
-        } else {
-            tokens.get(index + 2)
+            .is_some_and(|token| token.eq_ignore_ascii_case("as"));
+        let at = index + if named { 3 } else { 2 };
+        let alias = tokens.get(at).filter(|alias| !is_keyword(alias));
+        // An `INSERT`'s list names the columns it writes.
+        let doubtful = !named && alias.is_some_and(|alias| opens_clause(alias));
+        let pivots = |alias: &&&str| {
+            ["pivot", "unpivot"]
+                .iter()
+                .any(|word| word.eq_ignore_ascii_case(alias))
         };
+        let renamed = alias.filter(|alias| !doubtful || pivots(alias)).is_some()
+            && !tokens[index].eq_ignore_ascii_case("into")
+            && statement[ranges[at].end..].trim_start().starts_with('(');
         sources.push(Source {
+            database,
             schema,
             relation,
-            alias: alias
-                .filter(|alias| !is_keyword(alias))
-                .map(|alias| (*alias).to_string()),
+            alias: alias.map(|alias| (*alias).to_string()),
+            renamed,
+            doubtful,
         });
 
         index += 2;
@@ -2139,7 +3127,7 @@ fn sources(statement: &str) -> Vec<Source> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::{Engine, Relation, Routine, RoutineKind, Schema};
+    use crate::db::{Engine, Relation, RelationKind, Routine, RoutineKind, Schema};
 
     /// A provider whose cache already holds every relation's columns, as it
     /// would once the statement had named them and the fetches had landed.
@@ -2164,6 +3152,7 @@ mod tests {
             engine: Engine::Postgres,
             catalog: Arc::new(catalog),
             columns: Rc::new(RefCell::new(held)),
+            other: None,
             qualify: false,
             alias: false,
             workspace: None,
@@ -2364,6 +3353,884 @@ mod tests {
     #[test]
     fn an_escaped_quote_does_not_end_the_literal() {
         assert!(labels("SELECT * FROM accounts WHERE email = 'it''s acc|'").is_empty());
+    }
+
+    /// [`catalog`] on `engine`, with an enum column on two of its relations
+    /// and one of the same name that is not an enum on the third.
+    fn with_choices(engine: Engine) -> SchemaCompletions {
+        let completions = SchemaCompletions {
+            engine,
+            ..detached(
+                schemas(),
+                &[
+                    ("public", "accounts", &["id", "status", "größe", "note"]),
+                    ("public", "orders", &["id", "status", "account_id", "mark"]),
+                    ("audit", "events", &["id", "status", "Kind"]),
+                ],
+            )
+        };
+        let hold = |schema: &str, relation: &str, column: &str, values: &[&str]| {
+            let mut columns = completions.columns.borrow_mut();
+            let key = (schema.to_string(), relation.to_string());
+            let Some(ColumnState::Loaded(described)) = columns.get_mut(&key) else {
+                panic!("{relation} is held");
+            };
+            let values = values.iter().map(|value| value.to_string()).collect();
+            described.choices.insert(column.to_string(), values);
+        };
+        hold("public", "accounts", "status", &["draft", "in progress"]);
+        hold(
+            "public",
+            "accounts",
+            "größe",
+            &["groß", "it's", r"a\b", "x, y"],
+        );
+        hold("public", "orders", "status", &["open", "paid"]);
+        hold(
+            "public",
+            "orders",
+            "mark",
+            &["US$", "!bang", "^hat", "'90s"],
+        );
+        hold("audit", "events", "Kind", &["login"]);
+        completions
+    }
+
+    /// The enum values offered for a caret at `|`, as they are written.
+    fn values_on(engine: Engine, sql: &str) -> Vec<String> {
+        let offset = sql.find('|').expect("the test must mark the caret");
+        with_choices(engine)
+            .items(&sql.replacen('|', "", 1), offset)
+            .0
+            .into_iter()
+            .filter(|(_, candidate)| candidate.kind == CompletionItemKind::ENUM_MEMBER)
+            .map(|(_, candidate)| candidate.written(engine))
+            .collect()
+    }
+
+    fn values(sql: &str) -> Vec<String> {
+        values_on(Engine::Postgres, sql)
+    }
+
+    /// `sql` once the first row offered at `|` is accepted.
+    fn accepted_on(engine: Engine, sql: &str) -> Option<String> {
+        let offset = sql.find('|').expect("the test must mark the caret");
+        let mut sql = sql.replacen('|', "", 1);
+        let (range, candidate) = with_choices(engine)
+            .items(&sql, offset)
+            .0
+            .into_iter()
+            .next()?;
+        sql.replace_range(range, &candidate.written(engine));
+        Some(sql)
+    }
+
+    fn accepted(sql: &str) -> Option<String> {
+        accepted_on(Engine::Postgres, sql)
+    }
+
+    #[test]
+    fn an_enum_columns_values_are_offered_where_one_is_compared_or_set() {
+        let all = ["'draft'", "'in progress'"];
+        for sql in [
+            "SELECT * FROM accounts WHERE status = |",
+            "SELECT * FROM accounts WHERE status =|",
+            "SELECT * FROM accounts WHERE status <> |",
+            "SELECT * FROM accounts WHERE status != | AND id = 1",
+            "SELECT * FROM accounts WHERE STATUS = |",
+            "SELECT * FROM accounts WHERE \"status\" = |",
+            "SELECT * FROM accounts WHERE status = /* which? */ |",
+            "SELECT * FROM accounts WHERE status = -- which?\n |",
+            "SELECT * FROM accounts WHERE status IN ( |",
+            "SELECT * FROM accounts WHERE status IN ( |)",
+            "SELECT * FROM accounts WHERE status IN (\n  |\n)",
+            "SELECT * FROM accounts WHERE status not in ('draft', |)",
+            "SELECT * FROM accounts WHERE status IN ('a (b', NULL, |) AND id IN (1, 2)",
+            "SELECT * FROM accounts WHERE status IN (lower('DRAFT'), |)",
+            "SELECT * FROM accounts a WHERE a.status = |",
+            "SELECT * FROM accounts AS a WHERE \"a\".\"status\" = |",
+            "SELECT * FROM public.accounts WHERE public.accounts.status = |",
+            "UPDATE accounts SET status = |",
+            "UPDATE accounts SET note = 'x', status = | WHERE id = 1",
+            "SELECT CASE WHEN status = | THEN 1 END FROM accounts",
+            "SELECT 1; SELECT * FROM accounts WHERE status = |; SELECT * FROM orders",
+            "SELECT DISTINCT * FROM accounts WHERE status = |",
+            "SELECT DISTINCT \"note\" FROM accounts WHERE status = |",
+            "SELECT * FROM \"public\".\"accounts\" WHERE status = |",
+            "SELECT * FROM public.\"accounts\" AS \"a\" WHERE a.status = |",
+        ] {
+            assert_eq!(values(sql), all, "{sql}");
+        }
+        assert_eq!(
+            values("SELECT * FROM audit.events WHERE kind = |"),
+            ["'login'"]
+        );
+        // An `UPDATE` that no relation follows.
+        for (engine, sql) in [
+            (
+                Engine::Postgres,
+                "SELECT * FROM accounts WHERE status = | FOR UPDATE SKIP LOCKED",
+            ),
+            (
+                Engine::Postgres,
+                "SELECT * FROM accounts WHERE status = '|' FOR NO KEY UPDATE NOWAIT",
+            ),
+            (
+                Engine::MySql,
+                "INSERT INTO accounts (id) VALUES (1) ON DUPLICATE KEY UPDATE status = |",
+            ),
+            (
+                Engine::MySql,
+                "INSERT INTO accounts (id) VALUES (1) \
+                 ON DUPLICATE KEY UPDATE note = 'x', status = |",
+            ),
+            (
+                Engine::ClickHouse,
+                "ALTER TABLE accounts UPDATE status = | WHERE id = 1",
+            ),
+            (
+                Engine::ClickHouse,
+                "ALTER TABLE accounts UPDATE note = 'x', id = 2 WHERE status = |",
+            ),
+        ] {
+            assert_eq!(values_on(engine, sql), all, "{sql}");
+        }
+    }
+
+    #[test]
+    fn no_enum_value_is_offered_anywhere_else() {
+        for sql in [
+            "SELECT * FROM accounts WHERE status |",
+            "SELECT * FROM accounts WHERE status >= |",
+            "SELECT * FROM accounts WHERE status = 'draft' |",
+            "SELECT * FROM accounts WHERE status = 'draft'|",
+            "SELECT * FROM accounts WHERE status IN ('draft' |)",
+            "SELECT * FROM accounts WHERE status IN (SELECT status, |",
+            "SELECT * FROM accounts WHERE status = lower(|",
+            "SELECT * FROM accounts WHERE note = |",
+            "SELECT * FROM accounts WHERE missing = |",
+            "SELECT * FROM accounts WHERE x.status = |",
+            "SELECT * FROM accounts WHERE @status = |",
+            "SELECT * FROM accounts WHERE note::status = |",
+            "SELECT * FROM accounts WHERE status = |'draft'",
+            "SELECT * FROM accounts WHERE status =| 'draft'",
+            // Enter breaks the line here.
+            "SELECT * FROM accounts WHERE status IN (|",
+            "SELECT * FROM accounts WHERE status IN (|)",
+            "SELECT * FROM accounts WHERE status IN ('draft',|)",
+            // What follows the caret directly would be glued to the value.
+            "SELECT * FROM accounts WHERE status = |draft",
+            "SELECT * FROM accounts WHERE status = dr|aft AND id = 1",
+            "SELECT * FROM accounts WHERE status = |(SELECT 'draft')",
+            "SELECT * FROM accounts WHERE status = |\"note\"",
+            "SELECT * FROM accounts WHERE status = | \"note\"",
+            // An operand of what is compared, and not that itself.
+            "SELECT * FROM accounts WHERE note || status = |",
+            "SELECT * FROM accounts WHERE note ->> status = |",
+            "SELECT * FROM accounts WHERE id + accounts.status IN ( |",
+            // The list is behind the caret, not around it.
+            "SELECT * FROM accounts WHERE status IN ('draft') ORDER BY id, |",
+            "SELECT status IN ('draft'), | FROM accounts",
+            "SELECT * FROM accounts WHERE status = -- dr|",
+            "SELECT * FROM accounts WHERE status = /* dr| */ 'draft'",
+            "SELECT status = |",
+            // Not `status`, but a name ending in it.
+            "SELECT * FROM accounts WHERE östatus = |",
+        ] {
+            assert_eq!(values(sql), Vec::<String>::new(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn an_enum_column_is_looked_for_in_the_query_the_caret_is_in() {
+        let accounts = ["'draft'", "'in progress'"];
+        let orders = ["'open'", "'paid'"];
+        // Two relations at one level have a `status` each.
+        let joined = "SELECT * FROM accounts a JOIN orders o ON o.account_id = a.id WHERE ";
+        assert!(values(&format!("{joined} status = |")).is_empty());
+        assert_eq!(values(&format!("{joined} a.status = |")), accounts);
+        assert_eq!(values(&format!("{joined} o.status = |")), orders);
+        // One of them is not an enum's.
+        assert!(values("SELECT * FROM orders, x JOIN events ON 1 = 1 WHERE status = |").is_empty());
+
+        for (sql, wanted) in [
+            (
+                "SELECT * FROM accounts WHERE id IN (SELECT account_id FROM orders WHERE status = |)",
+                orders,
+            ),
+            (
+                "SELECT * FROM accounts WHERE id IN (SELECT id FROM orders) AND status = |",
+                accounts,
+            ),
+            (
+                "SELECT * FROM accounts WHERE status = | AND id IN (SELECT id FROM orders)",
+                accounts,
+            ),
+            (
+                "SELECT * FROM accounts a WHERE EXISTS (SELECT 1 FROM orders WHERE a.status = |)",
+                accounts,
+            ),
+            (
+                "SELECT id FROM accounts WHERE status = | UNION SELECT id FROM orders",
+                accounts,
+            ),
+            (
+                "SELECT id FROM accounts UNION SELECT id FROM orders WHERE status = |",
+                orders,
+            ),
+            (
+                "WITH late AS (SELECT * FROM orders WHERE status = |) SELECT * FROM late",
+                orders,
+            ),
+        ] {
+            assert_eq!(values(sql), wanted, "{sql}");
+        }
+        // Whatever the CTE selects, it is not the table's column.
+        assert!(
+            values("WITH orders AS (SELECT 1) SELECT * FROM orders WHERE status = |").is_empty()
+        );
+        assert!(
+            values(
+                "WITH orders (id, status) AS (SELECT 1, 'x') SELECT * FROM orders WHERE status = |"
+            )
+            .is_empty()
+        );
+        // A schema tells two relations of one name apart.
+        let twice = "SELECT * FROM public.orders JOIN audit.orders ON true WHERE";
+        assert_eq!(values(&format!("{twice} public.orders.status = |")), orders);
+        assert!(values(&format!("{twice} audit.orders.status = |")).is_empty());
+        assert!(values(&format!("{twice} orders.status = |")).is_empty());
+        // Nor is it known what a relation the catalog lacks has.
+        assert!(
+            values("SELECT * FROM orders JOIN elsewhere e ON true WHERE status = |").is_empty()
+        );
+    }
+
+    #[test]
+    fn an_enum_column_is_not_offered_past_a_source_that_may_have_it() {
+        for sql in [
+            // A comma sets two relations apart, and names no alias.
+            "SELECT * FROM orders, accounts WHERE status = |",
+            "SELECT * FROM orders o, accounts a WHERE status = |",
+            "SELECT * FROM orders o JOIN x ON true, accounts WHERE status = |",
+            // A subquery's columns are not known, nor are they the outer query's.
+            "SELECT * FROM accounts JOIN (SELECT * FROM orders) AS o ON true WHERE status = |",
+            "SELECT * FROM accounts, LATERAL (SELECT * FROM orders) o WHERE status = |",
+            "SELECT * FROM (SELECT note AS status FROM accounts) orders WHERE status = |",
+            "SELECT * FROM accounts WHERE id IN \
+             (SELECT id FROM (SELECT * FROM orders) AS o WHERE status = |)",
+            "SELECT * FROM (SELECT * FROM orders) AS o WHERE o.status = |",
+            // What a `DELETE` or a `MERGE` is `USING` is read from too.
+            "DELETE FROM accounts USING orders WHERE status = |",
+            "DELETE FROM accounts USING x, orders o WHERE status = |",
+            "MERGE INTO accounts a USING orders o ON status = |",
+            // A quoted name is one name, a keyword or not.
+            "SELECT * FROM \"orders archive\" WHERE status = |",
+            "SELECT * FROM \"orders\"\"x\" WHERE status = |",
+            "SELECT * FROM accounts JOIN \"order\" ON true WHERE status = |",
+            "SELECT DISTINCT * FROM orders JOIN accounts ON true WHERE status = |",
+            // A schema that shares its name with a relation is not that one.
+            "SELECT * FROM \"orders\".\"items\" WHERE status = |",
+            "SELECT * FROM \"orders\".items WHERE status = |",
+            "SELECT * FROM \"my orders\".\"orders\" WHERE status = |",
+            // Nor is a file the relation its alias is called after.
+            "SELECT * FROM 'orders.csv' orders WHERE status = |",
+        ] {
+            assert_eq!(values(sql), Vec::<String>::new(), "{sql}");
+        }
+        for (sql, wanted) in [
+            (
+                "SELECT * FROM orders, accounts WHERE accounts.status = |",
+                ["'draft'", "'in progress'"],
+            ),
+            (
+                "DELETE FROM accounts USING orders WHERE accounts.status = |",
+                ["'draft'", "'in progress'"],
+            ),
+            // A join's `USING` lists columns.
+            (
+                "SELECT * FROM accounts a JOIN events USING (id) WHERE a.status = |",
+                ["'draft'", "'in progress'"],
+            ),
+            (
+                "SELECT * FROM accounts a, orders AS o WHERE o.status = |",
+                ["'open'", "'paid'"],
+            ),
+            (
+                "SELECT * FROM accounts, (SELECT 1) AS o WHERE accounts.status = |",
+                ["'draft'", "'in progress'"],
+            ),
+            (
+                "SELECT id, note FROM \"accounts\" WHERE id IS DISTINCT FROM NULL AND status = | \
+                 ORDER BY id, note",
+                ["'draft'", "'in progress'"],
+            ),
+        ] {
+            assert_eq!(values(sql), wanted, "{sql}");
+        }
+    }
+
+    #[test]
+    fn no_enum_value_is_offered_until_every_relation_is_described() {
+        let completions = with_choices(Engine::Postgres);
+        let events = ("audit".to_string(), "events".to_string());
+        completions.columns.borrow_mut().remove(&events);
+        let sql = "SELECT * FROM orders JOIN events e ON true WHERE status = ";
+        let (items, wanted) = completions.items(sql, sql.len());
+        assert!(items.is_empty(), "`events` may have a `status` as well");
+        assert_eq!(wanted, [events]);
+    }
+
+    #[test]
+    fn enum_values_lead_the_columns_and_keywords_that_stay_offered() {
+        let labels = |sql: &str| {
+            with_choices(Engine::Postgres)
+                .items(sql, sql.len())
+                .0
+                .into_iter()
+                .map(|(_, candidate)| candidate.label)
+                .collect::<Vec<_>>()
+        };
+        let offered = labels("SELECT * FROM accounts WHERE status = ");
+        assert_eq!(offered[..3], ["'draft'", "'in progress'", "id"]);
+        assert!(offered.contains(&"CASE".to_string()), "{offered:?}");
+        // `IN` and `INTERSECT` are the better match for what is typed.
+        let offered = labels("SELECT * FROM accounts WHERE status = in");
+        assert_eq!(offered[0], "'in progress'");
+        assert!(offered.contains(&"INTERSECT".to_string()), "{offered:?}");
+    }
+
+    #[test]
+    fn accepting_an_enum_value_replaces_the_literal_and_nothing_else() {
+        for (sql, wanted) in [
+            ("status = |", "status = 'draft'"),
+            ("status = dr| AND id = 1", "status = 'draft' AND id = 1"),
+            // The quote the editor closes by itself.
+            ("status = '|'", "status = 'draft'"),
+            ("status = 'dr|'", "status = 'draft'"),
+            ("status IN ('draft', '|')", "status IN ('draft', 'draft')"),
+            // A caret inside a literal takes what is behind it too.
+            (
+                "status = 'dr|opped' AND id = 1",
+                "status = 'draft' AND id = 1",
+            ),
+            ("status = '|draft'", "status = 'draft'"),
+            (
+                "status = 'in| progress' AND id = 1",
+                "status = 'in progress' AND id = 1",
+            ),
+            // Nothing closes it.
+            ("status = 'dr|", "status = 'draft'"),
+            ("status = 'dr| AND id = 1", "status = 'draft' AND id = 1"),
+            (
+                "status = 'dr|opped AND id = 1",
+                "status = 'draft' AND id = 1",
+            ),
+            ("status IN ('dr|)", "status IN ('draft')"),
+            // The next quote opens another literal.
+            (
+                "status = 'dr| AND note = 'x'",
+                "status = 'draft' AND note = 'x'",
+            ),
+            (
+                "status = 'dr| AND note LIKE '%x'",
+                "status = 'draft' AND note LIKE '%x'",
+            ),
+            ("status IN ('dr|, 'b')", "status IN ('draft', 'b')"),
+            ("status = 'dr|::text||'x'", "status = 'draft'::text||'x'"),
+            ("status='dr|/'x'", "status='draft'/'x'"),
+            (
+                "status = 'dr|;\nSELECT 'ä'",
+                "status = 'draft';\nSELECT 'ä'",
+            ),
+            // Multi-byte text on every side of it, and in it.
+            (
+                "note = 'ü€' AND größe = 'gr|öß' AND note = '€'",
+                "note = 'ü€' AND größe = 'groß' AND note = '€'",
+            ),
+            ("größe = 'gro|ß AND id = 1", "größe = 'groß' AND id = 1"),
+            // A quote of the value's own, doubled, with the caret between.
+            ("größe = 'it'|'s' AND id = 1", "größe = 'it''s' AND id = 1"),
+            ("größe = 'x,| y' AND id = 1", "größe = 'x, y' AND id = 1"),
+        ] {
+            let start = "SELECT * FROM accounts WHERE ";
+            assert_eq!(
+                accepted(&format!("{start}{sql}")),
+                Some(format!("{start}{wanted}")),
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_double_quoted_string_is_no_code_where_the_engine_reads_one() {
+        let sql = "SELECT * FROM accounts WHERE id IN \
+                   (SELECT account_id FROM orders WHERE note = \")\" AND status = |)";
+        assert_eq!(values_on(Engine::MySql, sql), ["'open'", "'paid'"]);
+        for (sql, offered) in [
+            ("WHERE note = \"it's\" AND status = 'dr|'", true),
+            ("WHERE note = \"it's status = 'dr|'", false),
+            ("# old status = 'dr|'", false),
+            ("# it's old\nWHERE status = 'dr|'", true),
+        ] {
+            let sql = format!("SELECT * FROM accounts {sql}");
+            let wanted: &[&str] = if offered { &["'draft'"] } else { &[] };
+            assert_eq!(values_on(Engine::MySql, &sql), wanted, "{sql}");
+        }
+        // A name on Postgres, and there no string.
+        let sql = "SELECT * FROM accounts WHERE \"status\" = |";
+        assert!(values_on(Engine::MySql, sql).is_empty());
+        assert_eq!(values(sql), ["'draft'", "'in progress'"]);
+    }
+
+    #[test]
+    fn an_alias_hides_the_name_of_its_table_from_an_enum_columns_qualifier() {
+        let sql = "SELECT * FROM accounts AS orders WHERE EXISTS \
+                   (SELECT 1 FROM orders AS o WHERE orders.status = |)";
+        assert_eq!(values(sql), ["'draft'", "'in progress'"]);
+        assert!(values("SELECT * FROM orders o WHERE orders.status = |").is_empty());
+        // Any word behind `AS` is one, and where that is in doubt so is the
+        // table.
+        let sql = |inner: &str| {
+            format!(
+                "SELECT * FROM orders AS accounts WHERE EXISTS \
+                 (SELECT 1 FROM accounts {inner} WHERE accounts.status = |)"
+            )
+        };
+        assert_eq!(values(&sql("AS sample")), ["'open'", "'paid'"]);
+        assert!(values(&sql("sample")).is_empty());
+        // What opens the next clause or join is no alias.
+        for (engine, behind) in [
+            (Engine::Postgres, "FOR UPDATE"),
+            (Engine::Postgres, "FETCH FIRST 1 ROW ONLY"),
+            (Engine::Postgres, "WINDOW w AS ()"),
+            (Engine::Postgres, "TABLESAMPLE SYSTEM (1)"),
+            (Engine::Postgres, "NATURAL JOIN orders"),
+            (Engine::MySql, "FORCE INDEX (x)"),
+            (Engine::MySql, "LOCK IN SHARE MODE"),
+            (Engine::DuckDb, "ANTI JOIN orders ON true"),
+            (Engine::ClickHouse, "FINAL"),
+        ] {
+            let sql = format!("SELECT accounts.status = | FROM accounts {behind}");
+            let wanted = ["'draft'", "'in progress'"];
+            assert_eq!(values_on(engine, &sql), wanted, "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_name_that_may_be_a_table_not_shown_offers_no_enum_values() {
+        let shown = with_choices(Engine::Postgres);
+        let other = shown.over("other", shown.columns.clone());
+        let mut hiding = with_choices(Engine::Postgres);
+        let mut catalog = (*hiding.catalog).clone();
+        catalog.hidden_relations.insert(
+            "audit".to_string(),
+            vec![("Accounts".to_string(), RelationKind::Table)],
+        );
+        hiding.catalog = Arc::new(catalog);
+        for (completions, relation, wanted) in [
+            (&shown, "accounts", true),
+            (&other, "accounts", false),
+            (&other, "public.accounts", true),
+            (&hiding, "accounts", false),
+            (&hiding, "public.accounts", true),
+        ] {
+            let sql = format!("SELECT * FROM {relation} WHERE status = ");
+            let (items, _) = completions.items(&sql, sql.len());
+            let offered = items.iter().any(|item| item.1.label == "'draft'");
+            assert_eq!(offered, wanted, "{sql}");
+        }
+    }
+
+    #[test]
+    fn an_escape_string_and_a_nested_comment_end_where_the_engine_ends_them() {
+        let pg = Engine::Postgres;
+        for (engine, sql, wanted) in [
+            (pg, r"note = E'it\'s status = | more' AND id = 1", false),
+            (pg, r"note = E'it\'s' AND status = 'dr|'", true),
+            (Engine::DuckDb, r"note = e'it\'s' AND status = 'dr|'", true),
+            // Only behind the prefix, which is no longer word's end.
+            (pg, r"note = 'a\' AND status = 'dr|'", true),
+            (pg, r"note = LIKE'a\' AND status = 'dr|'", true),
+            (pg, "/* a /* b */ status = 'dr|' */ TRUE", false),
+            (pg, "/* a /* b */ c */ status = 'dr|'", true),
+            (pg, "status = /* old =|", false),
+            (pg, "/* a /* b */ status =|", false),
+            (Engine::MySql, "/* a /* b */ status = 'dr|'", true),
+            (
+                Engine::ClickHouse,
+                "/* a /* b */ status = 'dr|' */ 1",
+                false,
+            ),
+            (
+                Engine::Oracle,
+                "note = q'[it's status = |]' AND id = 1",
+                false,
+            ),
+            (Engine::Oracle, "note = q'[it's]' AND status = 'dr|'", true),
+            (Engine::Oracle, "note = nq'!it's!' AND status = 'dr|'", true),
+            (Engine::Databricks, r"note = r'a\' AND status = 'dr|'", true),
+            (
+                Engine::Databricks,
+                r#"note = r"a\" AND status = 'dr|'"#,
+                true,
+            ),
+        ] {
+            let sql = format!("SELECT * FROM accounts WHERE {sql}");
+            assert_eq!(!values_on(engine, &sql).is_empty(), wanted, "{sql}");
+        }
+    }
+
+    #[test]
+    fn an_enum_columns_qualifier_is_found_across_space_and_told_apart_by_case() {
+        let inner = |from: &str, column: &str| {
+            format!(
+                "SELECT a.id FROM accounts a WHERE EXISTS \
+                 (SELECT 1 FROM {from} WHERE {column} = |)"
+            )
+        };
+        for column in [
+            "a. status",
+            "a .status",
+            "a./* b */status",
+            "a -- b\n . status",
+        ] {
+            let sql = inner("orders o", column);
+            assert_eq!(values(&sql), ["'draft'", "'in progress'"], "{sql}");
+        }
+        for from in [
+            "public . orders o",
+            "public. orders o",
+            "public./**/orders o",
+        ] {
+            let sql = inner(from, "o.status");
+            assert_eq!(values(&sql), ["'open'", "'paid'"], "{sql}");
+        }
+        // A dot still waiting for its name takes no keyword for it.
+        let sql = "SELECT o. FROM orders o WHERE o.status = |";
+        assert_eq!(values(sql), ["'open'", "'paid'"]);
+        // Which one is meant, or whether it is one read here at all, is open.
+        for from in [
+            "orders AS \"A\"",
+            "orders A",
+            "(orders a JOIN audit.events e ON true)",
+            "unnest(x) WITH ORDINALITY AS a",
+            "ONLY orders a",
+        ] {
+            let sql = inner(from, "a.status");
+            assert!(values(&sql).is_empty(), "{sql}");
+        }
+        for sql in [
+            "SELECT * FROM accounts A WHERE EXISTS (SELECT 1 FROM orders AS \"A\" WHERE A.status = |)",
+            "SELECT * FROM accounts a WHERE EXISTS (SELECT 1 FROM orders AS \"A\" WHERE A.status = |)",
+            "SELECT * FROM accounts JOIN orders AS \"Accounts\" ON true WHERE accounts.status = |",
+            "SELECT * FROM orders WHERE other.public.orders.status = |",
+        ] {
+            assert!(values(sql).is_empty(), "{sql}");
+        }
+        for sql in [
+            "SELECT * FROM \"accounts\" A WHERE a.\"status\" = |",
+            "SELECT * FROM Accounts WHERE STATUS = |",
+            "SELECT * FROM \"accounts\" WHERE \"accounts\".\"id\" IN \
+             (SELECT \"accounts\".\"id\" FROM \"accounts\" WHERE \"accounts\".\"status\" = |)",
+            "SELECT * FROM orders WHERE id IN (SELECT id FROM accounts WHERE STATUS = |)",
+            "WITH recent AS (SELECT * FROM accounts WHERE STATUS = |) SELECT * FROM recent",
+            "SELECT * FROM accounts WHERE (accounts = 'x' OR accounts.status = |)",
+            "SELECT * FROM accounts a WHERE EXISTS (SELECT 1 FROM \"order items\" WHERE a.status = |)",
+        ] {
+            assert_eq!(values(sql), ["'draft'", "'in progress'"], "{sql}");
+        }
+    }
+
+    #[test]
+    fn an_enum_column_an_outer_query_spells_in_another_case_is_not_taken_for_this_one() {
+        let completions = with_choices(Engine::Postgres);
+        let key = ("public".to_string(), "orders".to_string());
+        if let Some(ColumnState::Loaded(orders)) = completions.columns.borrow_mut().get_mut(&key) {
+            orders.columns.push("Note".to_string());
+            let values = vec!["read".to_string()];
+            orders.choices.insert("Note".to_string(), values);
+        }
+        // `accounts` has a `note`, which `Note` is on some engines.
+        for (outer, wanted) in [("accounts", false), ("audit.events", true)] {
+            let sql =
+                format!("SELECT * FROM {outer} WHERE EXISTS (SELECT 1 FROM orders WHERE Note = ");
+            let (items, _) = completions.items(&sql, sql.len());
+            let offered = items.iter().any(|(_, value)| value.label == "'read'");
+            assert_eq!(offered, wanted, "{sql}");
+        }
+        // A dot in a quoted name is no qualifier's.
+        assert_eq!(
+            code("\"Ref. a\" . \"b .c\"", Engine::Postgres),
+            "\"Ref. a\".\"b .c\""
+        );
+    }
+
+    #[test]
+    fn a_table_behind_a_straight_join_has_its_enum_values_offered() {
+        for sql in [
+            "SELECT * FROM audit.events STRAIGHT_JOIN orders WHERE mark = |",
+            "SELECT STRAIGHT_JOIN * FROM orders WHERE mark = |",
+            "SELECT DISTINCT STRAIGHT_JOIN id FROM orders WHERE mark = |",
+        ] {
+            assert!(!values_on(Engine::MySql, sql).is_empty(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_table_whose_columns_an_alias_renames_offers_no_enum_values() {
+        for sql in [
+            "SELECT * FROM accounts AS a(status, other) WHERE a.status = |",
+            "SELECT * FROM accounts a (status, other) WHERE status = |",
+            "SELECT * FROM accounts \"a\"(status, other) WHERE status = |",
+            "SELECT * FROM accounts a WHERE EXISTS \
+             (SELECT 1 FROM (SELECT 1) AS a(status) WHERE a.status = |)",
+            "SELECT * FROM accounts a WHERE EXISTS \
+             (SELECT 1 FROM f(1) AS a(status) WHERE a.status = |)",
+        ] {
+            assert!(values(sql).is_empty(), "{sql}");
+        }
+        // What opens a clause is no alias, nor is what stands before a decimal.
+        for (engine, sql) in [
+            (Engine::ClickHouse, "PREWHERE (id = 1) AND status = |"),
+            (Engine::DuckDb, "TABLESAMPLE (10 PERCENT) WHERE status = |"),
+            (Engine::ClickHouse, "SAMPLE .1 WHERE accounts.status = |"),
+        ] {
+            let sql = format!("SELECT * FROM accounts {sql}");
+            assert_eq!(
+                values_on(engine, &sql),
+                ["'draft'", "'in progress'"],
+                "{sql}"
+            );
+        }
+        // An `INSERT`'s list renames nothing.
+        let sql = "INSERT INTO accounts AS a (id, status) VALUES (1, 'draft') \
+                   ON CONFLICT (id) DO UPDATE SET status = |";
+        assert_eq!(values(sql), ["'draft'", "'in progress'"]);
+    }
+
+    #[test]
+    fn an_enum_value_typed_without_its_quote_is_matched_as_it_stands() {
+        let sql = "SELECT * FROM orders WHERE mark = US$|";
+        assert_eq!(values(sql), ["'US$'"]);
+        // The value still leads what else matches.
+        let sql = "SELECT * FROM accounts WHERE status = in";
+        let (items, _) = with_choices(Engine::Postgres).items(sql, sql.len());
+        assert_eq!(items[0].1.label, "'in progress'");
+        assert!(items.len() > 1);
+    }
+
+    #[test]
+    fn a_quoted_name_is_read_whole_whatever_it_holds() {
+        for (engine, name) in [
+            (Engine::MySql, "`#`"),
+            (Engine::MySql, "`a\"b`"),
+            (Engine::MySql, "`it's`"),
+            (Engine::MySql, "`a -- b`"),
+            (Engine::MySql, "`a``#`"),
+            (Engine::ClickHouse, r"`a\`#`"),
+            (Engine::ClickHouse, "\"#\""),
+            (Engine::Postgres, "\"it's\""),
+            (Engine::Postgres, "\"a /* b\""),
+            (Engine::Postgres, "\"total (chf\""),
+        ] {
+            let sql = format!("SELECT 1 AS {name} FROM accounts WHERE status = 'dr|'");
+            assert_eq!(values_on(engine, &sql), ["'draft'"], "{sql}");
+            let sql = format!("SELECT 1 AS {name} FROM accounts WHERE sta|");
+            let at = sql.find('|').unwrap();
+            let (items, _) = with_choices(engine).items(&sql.replace('|', ""), at);
+            assert!(items.iter().any(|item| item.1.label == "status"), "{sql}");
+        }
+        let labels = |engine, sql: &str| {
+            let at = sql.find('|').expect("the test must mark the caret");
+            let (items, _) = with_choices(engine).items(&sql.replace('|', ""), at);
+            items
+                .into_iter()
+                .map(|(_, item)| item.label)
+                .collect::<Vec<_>>()
+        };
+        // A name is completed inside one, and no value.
+        let sql = "SELECT count(*) AS \"n (status = |)\" FROM accounts";
+        assert!(labels(Engine::Postgres, sql).is_empty());
+        let sql = "SELECT \"sta|\" FROM accounts";
+        assert!(labels(Engine::Postgres, sql).contains(&"status".to_string()));
+        // A stray quote is none, and hides no literal or comment behind it.
+        for (engine, sql) in [
+            (
+                Engine::MySql,
+                "SELECT ` FROM accounts # old\nWHERE id = 1 # status = 'dr|' `",
+            ),
+            (
+                Engine::Postgres,
+                "SELECT \"id FROM accounts WHERE id = 'acc|' AND \"id\" = 1",
+            ),
+        ] {
+            assert!(labels(engine, sql).is_empty(), "{sql}");
+        }
+        let sql = "SELECT [5\" pipe] FROM accounts WHERE id = '3\"' AND sta|";
+        assert!(labels(Engine::SqlServer, sql).contains(&"status".to_string()));
+    }
+
+    #[test]
+    fn a_table_of_another_database_offers_no_enum_values() {
+        let offered = |own: Option<&str>, sql: &str| {
+            let mut completions = with_choices(Engine::DuckDb);
+            let mut catalog = (*completions.catalog).clone();
+            catalog.database = own.map(str::to_string);
+            completions.catalog = Arc::new(catalog);
+            let at = sql.find('|').expect("the test must mark the caret");
+            let (items, _) = completions.items(&sql.replace('|', ""), at);
+            items.iter().any(|item| item.1.label == "'draft'")
+        };
+        let bare = "SELECT * FROM other.public.accounts WHERE status = |";
+        let aliased = "SELECT * FROM other.public.accounts a WHERE a.status = |";
+        for sql in [bare, aliased] {
+            assert!(!offered(None, sql), "{sql}");
+            assert!(!offered(Some("main"), sql), "{sql}");
+            assert!(offered(Some("other"), sql), "{sql}");
+        }
+        assert!(offered(
+            Some("main"),
+            "SELECT * FROM public.accounts WHERE status = |"
+        ));
+        // A raw filter on another database's table reads that one's columns.
+        let mut own = with_choices(Engine::DuckDb);
+        let mut catalog = (*own.catalog).clone();
+        catalog.database = Some("main".to_string());
+        own.catalog = Arc::new(catalog);
+        let other = own.over("other", own.columns.clone());
+        for (completions, database, wanted) in [
+            (&own, "main", true),
+            (&own, "other", false),
+            (&other, "main", false),
+            (&other, "other", true),
+        ] {
+            let sql = format!("SELECT * FROM {database}.public.accounts WHERE status = ");
+            let (items, _) = completions.items(&sql, sql.len());
+            let offered = items.iter().any(|item| item.1.label == "'draft'");
+            assert_eq!(offered, wanted, "{sql}");
+        }
+    }
+
+    #[test]
+    fn two_columns_that_differ_only_in_case_offer_no_enum_values() {
+        let completions = with_choices(Engine::Postgres);
+        let key = ("public".to_string(), "accounts".to_string());
+        if let Some(ColumnState::Loaded(described)) = completions.columns.borrow_mut().get_mut(&key)
+        {
+            described.columns.push("Status".to_string());
+        }
+        let sql = "SELECT * FROM accounts WHERE status = '";
+        assert!(completions.items(sql, sql.len()).0.is_empty());
+    }
+
+    #[test]
+    fn a_raw_filter_offers_no_enum_value_of_several_lines() {
+        let schema = with_choices(Engine::Postgres);
+        let key = ("public".to_string(), "accounts".to_string());
+        if let Some(ColumnState::Loaded(described)) = schema.columns.borrow_mut().get_mut(&key) {
+            let values = vec!["one".to_string(), "two\nlines".to_string()];
+            described.choices.insert("status".to_string(), values);
+        }
+        let bar = FilterCompletions::new(Syntax::Sql, Rc::new(schema), key).unwrap();
+        let text = "status = '";
+        let (items, _) = bar.items(text, text.len(), CompletionTriggerKind::TRIGGER_CHARACTER);
+        let labels = items.into_iter().map(|(_, candidate)| candidate.label);
+        assert_eq!(labels.collect::<Vec<_>>(), ["'one'"]);
+    }
+
+    #[test]
+    fn what_is_typed_of_an_enum_value_is_matched_as_it_stands() {
+        // Each of these is an operator where the palette's matcher reads it.
+        for (typed, wanted) in [
+            ("US$", "'US$'"),
+            ("!b", "'!bang'"),
+            ("^h", "'^hat'"),
+            ("''9", "'''90s'"),
+        ] {
+            let sql = format!("SELECT * FROM orders WHERE mark = '{typed}|'");
+            assert_eq!(values(&sql), [wanted], "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_literal_whose_end_is_in_doubt_is_left_alone() {
+        // The quote may close this literal or open the next one.
+        for sql in [
+            "status = 'dr| AND note = ' x'",
+            "status = 'in| prog' AND id = 1",
+            // A keyword right behind the closing quote.
+            "status = 'in| progress'AND id = 1",
+            "status = 'in| progress!'OR id = 1",
+            "status = 'dr| 'AND id = 1",
+            "status = 'dr| - 'AND id = 1",
+            // The next one's opening quote, right behind the caret.
+            "status IN ('|'draft')",
+            "status IN ('dr|'draft', 'x')",
+            // The one behind the caret would double the value's own.
+            "status = '|''",
+        ] {
+            let sql = format!("SELECT * FROM accounts WHERE {sql}");
+            assert_eq!(accepted(&sql), None, "{sql}");
+        }
+    }
+
+    #[test]
+    fn an_enum_value_is_spelled_as_the_engine_writes_a_literal() {
+        for (engine, table, wanted) in [
+            (
+                Engine::Postgres,
+                "\"accounts\"",
+                ["'groß'", "'it''s'", r"'a\b'", "'x, y'"],
+            ),
+            (
+                Engine::DuckDb,
+                "accounts",
+                ["'groß'", "'it''s'", r"'a\b'", "'x, y'"],
+            ),
+            (
+                Engine::MySql,
+                "`accounts`",
+                ["'groß'", "'it''s'", r"'a\\b'", "'x, y'"],
+            ),
+            (
+                Engine::ClickHouse,
+                "`accounts`",
+                ["'groß'", "'it''s'", r"'a\\b'", "'x, y'"],
+            ),
+        ] {
+            let sql = format!("SELECT * FROM {table} WHERE größe = |");
+            assert_eq!(values_on(engine, &sql), wanted, "{engine:?}");
+        }
+        // `"…"` is a name to one and a string to the other.
+        let quoted = "SELECT * FROM accounts WHERE \"status\" = |";
+        assert!(values_on(Engine::MySql, quoted).is_empty());
+        let quoted = "SELECT * FROM accounts WHERE `status` = |";
+        assert_eq!(values_on(Engine::MySql, quoted).len(), 2);
+    }
+
+    #[test]
+    fn a_backslash_is_read_as_the_engine_reads_it() {
+        let start = "SELECT * FROM accounts WHERE";
+        // To MySQL the first literal ends after `s`, and to Postgres in front
+        // of it.
+        let sql = format!(r"{start} note = 'it\'s' AND status = '|'");
+        assert_eq!(
+            accepted_on(Engine::MySql, &sql),
+            Some(format!(r"{start} note = 'it\'s' AND status = 'draft'"))
+        );
+        assert_eq!(accepted_on(Engine::Postgres, &sql), None);
+        let sql = format!(r"{start} note = 'C:\' AND status = '|'");
+        assert_eq!(
+            accepted_on(Engine::Postgres, &sql),
+            Some(format!(r"{start} note = 'C:\' AND status = 'draft'"))
+        );
+        // The value's own backslash, doubled, with the caret between.
+        let sql = format!(r"{start} größe = 'a\|\b' AND id = 1");
+        assert_eq!(
+            accepted_on(Engine::MySql, &sql),
+            Some(format!(r"{start} größe = 'a\\b' AND id = 1"))
+        );
     }
 
     #[test]
@@ -2884,7 +4751,7 @@ mod tests {
         let scope = ("public".to_string(), name.to_string());
         FilterCompletions::new(engine.syntax(), Rc::new(schema), scope)
             .expect("the engine completes a raw filter")
-            .items(&text, offset)
+            .items(&text, offset, CompletionTriggerKind::TRIGGER_CHARACTER)
             .0
             .into_iter()
             .map(|(word, candidate)| (text[word].to_string(), candidate.label))
@@ -2940,7 +4807,7 @@ mod tests {
                 scope.clone(),
             )
             .expect("SQL completes a raw filter")
-            .items(text, text.len())
+            .items(text, text.len(), CompletionTriggerKind::TRIGGER_CHARACTER)
         };
 
         let (items, _) = filter(&[
@@ -2967,6 +4834,44 @@ mod tests {
     #[test]
     fn a_raw_filter_offers_nothing_inside_a_string() {
         assert!(filter_items(Engine::Postgres, "accounts", "email = 'ema|").is_empty());
+    }
+
+    #[test]
+    fn a_raw_filter_offers_its_relations_enum_values_over_its_own_text() {
+        let accepted = |text: &str| {
+            let offset = text.find('|').expect("the test must mark the caret");
+            let mut text = text.replace('|', "");
+            let scope = ("public".to_string(), "accounts".to_string());
+            let filter =
+                FilterCompletions::new(Syntax::Sql, Rc::new(with_choices(Engine::Postgres)), scope)
+                    .expect("SQL completes a raw filter");
+            let (range, candidate) = filter
+                .items(&text, offset, CompletionTriggerKind::TRIGGER_CHARACTER)
+                .0
+                .into_iter()
+                .next()?;
+            text.replace_range(range, &candidate.written(Engine::Postgres));
+            Some(text)
+        };
+        for (text, wanted) in [
+            ("status = |", "status = 'draft'"),
+            ("accounts.status <> 'dr|'", "accounts.status <> 'draft'"),
+            (
+                "status IN ('in progress', |)",
+                "status IN ('in progress', 'draft')",
+            ),
+            (
+                "id IN (SELECT account_id FROM orders WHERE status = |)",
+                "id IN (SELECT account_id FROM orders WHERE status = 'open')",
+            ),
+            (
+                "id IN (SELECT account_id FROM orders) AND status = '|",
+                "id IN (SELECT account_id FROM orders) AND status = 'draft'",
+            ),
+        ] {
+            assert_eq!(accepted(text).as_deref(), Some(wanted), "{text}");
+        }
+        assert_eq!(accepted("orders.status = |"), None);
     }
 
     #[test]
@@ -3121,15 +5026,18 @@ mod tests {
         }
     }
 
-    /// A shop whose every relation has been described, foreign keys and all,
-    /// with aliasing on.
-    fn shop() -> SchemaCompletions {
-        let reference = |table: &str, column: &str| Reference {
+    fn reference(table: &str, column: &str) -> Reference {
+        Reference {
             schema: "public".to_string(),
             table: table.to_string(),
             column: column.to_string(),
             referenced_column: "id".to_string(),
-        };
+        }
+    }
+
+    /// A shop whose every relation has been described, foreign keys and all,
+    /// with aliasing on.
+    fn shop() -> SchemaCompletions {
         let described: Vec<(&str, Vec<ForeignKey>, Vec<Reference>)> = vec![
             (
                 "customers",
@@ -3185,6 +5093,7 @@ mod tests {
                     ("public".to_string(), name.to_string()),
                     ColumnState::Loaded(Described {
                         columns: vec!["id".to_string()],
+                        choices: HashMap::new(),
                         foreign_keys,
                         referenced_by,
                     }),
@@ -3292,6 +5201,33 @@ mod tests {
     }
 
     #[test]
+    fn many_join_targets_keep_exact_names_and_skip_ambiguous_references() {
+        let mut completions = shop();
+        let catalog = Arc::make_mut(&mut completions.catalog);
+        let mut other = catalog.schemas[0].clone();
+        other.name = "other".into();
+        other.relations = vec![relation("users")];
+        catalog.schemas.push(other);
+        let mut references = vec![reference("customers", "customer_id"); 40];
+        references.push(Reference {
+            schema: String::new(),
+            ..reference("users", "user_id")
+        });
+        references.push(reference("Users", "user_id"));
+        completions.columns.borrow_mut().insert(
+            ("public".into(), "orders".into()),
+            ColumnState::Loaded(Described {
+                referenced_by: references,
+                ..Default::default()
+            }),
+        );
+        let joins = completions.joins("SELECT * FROM orders o JOIN ", &mut Vec::new());
+        assert_eq!(joins.len(), 1);
+        assert_eq!(joins[0].target.label, "customers");
+        assert_eq!(joins[0].onto, "o");
+    }
+
+    #[test]
     fn a_join_outside_the_best_fifty_names_still_leads() {
         let mut completions = shop();
         let schema = &mut Arc::make_mut(&mut completions.catalog).schemas[0];
@@ -3323,6 +5259,38 @@ mod tests {
     }
 
     #[test]
+    fn sql_fast_path_skips_no_place_an_enum_value_is_offered() {
+        let completions = with_choices(Engine::Postgres);
+        for sql in [
+            "SELECT * FROM accounts WHERE status =\n  'in progress' AND id = 1",
+            "SELECT * FROM accounts WHERE status <> 'draft', id",
+            "SELECT * FROM accounts WHERE status IN ('draft', 'in progress' )",
+            "SELECT * FROM accounts WHERE größe = 'x, y' ",
+            "UPDATE accounts SET status = ",
+        ] {
+            let text = Rope::from(sql);
+            let mut offered = 0;
+            for at in 0..=sql.len() {
+                let (items, wanted) =
+                    completions.items_in(sql, at, None, CompletionTriggerKind::INVOKED);
+                let some = !items.is_empty() || !wanted.is_empty();
+                offered += usize::from(some);
+                assert!(
+                    !some || sql_completion_possible(&text, at),
+                    "{sql:?} at {at}"
+                );
+            }
+            assert!(offered > 0, "{sql:?}");
+        }
+        for sql in ["SELECT id ", "SELECT id\nFROM accounts ", "SELECT 'a'\n + "] {
+            assert!(
+                !sql_completion_possible(&Rope::from(sql), sql.len()),
+                "{sql:?}"
+            );
+        }
+    }
+
+    #[test]
     fn shortlisting_preserves_the_full_stable_ranking() {
         let names: Vec<_> = (0..300)
             .map(|n| format!("audit_{n:03}"))
@@ -3339,7 +5307,7 @@ mod tests {
             };
             let full = rank(
                 catalog().map(|name| name.candidate(false)).collect(),
-                prefix,
+                &Query::new(prefix),
                 &mut fuzzy,
             );
             let limited = catalog_matches(catalog(), false, &Query::new(prefix), &mut fuzzy);
@@ -3459,13 +5427,18 @@ mod tests {
     #[test]
     fn a_key_into_a_schema_the_catalog_does_not_hold_joins_nothing() {
         let completions = shop();
+        let listed = |schema: &str, name: &str| {
+            completions
+                .listed(schema, name, None)
+                .map(|target| (target.schema.to_string(), target.label.to_string()))
+        };
         assert_eq!(
-            completions.listed("public", "users"),
+            listed("public", "users"),
             Some(("public".to_string(), "users".to_string()))
         );
-        assert_eq!(completions.listed("elsewhere", "users"), None);
+        assert_eq!(listed("elsewhere", "users"), None);
         assert_eq!(
-            completions.listed("", "users"),
+            listed("", "users"),
             Some(("public".to_string(), "users".to_string()))
         );
     }
@@ -3502,7 +5475,7 @@ mod tests {
         let scope = ("public".to_string(), "orders".to_string());
         let bar = FilterCompletions::new(Syntax::Sql, Rc::new(shop()), scope).unwrap();
         let text = "id IN (SELECT id FROM cust";
-        let (items, _) = bar.items(text, text.len());
+        let (items, _) = bar.items(text, text.len(), CompletionTriggerKind::TRIGGER_CHARACTER);
         assert_eq!(items[0].1.written(Engine::Postgres), "customers");
     }
 

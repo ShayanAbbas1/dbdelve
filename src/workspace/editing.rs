@@ -129,7 +129,7 @@ impl Workspace {
                     .filter(|column| !engine.new_row_omits(&column.name))
                     .map(|column| (column.name.clone(), column.data_type.clone()))
                     .collect();
-                let offered = structure
+                let offered: Vec<(String, Choices)> = structure
                     .columns
                     .iter()
                     .filter_map(|column| {
@@ -139,7 +139,12 @@ impl Workspace {
                         // which every engine takes: `Engine::assigns_default`
                         // is about an `UPDATE`, and is not asked.
                         let default = column.default.is_some();
-                        let choices = Choices::new(&values, column.nullable, default, "".into())?;
+                        let choices = match engine.boolean_values(&column.data_type) {
+                            Some(values) => {
+                                Choices::boolean(values, column.nullable, default, "".into())
+                            }
+                            None => Choices::new(&values, column.nullable, default, "".into()),
+                        }?;
                         Some((column.name.clone(), choices))
                     })
                     .collect();
@@ -154,7 +159,17 @@ impl Workspace {
                     self.note("These rows take no new row.".into(), cx);
                     return;
                 };
-                (schema, table, columns, Vec::new())
+                // Nothing has said which columns take `NULL`, so it is offered,
+                // as the grid's own menu does.
+                let offered = columns
+                    .iter()
+                    .filter_map(|(name, data_type)| {
+                        let values = engine.boolean_values(data_type)?;
+                        let choices = Choices::boolean(values, true, false, "".into())?;
+                        Some((name.clone(), choices))
+                    })
+                    .collect();
+                (schema, table, columns, offered)
             }
         };
         if self.refuses_in_transaction(cx) {
@@ -185,7 +200,7 @@ impl Workspace {
             let choices = offered
                 .iter()
                 .find(|(name, _)| *name == column)
-                .map(|(_, choices): &(String, Choices)| choices.clone());
+                .map(|(_, choices)| choices.clone());
             fields.push(InsertField {
                 column,
                 data_type,

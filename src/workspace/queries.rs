@@ -3264,6 +3264,13 @@ impl Workspace {
                     {
                         profile.session.draft_out.retain(|out| *out != tab);
                     }
+                    // Losing the granted desktop session also ends cached SSH
+                    // readers, even if the worker process itself survived.
+                    if lost && loss_database.is_none()
+                        && let Some(index) = workspace.profiles.iter().position(|profile| profile.id == id && profile.generation == generation)
+                    {
+                        workspace.expire_ssh_visibility(index, cx);
+                    }
                     let (succeeded, produced_grid, plan, rest, notice, landed) = {
                         let Some(profile) = workspace.issued_to(&id, generation) else {
                             // An edit a reconnect dropped the landing of may

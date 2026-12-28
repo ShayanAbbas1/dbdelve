@@ -1,5 +1,7 @@
 # SSH tunnels
 
+For a SQLite or Turso file on a VPS, use [SSH file access](remote-sqlite.md#files-over-ssh).
+
 Postgres, MySQL and SQL Server profiles can connect through a local port
 forward run by your system `ssh`, so `~/.ssh/config` (aliases, `ProxyJump`,
 `IdentityFile`, `User`), ssh-agent, an agent like 1Password's or Secretive's,

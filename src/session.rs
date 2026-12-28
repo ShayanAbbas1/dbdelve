@@ -38,7 +38,8 @@ use crate::{
     },
     explain::{self, Plan, analysis::Analysis},
     explorer::{
-        ExplorerLeaf, Member, ObjectKind, ObjectRef, Pin, Shortcut, ShortcutDatabase, Shortcuts,
+        ExplorerLeaf, Folder, Member, ObjectKind, ObjectRef, Pin, Shortcut, ShortcutDatabase,
+        Shortcuts, folder_name_key,
     },
     filter::{
         Conjunction, FilterBar, FilterRow, applied_filters, filter_bars, restored_filter,
@@ -1201,6 +1202,16 @@ impl Profile {
         )
     }
 
+    pub(crate) fn agent_accessible(&self) -> bool {
+        self.agent_visible && self.agent_session_available()
+    }
+
+    pub(crate) fn agent_session_available(&self) -> bool {
+        !self.config.session_only_visibility()
+            || matches!(&self.state, ProfileState::Connected(connection)
+                if connection.supports_session_grant())
+    }
+
     pub(crate) fn connection(&self) -> Option<Connection> {
         match &self.state {
             ProfileState::Connected(connection) => Some((**connection).clone()),
@@ -1230,7 +1241,7 @@ impl Profile {
         // other half of the session.
         open_objects.extend(self.session.pending_objects.iter().cloned());
 
-        // A file engine writes no server fields and a server engine writes no
+        // A local file writes no server fields and a server engine writes no
         // path, rather than either writing a blank the loader would have to
         // decide the meaning of.
         let server = self.config.server();
@@ -1258,6 +1269,10 @@ impl Profile {
                 .map(|server| server.host.clone())
                 .or_else(|| snowflake.and_then(|account| account.host.clone()))
                 .or_else(|| warehouse.map(|config| config.host.clone()))
+                .or_else(|| match &self.config {
+                    ConnectionConfig::SshFile { host, .. } => Some(host.clone()),
+                    _ => None,
+                })
                 .unwrap_or_default(),
             port: server.and_then(|server| server.port),
             database: self.config.database().unwrap_or_default().to_string(),
@@ -1273,15 +1288,21 @@ impl Profile {
             service: self.config.service().map(str::to_string),
             // A plugin profile's engine is the plugin, and its dialect is
             // `speaks`: `engine()` answers with the dialect.
-            engine: Some(match external {
-                Some(external) => format!("{}{}", store::PLUGIN_TAG, external.plugin.id).into(),
-                None => engine.as_str().into(),
+            engine: Some(match &self.config {
+                ConnectionConfig::External(external) => {
+                    format!("{}{}", store::PLUGIN_TAG, external.plugin.id).into()
+                }
+                ConnectionConfig::SshFile { .. } => store::StoredEngine::SshFile {
+                    ssh_file: engine.as_str().into(),
+                },
+                _ => engine.as_str().into(),
             }),
             speaks: external.map(|external| external.speaks.as_str().to_string()),
             connection: external.map(|external| external.connection.clone()),
             path: match &self.config {
                 ConnectionConfig::Sqlite { path, .. }
                 | ConnectionConfig::Turso { path, .. }
+                | ConnectionConfig::SshFile { path, .. }
                 | ConnectionConfig::DuckDb { path, .. } => Some(path.clone()),
                 _ => None,
             },
@@ -1333,7 +1354,7 @@ impl Profile {
             driver_properties: server
                 .map(|server| server.properties.stored())
                 .unwrap_or_default(),
-            agent_visible: self.agent_visible,
+            agent_visible: self.agent_visible && !self.config.session_only_visibility(),
             confirmed: self
                 .confirmed
                 .iter()
@@ -1420,6 +1441,31 @@ fn restored_member(stored: &store::StoredShortcut) -> Option<Member> {
     }))
 }
 
+fn unique_shortcuts<T: Eq + std::hash::Hash>(
+    stored: &[store::StoredShortcut],
+    restore: impl Fn(&store::StoredShortcut) -> Option<T>,
+) -> Vec<T> {
+    let mut items = Vec::with_capacity(stored.len());
+    // A small folder costs less to scan than to index.
+    if stored.len() <= 32 {
+        for item in stored.iter().filter_map(restore) {
+            if !items.contains(&item) {
+                items.push(item);
+            }
+        }
+        return items;
+    }
+
+    // Borrow the restored entries instead of cloning every object name
+    // into the index. Release the borrows before compacting the vector.
+    items.extend(stored.iter().filter_map(restore));
+    let mut seen = HashSet::with_capacity(items.len());
+    let keep: Vec<_> = items.iter().map(|item| seen.insert(item)).collect();
+    let mut keep = keep.into_iter();
+    items.retain(|_| keep.next().expect("one decision per shortcut"));
+    items
+}
+
 /// A profile's folders and pins as read back, less any entry this build
 /// cannot read and any that repeats one before it, which a hand-edited file
 /// can hold and the tree cannot: an id may be in it once.
@@ -1428,32 +1474,29 @@ pub(crate) fn restored_shortcuts(
     pins: &[store::StoredShortcut],
 ) -> Shortcuts {
     let mut shortcuts = Shortcuts::default();
+    // Folder names are unique ignoring case, but a pin must name the
+    // folder exactly. Keep the first spelling for both checks.
+    let mut names = HashSet::new();
+    let mut spellings = HashSet::new();
     for folder in folders {
-        if shortcuts.add_folder(folder.name.trim()).is_err() {
+        let name = folder.name.trim();
+        let Ok(key) = folder_name_key(name) else {
+            continue;
+        };
+        if !names.insert(key) {
             continue;
         }
-        let name = folder.name.trim();
-        for member in folder.members.iter().filter_map(restored_member) {
-            if !shortcuts.holds(name, &member) {
-                shortcuts.toggle(name, member);
-            }
-        }
+        spellings.insert(name);
+        shortcuts.folders.push(Folder {
+            name: name.to_string(),
+            members: unique_shortcuts(&folder.members, restored_member),
+        });
     }
-    for stored in pins {
-        let pin = match &stored.folder {
-            Some(name) if shortcuts.folder(name.trim()).is_some() => {
-                Pin::Folder(name.trim().to_string())
-            }
-            Some(_) => continue,
-            None => match restored_member(stored) {
-                Some(member) => Pin::Member(member),
-                None => continue,
-            },
-        };
-        if !shortcuts.pinned(&pin) {
-            shortcuts.toggle_pin(pin);
-        }
-    }
+    shortcuts.pins = unique_shortcuts(pins, |stored| match &stored.folder {
+        Some(name) if spellings.contains(name.trim()) => Some(Pin::Folder(name.trim().to_string())),
+        Some(_) => None,
+        None => restored_member(stored).map(Pin::Member),
+    });
     shortcuts
 }
 
@@ -1493,10 +1536,11 @@ pub(crate) struct Session {
     /// relation at connect is unbounded work for a database nobody has asked a
     /// question about yet. A relation lands here the first time a statement
     /// names it, so what is held is bounded by what was written.
-    pub(crate) completion_columns: completion::ColumnCache,
+    pub(crate) completion_columns: completion::ColumnCaches,
     /// What every editor on this connection completes from, as
     /// `Workspace::install_completions` last built it. Kept for a filter bar
-    /// turned raw after that, which completes from the same one.
+    /// turned raw after that, which completes from the same one, over its own
+    /// database's columns.
     pub(crate) completions: Option<Rc<completion::SchemaCompletions>>,
     pub(crate) explorer_filter: Entity<InputState>,
     pub(crate) explorer_tree: Entity<TreeState>,
@@ -2102,18 +2146,24 @@ pub(crate) enum StaleResume {
 }
 
 impl Session {
-    /// What a raw filter bar on `schema`'s `relation` completes from: nothing until the
-    /// catalog has loaded, and nothing on an engine whose raw filter is not
-    /// one the schema can complete.
+    /// What a raw filter bar on `schema`'s `relation` completes from, `database`
+    /// being the one its tab is on: nothing until the catalog has loaded, and
+    /// nothing on an engine whose raw filter is not one the schema can complete.
     pub(crate) fn filter_completions(
         &self,
         engine: Engine,
+        database: Option<&str>,
         schema: &str,
         relation: &str,
     ) -> Option<Rc<dyn CompletionProvider>> {
+        let own = self.completions.clone()?;
+        let completions = match database {
+            Some(name) => Rc::new(own.over(name, self.completion_columns.of(database))),
+            None => own,
+        };
         let provider = completion::FilterCompletions::new(
             engine.syntax(),
-            self.completions.clone()?,
+            completions,
             (schema.to_string(), relation.to_string()),
         )?;
         Some(Rc::new(provider))
@@ -2200,7 +2250,7 @@ impl Session {
             next_query_id,
             next_object_id: 0,
             pending_objects,
-            completion_columns: completion::ColumnCache::default(),
+            completion_columns: completion::ColumnCaches::default(),
             completions: None,
             explorer_filter,
             explorer_tree,
@@ -2509,7 +2559,7 @@ impl Session {
     /// it, when anything was unbound.
     pub(crate) fn unbind_duplicates(
         &mut self,
-        mut held: HashSet<PathBuf>,
+        held: &mut HashSet<PathBuf>,
         cx: &App,
     ) -> Option<String> {
         let mut unbound = None;
@@ -4978,6 +5028,7 @@ impl QueryTab {
             }
         })
         .detach();
+        completion::close_past_literal(&editor, cx);
         Self {
             id,
             editor,
@@ -5269,7 +5320,7 @@ impl OpenedObject {
             let routine = schema
                 .routines
                 .iter()
-                .find(|routine| routine_name(routine) == stored.name)?;
+                .find(|routine| matches_routine_name(routine, &stored.name))?;
             Some(Self::Routine {
                 schema: schema.name.clone(),
                 routine: routine.clone(),
@@ -5350,6 +5401,16 @@ pub(crate) fn catalog_relation<'a>(
 /// several routines with the same name and nothing else to tell them apart.
 pub(crate) fn routine_name(routine: &Routine) -> String {
     format!("{}({})", routine.name, routine.identity_arguments)
+}
+
+/// Compare with [`routine_name`] without allocating a label for every candidate.
+/// Strip the known name whole, since the identifier itself can contain '('.
+pub(crate) fn matches_routine_name(routine: &Routine, label: &str) -> bool {
+    label
+        .strip_prefix(&routine.name)
+        .and_then(|rest| rest.strip_prefix('('))
+        .and_then(|rest| rest.strip_suffix(')'))
+        == Some(routine.identity_arguments.as_str())
 }
 
 // One per open tab, and a routine tab is the rarity: boxing the relation's
@@ -6190,6 +6251,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn routine_labels_match_whole_names_and_arguments() {
+        let mut routine = Routine {
+            name: "測(試)".into(),
+            kind: crate::db::RoutineKind::Function,
+            identity_arguments: String::new(),
+            result_type: String::new(),
+            language: String::new(),
+            definition: String::new(),
+        };
+        for arguments in ["", "x numeric(12,2)", "x text"] {
+            routine.identity_arguments = arguments.into();
+            for label in [
+                "測(試)()",
+                "測(試)(x numeric(12,2))",
+                "測(試)(x text)",
+                "測(試)",
+                "測(試)(x text) ",
+            ] {
+                assert_eq!(
+                    matches_routine_name(&routine, label),
+                    routine_name(&routine) == label
+                );
+            }
+        }
+    }
+
+    #[test]
     fn a_postgres_failure_ahead_of_the_end_keeps_the_transaction_open() {
         let failed = DbError {
             message: "division by zero".into(),
@@ -6613,6 +6701,24 @@ mod tests {
     }
 
     #[test]
+    fn large_pin_lists_keep_the_first_occurrence_in_saved_order() {
+        let pins: Vec<_> = (0..40)
+            .rev()
+            .cycle()
+            .take(100)
+            .map(|n| store::StoredShortcut {
+                query: Some(n.to_string()),
+                ..Default::default()
+            })
+            .collect();
+        let expected: Vec<_> = (0..40)
+            .rev()
+            .map(|n| Pin::Member(Member::Query(n.to_string())))
+            .collect();
+        assert_eq!(restored_shortcuts(&[], &pins).pins, expected);
+    }
+
+    #[test]
     fn shortcuts_read_back_less_what_cannot_be_read_or_repeats() {
         let entry =
             |query: Option<&str>, folder: Option<&str>, kind: Option<&str>| store::StoredShortcut {
@@ -6629,6 +6735,7 @@ mod tests {
                 members: vec![
                     entry(None, None, Some("table")),
                     entry(None, None, Some("view")),
+                    entry(None, None, Some("table")),
                     entry(None, None, Some("trigger")),
                     entry(Some("daily"), None, None),
                 ],
@@ -6639,7 +6746,8 @@ mod tests {
             },
         ];
         let pins = [
-            entry(None, Some("Hot"), None),
+            entry(None, Some("hot"), None),
+            entry(None, Some(" Hot "), None),
             entry(None, Some("Gone"), None),
             entry(Some("daily"), None, None),
             entry(Some("daily"), None, None),
@@ -6890,12 +6998,11 @@ mod tests {
             EditMode::Row.on(Target::built_in(Engine::MongoDb)),
             EditMode::Row
         );
-        for engine in [
-            Engine::Redis,
-            Engine::ClickHouse,
-            Engine::Snowflake,
-            Engine::Turso,
-        ] {
+        assert_eq!(
+            EditMode::Row.on(Target::built_in(Engine::Turso)),
+            EditMode::Row
+        );
+        for engine in [Engine::Redis, Engine::ClickHouse, Engine::Snowflake] {
             assert_eq!(
                 EditMode::Row.on(Target::built_in(engine)),
                 EditMode::Draft,

@@ -6,7 +6,7 @@
 //! than guessing again, so they are one code path and not one for each button.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs::File,
     io::{self, BufRead, BufReader, BufWriter, Write},
     path::{Path, PathBuf},
@@ -1252,18 +1252,26 @@ fn write_quoted(out: &mut impl Write, value: &str) -> io::Result<()> {
 /// numbering, which is the honest outcome.
 pub(crate) fn json_keys(columns: &[Column]) -> Vec<String> {
     let names: HashSet<&str> = columns.iter().map(|column| column.name.as_str()).collect();
-    let mut used: HashSet<String> = HashSet::new();
+    // The last underscore separates a generated key's name from its
+    // number. Only another copy of that name could have minted the key.
+    let mut suffixes = HashMap::new();
     let mut keys = Vec::with_capacity(columns.len());
 
     for column in columns {
-        let mut key = column.name.clone();
-        let mut suffix = 1;
-        while used.contains(&key) || (suffix > 1 && names.contains(key.as_str())) {
-            suffix += 1;
-            key = format!("{}_{suffix}", column.name);
+        let name = column.name.as_str();
+        let suffix = suffixes.entry(name).or_insert(0usize);
+        loop {
+            *suffix += 1;
+            if *suffix == 1 {
+                keys.push(column.name.clone());
+                break;
+            }
+            let key = format!("{name}_{suffix}");
+            if !names.contains(key.as_str()) {
+                keys.push(key);
+                break;
+            }
         }
-        used.insert(key.clone());
-        keys.push(key);
     }
 
     keys
@@ -2488,6 +2496,15 @@ mod tests {
         assert_eq!(parsed[0]["id"], "1");
         assert_eq!(parsed[0]["id_3"], "2");
         assert_eq!(parsed[0]["id_2"], "3");
+    }
+
+    #[test]
+    fn repeated_json_keys_resume_after_gaps_for_each_name() {
+        let columns = ["a", "a", "a_2", "a_2", "a", "a_4", "a_2_2", "a"].map(column);
+        assert_eq!(
+            json_keys(&columns),
+            ["a", "a_3", "a_2", "a_2_3", "a_5", "a_4", "a_2_2", "a_6"]
+        );
     }
 
     #[test]

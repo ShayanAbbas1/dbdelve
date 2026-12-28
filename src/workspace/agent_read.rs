@@ -874,7 +874,7 @@ impl Workspace {
         // entry's config. It must still be one an agent may reach.
         let Some((config, mode)) = self
             .sole_profile(profile_id)
-            .filter(|profile| profile.agent_visible)
+            .filter(|profile| profile.agent_accessible())
             .map(|profile| (profile.config.clone(), self.agent_mode(profile)))
         else {
             // A hide or a removal ends the lane in the same turn through
@@ -972,7 +972,26 @@ impl Workspace {
 
         // Called here and not in the task, so what opens is decided when the
         // call starts.
-        let open = self.agent.opener.unwrap_or(open_agent);
+        let opener = self.agent.opener.unwrap_or(open_agent);
+        let desktop = self
+            .sole_profile(profile_id)
+            .filter(|profile| profile.config.session_only_visibility())
+            .and_then(Profile::connection);
+        let open =
+            move |executor: &gpui::BackgroundExecutor, config: ConnectionConfig, id: String| {
+                if config.session_only_visibility() {
+                    let desktop = desktop.clone();
+                    spawn_blocking(executor, move || {
+                        let hidden = config.identifying_text();
+                        let reader =
+                            Connection::open_for_agent_on(agent_config(&config), desktop.as_ref())
+                                .map_err(|error| open_error(error, &hidden))?;
+                        Ok((reader, hidden))
+                    })
+                } else {
+                    opener(executor, config, id)
+                }
+            };
         let mut reused = cached.is_some();
         let files = config.lives_with_its_connection();
         let mut opening = match cached {

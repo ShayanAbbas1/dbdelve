@@ -138,7 +138,7 @@ impl ResultSet {
     }
 
     pub(super) fn matches(&self, profile: &Profile) -> bool {
-        profile.agent_visible
+        profile.agent_accessible()
             && self.profile_id == profile.id
             && self.target == profile.config.snapshot_key()
             && self.configured_schema.as_deref() == profile.config.schema()
@@ -227,7 +227,7 @@ impl Workspace {
         }
         if self
             .profile()
-            .is_none_or(|p| p.id != profile_id || !p.agent_visible)
+            .is_none_or(|p| p.id != profile_id || !p.agent_accessible())
             || self.sole_profile(profile_id).is_none()
         {
             return Some("the queried connection must be active and shared");

@@ -5084,6 +5084,23 @@ pub(crate) fn render_transaction(
     Some(control.into_any_element())
 }
 
+/// Give each chip its first position in the dragged order, falling back to
+/// the default order for unplaced chips. Closed tabs leave gaps in the ranks
+/// but have no element to draw.
+fn flat_chips<T>(keys: &[TabKey], chips: Vec<T>, order: &[TabKey]) -> Vec<(usize, T)> {
+    let mut positions = HashMap::with_capacity(keys.len());
+    for (rank, key) in order.iter().chain(keys).enumerate() {
+        positions.entry(key).or_insert(rank);
+    }
+    let mut placed: Vec<_> = keys
+        .iter()
+        .zip(chips)
+        .map(|(key, chip)| (positions[key], chip))
+        .collect();
+    placed.sort_by_key(|(rank, _)| *rank);
+    placed
+}
+
 /// The tab strip. It sits directly above the tab's surface and starts where the
 /// editor's text does, so a tab labels the surface under it rather than the
 /// window. The active tab sits over a rail on the strip's hairline. Glass
@@ -5357,6 +5374,14 @@ fn render_tab_strip(
             .into_any_element()
     };
 
+    let file_label = crate::explorer::file_labeler(
+        profiles
+            .iter()
+            .flat_map(|profile| &profile.session.queries)
+            .filter_map(|tab| tab.file.as_ref())
+            .map(|file| file.path.as_path()),
+    );
+
     // The chips of one connection, in the order its strip keeps them.
     let chips_of = |index: usize, profile: &Profile| -> Vec<(usize, AnyElement)> {
         let session = &profile.session;
@@ -5451,14 +5476,7 @@ fn render_tab_strip(
                         this,
                         saved_query_icon(profile.config.engine().syntax()),
                     ))
-                    .child(name_label(crate::explorer::file_label(
-                        &path,
-                        profiles
-                            .iter()
-                            .flat_map(|profile| &profile.session.queries)
-                            .filter_map(|tab| tab.file.as_ref())
-                            .map(|file| file.path.as_path()),
-                    )))
+                    .child(name_label(file_label(&path)))
                     .children(context_label(profile, this))
                     .child(
                         // An unsaved file's dot sits where the close button
@@ -5594,26 +5612,19 @@ fn render_tab_strip(
                 .map(|chip| wire(chip, TabKey::Object(id), index, this))
         }));
 
-        // Left to right as the user dragged them; a chip they have not placed yet
-        // follows the placed ones.
         let default_keys = session.default_chips();
-        let order = session.strip_order();
-        let mut placed: Vec<(TabKey, AnyElement)> = default_keys.into_iter().zip(tabs).collect();
-
-        if pane.is_none() {
-            placed.sort_by_key(|(key, _)| order.iter().position(|placed| placed == key));
-        }
-        placed
+        let Some(pane) = pane else {
+            return flat_chips(&default_keys, tabs, &session.tab_order);
+        };
+        default_keys
             .into_iter()
+            .zip(tabs)
             .filter_map(|(key, chip)| {
-                let position = if let Some(p) = pane {
-                    let tab = session.tab_of(&key)?;
-                    p.tabs
-                        .iter()
-                        .position(|v| v.profile == profile.id && v.tab == tab)?
-                } else {
-                    0
-                };
+                let tab = session.tab_of(&key)?;
+                let position = pane
+                    .tabs
+                    .iter()
+                    .position(|v| v.profile == profile.id && v.tab == tab)?;
                 Some((position, chip))
             })
             .collect()
@@ -6486,6 +6497,16 @@ mod tests {
     use lsp_types::CompletionItem;
 
     use super::*;
+
+    #[test]
+    fn flat_strip_keeps_the_first_placement_then_the_unplaced_chips_in_default_order() {
+        use TabKey::{File, Object, Unsaved};
+        let keys = [Unsaved(1), Unsaved(2), File("daily.sql".into()), Object(1)];
+        let order = [Object(4), Object(1), Unsaved(2), Object(1)];
+        let placed = flat_chips(&keys, vec!["one", "two", "daily", "table"], &order);
+        let chips: Vec<_> = placed.into_iter().map(|(_, chip)| chip).collect();
+        assert_eq!(chips, ["table", "two", "one", "daily"]);
+    }
 
     #[test]
     fn a_read_cancelled_before_its_first_row_never_says_it_completed() {

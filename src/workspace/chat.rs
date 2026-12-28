@@ -362,7 +362,7 @@ impl Workspace {
         let profile = self.profile()?;
         if self.chat.as_ref().is_some_and(|chat| {
             !chat.connections.is_empty() && !chat.connections.contains(&profile.id)
-        }) || !profile.agent_visible
+        }) || !profile.agent_accessible()
             || self.sole_profile(&profile.id).is_none()
             || self.settings.agent_policy.get(PolicyRow::Schema) == PolicyLevel::Deny
             || !profile.session.offers_result_views(cx)

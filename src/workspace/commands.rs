@@ -813,6 +813,8 @@ impl Workspace {
         let percent = opacity_percent(theme::theme(cx).opacity).to_string();
         self.opacity_input
             .update(cx, |input, cx| input.set_value(percent, window, cx));
+        self.shortcut_cursor = None;
+        self.shortcut_error = None;
         self.settings_open = false;
         self.settings_search_needs_focus = false;
         self.rebinding = None;
@@ -831,7 +833,9 @@ impl Workspace {
         self.settings_tab = tab;
         self.rebinding = None;
         self.clear_settings_search(window, cx);
-        crate::scroller::scroll_to("settings-body", "", 0, cx);
+        self.shortcut_cursor = None;
+        self.shortcut_error = None;
+        self.settings_list.reset(0);
         cx.notify();
     }
 
@@ -847,7 +851,9 @@ impl Workspace {
             self.settings_search
                 .update(cx, |input, cx| input.set_value("", window, cx));
             self.settings_matches = None;
-            crate::scroller::scroll_to("settings-body", "", 0, cx);
+            self.shortcut_cursor = None;
+            self.shortcut_error = None;
+            self.settings_list.reset(0);
             cx.notify();
         }
         typed
@@ -858,7 +864,9 @@ impl Workspace {
     pub(crate) fn search_settings(&mut self, cx: &mut Context<Self>) {
         self.refilter_settings(cx);
         self.rebinding = None;
-        crate::scroller::scroll_to("settings-body", "", 0, cx);
+        self.shortcut_cursor = None;
+        self.shortcut_error = None;
+        self.settings_list.reset(0);
         cx.notify();
     }
 
@@ -883,6 +891,8 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.shortcut_cursor = None;
+        self.shortcut_error = None;
         self.rebinding = Some(Rebinding {
             id,
             prefix: String::new(),
@@ -907,49 +917,90 @@ impl Workspace {
         let context = keybindings::available_registry()
             .find(|spec| spec.id == id)
             .and_then(|spec| spec.context);
-        if let Some(owner) =
-            keybindings::conflict(&chord, context, id, &self.settings.custom_keybindings)
-        {
-            self.note(format!("\"{chord}\" is already bound to {owner}."), cx);
+        if !self.save_keybinding(id, Some(&chord), context, cx) {
             return;
         }
-        self.settings
-            .custom_keybindings
-            .insert(id.to_string(), chord.clone());
-        self.refilter_settings(cx);
-        self.remember_profiles(cx);
         let bindings = &self.settings.custom_keybindings;
         let shorter = chord.match_indices(' ').find_map(|(end, _)| {
             let prefix = &chord[..end];
             keybindings::conflict(prefix, context, id, bindings).map(|owner| (prefix, owner))
         });
         let message = if let Some((prefix, owner)) = shorter {
-            format!(
-                "Bound to {chord}. {owner} uses {prefix} and may block this shortcut after restart."
-            )
+            format!("Bound to {chord}. {owner} uses {prefix} and may block this shortcut.")
         } else if keybindings::is_prefix(&chord, bindings) {
-            format!(
-                "Bound to {chord}. After restart, longer shortcuts starting with {chord} may stop working."
-            )
+            format!("Bound to {chord}. This may block longer shortcuts starting with {chord}.")
         } else {
-            format!("Bound to {chord}. Restart dbdelve for it to take effect.")
+            format!("Bound to {chord}.")
         };
         self.note(message, cx);
-        cx.notify();
     }
 
     /// Drop `id`'s override and fall back to its shipped default(s).
     pub(crate) fn reset_keybinding(&mut self, id: &'static str, cx: &mut Context<Self>) {
-        if self.settings.custom_keybindings.remove(id).is_none() {
-            return;
+        if self.settings.custom_keybindings.contains_key(id)
+            && self.save_keybinding(id, None, None, cx)
+        {
+            self.note("Reset to default.".into(), cx);
         }
-        self.refilter_settings(cx);
-        self.remember_profiles(cx);
-        self.note(
-            "Reset to default. Restart dbdelve for it to take effect.".into(),
+    }
+
+    fn save_keybinding(
+        &mut self,
+        id: &str,
+        chord: Option<&str>,
+        context: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        const SAVE_FAILED: &str = "Shortcut not saved. Try again.";
+        // A protected profile store skips writes. Never advertise a shortcut
+        // that will silently revert on the next launch.
+        if self.store_unreadable {
+            self.shortcut_error = Some("Cannot save shortcuts in this session.".into());
+            self.note(
+                "Could not save the shortcut because profiles.toml could not be read.".into(),
+                cx,
+            );
+            return false;
+        }
+        // Another process may have edited or reset an unrelated shortcut
+        // since launch. Check conflicts and edit one action under the same
+        // lock as the write, then activate exactly the map that was saved.
+        let mut conflict = None;
+        let result = self.remember_profiles_after(
+            |_, bindings| {
+                if let Some(chord) = chord {
+                    if let Some(owner) = keybindings::conflict(chord, context, id, bindings) {
+                        conflict = Some(owner);
+                        return Err(format!("\"{chord}\" is already bound to {owner}."));
+                    }
+                    bindings.insert(id.to_owned(), chord.to_owned());
+                } else {
+                    bindings.remove(id);
+                }
+                Ok(bindings.clone())
+            },
             cx,
         );
+        self.settings.custom_keybindings = match result {
+            Ok(bindings) => bindings,
+            Err(message) => {
+                // The workspace notice can sit behind Settings.
+                self.shortcut_error = Some(match conflict {
+                    Some(owner) => format!("Already used by {owner}."),
+                    None => SAVE_FAILED.into(),
+                });
+                self.note(message, cx);
+                return false;
+            }
+        };
+        self.shortcut_cursor = None;
+        self.shortcut_error = None;
+        keybindings::rebind(&self.settings.custom_keybindings, cx);
+        // AppKit reads key equivalents when the menu is installed.
+        cx.set_menus(crate::app_menus(self.menu_imports_rows));
+        self.refilter_settings(cx);
         cx.notify();
+        true
     }
 
     /// Every row runs through the method its button or keystroke already calls.

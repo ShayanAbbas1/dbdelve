@@ -232,10 +232,10 @@ fn downloadable_drivers_cover_their_apply_models() {
         Engine::Snowflake,
     ] {
         let target = Target::built_in(engine);
-        assert!(!target.row_edits(), "{engine:?}");
+        assert_eq!(target.row_edits(), engine == Engine::Turso, "{engine:?}");
         assert_eq!(
             target.verifies_applies(),
-            engine == Engine::MongoDb,
+            matches!(engine, Engine::MongoDb | Engine::Turso),
             "{engine:?}"
         );
         assert_eq!(
@@ -245,7 +245,7 @@ fn downloadable_drivers_cover_their_apply_models() {
         );
         assert_eq!(
             target.edits_relations(),
-            !matches!(engine, Engine::Snowflake | Engine::Turso | Engine::Oracle),
+            !matches!(engine, Engine::Snowflake | Engine::Oracle),
             "{engine:?}"
         );
     }
@@ -2124,7 +2124,7 @@ pub(super) fn verified_draft_round_trip(subject: &Subject) {
             .map(|(index, column)| FetchedCell {
                 column: column.name.clone(),
                 text: row.get(index).map(str::to_string),
-                cell_type: None,
+                cell_type: result.cell_types.first().map(|tags| tags[index].to_owned()),
                 column_type: column.data_type.clone(),
             })
             .collect()

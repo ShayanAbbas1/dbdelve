@@ -973,8 +973,7 @@ Decided, and not to be re-litigated:
   empty or all-`NULL` one still reads `datetime` (known limitation). Driver
   panics (unimplemented tokens, an empty trust store) are caught and reported
   rather than poisoning the mutex.
-- **Turso is a local file only, through `turso_sdk_kit::rsapi`, not the `turso`
-  crate.** `turso` forces async IO and keeps `interrupt` and the statement
+- **Turso files use `turso_sdk_kit::rsapi` locally and in the SSH worker.** `turso` forces async IO and keeps `interrupt` and the statement
   timeout private, and its default `mimalloc` installs a global allocator.
   With `async_io: false` the rsapi blocks like rusqlite, so no runtime is
   involved; Cancel is `interrupt`, the timeout is `set_query_timeout`, both
@@ -991,10 +990,19 @@ Decided, and not to be re-litigated:
   switched on only when a `-tshm` sidecar already exists, since the library
   refuses a mixed open against a live process. Where the IO backend has no
   shared WAL (Windows), the open falls back to a plain one, which the library
-  still refuses while another process holds the file. **A Turso result is never
-  editable**: the driver names no column's table, and reading it off the
-  statement would be a guessed predicate (`AGENTS.md` hard rule 2); inserting from an
-  object tab works. No Explain, and no Read-only backstop
+  still refuses while another process holds the file.
+  **Turso editing requires a wildcard read of one schema-qualified table.**
+  The SDK exposes no column origins. `wildcard_table` checks both
+  parsers for one plain read. The driver checks the full column order and
+  primary key against the qualified table's stored definition with Turso's
+  own schema parser. This also keeps a shadowing temp table out of the
+  decision. Only known integer and text key declarations are eligible.
+  An untyped or strict ANY key can hold both the number 1 and the text
+  '1', which the grid would spell alike. A NULL, BLOB or infinity in a
+  key also makes the result read-only, including when the grid takes
+  its rows through a feed. The re-reads,
+  writes and commit share one lock through `run_verified`.
+  No Explain, and no Read-only backstop
   (`Engine::holds_read_only`). `Connection::connect` is a closure because
   holding `Arc<TursoDatabase>` directly overflows the compiler's `Send`
   evaluation of `db::Connection`. Its live test reads `dbdelve_TURSO_PATH`.

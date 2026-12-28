@@ -53,12 +53,13 @@ mod postgres;
 mod properties;
 pub(crate) mod proxy;
 mod redis;
-#[cfg(remote_drivers)]
 pub(crate) mod remote;
 mod rewrites;
 pub mod roles;
 mod snowflake;
 mod spec;
+#[cfg(test)]
+mod ssh_file_tests;
 pub(crate) use spec::POSTGRES_BUILTIN_SINCE;
 mod sqlite;
 mod ssh;
@@ -111,7 +112,7 @@ pub use spec::{Abilities, Hints, Hooks};
 pub use spec::{
     BinaryLiteral, EngineSpec, ExplainPrefix, ForeignTable, FormatDialect, IdentifierQuote,
     MaterializedViewDrop, Paging, Params, ParserDialect, RegexMatch, SelectTop, SkipDuplicates,
-    SqlSpec, StatementSplit, SubstringMatch, Truncate, TypedExplain,
+    SqlSpec, StatementSplit, StringPrefix, SubstringMatch, Truncate, TypedExplain,
 };
 pub use spec::{
     ForeignKeyReplay, IdentityInsert, ReadOnlySession, SchemaExport, SessionTimeZone,
@@ -555,6 +556,13 @@ pub(crate) fn no_driver_refusal(engine: Engine) -> String {
 }
 
 impl Engine {
+    pub fn remote_scheme(scheme: &str) -> Option<Self> {
+        match scheme.to_ascii_lowercase().as_str() {
+            "sqlite+ssh" => Some(Self::Sqlite),
+            "turso+ssh" => Some(Self::Turso),
+            _ => None,
+        }
+    }
     // The package ID survives a change in how the current build ships
     // this engine. The updater needs it before replacing a linked driver.
     fn native_package(self) -> Option<(&'static str, bool)> {
@@ -848,18 +856,16 @@ impl Engine {
             // The warehouse commits submissions independently.
             Self::Databricks => false,
             Self::Sqlite
+            | Self::Turso
             | Self::DuckDb
             | Self::Postgres
             | Self::MySql
             | Self::MariaDb
             | Self::SqlServer
             | Self::MongoDb => true,
-            Self::Turso
-            | Self::Snowflake
-            | Self::ClickHouse
-            | Self::Oracle
-            | Self::Redis
-            | Self::Generic => false,
+            Self::Snowflake | Self::ClickHouse | Self::Oracle | Self::Redis | Self::Generic => {
+                false
+            }
         }
     }
 
@@ -1396,7 +1402,6 @@ impl Engine {
 
     /// Whether a backslash in a single-quoted literal escapes the character
     /// after it.
-    #[cfg(test)]
     pub fn backslash_escapes(self) -> bool {
         self.spec().sql.backslash_escapes
     }
@@ -1479,6 +1484,12 @@ impl Engine {
     /// the wrappers its spec peels.
     pub fn is_numeric_type(self, data_type: &str) -> bool {
         self.spec().is_numeric_type(data_type)
+    }
+
+    /// True and false as a column of `data_type` shows them and takes them
+    /// back, or `None` where that is no boolean type.
+    pub fn boolean_values(self, data_type: &str) -> Option<[&'static str; 2]> {
+        self.spec().boolean_values(data_type)
     }
 
     /// Whether a cell whose type is known as each of `types` -- none, where
@@ -1845,6 +1856,12 @@ pub enum ConnectionConfig {
     MariaDb(ServerConfig),
     SqlServer(ServerConfig),
     Oracle(ServerConfig),
+    SshFile {
+        engine: Engine,
+        host: String,
+        path: String,
+        statement_timeout: u32,
+    },
     Sqlite {
         path: String,
         statement_timeout: u32,
@@ -1913,19 +1930,31 @@ impl ConnectionConfig {
     pub fn agent_reads_are_held(&self) -> bool {
         matches!(
             self,
-            Self::Sqlite { .. } | Self::Turso { .. } | Self::DuckDb { .. }
+            Self::SshFile { .. } | Self::Sqlite { .. } | Self::Turso { .. } | Self::DuckDb { .. }
         ) || self.engine().holds_read_only()
     }
 
-    /// Why an agent's approved write may not run on this profile, when it may
-    /// not: DuckDB, file or in-memory. A write from a second connection to the
+    /// SSH file grants last only for the connected desktop session.
+    pub fn session_only_visibility(&self) -> bool {
+        matches!(self, Self::SshFile { .. })
+    }
+
+    /// Agent writes use a fresh connection. An SSH alias can be repointed
+    /// between review and execution without changing the saved profile.
+    /// For DuckDB, a write from a second connection to the
     /// file succeeds and is then lost -- the probe found a second writable
     /// instance in one process silently dropping the agent's write -- and a
     /// second process is refused by the file lock. The user's own instance is
     /// never shared with the agent (Phase 5 D-23), so there is no connection a
     /// write could ride on instead. Asked before anything is shown or opened.
     pub fn agent_write_refusal(&self) -> Option<&'static str> {
-        matches!(self, Self::DuckDb { .. }).then_some(DUCKDB_WRITE_REFUSED)
+        match self {
+            Self::DuckDb { .. } => Some(DUCKDB_WRITE_REFUSED),
+            Self::SshFile { .. } => Some(
+                "Agent writes cannot verify that the SSH destination is unchanged. Check the connection and run the statement in the SQL editor.",
+            ),
+            _ => None,
+        }
     }
 
     /// Whether an agent's read of this connection can make the user's commit
@@ -1935,7 +1964,13 @@ impl ConnectionConfig {
     /// cannot be read counts as rollback, SQLite's default. Reads the file's
     /// header, so it is asked once when a dialog opens.
     pub fn agent_read_can_block_commits(&self) -> bool {
-        matches!(self, Self::Sqlite { path, .. } if sqlite::journal_is_wal(path) != Some(true))
+        matches!(
+            self,
+            Self::SshFile {
+                engine: Engine::Sqlite,
+                ..
+            }
+        ) || matches!(self, Self::Sqlite { path, .. } if sqlite::journal_is_wal(path) != Some(true))
     }
 
     /// For a SQLite file, whether an agent's read can make the owner's commit
@@ -1944,7 +1979,15 @@ impl ConnectionConfig {
     /// change after it is read, which is why a file reading WAL is still
     /// told apart from a connection where the wait cannot happen at all.
     pub fn commit_wait_on_file(&self) -> Option<bool> {
-        matches!(self, Self::Sqlite { .. }).then(|| self.agent_read_can_block_commits())
+        matches!(
+            self,
+            Self::Sqlite { .. }
+                | Self::SshFile {
+                    engine: Engine::Sqlite,
+                    ..
+                }
+        )
+        .then(|| self.agent_read_can_block_commits())
     }
 
     pub fn engine(&self) -> Engine {
@@ -1954,6 +1997,7 @@ impl ConnectionConfig {
             Self::MariaDb(_) => Engine::MariaDb,
             Self::SqlServer(_) => Engine::SqlServer,
             Self::Oracle(_) => Engine::Oracle,
+            Self::SshFile { engine, .. } => *engine,
             Self::Sqlite { .. } => Engine::Sqlite,
             Self::Turso { .. } => Engine::Turso,
             Self::DuckDb { .. } => Engine::DuckDb,
@@ -1968,6 +2012,10 @@ impl ConnectionConfig {
 
     pub fn target(&self) -> Target {
         match self {
+            Self::SshFile { engine, .. } => Target {
+                engine: *engine,
+                driver: Driver::SshFile,
+            },
             Self::External(external) => Target {
                 engine: external.speaks,
                 driver: Driver::Plugin(external.plugin),
@@ -1996,7 +2044,8 @@ impl ConnectionConfig {
             | Self::ClickHouse(server)
             | Self::Redis(server) => Some(server),
             Self::MongoDb(mongo) => Some(&mongo.server),
-            Self::Sqlite { .. }
+            Self::SshFile { .. }
+            | Self::Sqlite { .. }
             | Self::Turso { .. }
             | Self::DuckDb { .. }
             | Self::Databricks(_)
@@ -2017,7 +2066,8 @@ impl ConnectionConfig {
             | Self::ClickHouse(server)
             | Self::Redis(server) => Some(server),
             Self::MongoDb(mongo) => Some(&mut mongo.server),
-            Self::Sqlite { .. }
+            Self::SshFile { .. }
+            | Self::Sqlite { .. }
             | Self::Turso { .. }
             | Self::DuckDb { .. }
             | Self::Databricks(_)
@@ -2172,7 +2222,8 @@ impl ConnectionConfig {
                 *database = name;
                 *schema = None;
             }
-            Self::Sqlite { .. } | Self::Turso { .. } | Self::External(_) => {}
+            Self::SshFile { .. } | Self::Sqlite { .. } | Self::Turso { .. } | Self::External(_) => {
+            }
         }
     }
 
@@ -2233,6 +2284,21 @@ impl ConnectionConfig {
         }
     }
 
+    pub fn ssh_file(
+        engine: Engine,
+        host: String,
+        path: String,
+        statement_timeout: u32,
+    ) -> Result<Self, String> {
+        remote::validate_file(engine, &host, &path)?;
+        Ok(Self::SshFile {
+            engine,
+            host,
+            path,
+            statement_timeout,
+        })
+    }
+
     /// The scheme picks the engine, and the engine parses the rest. dbdelve never
     /// guesses from the shape of a URL: a host-looking string is a host to
     /// three different drivers.
@@ -2247,6 +2313,19 @@ impl ConnectionConfig {
                     .to_string()
             })?;
 
+        if let Some(engine) = Engine::remote_scheme(scheme) {
+            let (host, path) = url
+                .split_once("://")
+                .and_then(|(_, rest)| rest.split_once('/'))
+                .filter(|_| !url.contains(['?', '#']))
+                .ok_or("Expected an SSH destination and an absolute file path.")?;
+            return Self::ssh_file(
+                engine,
+                percent_decoded(host)?,
+                format!("/{}", percent_decoded(path)?),
+                0,
+            );
+        }
         match Engine::parse(scheme).map_err(|_| {
             format!("Connection URL scheme {scheme}:// is not a database dbdelve speaks.")
         })? {
@@ -2293,7 +2372,10 @@ impl ConnectionConfig {
             | Self::ClickHouse(server)
             | Self::Redis(server) => server.statement_timeout,
             Self::MongoDb(mongo) => mongo.server.statement_timeout,
-            Self::Sqlite {
+            Self::SshFile {
+                statement_timeout, ..
+            }
+            | Self::Sqlite {
                 statement_timeout, ..
             }
             | Self::Turso {
@@ -2322,7 +2404,10 @@ impl ConnectionConfig {
             | Self::Oracle(server)
             | Self::Redis(server) => server.statement_timeout = seconds,
             Self::MongoDb(mongo) => mongo.server.statement_timeout = seconds,
-            Self::Sqlite {
+            Self::SshFile {
+                statement_timeout, ..
+            }
+            | Self::Sqlite {
                 statement_timeout, ..
             }
             | Self::Turso {
@@ -2392,6 +2477,11 @@ impl ConnectionConfig {
             }
             Self::MongoDb(mongo) => {
                 found.server(&mongo.server);
+                found.name(&self.endpoint());
+            }
+            Self::SshFile { host, path, .. } => {
+                found.name(host);
+                found.path(path);
                 found.name(&self.endpoint());
             }
             Self::Sqlite { path, .. } | Self::Turso { path, .. } => found.path(path),
@@ -2564,6 +2654,7 @@ impl ConnectionConfig {
                 mongo::target_options(&mongo.options),
                 mongo.aws_profile.clone(),
             ],
+            Self::SshFile { host, path, .. } => vec![host.clone(), path.clone()],
             Self::Sqlite { path, .. } | Self::Turso { path, .. } => vec![path.clone()],
             Self::DuckDb { path, database, .. } => vec![path.clone(), database.clone()],
             Self::Databricks(config) => vec![
@@ -2620,6 +2711,7 @@ impl ConnectionConfig {
             | Self::ClickHouse(server)
             | Self::Redis(server) => server.endpoint(),
             Self::MongoDb(mongo) => mongo.endpoint(),
+            Self::SshFile { host, path, .. } => format!("{host}:{path}"),
             Self::Sqlite { path, .. } | Self::Turso { path, .. } => path.clone(),
             Self::DuckDb { path, .. } if path == DUCKDB_IN_MEMORY => "in memory".to_string(),
             Self::DuckDb { path, .. } => path.clone(),
@@ -2639,7 +2731,7 @@ impl ConnectionConfig {
     pub fn listed_endpoint(&self) -> String {
         let target = self.target();
         match (target.driver, self) {
-            (Driver::BuiltIn, _) => self.endpoint(),
+            (Driver::BuiltIn | Driver::SshFile, _) => self.endpoint(),
             (Driver::Plugin(_), Self::External(external)) if !external.connection.contains('=') => {
                 format!("{} · {}", self.endpoint(), target.label())
             }
@@ -2762,6 +2854,7 @@ pub enum Connection {
     MySql(mysql::Connection),
     SqlServer(mssql::Connection),
     Oracle(oracle::Connection),
+    SshFile(Engine, remote::FileSession),
     Sqlite(sqlite::Connection),
     Turso(turso::Connection),
     #[cfg(feature = "desktop")]
@@ -2798,6 +2891,13 @@ impl Connection {
                 mssql::Connection::open(&server).map(Self::SqlServer)
             }
             ConnectionConfig::Oracle(server) => oracle::Connection::open(&server).map(Self::Oracle),
+            ConnectionConfig::SshFile {
+                engine,
+                host,
+                path,
+                statement_timeout,
+            } => remote::FileSession::ssh(engine, &host, &path, statement_timeout, false)
+                .map(|session| Self::SshFile(engine, session)),
             ConnectionConfig::Sqlite {
                 path,
                 statement_timeout,
@@ -2877,7 +2977,27 @@ impl Connection {
     /// the agent's own client and opens no other session. ClickHouse carries
     /// the hold on each request.
     pub fn open_for_agent(config: ConnectionConfig) -> Result<Self, DbError> {
+        Self::open_for_agent_on(config, None)
+    }
+
+    pub(crate) fn open_for_agent_on(
+        config: ConnectionConfig,
+        desktop: Option<&Self>,
+    ) -> Result<Self, DbError> {
         let connection = match config {
+            ConnectionConfig::SshFile {
+                engine,
+                path,
+                statement_timeout,
+                ..
+            } => match desktop {
+                Some(Self::SshFile(active, session)) if *active == engine => session
+                    .file_reader(engine, &path, statement_timeout)
+                    .map(|reader| Self::SshFile(engine, reader)),
+                _ => Err(plain_error(
+                    "Connect the SSH file and grant agent access again.".into(),
+                )),
+            },
             ConnectionConfig::Sqlite {
                 path,
                 statement_timeout,
@@ -2984,6 +3104,7 @@ impl Connection {
             Self::MySql(connection) => connection.query(sql, fetch),
             Self::SqlServer(connection) => connection.query(sql, fetch),
             Self::Oracle(connection) => connection.query_with(sql, cancel, fetch),
+            Self::SshFile(_, connection) => connection.query(sql, fetch),
             Self::Sqlite(connection) => connection.query(sql, fetch),
             Self::Turso(connection) => connection.query(sql, fetch),
             #[cfg(feature = "desktop")]
@@ -3216,6 +3337,8 @@ impl Connection {
                 }
             };
             match self {
+                Self::Turso(connection) => connection.apply_verified(steps, &proceed),
+                Self::SshFile(_, connection) => connection.apply_verified(steps, &proceed),
                 Self::Sqlite(connection) => connection.apply_verified(steps, &proceed),
                 #[cfg(feature = "desktop")]
                 Self::DuckDb(connection) => connection.apply_verified(steps, &proceed, bound),
@@ -3227,8 +3350,7 @@ impl Connection {
                 // Each statement registers its own run in `cancel`, as `query`
                 // does, so this arm never asks `proceed`.
                 Self::MongoDb(connection) => connection.apply_verified(steps, cancel),
-                Self::Turso(_)
-                | Self::Databricks(_)
+                Self::Databricks(_)
                 | Self::Snowflake(_)
                 | Self::ClickHouse(_)
                 | Self::Oracle(_)
@@ -3268,6 +3390,9 @@ impl Connection {
             Self::MySql(connection) => connection.alongside().map(Self::MySql),
             Self::SqlServer(connection) => Ok(Self::SqlServer(connection.alongside())),
             Self::Oracle(connection) => connection.alongside().map(Self::Oracle),
+            Self::SshFile(engine, connection) => {
+                connection.alongside().map(|c| Self::SshFile(*engine, c))
+            }
             Self::Sqlite(connection) => connection.alongside().map(Self::Sqlite),
             Self::Turso(connection) => connection.alongside().map(Self::Turso),
             #[cfg(feature = "desktop")]
@@ -3317,6 +3442,9 @@ impl Connection {
             Self::MySql(connection) => connection.alongside().map(Self::MySql),
             Self::SqlServer(connection) => Ok(Self::SqlServer(connection.alongside())),
             Self::Oracle(connection) => connection.alongside().map(Self::Oracle),
+            Self::SshFile(engine, connection) => {
+                connection.alongside().map(|c| Self::SshFile(*engine, c))
+            }
             Self::Sqlite(connection) => connection.alongside().map(Self::Sqlite),
             Self::Turso(connection) => connection.alongside().map(Self::Turso),
             #[cfg(feature = "desktop")]
@@ -3399,9 +3527,13 @@ impl Connection {
             Self::Postgres(connection) => connection.on_database(database).map(Self::Postgres),
             Self::SqlServer(connection) => connection.on_database(database).map(Self::SqlServer),
             Self::ClickHouse(connection) => connection.on_database(database).map(Self::ClickHouse),
-            Self::Sqlite(_) | Self::Turso(_) | Self::Oracle(_) | Self::External(_) => Err(
-                plain_error("This connection has no other database to open a session on.".into()),
-            ),
+            Self::SshFile(..)
+            | Self::Sqlite(_)
+            | Self::Turso(_)
+            | Self::Oracle(_)
+            | Self::External(_) => Err(plain_error(
+                "This connection has no other database to open a session on.".into(),
+            )),
         }
     }
 
@@ -3414,6 +3546,9 @@ impl Connection {
     /// rather than drop it, so a script is never silently skipped.
     pub fn with_startup(self, statements: Vec<String>) -> Result<Self, DbError> {
         match self {
+            Self::SshFile(engine, connection) => connection
+                .with_startup(statements)
+                .map(|c| Self::SshFile(engine, c)),
             Self::Sqlite(connection) => connection.with_startup(statements).map(Self::Sqlite),
             Self::Postgres(connection) => connection.with_startup(statements).map(Self::Postgres),
             Self::MySql(connection) => connection.with_startup(statements).map(Self::MySql),
@@ -3526,6 +3661,7 @@ impl Connection {
             Self::Postgres(_)
             | Self::MySql(_)
             | Self::Oracle(_)
+            | Self::SshFile(..)
             | Self::Sqlite(_)
             | Self::Turso(_)
             | Self::MongoDb(_) => self.query(
@@ -3557,6 +3693,7 @@ impl Connection {
             Self::MySql(connection) => connection.catalog(shown),
             Self::SqlServer(connection) => connection.catalog(),
             Self::Oracle(connection) => connection.catalog(&CancelToken::default()),
+            Self::SshFile(_, connection) => connection.catalog(),
             Self::Sqlite(connection) => connection.catalog(),
             Self::Turso(connection) => connection.catalog(),
             #[cfg(feature = "desktop")]
@@ -3585,6 +3722,7 @@ impl Connection {
             Self::Postgres(connection) => connection.catalog(),
             Self::MySql(connection) => connection.catalog_cancellable(shown, cancel),
             Self::SqlServer(connection) => connection.catalog_cancellable(cancel),
+            Self::SshFile(_, connection) => connection.catalog(),
             Self::Sqlite(connection) => connection.catalog(),
             Self::Turso(connection) => connection.catalog(),
             #[cfg(feature = "desktop")]
@@ -3616,6 +3754,7 @@ impl Connection {
             Self::DuckDb(_) => Ok(Catalog::default()),
             Self::Postgres(_)
             | Self::SqlServer(_)
+            | Self::SshFile(..)
             | Self::Sqlite(_)
             | Self::Turso(_)
             | Self::Databricks(_)
@@ -3657,6 +3796,7 @@ impl Connection {
                 connection.routines_cancellable(cancel),
                 || connection.sequences_cancellable(cancel),
             ),
+            Self::SshFile(_, connection) => connection.routines(),
             Self::Sqlite(connection) => connection.routines(),
             Self::Turso(connection) => connection.routines(),
             #[cfg(feature = "desktop")]
@@ -3700,6 +3840,7 @@ impl Connection {
             #[cfg(feature = "desktop")]
             Self::DuckDb(_) => Ok(Sizes::new()),
             Self::SqlServer(_)
+            | Self::SshFile(..)
             | Self::Sqlite(_)
             | Self::Turso(_)
             | Self::Databricks(_)
@@ -3729,6 +3870,7 @@ impl Connection {
             Self::SqlServer(connection) => {
                 connection.structure_cancellable(schema, relation, cancel)
             }
+            Self::SshFile(_, connection) => connection.structure(schema, relation),
             Self::Sqlite(connection) => connection.structure(schema, relation),
             Self::Turso(connection) => connection.structure(schema, relation),
             #[cfg(feature = "desktop")]
@@ -3772,6 +3914,7 @@ impl Connection {
                 })
             }
             Self::Oracle(connection) => connection.routines(&CancelToken::default()),
+            Self::SshFile(_, connection) => connection.routines(),
             Self::Sqlite(connection) => connection.routines(),
             Self::Turso(connection) => connection.routines(),
             #[cfg(feature = "desktop")]
@@ -3814,6 +3957,7 @@ impl Connection {
             Self::DuckDb(_) => Ok(Sizes::new()),
             Self::SqlServer(_)
             | Self::Oracle(_)
+            | Self::SshFile(..)
             | Self::Sqlite(_)
             | Self::Turso(_)
             | Self::Databricks(_)
@@ -3836,6 +3980,7 @@ impl Connection {
             Self::DuckDb(_) => Ok(Catalog::default()),
             Self::Postgres(_)
             | Self::SqlServer(_)
+            | Self::SshFile(..)
             | Self::Sqlite(_)
             | Self::Turso(_)
             | Self::Databricks(_)
@@ -3860,6 +4005,7 @@ impl Connection {
             Self::DuckDb(_) => Ok(Sizes::new()),
             Self::Postgres(_)
             | Self::SqlServer(_)
+            | Self::SshFile(..)
             | Self::Sqlite(_)
             | Self::Turso(_)
             | Self::Databricks(_)
@@ -3893,6 +4039,7 @@ impl Connection {
             Self::Postgres(connection) => connection.references(schema, relation),
             Self::MySql(connection) => connection.references(schema, relation),
             Self::SqlServer(connection) => connection.references(schema, relation),
+            Self::SshFile(_, connection) => connection.references(schema, relation),
             Self::Sqlite(connection) => connection.references(schema, relation),
             Self::Turso(connection) => connection.references(schema, relation),
             #[cfg(feature = "desktop")]
@@ -3922,9 +4069,11 @@ impl Connection {
             Self::ClickHouse(connection) => connection.databases(),
             #[cfg(feature = "desktop")]
             Self::DuckDb(connection) => connection.databases(),
-            Self::Databricks(_) | Self::Sqlite(_) | Self::Turso(_) | Self::External(_) => {
-                Ok(Databases::default())
-            }
+            Self::Databricks(_)
+            | Self::SshFile(..)
+            | Self::Sqlite(_)
+            | Self::Turso(_)
+            | Self::External(_) => Ok(Databases::default()),
         }?;
         databases.system_last(engine);
         Ok(shown.narrow_databases(databases))
@@ -3950,6 +4099,7 @@ impl Connection {
             Self::DuckDb(_) => self.databases(engine, &Shown::everything()),
             Self::Postgres(_)
             | Self::SqlServer(_)
+            | Self::SshFile(..)
             | Self::Sqlite(_)
             | Self::Turso(_)
             | Self::Databricks(_)
@@ -4072,6 +4222,7 @@ impl Connection {
             Self::Oracle(connection) => {
                 connection.structure(schema, relation, &CancelToken::default())
             }
+            Self::SshFile(_, connection) => connection.structure(schema, relation),
             Self::Sqlite(connection) => connection.structure(schema, relation),
             Self::Turso(connection) => connection.structure(schema, relation),
             #[cfg(feature = "desktop")]
@@ -4126,6 +4277,7 @@ impl Connection {
             Self::Postgres(connection) => connection.schema_graph(schemas),
             Self::MySql(connection) => connection.schema_graph(schemas),
             Self::SqlServer(connection) => connection.schema_graph(schemas),
+            Self::SshFile(_, connection) => connection.schema_graph(schemas),
             Self::Sqlite(connection) => connection.schema_graph(schemas),
             Self::Turso(connection) => connection.schema_graph(schemas),
             #[cfg(feature = "desktop")]
@@ -4224,6 +4376,7 @@ impl Connection {
             Self::Oracle(connection) => {
                 connection.ddl(schema, relation, kind, &CancelToken::default())
             }
+            Self::SshFile(_, connection) => connection.ddl(schema, relation),
             Self::Sqlite(connection) => connection.ddl(schema, relation),
             Self::Turso(connection) => connection.ddl(schema, relation),
             #[cfg(feature = "desktop")]
@@ -4256,6 +4409,7 @@ impl Connection {
             Self::SqlServer(connection) => {
                 connection.references_cancellable(schema, relation, cancel)
             }
+            Self::SshFile(_, connection) => connection.references(schema, relation),
             Self::Sqlite(connection) => connection.references(schema, relation),
             Self::Turso(connection) => connection.references(schema, relation),
             #[cfg(feature = "desktop")]
@@ -4290,9 +4444,11 @@ impl Connection {
             Self::ClickHouse(connection) => connection.databases_cancellable(cancel),
             #[cfg(feature = "desktop")]
             Self::DuckDb(connection) => connection.databases(),
-            Self::Databricks(_) | Self::Sqlite(_) | Self::Turso(_) | Self::External(_) => {
-                Ok(Databases::default())
-            }
+            Self::Databricks(_)
+            | Self::SshFile(..)
+            | Self::Sqlite(_)
+            | Self::Turso(_)
+            | Self::External(_) => Ok(Databases::default()),
         }?;
         databases.system_last(engine);
         Ok(shown.narrow_databases(databases))
@@ -4315,6 +4471,7 @@ impl Connection {
             Self::SqlServer(connection) => {
                 connection.ddl_cancellable(schema, relation, kind, cancel)
             }
+            Self::SshFile(_, connection) => connection.ddl(schema, relation),
             Self::Sqlite(connection) => connection.ddl(schema, relation),
             Self::Turso(connection) => connection.ddl(schema, relation),
             #[cfg(feature = "desktop")]
@@ -4346,7 +4503,8 @@ impl Connection {
             #[cfg(feature = "desktop")]
             Self::DuckDb(connection) => connection.sequence_ddl(schema, name),
             Self::Snowflake(connection) => connection.sequence_ddl(schema, name),
-            Self::Sqlite(_)
+            Self::SshFile(..)
+            | Self::Sqlite(_)
             | Self::Turso(_)
             | Self::Databricks(_)
             | Self::ClickHouse(_)
@@ -4459,6 +4617,7 @@ impl Connection {
             Self::MySql(connection) => connection.cancel(),
             Self::SqlServer(connection) => connection.cancel(),
             Self::Oracle(connection) => connection.cancel(cancel),
+            Self::SshFile(_, connection) => connection.cancel(),
             Self::Sqlite(connection) => connection.cancel(),
             Self::Turso(connection) => connection.cancel(),
             #[cfg(feature = "desktop")]
@@ -4472,10 +4631,17 @@ impl Connection {
         }
     }
 
+    /// A session-scoped agent grant needs the original live SSH transport.
+    pub(crate) fn supports_session_grant(&self) -> bool {
+        matches!(self, Self::SshFile(..)) && !self.is_lost()
+    }
+
     /// A late Cancel can retire an Oracle session even on success. Checking
     /// the flag costs no round trip and cannot wait on the next statement.
     pub fn lost_after_query(&self, failed: bool, alongside: bool) -> bool {
-        if failed && !alongside {
+        // SSH files and worker-backed Turso share a process across tabs. Loss
+        // ends the main session, including any transaction it held.
+        if failed && (!alongside || matches!(self, Self::SshFile(..) | Self::Turso(_))) {
             self.is_lost()
         } else {
             matches!(self, Self::Oracle(connection) if connection.retired())
@@ -4494,6 +4660,7 @@ impl Connection {
             Self::Postgres(connection) => connection.is_lost(),
             Self::MySql(connection) => connection.is_lost(),
             Self::Oracle(connection) => connection.is_lost(),
+            Self::SshFile(_, c) => c.is_lost(),
             Self::External(connection) => connection.is_lost(),
             #[cfg(not(feature = "native-databricks"))]
             Self::Databricks(driver) => driver.is_lost(),
@@ -4501,7 +4668,6 @@ impl Connection {
             Self::MongoDb(driver) => driver.is_lost(),
             #[cfg(not(feature = "native-redis"))]
             Self::Redis(driver) => driver.is_lost(),
-            #[cfg(not(feature = "native-turso"))]
             Self::Turso(driver) => driver.is_lost(),
             #[cfg(not(feature = "native-snowflake"))]
             Self::Snowflake(driver) => driver.is_lost(),
@@ -4528,7 +4694,8 @@ impl Connection {
             Self::Redis(connection) => connection.ping(),
             #[cfg(feature = "desktop")]
             Self::DuckDb(_) => Ok(()),
-            Self::Sqlite(_)
+            Self::SshFile(..)
+            | Self::Sqlite(_)
             | Self::Turso(_)
             | Self::Databricks(_)
             | Self::Snowflake(_)
@@ -4558,6 +4725,7 @@ impl Connection {
             Self::MySql(connection) => connection.engine(),
             Self::SqlServer(_) => Engine::SqlServer,
             Self::Oracle(_) => Engine::Oracle,
+            Self::SshFile(engine, _) => *engine,
             Self::Sqlite(_) => Engine::Sqlite,
             Self::Turso(_) => Engine::Turso,
             #[cfg(feature = "desktop")]
@@ -4735,7 +4903,13 @@ fn decode_cell_types<'de, D: serde::Deserializer<'de>>(
 /// The tag [`QueryResult::cell_types`] holds for `name`, for a snapshot read
 /// back from disk; `None` for a name no engine gives.
 pub fn cell_type(name: &str) -> Option<&'static str> {
-    mongo::cell_type(name).or_else(|| crate::redis_cmd::edit::cell_type(name))
+    match name {
+        "integer" => Some("integer"),
+        "real" => Some("real"),
+        "text" => Some("text"),
+        "blob" => Some("blob"),
+        _ => mongo::cell_type(name).or_else(|| crate::redis_cmd::edit::cell_type(name)),
+    }
 }
 
 /// A cell value, already formatted by the server. `None` is SQL NULL, which is
@@ -4982,7 +5156,7 @@ impl RowBuilder {
 /// Serialized because a restored tab has to know which kind it is before the
 /// catalog that would say so has loaded -- and a table is what a profile
 /// written before the kind was stored gets read back as.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RelationKind {
     #[default]
@@ -5016,7 +5190,7 @@ pub struct Relation {
     pub rows: Option<u64>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum RoutineKind {
     Function,
     Procedure,
@@ -5193,26 +5367,52 @@ impl Catalog {
             (&self.database, &other.database),
             (Some(mine), Some(theirs)) if mine != theirs
         );
-        for mut schema in other.schemas {
+        self.merge_schemas(other.schemas, elsewhere, |existing, schema| {
+            existing.routines = schema.routines;
+            if !elsewhere {
+                existing.sequences = schema.sequences;
+            }
+        });
+    }
+
+    fn merge_schemas(
+        &mut self,
+        incoming: Vec<Schema>,
+        elsewhere: bool,
+        update: impl Fn(&mut Schema, Schema),
+    ) {
+        // A handful of lookups costs less than indexing every schema.
+        // Index by position so appending a new schema cannot invalidate it.
+        let mut positions = (incoming.len() >= 64).then(|| {
+            let mut positions = std::collections::HashMap::with_capacity(self.schemas.len());
+            for (i, schema) in self.schemas.iter().enumerate() {
+                positions.entry(schema.name.clone()).or_insert(i);
+            }
+            positions
+        });
+        for mut schema in incoming {
+            let at = match &positions {
+                Some(index) => index.get(&schema.name).copied(),
+                None => self
+                    .schemas
+                    .iter()
+                    .position(|held| held.name == schema.name),
+            };
+            if let Some(i) = at {
+                update(&mut self.schemas[i], schema);
+                continue;
+            }
             if elsewhere {
+                // A schema holding only another database's sequences is absent here.
+                if schema.routines.is_empty() {
+                    continue;
+                }
                 schema.sequences.clear();
             }
-            match self
-                .schemas
-                .iter_mut()
-                .find(|existing| existing.name == schema.name)
-            {
-                Some(existing) => {
-                    existing.routines = schema.routines;
-                    if !elsewhere {
-                        existing.sequences = schema.sequences;
-                    }
-                }
-                // A schema that held only those sequences is not this
-                // database's.
-                None if elsewhere && schema.routines.is_empty() => {}
-                None => self.schemas.push(schema),
+            if let Some(index) = &mut positions {
+                index.insert(schema.name.clone(), self.schemas.len());
             }
+            self.schemas.push(schema);
         }
     }
 
@@ -5257,16 +5457,9 @@ impl Catalog {
     /// holds only sequences.
     pub fn join_sequences(&mut self, sequences: Self) {
         self.database = self.database.take().or(sequences.database);
-        for schema in sequences.schemas {
-            match self
-                .schemas
-                .iter_mut()
-                .find(|existing| existing.name == schema.name)
-            {
-                Some(existing) => existing.sequences = schema.sequences,
-                None => self.schemas.push(schema),
-            }
-        }
+        self.merge_schemas(sequences.schemas, false, |existing, schema| {
+            existing.sequences = schema.sequences;
+        });
     }
 
     /// Write sizes and row estimates onto the relations already here, leaving
@@ -5527,8 +5720,8 @@ pub struct QueryResult {
     /// Each cell's type, row by row, where a column's type is not every one of
     /// its cells': a MongoDB field holds whatever each document put there. The
     /// server's `$type` names (`int`, `objectId`, …), and [`MISSING`] for a
-    /// field the document does not have. Empty on every SQL engine, whose
-    /// columns are typed whole ([`Column::data_type`]).
+    /// field the document does not have. Turso also retains each value’s
+    /// storage class for drift checks independently of the declared type.
     #[serde(deserialize_with = "decode_cell_types")]
     pub cell_types: Vec<Vec<&'static str>>,
     /// Where these rows can be written back to, when they can be at all.
@@ -5735,7 +5928,6 @@ impl Feed {
 
     /// Keep the consumer's bound even when a worker delivers many rows
     /// together. Take the lock once per batch or available slice of room.
-    #[cfg(remote_drivers)]
     fn append_batch(&self, rows: Vec<Row>) {
         let mut fed = self.lock();
         let Some(bound) = self.0.bound else {
@@ -6087,7 +6279,7 @@ pub(crate) struct FetchedCell {
     /// `None` for a NULL.
     pub text: Option<String>,
     /// The cell's own type where the result types each cell, as MongoDB's
-    /// does; `None` on every SQL engine, whose columns are typed whole.
+    /// does, or the storage class for Turso. Otherwise `None`.
     pub cell_type: Option<String>,
     /// The fetched column's [`Column::data_type`]. Never compared: an arm
     /// reads it to render a re-read's cell as the grid rendered the fetch's.
@@ -8194,6 +8386,7 @@ mod tests {
                 matches!(
                     engine,
                     Engine::Sqlite
+                        | Engine::Turso
                         | Engine::DuckDb
                         | Engine::Postgres
                         | Engine::MySql
@@ -8827,6 +9020,44 @@ mod tests {
         let spec = Engine::ClickHouse.spec();
         assert_eq!(spec.sql.transaction_opening(), None);
         assert!(spec.abilities.chunk_refusal.is_some());
+    }
+
+    #[test]
+    fn a_boolean_column_is_told_by_its_type_and_spelled_as_its_cells_are() {
+        use Engine::*;
+        for (engine, data_type, values) in [
+            (Postgres, "bool", Some(["t", "f"])),
+            (Postgres, "boolean", Some(["t", "f"])),
+            (MySql, "tinyint(1)", Some(["1", "0"])),
+            (MariaDb, "tinyint(1)", Some(["1", "0"])),
+            (Sqlite, "BOOLEAN", Some(["1", "0"])),
+            (Turso, "BOOLEAN", Some(["1", "0"])),
+            (SqlServer, "bit", Some(["1", "0"])),
+            (DuckDb, "boolean", Some(["true", "false"])),
+            (Snowflake, "boolean", Some(["true", "false"])),
+            (Databricks, "BOOLEAN", Some(["true", "false"])),
+            (Oracle, "BOOLEAN", Some(["true", "false"])),
+            (ClickHouse, "Bool", Some(["true", "false"])),
+            (ClickHouse, "Nullable(Bool)", Some(["true", "false"])),
+            // A result's name for every width, and strings of bits.
+            (MySql, "tinyint", None),
+            (MySql, "tinyint(4)", None),
+            (MySql, "bit", None),
+            (Postgres, "bit", None),
+            (Postgres, "bool[]", None),
+            (DuckDb, "boolean[]", None),
+            (ClickHouse, "Array(Bool)", None),
+            (ClickHouse, "UInt8", None),
+            (MongoDb, "bool", None),
+            (Redis, "boolean", None),
+            (Generic, "BOOLEAN", None),
+        ] {
+            assert_eq!(
+                engine.boolean_values(data_type),
+                values,
+                "{engine:?} {data_type}"
+            );
+        }
     }
 
     #[test]
@@ -9977,6 +10208,25 @@ mod tests {
     }
 
     #[test]
+    fn repeated_schema_names_update_the_first_match_even_after_appending() {
+        let mut catalog = Catalog {
+            schemas: vec![schema("one", &["a"], &[]), schema("one", &["b"], &[])],
+            ..Default::default()
+        };
+        let mut incoming = vec![schema("two", &[], &["old"]); 100];
+        incoming.push(schema("one", &[], &["first"]));
+        incoming.push(schema("two", &[], &["last"]));
+        catalog.merge(Catalog {
+            schemas: incoming,
+            ..Default::default()
+        });
+        assert_eq!(catalog.schemas.len(), 3);
+        assert_eq!(catalog.schemas[0].routines[0].name, "first");
+        assert!(catalog.schemas[1].routines.is_empty());
+        assert_eq!(catalog.schemas[2].routines[0].name, "last");
+    }
+
+    #[test]
     fn the_second_half_of_a_catalog_joins_the_first_by_name() {
         let mut catalog = Catalog {
             schemas: vec![
@@ -10767,7 +11017,7 @@ mod tests {
     }
 
     #[test]
-    fn only_duckdb_refuses_an_agent_write() {
+    fn among_non_ssh_file_profiles_only_duckdb_refuses_an_agent_write() {
         let in_memory = ConnectionConfig::duckdb(DUCKDB_IN_MEMORY.to_string(), 0);
         for config in every_shape().into_iter().chain([in_memory]) {
             let expected = (config.engine() == Engine::DuckDb).then_some(DUCKDB_WRITE_REFUSED);

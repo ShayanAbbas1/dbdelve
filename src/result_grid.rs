@@ -546,6 +546,10 @@ pub struct ResultGrid {
     /// list an input on one of its cells offers. Filled from a relation's
     /// structure like the lists above, so a query result offers none.
     choices: Vec<(usize, Vec<SharedString>)>,
+    /// The columns a relation's structure names as booleans, by index into
+    /// `columns`, each with its true and false. Beside the result's own type,
+    /// which can say less: MySQL's is `tinyint` for a `tinyint(1)`.
+    booleans: Vec<(usize, [&'static str; 2])>,
     /// The rows the user added in a Draft view, in the order they were added,
     /// after every fetched row: the display index of `added[i]` is
     /// `fetched_rows() + i`. Kept apart from `pending` because a `(row, col)`
@@ -899,6 +903,7 @@ impl ResultGrid {
             not_nullable: Vec::new(),
             has_default: Vec::new(),
             choices: Vec::new(),
+            booleans: Vec::new(),
             added: Vec::new(),
             marked: std::collections::BTreeSet::new(),
             generated: Vec::new(),
@@ -1504,19 +1509,50 @@ impl ResultGrid {
     /// What a later result keeps of this one's hidden, pinned and parsed
     /// columns, by name, so a refresh or the next page does not undo them.
     pub fn column_view(&self) -> ColumnView {
+        // For a few keys, scanning prefixes is cheaper than indexing every
+        // name. For many keys, count duplicate names once in fetch order.
+        let keys = self.hidden_columns() + self.pinned + self.binary_forms.len();
+        let occurrences = (keys > 32).then(|| {
+            let mut counts = std::collections::HashMap::new();
+            self.result
+                .columns
+                .iter()
+                .map(|column| {
+                    let count = counts.entry(column.name.as_str()).or_insert(0);
+                    let earlier = *count;
+                    *count += 1;
+                    earlier
+                })
+                .collect::<Vec<_>>()
+        });
+        let key = |col: usize| match &occurrences {
+            Some(earlier) => (self.result.columns[col].name.clone(), earlier[col]),
+            None => self.column_key(col),
+        };
+        // Pins can put the view out of order. Mark it once instead of
+        // searching it for every column on the frame thread.
+        let mut hidden = Vec::with_capacity(self.hidden_columns());
+        if self.hidden_columns() != 0 {
+            let mut visible = vec![false; self.columns.len()];
+            for &col in &self.view {
+                visible[col] = true;
+            }
+            for (col, shown) in visible.into_iter().enumerate() {
+                if !shown {
+                    hidden.push(key(col));
+                }
+            }
+        }
         ColumnView {
-            hidden: (0..self.columns.len())
-                .filter(|&col| self.position_of(col).is_none())
-                .map(|col| self.column_key(col))
-                .collect(),
+            hidden,
             pinned: self.view[..self.pinned]
                 .iter()
-                .map(|&col| self.column_key(col))
+                .map(|&col| key(col))
                 .collect(),
             parsed: self
                 .binary_forms
                 .iter()
-                .map(|&(col, form)| (self.column_key(col), form))
+                .map(|&(col, form)| (key(col), form))
                 .collect(),
         }
     }
@@ -2226,31 +2262,54 @@ impl ResultGrid {
             .collect();
     }
 
+    /// Tell the grid which columns the relation declares as booleans, by name
+    /// for the reason `mark_columns` is.
+    pub fn mark_booleans(&mut self, columns: &[db::ColumnDefinition]) {
+        self.booleans = self
+            .result
+            .columns
+            .iter()
+            .enumerate()
+            .filter_map(|(index, column)| {
+                let defined = columns.iter().find(|defined| defined.name == column.name)?;
+                Some((index, self.engine.boolean_values(&defined.data_type)?))
+            })
+            .collect();
+    }
+
     /// The list an input on a cell of `col` offers, opened on `seed`: the
     /// column's values, and `NULL` and `DEFAULT` where the cell's own menu
-    /// offers them. `None` for a column that is no enum.
+    /// offers them. `None` for a column that is neither an enum nor a boolean.
     pub fn choices_for(&self, col: usize, seed: SharedString) -> Option<Choices> {
-        let (_, values) = self.choices.iter().find(|(index, _)| *index == col)?;
-        Choices::new(
-            values,
-            self.offers_null(col),
-            self.offers_default(col),
-            seed,
-        )
+        let (null, default) = (self.offers_null(col), self.offers_default(col));
+        if let Some((_, values)) = self.choices.iter().find(|(index, _)| *index == col) {
+            return Choices::new(values, null, default, seed);
+        }
+        let marked = self.booleans.iter().find(|(index, _)| *index == col);
+        let values = marked.map(|(_, values)| *values).or_else(|| {
+            let data_type = self.result.columns.get(col)?.data_type.as_deref()?;
+            self.engine.boolean_values(data_type)
+        })?;
+        Choices::boolean(values, null, default, seed)
     }
 
     /// Record which columns are enums and what they hold, by name for the
     /// reason [`ResultGrid::mark_foreign_keys`] is.
     pub fn mark_enums(&mut self, columns: &[db::ColumnDefinition]) {
+        // Only the first definition with choices supplies the label and tooltip.
+        let mut definitions = std::collections::HashMap::new();
+        for column in columns {
+            if !column.choices.is_empty() {
+                definitions.entry(&column.name).or_insert(column);
+            }
+        }
         let enums = self
             .result
             .columns
             .iter()
             .enumerate()
             .filter_map(|(col, column)| {
-                let defined = columns
-                    .iter()
-                    .find(|defined| defined.name == column.name && !defined.choices.is_empty())?;
+                let defined = definitions.get(&column.name)?;
                 let shown = EnumColumn {
                     label: defined.enum_label(),
                     choices: choices_text(&defined.choices),
@@ -2301,11 +2360,20 @@ impl ResultGrid {
     }
 
     fn columns_named(&self, names: &[String]) -> Vec<usize> {
+        if names.is_empty() {
+            return Vec::new();
+        }
+        // Short key lists are cheaper to scan than to index.
+        let index = (names.len() > 32 && self.result.columns.len() > 32)
+            .then(|| names.iter().collect::<std::collections::HashSet<_>>());
         self.result
             .columns
             .iter()
             .enumerate()
-            .filter(|(_, column)| names.contains(&column.name))
+            .filter(|(_, column)| match &index {
+                Some(index) => index.contains(&column.name),
+                None => names.contains(&column.name),
+            })
             .map(|(index, _)| index)
             .collect()
     }
@@ -3163,10 +3231,7 @@ impl ResultGrid {
         if rows.is_empty() || cols.is_empty() {
             return None;
         }
-        let pick = |row: &db::Row| {
-            let cells: Vec<Option<&str>> = row.iter().collect();
-            db::Row::new(cols.iter().map(|&col| cells.get(col).copied().flatten())).ok()
-        };
+        let pick = |row: &db::Row| db::Row::new(cols.iter().map(|&col| row.get(col))).ok();
         Some(QueryResult {
             columns: cols
                 .iter()
@@ -4869,6 +4934,12 @@ impl ResultGrid {
             {
                 follow_choices(&input, cx);
                 self.editing.as_mut()?.input.as_mut()?.choices = Some(choices);
+            }
+            // And under a list the result's type opened, which then learns
+            // the keywords the column takes.
+            let (null, default) = (self.offers_null(col), self.offers_default(col));
+            if let Some(choices) = &mut self.editing.as_mut()?.input.as_mut()?.choices {
+                choices.offer(null, default);
             }
             return Some(input);
         }
@@ -9821,6 +9892,33 @@ mod tests {
     }
 
     #[test]
+    fn many_customized_columns_number_duplicates_in_fetch_order() {
+        let mut grid = filled(&["x"; 40]);
+        grid.toggle_pinned(39);
+        for col in 0..33 {
+            grid.hide_column(col);
+        }
+        let view = grid.column_view();
+        assert_eq!(view.pinned, [("x".into(), 39)]);
+        assert_eq!(
+            view.hidden,
+            (0..33).map(|i| ("x".into(), i)).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn hidden_columns_keep_fetch_order_even_when_duplicates_are_pinned() {
+        let mut grid = filled(&["x", "y", "x", "x"]);
+        grid.toggle_pinned(2);
+        assert!(grid.column_view().hidden.is_empty());
+        grid.hide_column(3);
+        grid.hide_column(0);
+        let view = grid.column_view();
+        assert_eq!(view.hidden, [("x".into(), 0), ("x".into(), 2)]);
+        assert_eq!(view.pinned, [("x".into(), 1)]);
+    }
+
+    #[test]
     fn a_second_column_of_the_same_name_stays_hidden_through_a_rerun() {
         // `SELECT a, a, b`, and the second `a` hidden.
         let mut grid = filled(&["a", "a", "b"]);
@@ -10316,6 +10414,46 @@ mod tests {
         assert_eq!(grid.widest[3], NULL_LABEL.len());
         // Narrow, but still something to grab.
         assert_eq!(grid.columns[3].width, px(MIN_COLUMN_WIDTH));
+    }
+
+    #[test]
+    fn matching_structure_keeps_repeated_headers_and_the_first_enum_with_choices() {
+        let mut columns = vec![column("mood"), column("Mood"), column("mood")];
+        let names: Vec<_> = (0..40).map(|i| format!("field{i}")).collect();
+        columns.extend(names.iter().map(|name| column(name)));
+        let mut grid = measured(columns, Vec::new());
+        let mut keys = names;
+        keys.push("mood".into());
+        keys.reverse();
+        grid.mark_columns(&keys, &[]);
+        assert_eq!(
+            grid.not_nullable,
+            (0..43).filter(|&i| i != 1).collect::<Vec<_>>()
+        );
+
+        let mood = |choices| db::ColumnDefinition {
+            name: "mood".into(),
+            data_type: "enum".into(),
+            nullable: false,
+            default: None,
+            comment: None,
+            choices,
+        };
+        grid.mark_enums(&[
+            mood(vec![]),
+            mood(vec!["ok".into()]),
+            mood(vec!["sad".into()]),
+        ]);
+        for index in [0, 2] {
+            assert_eq!(
+                grid.enum_column(index).unwrap().choices,
+                choices_text(&["ok".into()])
+            );
+        }
+        assert!(grid.enum_column(1).is_none());
+        grid.mark_enums(&[]);
+        assert!(grid.enums_marked());
+        assert!(grid.enum_column(0).is_none());
     }
 
     #[test]
@@ -11033,6 +11171,23 @@ mod tests {
         assert_eq!(grid.row_selection_anchor, Some(1));
         grid.click_row(3, true, false);
         assert_eq!(grid.selected_row_indices(), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn picked_columns_keep_nulls_and_pad_short_rows_in_display_order() {
+        let mut grid = filled(&["a", "b", "c"]);
+        Arc::make_mut(&mut grid.result).rows = rows(vec![
+            vec![None, Some("b".into()), Some("c".into())],
+            vec![Some("a".into())],
+        ]);
+        let picked = grid.cells_of(&[1, 0], &[2, 0]).unwrap();
+        assert_eq!(
+            picked.rows,
+            rows(vec![
+                vec![None, Some("a".into())],
+                vec![Some("c".into()), None]
+            ])
+        );
     }
 
     #[test]

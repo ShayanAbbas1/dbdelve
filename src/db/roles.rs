@@ -1449,6 +1449,18 @@ pub(super) fn assemble_reports(
         ));
     }
     let logins = || roles.roles.iter().filter(|role| role.login);
+    // Walk backwards so the first entry wins, as in Roles::role. Only the
+    // deactivated names need space, often none at all.
+    let mut deactivated = std::collections::HashSet::new();
+    if !unused.rows.is_empty() {
+        for role in roles.roles.iter().rev() {
+            if role.deactivated() {
+                deactivated.insert(role.name.as_str());
+            } else {
+                deactivated.remove(role.name.as_str());
+            }
+        }
+    }
     Ok(Reports {
         superusers: (roles.roles.iter())
             .filter(|role| role.superuser)
@@ -1463,7 +1475,7 @@ pub(super) fn assemble_reports(
         // A login turned off is a login, not a role nobody uses.
         unused_roles: names(unused, "name")?
             .into_iter()
-            .filter(|name| !roles.role(name).is_some_and(Role::deactivated))
+            .filter(|name| !deactivated.contains(name.as_str()))
             .collect(),
         sessions: by_login,
     })
@@ -1798,6 +1810,30 @@ mod tests {
                 .collect(),
             ..QueryResult::default()
         }
+    }
+
+    #[test]
+    fn unused_roles_keep_the_servers_order_and_skip_only_known_deactivated_logins() {
+        let locked = Role {
+            login: false,
+            has_password: Some(true),
+            ..plain_role("locked", false)
+        };
+        let roles = Roles {
+            roles: vec![
+                locked,
+                plain_role("locked", false),
+                plain_role("active", false),
+            ],
+            ..Roles::default()
+        };
+        let unused = table(
+            &["name"],
+            &[&[Some("unknown")], &[Some("locked")], &[Some("active")]],
+        );
+        let empty = QueryResult::default();
+        let reports = assemble_reports(&roles, &empty, &unused, &empty).unwrap();
+        assert_eq!(reports.unused_roles, ["unknown", "active"]);
     }
 
     const ACCESS_COLUMNS: [&str; 10] = [

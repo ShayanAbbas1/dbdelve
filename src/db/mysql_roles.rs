@@ -9,7 +9,7 @@
 //! account answers for every database. Its text is parsed here, and a line
 //! this parser cannot read is kept and shown as unread, never dropped.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::roles::{
     Beyond, DatabaseAccess, Grant, HeldGrant, ObjectGrants, Reach, ReachEntry, Reports, Right,
@@ -1566,6 +1566,11 @@ pub(super) fn assemble_reports(
         ));
     }
     let login = |role: &Role| role.login || role.deactivated();
+    // Only the existence of a member matters, even if the grant isn't inherited.
+    let mut granted = HashSet::new();
+    for (_, role) in &roles.memberships {
+        granted.insert(role.as_str());
+    }
     Ok(Reports {
         superusers: (roles.roles.iter())
             .filter(|role| role.superuser)
@@ -1578,7 +1583,7 @@ pub(super) fn assemble_reports(
             .collect(),
         public_grants: (!has_public).then(Vec::new),
         unused_roles: (roles.roles.iter())
-            .filter(|role| !login(role) && roles.members(&role.name).is_empty())
+            .filter(|role| !login(role) && !granted.contains(role.name.as_str()))
             .map(|role| role.name.clone())
             .collect(),
         sessions: by_login,
@@ -2654,7 +2659,7 @@ mod tests {
         assert_eq!(roles[2].name, "shop_read");
         assert!(!roles[2].login && !roles[2].deactivated());
 
-        let all = Roles {
+        let mut all = Roles {
             roles,
             memberships: vec![("app@%".into(), "shop_write".into())],
             ..Roles::default()
@@ -2670,8 +2675,12 @@ mod tests {
             Some(Vec::new()),
             "MySQL has no PUBLIC"
         );
-        // MariaDB 10.11's PUBLIC is not read: unknown, never zero.
+        let membership = ("app@%".to_string(), "shop_read".to_string());
+        all.memberships.push(membership.clone());
+        all.not_inherited.push(membership);
         let reports = assemble_reports(&all, &sessions, true).unwrap();
+        assert!(reports.unused_roles.is_empty());
+        // MariaDB 10.11's PUBLIC is not read: unknown, never zero.
         assert_eq!(reports.public_grants, None);
     }
 

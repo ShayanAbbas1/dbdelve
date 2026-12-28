@@ -226,11 +226,20 @@ impl PickerSection {
     /// ignoring case dropped.
     fn entries(&self) -> Vec<String> {
         let ticked: Vec<String> = match &self.listing {
-            Listing::Loaded(names) => names
-                .iter()
-                .filter(|name| self.ticked.contains(name))
-                .cloned()
-                .collect(),
+            Listing::Loaded(names) => {
+                // Select Names can tick thousands of rows. Keep exact spelling
+                // here so a differently cased row cannot replace a tick.
+                let selected =
+                    (self.ticked.len() > 8).then(|| self.ticked.iter().collect::<HashSet<_>>());
+                names
+                    .iter()
+                    .filter(|name| match &selected {
+                        Some(set) => set.contains(*name),
+                        None => self.ticked.contains(name),
+                    })
+                    .cloned()
+                    .collect()
+            }
             _ => self.ticked.clone(),
         };
         written_entries(&ticked, &self.patterns.join(","))
@@ -270,9 +279,13 @@ impl PickerSection {
 /// `entries` in the order given, trimmed, blanks dropped and a repeat ignoring
 /// case dropped.
 fn merged<'a>(entries: impl Iterator<Item = &'a str>) -> Vec<String> {
-    let mut kept: Vec<String> = Vec::new();
-    for entry in entries.map(str::trim) {
-        if !entry.is_empty() && !kept.iter().any(|known| same_name(known, entry)) {
+    let mut kept = Vec::new();
+    let mut seen = HashSet::new();
+    for entry in entries.map(str::trim).filter(|entry| !entry.is_empty()) {
+        // Match same_name character by character. Lowercasing the whole
+        // string instead would change the treatment of a final sigma.
+        let key: String = entry.chars().flat_map(char::to_lowercase).collect();
+        if seen.insert(key) {
             kept.push(entry.to_string());
         }
     }
@@ -346,10 +359,7 @@ fn tables_shown(entries: &[String], names: &[String]) -> usize {
         ..Include::default()
     }
     .resolve(Levels::DatabaseHoldsObjects, None, None);
-    names
-        .iter()
-        .filter(|name| shown.shows_database(name))
-        .count()
+    shown.count_databases(names)
 }
 
 /// The line naming the patterns that admit none of the listed `names`: the
@@ -664,13 +674,50 @@ fn same_entries(a: &[String], b: &[String]) -> bool {
 /// The saved entries as rows: an entry that names a listed name, with no
 /// wildcard, is that row ticked; every other entry is kept as typed.
 fn split(saved: &[String], names: &[String]) -> (Vec<String>, Vec<String>) {
+    // Match same_name per character, including a final sigma. Index only
+    // saved literals so the temporary map stays small even on a huge catalog.
+    let key = |name: &str| {
+        name.chars()
+            .flat_map(char::to_lowercase)
+            .collect::<String>()
+    };
+    let literals = saved
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| !entry.contains(['*', '?']));
+    let mut matches = HashMap::new();
+    if literals.clone().nth(8).is_some() {
+        // Only the first saved spelling emits a tick. Unmatched entries
+        // still go into the pattern field once per saved occurrence.
+        for (at, entry) in literals {
+            matches.entry(key(entry)).or_insert((at, None));
+        }
+        let mut remaining = matches.len();
+        for name in names {
+            if let Some((_, found @ None)) = matches.get_mut(&key(name)) {
+                *found = Some(name);
+                remaining -= 1;
+                if remaining == 0 {
+                    break;
+                }
+            }
+        }
+    }
     let (mut ticked, mut patterns) = (Vec::new(), Vec::new());
-    for entry in saved {
-        let listed = (!entry.contains(['*', '?']))
-            .then(|| names.iter().find(|name| same_name(name, entry)))
-            .flatten();
+    for (at, entry) in saved.iter().enumerate() {
+        let listed = if entry.contains(['*', '?']) {
+            None
+        } else if matches.is_empty() {
+            names.iter().find(|name| same_name(name, entry))
+        } else {
+            let (first, listed) = matches[&key(entry)];
+            if listed.is_some() && first != at {
+                continue;
+            }
+            listed
+        };
         match listed {
-            Some(name) if ticked.contains(name) => {}
+            Some(name) if matches.is_empty() && ticked.contains(name) => {}
             Some(name) => ticked.push(name.clone()),
             None => patterns.push(entry.clone()),
         }
@@ -1782,6 +1829,16 @@ mod tests {
     }
 
     #[test]
+    fn split_keeps_the_first_listing_in_saved_order_and_leaves_patterns_alone() {
+        let saved =
+            ["B", "b", "A", "ΑΣ", "İ", "x", "X", "x", "y", "z", "?", "a*"].map(String::from);
+        let names = ["a", "b", "B", "ας", "i\u{307}", "?", "a*"].map(String::from);
+        let (ticked, patterns) = split(&saved, &names);
+        assert_eq!(ticked, ["b", "a", "i\u{307}"]);
+        assert_eq!(patterns, ["ΑΣ", "x", "X", "x", "y", "z", "?", "a*"]);
+    }
+
+    #[test]
     fn lists_that_differ_from_the_saved_ones_only_in_case_are_unchanged() {
         let include = |databases: &[&str], schemas: &[&str]| Include {
             databases: databases.iter().map(|name| name.to_string()).collect(),
@@ -1837,6 +1894,8 @@ mod tests {
             .map(String::from)
             .to_vec();
         let entries = |list: &[&str]| list.iter().map(|e| e.to_string()).collect::<Vec<_>>();
+        assert_eq!(tables_shown(&[], &names), names.len());
+        assert_eq!(tables_shown(&entries(&[" ", ""]), &names), names.len());
         assert_eq!(tables_shown(&entries(&["orders"]), &names), 1);
         assert_eq!(tables_shown(&entries(&["orders*", "users"]), &names), 3);
         assert_eq!(tables_shown(&entries(&["nothing"]), &names), 0);
@@ -1867,6 +1926,12 @@ mod tests {
             None,
             "a full list fits"
         );
+    }
+
+    #[test]
+    fn merged_entries_keep_first_spelling_under_the_include_rules() {
+        let entries = [" ΟΣ ", "οσ", "ος", "", "İ", "i\u{307}", "ΟΣ", "last"];
+        assert_eq!(merged(entries.into_iter()), ["ΟΣ", "ος", "İ", "last"]);
     }
 
     #[test]
