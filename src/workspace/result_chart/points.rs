@@ -355,6 +355,10 @@ impl Plot for Points {
         );
         let yt = y.iter().map(|v| height * (1. - self.y.position(*v)));
         let mut x = self.x.ticks();
+        if self.data.cadence.is_some() && x.len() == 3 {
+            x[1] = x[1].round();
+            x.dedup();
+        }
         if x.len() == 3 && (width < px(320.) || (!self.data.bands.is_empty() && x[1].fract() != 0.))
         {
             x.remove(1);
