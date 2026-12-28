@@ -54374,7 +54374,8 @@ fn a_retry_press_held_while_the_notice_moves_on_does_not_retry_the_next(cx: &mut
         settle(cx);
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         assert_eq!(manager.records()[1].phase, Phase::Paused);
-        // A press and release on B is B's Retry.
+        // A press and release on B starts a real cleanup thread that wakes GPUI.
+        cx.executor().allow_parking();
         click_selector(cx, "cleanup-retry");
         drive_until(cx, |_| manager.records()[1].phase == Phase::Confirmed);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -54431,6 +54432,8 @@ fn ssm_cleanup_retry_dismiss_reopen_and_confirm_from_shared_state(cx: &mut TestA
         );
         show_pending_cleanup_from_palette(&workspace, cx);
         assert!(!manager.records()[0].dismissed);
+        // The manager wakes the workspace from its own retry thread.
+        cx.executor().allow_parking();
         click_selector(cx, "cleanup-retry");
         drive_until(cx, |_| manager.records()[0].phase == Phase::Confirmed);
         settle(cx);

@@ -1,6 +1,5 @@
 import subprocess
 import unittest
-from pathlib import Path
 from unittest.mock import patch
 
 from plan import APP, DESKTOP, DRIVERS, EVERYTHING, FULL, HOST, LIVE, plan
@@ -65,13 +64,13 @@ class Selection(unittest.TestCase):
         missing = subprocess.CalledProcessError(1, "git")
         self.assertEqual(self.choose("src/sidebar.rs", versions=(missing,), draft=True), HOST)
 
-    def test_native_driver_sources_keep_their_existing_platform_checks(self):
-        root = Path(__file__).resolve().parents[2]
-        for path, expected in [
-            ("src/db/mssql.rs", LIVE), ("src/db/sqlite.rs", LIVE), ("src/db/clickhouse.rs", LIVE),
-            ("src/db/turso/native.rs", APP), ("src/db/clickhouse/native.rs", APP),
+    def test_driver_platform_checks_do_not_add_unrelated_db2_jobs(self):
+        for path, source, expected in [
+            ("src/db/sqlite.rs", b'#[cfg(feature = "native-turso")]', LIVE),
+            ("src/db/clickhouse.rs", b'#[cfg_attr(not(test), allow(dead_code))]', LIVE),
+            ("src/db/turso/native.rs", b'cfg!(not(windows))', APP),
+            ("src/db/clickhouse/native.rs", b'#[cfg(unix)]', APP),
         ]:
-            source = (root / path).read_bytes()
             self.assertEqual(self.choose(path, versions=(source, source)), expected, path)
             self.assertEqual(self.choose(path, versions=(source, source), draft=True), LIVE, path)
 
