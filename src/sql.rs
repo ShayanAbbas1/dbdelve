@@ -2973,16 +2973,6 @@ fn as_grammar_reads(engine: Engine, sql: &str) -> Cow<'_, str> {
             && complete;
         let blank = match token {
             _ if bracketed || dollar_quote => range.clone(),
-            // The PostgreSQL lexer knows where a nested comment ends.
-            // Leave its outer delimiters but hide every inner separator.
-            Token::Whitespace(Whitespace::MultiLineComment(_))
-                if engine.spec().sql.parser_dialect == ParserDialect::PostgreSql
-                    && text.starts_with("/*")
-                    && text.ends_with("*/")
-                    && text[2..].contains("/*") =>
-            {
-                range.start + 2..range.end - 2
-            }
             Token::Whitespace(Whitespace::SingleLineComment { prefix, .. })
                 if prefix != "--" && text.starts_with(prefix.as_str()) =>
             {
@@ -8637,13 +8627,6 @@ mod tests {
         assert_eq!(
             texts(&format!("{cte}; /* gap */; SELECT 1")),
             [cte, "SELECT 1"]
-        );
-        let nested = "SELECT /* x /* nested */ ; still a comment */ 1";
-        let sql = format!("{cte}; {nested}; SELECT 2");
-        let buffer = Buffer::for_engine(Engine::Postgres, &sql);
-        assert_eq!(
-            queued_texts(&sql, buffer.statements()),
-            [cte, nested, "SELECT 2"]
         );
     }
 
