@@ -2991,10 +2991,15 @@ fn as_grammar_reads(engine: Engine, sql: &str) -> Cow<'_, str> {
         // the comment up instead.
         // A dialect that quotes a name in brackets can put a semicolon
         // inside it. Let the grammar see one ordinary quoted identifier.
+        // An unfinished later literal does not undo a completed name.
+        // On a partial token stream, a bracket directly after a word
+        // may instead be a subscript whose string contained a ']'.
         let bracketed = matches!(&token, Token::Word(word) if word.quote_style == Some('['))
             && text.starts_with('[')
             && text.ends_with(']')
-            && complete;
+            && (complete
+                || !sql[..range.start]
+                    .ends_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '$')));
         let blank = match token {
             _ if bracketed || dollar_quote => range.clone(),
             Token::Whitespace(Whitespace::MultiLineComment(_))
@@ -8687,6 +8692,24 @@ mod tests {
         let sql = format!("{cte}; SELECT 2");
         let buffer = Buffer::for_engine(Engine::Sqlite, &sql);
         assert_eq!(queued_texts(&sql, buffer.statements()), [cte, "SELECT 2"]);
+    }
+
+    #[test]
+    fn finished_sqlite_names_stay_whole_before_an_unfinished_literal() {
+        let cte = "WITH x(y) AS (VALUES (1)) SELECT * FROM x";
+        for name in ["[a;b]", "[it's]", "[a; DELETE FROM t; b]"] {
+            let first = format!("SELECT {name} FROM t");
+            let sql = format!("{first}; SELECT '");
+            let buffer = Buffer::for_engine(Engine::Sqlite, &sql);
+            assert_eq!(&sql[buffer.statement_at(0).unwrap()], first);
+            let second = format!("WITH t(x) AS (VALUES(1)) SELECT {name} FROM t WHERE a='");
+            let sql = format!("{cte}; {second}");
+            let buffer = Buffer::for_engine(Engine::Sqlite, &sql);
+            assert_eq!(
+                queued_texts(&sql, buffer.statements()),
+                [cte, second.as_str()]
+            );
+        }
     }
 
     #[test]
