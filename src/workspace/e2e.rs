@@ -56354,6 +56354,83 @@ fn chat_attachments_stay_on_the_chosen_result_and_stop_cancels_permission(cx: &m
 }
 
 #[gpui::test]
+fn dashboard_bulk_close_reviews_each_tab_and_saves_distinct_local_copies(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        resize_to(&workspace, cx, 1350., false);
+        run_in_front(&workspace, cx, "select name,id from birds order by id");
+        for _ in 0..2 {
+            workspace.update_in(cx, |w, window, cx| w.open_board(String::new(), window, cx));
+            settle(cx);
+            let chips = strip_chips(&workspace, cx);
+            let (owner, tab) = chips.last().unwrap();
+            assert!(chip_part(cx, "dirty", owner, *tab).is_some());
+            workspace.update_in(cx, |w, window, cx| {
+                w.activate_tab(Tab::Query(0), window, cx)
+            });
+            settle(cx);
+        }
+        let close = |cx: &mut VisualTestContext| {
+            workspace.update_in(cx, |w, window, cx| {
+                let tabs = w
+                    .profile()
+                    .unwrap()
+                    .session
+                    .objects
+                    .iter()
+                    .map(|o| Tab::Object(o.id))
+                    .collect();
+                w.close_tabs(tabs, window, cx)
+            });
+            settle(cx);
+        };
+        close(cx);
+        click_selector(cx, "board-leave-discard");
+        click_selector(cx, "board-leave-cancel");
+        assert_eq!(strip_chips(&workspace, cx).len(), 3);
+        close(cx);
+        click_selector(cx, "board-leave-save");
+        click_selector(cx, "board-leave-save");
+        assert_eq!(strip_chips(&workspace, cx).len(), 1);
+        let library = workspace.read_with(cx, |w, _| {
+            super::board_data::Library::load(w.profile().unwrap()).unwrap()
+        });
+        assert_eq!(library.boards.len(), 2);
+        assert_ne!(library.boards[0].name, library.boards[1].name);
+        assert!(library.boards.iter().all(|b| b.refresh.is_none()));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn dashboard_retarget_waits_for_consent_and_keeps_the_old_target_on_cancel(
+    cx: &mut TestAppContext,
+) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        resize_to(&workspace, cx, 1350., false);
+        run_in_front(&workspace, cx, "select name,id from birds order by id");
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_board(String::new(), window, cx);
+            w.edit_profile(w.active.unwrap(), window, cx);
+        });
+        settle(cx);
+        let path = store::dbdelve_directory().unwrap().join("other.db");
+        rusqlite::Connection::open(&path).unwrap();
+        set_form_value(&workspace, cx, |f| &f.path, path.to_str().unwrap());
+        workspace.update_in(cx, |w, window, cx| w.save_form(window, cx));
+        settle(cx);
+        click_selector(cx, "board-leave-cancel");
+        assert!(workspace.read_with(cx, |w, _| w.board().is_some() && w.form.is_some()));
+        workspace.update_in(cx, |w, window, cx| w.save_form(window, cx));
+        settle(cx);
+        click_selector(cx, "board-leave-discard");
+        assert!(workspace.read_with(cx, |w, _| w.form.is_none() && w.board().is_none()));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn dashboard_warns_on_each_partial_card(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
@@ -56409,6 +56486,27 @@ fn dashboard_refresh_follows_filter_values_and_keeps_its_identity(cx: &mut TestA
             assert_eq!(board.dashboard_id(), id);
             assert!(!board.live_editing());
         });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn unsaved_dashboard_blocks_close_and_quit_until_decided(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        resize_to(&workspace, cx, 1350., false);
+        run_in_front(&workspace, cx, "select name,id from birds order by id");
+        workspace.update_in(cx, |w, window, cx| w.open_board(String::new(), window, cx));
+        settle(cx);
+        cx.simulate_keystrokes("secondary-w");
+        settle(cx);
+        assert!(cx.debug_bounds("board-leave-save").is_some());
+        press(cx, "escape");
+        assert!(!workspace.update(cx, |w, cx| w.may_quit(cx)));
+        settle(cx);
+        assert!(cx.debug_bounds("board-leave-save").is_some());
+        press(cx, "escape");
+        assert!(workspace.read_with(cx, |w, _| w.board().is_some()));
         quit(workspace, cx);
     });
 }
@@ -56785,6 +56883,10 @@ fn a_removed_connection_cannot_refresh_or_recreate_dashboard_files(cx: &mut Test
         cx.dispatch_action(crate::actions::NextTab);
         settle(cx);
         click_selector(cx, "board-close");
+        click_selector(cx, "board-leave-save");
+        assert!(workspace.read_with(cx, |w, _| w.board().is_some()));
+        assert!(!directory.exists());
+        click_selector(cx, "board-leave-discard");
         assert!(store::peek_profiles(&[]).unwrap().profiles.is_empty());
         click_selector(cx, "pin-chart");
         assert!(!directory.exists());
@@ -56858,6 +56960,11 @@ fn a_dashboard_refresh_stays_with_its_tab_across_split_panes(cx: &mut TestAppCon
         });
         cx.dispatch_action(Disconnect);
         settle(cx);
+        click_selector(cx, "board-leave-cancel");
+        assert!(workspace.read_with(cx, |w, _| w.board().is_some()));
+        cx.dispatch_action(Disconnect);
+        settle(cx);
+        click_selector(cx, "board-leave-discard");
         workspace.read_with(cx, |w, _| {
             assert!(
                 w.profiles
@@ -56937,6 +57044,7 @@ fn dashboard_tabs_keep_their_own_filters_and_return_focus_to_the_query(cx: &mut 
         assert!(!workspace.read_with(cx, |w, _| old_review(w)));
         cx.simulate_keystrokes("secondary-w");
         settle(cx);
+        click_selector(cx, "board-leave-discard");
         assert_eq!(strip_chips(&workspace, cx), chips);
         assert!(cx.debug_bounds("board-editor").is_some());
         press(cx, "escape");
@@ -56945,6 +57053,7 @@ fn dashboard_tabs_keep_their_own_filters_and_return_focus_to_the_query(cx: &mut 
         assert_eq!(rows(cx), 1, "Escape never closes a tab");
         cx.simulate_keystrokes("secondary-w");
         settle(cx);
+        click_selector(cx, "board-leave-save");
         assert_eq!(strip_chips(&workspace, cx), chips[..1]);
         assert_eq!(history_sql(&workspace, cx), history);
         assert_eq!(buffer(&workspace, cx), sql);
@@ -57227,6 +57336,7 @@ fn chat_proposes_luau_without_opening_a_board_until_clicked(cx: &mut TestAppCont
         wait_for_board_script(&workspace, cx);
         assert!(cx.debug_bounds("board-card-0").is_some());
         click_selector(cx, "board-close");
+        click_selector(cx, "board-leave-discard");
         assert_eq!(front_dialog(&workspace, cx), None);
         quit(workspace, cx);
     });

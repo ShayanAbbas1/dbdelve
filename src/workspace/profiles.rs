@@ -1210,7 +1210,7 @@ impl Workspace {
         self.save_form(window, cx);
     }
 
-    fn save_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn save_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(form) = &self.form else {
             return;
         };
@@ -1305,6 +1305,15 @@ impl Workspace {
                 form.error = Some(TRANSACTION_BLOCKS_SAVE.into());
             }
             cx.notify();
+            return;
+        }
+        if let Some(id) = editing.as_ref()
+            && self
+                .profiles
+                .iter()
+                .any(|p| p.id == *id && p.config.retargets(&config))
+            && self.hold_boards(boards::Exit::Retarget(id.clone()), cx)
+        {
             return;
         }
         self.form = None;
@@ -2248,6 +2257,9 @@ impl Workspace {
             );
             return;
         }
+        if self.hold_boards(boards::Exit::Disconnect(id.clone()), cx) {
+            return;
+        }
         let persisted = self.persist_buffer(cx);
         // Not running, which was refused above: its column lookup answers by
         // file alone, and would land on whatever the profile next opens.
@@ -2334,7 +2346,9 @@ impl Workspace {
         let mut closing = session
             .objects
             .iter()
-            .filter(|tab| tab.database.is_none())
+            // Dashboards own snapshots. Their refresh source already checks
+            // the original scope, and switching database revokes sharing.
+            .filter(|tab| tab.database.is_none() && !matches!(tab.body, ObjectBody::Board(_)))
             .map(|tab| tab.id)
             .collect::<Vec<_>>();
         // The tab in front closes last, so the one it hands the front to is a
@@ -4794,6 +4808,9 @@ impl Workspace {
         };
         let id = profile.id.clone();
         let name = profile.name.clone();
+        if self.hold_boards(boards::Exit::Remove(id.clone()), cx) {
+            return;
+        }
         let next = active_after_removal(self.active, index, self.profiles.len() - 1);
         let note = match self.commit_removal(&id, &name, Removal::Profile(index), cx) {
             Ok(note) => note,

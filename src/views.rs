@@ -5485,6 +5485,20 @@ fn render_tab_strip(
                 .child(rail_of(this, &group))
                 .child(icon_of(this, object_glyph(object)))
                 .child(name_label(object.label().to_string()))
+                .when(
+                    matches!(&object.body,crate::session::ObjectBody::Board(s) if s.unsaved(cx)),
+                    |chip| {
+                        let name = chip_selector("dirty", pid, this);
+                        chip.child(
+                            div()
+                                .debug_selector(move || name)
+                                .flex_shrink_0()
+                                .size(px(6.))
+                                .rounded_full()
+                                .bg(t.text),
+                        )
+                    },
+                )
                 // One relation can have as many tabs as it has filters (spec §6.3),
                 // so a strip that labelled them all `customers` would cost a click
                 // each to tell apart. Bounded and ellipsized: a filter can be long.

@@ -1,0 +1,274 @@
+//! Close decisions apply to one revision, never to work arriving while the
+//! user is reviewing another tab. Discard takes effect only on departure.
+use super::*;
+use std::sync::Weak;
+
+pub(super) struct Checkpoint {
+    source: String,
+    datasets: Vec<Weak<db::QueryResult>>,
+}
+
+impl Studio {
+    pub(super) fn checkpoint(&mut self) {
+        self.saved = self.canvas.as_ref().map(|c| Checkpoint {
+            source: c.board.source.clone(),
+            datasets: c.board.datasets().map(Arc::downgrade).collect(),
+        });
+    }
+
+    pub(super) fn draft(&self, cx: &App) -> bool {
+        self.editor
+            .as_ref()
+            .zip(self.canvas.as_ref())
+            .is_some_and(|(editor, c)| editor.read(cx).value().as_ref() != c.board.source.as_str())
+    }
+
+    pub(crate) fn unsaved(&self, cx: &App) -> bool {
+        let Some(canvas) = &self.canvas else {
+            return false;
+        };
+        let Some(saved) = &self.saved else {
+            return true;
+        };
+        // Filters are view state. Undo back to the same source and same
+        // snapshots is clean. A refresh changes the rows even with no edit.
+        saved.source != canvas.board.source
+            || self.draft(cx)
+            || !saved
+                .datasets
+                .iter()
+                .map(Weak::as_ptr)
+                .eq(canvas.board.datasets().map(Arc::as_ptr))
+    }
+
+    fn save_copy(&mut self, library: Library) -> Result<(), String> {
+        let canvas = self.canvas.as_mut().ok_or("Dashboard closed.")?;
+        if self.pending.is_some() || self.edits.pending() {
+            return Err("Wait for the update to finish.".into());
+        }
+        let original = canvas.board.name.clone();
+        let mut n = 2;
+        while library.boards.iter().any(|b| b.name == canvas.board.name) {
+            let suffix = format!(" ({n})");
+            let base = original
+                .chars()
+                .take(100 - suffix.len())
+                .collect::<String>();
+            canvas.board.name = format!("{}{suffix}", base.trim_end());
+            n += 1;
+        }
+        self.library = Some(library);
+        if let Err(error) = self.save(false) {
+            if let Some(canvas) = &mut self.canvas {
+                canvas.board.name = original;
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, PartialEq)]
+pub(in crate::workspace) enum Exit {
+    Tabs(String, Vec<Tab>),
+    Editor,
+    Disconnect(String),
+    Retarget(String),
+    Remove(String),
+    Quit,
+}
+
+pub(in crate::workspace) struct Leave {
+    exit: Exit,
+    approved: HashSet<u64>,
+    pub(in crate::workspace) revision: u64,
+    pub(in crate::workspace) message: String,
+    pub(in crate::workspace) save: bool,
+    resuming: bool,
+}
+
+impl Workspace {
+    pub(in crate::workspace) fn hold_tab_boards(
+        &mut self,
+        tabs: &[Tab],
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(profile) = self.profile() else {
+            return false;
+        };
+        self.hold_boards(Exit::Tabs(profile.id.clone(), tabs.to_vec()), cx)
+    }
+
+    fn next_board(&self, leave: &Leave, cx: &App) -> Option<(usize, usize)> {
+        for (p, profile) in self.profiles.iter().enumerate() {
+            for (i, tab) in profile.session.objects.iter().enumerate() {
+                let ObjectBody::Board(s) = &tab.body else {
+                    continue;
+                };
+                let Some(c) = &s.canvas else {
+                    continue;
+                };
+                let included = match &leave.exit {
+                    Exit::Quit => true,
+                    Exit::Disconnect(id) | Exit::Retarget(id) | Exit::Remove(id) => {
+                        *id == profile.id
+                    }
+                    Exit::Tabs(id, tabs) => {
+                        *id == profile.id && tabs.contains(&Tab::Object(tab.id))
+                    }
+                    Exit::Editor => {
+                        self.active == Some(p)
+                            && profile.session.active == Tab::Object(tab.id)
+                            && s.draft(cx)
+                    }
+                };
+                if included && !leave.approved.contains(&c.revision) && s.unsaved(cx) {
+                    return Some((p, i));
+                }
+            }
+        }
+        None
+    }
+
+    pub(in crate::workspace) fn hold_boards(&mut self, exit: Exit, cx: &mut Context<Self>) -> bool {
+        if let Some(leave) = &self.board_leave {
+            return !leave.resuming || leave.exit != exit;
+        }
+        self.review_next(
+            Leave {
+                exit,
+                approved: HashSet::new(),
+                revision: 0,
+                message: String::new(),
+                save: false,
+                resuming: false,
+            },
+            cx,
+        )
+    }
+
+    fn review_next(&mut self, mut leave: Leave, cx: &mut Context<Self>) -> bool {
+        let Some((p, i)) = self.next_board(&leave, cx) else {
+            return false;
+        };
+        let profile = &self.profiles[p];
+        let ObjectBody::Board(studio) = &profile.session.objects[i].body else {
+            unreachable!()
+        };
+        let canvas = studio.canvas.as_ref().unwrap();
+        leave.revision = canvas.revision;
+        leave.save = !studio.draft(cx) && !matches!(leave.exit, Exit::Remove(_));
+        let action = if matches!(leave.exit, Exit::Remove(_)) {
+            "Removing this connection deletes its saved dashboards too. Cancel to keep your work."
+                .to_string()
+        } else if !leave.save {
+            if leave.exit == Exit::Editor {
+                "Discard the edits in the source editor?".to_string()
+            } else {
+                "Closing discards this dashboard’s unsaved changes, including edits in the source editor. Cancel and apply your edits to save them.".to_string()
+            }
+        } else {
+            format!(
+                "Save the layout and {} locally, including filtered-out rows. SQL is excluded. Existing saves are kept.",
+                dataset_summary(&canvas.board)
+            )
+        };
+        leave.message = format!("“{}” on {}\n\n{action}", studio.title(), profile.name);
+        self.dialog_choice.set(if leave.save { 2 } else { 1 });
+        self.board_leave = Some(leave);
+        cx.notify();
+        true
+    }
+
+    pub(in crate::workspace) fn cancel_board_leave(&mut self, cx: &mut Context<Self>) {
+        if self
+            .board_leave
+            .take()
+            .is_some_and(|l| l.exit == Exit::Quit)
+        {
+            self.cancel_quit(cx);
+        }
+        cx.notify();
+    }
+
+    pub(in crate::workspace) fn answer_board_leave(
+        &mut self,
+        choice: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if choice >= 2 {
+            self.cancel_board_leave(cx);
+            return;
+        }
+        let Some(mut leave) = self.board_leave.take() else {
+            return;
+        };
+        cx.notify();
+        if let Some((p, i)) = self.next_board(&leave, cx) {
+            let profile = &mut self.profiles[p];
+            let ObjectBody::Board(s) = &profile.session.objects[i].body else {
+                return;
+            };
+            if s.canvas.as_ref().unwrap().revision != leave.revision
+                || (choice == 0 && (!leave.save || s.draft(cx)))
+            {
+                self.review_next(leave, cx);
+                return;
+            }
+            if choice == 0 {
+                let result = Library::load(profile).and_then(|library| {
+                    let ObjectBody::Board(s) = &mut profile.session.objects[i].body else {
+                        unreachable!()
+                    };
+                    s.save_copy(library)
+                });
+                if let Err(e) = result {
+                    leave.message = format!("Couldn’t save this dashboard. {e}");
+                    self.board_leave = Some(leave);
+                    self.dialog_choice.set(2);
+                    return;
+                }
+            } else {
+                leave.approved.insert(leave.revision);
+            }
+        }
+        let exit = leave.exit.clone();
+        if self.next_board(&leave, cx).is_some() {
+            self.review_next(leave, cx);
+            return;
+        }
+        // Re-enter the normal close path synchronously. Every non-dashboard
+        // guard (including unsaved query files and transactions) still runs.
+        leave.resuming = true;
+        self.board_leave = Some(leave);
+        match exit {
+            Exit::Tabs(id, tabs) if self.profile().is_some_and(|p| p.id == id) => {
+                self.close_tabs(tabs, window, cx)
+            }
+            Exit::Disconnect(id) if self.profile().is_some_and(|p| p.id == id) => {
+                self.disconnect(&Disconnect, window, cx)
+            }
+            Exit::Retarget(id)
+                if self
+                    .form
+                    .as_ref()
+                    .is_some_and(|f| f.editing.as_ref() == Some(&id)) =>
+            {
+                self.save_form(window, cx)
+            }
+            Exit::Remove(id) => {
+                if let Some(index) = self.profiles.iter().position(|p| p.id == id) {
+                    self.remove_profile(index, window, cx);
+                }
+            }
+            Exit::Quit => {
+                let leaving = std::mem::take(&mut self.leaving);
+                self.leave(leaving, cx);
+            }
+            Exit::Editor => self.close_board(window, cx),
+            _ => {}
+        }
+        self.board_leave = None;
+    }
+}

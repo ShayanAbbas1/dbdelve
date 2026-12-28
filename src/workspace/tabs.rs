@@ -2184,6 +2184,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.board_leave.is_some() {
+            self.cancel_board_leave(cx);
+            return;
+        }
         // A menu open from a dropdown or a cell closes on its own `escape`,
         // which this unscoped binding would otherwise beat to it and take
         // the dialog or form under the menu down instead.
@@ -2764,7 +2768,12 @@ impl Workspace {
         true
     }
 
-    fn close_tabs(&mut self, mut tabs: Vec<Tab>, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn close_tabs(
+        &mut self,
+        mut tabs: Vec<Tab>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.palette.is_some() {
             return;
         }
@@ -2798,7 +2807,7 @@ impl Workspace {
             return;
         }
         tabs.retain(|tab| !self.close_shared_view(*tab, window, cx));
-        if tabs.is_empty() {
+        if tabs.is_empty() || self.hold_tab_boards(&tabs, cx) {
             return;
         }
         let (mut dirty, clean): (Vec<Tab>, Vec<Tab>) = tabs
@@ -2917,6 +2926,9 @@ impl Workspace {
             return;
         }
         if self.held_for_shared_close(&[tab], cx) || self.close_shared_view(tab, window, cx) {
+            return;
+        }
+        if self.hold_tab_boards(&[tab], cx) {
             return;
         }
         if !self.held_for_edits(tab, AfterEdits::Close { deleting: None }, cx) {

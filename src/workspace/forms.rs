@@ -2787,6 +2787,7 @@ impl Workspace {
             let first = match front {
                 // Cancel, wherever a failed transaction's missing Commit puts it.
                 Some("end-transaction") => self.dialog_buttons().saturating_sub(1),
+                Some("board-leave") => self.dialog_buttons() - 1,
                 _ => first_choice(front),
             };
             self.dialog_choice.set(first);
@@ -2873,6 +2874,13 @@ impl Workspace {
             }
             Some("extension-mismatch") => 2,
             Some("stable-import") => self.stable_import_buttons(),
+            Some("board-leave") => {
+                if self.board_leave.as_ref().is_some_and(|l| l.save) {
+                    3
+                } else {
+                    2
+                }
+            }
             Some("unsaved") => 3,
             Some("about") => 4,
             // Forms with fields and a list of their own, which Tab moves the
@@ -3078,6 +3086,10 @@ impl Workspace {
             ("agent-audit", _) => _ = self.close_agent_audit(cx),
             ("discard", 0) => self.confirm_discard_close(window, cx),
             ("discard", _) => _ = self.cancel_discard_close(cx),
+            ("board-leave", choice) => {
+                let offset = usize::from(self.board_leave.as_ref().is_some_and(|l| !l.save));
+                self.answer_board_leave(choice + offset, window, cx);
+            }
             ("quit", 0) => self.confirm_quit(cx),
             ("quit", _) => _ = self.cancel_quit(cx),
             ("forget-file", 0) => self.confirm_forget_file(cx),
@@ -3481,8 +3493,47 @@ impl Workspace {
         ))
     }
 
-    /// A dialog asking one line, its buttons left to right, the last the
-    /// primary the ring opens on.
+    pub(super) fn render_board_leave(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let leave = self.board_leave.as_ref()?;
+        let cancel: (_, _, _, DialogAnswer) =
+            ("board-leave-cancel", "Cancel", Tone::Quiet, |w, _, cx| {
+                w.cancel_board_leave(cx)
+            });
+        let discard: (_, _, _, DialogAnswer) = (
+            "board-leave-discard",
+            "Discard",
+            Tone::Danger,
+            |w, window, cx| w.answer_board_leave(1, window, cx),
+        );
+        Some(if leave.save {
+            self.question(
+                "board-leave",
+                "Save dashboard?",
+                leave.message.clone(),
+                [
+                    cancel,
+                    discard,
+                    (
+                        "board-leave-save",
+                        "Save snapshot",
+                        Tone::Primary,
+                        |w, window, cx| w.answer_board_leave(0, window, cx),
+                    ),
+                ],
+                cx,
+            )
+        } else {
+            self.question(
+                "board-leave",
+                "Unsaved changes",
+                leave.message.clone(),
+                [cancel, discard],
+                cx,
+            )
+        })
+    }
+
+    /// Buttons are supplied left to right, with the primary action last.
     fn question<const N: usize>(
         &self,
         name: &'static str,
@@ -3497,12 +3548,21 @@ impl Workspace {
             .enumerate()
             .map(|(at, (id, label, tone, answer))| {
                 let workspace = cx.entity().downgrade();
+                let revision = self.board_leave.as_ref().map(|l| l.revision);
                 self.choice(
                     name,
                     N - 1 - at,
-                    button(id, label, tone, Control::Standard, t).on_click(move |_, window, cx| {
-                        _ = workspace.update(cx, |workspace, cx| answer(workspace, window, cx));
-                    }),
+                    button(id, label, tone, Control::Standard, t)
+                        .when(name == "board-leave", |b| {
+                            b.debug_selector(move || id.to_owned())
+                        })
+                        .on_click(move |_, window, cx| {
+                            _ = workspace.update(cx, |workspace, cx| {
+                                if revision == workspace.board_leave.as_ref().map(|l| l.revision) {
+                                    answer(workspace, window, cx);
+                                }
+                            });
+                        }),
                     t,
                 )
             });

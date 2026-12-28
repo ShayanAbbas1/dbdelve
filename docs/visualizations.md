@@ -465,6 +465,18 @@ unrelated columns happen to have the same name.
 
 ## Save and refresh
 
+A dot on a dashboard tab marks unsaved work. New dashboards, edits, new
+datasets and refreshed rows need saving. Exploring filters does not change
+a saved snapshot. Closing a tab, disconnecting, changing the connection
+target or quitting asks about each unsaved dashboard. **Save snapshot**
+stores a local copy with all its rows, without refresh SQL. A name already
+in use gets a numbered suffix. Cancel and choose **Save with refresh** on
+the board to preserve the query instead. Apply unfinished source edits
+before saving. Removing the connection also removes its library.
+
+DBDelve does not write unsaved dashboard rows to disk for automatic
+recovery. Save a board before restarting to reopen it from **Saved boards**.
+
 Choose **Save** to keep the layout and **all** board rows, including rows
 hidden by the selection, in a local JSON file for this connection. Treat
 that file as sensitive. Saving under the same title replaces the previous

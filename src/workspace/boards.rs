@@ -14,6 +14,8 @@ use std::sync::{
 };
 
 mod datasets;
+mod departure;
+pub(super) use departure::{Exit, Leave};
 mod drawing;
 mod edits;
 mod geography;
@@ -483,6 +485,7 @@ enum Page {
 }
 
 pub(crate) struct Studio {
+    saved: Option<departure::Checkpoint>,
     edits: edits::Edits,
     viewport: edits::Viewport,
     mirror: edits::Viewport,
@@ -523,6 +526,7 @@ impl Studio {
             Page::Library
         };
         Self {
+            saved: None,
             edits: Default::default(),
             viewport: Default::default(),
             mirror: Default::default(),
@@ -584,6 +588,7 @@ impl Studio {
             self.edits.forget_sql();
         }
         canvas.board = board;
+        self.checkpoint();
         self.editor = None;
         self.page = Page::View;
         self.feedback = Some(Ok("Saved locally".into()));
@@ -775,6 +780,9 @@ impl Workspace {
     }
 
     pub(super) fn close_board(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.board().is_some_and(|s| s.draft(cx)) && self.hold_boards(Exit::Editor, cx) {
+            return;
+        }
         let Some(studio) = self.board_mut() else {
             return;
         };
@@ -948,6 +956,7 @@ impl Workspace {
                                 .default_value(canvas.board.source.clone())
                         });
                         input.focus_handle(cx).focus(window, cx);
+                        cx.observe(&input, |_, _, cx| cx.notify()).detach();
                         studio.editor = Some(input);
                     } else if matches!(page, Page::Save | Page::Refresh) {
                         studio.queries = studio
@@ -970,6 +979,7 @@ impl Workspace {
                 Action::Load(i) => {
                     if let Some(board) = studio.library.as_ref().and_then(|l| l.boards.get(i)) {
                         studio.canvas = Some(Canvas::prepare(board.clone())?);
+                        studio.checkpoint();
                         studio.edits = Default::default();
                         studio.invalidate_review();
                         studio.library = None;

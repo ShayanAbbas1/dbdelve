@@ -647,6 +647,7 @@ pub(crate) struct Workspace {
     /// Something `profiles.toml` holds changed and is waiting on
     /// [`Self::remember_profiles_soon`]'s timer, so quitting writes it.
     pub(crate) profiles_unsaved: bool,
+    board_leave: Option<boards::Leave>,
     /// Whether Quit is asking first, a transaction being open that quitting
     /// would roll back.
     pub(crate) quit_prompt: bool,
@@ -897,6 +898,7 @@ impl Workspace {
             system_color_base: None,
             themes_revision: 0,
             profiles_unsaved: false,
+            board_leave: None,
             quit_prompt: false,
             leaving: Leaving::Quit,
             profiles_save: None,
@@ -2121,10 +2123,14 @@ impl Render for Workspace {
             self.menu_imports_rows = imports_rows;
             cx.set_menus(crate::app_menus(imports_rows));
         }
-        let edited = self
-            .profiles
-            .iter()
-            .any(|profile| profile.session.queries.iter().any(|tab| tab.dirty));
+        let edited = self.profiles.iter().any(|profile| {
+            profile.session.queries.iter().any(|tab| tab.dirty)
+                || profile
+                    .session
+                    .objects
+                    .iter()
+                    .any(|tab| matches!(&tab.body, ObjectBody::Board(s) if s.unsaved(cx)))
+        });
         if edited != self.window_edited {
             self.window_edited = edited;
             window.set_window_edited(edited);
@@ -2447,6 +2453,7 @@ impl Render for Workspace {
                         ("stable-import", self.render_stable_import(cx)),
                         // Closing the window asks from every surface.
                         ("quit", self.render_quit(cx)),
+                        ("board-leave", self.render_board_leave(cx)),
                     ],
                     window,
                     cx,
@@ -2524,6 +2531,7 @@ impl Render for Workspace {
                         ("stable-import", self.render_stable_import(cx)),
                         // Closing the window asks from every surface.
                         ("quit", self.render_quit(cx)),
+                        ("board-leave", self.render_board_leave(cx)),
                     ],
                     window,
                     cx,
@@ -3702,6 +3710,7 @@ impl Render for Workspace {
                             ("pending-run", self.render_pending_run(cx)),
                             ("queue-failure", self.render_queue_failure(cx)),
                             ("stale-edit", self.render_stale_edit(cx)),
+                            ("board-leave", self.render_board_leave(cx)),
                         ],
                         window,
                         cx,

@@ -320,10 +320,10 @@ impl Workspace {
     pub(crate) fn may_quit(&mut self, cx: &mut Context<Self>) -> bool {
         if self.open_transactions().is_empty() {
             self.quit_prompt = false;
-            return true;
+            return !self.hold_boards(boards::Exit::Quit, cx);
         }
         if self.quit_prompt {
-            return true;
+            return !self.hold_boards(boards::Exit::Quit, cx);
         }
         self.quit_prompt = true;
         cx.notify();
@@ -342,7 +342,9 @@ impl Workspace {
     /// The quit question's Quit.
     pub(crate) fn confirm_quit(&mut self, cx: &mut Context<Self>) {
         self.quit_prompt = true;
-        std::mem::take(&mut self.leaving).go(cx);
+        if !self.hold_boards(boards::Exit::Quit, cx) {
+            std::mem::take(&mut self.leaving).go(cx);
+        }
     }
 
     /// Close the quit question and keep going.
