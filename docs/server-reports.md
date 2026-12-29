@@ -9,6 +9,8 @@ choose **Run**. Run it again for a fresh snapshot. The usual result limit,
 connection mode and cancellation controls apply. No report runs in the
 background. If the connection is busy, use a second connection to the server.
 
+For resource usage and configuration, see [Server Status and Server Variables](server-status.md).
+
 ## Activity by database
 
 | Database | Process List | Blocking Sessions |

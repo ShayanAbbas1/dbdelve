@@ -15400,6 +15400,42 @@ fn launch_on_duckdb_holding<'a>(
     (workspace, cx)
 }
 
+#[gpui::test]
+fn server_status_and_variables_open_reviewable_tabs_and_run_on_request(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_duckdb_holding(cx, "CREATE TABLE entries(id INTEGER)");
+        cx.simulate_input("select 42");
+        let first = query_tab(&workspace, cx, |tab, _, _| tab.id);
+        for (count, (name, sql)) in [
+            ("Server Status", "duckdb_memory()"),
+            ("Server Variables", "duckdb_settings()"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            cx.simulate_keystrokes("secondary-shift-p");
+            settle(cx);
+            cx.simulate_input(name);
+            settle(cx);
+            press(cx, "enter");
+            assert!(buffer(&workspace, cx).contains(sql), "{name}");
+            assert!(editor_has_keyboard(&workspace, cx));
+            workspace.read_with(cx, |workspace, _| {
+                assert_eq!(workspace.profile().unwrap().session.history.len(), count);
+            });
+            cx.dispatch_action(crate::actions::RunQuery);
+            settle(cx);
+            assert!(answer(&workspace, cx).is_some(), "{name}");
+        }
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.activate_tab(Tab::Query(first), window, cx)
+        });
+        settle(cx);
+        assert_eq!(buffer(&workspace, cx), "select 42");
+        quit(workspace, cx);
+    });
+}
+
 /// A session moved on behind the modeless save panel still gets its rows, under
 /// every column they hold, rather than what its connection now says of a table
 /// of that name.
