@@ -35421,6 +35421,11 @@ fn table_maintenance_leaves_background_batches_parked(cx: &mut TestAppContext) {
                 .into_iter()
                 .find(|action| action.label() == "Check Table Integrity…")
                 .unwrap();
+            let active = workspace.active.unwrap();
+            workspace.profiles[active].id = "b".into();
+            assert!(!workspace.focus_for_draft("b", cx));
+            assert_eq!(workspace.active, Some(active));
+            workspace.profiles[active].id = "a".into();
             workspace.run_node_action(&node, check, window, cx);
             parked
         });
