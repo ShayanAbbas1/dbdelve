@@ -11,6 +11,11 @@ Choose a new file. DBDelve streams the utility's output to a private temporary
 file beside it, then publishes the completed backup without replacing an
 existing file. The result grid's row limit has no effect.
 
+On Windows, the backup grants access only to your account, even in a shared
+folder. DBDelve checks these permissions before streaming data. If the file
+system cannot enforce them, choose a folder on a volume that supports Windows
+access control lists, such as NTFS.
+
 Install matching native utilities on the PATH seen by DBDelve. On macOS a
 GUI launch can have a different PATH from a terminal.
 
@@ -68,7 +73,7 @@ AUTO_INCREMENT keys and cyclic foreign keys to avoid changed keys or partial imp
 | Engine | Duplicate Table behavior |
 | --- | --- |
 | PostgreSQL | LIKE includes defaults and indexes. Check identity counters and shared serial sequences. Foreign keys are omitted. |
-| MySQL and MariaDB | LIKE on local storage omits foreign keys and triggers. |
+| MySQL and MariaDB | LIKE on local storage omits foreign keys and triggers. A zero AUTO_INCREMENT key requires NO_AUTO_VALUE_ON_ZERO in the session. Otherwise the insert stops with error 1242 to prevent renumbering. |
 | SQLite | Copies the ordinary table definition in main. Separate indexes and triggers are omitted. Foreign keys still reference the original targets. |
 | DuckDB and SQL Server | Copies columns and types. Keys, defaults and indexes are omitted. |
 
@@ -84,3 +89,6 @@ destination and run the whole script when ready.
 - MySQL and MariaDB copy visible base tables and columns on the server.
   Metadata scripts over 2 MiB are refused. Each table is copied separately. Foreign keys, views, routines, triggers
   and grants are excluded. An error can leave a partial database.
+  If a row has a zero in an AUTO_INCREMENT column, enable
+  `NO_AUTO_VALUE_ON_ZERO` on the session before running the script. Otherwise
+  the insert fails with error 1242 to prevent the server from changing the key.

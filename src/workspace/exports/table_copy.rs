@@ -144,11 +144,12 @@ impl CopyRequest {
                 .or_else(|| destination.active_database())
                 .unwrap_or_else(|| self.schema.clone())
         };
-        if destination
-            .catalog_of(None)
-            .and_then(|catalog| catalog_relation(catalog, &schema, name))
-            .is_some()
-        {
+        if destination.catalog_of(None).is_some_and(|catalog| {
+            destination
+                .config
+                .target()
+                .copy_name_taken(catalog, &schema, name)
+        }) {
             return Err(
                 "This name already exists at the destination. Choose a different name or connection.",
             );

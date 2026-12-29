@@ -79,6 +79,38 @@ impl Target {
         ))
     }
 
+    // SQLite and DuckDB compare even quoted identifiers without regard
+    // to ASCII case. Leave server-dependent collations to the server.
+    fn same_table_name(self, left: &str, right: &str) -> bool {
+        match self.engine {
+            Engine::Sqlite | Engine::DuckDb => left.eq_ignore_ascii_case(right),
+            _ => left == right,
+        }
+    }
+
+    pub(crate) fn copy_name_taken(
+        self,
+        catalog: &crate::db::Catalog,
+        schema: &str,
+        name: &str,
+    ) -> bool {
+        catalog
+            .schemas
+            .iter()
+            .find(|entry| entry.name == schema)
+            .is_some_and(|entry| {
+                entry
+                    .relations
+                    .iter()
+                    .any(|relation| self.same_table_name(&relation.name, name))
+            })
+            || catalog.hidden_relations.get(schema).is_some_and(|hidden| {
+                hidden
+                    .iter()
+                    .any(|(other, _)| self.same_table_name(other, name))
+            })
+    }
+
     /// Server-side copies never round-trip the rows through the editor.
     /// CREATE ... LIKE preserves indexes but not foreign keys. Engines with
     /// SELECT INTO or CTAS only copy the result columns.
@@ -96,7 +128,7 @@ impl Target {
             || source.contains(char::is_control)
             || name.trim().is_empty()
             || name.chars().any(char::is_control)
-            || name.eq_ignore_ascii_case(source)
+            || self.same_table_name(name, source)
         {
             return Err("Choose a different, nonempty table name without control characters.");
         }
@@ -188,15 +220,22 @@ impl Target {
             if names.is_empty() {
                 return Err("There are no columns to copy.");
             }
-            let overriding = if engine == Engine::Postgres
-                && columns.iter().any(|column| engine.spec().numbers(column))
-            {
+            let numbered = columns.iter().find(|column| engine.spec().numbers(column));
+            let overriding = if engine == Engine::Postgres && numbered.is_some() {
                 " OVERRIDING SYSTEM VALUE"
             } else {
                 ""
             };
+            let guard = match (engine, numbered) {
+                (Engine::MySql | Engine::MariaDb, Some(column)) => {
+                    crate::db::duplicate_database::mysql_zero_guard(
+                        &engine.quote_identifier(&column.name),
+                    )
+                }
+                _ => String::new(),
+            };
             sql.push_str(&format!(
-                "\nINSERT INTO {to} ({names}){overriding} SELECT {names} FROM {from};"
+                "\nINSERT INTO {to} ({names}){overriding} SELECT {names} FROM {from}{guard};"
             ));
         }
         Ok(sql)
@@ -208,7 +247,7 @@ impl Target {
                 "LIKE includes indexes and defaults, but omits foreign keys. Serial defaults can share a sequence. Check identity counters after copying rows."
             }
             Engine::MySql | Engine::MariaDb => {
-                "LIKE copies indexes but omits foreign keys and triggers."
+                "LIKE omits foreign keys and triggers. Copying zero AUTO_INCREMENT keys requires NO_AUTO_VALUE_ON_ZERO."
             }
             Engine::Sqlite => {
                 "Copies the table definition without triggers or separate indexes. Foreign keys keep their original targets."
@@ -313,9 +352,44 @@ mod tests {
                 .unwrap();
             assert_eq!(draft, "CREATE TABLE `a.b`.`a``b` LIKE `a.b`.`t`;");
         }
-        assert!(pg.check_table_name("public", "t", "T").is_err());
+        assert!(pg.check_table_name("public", "t", "T").is_ok());
+        assert!(pg.check_table_name("public", "t", "t").is_err());
+        assert!(
+            Target::built_in(Engine::Sqlite)
+                .check_table_name("main", "t", "T")
+                .is_err()
+        );
         assert!(pg.check_table_name("public", "t", "t\n2").is_err());
         assert!(pg.check_table_name("public", "t", &"é".repeat(32)).is_err());
         assert!(!Target::built_in(Engine::ClickHouse).copies_table());
+    }
+
+    #[test]
+    fn mysql_table_copies_guard_auto_increment_and_skip_show_generated_columns() {
+        for engine in [Engine::MySql, Engine::MariaDb] {
+            let target = Target::built_in(engine);
+            let columns = [
+                column("id", Some("AUTO_INCREMENT")),
+                column("body", None),
+                column("virtual_col", Some("VIRTUAL GENERATED")),
+                column("stored_col", Some("STORED GENERATED")),
+                column("expression", Some("GENERATED ALWAYS AS (id * 2) STORED")),
+            ];
+            let draft = target
+                .duplicate_sql_for_columns("s", "t", "copy", Some(&columns), None)
+                .unwrap();
+            assert!(
+                draft.contains(
+                    "INSERT INTO `s`.`copy` (`id`, `body`) SELECT `id`, `body` FROM `s`.`t` WHERE "
+                ),
+                "{draft}"
+            );
+            assert!(draft.contains("NO_AUTO_VALUE_ON_ZERO"));
+            assert_eq!(crate::sql::queued_statements(engine, &draft, None).len(), 2);
+            let plain = target
+                .duplicate_sql_for_columns("s", "t", "copy", Some(&columns[1..]), None)
+                .unwrap();
+            assert!(plain.ends_with("INSERT INTO `s`.`copy` (`body`) SELECT `body` FROM `s`.`t`;"));
+        }
     }
 }
