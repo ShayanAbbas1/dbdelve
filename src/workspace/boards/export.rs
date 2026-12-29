@@ -216,7 +216,7 @@ impl From<&Canvas> for Report {
     fn from(c: &Canvas) -> Self {
         let mut summary = Vec::new();
         for (i, set) in c.sets.iter().enumerate() {
-            let count = coverage(&set.data, set.rows.len());
+            let count = c.dataset_coverage(i);
             summary.push(if c.sets.len() == 1 {
                 count
             } else {
@@ -1070,6 +1070,8 @@ mod tests {
         input.capped_from = Some(3);
         let source = include_str!("../../../docs/examples/monthly-revenue.luau");
         let mut c = Canvas::prepare(Board {
+            page_offset: None,
+            row_limit: Some(crate::agent::tools::DEFAULT_PREVIEW_ROWS),
             name: "Local".into(),
             source: source.into(),
             data: Arc::new(input),

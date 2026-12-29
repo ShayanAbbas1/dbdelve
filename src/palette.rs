@@ -4393,6 +4393,7 @@ pub(crate) fn row_limit_target(session: &Session) -> Option<(LimitTarget, Option
     }
     let tab = session.active_object()?;
     match &tab.body {
+        ObjectBody::Board(studio) => studio.row_limit_target(),
         ObjectBody::Relation { limit, .. } if !session.running(session.active) => {
             Some((LimitTarget::Relation(tab.id), *limit))
         }

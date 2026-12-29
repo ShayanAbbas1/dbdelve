@@ -335,11 +335,13 @@ all cards together or drill into a chart and inspect the matching records.
 [JSON and Luau grammar](visualizations.md). Change the title to save a separate board.
 Open **Dashboard → Interactive boards** to find your saved boards.
 
-A board can retain up to 2,000 fetched rows per dataset, with 512 columns
-and 4 MiB of data across all datasets. Boards support up to 36 cards and
-eight datasets. Lines, areas and scatter plots use up to 2,000 observations.
-Bars show up to 256 categories. Each target has space for 24 boards and
-16 MiB in total. These local files can contain sensitive rows and SQL literals.
+A board can keep all rows fetched by the grid. For linked boards, choose a
+preset, **Custom…** or **No limit** before refreshing. Save to remember the
+choice. No limit keeps all rows returned by each query and can use substantial
+memory and disk space. Aggregate in SQL when possible. Agent previews start
+at 2,000 rows and require approval for more, up to 100,000 and 4 MiB combined.
+Boards support 36 cards, eight datasets and 512 columns in total. Each target
+holds up to 24 boards. Local snapshots can contain sensitive rows and SQL.
 Review the source before saving it or keep a data-only copy. For eligible
 reads, **Refresh** asks before running the original query on a separate
 connection. Check the new data and save again to keep it. A board never

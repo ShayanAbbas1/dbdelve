@@ -336,7 +336,7 @@ mod tests {
     use super::*;
 
     fn canvas(rows: &[&[Option<&str>]]) -> Canvas {
-        Canvas::new(Board {extra:vec![],
+        Canvas::new(Board {page_offset:None, row_limit: Some(crate::agent::tools::DEFAULT_PREVIEW_ROWS),extra:vec![],
             name: "Orders".into(),
             source: r#"{"title":"Orders","filter":1,"range":0,"cards":[
                 {"kind":"kpi","title":"Rate","aggregate":"ratio","y":2,"denominator":3,"format":"percent"},

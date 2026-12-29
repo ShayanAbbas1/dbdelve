@@ -5899,6 +5899,7 @@ struct Shared {
     fed: Mutex<Fed>,
     /// Signalled whenever rows leave, for a push waiting under `bound`.
     room: Condvar,
+    ready: Condvar,
     bound: Option<usize>,
 }
 
@@ -5974,6 +5975,9 @@ impl Feed {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
         fed.rows.push(row);
+        if self.0.bound == Some(fed.rows.len()) {
+            self.0.ready.notify_one();
+        }
     }
 
     /// Keep the consumer's bound even when a worker delivers many rows
@@ -5993,7 +5997,30 @@ impl Feed {
                 .unwrap_or_else(PoisonError::into_inner);
             let room = bound - fed.rows.len();
             fed.rows.extend(rows.by_ref().take(room));
+            if fed.rows.len() == bound {
+                self.0.ready.notify_one();
+            }
         }
+    }
+
+    /// A worker consuming a bounded feed needs neither a copy of the
+    /// column metadata nor a wake-up for each row. Flush partial batches
+    /// on timeout so the worker can also poll for cancellation.
+    pub(crate) fn drain_batch(&self, wait: bool) -> (usize, usize, Vec<Row>) {
+        let mut fed = self.lock();
+        if wait {
+            fed = self
+                .0
+                .ready
+                .wait_timeout_while(fed, std::time::Duration::from_millis(10), |f| {
+                    Some(f.rows.len()) != self.0.bound
+                })
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        let rows = std::mem::take(&mut fed.rows);
+        self.0.room.notify_all();
+        (fed.set, fed.columns.len(), rows)
     }
 
     /// The rows since the last take, under the set's columns, typed once the
@@ -6071,6 +6098,25 @@ impl Feed {
     pub(crate) fn types(&self) -> Option<Vec<String>> {
         let fed = self.lock();
         (!fed.types.is_empty()).then(|| fed.types.clone())
+    }
+}
+
+/// A dashboard consumes its feed off the UI thread. Once column types
+/// arrive, finish any early spatial rows in place without copying the grid.
+pub(crate) fn render_fed_spatial(engine: Engine, result: &mut QueryResult) {
+    if engine != Engine::Postgres {
+        return;
+    }
+    let spatial: Vec<_> = result
+        .columns
+        .iter()
+        .map(|c| c.data_type.as_deref().is_some_and(is_spatial_type))
+        .collect();
+    if spatial.contains(&true) {
+        for row in &mut result.rows {
+            postgres::format_spatial_row(row, &spatial);
+        }
+        result.bytes = result.rows.iter().map(Row::text_len).sum();
     }
 }
 

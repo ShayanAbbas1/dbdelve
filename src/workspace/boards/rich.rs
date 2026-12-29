@@ -306,6 +306,9 @@ pub(super) fn heatmap(data: &db::QueryResult, card: &Card, rows: &[usize]) -> Vi
     // can otherwise turn a small result into millions of empty cells.
     x.truncate(COLUMNS);
     groups.truncate(ROWS);
+    // Keep only the displayed matrix alive, even with millions of distinct keys.
+    x.shrink_to_fit();
+    groups.shrink_to_fit();
     let mut totals = vec![Measure::default(); x.len() * groups.len()];
     let mut skipped = 0;
     for ((&row, i), j) in rows.iter().zip(xs).zip(ys) {
@@ -650,7 +653,7 @@ mod tests {
     use super::*;
 
     fn sample(rows: &[&[Option<&str>]]) -> Canvas {
-        Canvas::new(Board {extra:vec![],
+        Canvas::new(Board {page_offset:None, row_limit: Some(crate::agent::tools::DEFAULT_PREVIEW_ROWS),extra:vec![],
             name: "Test".into(),
             source: r#"{"title":"Test","cards":[
                 {"kind":"heatmap","title":"Totals","x":0,"group":1,"y":2,"aggregate":"sum","format":"usd"},
@@ -663,7 +666,7 @@ mod tests {
 
     #[test]
     fn grouped_ratios_use_complete_pairs_and_exclude_only_undefined_groups() {
-        let mut canvas = Canvas::new(Board {
+        let mut canvas = Canvas::new(Board {page_offset:None, row_limit: Some(crate::agent::tools::DEFAULT_PREVIEW_ROWS),
             extra: vec![],
             name: "Rates".into(),
             source: r#"{"title":"Rates","animate":true,"cards":[

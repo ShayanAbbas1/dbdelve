@@ -245,6 +245,7 @@ pub fn render_main_content(
                 pane,
                 mirrored,
                 live_available && pane == active_pane,
+                custom_limit,
                 profile,
                 // A diagram reads the connection's own database, so a tab of
                 // another one offers none.
@@ -1565,6 +1566,7 @@ fn render_object(
     pane: usize,
     mirrored: bool,
     live_available: bool,
+    custom_limit: Option<&(LimitTarget, Entity<InputState>)>,
     profile: &Profile,
     draws_diagrams: bool,
     disconnected: bool,
@@ -1590,6 +1592,7 @@ fn render_object(
                 &profile.name,
                 mirrored && row_panel.is_none(),
                 live_available,
+                custom_limit,
                 cx,
             ))
             .into_any_element();
@@ -4450,12 +4453,16 @@ pub(crate) fn row_limit_menu(
                 choice: QueryChoice::Limit(rows),
             }),
             LimitTarget::Relation(_) => Box::new(SetRowLimit { rows }),
+            LimitTarget::Board(revision) => {
+                Box::new(crate::actions::SetBoardLimit { revision, rows })
+            }
             LimitTarget::Default => Box::new(SetDefaultRowLimit { rows }),
         }
     };
     let id = match target {
         LimitTarget::Query(id) => gpui::ElementId::from(("query-limit", id.as_u64())),
         LimitTarget::Relation(id) => ("relation-limit", id).into(),
+        LimitTarget::Board(revision) => ("board-limit", revision).into(),
         LimitTarget::Default => "default-limit".into(),
     };
     button(id, label, Tone::Quiet, Control::Compact, t)

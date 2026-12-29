@@ -58335,6 +58335,8 @@ fn dashboard_draws_large_lines_and_areas_with_the_whole_input(cx: &mut TestAppCo
         let (data, _) = board_data::bounded_preview(&input, 100_000).unwrap();
         let start = std::time::Instant::now();
         let board = Board {
+            page_offset: None,
+            row_limit: Some(crate::agent::tools::DEFAULT_PREVIEW_ROWS),
             name: "Detail".into(),
             data,
             refresh: None,
@@ -58680,7 +58682,7 @@ fn returning_to_the_same_schema_does_not_restore_a_live_grant_or_a_pending_refre
             assert!(board.live_editing());
             assert_eq!(board.visible_rows(), 1);
             board.hold_refresh(42);
-            w.refresh_board(vec![source], 42, cx);
+            w.refresh_board(vec![source], 42, Some(2000), CancelToken::alongside(), cx);
             assert!(w.board().unwrap().refreshing(42));
             assert!(w.set_schema("other".into(), cx));
             assert!(!w.board().unwrap().live_editing());
@@ -59125,6 +59127,8 @@ fn save_and_refresh_let_you_review_all_eight_dashboard_queries(cx: &mut TestAppC
             w.sidebar_hidden = true;
             w.open_benchmark_board(
                 Board {
+                    page_offset: None,
+                    row_limit: Some(crate::agent::tools::DEFAULT_PREVIEW_ROWS),
                     name: "Birds".into(),
                     source: r#"{"title":"Birds","cards":[{"title":"Names","kind":"table"}]}"#
                         .into(),
@@ -59250,6 +59254,35 @@ fn dashboard_timer_waits_for_review_skips_hidden_tabs_and_stops(cx: &mut TestApp
 }
 
 #[gpui::test]
+fn dashboard_timer_defers_while_typing_a_custom_limit(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        resize_to(&workspace, cx, 1480., false);
+        run_in_front(&workspace, cx, "select name,id from birds");
+        click_selector(cx, "chart-results");
+        click_selector(cx, "new-board");
+        choose_dashboard_timer(cx);
+        click_selector(cx, "board-refresh-confirm");
+        let get = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |w, _| w.board().unwrap().row_limit_target().unwrap())
+        };
+        let target = get(cx).0;
+        cx.dispatch_action(crate::actions::CustomRowLimit { target });
+        settle(cx);
+        cx.simulate_input("12");
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(10));
+        settle(cx);
+        assert_eq!(get(cx).0, target);
+        cx.simulate_input("34");
+        press(cx, "enter");
+        assert_eq!(get(cx).1, Some(1234));
+        assert!(cx.debug_bounds("board-stop-refresh").is_none());
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn dashboard_timer_defers_during_range_gestures_and_preserves_undo(cx: &mut TestAppContext) {
     use gpui_component::slider::{SliderEvent, SliderValue};
     use std::time::Duration;
@@ -59342,6 +59375,138 @@ fn dashboard_timer_stops_after_a_scope_change_or_failed_read(cx: &mut TestAppCon
                 assert_eq!(w.board().unwrap().row_count(), if changed { 2 } else { 3 })
             });
         }
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn dashboard_manual_refresh_cancel_and_script_failure_keep_existing_rows(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(
+            cx,
+            "CREATE TABLE ticks(n INTEGER); WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<2001) INSERT INTO ticks SELECT n FROM seq;",
+        );
+        resize_to(&workspace, cx, 1450., false);
+        cx.dispatch_action(crate::actions::SetQueryLimit { rows: Some(2000) });
+        run_in_front(&workspace, cx, "SELECT n FROM ticks");
+        workspace.update_in(cx, |w,window,cx|w.open_board(r#"return dashboard{title="Rows",cards={data_table{title="All",data={columns={"n"},rows=rows(0)}}}}"#.into(),window,cx));
+        wait_for_board_script(&workspace, cx);
+        workspace.update(cx, |w, cx| {
+            w.board_mut().unwrap().hold_refresh(123);
+            cx.notify();
+        });
+        settle(cx);
+        click_selector(cx, "board-cancel-refresh");
+        workspace.update(cx, |w, cx| w.board_refreshed(123, Ok(vec![]), cx));
+        settle(cx);
+        let target = workspace.read_with(cx, |w, _| {
+            let studio = w.board().unwrap();
+            assert_eq!(studio.refresh_error(), Some(super::board_data::CANCELLED));
+            assert_eq!(studio.row_count(), 2000);
+            studio.row_limit_target().unwrap().0
+        });
+        let crate::actions::LimitTarget::Board(revision) = target else {
+            panic!()
+        };
+        cx.dispatch_action(crate::actions::SetBoardLimit {
+            revision,
+            rows: None,
+        });
+        settle(cx);
+        choose_dashboard_timer(cx);
+        click_selector(cx, "board-refresh-confirm");
+        wait_for_board_script(&workspace, cx);
+        workspace.read_with(cx, |w, _| {
+            let studio = w.board().unwrap();
+            assert_eq!(studio.row_count(), 2000);
+            assert!(
+                studio
+                    .refresh_error()
+                    .is_some_and(|s| s.contains("Kept the previous rows"))
+            );
+        });
+        assert!(cx.debug_bounds("board-stop-refresh").is_none());
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn dashboard_manual_limits_use_the_shared_control_and_no_limit_keeps_every_row(
+    cx: &mut TestAppContext,
+) {
+    use crate::actions::{CustomRowLimit, LimitTarget, SetBoardLimit, SetQueryLimit};
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(
+            cx,
+            "CREATE TABLE ticks(n INTEGER, note TEXT);
+        WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<100005)
+        INSERT INTO ticks SELECT n,printf('%060d',n) FROM seq;",
+        );
+        resize_to(&workspace, cx, 1350., false);
+        cx.dispatch_action(SetQueryLimit { rows: Some(2000) });
+        run_in_front(&workspace, cx, "SELECT n,note FROM ticks");
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_board(
+                r#"{"title":"Rows","cards":[{"kind":"kpi","title":"Rows","aggregate":"count"}]}"#
+                    .into(),
+                window,
+                cx,
+            )
+        });
+        settle(cx);
+        let state = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |w, _| {
+                let b = w.board().unwrap();
+                let (LimitTarget::Board(revision), limit) = b.row_limit_target().unwrap() else {
+                    panic!()
+                };
+                (revision, limit, b.row_count())
+            })
+        };
+        let (id, limit, n) = state(cx);
+        assert_eq!((limit, n), (Some(2000), 2000));
+        cx.dispatch_action(CustomRowLimit {
+            target: LimitTarget::Board(id),
+        });
+        settle(cx);
+        cx.simulate_input("100_003");
+        press(cx, "enter");
+        let (_, limit, n) = state(cx);
+        assert_eq!((limit, n), (Some(100003), 2000));
+        click_selector(cx, "board-refresh");
+        cx.dispatch_action(SetBoardLimit {
+            revision: id,
+            rows: None,
+        });
+        settle(cx);
+        assert_eq!(state(cx).1, Some(100003));
+        click_selector(cx, "board-refresh-confirm");
+        settle(cx);
+        assert_eq!(state(cx).2, 100003);
+        click_selector(cx, "board-refresh");
+        click_selector(cx, "board-row-limit");
+        cx.simulate_keystrokes("down enter");
+        settle(cx);
+        assert_eq!(state(cx).1, None);
+        click_selector(cx, "board-refresh-confirm");
+        settle(cx);
+        assert_eq!(state(cx).2, 100005);
+        assert!(cx.debug_bounds("board-refresh-limits").is_none());
+        click_selector(cx, "board-save");
+        click_selector(cx, "board-save-confirm");
+        click_selector(cx, "board-close");
+        click_selector(cx, "dashboard");
+        click_selector(cx, "open-boards");
+        click_selector(cx, "board-load-0");
+        let (_, limit, rows) = state(cx);
+        assert_eq!((limit, rows), (None, 100005));
+        click_selector(cx, "board-row-limit");
+        cx.simulate_keystrokes("down down enter");
+        settle(cx);
+        assert_eq!(state(cx).1, Some(100));
+        click_selector(cx, "board-refresh");
+        click_selector(cx, "board-refresh-confirm");
+        assert_eq!(state(cx).2, 100);
         quit(workspace, cx);
     });
 }
@@ -59746,7 +59911,7 @@ fn sensor_dashboard_example_filters_a_drawing_and_recalculates_on_reopen(cx: &mu
         let saved = workspace.read_with(cx, |w, _| {
             super::board_data::Library::load(w.profile().unwrap()).unwrap()
         });
-        let board = &saved.boards[0];
+        let board = saved.load_at(0).unwrap();
         assert_eq!(board.name, ALL);
         assert_eq!(board.source, SOURCE);
         assert!(board.refresh.is_none() && board.extra.is_empty());
@@ -62386,6 +62551,8 @@ fn benchmark_full_board(cx: &mut TestAppContext) {
                 })
                 .collect();
             let board = Board {
+                page_offset: None,
+                row_limit: Some(crate::agent::tools::DEFAULT_PREVIEW_ROWS),
                 name: kind.into(),
                 source: json!({"title":kind,"filter":"segment","cards":cards}).to_string(),
                 data: data[0].data.clone(),

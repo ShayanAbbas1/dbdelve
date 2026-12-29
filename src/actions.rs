@@ -111,8 +111,17 @@ pub(crate) struct SetRowLimit {
 pub(crate) enum LimitTarget {
     Query(gpui::EntityId),
     Relation(u64),
+    Board(u64),
     /// The Settings row limit every new tab starts from.
     Default,
+}
+
+/// A menu can still be open after switching tabs or revising a SQL review.
+#[derive(Clone, PartialEq, Eq, Action)]
+#[action(namespace = dbdelve, no_json)]
+pub(crate) struct SetBoardLimit {
+    pub(crate) revision: u64,
+    pub(crate) rows: Option<usize>,
 }
 
 /// The Settings row limit, `None` for no limit.

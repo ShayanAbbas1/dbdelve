@@ -370,6 +370,11 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let target = action.target;
+        if matches!(target, LimitTarget::Board(_))
+            && self.board().and_then(Studio::row_limit_target).map(|t| t.0) != Some(target)
+        {
+            return;
+        }
         if let LimitTarget::Query(editor) = target
             && !self.owns_query_editor(editor)
         {
@@ -439,6 +444,7 @@ impl Workspace {
             LimitTarget::Relation(_) => {
                 self.set_row_limit(&SetRowLimit { rows: Some(rows) }, window, cx)
             }
+            LimitTarget::Board(revision) => self.choose_board_limit(revision, Some(rows), cx),
             LimitTarget::Default => self.set_default_row_limit(Some(rows), cx),
         }
     }

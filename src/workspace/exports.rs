@@ -181,7 +181,7 @@ impl Workspace {
 
     /// A relation tab's page, when it may not be the whole relation: a later
     /// page, or a first one its row limit filled.
-    fn relation_page(&self, cx: &App) -> Option<Short> {
+    pub(super) fn relation_page(&self, cx: &App) -> Option<Short> {
         let tab = self.profile()?.session.active_object()?;
         let ObjectBody::Relation {
             query: QueryState::Complete { rows, .. },
@@ -1057,7 +1057,7 @@ fn missing_file_chooser_names_the_desktop_service_to_check() {
 
 /// The statement that fetches every row of a relation, through the gates
 /// `requery_relation` puts a page through.
-fn relation_refetch(
+pub(super) fn relation_refetch(
     engine: Engine,
     schema: &str,
     relation: &str,

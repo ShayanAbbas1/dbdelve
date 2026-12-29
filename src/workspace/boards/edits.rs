@@ -287,6 +287,9 @@ pub(super) struct Edits {
     share_changes: bool,
     id: u64,
     scope: Option<String>,
+    // Weak identities cover only the inputs shared during this grant.
+    // Undo and redo can revisit them without retaining their rows.
+    approved: Vec<std::sync::Weak<db::QueryResult>>,
     review: Option<(String, u64)>,
     undo: VecDeque<Step>,
     redo: Vec<Step>,
@@ -300,6 +303,7 @@ impl Default for Edits {
             share_changes: false,
             id: next_id(),
             scope: None,
+            approved: vec![],
             review: None,
             undo: VecDeque::new(),
             redo: Vec::new(),
@@ -454,6 +458,7 @@ impl Studio {
     pub(in crate::workspace) fn revoke_live_editing(&mut self) {
         if self.live_editing() || self.edits.review.is_some() {
             self.edits.scope = None;
+            self.edits.approved.clear();
             self.edits.share_changes = false;
             self.invalidate_review();
         }
@@ -520,7 +525,25 @@ impl Studio {
         {
             return Err(STALE.into());
         }
-        self.install_edit(Change::Edit, board, evaluated)
+        self.install_edit(Change::Edit, board, evaluated)?;
+        self.remember_shared_inputs();
+        Ok(())
+    }
+
+    fn remember_shared_inputs(&mut self) {
+        self.edits.approved.retain(|w| w.strong_count() != 0);
+        if let Some(canvas) = &self.canvas {
+            for data in canvas.board.datasets() {
+                if !self
+                    .edits
+                    .approved
+                    .iter()
+                    .any(|w| w.as_ptr() == Arc::as_ptr(data))
+                {
+                    self.edits.approved.push(Arc::downgrade(data));
+                }
+            }
+        }
     }
 
     fn install_edit(
@@ -535,7 +558,20 @@ impl Studio {
         // both navigation stacks and the displayed dashboard untouched.
         self.edits.changes = Some(Changes::between(current, &next));
         self.edits.share_changes = self.live_editing();
+        let restored = self.live_editing()
+            && change != Change::Edit
+            && next.board.datasets().any(|data| {
+                !current.board.datasets().any(|d| Arc::ptr_eq(d, data))
+                    && !self
+                        .edits
+                        .approved
+                        .iter()
+                        .any(|w| w.as_ptr() == Arc::as_ptr(data))
+            });
         self.edits.remember(change, current, &next.board);
+        if restored {
+            self.revoke_live_editing();
+        }
         self.schedule = None;
         self.canvas = Some(next);
         self.feedback = None;
@@ -799,7 +835,12 @@ impl Studio {
                                         && studio.pending.is_none()
                                         && studio.edits.pending.is_none()
                                     {
-                                        studio.edits.scope = Some(scope);
+                                        // Manual snapshots can be much larger than a tool receipt.
+                                        // Never extend an agent's access by changing a local row limit.
+                                        match studio.canvas.as_ref().unwrap().board.validate_size() {
+                                            Ok(()) => {studio.edits.scope = Some(scope);studio.remember_shared_inputs();},
+                                            Err(_) => studio.feedback = Some(Err("This result exceeds the live editing budget. Use a smaller preview or aggregate in SQL to share it.".into())),
+                                        }
                                     }
                                     studio.invalidate_review();
                                     cx.notify();
@@ -915,6 +956,24 @@ mod tests {
         let inputs = canvas.edit_inputs(&board, Some(step));
         let result = evaluate_edit(&board.source, &inputs).unwrap();
         studio.install_edit(change, board, result).unwrap();
+    }
+
+    #[test]
+    fn redo_revokes_a_new_grant_when_restoring_previously_unshared_rows() {
+        let mut s = studio();
+        s.edits.scope = Some("scope".into());
+        let extra = Dataset {
+            data: Arc::new(db::result(&["x"], &[&[Some("2")]])),
+            refresh: None,
+        };
+        edit(&mut s, SOURCE, vec![extra]).unwrap();
+        restore(&mut s, Change::Undo);
+        assert!(s.live_editing());
+        s.revoke_live_editing();
+        s.edits.scope = Some("new".into());
+        s.remember_shared_inputs();
+        restore(&mut s, Change::Redo);
+        assert!(!s.live_editing());
     }
 
     #[test]

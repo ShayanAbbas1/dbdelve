@@ -144,10 +144,10 @@ a region and a range of months to recalculate the whole board.
   Formatting affects only the display and never converts currencies.
 - A `table` shows six rows and 12 columns per page. Use **Previous columns**
   and **Next columns** for wide results. Omit `x`, `y` and `aggregate`.
-- A board accepts one to eight datasets. Grid snapshots keep up to 2,000
-  fetched rows each. Agent previews default to 2,000 and can reach 100,000
-  per approved read. Together they can have up to 512 columns and 4 MiB of
-  serialized data. Lines, areas and scatter plots use the selected rows.
+- A board accepts one to eight datasets and 512 columns in total. Grid
+  snapshots keep all fetched rows. Agent previews default to 2,000 and
+  can reach 100,000 per approved read with 4 MiB across the board.
+  Lines, areas and scatter plots use the selected rows.
   Dense lines and areas retain the first, lowest, highest and last values
   in each screen column while drawing. Hover and exports use the full data.
   Single lines above 256 points omit dots. Bars show up to
@@ -494,10 +494,10 @@ aggregation** rejects the original and asks the agent to group the data in SQL.
 10,000. Prefer database aggregates when you need trends or totals.
 
 DBDelve checks memory before an extended fetch. Low or unknown headroom
-restores the default cap. The dashboard still has a 4 MiB combined data
-budget and a 512-column limit. If a larger snapshot exceeds the budget,
-DBDelve keeps the first 2,000 rows only when they fit. Refreshes use the
-default cap. These limits affect local fetching and leave the SQL intact.
+restores the default cap. Agent previews and live editing have a 4 MiB
+combined data budget and a 512-column limit. If a larger preview exceeds
+the budget, DBDelve keeps the first 2,000 rows only when they fit. Manual
+refresh settings never change an agent's permission.
 
 Read each chart’s row label alongside the plotted point count and any
 partial or skipped warnings. “First 2,000 rows · 12 points” means 12 points
@@ -528,7 +528,11 @@ or opening enough new proposals to expire the old ones.
 ### Edit an open dashboard with an agent
 
 With the MCP server on, select the shared connection and open the
-dashboard. Choose **Live editing** in that tab and confirm once. In chat,
+dashboard. Live editing supports up to 100,000 rows per dataset and 4 MiB
+combined. Undo and redo preserve access to rows already shared under the
+current grant. Restoring other rows turns sharing off.
+
+Choose **Live editing** in that tab and confirm once. In chat,
 choose the dashboard’s connection in the composer and try “Add a seven-day moving average to
 this dashboard. Keep my filters and the existing cards.” A connected
 external MCP client can do the same. You can grant access to a saved board
@@ -688,19 +692,18 @@ DBDelve does not write unsaved dashboard rows to disk for automatic
 recovery. Save a board before restarting to reopen it from **Saved boards**.
 
 Choose **Save** to keep the layout and **all** board rows, including rows
-hidden by the selection, in a local JSON file for this connection. Treat
+hidden by the selection, in a local file for this connection. Treat
 that file as sensitive. Saving under the same title replaces the previous
 board. Edit the title to keep a separate copy. The library holds up to
-24 boards and 16 MiB per connection. Each refresh statement is limited to 128 KiB.
+24 boards per connection. Each refresh statement is limited to 128 KiB.
 
-Existing boards still open. Newly saved boards go into a separate version 2
-file. Older builds can read their original library and cannot see version 2
-boards. Replacing or deleting a legacy board removes that entry from the
-old library. If both versions have a board by the same name, the older
-entry is labeled separately. If saving from an older build puts the two
-files over the combined limit, you can still inspect and delete boards
-until they fit. A title computed after filtering does not
-rename the saved board.
+Existing libraries still open. The original and version 2 files keep their
+16 MiB combined budget. Larger snapshots, grid pages and boards with a
+different refresh limit use individual version 3 JSON Lines files. The library reads
+only their summaries until you open a board. Older builds cannot see these
+files. Replacing or deleting an older board removes its original entry.
+If two versions use the same name, the library labels them separately.
+A title computed after filtering does not rename the saved board.
 
 Saving a chart or board and refreshing a board require a matching saved
 connection. If another window removed or changed that connection, you
@@ -727,10 +730,22 @@ reconnect or complete a new switch first.
 To update a linked board, choose **Refresh**, review the SQL and choose
 **Run query** or **Run all queries**. DBDelve checks the connection and
 runs the reads separately from your editor. A changed column list requires
-a new board. Refresh fetches up to 2,000 rows per read. This can expand a
-small MCP sample or shrink a larger one-time preview. If any read
-fails or the combined results exceed the board limits, the message names
-the dataset (D0, D1, …) and all original snapshots remain in place. Save again to keep the updated rows.
+a new board. If a read or a scripted card fails, the original snapshots remain in place.
+
+Choose a preset, **Custom…** or **No limit** just as in the editor and grid.
+The choice applies to the next refresh of each dataset. A board made from
+the grid starts with its current limit. A board from an agent starts at
+2,000 even after a larger one-time preview. Save to keep the choice and rows.
+Changing the limit stops auto-refresh. Refreshing a grid page starts at the
+first row of the reviewed query.
+
+**No limit** keeps every row returned by the query, including results above
+100,000 rows or 4 MiB. A LIMIT in your SQL still applies. More rows use
+more memory and disk space. For trends or totals, group in SQL. Cancel a
+refresh to keep your current data. If memory becomes low or cannot be checked
+during an extended read, DBDelve stops the refresh and keeps the old rows.
+The script sandbox, computed series and individual chart display limits
+still apply.
 
 ### Refresh on a timer
 

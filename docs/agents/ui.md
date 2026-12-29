@@ -621,8 +621,11 @@ commit slider drags on release, bump the revision on change and leave
 selections out of saved boards. Mirrored panes remain read-only. Its output uses separate
 computed projections and validated drawing instructions. Save the script
 and raw snapshots, leaving all computed rows and drawings transient.
-New files use the version 2 library. Check both revisions when writing so
-a legacy application can keep reading the original format.
+Keep legacy and version 2 library files bounded. Individual version 3
+JSON Lines snapshots store one summary followed by the board. List only
+summaries, stream the selected board, and check all revisions under the
+profile lock before installing changes. Only user-confirmed refreshes can
+use No limit. Keep agent previews and live editing within their own budgets.
 
 Large boards use a GPUI list of variable-height rows. Preserve the first
 visible card when a pane's width changes. Run `benchmark_full_board` in

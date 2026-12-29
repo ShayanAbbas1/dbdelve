@@ -3481,6 +3481,7 @@ impl Render for Workspace {
                     .on_action(cx.listener(Self::set_row_limit))
                     .on_action(cx.listener(Self::query_menu))
                     .on_action(cx.listener(Self::set_query_limit))
+                    .on_action(cx.listener(Self::set_board_limit))
                     .on_action(cx.listener(Self::pick_edit_mode))
                     .on_action(cx.listener(Self::refresh_active_relation))
                     .on_action(cx.listener(Self::next_page))

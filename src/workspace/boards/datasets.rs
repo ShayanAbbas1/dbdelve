@@ -59,7 +59,7 @@ fn linked(sets: &[Projection], from: usize, column: usize, to: usize) -> Option<
 
 impl Canvas {
     pub(super) fn new(board: Board) -> Result<Self, String> {
-        board.validate_size()?;
+        board.validate_local()?;
         let columns: Vec<_> = board.datasets().map(|d| d.columns.as_slice()).collect();
         let spec = visual::parse_columns(&board.source, &columns)?;
         let mut canvas = Self::from_spec(board, spec);
@@ -139,6 +139,7 @@ impl Canvas {
             return Err("Columns changed. Start a new board from the latest result.".into());
         }
         let mut board = self.board.clone();
+        board.page_offset = None;
         board.data = data[0].clone();
         for (dataset, rows) in board.extra.iter_mut().zip(data.into_iter().skip(1)) {
             dataset.data = rows;
@@ -373,6 +374,8 @@ mod tests {
 
     fn example() -> Canvas {
         Canvas::new(Board {
+            page_offset: None,
+            row_limit: Some(crate::agent::tools::DEFAULT_PREVIEW_ROWS),
             name: "Pipeline".into(),
             source: r#"{"title":"Pipeline","filter":0,"range":1,"cards":[
                 {"kind":"kpi","title":"Events","aggregate":"count"},

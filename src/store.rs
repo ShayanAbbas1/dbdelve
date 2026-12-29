@@ -3021,7 +3021,7 @@ pub(crate) fn write_file(path: &Path, contents: &str) -> Result<(), String> {
     )
 }
 
-fn write_file_with(
+pub(crate) fn write_file_with(
     path: &Path,
     write: impl FnOnce(&mut fs::File) -> io::Result<()>,
     install: impl FnOnce(&Path, &Path) -> io::Result<()>,

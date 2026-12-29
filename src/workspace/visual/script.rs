@@ -295,6 +295,9 @@ fn environment<'a>(
         let meta = lua.create_table()?;
         let mut positions = HashMap::with_capacity(input.rows.len());
         for (i, &index) in input.rows.iter().enumerate() {
+            if i % 256 == 0 {
+                check_time(start)?;
+            }
             if index >= data.rows.len() {
                 return Err(Error::runtime("A filtered row is outside the result."));
             }
@@ -386,11 +389,11 @@ pub(super) fn run_with_values(
     if !(1..=MAX_DATASETS).contains(&inputs.len()) {
         return Err(format!("Choose 1–{MAX_DATASETS} input datasets."));
     }
-    board_data::check_combined(
-        inputs
-            .iter()
-            .map(|i| (i.rows.len(), i.data.columns.len(), i.data.bytes)),
-    )?;
+    // Input rows are owned by the local board. Agent receipts are checked
+    // before opening. Computed series still have their own sandbox budget.
+    if inputs.iter().map(|i| i.data.columns.len()).sum::<usize>() > board_data::MAX_COLUMNS {
+        return Err("Use up to 512 columns across input datasets.".into());
+    }
     execute(source, inputs, values).map_err(|e| format!("Luau error · {}", message(&e)))
 }
 

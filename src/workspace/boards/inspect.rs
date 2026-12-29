@@ -145,7 +145,16 @@ impl Canvas {
                 .iter()
                 .chain(computed)
                 .enumerate()
-                .map(|(i, set)| set.schema(i, i >= self.sets.len()))
+                .map(|(i, set)| {
+                    let mut schema = set.schema(i, i >= self.sets.len());
+                    if i == 0
+                        && let Some(offset) = self.board.page_offset
+                    {
+                        schema["partial"] = true.into();
+                        schema["page_offset"] = offset.into();
+                    }
+                    schema
+                })
                 .collect(),
         );
         if let Some(cards) = report.get_mut("cards").and_then(Value::as_array_mut) {
@@ -334,6 +343,8 @@ mod tests {
 
     fn board(data: db::QueryResult, source: &str) -> Board {
         Board {
+            page_offset: None,
+            row_limit: Some(crate::agent::tools::DEFAULT_PREVIEW_ROWS),
             name: "Private local name".into(),
             data: Arc::new(data),
             refresh: None,

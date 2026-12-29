@@ -8,7 +8,11 @@ use crate::result_grid::ResultScope;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-// A grant must never carry over to a grid, calculated data or a refresh.
+mod snapshots;
+use snapshots::Entry;
+const STALE: &str = "Saved boards changed in another tab or window. Reopen the review.";
+
+// A one-time agent grant never carries over to a refresh.
 pub(super) use crate::agent::tools::DEFAULT_PREVIEW_ROWS as LIMIT;
 use crate::agent::tools::MAX_PREVIEW_ROWS;
 // A hard limit per file on read and across both files when saving a board.
@@ -26,6 +30,8 @@ pub(super) const PREVIEW: db::PreviewBudget = db::PreviewBudget {
     columns: MAX_COLUMNS,
     sample_rows: 5,
 };
+pub(super) const CANCELLED: &str = "Refresh cancelled. Kept the previous rows.";
+const MEMORY: &str = "Refresh stopped because available memory is low or could not be measured. Kept the previous rows. Choose a smaller limit or aggregate in SQL.";
 const INVALID: &str = "The saved boards could not be read. The file was left unchanged.";
 const LARGE: &str = "Use up to 100,000 approved rows per dataset and 512 columns and 4 MiB across the board. Aggregate larger results in SQL.";
 const CHANGED: &str =
@@ -39,6 +45,13 @@ const REFUSED: &str =
 #[serde(deny_unknown_fields)]
 pub(super) struct Board {
     pub(super) name: String,
+    // Missing on older boards. Only an explicit null means No limit.
+    #[serde(default = "default_limit", skip_serializing_if = "is_default_limit")]
+    pub(super) row_limit: Option<usize>,
+    /// D0 may be one page of an object tab. A confirmed refresh runs the
+    /// generated unpaged read, so the original offset no longer applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) page_offset: Option<usize>,
     pub(super) source: String,
     #[serde(with = "dataset")]
     pub(super) data: Arc<db::QueryResult>,
@@ -56,7 +69,30 @@ pub(super) struct Dataset {
     pub(super) refresh: Option<Source>,
 }
 
+fn default_limit() -> Option<usize> {
+    Some(LIMIT)
+}
+fn is_default_limit(limit: &Option<usize>) -> bool {
+    *limit == default_limit()
+}
+
 impl Board {
+    pub(super) fn validate_local(&self) -> Result<(), String> {
+        if self.extra.len() >= visual::MAX_DATASETS
+            || self.datasets().any(|d| d.columns.is_empty())
+            || self.datasets().map(|d| d.columns.len()).sum::<usize>() > MAX_COLUMNS
+        {
+            return Err("Use up to eight results with 512 columns across the dashboard.".into());
+        }
+        if self
+            .row_limit
+            .is_some_and(|n| !(1..=explorer::MAX_ROW_LIMIT).contains(&n))
+        {
+            return Err("Invalid dashboard row limit.".into());
+        }
+        Ok(())
+    }
+
     fn parts(&self) -> impl Iterator<Item = (&Arc<db::QueryResult>, Option<&Source>)> {
         std::iter::once((&self.data, self.refresh.as_ref()))
             .chain(self.extra.iter().map(|d| (&d.data, d.refresh.as_ref())))
@@ -218,6 +254,7 @@ mod dataset {
     }
 }
 
+#[cfg(test)]
 pub(super) fn bounded(result: &db::QueryResult) -> Result<Arc<db::QueryResult>, String> {
     bounded_with_size(result).map(|(data, _)| data)
 }
@@ -286,6 +323,7 @@ fn target(id: &str, config: &ConnectionConfig) -> String {
 
 /// A window can retain a connection removed in another window. A missing
 /// snapshot file alone cannot distinguish that case from a first save.
+#[derive(Clone)]
 pub(super) struct Owner {
     pub(super) id: String,
     target: String,
@@ -454,13 +492,49 @@ impl Source {
         // Use the exact submission for the grid in front. Never infer the
         // source from today's editor text or reconstruct a filter from UI.
         let engine = profile.config.engine();
+        let generated;
         let statement = match session.active_object() {
             Some(object) => match &object.body {
                 ObjectBody::Relation {
-                    sent_from: Some((sent, before)),
+                    sent_from: Some((_, before)),
                     stale: false,
+                    filter,
+                    sort,
+                    structure,
+                    limit,
+                    offset,
                     ..
-                } if sql::is_generated_select(engine, before) => sent.as_str(),
+                } if sql::is_generated_select(engine, before) => {
+                    // As in Export all, discard only DBDelve's own pagination.
+                    // Verify the controls still reproduce the original request.
+                    let original = crate::filter::relation_sql(
+                        engine,
+                        &object.schema,
+                        &object.name,
+                        filter,
+                        sort,
+                        *limit,
+                        *offset,
+                    );
+                    if &original != before {
+                        return None;
+                    }
+                    let key = match structure {
+                        StructureState::Loaded(s) => s.row_key(),
+                        _ => Vec::new(),
+                    };
+                    generated = exports::relation_refetch(
+                        engine,
+                        &object.schema,
+                        &object.name,
+                        filter,
+                        sort,
+                        &key,
+                    )
+                    .ok()?
+                    .sql;
+                    generated.as_str()
+                }
                 _ => return None,
             },
             None => session.active_query_tab()?.snapshot_refresh(engine, cx)?.1,
@@ -506,7 +580,8 @@ impl Source {
         &self,
         config: &ConnectionConfig,
         connection: &Connection,
-        budget: &mut Budget,
+        limit: Option<usize>,
+        cancel: &CancelToken,
     ) -> Result<Arc<db::QueryResult>, String> {
         // The file is user-editable. Revalidate on the new session just before
         // dispatch, including the server's version-dependent function list.
@@ -517,30 +592,149 @@ impl Source {
         if database != self.database || schema != self.schema {
             return Err(CHANGED.into());
         }
-        let result = connection
-            .query(
-                &self.sql,
-                &CancelToken::default(),
-                db::Fetch {
-                    limit: Some(LIMIT),
-                    preview: Some(PREVIEW),
-                    reads_only: sql::stoppable(config.engine(), &self.sql),
-                    skip_edit_target: true,
-                    ..Default::default()
-                },
-            )
-            .map_err(
-                |_| "Could not refresh this read. Check the query and connection in the editor.",
-            )?;
-        if result.stopped == Some(db::Stopped::Cancelled) {
-            return Err("Refresh cancelled. Kept the previous rows.".into());
-        }
+        let result = self.stream(connection, config.engine(), limit, cancel)?;
         if !self.same_columns(&result) || !result.rest.is_empty() {
             return Err(
                 "The result columns changed. Create a new board from the updated result.".into(),
             );
         }
-        sample_into(&result, budget, LIMIT)
+        Ok(Arc::new(result))
+    }
+
+    // The producer must always have a consumer, even while a driver is
+    // cancelling. Otherwise a full feed could prevent cancellation itself.
+    fn stream(
+        &self,
+        connection: &Connection,
+        engine: db::Engine,
+        limit: Option<usize>,
+        cancel: &CancelToken,
+    ) -> Result<db::QueryResult, String> {
+        use std::time::{Duration, Instant};
+        if cancel.is_asked() {
+            return Err(CANCELLED.into());
+        }
+        if preview::low_memory(limit) {
+            return Err(MEMORY.into());
+        }
+        let feed = db::Feed::bounded(1024);
+        let mut rows = Vec::new();
+        let mut failure = None;
+        let mut check = Instant::now();
+        let mut received = 0usize;
+        let result = std::thread::scope(|scope| {
+            let query = std::thread::Builder::new()
+                .spawn_scoped(scope, || {
+                    connection.query_unplaced(
+                        &self.sql,
+                        cancel,
+                        db::Fetch {
+                            limit,
+                            feed: Some(&feed),
+                            reads_only: sql::stoppable(engine, &self.sql),
+                            skip_edit_target: true,
+                            ..Default::default()
+                        },
+                    )
+                })
+                .map_err(|_| "Could not start a refresh worker.".to_owned())?;
+            let mut stopper: Option<std::thread::JoinHandle<()>> = None;
+            let mut seen = 0usize;
+            let mut stopped_at: Option<Instant> = None;
+            loop {
+                let finished = query.is_finished();
+                let (set, columns, mut batch) = feed.drain_batch(!finished);
+                seen = seen.saturating_add(batch.len());
+                if let Some(limit) = limit {
+                    batch.truncate(limit.saturating_sub(rows.len()));
+                }
+                if set > 1 || columns > MAX_COLUMNS {
+                    failure = Some("The result columns changed. Kept the previous rows.");
+                }
+                if check.elapsed() >= Duration::from_millis(100) || received >= 8 * 1024 * 1024 {
+                    if preview::low_memory(limit) {
+                        failure = Some(MEMORY);
+                    }
+                    check = Instant::now();
+                    received = 0;
+                }
+                if failure.is_none() && !cancel.is_asked() && !batch.is_empty() {
+                    if rows.try_reserve(batch.len()).is_err() {
+                        failure = Some(MEMORY);
+                    } else {
+                        received = received.saturating_add(
+                            batch
+                                .iter()
+                                .map(|r| {
+                                    r.text_len() + size_of::<db::Row>() + r.len() * size_of::<u32>()
+                                })
+                                .sum::<usize>(),
+                        );
+                        rows.extend(batch);
+                    }
+                }
+                if finished {
+                    break;
+                }
+                if (failure.is_some() || cancel.is_asked())
+                    && stopped_at.is_none_or(|at| at.elapsed() >= Duration::from_secs(1))
+                    && stopper.as_ref().is_none_or(|s| s.is_finished())
+                {
+                    cancel.ask();
+                    let connection = connection.clone();
+                    let token = cancel.clone();
+                    stopper = std::thread::Builder::new()
+                        .spawn(move || {
+                            let _ = connection.cancel(&token);
+                        })
+                        .ok();
+                    stopped_at = Some(Instant::now());
+                }
+            }
+            let result = query
+                .join()
+                .map_err(|_| "Refresh worker failed.".to_owned())?;
+            Ok::<_, String>((result, seen))
+        })?;
+        let (result, seen) = result;
+        if let Some(reason) = failure {
+            return Err(reason.into());
+        }
+        if cancel.is_asked() {
+            return Err(CANCELLED.into());
+        }
+        let mut result = result.map_err(
+            |_| "Could not refresh this read. Check the query and connection in the editor.",
+        )?;
+        if result.stopped == Some(db::Stopped::Cancelled) {
+            return Err(CANCELLED.into());
+        }
+        if !rows.is_empty() {
+            if !result.rows.is_empty() {
+                return Err("The query returned more than one result.".into());
+            }
+            result.rows = rows;
+        }
+        if limit.is_none() && (result.stopped.is_some() || result.capped_from.is_some()) {
+            return Err("The driver returned a partial result. Kept the previous rows.".into());
+        }
+        // Some metadata commands return a complete result without ever
+        // consulting Fetch. Enforce the selection on both delivery paths.
+        let total = seen.max(result.rows.len());
+        if let Some(limit) = limit
+            && total > limit
+        {
+            result.rows.truncate(limit);
+            if result.stopped.is_none() {
+                result.capped_from.get_or_insert(total);
+            }
+            result.bytes = result.rows.iter().map(db::Row::text_len).sum();
+        }
+        db::render_fed_spatial(engine, &mut result);
+        if preview::low_memory(limit) {
+            return Err(MEMORY.into());
+        }
+        Ok(result)
     }
 }
 
@@ -551,6 +745,8 @@ impl Workspace {
         &mut self,
         sources: Vec<Source>,
         revision: u64,
+        limit: Option<usize>,
+        cancel: CancelToken,
         cx: &mut Context<Self>,
     ) {
         if !(1..=visual::MAX_DATASETS).contains(&sources.len()) {
@@ -599,26 +795,46 @@ impl Workspace {
                 let (connection, _) = opening
                     .await
                     .map_err(|_| "Could not open a separate read connection for this board.")?;
-                let mut lane = Some((connection, config, Budget::default()));
+                let mut lane = Some((connection, config));
                 let mut results = Vec::with_capacity(sources.len());
                 for (index, source) in sources.iter().enumerate() {
                     let active = workspace.read_with(cx, |w, _| current(w)).unwrap_or(false);
                     let request = source.clone();
+                    let token = cancel.clone();
                     let more = index + 1 < sources.len();
                     let result;
                     (lane, result) = spawn_blocking(cx.background_executor(), move || {
                         // Release the driver on this worker, even on error or close.
-                        let (connection, config, mut budget) = lane.ok_or(CHANGED)?;
+                        let (connection, config) = lane.ok_or(CHANGED)?;
                         if !active {
                             return Err(CHANGED.to_string());
                         }
                         let result = request
-                            .read(&config, &connection, &mut budget)
+                            .read(&config, &connection, limit, &token)
                             .map_err(|e| format!("D{index} · {e}"))?;
-                        Ok((more.then_some((connection, config, budget)), result))
+                        Ok((more.then_some((connection, config)), result))
                     })
                     .await?;
                     results.push(result);
+                }
+                if cancel.is_asked() {
+                    return Err(CANCELLED.to_string());
+                }
+                // Evaluate a refreshed script against the reconciled selection
+                // before making the new snapshot visible or changing grants.
+                let job = workspace
+                    .update(cx, |w, cx| {
+                        if !current(w) {
+                            return Err(CHANGED.to_string());
+                        }
+                        w.stage_board_script(revision, &results, cx)
+                    })
+                    .map_err(|_| CHANGED)??;
+                if let Some(job) = job {
+                    let output = job.await?;
+                    workspace
+                        .update(cx, |w, _| w.accept_board_script(revision, output))
+                        .map_err(|_| CHANGED)??;
                 }
                 Ok(results)
             }
@@ -645,7 +861,17 @@ struct SavedBoards {
     boards: Vec<Board>,
 }
 
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.chars().count() <= 100
+        && name.trim() == name
+        && !name.chars().any(char::is_control)
+}
+
+#[derive(Clone)]
 pub(super) struct Library {
+    snapshots: Vec<snapshots::File>,
+    labels: Vec<Entry>,
     pub(super) boards: Vec<Board>,
     // The tail of boards comes from the old file. Preserve those original
     // names separately so temporary labels never rename unrelated entries.
@@ -691,10 +917,13 @@ impl Library {
         let directory = store::query_directory(id)?;
         let path = directory.join(format!(".boards-v2-{}.json", owner.target));
         let legacy_path = directory.join(format!(".boards-{}.json", owner.target));
-        let files = {
+        let (files, snapshots) = {
             // A replacement may move a board between the two files.
             let _lock = store::lock_profiles()?;
-            read_libraries(&path, &legacy_path)?
+            (
+                read_libraries(&path, &legacy_path)?,
+                snapshots::list(&owner)?,
+            )
         };
         let current = match &files[0] {
             Some(text) => {
@@ -711,6 +940,8 @@ impl Library {
             None => Vec::new(),
         };
         let mut library = Self {
+            snapshots,
+            labels: vec![],
             boards: Vec::new(),
             legacy_names: Vec::new(),
             path,
@@ -721,9 +952,9 @@ impl Library {
         for boards in [&current, &legacy] {
             let mut names = HashSet::new();
             if boards.len() > MAX_BOARDS
-                || boards
-                    .iter()
-                    .any(|b| !names.insert(&b.name) || !library.valid(b))
+                || boards.iter().any(|b| {
+                    !names.insert(&b.name) || !library.valid(b) || b.validate_size().is_err()
+                })
             {
                 return Err(INVALID.into());
             }
@@ -762,16 +993,65 @@ impl Library {
         }
         current.extend(legacy);
         self.boards = current;
+        self.relabel();
+    }
+
+    // If an older client has reused a name, expose both independent
+    // snapshots. Never rewrite the older file to disambiguate display names.
+    fn relabel(&mut self) {
+        let mut names: HashSet<_> = self.boards.iter().map(|b| b.name.clone()).collect();
+        self.labels = self
+            .snapshots
+            .iter()
+            .map(|file| {
+                let mut summary = file.entry();
+                let original = summary.name.clone();
+                let mut i = 2;
+                while !names.insert(summary.name.clone()) {
+                    let suffix = format!(" ({i})");
+                    let prefix = original
+                        .chars()
+                        .take(100 - suffix.len())
+                        .collect::<String>();
+                    summary.name = format!("{}{suffix}", prefix.trim_end());
+                    i += 1;
+                }
+                summary
+            })
+            .collect();
+    }
+
+    pub(super) fn entries(&self) -> impl Iterator<Item = Entry> + use<'_> {
+        self.labels
+            .iter()
+            .cloned()
+            .chain(self.boards.iter().map(Entry::summary))
+    }
+
+    pub(super) fn load_at(&self, i: usize) -> Result<Board, String> {
+        if let Some(file) = self.snapshots.get(i) {
+            let mut board = file.read()?;
+            if !self.valid(&board) {
+                return Err(INVALID.into());
+            }
+            board.name.clone_from(&self.labels[i].name);
+            Ok(board)
+        } else {
+            self.boards
+                .get(i - self.snapshots.len())
+                .cloned()
+                .ok_or_else(|| STALE.to_string())
+        }
     }
 
     fn valid(&self, board: &Board) -> bool {
-        !board.name.is_empty()
-            && board.name.chars().count() <= 100
-            && board.name.trim() == board.name
-            && !board.name.chars().any(char::is_control)
+        valid_name(&board.name)
             && !board.source.trim().is_empty()
             && board.source.len() <= visual::MAX_SOURCE
-            && board.validate_size().is_ok()
+            && board.validate_local().is_ok()
+            && board
+                .datasets()
+                .all(|d| d.rows.iter().all(|row| row.len() == d.columns.len()))
             && board
                 .parts()
                 .all(|(data, source)| match (board.refresh.as_ref(), source) {
@@ -805,13 +1085,80 @@ impl Library {
         write: impl Fn(&Path, &str) -> Result<(), String>,
     ) -> Result<(), String> {
         let index = self.boards.iter().position(|b| b.name == name);
-        let removing = board.is_none();
-        if removing && index.is_none() {
+        let external = self.labels.iter().position(|b| b.name == name);
+        let existing = index.is_some() || external.is_some();
+        if board.is_none() && !existing {
             return Err("This board is no longer available.".into());
         }
-        if !removing && self.boards.len() + usize::from(index.is_none()) > MAX_BOARDS {
+        if board.is_some()
+            && self.boards.len() + self.snapshots.len() + usize::from(!existing) > MAX_BOARDS
+        {
             return Err("Remove saved boards to fit this connection’s limit of 24.".into());
         }
+        let separate = external.is_some()
+            || board.as_ref().is_some_and(|b| {
+                b.page_offset.is_some()
+                    || !is_default_limit(&b.row_limit)
+                    || b.validate_size().is_err()
+                    || (!existing && self.near_capacity())
+            });
+        let staged = if let Some(b) = board.as_ref().filter(|_| separate) {
+            self.owner.check_saved()?;
+            Some(snapshots::File::stage(
+                &self.owner,
+                external.map(|i| &self.snapshots[i]),
+                b,
+            )?)
+        } else {
+            None
+        };
+        let _lock = self.owner.lock()?;
+        let previous = read_libraries(&self.path, &self.legacy_path)?;
+        if revision(&previous) != self.revision || snapshots::list(&self.owner)? != self.snapshots {
+            return Err(STALE.into());
+        }
+        if !separate {
+            return self.replace_small(index, board, previous, write);
+        }
+        if let Some(staged) = staged {
+            let file = staged.install()?;
+            // Install the replacement first. If the older library can't
+            // be updated, undo the new file, keeping the old board intact.
+            if index.is_some()
+                && let Err(error) = self.replace_small(index, None, previous, write)
+            {
+                file.remove()
+                    .map_err(|_| "Both copies may remain. Reopen saved boards.")?;
+                return Err(error);
+            }
+        } else if let Some(i) = external {
+            self.snapshots[i].remove()?;
+        }
+        self.snapshots = snapshots::list(&self.owner)?;
+        self.relabel();
+        Ok(())
+    }
+
+    // Reserve space for one maximum preview and its SQL. New entries
+    // can always use an individual snapshot when the old array is full.
+    fn near_capacity(&self) -> bool {
+        let used = [&self.path, &self.legacy_path]
+            .into_iter()
+            .filter_map(|p| std::fs::metadata(p).ok())
+            .map(|m| m.len())
+            .fold(0u64, u64::saturating_add);
+        used >= (MAX_LIBRARY - MAX_DATA - visual::MAX_DATASETS * MAX_SQL_BYTES - visual::MAX_SOURCE)
+            as u64
+    }
+
+    fn replace_small(
+        &mut self,
+        index: Option<usize>,
+        board: Option<Board>,
+        previous: [Option<String>; 2],
+        write: impl Fn(&Path, &str) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let removing = board.is_none();
         let split = self.boards.len() - self.legacy_names.len();
         let mut current = self.boards.clone();
         let mut legacy = current.split_off(split);
@@ -843,13 +1190,6 @@ impl Library {
             .transpose()
             .map_err(|_| "Could not save this board.")?;
 
-        // Old and new builds share this profile lock. Recheck ownership and
-        // both files before changing either, even for a single-file edit.
-        let _lock = self.owner.lock()?;
-        let previous = read_libraries(&self.path, &self.legacy_path)?;
-        if revision(&previous) != self.revision {
-            return Err("Saved boards changed in another tab or window. Reopen the review.".into());
-        }
         let [previous, previous_legacy] = previous;
         let next = [
             update.as_ref().or(previous.as_ref()),
@@ -905,6 +1245,8 @@ mod tests {
 
     fn board(config: &ConnectionConfig) -> Board {
         Board {
+            page_offset: None,
+            row_limit: Some(crate::agent::tools::DEFAULT_PREVIEW_ROWS),
             extra: vec![],
             name: "Regional sales".into(),
             source: "return { title = 'Regional sales' }".into(),
@@ -926,6 +1268,45 @@ mod tests {
                 .all(|b| b.source.len() <= 16 * 1024 && b.extra.len() < 3)
         );
         serde_json::to_string_pretty(boards).unwrap()
+    }
+
+    #[test]
+    fn manual_snapshots_stream_past_the_old_library_budget_and_guard_stale_writes() {
+        store::tests::with_home(|| {
+            let config = save_dashboard_profile("shop", "shop.sqlite");
+            let open = || Library::open("shop", &config).unwrap();
+            let mut library = open();
+            let mut large = board(&config);
+            library.save(large.clone()).unwrap();
+            large.row_limit = None;
+            let cell = "x".repeat(1024);
+            let row = db::Row::new([Some(cell.as_str()), None]).unwrap();
+            Arc::make_mut(&mut large.data).rows = vec![row; 17_000];
+            assert!(large.validate_size().is_err());
+            assert!(
+                library
+                    .replace(
+                        &large.name,
+                        Some(large.clone()),
+                        |_, _| Err("failed".into())
+                    )
+                    .is_err()
+            );
+            assert_eq!(open().load_at(0).unwrap().data.rows.len(), 1);
+            library.save(large.clone()).unwrap();
+            let mut old = open();
+            assert!(old.boards.is_empty());
+            assert_eq!(old.entries().next().unwrap().rows, 17000);
+            assert_eq!(old.load_at(0).unwrap().data.rows.len(), 17000);
+            let mut small = board(&config);
+            small.row_limit = Some(737);
+            library.save(small.clone()).unwrap();
+            assert!(old.load_at(0).is_err());
+            assert!(old.remove(&small.name).is_err());
+            assert_eq!(open().load_at(0).unwrap().row_limit, Some(737));
+            library.remove(&small.name).unwrap();
+            assert!(open().entries().next().is_none());
+        });
     }
 
     #[test]
@@ -1074,6 +1455,8 @@ mod tests {
             let open = || Library::open("shop", &config);
             let mut old: Vec<_> = (0..MAX_BOARDS)
                 .map(|i| Board {
+                    page_offset: None,
+                    row_limit: Some(crate::agent::tools::DEFAULT_PREVIEW_ROWS),
                     name: i.to_string(),
                     ..board(&config)
                 })
@@ -1253,14 +1636,14 @@ mod tests {
             };
             assert_eq!(
                 stale
-                    .read(&config, &reader, &mut Budget::default())
+                    .read(&config, &reader, Some(LIMIT), &CancelToken::alongside())
                     .unwrap_err(),
                 CHANGED
             );
         }
         assert_eq!(
             source
-                .read(&config, &reader, &mut Budget::default())
+                .read(&config, &reader, Some(LIMIT), &CancelToken::alongside())
                 .unwrap()
                 .rows[0]
                 .get(1),
@@ -1271,7 +1654,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             source
-                .read(&config, &reader, &mut Budget::default())
+                .read(&config, &reader, Some(LIMIT), &CancelToken::alongside())
                 .unwrap()
                 .rows[0]
                 .get(1),
@@ -1280,7 +1663,7 @@ mod tests {
         source.sql = "SELECT amount, region FROM sales".into();
         assert!(
             source
-                .read(&config, &reader, &mut Budget::default())
+                .read(&config, &reader, Some(LIMIT), &CancelToken::alongside())
                 .unwrap_err()
                 .contains("columns changed")
         );
@@ -1295,7 +1678,7 @@ mod tests {
             source.sql = statement.into();
             assert_eq!(
                 source
-                    .read(&config, &reader, &mut Budget::default())
+                    .read(&config, &reader, Some(LIMIT), &CancelToken::alongside())
                     .unwrap_err(),
                 REFUSED,
                 "{statement}"
@@ -1304,7 +1687,7 @@ mod tests {
         source.sql = "SELECT * FROM sales LIMIT 50".into();
         assert_eq!(
             source
-                .read(&config, &reader, &mut Budget::default())
+                .read(&config, &reader, Some(LIMIT), &CancelToken::alongside())
                 .unwrap()
                 .rows[0]
                 .get(1),

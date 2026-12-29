@@ -1,4 +1,4 @@
-//! Interactive boards stay on a bounded copy of the fetched result. Selections
+//! Interactive boards work from an immutable snapshot. Selections
 //! never touch SQL, a result tab's sort order or its pending edits.
 
 use super::board_data::{self, Board, Library, Source};
@@ -42,6 +42,11 @@ const TABLE_COLUMNS: usize = 12;
 fn dataset_summary(board: &Board) -> String {
     let rows = board.datasets().map(|d| d.rows.len()).sum::<usize>();
     let count = board.extra.len() + 1;
+    summarize_rows(rows, count)
+}
+
+fn summarize_rows(rows: usize, count: usize) -> String {
+    let rows = group_thousands(rows as u64);
     if count == 1 {
         format!("{rows} rows")
     } else {
@@ -181,7 +186,7 @@ fn categories(
     let mut slots = Vec::with_capacity(rows.len());
     let mut seen = HashMap::new();
     let mut counts = HashMap::new();
-    let mut used = HashSet::with_capacity(rows.len());
+    let mut used = HashSet::with_capacity(if group { 0 } else { rows.len() });
     for &row in rows {
         let value = data.rows[row].get(column);
         let slot = if group {
@@ -574,7 +579,8 @@ pub(crate) struct Studio {
     // A delayed click must never confirm a different tab or a reopened review.
     page_id: Rc<()>,
     feedback: Option<Result<String, String>>,
-    pending: Option<u64>,
+    storage: Option<Rc<()>>,
+    pending: Option<refresh::Pending>,
     schedule: Option<refresh::Schedule>,
     queries: Vec<Entity<TextareaState>>,
 }
@@ -644,6 +650,7 @@ impl Studio {
             page_id: Rc::new(()),
             editor: None,
             feedback: None,
+            storage: None,
             pending: None,
             schedule: None,
             queries: vec![],
@@ -661,6 +668,8 @@ impl Studio {
             source
         };
         let mut canvas = Canvas::prepare(Board {
+            page_offset: None,
+            row_limit: Some(crate::agent::tools::DEFAULT_PREVIEW_ROWS),
             name: String::new(),
             data,
             source,
@@ -673,10 +682,8 @@ impl Studio {
         Ok(Self::new(None, Some(canvas)))
     }
 
-    fn save(&mut self, linked: bool) -> Result<(), String> {
-        let Some(canvas) = self.canvas.as_mut() else {
-            return Ok(());
-        };
+    fn board_to_save(&self, linked: bool) -> Result<Board, String> {
+        let canvas = self.canvas.as_ref().ok_or("Dashboard closed.")?;
         if !canvas.program.ready() {
             return Err("Wait for a successful dashboard run before saving.".into());
         }
@@ -687,10 +694,14 @@ impl Studio {
                 dataset.refresh = None;
             }
         }
-        self.library
-            .as_mut()
-            .ok_or("Reopen the save review.")?
-            .save(board.clone())?;
+        Ok(board)
+    }
+
+    fn finish_save(&mut self, board: Board) {
+        let Some(canvas) = self.canvas.as_mut() else {
+            return;
+        };
+        let linked = board.refresh.is_some();
         self.library = None;
         self.queries.clear();
         if !linked {
@@ -702,7 +713,7 @@ impl Studio {
         self.editor = None;
         self.page = Page::View;
         self.feedback = Some(Ok("Saved locally".into()));
-        Ok(())
+        self.invalidate_review();
     }
 }
 
@@ -742,8 +753,23 @@ impl Workspace {
         if grid.columns().is_empty() {
             return;
         }
-        let studio = board_data::bounded(grid.result()).and_then(|data| {
-            Studio::from_bounded(data, source, Source::capture(profile, cx), vec![])
+        // The grid has already fetched these rows. Retain the immutable
+        // result, including rows beyond the agent preview budget.
+        let limit = crate::palette::row_limit_target(&profile.session)
+            .map_or(Some(board_data::LIMIT), |(_, n)| n);
+        let studio = Studio::from_bounded(
+            grid.shared_result(),
+            source,
+            Source::capture(profile, cx),
+            vec![],
+        )
+        .map(|mut studio| {
+            let board = &mut studio.canvas.as_mut().unwrap().board;
+            board.row_limit = limit;
+            if let Some(super::editing::Short::Page { offset, .. }) = self.relation_page(cx) {
+                board.page_offset = Some(offset);
+            }
+            studio
         });
         if let Err(error) = studio.and_then(|studio| self.show_studio(studio, window, cx)) {
             self.note(error, cx);
@@ -811,6 +837,11 @@ impl Workspace {
                 dataset.refresh = None;
             }
         }
+        board_data::check_combined(
+            results
+                .iter()
+                .map(|r| (r.data.rows.len(), r.data.columns.len(), r.serialized_bytes)),
+        )?;
         let studio = Studio::from_bounded(result.data.clone(), source, refresh, extra)?;
         self.show_studio(studio, window, cx)
     }
@@ -890,6 +921,12 @@ impl Workspace {
     }
 
     pub(super) fn close_board(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .board()
+            .is_some_and(|s| s.storage.is_some() && s.page == Page::Save)
+        {
+            return;
+        }
         if self.board().is_some_and(|s| s.draft(cx)) && self.hold_boards(Exit::Editor, cx) {
             return;
         }
@@ -955,26 +992,80 @@ impl Workspace {
         }
     }
 
+    fn refreshing_studio(&mut self, revision: u64) -> Option<&mut Studio> {
+        self.profiles
+            .iter_mut()
+            .flat_map(|p| &mut p.session.objects)
+            .find_map(|tab| match &mut tab.body {
+                ObjectBody::Board(studio) if studio.refreshing(revision) => Some(studio.as_mut()),
+                _ => None,
+            })
+    }
+
+    pub(super) fn stage_board_script(
+        &mut self,
+        revision: u64,
+        rows: &[Arc<db::QueryResult>],
+        cx: &mut Context<Self>,
+    ) -> Result<Option<gpui::Task<Result<visual::Evaluated, String>>>, String> {
+        let studio = self
+            .refreshing_studio(revision)
+            .ok_or("Dashboard closed.")?;
+        if !studio.canvas.as_ref().is_some_and(|c| c.program.active) {
+            return Ok(None);
+        }
+        let mut next = studio.refreshed(rows.to_vec())?;
+        let inputs = next.inputs();
+        let values = next.program.values();
+        let source = next.board.source.clone();
+        next.program.dirty = false;
+        studio.pending.as_mut().unwrap().staged = Some(next);
+        Ok(Some(spawn_blocking(cx.background_executor(), move || {
+            visual::evaluate_with_values(&source, &inputs, values)
+        })))
+    }
+
+    pub(super) fn accept_board_script(
+        &mut self,
+        revision: u64,
+        output: visual::Evaluated,
+    ) -> Result<(), String> {
+        let job = self
+            .refreshing_studio(revision)
+            .and_then(|s| s.pending.as_mut())
+            .ok_or("Dashboard closed.")?;
+        if job.cancel.is_asked() {
+            return Err(board_data::CANCELLED.into());
+        }
+        if let Some(error) = output.errors.iter().flatten().next() {
+            return Err(format!("Refresh stopped. Kept the previous rows. {error}"));
+        }
+        job.staged
+            .as_mut()
+            .ok_or("Dashboard closed.")?
+            .accept(output)
+    }
+
     pub(super) fn board_refreshed(
         &mut self,
         revision: u64,
         data: Result<Vec<Arc<db::QueryResult>>, String>,
         cx: &mut Context<Self>,
     ) {
-        // A refresh belongs to its original tab even after a switch.
-        let Some(studio) = self
-            .profiles
-            .iter_mut()
-            .flat_map(|p| &mut p.session.objects)
-            .find_map(|tab| match &mut tab.body {
-                ObjectBody::Board(studio) if studio.refreshing(revision) => Some(studio),
-                _ => None,
-            })
-        else {
+        let Some(studio) = self.refreshing_studio(revision) else {
             return;
         };
-        studio.pending = None;
-        studio.feedback = Some(data.and_then(|rows| studio.replace_rows(rows)));
+        let mut job = studio.pending.take().unwrap();
+        studio.feedback = Some(data.and_then(|rows| {
+            if job.cancel.is_asked() {
+                return Err(board_data::CANCELLED.into());
+            }
+            if let Some(next) = job.staged.take() {
+                studio.install_refresh(next)
+            } else {
+                studio.replace_rows(rows)
+            }
+        }));
         studio.after_refresh(cx);
         studio.mount_range(cx);
         cx.notify();
@@ -1068,7 +1159,104 @@ impl Workspace {
         }
     }
 
+    // Keep serialization and decoding off the GPUI thread. A delayed
+    // result belongs only to the tab and review which requested it.
+    fn board_storage(&mut self, action: Action, cx: &mut Context<Self>) {
+        let Some(studio) = self.board_mut() else {
+            return;
+        };
+        let Some(mut library) = studio.library.clone() else {
+            return;
+        };
+        enum Request {
+            Save(Board),
+            Load(usize),
+        }
+        let request = match action {
+            Action::Load(i) if studio.page == Page::Library => Ok(Request::Load(i)),
+            Action::Save(linked) if studio.page == Page::Save => {
+                studio.board_to_save(linked).map(Request::Save)
+            }
+            _ => return,
+        };
+        let request = match request {
+            Ok(r) => r,
+            Err(e) => {
+                studio.feedback = Some(Err(e));
+                cx.notify();
+                return;
+            }
+        };
+        let page = studio.page_id.clone();
+        studio.storage = Some(page.clone());
+        studio.feedback = None;
+        cx.notify();
+        let work = spawn_blocking(cx.background_executor(), move || match request {
+            Request::Save(board) => library.save(board.clone()).map(|_| board),
+            Request::Load(i) => library.load_at(i),
+        });
+        cx.spawn(async move |workspace, cx| {
+            let result = work.await;
+            _ = workspace.update(cx, |w, cx| {
+                let front = w.board().is_some_and(|b| Rc::ptr_eq(&b.page_id, &page));
+                let Some(studio) = w
+                    .profiles
+                    .iter_mut()
+                    .flat_map(|p| &mut p.session.objects)
+                    .find_map(|tab| match &mut tab.body {
+                        ObjectBody::Board(s)
+                            if s.storage.as_ref().is_some_and(|p| Rc::ptr_eq(p, &page)) =>
+                        {
+                            Some(s)
+                        }
+                        _ => None,
+                    })
+                else {
+                    return;
+                };
+                studio.storage = None;
+                cx.notify();
+                if !Rc::ptr_eq(&studio.page_id, &page) {
+                    return;
+                }
+                let result = result.and_then(|board| {
+                    if matches!(action, Action::Save(_)) {
+                        studio.finish_save(board);
+                    } else {
+                        studio.canvas = Some(Canvas::prepare(board)?);
+                        studio.checkpoint();
+                        studio.edits = Default::default();
+                        studio.invalidate_review();
+                        studio.library = None;
+                        studio.page = Page::View;
+                    }
+                    Ok(())
+                });
+                if let Err(error) = result {
+                    studio.feedback = Some(Err(error));
+                }
+                studio.mount_range(cx);
+                if front {
+                    w.refocus_front();
+                }
+            });
+        })
+        .detach();
+    }
+
     fn board_action(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
+        if self.board().is_some_and(|s| s.storage.is_some()) {
+            return;
+        }
+        if matches!(action, Action::Save(_) | Action::Load(_)) {
+            if self
+                .board()
+                .is_some_and(|s| s.pending.is_none() && !s.edits.pending())
+            {
+                self.board_storage(action, cx);
+            }
+            return;
+        }
         if matches!(action, Action::Page(Page::Library)) {
             self.open_board_library(window, cx);
             return;
@@ -1138,27 +1326,18 @@ impl Workspace {
                     studio.page = page;
                     studio.invalidate_review();
                 }
-                Action::Load(i) => {
-                    if let Some(board) = studio.library.as_ref().and_then(|l| l.boards.get(i)) {
-                        studio.canvas = Some(Canvas::prepare(board.clone())?);
-                        studio.checkpoint();
-                        studio.edits = Default::default();
-                        studio.invalidate_review();
-                        studio.library = None;
-                        studio.page = Page::View;
-                    }
-                }
+                Action::Load(_) | Action::Save(_) => unreachable!(),
                 Action::Remove(i) => {
                     if studio.page == Page::Remove(i)
                         && let Some(library) = &mut studio.library
-                        && let Some(board) = library.boards.get(i)
                     {
-                        let name = board.name.clone();
+                        let Some(name) = library.entries().nth(i).map(|b| b.name) else {
+                            return Ok(());
+                        };
                         library.remove(&name)?;
                         studio.page = Page::Library;
                     }
                 }
-                Action::Save(linked) => studio.save(linked)?,
                 Action::Apply => studio.apply_edit(cx)?,
                 Action::Sample => {
                     cx.write_to_clipboard(ClipboardItem::new_string(
@@ -1191,7 +1370,7 @@ impl Workspace {
         let refocus = result.is_ok()
             && matches!(
                 action,
-                Action::Save(_) | Action::Page(Page::Save | Page::Refresh(_) | Page::Remove(_))
+                Action::Page(Page::Save | Page::Refresh(_) | Page::Remove(_))
             );
         if let Err(error) = result {
             studio.feedback = Some(Err(error));
@@ -1476,8 +1655,8 @@ impl Canvas {
         row = row
             .children(self.control_elements(busy, t, cx))
             .child(div().flex_1());
-        for (i, set) in self.sets.iter().enumerate() {
-            let counts = coverage(&set.data, set.rows.len());
+        for i in 0..self.sets.len() {
+            let counts = self.dataset_coverage(i);
             let text = if self.sets.len() == 1 {
                 counts
             } else {
@@ -1651,6 +1830,32 @@ impl Canvas {
 
     // Counts describe query results. SQL can itself contain LIMIT, sampling
     // or aggregation, so even a complete result says nothing about table size.
+    fn page_label(&self, dataset: usize) -> Option<String> {
+        if dataset != 0 {
+            return None;
+        }
+        let offset = self.board.page_offset?;
+        let count = self.board.data.rows.len();
+        if count == 0 {
+            return Some("Empty grid page".into());
+        }
+        Some(format!(
+            "Grid rows {}–{}",
+            group_thousands(offset.saturating_add(1) as u64),
+            group_thousands(offset.saturating_add(count) as u64)
+        ))
+    }
+
+    fn dataset_coverage(&self, i: usize) -> String {
+        let set = &self.sets[i];
+        let counts = coverage(&set.data, set.rows.len());
+        if let Some(page) = self.page_label(i) {
+            format!("{page} · {counts}")
+        } else {
+            counts
+        }
+    }
+
     fn row_label(&self, card: &Card, view: &View) -> Option<String> {
         let points = match &view.content {
             Content::Prose | Content::Error(_) => return None,
@@ -1675,6 +1880,12 @@ impl Canvas {
         let unit = if loaded == 1 { "row" } else { "rows" };
         let mut label = if card.dataset >= self.sets.len() {
             format!("{n} calculated {unit}")
+        } else if let Some(page) = self.page_label(card.dataset) {
+            if visible == loaded {
+                page
+            } else {
+                format!("{page} · {} shown", group_thousands(visible as u64))
+            }
         } else if set.data.capped_from.is_some() || set.data.stopped.is_some() {
             if visible == loaded {
                 format!("First {n} {unit}")
@@ -1701,7 +1912,9 @@ impl Canvas {
     fn warning(&self, card: &Card, view: &View) -> Option<String> {
         let partial = self.sets.iter().enumerate().any(|(i, set)| {
             (self.program.active || i == card.dataset)
-                && (set.data.capped_from.is_some() || set.data.stopped.is_some())
+                && ((i == 0 && self.board.page_offset.is_some())
+                    || set.data.capped_from.is_some()
+                    || set.data.stopped.is_some())
         });
         let mut warnings = Vec::new();
         if partial {
@@ -1916,9 +2129,13 @@ impl Canvas {
 
 impl Studio {
     fn replace_rows(&mut self, rows: Vec<Arc<db::QueryResult>>) -> Result<String, String> {
-        let canvas = self.canvas.as_mut().ok_or("Dashboard closed.")?;
+        let next = self.refreshed(rows)?;
+        self.install_refresh(next)
+    }
+    fn refreshed(&self, rows: Vec<Arc<db::QueryResult>>) -> Result<Canvas, String> {
+        let canvas = self.canvas.as_ref().ok_or("Dashboard closed.")?;
         let board = canvas.updated(rows)?;
-        board.validate_size()?;
+        board.validate_local()?;
         // updated() checked every column. Bind controls before scheduling
         // Luau so its first run sees only the selected rows.
         let mut next = Canvas::from_spec(board, canvas.spec.clone());
@@ -1926,7 +2143,10 @@ impl Studio {
         next.program.controls.clone_from(&canvas.program.controls);
         next.inherit_filters(canvas);
         next.recompute();
-        *canvas = next;
+        Ok(next)
+    }
+    fn install_refresh(&mut self, next: Canvas) -> Result<String, String> {
+        self.canvas = Some(next);
         if self.live_editing() {
             self.revoke_live_editing();
             Ok("Refreshed · Live editing is off. Enable it again to share the new rows.".into())
@@ -1936,7 +2156,9 @@ impl Studio {
     }
 
     pub(super) fn refreshing(&self, revision: u64) -> bool {
-        self.pending == Some(revision)
+        self.pending
+            .as_ref()
+            .is_some_and(|p| p.revision == revision)
     }
 
     #[cfg(test)]
@@ -1950,8 +2172,17 @@ impl Studio {
     }
 
     #[cfg(test)]
+    pub(super) fn refresh_error(&self) -> Option<&str> {
+        self.feedback.as_ref()?.as_ref().err().map(String::as_str)
+    }
+
+    #[cfg(test)]
     pub(super) fn hold_refresh(&mut self, revision: u64) {
-        self.pending = Some(revision);
+        self.pending = Some(refresh::Pending {
+            revision,
+            cancel: CancelToken::alongside(),
+            staged: None,
+        });
     }
 
     #[cfg(test)]
@@ -1982,17 +2213,17 @@ impl Studio {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll();
-        if library.boards.is_empty() {
+        if library.entries().next().is_none() {
             body = body.child(
                 panel(t)
                     .child(title("No saved boards"))
                     .child("Choose New board in a chart to get started."),
             );
         }
-        for (i, board) in library.boards.iter().enumerate() {
+        for (i, board) in library.entries().enumerate() {
             let remove = self.still_in_front();
             let load = self.still_in_front();
-            let source = if board.refresh.is_some() {
+            let source = if board.linked {
                 "Refreshable"
             } else {
                 "Snapshot"
@@ -2007,8 +2238,11 @@ impl Studio {
                                 .min_w_0()
                                 .child(title(board.name.clone()))
                                 .child(
-                                    line(format!("{source}   ·   {}", dataset_summary(board)))
-                                        .text_color(t.text_muted),
+                                    line(format!(
+                                        "{source}   ·   {}",
+                                        summarize_rows(board.rows, board.datasets)
+                                    ))
+                                    .text_color(t.text_muted),
                                 ),
                         )
                         .child(
@@ -2139,6 +2373,7 @@ impl Studio {
         connection: &str,
         mirrored: bool,
         live_available: bool,
+        custom_limit: Option<&(LimitTarget, Entity<InputState>)>,
         cx: &Context<Workspace>,
     ) -> Option<AnyElement> {
         let current = self.canvas.as_ref();
@@ -2259,6 +2494,9 @@ impl Studio {
                 ("board-save", icon::SAVE, "Save", Page::Save),
             ] {
                 let in_front = self.still_in_front();
+                if matches!(page, Page::Refresh(_)) {
+                    header = header.children(self.limit_control(custom_limit, t));
+                }
                 if matches!(page, Page::Refresh(_))
                     && let Some(stop) = self.stop_button(t, cx)
                 {
@@ -2310,6 +2548,7 @@ impl Studio {
                 t,
             )
             .debug_selector(|| "board-close".into())
+            .disabled(self.storage.is_some() && self.page == Page::Save)
             .tooltip(if self.can_go_back() {
                 "Back"
             } else {
@@ -2333,6 +2572,17 @@ impl Studio {
             .overflow_hidden()
             .child(header)
             .children(self.live_disclosure(live_available, t, cx));
+        if self.storage.is_some() {
+            body = body.child(
+                div()
+                    .text_color(t.text_muted)
+                    .child(if self.page == Page::Save {
+                        "Saving dashboard…"
+                    } else {
+                        "Opening dashboard…"
+                    }),
+            );
+        }
         if let Some(message) = &self.feedback {
             let (text, color) = match message {
                 Ok(s) => (s, t.success),
@@ -2340,8 +2590,38 @@ impl Studio {
             };
             body = body.child(div().text_color(color).child(text.clone()));
         }
-        if self.pending.is_some() {
-            body = body.child("Refreshing rows…");
+        if let Some(pending) = &self.pending {
+            let revision = pending.revision;
+            let stopping = pending.cancel.is_asked();
+            body = body.child(
+                strip()
+                    .child(if stopping {
+                        "Cancelling refresh…"
+                    } else {
+                        "Refreshing rows…"
+                    })
+                    .child(
+                        self.action(
+                            "board-cancel-refresh",
+                            "Cancel",
+                            Tone::Quiet,
+                            move |w, _, cx| {
+                                if let Some(studio) =
+                                    w.board_mut().filter(|s| s.refreshing(revision))
+                                {
+                                    studio.schedule = None;
+                                    if let Some(job) = &studio.pending {
+                                        job.cancel.ask();
+                                    }
+                                    cx.notify();
+                                }
+                            },
+                            t,
+                            cx,
+                        )
+                        .disabled(stopping),
+                    ),
+            );
         }
         let content = match self.page {
             Page::View => {
@@ -2366,32 +2646,43 @@ impl Studio {
                         .overflow_y_scroll()
                         .child(canvas.filters(busy, t, cx)),
                 );
-                let extended = canvas
-                    .sets
-                    .iter()
-                    .any(|s| s.data.rows.len() > board_data::LIMIT);
+                let limit = canvas.board.row_limit;
+                let shrinking =
+                    limit.is_some_and(|n| canvas.sets.iter().any(|s| s.data.rows.len() > n));
                 if canvas.board.refresh.is_some()
-                    && (extended
+                    && (canvas.board.page_offset.is_some()
+                        || shrinking
                         || canvas
                             .sets
                             .iter()
                             .any(|s| s.data.capped_from.is_some() || s.data.stopped.is_some()))
                 {
-                    body = body.child(div()
-                        .debug_selector(|| "board-refresh-limits".into())
-                        .text_color(visual::Tone::Warning.apply(t).accent)
-                        .child(if extended {
-                            "Refresh replaces larger previews with at most the first 2,000 rows per query. All results must fit in 4 MiB."
-                        } else {
-                            "Refresh loads up to 2,000 rows per query. All results must fit in 4 MiB."
-                        }));
+                    let text = match limit {
+                        Some(n) if shrinking => format!(
+                            "Refresh replaces larger results with at most the first {} rows per query.",
+                            group_thousands(n as u64)
+                        ),
+                        Some(n) => format!(
+                            "Refresh loads up to {} rows per query.",
+                            group_thousands(n as u64)
+                        ),
+                        None => {
+                            "No row limit on refresh. The current result is partial.".to_owned()
+                        }
+                    };
+                    body = body.child(
+                        div()
+                            .debug_selector(|| "board-refresh-limits".into())
+                            .text_color(visual::Tone::Warning.apply(t).accent)
+                            .child(text),
+                    );
                 }
                 canvas.grid(&self.page_id, &self.viewport, busy, app, cx)
             }
             Page::Edit => self.editor(current?, t, cx),
             Page::Library => self.library(self.library.as_ref()?, t, cx),
             Page::Remove(i) => panel(t)
-                .child(title(self.library.as_ref()?.boards.get(i)?.name.clone()))
+                .child(title(self.library.as_ref()?.entries().nth(i)?.name))
                 .child("Remove this board and its saved rows from this connection?")
                 .child(strip().child(self.action(
                     "board-remove-confirm",
@@ -2413,8 +2704,7 @@ impl Studio {
                     if self
                         .library
                         .as_ref()?
-                        .boards
-                        .iter()
+                        .entries()
                         .any(|b| b.name == board.name)
                     {
                         review = review.child(div().text_color(t.danger).child(
@@ -2449,15 +2739,34 @@ impl Studio {
                         cx,
                     ));
                 } else if let Page::Refresh(interval) = self.page {
-                    review = review.child(format!(
-                        "Run {} on {}. Replace rows only if all reads succeed. Load up to {} rows per query, with 512 columns and 4 MiB across the board.",
-                        if board.extra.is_empty() {"this query".into()} else {format!("{} queries", board.extra.len()+1)}, connection, group_thousands(board_data::LIMIT as u64)
-                    ));
-                    review=review.child("Matching filters and undo history stay. Refresh turns off Live editing until you share the new rows.");
+                    let count = board.extra.len() + 1;
+                    let queries = if count == 1 {
+                        "this query".into()
+                    } else {
+                        format!("{count} queries")
+                    };
+                    review = review.child(format!("Run {queries} on {connection}. Replace rows only if all reads succeed. Matching filters stay. Live editing turns off."));
+                    if board.page_offset.is_some() {
+                        review=review.child("This grid snapshot is a page. Refresh starts from the first row of the query below.");
+                    }
+                    let warning = match board.row_limit {
+                        None => Some("No limit loads every row returned by each query. Memory use can be high. Consider grouping in SQL.".to_owned()),
+                        Some(n) if n>board_data::LIMIT => Some(format!("Up to {} rows per query. Estimated working memory ~{} MiB. Group in SQL to reduce memory use.",group_thousands(n as u64),group_thousands(preview::estimate_mib(n).saturating_mul(count as u64)))),
+                        _ => None,
+                    };
+                    if let Some(text) = warning {
+                        review = review.child(
+                            div()
+                                .text_color(visual::Tone::Warning.apply(t).accent)
+                                .child(text),
+                        );
+                    }
                     if interval.is_some() {
                         review = review.child("Run now, then repeat while this tab is active. Editing or a failed refresh stops the timer. The schedule is never saved.");
                     }
                     actions = actions
+                        .child("Row limit")
+                        .children(self.limit_control(custom_limit, t))
                         .child(self.repeat_menu(interval, t, cx))
                         .child(self.action(
                             "board-refresh-confirm",
@@ -2570,6 +2879,8 @@ mod tests {
             ],
         ));
         Canvas::new(Board {
+            page_offset: None,
+            row_limit: Some(crate::agent::tools::DEFAULT_PREVIEW_ROWS),
             extra: vec![],
             name: String::new(),
             source: starter(&data),
@@ -2611,7 +2922,7 @@ mod tests {
             let snapshot = start.elapsed();
             let projection = std::time::Instant::now();
             let mut c = Canvas::new(Board{
-                name: "Bench".into(), extra: vec![], data, refresh: None,
+                name: "Bench".into(), extra: vec![], data, refresh: None, page_offset:None,row_limit:Some(n),
                 source:r#"{"title":"Bench","cards":[{"kind":"kpi","title":"Count","aggregate":"count"},{"kind":"line","title":"Detail","x":"x","y":"y"},{"kind":"bar","title":"By y","x":"y","y":"x","aggregate":"sum"}]}"#.into(),
             }).unwrap();
             let build = projection.elapsed();
@@ -2751,6 +3062,8 @@ mod tests {
         let mut spec = visual::parse(&starter(&data), 3).unwrap();
         spec.filter = Some(2);
         let mut canvas = Canvas::new(Board {
+            page_offset: None,
+            row_limit: Some(crate::agent::tools::DEFAULT_PREVIEW_ROWS),
             extra: vec![],
             name: String::new(),
             source: serde_json::to_string(&spec).unwrap(),
@@ -2830,6 +3143,8 @@ mod tests {
             ],
         ));
         let mut canvas = Canvas::new(Board {
+            page_offset: None,
+            row_limit: Some(crate::agent::tools::DEFAULT_PREVIEW_ROWS),
             extra: vec![],
             name: String::new(),
             source: starter(&data),

@@ -17,6 +17,7 @@ const INTERVALS: [Interval; 5] = [
 
 pub(super) struct Schedule {
     interval: Interval,
+    row_limit: Option<usize>,
     scope: ResultScope,
     sources: Vec<Source>,
     token: u64,
@@ -35,7 +36,47 @@ impl Schedule {
     }
 }
 
+pub(super) struct Pending {
+    pub(super) revision: u64,
+    pub(super) cancel: CancelToken,
+    pub(super) staged: Option<Canvas>,
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        // Closing the tab must interrupt even a query that has yielded no rows.
+        self.cancel.ask();
+    }
+}
+
 impl Studio {
+    pub(crate) fn row_limit_target(&self) -> Option<(LimitTarget, Option<usize>)> {
+        let canvas = self.canvas.as_ref()?;
+        (canvas.board.refresh.is_some()
+            && matches!(self.page, Page::View | Page::Refresh(_))
+            && self.pending.is_none()
+            && !self.edits.pending()
+            && !canvas.program.running())
+        .then_some((LimitTarget::Board(canvas.revision), canvas.board.row_limit))
+    }
+
+    pub(super) fn limit_control(
+        &self,
+        editing: Option<&(LimitTarget, Entity<InputState>)>,
+        t: Theme,
+    ) -> Option<AnyElement> {
+        let (target, rows) = self.row_limit_target()?;
+        let input = editing
+            .filter(|(owner, _)| *owner == target)
+            .map(|(_, input)| input);
+        Some(
+            div()
+                .debug_selector(|| "board-row-limit".into())
+                .child(crate::views::row_limit_menu(target, rows, input, t))
+                .into_any_element(),
+        )
+    }
+
     pub(super) fn after_refresh(&mut self, cx: &mut Context<Workspace>) {
         let Some(schedule) = &mut self.schedule else {
             return;
@@ -117,6 +158,41 @@ impl Studio {
 }
 
 impl Workspace {
+    pub(in crate::workspace) fn set_board_limit(
+        &mut self,
+        action: &crate::actions::SetBoardLimit,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.choose_board_limit(action.revision, action.rows, cx);
+    }
+
+    pub(in crate::workspace) fn choose_board_limit(
+        &mut self,
+        revision: u64,
+        rows: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(studio) = self.board_mut() else {
+            return;
+        };
+        let Some((LimitTarget::Board(id), current)) = studio.row_limit_target() else {
+            return;
+        };
+        if revision != id
+            || rows == current
+            || rows.is_some_and(|n| !(1..=explorer::MAX_ROW_LIMIT).contains(&n))
+        {
+            return;
+        }
+        studio.schedule = None;
+        studio.canvas.as_mut().unwrap().board.row_limit = rows;
+        studio.invalidate_review();
+        studio.feedback = (studio.page == Page::View)
+            .then(|| Ok("Row limit changed. Refresh to apply it. Auto-refresh is off.".into()));
+        cx.notify();
+    }
+
     pub(super) fn start_board_refresh(&mut self, cx: &mut Context<Self>) {
         let scope = self.profile().and_then(board_data::grid_scope);
         let Some(studio) = self.board_mut().filter(|s| s.pending.is_none()) else {
@@ -128,6 +204,7 @@ impl Workspace {
         let Some(sources) = studio.canvas.as_ref().and_then(|c| c.board.sources()) else {
             return;
         };
+        let row_limit = studio.canvas.as_ref().unwrap().board.row_limit;
         if let Some(interval) = interval {
             let Some(scope) = scope else {
                 studio.feedback = Some(Err(
@@ -138,6 +215,7 @@ impl Workspace {
             };
             studio.schedule = Some(Schedule {
                 interval,
+                row_limit,
                 scope,
                 sources: sources.clone(),
                 token: 0,
@@ -157,10 +235,17 @@ impl Workspace {
         };
         let revision = edits::next_id();
         studio.invalidate_review();
-        studio.pending = Some(revision);
+        let Some(canvas) = &studio.canvas else { return };
+        let limit = canvas.board.row_limit;
+        let cancel = CancelToken::alongside();
+        studio.pending = Some(Pending {
+            revision,
+            cancel: cancel.clone(),
+            staged: None,
+        });
         studio.feedback = None;
         cx.notify();
-        self.refresh_board(sources, revision, cx);
+        self.refresh_board(sources, revision, limit, cancel, cx);
     }
 
     fn board_tick(&mut self, token: u64, cx: &mut Context<Self>) {
@@ -169,7 +254,15 @@ impl Workspace {
             .is_some_and(|s| s.schedule.as_ref().is_some_and(|r| r.token == token));
         // Never bring a tab to the front or run SQL while it is hidden.
         // Missing a round doesn't accumulate work for the next one.
+        let editing_limit = self.custom_limit.as_ref().is_some_and(|(target, _)| {
+            matches!(target, LimitTarget::Board(_))
+                && self
+                    .board()
+                    .and_then(Studio::row_limit_target)
+                    .is_some_and(|(current, _)| current == *target)
+        });
         if !active
+            || editing_limit
             || self.board_leave.is_some()
             || self.profile().is_some_and(|p| p.has_pending_prompt())
         {
@@ -210,6 +303,7 @@ impl Workspace {
             return;
         }
         if scope.as_ref() != Some(&schedule.scope)
+            || canvas.board.row_limit != schedule.row_limit
             || canvas.board.sources().as_ref() != Some(&schedule.sources)
             || !canvas.program.ready()
         {

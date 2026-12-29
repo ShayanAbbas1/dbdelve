@@ -14,7 +14,7 @@ pub(super) struct ResultSet {
     // can quote any string the VM sees.
     sample: Arc<db::QueryResult>,
     // Measured once on the query worker including JSON escaping and headers.
-    serialized_bytes: usize,
+    pub(super) serialized_bytes: usize,
     pub(super) sql: String,
     pub(super) profile_id: String,
     pub(super) database: Option<String>,

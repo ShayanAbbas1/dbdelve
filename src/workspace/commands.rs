@@ -1315,6 +1315,9 @@ impl Workspace {
                     Some((LimitTarget::Relation(_), _)) => {
                         self.set_row_limit(&SetRowLimit { rows }, window, cx)
                     }
+                    Some((LimitTarget::Board(revision), _)) => {
+                        self.choose_board_limit(revision, rows, cx)
+                    }
                     Some((LimitTarget::Default, _)) | None => {}
                 }
             }

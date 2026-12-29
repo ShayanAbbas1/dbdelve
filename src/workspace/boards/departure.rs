@@ -5,6 +5,7 @@ use std::sync::Weak;
 
 pub(super) struct Checkpoint {
     source: String,
+    row_limit: Option<usize>,
     datasets: Vec<Weak<db::QueryResult>>,
 }
 
@@ -12,6 +13,7 @@ impl Studio {
     pub(super) fn checkpoint(&mut self) {
         self.saved = self.canvas.as_ref().map(|c| Checkpoint {
             source: c.board.source.clone(),
+            row_limit: c.board.row_limit,
             datasets: c.board.datasets().map(Arc::downgrade).collect(),
         });
     }
@@ -33,6 +35,7 @@ impl Studio {
         // Filters are view state. Undo back to the same source and same
         // snapshots is clean. A refresh changes the rows even with no edit.
         saved.source != canvas.board.source
+            || saved.row_limit != canvas.board.row_limit
             || self.draft(cx)
             || !saved
                 .datasets
@@ -41,30 +44,30 @@ impl Studio {
                 .eq(canvas.board.datasets().map(Arc::as_ptr))
     }
 
-    fn save_copy(&mut self, library: Library) -> Result<(), String> {
-        let canvas = self.canvas.as_mut().ok_or("Dashboard closed.")?;
-        if self.pending.is_some() || self.edits.pending() {
+    fn save_copy(
+        &self,
+        mut library: Library,
+        cx: &Context<Workspace>,
+    ) -> Result<gpui::Task<Result<Board, String>>, String> {
+        if self.pending.is_some() || self.edits.pending() || self.storage.is_some() {
             return Err("Wait for the update to finish.".into());
         }
-        let original = canvas.board.name.clone();
+        let mut board = self.board_to_save(false)?;
+        let original = board.name.clone();
         let mut n = 2;
-        while library.boards.iter().any(|b| b.name == canvas.board.name) {
+        while library.entries().any(|b| b.name == board.name) {
             let suffix = format!(" ({n})");
             let base = original
                 .chars()
                 .take(100 - suffix.len())
                 .collect::<String>();
-            canvas.board.name = format!("{}{suffix}", base.trim_end());
+            board.name = format!("{}{suffix}", base.trim_end());
             n += 1;
         }
-        self.library = Some(library);
-        if let Err(error) = self.save(false) {
-            if let Some(canvas) = &mut self.canvas {
-                canvas.board.name = original;
-            }
-            return Err(error);
-        }
-        Ok(())
+        Ok(spawn_blocking(cx.background_executor(), move || {
+            library.save(board.clone())?;
+            Ok(board)
+        }))
     }
 }
 
@@ -85,6 +88,7 @@ pub(in crate::workspace) struct Leave {
     pub(in crate::workspace) message: String,
     pub(in crate::workspace) save: bool,
     resuming: bool,
+    saving: bool,
 }
 
 impl Workspace {
@@ -142,6 +146,7 @@ impl Workspace {
                 message: String::new(),
                 save: false,
                 resuming: false,
+                saving: false,
             },
             cx,
         )
@@ -197,6 +202,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.board_leave.as_ref().is_some_and(|leave| leave.saving) {
+            return;
+        }
         if choice >= 2 {
             self.cancel_board_leave(cx);
             return;
@@ -217,22 +225,65 @@ impl Workspace {
                 return;
             }
             if choice == 0 {
-                let result = Library::load(profile).and_then(|library| {
-                    let ObjectBody::Board(s) = &mut profile.session.objects[i].body else {
-                        unreachable!()
-                    };
-                    s.save_copy(library)
-                });
-                if let Err(e) = result {
-                    leave.message = format!("Couldn’t save this dashboard. {e}");
-                    self.board_leave = Some(leave);
-                    self.dialog_choice.set(2);
-                    return;
-                }
+                let work = Library::load(profile).and_then(|library| s.save_copy(library, cx));
+                let task = match work {
+                    Err(e) => {
+                        leave.message = format!("Couldn’t save this dashboard. {e}");
+                        self.board_leave = Some(leave);
+                        self.dialog_choice.set(2);
+                        return;
+                    }
+                    Ok(task) => task,
+                };
+                let revision = leave.revision;
+                leave.saving = true;
+                leave.message = "Saving dashboard…".into();
+                self.board_leave = Some(leave);
+                cx.spawn_in(window, async move |workspace, cx| {
+                    let result = task.await;
+                    _ = workspace.update_in(cx, |w, window, cx| {
+                        cx.notify();
+                        let Some(mut leave) = w
+                            .board_leave
+                            .take_if(|l| l.saving && l.revision == revision)
+                        else {
+                            return;
+                        };
+                        leave.saving = false;
+                        match result {
+                            Ok(board) => {
+                                if let Some((p, i)) = w.next_board(&leave, cx)
+                                    && let ObjectBody::Board(s) =
+                                        &mut w.profiles[p].session.objects[i].body
+                                    && s.canvas.as_ref().is_some_and(|c| c.revision == revision)
+                                {
+                                    s.finish_save(board);
+                                }
+                                w.resume_board_leave(leave, window, cx);
+                            }
+                            Err(e) => {
+                                leave.message = format!("Couldn’t save this dashboard. {e}");
+                                w.board_leave = Some(leave);
+                                w.dialog_choice.set(2);
+                            }
+                        }
+                    });
+                })
+                .detach();
+                return;
             } else {
                 leave.approved.insert(leave.revision);
             }
         }
+        self.resume_board_leave(leave, window, cx);
+    }
+
+    fn resume_board_leave(
+        &mut self,
+        mut leave: Leave,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let exit = leave.exit.clone();
         if self.next_board(&leave, cx).is_some() {
             self.review_next(leave, cx);

@@ -50,7 +50,7 @@ impl Canvas {
         if board.source.trim_start().starts_with('{') {
             return Self::new(board);
         }
-        board.validate_size()?;
+        board.validate_local()?;
         visual::check_script(&board.source)?;
         let spec = visual::Board {
             title: if board.name.is_empty() {
@@ -284,6 +284,8 @@ mod tests {
             local good=toggle_control{id="good",label="Good",default=true}
             return dashboard{title=name,filter="name",cards={data_table{title="Rows"}}}"#;
         let mut canvas = Canvas::prepare(Board {
+            page_offset: None,
+            row_limit: Some(crate::agent::tools::DEFAULT_PREVIEW_ROWS),
             name: String::new(),
             source: source.into(),
             data: input().data,
@@ -436,6 +438,8 @@ mod tests {
             }}"#;
         let mut raw = input();
         let mut canvas = Canvas::prepare(Board {
+            page_offset: None,
+            row_limit: Some(crate::agent::tools::DEFAULT_PREVIEW_ROWS),
             name: String::new(),
             source: source.into(),
             data: raw.data.clone(),

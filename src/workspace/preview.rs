@@ -10,7 +10,7 @@ static IN_FLIGHT: AtomicU64 = AtomicU64::new(0);
 // Allow for the encoded data, driver buffers, offsets, both copies during
 // capture and chart projections. This is a planning estimate, not a heap cap.
 pub(super) fn estimate_mib(rows: usize) -> u64 {
-    32 + (rows as u64 * 2048).div_ceil(MIB)
+    32 + (rows as u64).div_ceil(MIB / 2048)
 }
 
 pub(super) struct Reservation(u64);
@@ -169,8 +169,28 @@ fn available() -> Option<u64> {
     }
 }
 
+// Unlike an agent request, a manual refresh has no fixed memory quota.
+// Stop near actual pressure rather than deriving a row limit from an estimate.
+pub(super) fn low_memory(limit: Option<usize>) -> bool {
+    available().map_or_else(
+        || limit.is_none_or(|n| n > LIMIT),
+        |bytes| bytes < 256 * MIB,
+    )
+}
+
+#[cfg(windows)]
+fn available() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut status = MEMORYSTATUSEX {
+        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: the initialized structure and its size match the Windows API.
+    (unsafe { GlobalMemoryStatusEx(&mut status) } != 0).then_some(status.ullAvailPhys)
+}
+
 // The local MCP transport is Unix-only. Unknown capacity never grants an increase.
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn available() -> Option<u64> {
     None
 }
