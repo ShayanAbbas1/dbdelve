@@ -148,9 +148,16 @@ fn available() -> Option<u64> {
 fn available() -> Option<u64> {
     // Retain one host send right for this process instead of leaking one per read.
     static HOST: std::sync::OnceLock<libc::mach_port_t> = std::sync::OnceLock::new();
-    let mut stats = std::mem::MaybeUninit::<libc::vm_statistics64>::uninit();
-    let mut count = libc::HOST_VM_INFO64_COUNT;
-    // SAFETY: the count describes this exact buffer. Only read it on full success.
+    // Apple's HOST_VM_INFO64_REV0_COUNT (mach/host_info.h). Both page
+    // counts are in this revision. The libc struct can include fields
+    // newer than the running kernel, which returns a shorter count.
+    const REV0: libc::mach_msg_type_number_t =
+        (std::mem::offset_of!(libc::vm_statistics64, decompressions)
+            / std::mem::size_of::<libc::integer_t>()) as libc::mach_msg_type_number_t;
+    let mut count = REV0;
+    let mut stats = std::mem::MaybeUninit::<libc::vm_statistics64>::zeroed();
+    // SAFETY: the full buffer holds at least REV0 words. The unused tail
+    // contains only zeroed integers. Read the prefix only on full success.
     unsafe {
         let host = *HOST.get_or_init(|| mach2::mach_init::mach_host_self());
         if libc::host_statistics64(
@@ -159,7 +166,7 @@ fn available() -> Option<u64> {
             stats.as_mut_ptr().cast(),
             &mut count,
         ) != libc::KERN_SUCCESS
-            || count != libc::HOST_VM_INFO64_COUNT
+            || count != REV0
         {
             return None;
         }
@@ -198,6 +205,12 @@ fn available() -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn preview_headroom_reads_the_running_macos_kernel() {
+        assert!(available().is_some());
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn preview_headroom_only_credits_a_fraction_of_clean_inactive_cache() {
