@@ -49,6 +49,40 @@ pub(super) fn limit(requested: usize, reserved: bool) -> usize {
     }
 }
 
+// memory.current counts cached files too. Credit only half the inactive
+// file pages after subtracting dirty pages and writeback. These counters
+// are estimates taken at different instants. Never add credit for anonymous
+// memory, active cache or missing counters. The host limit still applies.
+#[cfg(target_os = "linux")]
+fn cgroup_headroom(limit: u64, current: u64, stats: &str, v1: bool) -> u64 {
+    let counter = |name: &str| {
+        stats.lines().find_map(|line| {
+            let (key, value) = line.split_once(' ')?;
+            (key == name).then_some(value)?.trim().parse::<u64>().ok()
+        })
+    };
+    let clean = if v1 {
+        (
+            counter("total_inactive_file"),
+            counter("total_dirty"),
+            counter("total_writeback"),
+        )
+    } else {
+        (
+            counter("inactive_file"),
+            counter("file_dirty"),
+            counter("file_writeback"),
+        )
+    };
+    let credit = match clean {
+        (Some(cache), Some(dirty), Some(writing)) if cache <= current => {
+            cache.saturating_sub(dirty).saturating_sub(writing) / 2
+        }
+        _ => 0,
+    };
+    limit.saturating_sub(current - credit)
+}
+
 #[cfg(target_os = "linux")]
 fn available() -> Option<u64> {
     use std::{fs, path::Path};
@@ -98,7 +132,13 @@ fn available() -> Option<u64> {
                 .trim()
                 .parse::<u64>()
                 .ok()?;
-            bytes = bytes.min(limit.saturating_sub(current));
+            let stats = fs::read_to_string(parent.join("memory.stat")).unwrap_or_default();
+            bytes = bytes.min(cgroup_headroom(
+                limit,
+                current,
+                &stats,
+                !controllers.is_empty(),
+            ));
         }
     }
     Some(bytes)
@@ -138,6 +178,39 @@ fn available() -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn preview_headroom_only_credits_a_fraction_of_clean_inactive_cache() {
+        let stats =
+            "anon 100\ninactive_file 800\nfile_dirty 100\nfile_writeback 50\nactive_file 100";
+        assert_eq!(cgroup_headroom(1000, 1000, stats, false), 325);
+        assert_eq!(cgroup_headroom(1000, 1010, stats, false), 315);
+        assert_eq!(
+            cgroup_headroom(1000, 1000, &stats.replace("dirty 100", "dirty 900"), false),
+            0
+        );
+        assert_eq!(cgroup_headroom(1000, 950, "inactive_file 900", false), 50);
+        assert_eq!(cgroup_headroom(1000, 950, "", false), 50);
+        assert_eq!(
+            cgroup_headroom(
+                1000,
+                900,
+                "total_inactive_file 500\ntotal_dirty 50\ntotal_writeback 50",
+                true
+            ),
+            300
+        );
+        let stats = format!(
+            "inactive_file {}\nfile_dirty 0\nfile_writeback 0",
+            1024 * MIB
+        );
+        assert!(fits(
+            cgroup_headroom(2048 * MIB, 2048 * MIB, &stats, false),
+            0,
+            estimate_mib(100_000) * MIB
+        ));
+    }
+
     #[test]
     fn preview_headroom_accounts_for_concurrent_reads_and_unknown_capacity() {
         let need = estimate_mib(100_000) * MIB;
