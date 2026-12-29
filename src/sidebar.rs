@@ -486,7 +486,7 @@ pub(crate) enum NodeAction {
     CopyDdl,
     ShowDdl,
     Maintenance {
-        action: crate::db::TableMaintenance,
+        action: crate::db::maintenance::TableMaintenance,
         database: Option<String>,
         generation: u64,
     },
