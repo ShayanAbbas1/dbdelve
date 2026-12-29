@@ -133,6 +133,13 @@ pub struct CancelToken(Arc<Mutex<Cancelling>>);
 #[derive(Default)]
 struct Cancelling {
     asked: bool,
+    #[cfg(any(
+        test,
+        feature = "native-clickhouse",
+        feature = "native-databricks",
+        feature = "native-mongodb",
+        feature = "native-snowflake"
+    ))]
     handles: Vec<String>,
     // Request numbers are process-local. A parallel ODBC query can have
     // the same id as an unrelated statement on the main session.
