@@ -1742,6 +1742,60 @@ fn render_ai_connections(
                 .map(|row| focus_row(row, ("settings-ai-row", index), window, cx).0)
                 .into_any_element(),
         );
+        if files && visible {
+            let mut seen = std::collections::HashSet::new();
+            let paths = profile
+                .attached_files
+                .iter()
+                .map(|f| (f.path(), true))
+                .chain(
+                    profile
+                        .file_grants
+                        .iter()
+                        .filter(|g| g.tab.is_none())
+                        .map(|g| (g.path.as_path(), false)),
+                )
+                .filter(|(path, _)| seen.insert(*path));
+            for (n, (path, ready)) in paths.enumerate() {
+                let path = path.to_owned();
+                let title = crate::ui::display_path(&path);
+                let owner = profile.id.clone();
+                rows.push(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(layout::SPACE_SM))
+                        .px(px(layout::SPACE_MD))
+                        .py(px(layout::SPACE_XS))
+                        .text_size(px(layout::chrome(layout::TEXT_SM)))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .truncate()
+                                .text_ellipsis_middle()
+                                .child(title.clone()),
+                        )
+                        .when(!ready, |row| row.child("Reattach in chat"))
+                        .child(
+                            button(
+                                gpui::SharedString::from(format!("unshare-data-file-{index}-{n}")),
+                                "Remove",
+                                Tone::Quiet,
+                                Control::Compact,
+                                t,
+                            )
+                            .accessibility_label(format!("Remove {title}"))
+                            .tooltip(title)
+                            .debug_selector(move || format!("remove-data-file-{index}-{n}"))
+                            .on_click(cx.listener(
+                                move |w, _, _, cx| w.remove_attached_file(&owner, &path, cx),
+                            )),
+                        )
+                        .into_any_element(),
+                );
+            }
+        }
         if reconnect {
             for tab in profile
                 .session

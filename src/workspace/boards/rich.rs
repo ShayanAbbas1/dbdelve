@@ -589,7 +589,7 @@ impl Heatmap {
                     .rounded(px(5.));
                 let Some((bg, text)) = cells[i].clone() else {
                     return frame
-                        .bg(t.panel)
+                        .bg(t.panel_glass())
                         .text_color(t.text_muted)
                         .child("—")
                         .into_any_element();

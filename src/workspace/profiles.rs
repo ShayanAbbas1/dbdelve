@@ -431,8 +431,12 @@ impl Workspace {
             .flat_map(|profile| &profile.session.queries)
             .filter_map(|tab| Some(tab.file.as_ref()?.path.clone()))
             .collect();
+        let first = self.profiles.len();
         for stored in profiles {
             self.restore_profile(stored, &mut held, window, cx);
+        }
+        for index in first..self.profiles.len() {
+            self.restore_data_files(index, cx);
         }
     }
 
@@ -614,6 +618,13 @@ impl Workspace {
             // `adopt_saved_visibility` would read the file's grant back; a save
             // from here would write a partial list.
             agent_visible: stored.agent_visible && !hide,
+            chat_files: stored.chat_files && !closes_idle,
+            file_grants: if stored.agent_visible && !hide && !closes_idle {
+                stored.file_grants
+            } else {
+                Vec::new()
+            },
+            attached_files: Vec::new(),
             confirmed: stored
                 .confirmed
                 .iter()
@@ -685,6 +696,25 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> usize {
+        let index = self.append_profile(name, config, color, mode, origin, window, cx);
+        self.remember_profiles(cx);
+        self.rebuild_connections(cx);
+        index
+    }
+
+    /// The caller saves the profile and updates the connection tree.
+    /// Chat commits its profile and file grants together under one lock.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn append_profile(
+        &mut self,
+        name: String,
+        config: ConnectionConfig,
+        color: Option<ConnectionColor>,
+        mode: Mode,
+        origin: Origin,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> usize {
         // An unavailable profile's id is taken too: reusing it would hand the
         // new profile its keychain entry and saved queries.
         let existing = self
@@ -725,9 +755,11 @@ impl Workspace {
             last_activity: cx.background_executor().now(),
             idle_task: None,
             // Every way a profile is made -- the form, a duplicate, an import --
-            // starts hidden. Only the owner's confirmation in the visibility
-            // dialog grants it.
+            // starts hidden. Visibility and file sharing both require confirmation.
             agent_visible: false,
+            chat_files: false,
+            file_grants: Vec::new(),
+            attached_files: Vec::new(),
             confirmed: Vec::new(),
             confirmed_stale: false,
             generation: 0,
@@ -777,8 +809,6 @@ impl Workspace {
             proxy_password.map(|password| store::set_proxy_password(&id, &password)),
         ];
         self.note_keychain_failures(&id, saves.into_iter().flatten().collect(), cx);
-        self.remember_profiles(cx);
-        self.rebuild_connections(cx);
         self.profiles.len() - 1
     }
 
@@ -4660,6 +4690,7 @@ impl Workspace {
             if self.agent.visibility_choices.contains(&stored.id) {
                 stored.agent_visible =
                     profile.agent_visible && !profile.config.session_only_visibility();
+                stored.file_grants.clone_from(&profile.file_grants);
             }
             if self.agent.mode_choices.contains(&stored.id) {
                 stored.mode = Some(profile.effective_mode().slug().into());
@@ -4681,6 +4712,7 @@ impl Workspace {
                 {
                     tab.saved_hash.clone_from(&current.saved_hash);
                     tab.data_file_hint.clone_from(&current.data_file_hint);
+                    tab.data_file_stamp.clone_from(&current.data_file_stamp);
                     tab.kept_mine = current.kept_mine;
                     tab.asking = current.asking;
                 }
@@ -5409,6 +5441,7 @@ fn first_buffer(name: Option<String>) -> Vec<store::StoredQueryTab> {
         schema: None,
         saved_hash: None,
         kept_mine: false,
+        data_file_stamp: None,
         data_file_hint: None,
         asking: false,
     }]
@@ -6295,6 +6328,7 @@ remote_port = 5432
             schema: None,
             saved_hash: None,
             kept_mine: false,
+            data_file_stamp: None,
             data_file_hint: None,
             asking: false,
         };
@@ -6324,6 +6358,7 @@ remote_port = 5432
             schema: None,
             saved_hash: None,
             kept_mine: false,
+            data_file_stamp: None,
             data_file_hint: None,
             asking: false,
         }];

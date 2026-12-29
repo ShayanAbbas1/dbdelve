@@ -1,10 +1,11 @@
-//! The one place a profile's agent visibility changes.
+//! Agent visibility, file grants and the bridge.
 //!
 //! One door, because the sweep of the agent calls still pending against a
 //! profile has to run exactly when the profile is hidden, and a second writer
 //! would be one more path to tell about it. Granting is the asymmetric half:
 //! it needs the owner's confirmation, so it is refused unless the visibility
-//! dialog is open for that very profile.
+//! dialog is open for that very profile. The dedicated chat files profile
+//! has its own file confirmation and uses the same locked save and sweep.
 //!
 //! The other half is the bridge: what an agent's call becomes once the socket
 //! thread has handed it over. Everything a call does happens here, on the
@@ -45,11 +46,22 @@ pub(super) struct SavedChoices {
     pub(super) keybindings: HashMap<String, String>,
 }
 
+/// Status of a local temporary profile during the locked settings read.
+/// Ambiguous, unavailable and retargeted IDs have no entry.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FileTarget {
+    Vacant,
+    Matching,
+}
+
 /// What the agent bridge holds while it is running.
 #[derive(Default)]
 pub(crate) struct AgentState {
     /// Exactly the data tabs offered when the visibility dialog opened.
     pub(super) visibility_files: Vec<(u64, String)>,
+    pub(super) remember_files: bool,
+    file_prompt: Option<(gpui::EntityId, bool, Vec<store::FileGrant>)>,
+    saved_file_profiles: HashMap<String, FileTarget>,
     /// The socket and the task that drains it, or nothing when no bridge runs.
     /// Dropping it is what stops listening.
     pub(crate) bridge: Option<Bridge>,
@@ -1015,6 +1027,15 @@ impl Workspace {
             .then_some(PRIVILEGED_ACCOUNT_WARNING)
     }
 
+    pub(super) fn file_target_matches(&self, id: &str, new: bool) -> bool {
+        let expected = if new {
+            FileTarget::Vacant
+        } else {
+            FileTarget::Matching
+        };
+        self.agent.saved_file_profiles.get(id) == Some(&expected)
+    }
+
     /// Put up the dialog that makes a profile visible to agents. Changes no
     /// flag: only [`Workspace::confirm_agent_visibility`] does. The index is
     /// resolved to the profile's id here, once, because the dialog outlives
@@ -1030,11 +1051,19 @@ impl Workspace {
             );
             return;
         }
+        self.agent.remember_files = false;
+        self.agent.file_prompt = profile.config.lives_with_its_connection().then(|| {
+            (
+                profile.session.explorer_filter.entity_id(),
+                profile.agent_visible,
+                profile.file_grants.clone(),
+            )
+        });
         self.agent.visibility_files = profile
             .session
             .queries
             .iter()
-            .filter_map(|tab| Some((tab.id, tab.data_file()?.relation.clone())))
+            .filter_map(|tab| Some((tab.id, tab.data_file()?.stamp.clone())))
             .collect();
         self.agent_visibility_blocks_commits = profile.config.commit_wait_on_file();
         self.agent_visibility_prompt = Some(profile.id.clone());
@@ -1112,23 +1141,114 @@ impl Workspace {
         if !profile.agent_session_available() {
             return;
         }
-        profile.agent_visible = true;
         if profile.config.lives_with_its_connection() {
-            for (tab_id, relation) in self.agent.visibility_files.drain(..) {
-                if let Some(tab) = profile.session.query_tab_mut(tab_id)
-                    && tab
-                        .data_file()
-                        .is_some_and(|file| file.relation == relation)
+            let requested = std::mem::take(&mut self.agent.visibility_files);
+            let remember = self.agent.remember_files;
+            let prompt = self.agent.file_prompt.take();
+            let mut backup = None;
+            let result = self.remember_profiles_after(
+                |w, _| {
+                    if w.store_unreadable || w.sole_profile(id).is_none() {
+                        return Err("Unable to save file access.".into());
+                    }
+                    let matches = w.file_target_matches(id, false);
+                    let p = w.profiles.iter_mut().find(|p| p.id == id).unwrap();
+                    if !matches
+                        || prompt
+                            != Some((
+                                p.session.explorer_filter.entity_id(),
+                                p.agent_visible,
+                                p.file_grants.clone(),
+                            ))
+                    {
+                        return Err("File access changed. Review the files and try again.".into());
+                    }
+                    backup = Some((
+                        p.agent_visible,
+                        p.file_grants.clone(),
+                        p.session
+                            .queries
+                            .iter()
+                            .map(|t| t.file_shared)
+                            .collect::<Vec<_>>(),
+                    ));
+                    p.agent_visible = true;
+                    for (tab_id, stamp) in requested {
+                        if let Some(tab) = p.session.query_tab_mut(tab_id)
+                            && let Some(file) = tab.data_file()
+                            && file.stamp == stamp
+                        {
+                            if remember && file.path().to_str().is_some() {
+                                let grant = store::FileGrant {
+                                    path: file.path().to_owned(),
+                                    stamp,
+                                    tab: Some(tab_id),
+                                };
+                                p.file_grants.retain(|g| g.tab != Some(tab_id));
+                                p.file_grants.push(grant);
+                            }
+                            tab.file_shared = true;
+                        }
+                    }
+                    Ok(())
+                },
+                cx,
+            );
+            if let Err(message) = result {
+                if let Some((visible, grants, shared)) = backup
+                    && let Some(p) = self.profiles.iter_mut().find(|p| p.id == id)
                 {
-                    tab.file_shared = true;
+                    p.agent_visible = visible;
+                    p.file_grants = grants;
+                    for (tab, was_shared) in p.session.queries.iter_mut().zip(shared) {
+                        tab.file_shared = was_shared;
+                    }
                 }
+                self.note(message, cx);
             }
-            // A queued query or a review admitted before this grant must
-            // never execute over a different set of files.
             self.reject_calls_for(id, cx);
+            cx.notify();
+            return;
         }
+        profile.agent_visible = true;
         self.agent.visibility_choices.insert(id.to_string());
         self.remember_profiles(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn remove_attached_file(
+        &mut self,
+        id: &str,
+        path: &std::path::Path,
+        cx: &mut Context<Self>,
+    ) {
+        let result = self.remember_profiles_after(
+            |w, _| {
+                if w.store_unreadable || w.sole_profile(id).is_none() {
+                    return Err("Unable to save file access.".into());
+                }
+                let p = w.profiles.iter_mut().find(|p| p.id == id).unwrap();
+                p.attached_files.retain(|file| file.path() != path);
+                p.file_grants.retain(|g| g.path != path);
+                for tab in &mut p.session.queries {
+                    if tab.data_file_hint() == Some(path) {
+                        tab.file_shared = false;
+                    }
+                }
+                Ok(())
+            },
+            cx,
+        );
+        if let Err(message) = result {
+            // A failed revocation must still stop local reads, including
+            // those through a second tab for the same file.
+            self.withdraw_agent_visibility(id, cx);
+            self.note(
+                format!("File access disabled in this window. {message}"),
+                cx,
+            );
+        }
+        self.reject_calls_for(id, cx);
         cx.notify();
     }
 
@@ -1982,8 +2102,9 @@ impl Workspace {
                 .or_insert(Some(entry));
         }
         for unavailable in &saved.unavailable {
-            by_id.remove(unavailable.id.as_str());
+            by_id.insert(unavailable.id.as_str(), None);
         }
+        self.agent.saved_file_profiles.clear();
         let mut hidden = Vec::new();
         for profile in &mut self.profiles {
             if self.agent.visibility_choices.contains(&profile.id) {
@@ -1996,17 +2117,49 @@ impl Workspace {
             // target it was given on, so one saved for a target this window's
             // copy does not reach is not taken on either.
             let sole = by_id.get(profile.id.as_str()).copied().flatten();
-            let visible = sole.is_some_and(|stored| {
-                (if profile.config.session_only_visibility() {
+            let matching = sole.filter(|stored| {
+                profiles::stored_target(stored, &self.plugins)
+                    .is_some_and(|target| !profile.config.retargets(&target))
+            });
+            if profile.config.lives_with_its_connection() {
+                if matching.is_some() {
+                    self.agent
+                        .saved_file_profiles
+                        .insert(profile.id.clone(), FileTarget::Matching);
+                } else if !by_id.contains_key(profile.id.as_str()) {
+                    self.agent
+                        .saved_file_profiles
+                        .insert(profile.id.clone(), FileTarget::Vacant);
+                }
+            }
+            let visible = matching.is_some_and(|stored| {
+                if profile.config.session_only_visibility() {
                     profile.agent_accessible()
                 } else {
                     stored.agent_visible
-                }) && profiles::stored_target(stored, &self.plugins)
-                    .is_some_and(|target| !profile.config.retargets(&target))
+                }
             });
             if profile.agent_visible && !visible {
                 profile.clear_file_grants();
                 hidden.push(profile.id.clone());
+            } else if visible && profile.config.lives_with_its_connection() {
+                let saved = &sole.unwrap().file_grants;
+                // Another window can revoke a file while leaving this profile
+                // visible. Adopt narrowing immediately. A new grant still
+                // requires local verification before it can become live.
+                if profile.file_grants != *saved {
+                    for revoked in profile.file_grants.iter().filter(|g| !saved.contains(g)) {
+                        if let Some(tab) = revoked.tab {
+                            if let Some(tab) = profile.session.query_tab_mut(tab) {
+                                tab.file_shared = false;
+                            }
+                        } else {
+                            profile.attached_files.retain(|f| f.stamp != revoked.stamp);
+                        }
+                    }
+                    hidden.push(profile.id.clone());
+                    profile.file_grants.clone_from(saved);
+                }
             }
             profile.agent_visible = visible;
         }

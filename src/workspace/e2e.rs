@@ -26473,7 +26473,7 @@ fn an_agent_read_on_an_in_memory_duckdb_profile_is_refused_by_name(cx: &mut Test
         assert_eq!(answer.status, Status::RefusedByGate, "{}", answer.text);
         assert_eq!(
             answer.text,
-            "Open a data file and share it in AI Features. User-created in-memory DuckDB tables and views are private."
+            "Attach a file in chat or share an open file in AI Features. User-created in-memory DuckDB tables and views are private."
         );
         workspace.read_with(cx, |workspace, _| {
             assert!(workspace.agent.lanes.is_empty(), "nothing was opened");
@@ -26535,7 +26535,444 @@ agent_visible = {visible}
 
 #[cfg(unix)]
 #[gpui::test]
-fn agent_files_restart_requires_reconnect_then_separate_sharing(cx: &mut TestAppContext) {
+fn agent_files_remembered_tab_rechecks_content_on_restart(cx: &mut TestAppContext) {
+    use crate::agent::Status;
+    store::tests::with_home(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("orders.csv");
+        std::fs::write(&path, "amount\n42\n").unwrap();
+        let (workspace, cx) = launch_agent_files(cx, false);
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_data_files(vec![path.clone()], window, cx)
+        });
+        settle(cx);
+        let name = query_tab(&workspace, cx, |tab, _, _| {
+            tab.data_file().unwrap().relation.clone()
+        });
+        workspace.update(cx, |w, cx| w.open_agent_visibility(0, cx));
+        settle(cx);
+        click_selector(cx, "remember-agent-files");
+        workspace.update(cx, |w, cx| w.confirm_agent_visibility(cx));
+        settle(cx);
+        let (workspace, cx) = relaunch_closing(workspace, cx);
+        cx.executor().allow_parking();
+        settle(cx);
+        let sql = format!("SELECT amount FROM {name}");
+        let answer = inject_sql(&workspace, cx, "Files", &sql);
+        let allowed = answer_of(cx, &answer);
+        assert_eq!(allowed.status, Status::Executed, "{}", allowed.text);
+        assert!(allowed.text.contains("42"));
+        std::fs::write(&path, "amount\n84\n").unwrap();
+        let (workspace, cx) = relaunch_closing(workspace, cx);
+        cx.executor().allow_parking();
+        settle(cx);
+        let answer = inject_sql(&workspace, cx, "Files", &sql);
+        let refused = answer_of(cx, &answer);
+        assert_eq!(refused.status, Status::RefusedByGate, "{}", refused.text);
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn chat_data_files_disambiguate_duplicate_names_without_paths(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_agent_files(cx, false);
+        let left = tempfile::tempdir().unwrap();
+        let right = tempfile::tempdir().unwrap();
+        let one = left.path().join("sales.csv");
+        let two = right.path().join("sales.csv");
+        std::fs::write(&one, "n\n1\n").unwrap();
+        std::fs::write(&two, "n\n2\n").unwrap();
+        click_selector(cx, "agent-chat");
+        click_selector(cx, "agent-chat-input");
+        cx.simulate_input(&format!("Compare {} with {}", one.display(), two.display()));
+        click_selector(cx, "send-chat");
+        answer_platform_prompt(cx, "Share this session");
+        settle(cx);
+        click_selector(cx, "agent-chat-input");
+        cx.simulate_keystrokes("secondary-a secondary-c");
+        settle(cx);
+        let draft = clipboard_text(cx);
+        assert!(
+            !draft.contains(left.path().to_str().unwrap())
+                && !draft.contains(right.path().to_str().unwrap()),
+            "{draft}"
+        );
+        workspace.read_with(cx, |w, _| {
+            let p = w.profile().unwrap();
+            assert_eq!(p.agent_files().count(), 2);
+            for f in p.agent_files() {
+                assert!(draft.contains(&f.relation), "{draft}");
+            }
+        });
+        let (workspace, cx) = relaunch_closing(workspace, cx);
+        cx.executor().allow_parking();
+        resize_to(&workspace, cx, 1450., true);
+        click_selector(cx, "agent-chat");
+        assert!(cx.debug_bounds("chat-use-files").is_none());
+        click_selector(cx, "chat-attach-files");
+        cx.simulate_path_prompt_response(|_| Some(vec![one.clone()]));
+        settle(cx);
+        answer_platform_prompt(cx, "Share this session");
+        settle(cx);
+        workspace.read_with(cx, |w, _| {
+            assert_eq!(w.profiles.len(), 3);
+            assert_eq!(w.profile().unwrap().agent_files().count(), 1);
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn chat_data_files_unavailable_id_collision_leaves_access_off(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        crate::IGNORE_ENVIRONMENT.set(true);
+        let (workspace, cx) = launch_connections(cx, "", "ai_features = true\nwelcomed = true", "");
+        cx.executor().allow_parking();
+        resize_to(&workspace, cx, 800., true);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sales.csv");
+        std::fs::write(&path, "amount\n42\n").unwrap();
+        click_selector(cx, "agent-chat");
+        click_selector(cx, "chat-attach-files");
+        cx.simulate_path_prompt_response(|_| Some(vec![path]));
+        settle(cx);
+        assert!(platform_prompt(cx).unwrap().contains("MCP server"));
+        let mut disk = store::peek_profiles(&[]).unwrap();
+        disk.unavailable = store::decode_profiles(
+            "[[profiles]]\nid = \"chat-files\"\nname = \"Future\"\nengine = \"future\"\n",
+            &[],
+        )
+        .unwrap()
+        .unavailable;
+        store::save_profiles(&disk).unwrap();
+        answer_platform_prompt(cx, "Share & remember");
+        settle(cx);
+        workspace.read_with(cx, |w, _| {
+            assert!(!w.chat_tools_available());
+            assert!(w.profiles.is_empty());
+        });
+        let after = store::peek_profiles(&[]).unwrap();
+        assert_eq!(after.unavailable, disk.unavailable);
+        assert!(after.profiles.is_empty());
+        assert_ne!(after.settings.unwrap().agent_access, Some(true));
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn chat_data_files_stale_source_blocks_an_unrelated_grant(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_agent_files(cx, false);
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("a.csv");
+        let second = dir.path().join("b.csv");
+        std::fs::write(&first, "n\n1\n").unwrap();
+        std::fs::write(&second, "n\n2\n").unwrap();
+        click_selector(cx, "agent-chat");
+        let attach = |cx: &mut VisualTestContext, file: &std::path::Path| {
+            click_selector(cx, "chat-attach-files");
+            cx.simulate_path_prompt_response(|_| Some(vec![file.to_owned()]));
+            settle(cx);
+            answer_platform_prompt(cx, "Share & remember");
+            settle(cx);
+        };
+        attach(cx, &first);
+        std::fs::write(&first, "n\n1234\n").unwrap();
+        attach(cx, &second);
+        let disk = store::peek_profiles(&[]).unwrap();
+        assert_eq!(disk.profiles[2].file_grants.len(), 1);
+        assert_eq!(
+            disk.profiles[2].file_grants[0].path,
+            first.canonicalize().unwrap()
+        );
+        attach(cx, &first);
+        attach(cx, &second);
+        let disk = store::peek_profiles(&[]).unwrap();
+        assert_eq!(disk.profiles.len(), 3);
+        assert_eq!(disk.profiles[2].file_grants.len(), 2);
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn chat_data_files_resume_from_welcome_after_quit(cx: &mut TestAppContext) {
+    use super::acp::{Connection, Event};
+    use tokio::sync::mpsc;
+    store::tests::with_home(|| {
+        crate::IGNORE_ENVIRONMENT.set(true);
+        let (workspace, cx) = launch_connections(cx, "", "ai_features = true\nwelcomed = true", "");
+        cx.executor().allow_parking();
+        resize_to(&workspace, cx, 1450., true);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sales.csv");
+        std::fs::write(&path, "amount\n42\n").unwrap();
+        click_selector(cx, "agent-chat");
+        for width in [800., 560., 1450.] {
+            resize_to(&workspace, cx, width, true);
+            let panel = cx.debug_bounds("agent-panel").unwrap();
+            let attach = cx.debug_bounds("chat-attach-files").unwrap();
+            assert_eq!(panel.intersect(&attach), attach);
+            if width < 1000. {
+                assert!(panel.size.width >= gpui::px(width - 4.));
+            }
+        }
+        resize_to(&workspace, cx, 560., true);
+        click_selector(cx, "agent-chat-input");
+        cx.simulate_input(&format!(
+            "/file {}",
+            dir.path().join("missing.csv").display()
+        ));
+        click_selector(cx, "send-chat");
+        settle(cx);
+        assert!(cx.debug_bounds("welcome-chat-notice").is_some());
+        assert!(platform_prompt(cx).is_none());
+        click_selector(cx, "agent-chat-input");
+        cx.simulate_keystrokes("secondary-a backspace");
+        resize_to(&workspace, cx, 1450., true);
+        click_selector(cx, "chat-attach-files");
+        cx.simulate_path_prompt_response(|_| Some(vec![path.clone()]));
+        settle(cx);
+        let prompt = platform_prompt(cx).unwrap();
+        assert!(prompt.contains("MCP server"), "{prompt}");
+        answer_platform_prompt(cx, "Share & remember");
+        settle(cx);
+        click_selector(cx, "chat-keep-history");
+        click_selector(cx, "chat-keep");
+        cx.simulate_keystrokes("down down enter");
+        settle(cx);
+        click_selector(cx, "chat-history-confirm");
+        click_selector(cx, "chat-history-back");
+        let (prompts, mut sent) = mpsc::channel(1);
+        let (peer, events) = mpsc::channel(3);
+        workspace.update(cx, |w, cx| {
+            w.chat
+                .as_mut()
+                .unwrap()
+                .listen(Connection { prompts, events }, cx)
+        });
+        click_selector(cx, "agent-chat-input");
+        cx.simulate_input("How much?");
+        click_selector(cx, "send-chat");
+        let prompt = sent.try_recv().unwrap();
+        assert!(prompt.contains("file_sales_"), "{prompt}");
+        peer.try_send(Event::Text("Sales were 42".into())).unwrap();
+        peer.try_send(Event::Done(true)).unwrap();
+        settle(cx);
+        let (workspace, cx) = relaunch_closing(workspace, cx);
+        cx.executor().allow_parking();
+        resize_to(&workspace, cx, 1450., true);
+        settle(cx);
+        workspace.read_with(cx, |w, _| {
+            assert!(w.settings.ai_features && w.chat_tools_available());
+            assert_eq!(w.profiles.len(), 1);
+            assert_eq!(w.profiles[0].agent_files().count(), 1);
+        });
+        click_selector(cx, "agent-chat");
+        click_selector(cx, "chat-history");
+        click_selector(cx, "chat-open-0");
+        click_selector(cx, "chat-use-files");
+        assert!(cx.debug_bounds("chat-keep-history").is_none());
+        let (prompts, mut sent) = mpsc::channel(1);
+        let (_peer, events) = mpsc::channel(2);
+        workspace.update(cx, |w, cx| {
+            w.chat
+                .as_mut()
+                .unwrap()
+                .listen(Connection { prompts, events }, cx)
+        });
+        click_selector(cx, "agent-chat-input");
+        cx.simulate_input("Chart that");
+        click_selector(cx, "share-chat-context");
+        assert!(sent.try_recv().is_err());
+        click_selector(cx, "send-chat");
+        settle(cx);
+        let prompt = sent.try_recv().unwrap();
+        assert!(
+            prompt.contains("Sales were 42")
+                && prompt.contains("file_sales_")
+                && prompt.contains("Chart that"),
+            "{prompt}"
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn chat_data_files_revocation_beats_stale_tab_prompt(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_agent_files(cx, true);
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("tabs.csv");
+        std::fs::write(&file, "id\n42\n").unwrap();
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_data_files(vec![file], window, cx)
+        });
+        settle(cx);
+        workspace.update(cx, |w, cx| w.open_agent_visibility(0, cx));
+        settle(cx);
+        click_selector(cx, "remember-agent-files");
+        let mut disk = store::peek_profiles(&[]).unwrap();
+        disk.profiles[0].agent_visible = false;
+        store::save_profiles(&disk).unwrap();
+        workspace.update(cx, |w, cx| w.confirm_agent_visibility(cx));
+        settle(cx);
+        workspace.read_with(cx, |w, _| {
+            assert!(!w.profiles[0].agent_visible);
+            assert_eq!(w.profiles[0].agent_files().count(), 0);
+        });
+        assert!(!store::peek_profiles(&[]).unwrap().profiles[0].agent_visible);
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn chat_data_files_picker_cancel_remember_and_remove(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_agent_files(cx, false);
+        let dir = tempfile::tempdir().unwrap();
+        let one = dir.path().join("one.csv");
+        let two = dir.path().join("two.json");
+        std::fs::write(&one, "id\n1\n").unwrap();
+        std::fs::write(&two, "[{\"id\":2}]").unwrap();
+        click_selector(cx, "agent-chat");
+        for choice in ["Cancel", "Share & remember"] {
+            workspace.read_with(cx, |w, _| assert_eq!(w.profiles.len(), 2));
+            click_selector(cx, "chat-attach-files");
+            cx.simulate_path_prompt_response(|_| Some(vec![one.clone(), two.clone()]));
+            settle(cx);
+            let prompt = platform_prompt(cx).unwrap();
+            assert!(
+                prompt.contains("one.csv") && prompt.contains("two.json"),
+                "{prompt}"
+            );
+            answer_platform_prompt(cx, choice);
+            settle(cx);
+        }
+        workspace.read_with(cx, |w, _| {
+            let p = w.profile().unwrap();
+            assert_eq!(p.name, "Chat files");
+            assert_eq!(p.session.queries.len(), 1);
+            assert_eq!(p.agent_files().count(), 2);
+        });
+        assert!(buffer(&workspace, cx).is_empty());
+        let (workspace, cx) = relaunch_closing(workspace, cx);
+        cx.executor().allow_parking();
+        resize_to(&workspace, cx, 1450., true);
+        settle(cx);
+        click_selector(cx, "agent-chat");
+        click_selector(cx, "chat-use-files");
+        workspace.read_with(cx, |w, _| {
+            assert_eq!(w.profile().unwrap().agent_files().count(), 2)
+        });
+        workspace.update_in(cx, |w, window, cx| w.open_ai_settings(window, cx));
+        settle(cx);
+        click_setting(cx, "remove-data-file-2-0");
+        let (workspace, cx) = relaunch_closing(workspace, cx);
+        cx.executor().allow_parking();
+        settle(cx);
+        workspace.read_with(cx, |w, _| {
+            let p = &w.profiles[2];
+            assert_eq!(p.agent_files().count(), 1);
+            assert_eq!(
+                p.agent_files().next().unwrap().path(),
+                two.canonicalize().unwrap()
+            );
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn chat_data_files_path_to_dashboard(cx: &mut TestAppContext) {
+    use super::acp::Connection;
+    use crate::agent::shim::testing::call_through_chat_shim;
+    use serde_json::json;
+    use tokio::sync::mpsc;
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_agent_files(cx, false);
+        let dir = tempfile::tempdir().unwrap();
+        let one = dir.path().join("sales data.csv");
+        std::fs::write(&one, "amount\n42\n").unwrap();
+        click_selector(cx, "agent-chat");
+        click_selector(cx, "agent-chat-input");
+        cx.simulate_input(&format!("Dashboard for \"{}\"", one.display()));
+        click_selector(cx, "send-chat");
+        assert!(platform_prompt(cx).unwrap().contains("sales data.csv"));
+        answer_platform_prompt(cx, "Share this session");
+        settle(cx);
+        let name = workspace.read_with(cx, |w, _| {
+            let p = w.profile().unwrap();
+            assert!(p.file_grants.is_empty());
+            p.agent_files().next().unwrap().relation.clone()
+        });
+        let (prompts, mut sent) = mpsc::channel(1);
+        let (_peer, events) = mpsc::channel(4);
+        workspace.update(cx, |w, cx| {
+            w.chat
+                .as_mut()
+                .unwrap()
+                .listen(Connection { prompts, events }, cx)
+        });
+        click_selector(cx, "send-chat");
+        let prompt = sent.try_recv().unwrap();
+        assert!(
+            prompt.contains(&name) && !prompt.contains(dir.path().to_str().unwrap()),
+            "{prompt}"
+        );
+        let key = workspace.read_with(cx, |w, _| w.chat_read_session().unwrap().to_owned());
+        let call = |cx: &mut VisualTestContext, tool: &str, args| {
+            let task = call_through_chat_shim(
+                crate::agent::socket_path().unwrap(),
+                tool,
+                args,
+                key.clone(),
+            );
+            if tool == "render_dashboard" {
+                drive_until(cx, |cx| {
+                    task.is_finished() || !pending_calls(&workspace, cx).is_empty()
+                });
+                assert!(!task.is_finished(), "opening a dashboard requires review");
+                approve_front(cx);
+            }
+            dashboard_mcp_reply(&workspace, cx, task)
+        };
+        let preview = call(
+            cx,
+            "execute_sql",
+            json!({"connection":"Chat files","sql":format!("SELECT sum(amount) AS total FROM {name}"),"preview":true}),
+        );
+        assert!(preview.contains("42"), "{preview}");
+        let result = preview
+            .lines()
+            .last()
+            .unwrap()
+            .strip_prefix("DBDelve result_id: ")
+            .unwrap_or_else(|| panic!("{preview}"));
+        let board = call(
+            cx,
+            "render_dashboard",
+            json!({"connection":"Chat files","result_ids":[result],
+            "layout":r#"{"title":"Sales","cards":[{"kind":"table","title":"Total"}]}"#}),
+        );
+        assert!(board.starts_with("status: executed"), "{board}");
+        workspace.read_with(cx, |w, _| assert_eq!(w.board().unwrap().title(), "Sales"));
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn agent_files_restart_reconnects_unchanged_tabs_but_session_shares_expire(
+    cx: &mut TestAppContext,
+) {
     use crate::agent::Status;
     store::tests::with_home(|| {
         let dir = tempfile::tempdir().unwrap();
@@ -26571,33 +27008,6 @@ fn agent_files_restart_requires_reconnect_then_separate_sharing(cx: &mut TestApp
             assert!(pending_calls(&workspace, cx).is_empty());
             answer_of(cx, &answer)
         };
-        let denied = read(cx);
-        assert_eq!(denied.status, Status::RefusedByGate);
-        assert!(
-            denied.text.contains("After a restart") && !denied.text.contains("order's"),
-            "{}",
-            denied.text
-        );
-        let canonical = path.canonicalize().unwrap();
-        click_selector(cx, "reconnect-file");
-        assert!(
-            platform_prompt(cx)
-                .unwrap()
-                .contains(canonical.to_str().unwrap())
-        );
-        answer_platform_prompt(cx, "Cancel");
-        assert_eq!(read(cx).status, Status::RefusedByGate);
-
-        workspace.update_in(cx, |w, window, cx| w.open_ai_settings(window, cx));
-        settle(cx);
-        click_setting(cx, format!("settings-reconnect-0-{}", id + 1).leak());
-        assert!(
-            platform_prompt(cx)
-                .unwrap()
-                .contains(canonical.to_str().unwrap())
-        );
-        answer_platform_prompt(cx, "Reconnect");
-        press(cx, "escape");
         let denied = read(cx);
         assert_eq!(denied.status, Status::RefusedByGate);
         assert!(denied.text.contains("Share open files"), "{}", denied.text);
@@ -26786,7 +27196,10 @@ fn agent_files_legacy_scratch_needs_a_picker_and_late_confirmation_cannot_reopen
         workspace.update(cx, |w, cx| w.activate(0, cx));
         settle(cx);
         let tab = query_tab(&workspace, cx, |t, _, _| t.id);
-        click_selector(cx, "reconnect-file");
+        assert!(cx.debug_bounds("reconnect-file").is_none());
+        workspace.update_in(cx, |w, window, cx| w.open_ai_settings(window, cx));
+        settle(cx);
+        click_setting(cx, format!("settings-reconnect-0-{}", tab + 1).leak());
         assert!(cx.did_prompt_for_paths());
         cx.simulate_path_prompt_response(|_| Some(vec![path.clone()]));
         settle(cx);
@@ -26953,7 +27366,7 @@ fn agent_files_require_consent_and_feed_a_dashboard_through_mcp(cx: &mut TestApp
         let unavailable = list(cx);
         assert!(
             unavailable.contains("unavailable")
-                && unavailable.contains("Open a data file")
+                && unavailable.contains("Attach a file")
                 && unavailable.contains("Read-only"),
             "{unavailable}"
         );
@@ -62640,7 +63053,12 @@ fn themed_dashboard_charts_filter_and_switch_appearance_without_sql(cx: &mut Tes
         assert!(cx.debug_bounds("board-heat-3-0-0").is_some());
         click_selector(cx, "map-decline");
         click_selector(cx, "board-series-0-1");
-        for t in [theme::Theme::dark(), theme::Theme::light()] {
+        for t in theme::Theme::built_in().into_iter().filter(|t| {
+            matches!(
+                t.name,
+                "DBDelve Dark" | "DBDelve Light" | "DBDelve Dark Glass" | "DBDelve Light Glass"
+            )
+        }) {
             workspace.update_in(cx, |w, window, cx| {
                 w.set_match_system_appearance(false, window, cx);
                 w.set_theme(None, t, window, cx);

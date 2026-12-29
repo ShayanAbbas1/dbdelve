@@ -1,5 +1,5 @@
-//! A picker or drop establishes the identity. Neither SQL nor a restored
-//! scratch buffer can construct an agent file.
+//! Only a user selection or the exact previously approved file can establish
+//! identity. SQL, chat history and path hints never grant access.
 
 use ring::digest::{Context, Digest, SHA256, digest};
 use std::fs::{File, Metadata};
@@ -15,7 +15,7 @@ use super::{DbError, Engine, plain_error};
 pub(crate) const FILES_NOTE: &str =
     "Only shared files are available. User-created in-memory tables and views are private.";
 pub(crate) const FILE_CHANGED: &str =
-    "A shared file moved, changed or is unreadable. Close its tab, reopen it and share again.";
+    "A shared file moved, changed or is unreadable. Choose it again or remove it from AI Features.";
 
 /// Captured before queuing work or presenting a reconnect prompt. A path
 /// substituted while either is outstanding must not become the selected file.
@@ -30,6 +30,7 @@ pub(crate) struct DataFile {
     path: PathBuf,
     reader: &'static str,
     hash: Digest,
+    pub(crate) stamp: String,
     // Cloned by the worker for every call. Never hold the lock across I/O.
     verified: Arc<Mutex<Metadata>>,
     // A worker can discover a format or permission error that stat
@@ -38,12 +39,28 @@ pub(crate) struct DataFile {
     pub(crate) relation: String,
 }
 
-pub(crate) fn reader(path: &Path) -> Option<&'static str> {
+// The agent reader receives a descriptor without a filename. Forward
+// only a known compression option, never the original path or a glob.
+fn compression(path: &Path) -> Option<&'static str> {
     match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
-        "csv" | "tsv" | "txt" => Some("read_csv"),
-        "parquet" => Some("read_parquet"),
+        "gz" => Some("gzip"),
+        "zst" => Some("zstd"),
+        _ => None,
+    }
+}
+
+pub(crate) fn reader(path: &Path) -> Option<&'static str> {
+    let compressed = compression(path).is_some();
+    let name = if compressed {
+        Path::new(path.file_stem()?)
+    } else {
+        path
+    };
+    match name.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "csv" | "tsv" | "tab" | "txt" => Some("read_csv"),
+        "parquet" | "pq" | "parq" if !compressed => Some("read_parquet"),
         "json" | "jsonl" | "ndjson" => Some("read_json"),
-        "xlsx" | "xlsm" | "xls" | "ods" => Some("read_xlsx"),
+        "xlsx" | "xlsm" | "xls" | "ods" if !compressed => Some("read_xlsx"),
         _ => None,
     }
 }
@@ -141,7 +158,21 @@ impl PickedFile {
         // reverse order can never redirect a saved SELECT to the other.
         let suffix = digest(&SHA256, path.as_os_str().as_encoded_bytes());
         let relation = format!("file_{stem}_{}", hex::encode(&suffix.as_ref()[..10]));
+        // Bind the saved selection to the canonical name, reader and bytes.
+        // A replacement with the same size or modified time is not enough.
+        let mut key = Context::new(&SHA256);
+        key.update(suffix.as_ref());
+        key.update(reader.as_bytes());
+        key.update(hash.as_ref());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            key.update(&opened.dev().to_le_bytes());
+            key.update(&opened.ino().to_le_bytes());
+        }
+        let stamp = hex::encode(key.finish().as_ref());
         Some(DataFile {
+            stamp,
             path,
             reader,
             hash,
@@ -156,6 +187,17 @@ impl DataFile {
     #[cfg(test)]
     pub(crate) fn picked(path: &Path) -> Option<Self> {
         PickedFile::resolve(path)?.prepare()
+    }
+
+    pub(crate) fn restore(path: &Path, expected: &str) -> Option<Self> {
+        if !path.is_absolute() || expected.len() != 64 {
+            return None;
+        }
+        let picked = PickedFile::resolve(path)?;
+        if picked.path() != path {
+            return None;
+        }
+        picked.prepare().filter(|file| file.stamp == expected)
     }
 
     /// Cheap preflight for the picker and metadata tools. Only the import
@@ -263,17 +305,20 @@ impl DataFile {
             .to_owned();
         let failed = || {
             plain_error(format!(
-                "Could not read shared file {}. Check its format or close its tab.",
+                "Could not read shared file {}. Check its format or remove it from AI Features.",
                 self.relation
             ))
         };
         if self.reader == "read_xlsx" {
             super::xlsx::import(db, &self.relation, &source).map_err(|_| failed())?;
         } else {
+            let codec = compression(&self.path)
+                .map(|c| format!(", compression='{c}'"))
+                .unwrap_or_default();
             let name = Engine::DuckDb.quote_identifier(&self.relation);
             db.execute(
                 &format!(
-                    "CREATE TABLE {name} AS SELECT * FROM {}(?, hive_partitioning=false)",
+                    "CREATE TABLE {name} AS SELECT * FROM {}(?, hive_partitioning=false{codec})",
                     self.reader
                 ),
                 [source],
@@ -287,6 +332,57 @@ impl DataFile {
 #[cfg(all(test, feature = "desktop", unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_files_read_compressed_csv_json_and_parquet_through_descriptors() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = duckdb::Connection::open_in_memory().unwrap();
+        for (name, options) in [
+            ("sample.csv.gz", "FORMAT CSV, HEADER, COMPRESSION GZIP"),
+            ("sample.jsonl.zst", "FORMAT JSON, COMPRESSION ZSTD"),
+            ("sample.parquet", "FORMAT PARQUET"),
+            ("example.pq", "FORMAT PARQUET"),
+        ] {
+            let path = dir.path().join(name);
+            let target = Engine::DuckDb.quote_literal(path.to_str().unwrap());
+            conn.execute_batch(&format!(
+                "COPY (SELECT 42 AS amount) TO {target} ({options})"
+            ))
+            .unwrap();
+            let picked = DataFile::picked(&path).unwrap();
+            let file = DataFile::restore(picked.path(), &picked.stamp).unwrap();
+            file.import(&conn)
+                .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            let amount: i64 = conn
+                .query_row(
+                    &format!("SELECT amount FROM {}", file.relation),
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(amount, 42);
+        }
+        assert!(reader(Path::new("unknown.gz")).is_none());
+        assert!(reader(Path::new("book.xlsx.gz")).is_none());
+    }
+
+    #[test]
+    fn agent_files_restore_rejects_replacement_and_path_substitution() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sample.csv");
+        let other = dir.path().join("same.csv");
+        std::fs::write(&path, "n\n1\n").unwrap();
+        let granted = DataFile::picked(&path).unwrap();
+        std::fs::hard_link(&path, &other).unwrap();
+        assert!(DataFile::restore(granted.path(), &granted.stamp).is_some());
+        assert!(DataFile::restore(&other, &granted.stamp).is_none());
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&other, &path).unwrap();
+        assert!(DataFile::restore(granted.path(), &granted.stamp).is_none());
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, "n\n1\n").unwrap();
+        assert!(DataFile::restore(granted.path(), &granted.stamp).is_none());
+    }
 
     #[test]
     fn agent_files_ctime_racing_a_rehash_requires_a_retry_without_revoking_access() {

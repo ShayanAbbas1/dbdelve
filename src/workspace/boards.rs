@@ -1441,12 +1441,14 @@ fn line(text: impl Into<SharedString>) -> gpui::Div {
         .text_ellipsis()
         .child(text.into())
 }
+// The workspace already paints the window frost. Tint just the card
+// and canvas backgrounds so labels, marks and shape opacity stay intact.
 fn panel(t: Theme) -> gpui::Div {
     div()
         .rounded(px(12.))
         .border_1()
         .border_color(t.border)
-        .bg(t.bg)
+        .bg(t.data_glass())
         .p(px(16.))
         .flex()
         .flex_col()
@@ -1982,7 +1984,7 @@ impl Canvas {
                 .py(px(2.))
                 .rounded(px(4.))
                 .text_color(t.text_muted)
-                .bg(t.panel)
+                .bg(t.panel_glass())
                 .font_weight(FontWeight::MEDIUM),
             );
         }
@@ -2065,7 +2067,7 @@ impl Canvas {
                 if let Some(body) = &card.body {
                     item = item.child(head).child(div().w_full().child(body.clone()));
                 } else {
-                    item = item.bg(t.panel).border_0().child(
+                    item = item.bg(t.panel_glass()).border_0().child(
                         div()
                             .text_color(color)
                             .text_size(px(layout::chrome(18.)))
@@ -2402,7 +2404,7 @@ impl Studio {
             return Some(
                 div()
                     .size_full()
-                    .bg(t.panel)
+                    .bg(t.panel_glass())
                     .text_color(t.text)
                     .flex()
                     .flex_col()
@@ -2580,7 +2582,7 @@ impl Studio {
         let mut body = div()
             .size_full()
             .debug_selector(|| "board".into())
-            .bg(t.panel)
+            .bg(t.panel_glass())
             .text_color(t.text)
             .flex()
             .flex_col()
@@ -2825,7 +2827,7 @@ impl Studio {
                             .flex_shrink_0()
                             .h(px(if self.queries.len() > 1 { 130. } else { 260. }))
                             .p(px(12.))
-                            .bg(t.panel)
+                            .bg(t.panel_glass())
                             .child(
                                 Textarea::new(sql)
                                     .readonly(true)

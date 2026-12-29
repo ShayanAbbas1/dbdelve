@@ -956,8 +956,10 @@ fn data_file_banner(tab: &QueryTab, cx: &mut Context<Workspace>) -> Option<AnyEl
             "Disconnected · {}",
             crate::ui::visible(&crate::sql_file::file_name(path)).display
         ),
-        DataSource::Reconnect(None) => "Choose a file to reconnect this restored tab".into(),
-        DataSource::Checking(_) => "Checking data file…".into(),
+        // Older scratch tabs have no file identity. Keep the manual
+        // picker in AI Features without labelling ordinary SQL disconnected.
+        DataSource::Reconnect(None) => return None,
+        DataSource::Checking(..) => "Checking data file…".into(),
         _ => return None,
     };
     let t = *theme(cx);

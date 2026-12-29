@@ -47,7 +47,7 @@ impl Projection {
                 .min_w(px(140. * columns.len() as f32))
                 .h(px(layout::chrome(30.)))
                 .when(index.is_none(), |d| {
-                    d.bg(t.panel)
+                    d.bg(t.panel_glass())
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(t.text_muted)
                 })

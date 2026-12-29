@@ -196,7 +196,17 @@ impl Chat {
                                         && chat.login == login
                                         && chat.installed()
                                     {
+                                        if ids.len() == 1
+                                            && let Some(i) = w.profiles.iter().position(|p| {
+                                                ids.contains(&p.id)
+                                                    && p.config.lives_with_its_connection()
+                                            })
+                                        {
+                                            w.use_chat_files(i, None, window, cx);
+                                            return;
+                                        }
                                         chat.connections.clone_from(&ids);
+                                        chat.capture_file_scope(&w.profiles);
                                         chat.mcp_session = None;
                                         chat.input.focus_handle(cx).focus(window, cx);
                                         cx.notify();
@@ -488,6 +498,98 @@ impl Chat {
             .into_any_element()
     }
 
+    fn file_context(&self, w: &Workspace, t: Theme, cx: &Context<Workspace>) -> Option<gpui::Div> {
+        let row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(layout::SPACE_XS));
+        if self.pending_files {
+            return Some(
+                row.text_size(px(layout::chrome(layout::TEXT_SM)))
+                    .text_color(t.text_muted)
+                    .child("Checking files…"),
+            );
+        }
+        let index = w.attachment_profile()?;
+        let p = &w.profiles[index];
+        let active =
+            self.connections.contains(&p.id) && self.permits_files(p) && w.active == Some(index);
+        let count = p.attached_files.len();
+        if count == 0 {
+            return None;
+        }
+        let caption = if count == 1 {
+            ui::display_path(std::path::Path::new(&crate::sql_file::file_name(
+                p.attached_files[0].path(),
+            )))
+        } else {
+            format!("{count} files")
+        };
+        let id = p.id.clone();
+        let label = if !w.chat_tools_available() {
+            "Enable file access…".into()
+        } else if active {
+            caption
+        } else {
+            format!("Use {caption}")
+        };
+        let mut tip = p
+            .attached_files
+            .iter()
+            .take(3)
+            .map(|f| ui::display_path(f.path()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if count > 3 {
+            tip.push_str(&format!(
+                "\nAnd {} more. View all in AI Features.",
+                count - 3
+            ));
+        }
+        let chip = ui::control("chat-use-files", Tone::Quiet, Control::Compact)
+            .debug_selector(|| "chat-use-files".into())
+            .accessibility_label(label.clone())
+            .tooltip(tip)
+            .max_w_full()
+            .min_w_0()
+            .rounded_full()
+            .bg(t.accent.alpha(0.12))
+            .child(ui::row_icon(t, icon::FOLDER))
+            .child(div().min_w_0().truncate().text_color(t.accent).child(label))
+            .disabled(self.busy)
+            .on_click(cx.listener(move |w, _, window, cx| {
+                if w.profiles.get(index).is_none_or(|p| p.id != id) {
+                    return;
+                }
+                if active || !w.chat_tools_available() {
+                    w.open_ai_settings(window, cx);
+                } else {
+                    w.use_chat_files(index, None, window, cx);
+                }
+            }));
+        Some(
+            row.child(chip)
+                .when(active && self.history.temporary, |row| {
+                    row.child(
+                        button(
+                            "chat-keep-history",
+                            "Keep chats…",
+                            Tone::Quiet,
+                            Control::Compact,
+                            t,
+                        )
+                        .debug_selector(|| "chat-keep-history".into())
+                        .disabled(self.busy)
+                        .tooltip("Choose how long to keep chat history on this device")
+                        .on_click(cx.listener(|w, _, window, cx| {
+                            w.history_action(history::Action::Show, window, cx)
+                        })),
+                    )
+                }),
+        )
+    }
+
     pub(super) fn composer(
         &self,
         grid: Option<&ResultGrid>,
@@ -502,7 +604,8 @@ impl Chat {
         let attached = self.attachment.is_some();
         let stale = attached && self.attachment != grid.map(ResultGrid::fetched_revision);
         let model = self.model.id(cx);
-        let ready = self.installed()
+        let ready = !self.pending_files
+            && self.installed()
             && !self.busy
             && model.is_ok()
             && self.error.is_none()
@@ -590,6 +693,15 @@ impl Chat {
                 r.child(slot().child(self.model_picker(t, cx)))
             })
             .when(!attached && !approval, |r| r.child(database()))
+            .child(
+                icon_button("chat-attach-files", icon::ATTACH, Tone::Quiet, Control::Standard, t)
+                    .debug_selector(|| "chat-attach-files".into())
+                    .rounded_full()
+                    .accessibility_label("Attach data files")
+                    .tooltip("Attach CSV, TSV, JSON, Parquet or spreadsheet files. You can also paste a path or use /file followed by a path.")
+                    .disabled(self.busy || self.pending_files)
+                    .on_click(cx.listener(|w, _, window, cx| w.pick_chat_files(window, cx))),
+            )
             .when(!attached && grid.is_some(), |r| {
                 r.child(
                     ui::control("chat-columns", Tone::Quiet, Control::Compact)
@@ -602,7 +714,7 @@ impl Chat {
                         .w(px(Control::Standard.height()))
                         .flex_shrink_0()
                         .child(
-                            icon(icon::ATTACH)
+                            icon(icon::TABLE)
                                 .size(px(layout::chrome(17.)))
                                 .text_color(t.text_muted),
                         )
@@ -695,6 +807,7 @@ impl Chat {
                             .aria_label("Message to agent"),
                     ),
             )
+            .children(self.file_context(workspace, t, cx))
             .children(context)
             .when(approval, |card| {
                 card.child(

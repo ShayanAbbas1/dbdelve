@@ -4218,7 +4218,7 @@ impl Workspace {
         let profile = self.profiles.iter().find(|profile| profile.id == id)?;
         let mut facts = if profile.config.lives_with_its_connection() {
             vec![
-                "Agents can read the files below until their tabs close. Rows they read leave this machine.".into(),
+                "Agents can read the files below while their tabs stay open. Rows they read leave this machine.".into(),
                 "DuckDB enforces read-only access. Files opened later, editor SQL and in-memory tables and views stay private.".into(),
             ]
         } else {
@@ -4266,25 +4266,39 @@ impl Workspace {
                         }))
                         .when(profile.config.lives_with_its_connection(), |dialog| {
                             let files = &self.agent.visibility_files;
-                            dialog.child(
-                                div()
-                                    .id("agent-shared-files")
-                                    .max_h(px(140.))
-                                    .overflow_y_scroll()
-                                    .text_size(px(layout::chrome(layout::TEXT_SM)))
-                                    .when(files.is_empty(), |list| {
-                                        list.child("No open files to share.")
-                                    })
-                                    .children(files.iter().filter_map(|(id, relation)| {
-                                        let file = profile.session.query_tab(*id)?.data_file()?;
-                                        (file.relation == *relation).then(|| {
-                                            div().child(
-                                                ui::visible(&file.path().display().to_string())
-                                                    .display,
-                                            )
+                            dialog
+                                .child(
+                                    div()
+                                        .id("agent-shared-files")
+                                        .max_h(px(140.))
+                                        .overflow_y_scroll()
+                                        .text_size(px(layout::chrome(layout::TEXT_SM)))
+                                        .when(files.is_empty(), |list| {
+                                            list.child("No open files to share.")
                                         })
-                                    })),
-                            )
+                                        .children(files.iter().filter_map(|(id, stamp)| {
+                                            let file =
+                                                profile.session.query_tab(*id)?.data_file()?;
+                                            (file.stamp == *stamp)
+                                                .then(|| div().child(ui::display_path(file.path())))
+                                        })),
+                                )
+                                .when(!files.is_empty(), |dialog| {
+                                    dialog.child(
+                                        gpui_component::checkbox::Checkbox::new(
+                                            "remember-agent-files",
+                                        )
+                                        .debug_selector(|| "remember-agent-files".into())
+                                        .label("Keep sharing unchanged files after restart")
+                                        .checked(self.agent.remember_files)
+                                        .on_click(
+                                            cx.listener(|w, on: &bool, _, cx| {
+                                                w.agent.remember_files = *on;
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    )
+                                })
                         })
                         .child(
                             div()

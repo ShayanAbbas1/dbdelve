@@ -82,6 +82,7 @@ impl Archive {
 #[derive(Default)]
 pub(super) struct History {
     archive: Archive,
+    pub(super) temporary: bool,
     // Only the worker advances the saved position. The UI can start a
     // fresh chat while the previous one is still being saved.
     saved: std::sync::Arc<std::sync::Mutex<Option<(i64, usize)>>>,
@@ -159,7 +160,20 @@ impl History {
     pub(super) fn new(cx: &mut Context<Workspace>) -> Self {
         let mut history = Self::default();
         // Capture the persistence choice when this panel opens.
-        history.archive.run(cx, Access::Read, |_| Ok(())).detach();
+        let check = history.archive.run(cx, Access::Read, |db| Ok(db.retention));
+        let saved = history.saved.clone();
+        cx.spawn(async move |workspace, cx| {
+            let result = check.await;
+            _ = workspace.update(cx, |w, cx| {
+                if let Some(chat) = &mut w.chat
+                    && std::sync::Arc::ptr_eq(&saved, &chat.history.saved)
+                {
+                    chat.history.temporary = matches!(result, Ok(Retention::Window));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
         history
     }
 
@@ -172,6 +186,39 @@ impl History {
         self.saved = Default::default();
         self.resume = None;
         self.notice = None;
+    }
+
+    // Join the archive queue behind any pending save. A failed or
+    // interrupted reply is never part of the optional context.
+    pub(super) fn continue_turns(&mut self, origin: Rc<()>, cx: &mut Context<Workspace>) {
+        let saved = self.saved.clone();
+        let result = self.archive.run(cx, Access::Read, move |db| {
+            let Some((id, count)) = *saved.lock().unwrap() else {
+                return Ok(None);
+            };
+            let (_, messages) = db.load(id)?;
+            if count != messages.len() {
+                return Err(chats::STALE);
+            }
+            Ok(Some(Resume::new(&messages)))
+        });
+        cx.spawn(async move |workspace, cx| {
+            let result = result.await;
+            _ = workspace.update(cx, |w, cx| {
+                if let Some(chat) = &mut w.chat
+                    && Rc::ptr_eq(&origin, &chat.conversation)
+                    && chat.session.is_none()
+                    && chat.history.notice.is_none()
+                {
+                    match result {
+                        Ok(resume) => chat.history.resume = resume,
+                        Err(message) => chat.history.notice = Some(message),
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub(super) fn unshare(&mut self) {
@@ -258,18 +305,17 @@ impl History {
             let result = task.await;
             drop(active);
             _ = workspace.update_in(cx, |w, window, cx| {
-                let Some(list) = w
-                    .chat
-                    .as_mut()
-                    .and_then(|chat| chat.history.list.as_mut())
-                    .filter(|l| l.search == input)
-                else {
+                let Some(chat) = w.chat.as_mut() else {
+                    return;
+                };
+                let Some(list) = chat.history.list.as_mut().filter(|l| l.search == input) else {
                     return;
                 };
                 list.search_task = None;
                 match result {
                     Ok((retention, entries)) => {
                         list.retention = Some(retention);
+                        chat.history.temporary = retention == Retention::Window;
                         list.entries = entries;
                         if list.open_first
                             && let Some(entry) = list.entries.first()
@@ -409,6 +455,9 @@ impl Workspace {
     }
 
     pub(in crate::workspace) fn send_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.intercept_file_paths(window, cx) {
+            return;
+        }
         let Some(chat) = self.chat.as_mut() else {
             return;
         };

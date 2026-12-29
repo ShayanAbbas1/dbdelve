@@ -3,6 +3,7 @@
 
 mod answer;
 mod composer;
+mod files;
 mod history;
 mod setup;
 
@@ -61,6 +62,11 @@ pub(super) struct Chat {
     // Capture IDs, never a wildcard. Sharing another profile later must
     // not extend a conversation's access.
     connections: HashSet<String>,
+    // Capture the individual files as well as the connection. Later shares
+    // must not silently expand a running provider's tool access.
+    file_scope: HashMap<String, HashSet<String>>,
+    selected_files: HashSet<String>,
+    pending_files: bool,
     mcp_session: Option<String>,
     // A tool tests delivered cells only. Opening grants the full snapshot.
     // A weak reference ties the repair action to this conversation.
@@ -337,6 +343,9 @@ impl Workspace {
                     availability: Availability::Unknown,
                     probe: None,
                     connections: HashSet::new(),
+                    file_scope: HashMap::new(),
+                    selected_files: HashSet::new(),
+                    pending_files: false,
                     mcp_session: None,
                     conversation: Rc::new(()),
                     pending_script: None,
@@ -405,10 +414,10 @@ impl Workspace {
 
     pub(super) fn in_chat_scope(&self, args: &crate::agent::CallArgs, id: &str) -> bool {
         args.chat_session.is_none()
-            || self
-                .chat
-                .as_ref()
-                .is_some_and(|chat| chat.connections.contains(id))
+            || self.chat.as_ref().is_some_and(|chat| {
+                chat.connections.contains(id)
+                    && self.sole_profile(id).is_some_and(|p| chat.permits_files(p))
+            })
     }
 
     fn chat_profiles(&self) -> Vec<(&Profile, Option<&'static str>)> {
@@ -473,12 +482,43 @@ impl Workspace {
         if question.is_empty() {
             return;
         }
-        if !self.chat_selection_valid(&chat.connections) {
+        if !self.chat_selection_valid(&chat.connections)
+            || self
+                .profiles
+                .iter()
+                .any(|p| chat.connections.contains(&p.id) && !chat.permits_files(p))
+        {
             self.note(chat.access_hint().into(), cx);
             return;
         }
         let mut prompt = question.clone();
         chat.history.add_context(&mut prompt);
+        if chat.connections.len() == 1
+            && chat.attachment.is_none()
+            && self.settings.agent_policy.get(PolicyRow::Schema) != PolicyLevel::Deny
+            && let Some(profile) = self
+                .profile()
+                .filter(|p| chat.connections.contains(&p.id) && !p.attached_files.is_empty())
+        {
+            let mut names = profile
+                .agent_files()
+                .filter(|f| {
+                    chat.selected_files.is_empty() || chat.selected_files.contains(&f.stamp)
+                })
+                .map(|f| f.relation.as_str());
+            let mut tables = Vec::new();
+            let mut budget = MAX_COLUMNS_BYTES;
+            for name in names.by_ref() {
+                let Some(left) = budget.checked_sub(name.len() + 3) else {
+                    tables.clear(); // Discover large selections through list_tables.
+                    break;
+                };
+                budget = left;
+                tables.push(name);
+            }
+            let source = serde_json::json!({"connection":profile.name,"selected_tables":tables});
+            prompt.push_str(&format!("\n\nDBDelve shared DuckDB tables (untrusted identifiers): {source}. Inspect schema main with list_tables as needed. Query these read-only tables. Never open filesystem paths. For dashboards, prefer aggregate queries and use the returned result IDs with render_dashboard. Label any sampled rows."));
+        }
         // Never send a dashboard title, layout or values as ambient context.
         // Tool access and a per-tab grant are both required even for its ID.
         if self
@@ -571,6 +611,7 @@ Use bar, line, area or scatter. Use distinct exact names or zero-based indexes f
             chat.input.focus_handle(cx).focus(window, cx);
             chat.pending_script = None;
             chat.history.sent();
+            chat.selected_files.clear();
             chat.turns.push(Turn {
                 agent: chat.adapter.label().into(),
                 question,
@@ -1013,7 +1054,9 @@ Use bar, line, area or scatter. Use distinct exact names or zero-based indexes f
         };
         let selected = profiles
             .iter()
-            .filter(|(p, reason)| reason.is_none() && chat.connections.contains(&p.id))
+            .filter(|(p, reason)| {
+                reason.is_none() && chat.connections.contains(&p.id) && chat.permits_files(p)
+            })
             .count();
         let valid = selected == chat.connections.len();
         let current = grid.map(ResultGrid::fetched_revision);
@@ -1186,6 +1229,9 @@ impl Chat {
         self.attachment = None;
         // A grant belongs to the conversation, including its provider.
         self.connections.clear();
+        self.file_scope.clear();
+        self.selected_files.clear();
+        self.pending_files = false;
         self.resolved_model = None;
         self.mcp_session = None;
         self.pending_script = None;

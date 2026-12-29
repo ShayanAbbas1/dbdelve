@@ -1568,13 +1568,18 @@ carries, engine by engine:
   instance's view of a file is frozen at open, so a kept one would read a copy
   that goes stale as the user commits. Databases attached to the user's
   instance are not attached on the agent's.
-- **In-memory DuckDB exposes only explicitly granted data tabs.**
-  `open_data_tabs` and a confirmed reconnect use the same registration on
-  the target editor entity. The session stores only a path hint for a
-  reconnect prompt. A legacy scratch tab uses the picker. Never recover
-  paths from SQL or restore a grant. Resolve and display the full path,
-  require confirmation and leave the buffer and cached rows alone.
-  Compute the initial content digest on a worker before allowing sharing.
+- **In-memory DuckDB exposes only explicitly granted files.**
+  An open tab and a chat attachment are independent sources. The agent
+  visibility dialog captures exact tab identities. Chat accepts native file
+  selections and paths from the user's unsent draft. It shows the resolved
+  paths and the scope of access before creating read-only file grants.
+  Never recover paths from SQL, tool output or archived messages.
+  Persist the identity of a data tab independently of agent access. Only
+  remember grants by explicit choice. Bind each to the canonical path,
+  reader and content digest, plus device and inode on Unix. Recheck on a
+  worker before restoring access. A legacy path hint still needs confirmation.
+  A missing or changed source requires a new selection. Never run the
+  restored buffer as part of reconnecting.
   Verify the descriptor identity, size and mtime at import. If only ctime
   changed, rehash on the worker and accept the new ctime only on a digest
   match. Rewind the descriptor before import and reject racing changes.
@@ -1596,8 +1601,8 @@ carries, engine by engine:
   agent. Fail the open if any step fails. These controls are instance-local
   and supplement the existing SQL gate and DuckDB write refusal.
   Suppress raw driver errors, editor SQL and object previews on this profile.
-  Query receipts can back dashboard snapshots, without refresh SQL or
-  persisted file grants. On this locked instance only, allow DuckDB's
+  Query receipts can back dashboard snapshots. The snapshot itself stores
+  neither refresh SQL nor file grants. On this locked instance only, allow DuckDB's
   projection `unnest(list)` for snapshots. DuckDB catalogs it as a table
   function. Keep checking its arguments and all other calls.
 - **A SQLite file not in WAL mode makes a commit wait for an agent's read.** A

@@ -94,8 +94,13 @@ pub(crate) struct Profile {
     pub(crate) idle_task: Option<gpui::Task<()>>,
     /// Whether an agent may reach this connection. Off for every profile that
     /// exists before its owner says otherwise. Read from `profiles.toml` only
-    /// at load, and written only by `Workspace::set_agent_visible`.
+    /// at load, and granted through visibility or file confirmation.
     pub(crate) agent_visible: bool,
+    pub(crate) chat_files: bool,
+    pub(crate) file_grants: Vec<store::FileGrant>,
+    /// Direct attachments use the same isolated reader as data tabs, without
+    /// creating an editor buffer, running a preview or polluting SQL history.
+    pub(crate) attached_files: Vec<crate::db::data_file::DataFile>,
     pub(crate) confirmed: Vec<Destructive>,
     /// Whether this connection has silenced the prompt before editing rows
     /// restored from an earlier session. Stored as [`STALE_ROWS`] among
@@ -373,9 +378,12 @@ impl Profile {
             .iter()
             .filter(|tab| tab.file_shared)
             .filter_map(QueryTab::data_file)
+            .chain(&self.attached_files)
     }
 
     pub(crate) fn clear_file_grants(&mut self) {
+        self.attached_files.clear();
+        self.file_grants.clear();
         for tab in &mut self.session.queries {
             tab.file_shared = false;
         }
@@ -395,13 +403,13 @@ impl Profile {
             .any(|tab| tab.data_file().is_some())
         {
             Some(
-                "Share open files in AI Features. User-created in-memory tables and views are private.",
+                "Share open files in AI Features or attach a file in chat. User-created in-memory tables and views are private.",
             )
         } else if self
             .session
             .queries
             .iter()
-            .any(|tab| matches!(tab.source, DataSource::Checking(_)))
+            .any(|tab| matches!(tab.source, DataSource::Checking(..)))
         {
             Some("Checking a data file. Share it in AI Features when the check finishes.")
         } else if self
@@ -413,11 +421,11 @@ impl Profile {
             Some("A data file could not be opened. Reconnect the file and share it in AI Features.")
         } else if self.session.queries.iter().any(QueryTab::can_reconnect) {
             Some(
-                "After a restart, reconnect the file with Reconnect file… and share it in AI Features. In-memory tables and views stay private.",
+                "After a restart, attach a file in chat or use Reconnect file… to verify it. In-memory tables and views stay private.",
             )
         } else {
             Some(
-                "Open a data file and share it in AI Features. User-created in-memory DuckDB tables and views are private.",
+                "Attach a file in chat or share an open file in AI Features. User-created in-memory DuckDB tables and views are private.",
             )
         }
     }
@@ -1355,6 +1363,31 @@ impl Profile {
                 .map(|server| server.properties.stored())
                 .unwrap_or_default(),
             agent_visible: self.agent_visible && !self.config.session_only_visibility(),
+            chat_files: self.chat_files && self.config.lives_with_its_connection(),
+            file_grants: if self.agent_visible && self.config.lives_with_its_connection() {
+                self.file_grants
+                    .iter()
+                    .filter(|grant| {
+                        grant.tab.is_none_or(|id| {
+                            self.session.query_tab(id).is_some_and(|tab| {
+                                tab.data_file_hint() == Some(grant.path.as_path())
+                                    && match &tab.source {
+                                        DataSource::Ready(file) => {
+                                            tab.file_shared && file.stamp == grant.stamp
+                                        }
+                                        DataSource::Checking(_, Some(stamp)) => {
+                                            *stamp == grant.stamp
+                                        }
+                                        _ => false,
+                                    }
+                            })
+                        })
+                    })
+                    .cloned()
+                    .collect()
+            } else {
+                Vec::new()
+            },
             confirmed: self
                 .confirmed
                 .iter()
@@ -4210,7 +4243,7 @@ pub(crate) enum DataSource {
     None,
     Reconnect(Option<PathBuf>),
     Unavailable(PathBuf),
-    Checking(PathBuf),
+    Checking(PathBuf, Option<String>),
     Ready(crate::db::data_file::DataFile),
 }
 
@@ -4224,8 +4257,8 @@ pub(crate) enum DataSource {
 /// another's result in its grid.
 pub(crate) struct QueryTab {
     pub(crate) id: u64,
-    /// Session-only provenance. Restoring, duplicating or editing a buffer
-    /// never opens a data file or grants an agent access to one.
+    /// Restored local associations must be reverified independently of SQL.
+    /// Access for agents requires a separate, matching grant.
     pub(crate) source: DataSource,
     pub(crate) file_shared: bool,
     pub(crate) editor: Entity<EditorState>,
@@ -4773,7 +4806,7 @@ impl QueryTab {
         match &self.source {
             DataSource::Ready(file) => Some(file.path()),
             DataSource::Reconnect(hint) => hint.as_deref(),
-            DataSource::Checking(path) | DataSource::Unavailable(path) => Some(path),
+            DataSource::Checking(path, _) | DataSource::Unavailable(path) => Some(path),
             DataSource::None => None,
         }
     }
@@ -4981,7 +5014,12 @@ impl QueryTab {
             profile_id, stored.id, text, file, engine, sorting, row_limit, window, cx,
         );
         if reconnect {
-            tab.source = DataSource::Reconnect(stored.data_file_hint.clone());
+            tab.source = match (&stored.data_file_hint, &stored.data_file_stamp) {
+                (Some(path), Some(stamp)) if tab.file.is_none() && engine == Engine::DuckDb => {
+                    DataSource::Checking(path.clone(), Some(stamp.clone()))
+                }
+                _ => DataSource::Reconnect(stored.data_file_hint.clone()),
+            };
         }
         tab.scratch_unread = scratch_unread;
         tab.queued_results = stored.queued_results;
@@ -5089,6 +5127,11 @@ impl QueryTab {
             id: self.id,
             name: None,
             path: self.file.as_ref().map(|file| file.path.clone()),
+            data_file_stamp: match &self.source {
+                DataSource::Ready(file) => Some(file.stamp.clone()),
+                DataSource::Checking(_, stamp) => stamp.clone(),
+                _ => None,
+            },
             data_file_hint: self
                 .data_file_hint()
                 .filter(|p| p.to_str().is_some())
@@ -7823,6 +7866,7 @@ mod tests {
             schema: None,
             saved_hash: None,
             kept_mine: false,
+            data_file_stamp: None,
             data_file_hint: None,
             asking: false,
         };
@@ -7868,6 +7912,7 @@ mod tests {
                 schema: None,
                 saved_hash: None,
                 kept_mine: false,
+                data_file_stamp: None,
                 data_file_hint: None,
                 asking: false,
             };
@@ -7894,6 +7939,7 @@ mod tests {
                 schema: None,
                 saved_hash: None,
                 kept_mine: false,
+                data_file_stamp: None,
                 data_file_hint: None,
                 asking: false,
             };
@@ -7942,6 +7988,7 @@ mod tests {
                 schema: None,
                 saved_hash: None,
                 kept_mine: false,
+                data_file_stamp: None,
                 data_file_hint: None,
                 asking: false,
             };
@@ -7995,6 +8042,7 @@ mod tests {
                 schema: None,
                 saved_hash: None,
                 kept_mine: false,
+                data_file_stamp: None,
                 data_file_hint: None,
                 asking: false,
             };
@@ -8317,6 +8365,7 @@ mod tests {
                     schema: None,
                     saved_hash: None,
                     kept_mine: false,
+                    data_file_stamp: None,
                     data_file_hint: None,
                     asking: false,
                 })

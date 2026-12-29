@@ -278,6 +278,14 @@ fn hides_in_text(c: char) -> bool {
             .is_ok()
 }
 
+pub(crate) fn display_path(path: &std::path::Path) -> String {
+    visible(&path.display().to_string())
+        .display
+        .replace('\n', "\\n")
+        .replace('\t', "\\t")
+        .replace('\r', "\\r")
+}
+
 pub(crate) fn visible(text: &str) -> Visible {
     let mut display = String::with_capacity(text.len());
     let mut map = Vec::new();

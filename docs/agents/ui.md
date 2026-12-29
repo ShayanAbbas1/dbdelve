@@ -487,6 +487,11 @@ preserve the user's opacity setting. On opaque themes, use a raised card
 for the composer. Let the picker labels wrap onto another row before
 they crowd the send or stop button.
 
+Dashboard pages use the editor's panel tint over the window frost and
+cards use the results tint. Keep both panes on the same surfaces. Luau
+shape opacity is independent of window opacity. Leave the text and chart
+marks at their own opacity and give tooltips a solid backing.
+
 The panel uses GPUI Base’s Markdown view for replies. Its code block
 renderer shares the editor grammars and shows invisible characters.
 Use the same Luau grammar for fenced code, dashboard proposals, tool

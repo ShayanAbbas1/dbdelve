@@ -2119,6 +2119,69 @@ fn agent_log_label(entry: &agent::LogEntry, now: u64) -> String {
     line
 }
 
+impl Workspace {
+    fn chat_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let t = *theme(cx);
+        self.settings.ai_features.then(|| {
+            let pending = self.hidden_chat_permission();
+            let label = if pending {
+                "Review agent permission request"
+            } else {
+                "Toggle Agent Panel"
+            };
+            icon_button(
+                "agent-chat",
+                icon::AGENT_VISIBLE,
+                if pending { Tone::Primary } else { Tone::Quiet },
+                Control::Compact,
+                t,
+            )
+            .debug_selector(move || {
+                if pending {
+                    "agent-chat-pending"
+                } else {
+                    "agent-chat"
+                }
+                .into()
+            })
+            .accessibility_label(label)
+            .selected(self.chat_open)
+            .toggled(self.chat_open)
+            .tooltip_with_action(label, &ToggleAgentPanel, None)
+            .on_click(cx.listener(|w, _, window, cx| w.toggle_chat(&ToggleAgentPanel, window, cx)))
+            .into_any_element()
+        })
+    }
+    fn with_side_panel(
+        &self,
+        main_pane: AnyElement,
+        right: Option<AnyElement>,
+        window: &Window,
+    ) -> AnyElement {
+        if let Some(panel) = right {
+            let max = window.viewport_size().width / 2.;
+            let min = px(layout::AGENT_PANEL_MIN_WIDTH).min(max);
+            h_resizable("workspace-right-split")
+                .with_state(&self.right_split)
+                .child(
+                    resizable_panel()
+                        .size_range(max..gpui::Pixels::MAX)
+                        .child(div().size_full().overflow_hidden().child(main_pane)),
+                )
+                .child(
+                    resizable_panel()
+                        .size(px(layout::AGENT_PANEL_WIDTH))
+                        .fixed()
+                        .size_range(min..max)
+                        .child(panel),
+                )
+                .into_any_element()
+        } else {
+            main_pane
+        }
+    }
+}
+
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = *theme(cx);
@@ -2490,6 +2553,9 @@ impl Render for Workspace {
                 .text_size(px(layout::chrome(layout::TEXT_MD)))
                 .flex()
                 .flex_col()
+                .when(self.settings.ai_features, |root| {
+                    root.on_action(cx.listener(Self::toggle_chat))
+                })
                 .on_action(cx.listener(Self::select_theme))
                 .on_action(cx.listener(Self::show_editor))
                 .on_action(cx.listener(Self::open_connection_form))
@@ -2515,8 +2581,9 @@ impl Render for Workspace {
                 .child(titlebar(
                     t,
                     None,
-                    self.render_agent_mark(cx)
+                    self.chat_button(cx)
                         .into_iter()
+                        .chain(self.render_agent_mark(cx))
                         .chain(self.render_update_pill(cx))
                         .collect(),
                     Vec::new(),
@@ -2524,13 +2591,36 @@ impl Render for Workspace {
                 ))
                 .children(self.render_cleanup_notice(t, cx))
                 .children(self.render_queries_notice(t, cx))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_hidden()
-                        .child(self.render_welcome(window, cx)),
-                )
+                .child(div().flex_1().min_h_0().overflow_hidden().child({
+                    let right = self.render_chat(window, cx);
+                    if window.viewport_size().width
+                        < px(2. * (layout::WELCOME_WIDTH + 2. * layout::SPACE_LG))
+                        && let Some(chat) = right
+                    {
+                        div()
+                            .size_full()
+                            .flex()
+                            .flex_col()
+                            .children(self.welcome_notice.clone().map(|message| {
+                                div()
+                                    .debug_selector(|| "welcome-chat-notice".into())
+                                    .flex_shrink_0()
+                                    .px(px(layout::SPACE_LG))
+                                    .py(px(layout::SPACE_SM))
+                                    .text_size(px(layout::chrome(layout::TEXT_SM)))
+                                    .text_color(t.text_muted)
+                                    .child(message)
+                            }))
+                            .child(div().flex_1().min_h_0().child(chat))
+                            .into_any_element()
+                    } else {
+                        self.with_side_panel(
+                            self.render_welcome(window, cx).into_any_element(),
+                            right,
+                            window,
+                        )
+                    }
+                }))
                 .children(self.dialog_layer(
                     [
                         // Home lists the connections, so an agent's call on a
@@ -3371,27 +3461,7 @@ impl Render for Workspace {
         let right = self
             .render_chat(window, cx)
             .or_else(|| self.render_dashboard(cx));
-        let main_pane = if let Some(panel) = right {
-            let max = window.viewport_size().width / 2.;
-            let min = px(layout::AGENT_PANEL_MIN_WIDTH).min(max);
-            h_resizable("workspace-right-split")
-                .with_state(&self.right_split)
-                .child(
-                    resizable_panel()
-                        .size_range(max..gpui::Pixels::MAX)
-                        .child(div().size_full().overflow_hidden().child(main_pane)),
-                )
-                .child(
-                    resizable_panel()
-                        .size(px(layout::AGENT_PANEL_WIDTH))
-                        .fixed()
-                        .size_range(min..max)
-                        .child(panel),
-                )
-                .into_any_element()
-        } else {
-            main_pane
-        };
+        let main_pane = self.with_side_panel(main_pane, right, window);
         let tab_exposed = profile.session.import_rows.is_none() && !self.settings_open;
         div()
             .id("workspace")
@@ -3602,37 +3672,7 @@ impl Render for Workspace {
                                 )
                                 .into_any_element(),
                         ))
-                        .chain(self.settings.ai_features.then(|| {
-                            let pending = self.hidden_chat_permission();
-                            let label = if pending {
-                                "Review agent permission request"
-                            } else {
-                                "Toggle Agent Panel"
-                            };
-                            icon_button(
-                                "agent-chat",
-                                icon::AGENT_VISIBLE,
-                                if pending { Tone::Primary } else { Tone::Quiet },
-                                Control::Compact,
-                                t,
-                            )
-                            .debug_selector(move || {
-                                if pending {
-                                    "agent-chat-pending"
-                                } else {
-                                    "agent-chat"
-                                }
-                                .into()
-                            })
-                            .accessibility_label(label)
-                            .selected(self.chat_open)
-                            .toggled(self.chat_open)
-                            .tooltip_with_action(label, &ToggleAgentPanel, None)
-                            .on_click(cx.listener(|w, _, window, cx| {
-                                w.toggle_chat(&ToggleAgentPanel, window, cx)
-                            }))
-                            .into_any_element()
-                        }))
+                        .chain(self.chat_button(cx))
                         .chain(self.render_agent_mark(cx))
                         .chain(update_pill)
                         .collect(),

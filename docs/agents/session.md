@@ -339,11 +339,14 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   connection is in front.
 - **A profile is hidden from agents until its owner says otherwise.**
   `Profile::agent_visible` is false for every profile, including each one
-  written before the flag existed, and `Workspace::set_agent_visible` is the
-  one place it changes, keyed by id: a second writer would be one more path to
-  tell when a profile is hidden. Making a profile visible goes only through the
-  `agent-visibility` dialog (`Command::ShowToAgents` opens it, and the
-  dialog's `Make visible` is the only caller that passes `true`). It opens with
+  written before the flag existed. The dedicated Chat files connection
+  becomes visible only after the user confirms the selected files and
+  whether to remember them. Apply that change under the profile save lock,
+  invalidate old agent calls and capture the exact file identities in chat.
+  File grants never imply consent to save or replay past messages.
+  For existing profiles, `Command::ShowToAgents` opens the
+  `agent-visibility` dialog. Its `Make visible` is the only caller that
+  passes `true` to `Workspace::set_agent_visible`. It opens with
   the ring on Cancel (`first_choice`), so an `enter` held or repeated from the
   palette row that raised it cancels instead of grants, and it states the
   engine's server-side hold while the profile is Read-only

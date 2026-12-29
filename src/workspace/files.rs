@@ -1137,7 +1137,7 @@ impl Workspace {
             return;
         }
         let path = picked.path().to_owned();
-        tab.source = DataSource::Checking(path.clone());
+        tab.source = DataSource::Checking(path.clone(), None);
         tab.file_shared = false;
         let checked = spawn_blocking(cx.background_executor(), move || picked.prepare());
         cx.spawn(async move |workspace, cx| {
@@ -1146,7 +1146,7 @@ impl Workspace {
                 let Some(tab) = w.data_tab(editor) else {
                     return;
                 };
-                if !matches!(&tab.source, DataSource::Checking(p) if *p == path) {
+                if !matches!(&tab.source, DataSource::Checking(p, None) if *p == path) {
                     return;
                 }
                 match file {
@@ -1165,6 +1165,95 @@ impl Workspace {
         })
         .detach();
         cx.notify();
+    }
+
+    /// Verify saved identities on a worker, without replaying editor SQL.
+    /// An editor is an opening of a tab. Its numeric id can be reused.
+    pub(super) fn restore_data_files(&mut self, index: usize, cx: &mut Context<Self>) {
+        let profile = &self.profiles[index];
+        if !profile.config.lives_with_its_connection() {
+            return;
+        }
+        let id = profile.id.clone();
+        let mut candidates = Vec::new();
+        for tab in &profile.session.queries {
+            if let DataSource::Checking(path, Some(stamp)) = &tab.source {
+                candidates.push((
+                    Some(tab.editor.entity_id()),
+                    store::FileGrant {
+                        path: path.clone(),
+                        stamp: stamp.clone(),
+                        tab: Some(tab.id),
+                    },
+                ));
+            }
+        }
+        candidates.extend(
+            profile
+                .file_grants
+                .iter()
+                .filter(|grant| grant.tab.is_none())
+                .cloned()
+                .map(|g| (None, g)),
+        );
+        if candidates.is_empty() || self.sole_profile(&id).is_none() {
+            return;
+        }
+        let owner = profile.session.explorer_filter.clone();
+        let restore = spawn_blocking(cx.background_executor(), move || {
+            candidates
+                .into_iter()
+                .map(|(editor, grant)| {
+                    let file = crate::db::data_file::DataFile::restore(&grant.path, &grant.stamp);
+                    (editor, grant, file)
+                })
+                .collect::<Vec<_>>()
+        });
+        cx.spawn(async move |workspace, cx| {
+            let results = restore.await;
+            _ = workspace.update(cx, |w, cx| {
+                let verified=if let Ok(choices)=w.read_saved_choices(){
+                    w.apply_visibility_changes(choices.hidden,cx);
+                    true
+                } else {false};
+                let Some(profile) = w.profiles.iter_mut().find(|p| p.id == id &&
+                    p.session.explorer_filter == owner && p.config.lives_with_its_connection()) else { return };
+                let mut failed = false;
+                let mut changed = false;
+                for (editor, grant, file) in results {
+                    let shared = verified && profile.agent_visible && profile.file_grants.contains(&grant);
+                    if let Some(editor) = editor {
+                        let Some(tab) = profile.session.queries.iter_mut().find(|t| t.editor.entity_id() == editor) else { continue };
+                        if !matches!(&tab.source, DataSource::Checking(path, Some(stamp)) if *path == grant.path && *stamp == grant.stamp) {
+                            continue;
+                        }
+                        tab.file_shared = shared && file.is_some();
+                        changed |= tab.file_shared;
+                        tab.source = match file {
+                            Some(file) => DataSource::Ready(file),
+                            None => {
+                                failed = true;
+                                DataSource::Unavailable(grant.path.clone())
+                            }
+                        };
+                    } else if shared && !profile.attached_files.iter().any(|f| f.path() == grant.path) {
+                        if let Some(file) = file {
+                            profile.attached_files.push(file);
+                            changed = true;
+                        } else {
+                            failed = true;
+                        }
+                    }
+                }
+                if changed {
+                    w.reject_calls_for(&id, cx);
+                }
+                if failed {
+                    w.note("A saved file changed or is unavailable. Attach it again in chat or reconnect its tab.".into(), cx);
+                }
+                cx.notify();
+            });
+        }).detach();
     }
 
     pub(crate) fn reconnect_data_file(
@@ -1228,7 +1317,7 @@ impl Workspace {
                 let target = picked.as_ref().map_or(path.as_path(), PickedFile::path);
                 let display = crate::ui::visible(&target.display().to_string()).display;
                 let message = if picked.is_some() {
-                    format!("Reconnect this file to Query {}?\n\n{display}\n\nSQL and displayed rows stay unchanged. Sharing requires a separate confirmation in AI Features.", tab.id + 1)
+                    format!("Reconnect this file to Query {}?\n\n{display}\n\nSQL and displayed rows stay unchanged. Sharing still requires your approval in chat or AI Features.", tab.id + 1)
                 } else {
                     format!("This file is missing, unreadable or unsupported.\n\n{display}\n\nChoose a replacement for Query {}?", tab.id + 1)
                 };

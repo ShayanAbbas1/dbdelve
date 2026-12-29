@@ -280,6 +280,11 @@ pub struct StoredProfile {
     pub kubernetes: Option<crate::db::K8sTunnel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloud_sql: Option<crate::db::CloudSqlTunnel>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub chat_files: bool,
+    /// Read-only file grants, explicit even when the profile is visible.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_grants: Vec<FileGrant>,
     /// The query buffers this profile had open, in strip order.
     #[serde(default)]
     pub open_queries: Vec<StoredQueryTab>,
@@ -553,6 +558,14 @@ pub struct StoredShortcut {
     pub kind: Option<String>,
 }
 
+/// A chat attachment has no query tab. A tab grant ends with that tab.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FileGrant {
+    pub path: PathBuf,
+    pub stamp: String,
+    pub tab: Option<u64>,
+}
+
 /// One query buffer in the strip. The SQL itself is not here: a file tab's
 /// is in its file, an untitled one's in its scratch file, and a file tab's
 /// unsaved text in its scratch file too.
@@ -570,6 +583,9 @@ pub struct StoredQueryTab {
     /// For a reconnect prompt only. Never a SQL file binding or a grant.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_file_hint: Option<PathBuf>,
+    /// Reconnect an unchanged local file without granting agent access.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_file_stamp: Option<String>,
     #[serde(default)]
     pub active: bool,
     /// How many of this buffer's queued results are on disk, under
@@ -4690,6 +4706,8 @@ user = "shayan"
                 next_query_id: Some(1),
                 color: None,
                 mode: Some("full".into()),
+                chat_files: false,
+                file_grants: Vec::new(),
                 agent_visible: false,
                 confirmed: vec!["drop".into(), "truncate".into()],
                 open_query: None,
@@ -4770,6 +4788,8 @@ user = "shayan"
             next_query_id: Some(7),
             color: None,
             mode: None,
+            chat_files: false,
+            file_grants: Vec::new(),
             agent_visible: false,
             confirmed: Vec::new(),
             open_query: Some("daily".into()),
@@ -5031,6 +5051,8 @@ open_objects = []
             next_query_id: Some(0),
             color: None,
             mode: None,
+            chat_files: false,
+            file_grants: Vec::new(),
             agent_visible: false,
             confirmed: Vec::new(),
             open_query: None,
@@ -6400,6 +6422,8 @@ folder = "Hot"
             next_query_id: Some(0),
             color: Some(ConnectionColor::Purple.slug().to_string()),
             mode: None,
+            chat_files: false,
+            file_grants: Vec::new(),
             agent_visible: false,
             confirmed: Vec::new(),
             open_query: None,
@@ -6507,6 +6531,8 @@ folder = "Hot"
             next_query_id: Some(7),
             color: None,
             mode: None,
+            chat_files: false,
+            file_grants: Vec::new(),
             agent_visible: false,
             confirmed: Vec::new(),
             open_query: None,
@@ -6600,6 +6626,8 @@ folder = "Hot"
             next_query_id: Some(1),
             color: None,
             mode: None,
+            chat_files: false,
+            file_grants: Vec::new(),
             agent_visible: false,
             confirmed: Vec::new(),
             open_query: None,
@@ -6739,6 +6767,8 @@ open_objects = []
             next_query_id: Some(7),
             color: None,
             mode: None,
+            chat_files: false,
+            file_grants: Vec::new(),
             agent_visible: false,
             confirmed: Vec::new(),
             open_query: None,
@@ -6927,6 +6957,8 @@ open_objects = []
                     next_query_id: Some(2),
                     color: None,
                     mode: None,
+                    chat_files: false,
+                    file_grants: Vec::new(),
                     agent_visible: false,
                     confirmed: Vec::new(),
                     open_query: None,
@@ -6987,6 +7019,8 @@ open_objects = []
                     next_query_id: None,
                     color: None,
                     mode: None,
+                    chat_files: false,
+                    file_grants: Vec::new(),
                     agent_visible: false,
                     confirmed: Vec::new(),
                     open_query: None,
@@ -8003,6 +8037,8 @@ active = true
             next_query_id: Some(7),
             color: None,
             mode: None,
+            chat_files: false,
+            file_grants: Vec::new(),
             agent_visible: false,
             confirmed: Vec::new(),
             open_query: Some("daily".into()),
@@ -8035,6 +8071,7 @@ active = true
                     schema: None,
                     saved_hash: None,
                     kept_mine: false,
+                    data_file_stamp: None,
                     data_file_hint: None,
                     asking: false,
                 },
@@ -8048,6 +8085,7 @@ active = true
                     schema: None,
                     saved_hash: None,
                     kept_mine: false,
+                    data_file_stamp: None,
                     data_file_hint: None,
                     asking: false,
                 },
@@ -8670,6 +8708,8 @@ name = \"accounts\"
             next_query_id: Some(0),
             color: None,
             mode: None,
+            chat_files: false,
+            file_grants: Vec::new(),
             agent_visible: false,
             confirmed: Vec::new(),
             open_query: None,
@@ -8819,6 +8859,8 @@ name = \"accounts\"
             next_query_id: Some(0),
             color: None,
             mode: None,
+            chat_files: false,
+            file_grants: Vec::new(),
             agent_visible: false,
             confirmed: Vec::new(),
             open_query: None,

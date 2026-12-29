@@ -125,6 +125,21 @@ InterSystems IRIS, Microsoft Access and more. See
   `.sql` file opens in a new query tab on the connection you're on, and runs
   only when you run it.
 
+- **Build a dashboard from local files in chat.** With AI Features on,
+  use the paperclip or paste a path like `~/Downloads/sales.csv` in a
+  message. Use `/file` followed by a path on its own line for unusual names.
+  Choose CSV, TSV, text, JSON, JSON Lines, Parquet, Excel or ODS files.
+  Delimited text and JSON can also be compressed with gzip or Zstandard.
+  Check the resolved paths, choose **Share this session** or **Share & remember**,
+  then send your question. All connected agents can query the shared files
+  read-only. File names and rows may leave your device.
+  Remove files in **Settings → AI Features**.
+- **Continue after a restart.** Unchanged data tabs reconnect automatically.
+  For tab sharing, select **Keep sharing unchanged files after restart**.
+  Remembered chat attachments are available from the **Use** button in chat.
+  Save conversations separately in **Chat history → Keep chats**, then open
+  the conversation and choose whether to include earlier messages.
+
 - **Keep DuckDB tables between sessions.** Choose **Create new database** in
   the DuckDB connection form or open an existing database file. Leave the
   path blank for a temporary database whose tables disappear on disconnect.
