@@ -4420,6 +4420,19 @@ impl Workspace {
         let Some(index) = self.profiles.iter().position(|profile| profile.id == id) else {
             return false;
         };
+        // Manually edited profiles can share an ID. A menu identifies
+        // its target by ID alone, so it cannot disambiguate those entries.
+        if self.profiles[index + 1..]
+            .iter()
+            .any(|profile| profile.id == id)
+        {
+            self.note("Multiple connections share this ID. Give each connection a unique ID before opening a draft.".into(), cx);
+            return false;
+        }
+        if self.profiles[index].connection().is_none() {
+            self.note("Connect before opening a draft.".into(), cx);
+            return false;
+        }
         if self.active != Some(index) {
             self.activate_connection(index, false, cx);
         }

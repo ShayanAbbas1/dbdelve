@@ -33332,8 +33332,45 @@ fn server_reports_refuse_stale_or_disconnected_targets_and_leave_batches_parked(
                 a.session.active,
             )
         });
+        let original = buffer(&workspace, cx);
+        let before = query_tab_count(&workspace, cx);
+        workspace.update_in(cx, |w, window, cx| {
+            w.run_command(
+                Command::ServerReport {
+                    profile: "a".into(),
+                    generation: generation.wrapping_sub(1),
+                    report,
+                },
+                window,
+                cx,
+            );
+        });
+        settle(cx);
+        assert_eq!(query_tab_count(&workspace, cx), before);
+        assert_eq!(buffer(&workspace, cx), original);
         activate_by_id(&workspace, cx, "b");
         as_postgres(&workspace, cx);
+        workspace.update_in(cx, |w, window, cx| {
+            let first = w.profiles.iter().position(|p| p.id == "a").unwrap();
+            let active = w.active.unwrap();
+            assert_ne!(first, active);
+            w.profiles[first].id = "b".into();
+            let tabs = w
+                .profiles
+                .iter()
+                .map(|p| p.session.queries.len())
+                .sum::<usize>();
+            w.open_server_report("b", report, window, cx);
+            assert_eq!(w.active, Some(active));
+            assert_eq!(
+                w.profiles
+                    .iter()
+                    .map(|p| p.session.queries.len())
+                    .sum::<usize>(),
+                tabs
+            );
+            w.profiles[first].id = "a".into();
+        });
         let before = query_tab_count(&workspace, cx);
         workspace.update_in(cx, |w, window, cx| {
             let a = w.profiles.iter_mut().find(|p| p.id == "a").unwrap();

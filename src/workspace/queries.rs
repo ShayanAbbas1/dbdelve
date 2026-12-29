@@ -1467,15 +1467,18 @@ impl Workspace {
     ) {
         // Validate before focusing. Activating a disconnected profile
         // would reconnect it and could run its connection script.
-        if !self.profiles.iter().any(|profile| {
-            profile.id == id
-                && profile.connection().is_some()
-                && profile
+        if !self
+            .profiles
+            .iter()
+            .find(|profile| profile.id == id)
+            .is_some_and(|profile| {
+                profile
                     .config
                     .target()
                     .server_reports()
                     .any(|item| item == report)
-        }) {
+            })
+        {
             self.note(
                 "This report is unavailable on the current connection.".into(),
                 cx,
