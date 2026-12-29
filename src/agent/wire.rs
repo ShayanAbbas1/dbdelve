@@ -165,7 +165,7 @@ pub(super) fn decode_hello(line: &str) -> Result<Hello, String> {
         {
             return Err("Invalid agent session.".into());
         }
-        if tool.is_dashboard() {
+        if tool.is_dashboard() || args.preview_rows.is_some() {
             if chat.or(mcp).is_none() {
                 return Err("A dashboard tool requires a session.".into());
             }
@@ -191,6 +191,37 @@ mod tests {
 
     use super::*;
     use crate::agent::{Reply, Status, tests::frame};
+
+    #[test]
+    fn dashboard_row_requests_need_a_bounded_preview_and_a_session() {
+        for (limit, preview, session, ok) in [
+            (0, true, true, false),
+            (1, true, true, true),
+            (2001, true, true, true),
+            (100_000, true, true, true),
+            (100_001, true, true, false),
+            (5000, false, true, false),
+            (5000, true, false, false),
+        ] {
+            let hello = Hello::Call {
+                v: PROTOCOL_VERSION,
+                tool: Tool::ExecuteSql,
+                connection: Some("db".into()),
+                args: CallArgs {
+                    sql: Some("SELECT 1".into()),
+                    preview: Some(preview),
+                    preview_rows: Some(limit),
+                    chat_session: session.then(|| "a".repeat(32)),
+                    ..Default::default()
+                },
+            };
+            assert_eq!(
+                decode_hello(encode(&hello).trim_end()).is_ok(),
+                ok,
+                "{hello:?}"
+            );
+        }
+    }
 
     #[test]
     fn a_call_frame_and_an_answer_read_back_as_written() {

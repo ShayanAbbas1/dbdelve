@@ -614,6 +614,7 @@ impl Approval {
 /// for the screen.
 pub(crate) struct SqlApproval {
     pub(crate) sql: String,
+    pub(super) larger_preview: Option<usize>,
     /// The gate's answer at arrival, which the re-gate at Approve must
     /// reproduce.
     pub(crate) verdict: AgentVerdict,
@@ -1350,6 +1351,23 @@ impl Workspace {
     /// is the `started` line written and the write started, on a connection of
     /// its own, with the very `String` the dialog was drawn from.
     pub(crate) fn approve_call(&mut self, id: CallId, cx: &mut Context<Self>) {
+        self.approve_with_preview(id, true, cx);
+    }
+
+    pub(super) fn ask_for_aggregation(&mut self, id: CallId, cx: &mut Context<Self>) {
+        if self.front_approval_id() == Some(id) && self.agent.armed == Some(id) {
+            self.end_call(id, Status::Rejected,
+                "The user chose SQL aggregation. The statement was not run. Submit a grouped or summarized read instead, within 2,000 rows. Do not retry the larger preview.".into(),
+                Some(Decision::Rejected), cx);
+        }
+    }
+
+    pub(super) fn approve_with_preview(
+        &mut self,
+        id: CallId,
+        allow_more: bool,
+        cx: &mut Context<Self>,
+    ) {
         if self.agent.armed != Some(id) {
             return;
         }
@@ -1374,6 +1392,14 @@ impl Workspace {
         match approval {
             Approval::Sql(approval) => {
                 let engine = approval.config.engine();
+                // The grant travels with just this request through the read lane.
+                // Nothing is persisted on a profile, conversation or refresh.
+                if allow_more
+                    && let Some(rows) = approval.larger_preview
+                    && let Some(tag) = self.agent.chat_reads.get_mut(&id.0)
+                {
+                    tag.limit = rows;
+                }
                 let profile_id = profile_id.unwrap_or_default();
                 let profile_name = profile_name.unwrap_or_default();
                 if approval.gone.load(std::sync::atomic::Ordering::Acquire) {
@@ -2588,7 +2614,7 @@ impl Workspace {
                 // decides whether they run automatically, wait or are denied.
                 if capture
                     && let Some(session) = args.chat_session.or(args.mcp_session)
-                    && let Some(tag) = self.chat_read_tag(
+                    && let Some(mut tag) = self.chat_read_tag(
                         session,
                         standalone,
                         &resolved.id,
@@ -2596,9 +2622,46 @@ impl Workspace {
                         args.preview == Some(true),
                     )
                 {
+                    if let Some(rows) = args.preview_rows {
+                        tag.limit = rows.min(board_data::LIMIT);
+                    }
                     self.agent.chat_reads.insert(id.0, tag);
                 }
-                let decision = resolve_sql(&self.settings.agent_policy, &verdict);
+                let mut decision = resolve_sql(&self.settings.agent_policy, &verdict);
+                let larger_preview = args.preview_rows.filter(|&n| n > board_data::LIMIT);
+                if args.preview_rows.is_some()
+                    && !matches!(
+                        decision,
+                        SqlPolicyDecision::RefuseByGate(_) | SqlPolicyDecision::RefuseByPolicy(_)
+                    )
+                {
+                    // A size request must never turn into a write or a read on a
+                    // transport that cannot enforce the local byte budget.
+                    let eligible = self.agent.chat_reads.get(&id.0).is_some_and(|tag| {
+                        tag.preview && self.chat_read_issue(tag, &resolved.id).is_none()
+                    }) && matches!(
+                        &resolved.config,
+                        ConnectionConfig::Postgres(_)
+                            | ConnectionConfig::MySql(_)
+                            | ConnectionConfig::MariaDb(_)
+                            | ConnectionConfig::SqlServer(_)
+                            | ConnectionConfig::Sqlite { .. }
+                            | ConnectionConfig::DuckDb { .. }
+                    ) && crate::sql::stoppable(engine, &sql)
+                        && crate::sql::agent_snapshot_read(&resolved.config, &sql).is_ok();
+                    if !eligible {
+                        self.agent_answered(id, Tool::ExecuteSql, Some(resolved.name), None, &reply,
+                            Reply { status: Status::RefusedByGate, text: "Only eligible local dashboard reads support preview_rows. Aggregate in SQL and use the default preview.".into() },
+                            CallFacts { elapsed_ms: elapsed_ms(arrived), engine: Some(engine), sql: Some(sql), ..CallFacts::default() });
+                        return;
+                    }
+                    if larger_preview.is_some() && decision == SqlPolicyDecision::RunRead {
+                        decision = SqlPolicyDecision::Ask {
+                            row: PolicyRow::ExecuteSqlReads,
+                            is_write: false,
+                        };
+                    }
+                }
                 let (status, refused, audited) = match decision {
                     SqlPolicyDecision::RunRead => {
                         self.run_agent_sql(id, resolved, sql, reply, arrived, cx);
@@ -2650,6 +2713,7 @@ impl Workspace {
                                     arrived,
                                     approval: Approval::Sql(SqlApproval {
                                         sql,
+                                        larger_preview,
                                         verdict,
                                         locks_the_file: resolved
                                             .config

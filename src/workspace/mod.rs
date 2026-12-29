@@ -29,6 +29,7 @@ pub(crate) use folders::DragLabel;
 mod acp;
 mod board_data;
 mod boards;
+mod preview;
 pub(crate) use boards::Studio;
 mod chat;
 mod chat_result;

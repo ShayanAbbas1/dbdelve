@@ -675,6 +675,7 @@ fn shaped(
     outcome: Option<Result<Box<chat_result::ResultSet>, String>>,
     preview: bool,
     files: bool,
+    fallback: Option<&str>,
 ) -> Shaped {
     // Keep the audit and coverage based on the original read. Only convert
     // the sample to JSON and render spatial cells after snapshot capture.
@@ -685,6 +686,10 @@ fn shaped(
     }
     let mut table = table_of(engine, &result);
     table.total = total;
+    let rows = match &outcome {
+        Some(Ok(read)) => read.data.rows.len(),
+        _ => rows,
+    };
     let more = match total {
         result::Total::Exact(total) => total > rows,
         result::Total::AtLeast(_) => true,
@@ -710,12 +715,16 @@ fn shaped(
         note
     };
     let combined;
-    let note = if files {
-        combined = [Some(crate::db::data_file::FILES_NOTE), note]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>()
-            .join(" ");
+    let note = if files || fallback.is_some() {
+        combined = [
+            files.then_some(crate::db::data_file::FILES_NOTE),
+            note,
+            fallback,
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" ");
         Some(combined.as_str())
     } else {
         note
@@ -964,11 +973,13 @@ impl Workspace {
             .map(|connection| (connection, lane.hidden.clone()));
         let engine = config.engine();
         let cancel = CancelToken::default();
-        let capture = self
-            .agent
-            .chat_reads
-            .get(&id.0)
-            .map(|tag| (self.chat_read_issue(tag, profile_id), tag.preview));
+        let capture = self.agent.chat_reads.get(&id.0).map(|tag| {
+            (
+                self.chat_read_issue(tag, profile_id),
+                tag.preview,
+                tag.limit,
+            )
+        });
         let sent = work.sql();
         let approved = work.approved();
         if approved.is_none() {
@@ -1045,7 +1056,8 @@ impl Workspace {
                     }
                     let (ran, lost) = spawn_blocking(cx.background_executor(), {
                         let (work, cancel) = (work.clone(), cancel.clone());
-                        let origin = capture.map(|(unavailable, preview)| ChatRead {
+                        let origin = capture.map(|(unavailable, preview, limit)| ChatRead {
+                            limit,
                             id: profile_id.clone(),
                             config: config.clone(),
                             unavailable,
@@ -1513,6 +1525,7 @@ struct ChatRead {
     config: ConnectionConfig,
     unavailable: Option<&'static str>,
     preview: bool,
+    limit: usize,
 }
 
 /// The blocking half of any call: what `work` asks, on `connection`.
@@ -1593,15 +1606,20 @@ fn read_on(
         && reads_only
         && snapshot.as_ref().is_some_and(Result::is_ok)
         && connection.bounds_preview_bytes();
+    let requested = origin.as_ref().map_or(AGENT_ROWS, |o| o.limit);
+    let reservation = (extended && requested > board_data::LIMIT)
+        .then(|| preview::Reservation::try_new(requested))
+        .flatten();
+    let limit = if extended {
+        preview::limit(requested, reservation.is_some())
+    } else {
+        requested.min(AGENT_ROWS)
+    };
     let result = connection.query(
         sql,
         cancel,
         Fetch {
-            limit: Some(if extended {
-                board_data::LIMIT
-            } else {
-                AGENT_ROWS
-            }),
+            limit: Some(limit),
             preview: extended.then_some(board_data::PREVIEW),
             reads_only,
             skip_edit_target: true,
@@ -1611,8 +1629,15 @@ fn read_on(
     let result = result
         .map(|result| {
             let outcome =
-                snapshot.map(|read| read.map_err(String::from)?.capture(&result).map(Box::new));
-            shaped(engine, result, outcome, preview, files)
+                snapshot.map(|read| read.map_err(String::from)?.capture(&result, limit).map(Box::new));
+            let fallback = if extended && requested > limit {
+                Some("Insufficient or unknown memory headroom. Kept the default limit. Prefer SQL aggregation.")
+            } else if matches!(&outcome, Some(Ok(read)) if read.data.rows.len() < result.rows.len()) {
+                Some("Snapshot size budget reached. Kept the default limit. Prefer SQL aggregation.")
+            } else {
+                None
+            };
+            shaped(engine, result, outcome, preview, files, fallback)
         })
         .map_err(|error| with_similar_tables(&connection, error, cancel));
     Ran::Done {
@@ -3396,6 +3421,7 @@ mod tests {
             Some(Ok(Box::new(read))),
             true,
             false,
+            None,
         );
         let sample = reply.capture.unwrap().sample_input();
         let sent = reply.text.matches(&long).count();
@@ -3424,6 +3450,7 @@ mod tests {
             Some(Err("unavailable".into())),
             true,
             false,
+            None,
         );
         assert_eq!(preview.rows, Some((5, result::Total::Exact(6))));
         assert!(!preview.text.contains("private-sixth-row"));

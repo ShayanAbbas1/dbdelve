@@ -8,8 +8,9 @@ use crate::result_grid::ResultScope;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-// Match the per-query fetch limit so adding a second read cannot shrink the first.
-pub(super) const LIMIT: usize = 2_000;
+// A grant must never carry over to a grid, calculated data or a refresh.
+pub(super) use crate::agent::tools::DEFAULT_PREVIEW_ROWS as LIMIT;
+use crate::agent::tools::MAX_PREVIEW_ROWS;
 // A hard limit per file on read and across both files when saving a board.
 pub(super) const MAX_BOARDS: usize = 24;
 // A refresh must preserve and display each complete, reviewable statement.
@@ -26,7 +27,7 @@ pub(super) const PREVIEW: db::PreviewBudget = db::PreviewBudget {
     sample_rows: 5,
 };
 const INVALID: &str = "The saved boards could not be read. The file was left unchanged.";
-const LARGE: &str = "Use up to 2,000 rows per dataset and 512 columns and 4 MiB across the board.";
+const LARGE: &str = "Use up to 100,000 approved rows per dataset and 512 columns and 4 MiB across the board. Aggregate larger results in SQL.";
 const CHANGED: &str =
     "The connection, database or schema changed. Reopen the original connection to refresh.";
 const NO_OWNER: &str =
@@ -97,14 +98,17 @@ struct Budget {
 
 impl Budget {
     fn include(&mut self, data: &db::QueryResult) -> Result<(), String> {
-        if data.rows.len() > LIMIT || data.columns.len() > MAX_COLUMNS - self.columns {
+        if data.rows.len() > MAX_PREVIEW_ROWS || data.columns.len() > MAX_COLUMNS - self.columns {
             return Err(LARGE.into());
         }
         self.charge(data.rows.len(), data.columns.len(), dataset::size(data)?)
     }
 
     fn charge(&mut self, rows: usize, columns: usize, bytes: usize) -> Result<(), String> {
-        if rows > LIMIT || columns > MAX_COLUMNS - self.columns || bytes > MAX_DATA - self.bytes {
+        if rows > MAX_PREVIEW_ROWS
+            || columns > MAX_COLUMNS - self.columns
+            || bytes > MAX_DATA - self.bytes
+        {
             return Err(LARGE.into());
         }
         self.columns += columns;
@@ -221,24 +225,32 @@ pub(super) fn bounded(result: &db::QueryResult) -> Result<Arc<db::QueryResult>, 
 pub(super) fn bounded_with_size(
     result: &db::QueryResult,
 ) -> Result<(Arc<db::QueryResult>, usize), String> {
+    bounded_preview(result, LIMIT)
+}
+
+pub(super) fn bounded_preview(
+    result: &db::QueryResult,
+    limit: usize,
+) -> Result<(Arc<db::QueryResult>, usize), String> {
     let mut budget = Budget::default();
-    let data = sample_into(result, &mut budget)?;
+    let data = sample_into(result, &mut budget, limit)?;
     Ok((data, budget.bytes))
 }
 
 fn sample_into(
     result: &db::QueryResult,
     budget: &mut Budget,
+    limit: usize,
 ) -> Result<Arc<db::QueryResult>, String> {
     // Spatial rendering can shrink the raw bytes that stopped a preview.
     // Never accept that shorter prefix as a successful refresh.
     if result.bytes >= MAX_DATA
-        && result.rows.len() < LIMIT
+        && result.rows.len() < limit
         && (result.capped_from.is_some() || result.stopped.is_some())
     {
         return Err(LARGE.into());
     }
-    let rows = &result.rows[..result.rows.len().min(LIMIT)];
+    let rows = &result.rows[..result.rows.len().min(limit)];
     let bytes = rows.iter().map(db::Row::text_len).sum::<usize>();
     if result.columns.len() > MAX_COLUMNS
         || bytes > MAX_DATA
@@ -257,7 +269,7 @@ fn sample_into(
         bytes,
         capped_from: result
             .capped_from
-            .or_else(|| (result.rows.len() > LIMIT).then_some(result.rows.len())),
+            .or_else(|| (result.rows.len() > limit).then_some(result.rows.len())),
         stopped: result.stopped,
         ..Default::default()
     };
@@ -528,7 +540,7 @@ impl Source {
                 "The result columns changed. Create a new board from the updated result.".into(),
             );
         }
-        sample_into(&result, budget)
+        sample_into(&result, budget, LIMIT)
     }
 }
 
@@ -1442,7 +1454,7 @@ mod tests {
         let raised = [(LIMIT, MAX_COLUMNS / 8, MAX_DATA / 8); 8];
         assert_eq!(check_combined(raised.into_iter()), Ok(()));
         for excess in [
-            (LIMIT + 1, 1, 1),
+            (MAX_PREVIEW_ROWS + 1, 1, 1),
             (1, MAX_COLUMNS / 8 + 1, 1),
             (1, 1, MAX_DATA / 8 + 1),
         ] {
@@ -1459,9 +1471,11 @@ mod tests {
     fn each_dashboard_dataset_has_its_own_row_allowance() {
         assert!(check_combined([(2000, 1, 1000), (1, 1, 10)].into_iter()).is_ok());
         assert!(check_combined([(251, 1, 1000); 8].into_iter()).is_ok());
-        let message = check_combined([(1, 1, 1), (2001, 1, 1000)].into_iter()).unwrap_err();
+        assert!(check_combined([(MAX_PREVIEW_ROWS, 1, MAX_DATA)].into_iter()).is_ok());
+        let message =
+            check_combined([(1, 1, 1), (MAX_PREVIEW_ROWS + 1, 1, 1000)].into_iter()).unwrap_err();
         assert!(
-            message.contains("D1") && message.contains("2,000"),
+            message.contains("D1") && message.contains("100,000"),
             "{message}"
         );
     }

@@ -5008,6 +5008,10 @@ impl Workspace {
         let waiting = self.agent.calls.len().saturating_sub(1);
         let deny_workspace = cx.entity().downgrade();
         let approve_workspace = deny_workspace.clone();
+        let larger_preview = match &call.approval {
+            agent::Approval::Sql(sql) => sql.larger_preview,
+            _ => None,
+        };
         let armed = self.agent.armed == Some(id);
 
         let (header_row, facts_el, body_label, body_block, footer_size): (
@@ -5082,6 +5086,21 @@ impl Workspace {
                     .gap(px(layout::SPACE_XS))
                     .text_size(px(layout::chrome(layout::TEXT_SM)))
                     .text_color(t.text_muted)
+                    .when_some(larger_preview, |facts, rows| {
+                        let guidance = if rows > 10_000 {
+                            "Large plots can slow the app. Prefer SQL aggregation."
+                        } else {
+                            "Aggregating in SQL uses less memory."
+                        };
+                        facts.child(div()
+                            .debug_selector(|| "preview-cost".into())
+                            .text_color(t.text)
+                            .whitespace_normal()
+                            .child(format!(
+                                "Load up to {} rows locally this once? Estimated working memory ~{} MiB. {guidance} Only five sample rows can go to the agent. Low memory keeps the 2,000-row limit.",
+                                group_thousands(rows as u64), preview::estimate_mib(rows)
+                            )))
+                    })
                     .children(reason)
                     .children(facts)
                     .children(matched);
@@ -5296,6 +5315,7 @@ impl Workspace {
                         .child(
                             fixed()
                                 .flex()
+                                .flex_wrap()
                                 .justify_end()
                                 .gap(px(layout::SPACE_SM))
                                 .child(
@@ -5319,6 +5339,33 @@ impl Workspace {
                                         t,
                                     ),
                                 )
+                                .when(larger_preview.is_some(), |mut row| {
+                                    for (selector, label, aggregate) in [
+                                        ("preview-aggregate", "Use aggregation", true),
+                                        ("preview-default", "Keep 2,000", false),
+                                    ] {
+                                        let owner = cx.entity().downgrade();
+                                        row = row.child(button(format!("{selector}-{}", id.0), label,
+                                            Tone::Quiet, Control::Standard, t)
+                                            .debug_selector(move || selector.into())
+                                            .tab_stop(false)
+                                            .disabled(!armed)
+                                            .tooltip(if aggregate { "Run nothing. Ask the agent to summarize the data in SQL." }
+                                                else { "Run this query once with the standard local limit." })
+                                            .on_click(move |event, _, cx| {
+                                                if approves(event) {
+                                                    _ = owner.update(cx, |w, cx| {
+                                                        if aggregate {
+                                                            w.ask_for_aggregation(id, cx);
+                                                        } else {
+                                                            w.approve_with_preview(id, false, cx);
+                                                        }
+                                                    });
+                                                }
+                                            }));
+                                    }
+                                    row
+                                })
                                 // Outside the ring, and with an id of this call
                                 // alone: a press that began on one call's button
                                 // cannot finish on the next call's.
@@ -5328,7 +5375,7 @@ impl Workspace {
                                         .child(
                                             button_inked(
                                                 format!("approve-write-{}", id.0),
-                                                if luau { "Open dashboard" } else { "Approve" },
+                                                if larger_preview.is_some() { "Allow once" } else if luau { "Open dashboard" } else { "Approve" },
                                                 Tone::Quiet,
                                                 Control::Standard,
                                                 approve_ink(t, armed),

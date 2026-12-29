@@ -130,7 +130,11 @@ impl<'a> SnapshotRead<'a> {
         })
     }
 
-    pub(super) fn capture(self, result: &db::QueryResult) -> Result<ResultSet, String> {
+    pub(super) fn capture(
+        self,
+        result: &db::QueryResult,
+        limit: usize,
+    ) -> Result<ResultSet, String> {
         let Self {
             profile_id,
             config,
@@ -146,10 +150,17 @@ impl<'a> SnapshotRead<'a> {
         if result.rows.is_empty() {
             return Err("zero rows".into());
         }
-        if result.rows.len() > board_data::LIMIT {
+        if result.rows.len() > limit {
             return Err("row limit exceeded".into());
         }
-        let (data, serialized_bytes) = board_data::bounded_with_size(result)?;
+        // A wide result can hit the byte or cell guard before the requested
+        // row count. Keep a usable default prefix if that still fits.
+        let (data, serialized_bytes) = match board_data::bounded_preview(result, limit) {
+            Err(_) if result.rows.len() > board_data::LIMIT => {
+                board_data::bounded_with_size(result)?
+            }
+            other => other?,
+        };
         let mut nonce = [0_u8; 16];
         SystemRandom::new()
             .fill(&mut nonce)
@@ -176,6 +187,7 @@ pub(super) struct Tag {
     // Standalone MCP receipts use the shim session, independent of panel turns.
     turn: Option<usize>,
     pub(super) preview: bool,
+    pub(super) limit: usize,
     unavailable: Option<&'static str>,
 }
 
@@ -224,6 +236,7 @@ impl Workspace {
                 Some(self.chat_read_turn()?)
             },
             preview,
+            limit: board_data::LIMIT,
             unavailable,
         };
         tag.unavailable = self.chat_read_issue(&tag, profile_id);

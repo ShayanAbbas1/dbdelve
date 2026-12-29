@@ -5837,9 +5837,16 @@ pub struct Fetch<'a> {
 impl<'a> Fetch<'a> {
     fn full(&self, rows: usize, bytes: usize, columns: usize) -> bool {
         self.limit.is_some_and(|limit| rows >= limit)
-            || self
-                .preview
-                .is_some_and(|p| bytes >= p.bytes || (columns > p.columns && rows >= p.sample_rows))
+            || self.preview.is_some_and(|p| {
+                // Even an empty string needs quotes and a separator in a saved
+                // row. Stop impossible snapshots before collecting millions of
+                // cell offsets for empty or NULL values on a wide result.
+                bytes >= p.bytes
+                    || (rows >= p.sample_rows
+                        && (columns > p.columns
+                            || rows.saturating_mul(columns.saturating_mul(3).saturating_add(2))
+                                >= p.bytes))
+            })
     }
 
     /// [`Fetch::held`], as the error an engine returns before sending. What it

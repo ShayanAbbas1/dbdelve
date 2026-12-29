@@ -147,6 +147,8 @@ pub(crate) struct CallArgs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) preview: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) preview_rows: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) result_ids: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) layout: Option<String>,

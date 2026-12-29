@@ -60094,6 +60094,134 @@ fn dashboard_mcp_reply(
 
 #[cfg(unix)]
 #[gpui::test]
+fn dashboard_preview_expansion_requires_a_fresh_choice_and_never_sends_extra_rows(
+    cx: &mut TestAppContext,
+) {
+    use crate::agent::{
+        policy::{PolicyLevel, PolicyRow},
+        shim::testing::standalone_session,
+    };
+    use serde_json::json;
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_connections(
+            cx,
+            BIRDS,
+            "ai_features = true",
+            &sqlite_profile("birds", "Birds", "agent_visible = true"),
+        );
+        cx.executor().allow_parking();
+        front_saved_sqlite(&workspace, cx);
+        resize_to(&workspace, cx, 560., true);
+        run_command(&workspace, cx, Command::TurnOnAgentAccess);
+        let call = standalone_session(crate::agent::socket_path().unwrap());
+        let sql = "WITH RECURSIVE s(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM s WHERE i < 100001) SELECT i, CASE WHEN i > 5 THEN 'private-value' ELSE 'public-value' END AS label FROM s";
+        let request = |rows: usize| {
+            call(
+                "execute_sql",
+                json!({"connection":"Birds","sql":sql,"preview":true,"preview_rows":rows}),
+            )
+        };
+        for (button, rows) in [
+            ("preview-aggregate", 2001),
+            ("preview-default", 10001),
+            ("agent-approval-approve", 100000),
+            ("agent-approval-0", 100000),
+        ] {
+            let task = request(rows);
+            drive_until(cx, |cx| {
+                task.is_finished() || !pending_calls(&workspace, cx).is_empty()
+            });
+            settle(cx);
+            assert!(!task.is_finished(), "an extended read ran without review");
+            assert!(cx.debug_bounds("preview-cost").is_some());
+            for id in [
+                "preview-aggregate",
+                "preview-default",
+                "agent-approval-approve",
+                "agent-approval-0",
+            ] {
+                let bounds = cx.debug_bounds(id).unwrap();
+                assert!(
+                    bounds.left() >= gpui::px(0.)
+                        && bounds.right() <= gpui::px(560.)
+                        && bounds.bottom() <= gpui::px(900.),
+                    "{id} {bounds:?}"
+                );
+            }
+            click_selector(cx, "preview-default");
+            assert!(
+                !pending_calls(&workspace, cx).is_empty(),
+                "early click approved"
+            );
+            cx.executor().advance_clock(super::agent::ARM_DELAY);
+            settle(cx);
+            click_selector(cx, button);
+            let reply = dashboard_mcp_reply(&workspace, cx, task);
+            assert!(!reply.contains("private-value"), "{reply}");
+            if button == "preview-aggregate" || button == "agent-approval-0" {
+                assert!(
+                    reply.starts_with("status: rejected") && !reply.contains("result_id:"),
+                    "{reply}"
+                );
+                assert_eq!(
+                    reply.contains("SQL aggregation"),
+                    button == "preview-aggregate"
+                );
+                continue;
+            }
+            assert_eq!(reply.matches("public-value").count(), 5, "{reply}");
+            let expected = if button == "preview-default" || reply.contains("memory headroom") {
+                2000
+            } else {
+                rows
+            };
+            assert!(
+                reply.contains(&format!("Dashboard has {expected} fetched rows (capped)")),
+                "{reply}"
+            );
+            let id = reply
+                .lines()
+                .last()
+                .unwrap()
+                .strip_prefix("DBDelve result_id: ")
+                .unwrap();
+            drive_until(cx, |cx| {
+                workspace.read_with(cx, |w, _| {
+                    w.agent.mcp_results.iter().any(|(_, r)| r.id == id)
+                })
+            });
+            workspace.read_with(cx, |w, _| {
+                let (_, read) = w
+                    .agent
+                    .mcp_results
+                    .iter()
+                    .find(|(_, r)| r.id == id)
+                    .unwrap();
+                assert_eq!(read.data.rows.len(), expected);
+                assert_eq!(read.sql, sql);
+                assert_eq!(read.sample_input().data.rows.len(), 5);
+            });
+        }
+        let small = dashboard_mcp_reply(&workspace, cx, request(7));
+        assert!(
+            small.contains("Dashboard has 7 fetched rows (capped)"),
+            "{small}"
+        );
+        workspace.update(cx, |w, cx| {
+            w.set_agent_policy(PolicyRow::ExecuteSqlReads, PolicyLevel::Deny, cx)
+        });
+        settle(cx);
+        let refused = dashboard_mcp_reply(&workspace, cx, request(5000));
+        assert!(
+            !refused.contains("result_id:") && !refused.contains("public-value"),
+            "{refused}"
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
 fn dashboard_preview_keeps_the_full_local_page_and_sends_only_five_rows(cx: &mut TestAppContext) {
     use crate::agent::shim::testing::standalone_session;
     use serde_json::json;

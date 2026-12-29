@@ -63,6 +63,7 @@ enum Kind {
     String,
     Id,
     ResultIds,
+    PreviewRows,
     Boolean,
     View,
     Names(usize),
@@ -71,6 +72,9 @@ enum Kind {
 /// The most tables one `describe_table` call takes: each is its own call to
 /// the app, and ten answers stay inside what an agent reads at once.
 pub(crate) const MOST_NAMES: usize = 10;
+
+pub(crate) const DEFAULT_PREVIEW_ROWS: usize = 2_000;
+pub(crate) const MAX_PREVIEW_ROWS: usize = 100_000;
 
 // Every dataset adds a refresh read, linked ranges and filter controls.
 // Eight leaves four spare receipts for revising a full board.
@@ -230,7 +234,7 @@ impl Tool {
                 "Returns DBDelve’s active theme, appearance, saved light and dark selections and available semantic tones. Dashboards follow theme changes automatically."
             }
             Tool::RenderDashboard => concat!(
-                "Open a new dashboard tab. DBDelve validates JSON and tests Luau on delivered samples. Opening Luau requires a user click on Open dashboard. Standalone MCP waits for that decision. Use execute_sql with preview=true to get a result ID for eligible reads, up to five sample rows and up to 2,000 rows retained locally. Use 1–8 recent IDs from this session and the active shared connection, within 512 columns and 4 MiB combined. Correct validation errors with the same IDs. To change a dashboard in place, see list_dashboards. ",
+                "Open a new dashboard tab. DBDelve validates JSON and tests Luau on delivered samples. Opening Luau requires a user click on Open dashboard. Standalone MCP waits for that decision. Use execute_sql with preview=true to get a result ID for eligible reads, up to five sample rows and 2,000 local rows by default. Use 1–8 recent IDs from this session and the active shared connection, within 512 columns and 4 MiB combined. Correct validation errors with the same IDs. To change a dashboard in place, see list_dashboards. ",
                 include_str!("dashboard.md")
             ),
             Tool::ListDashboards => {
@@ -390,7 +394,13 @@ impl Tool {
                     "preview",
                     false,
                     Kind::Boolean,
-                    "For dashboards, request up to five sample rows and a session result ID for eligible reads. DBDelve retains up to 2,000 rows locally within the dashboard size budget. Required for result IDs outside DBDelve chat.",
+                    "For dashboards, request up to five sample rows and a session result ID for eligible reads. DBDelve retains up to 2,000 rows locally by default. Required for result IDs outside DBDelve chat.",
+                ),
+                (
+                    "preview_rows",
+                    false,
+                    Kind::PreviewRows,
+                    "Only with preview=true. Local row limit, default 2000. Prefer SQL aggregation. Larger reads use more memory and require one-time approval and available memory. Do not retry a declined increase. Report actual local row coverage and any truncation. At most five rows reach you.",
                 ),
                 (
                     "sql",
@@ -502,6 +512,10 @@ impl Tool {
                     "minItems": 1, "maxItems": MAX_DASHBOARD_DATASETS, "uniqueItems": true,
                     "description": description,
                 }),
+                Kind::PreviewRows => json!({
+                    "type": "integer", "minimum": 1, "maximum": MAX_PREVIEW_ROWS,
+                    "description": description,
+                }),
                 Kind::Boolean => json!({ "type": "boolean", "description": description }),
                 Kind::View => json!({
                     "type": "string",
@@ -549,6 +563,9 @@ impl Tool {
                             .enumerate()
                             .all(|(i, id)| valid_id(id) && !ids[..i].contains(id))
                 }),
+                Kind::PreviewRows => value
+                    .as_u64()
+                    .is_some_and(|n| (1..=MAX_PREVIEW_ROWS as u64).contains(&n)),
                 Kind::Boolean => value.is_boolean(),
                 Kind::View => value
                     .as_str()
@@ -562,6 +579,9 @@ impl Tool {
                     Kind::String => "a string",
                     Kind::Id => "a nonempty identifier of up to 128 bytes",
                     Kind::ResultIds => "a list of 1 to 8 distinct nonempty result IDs",
+                    Kind::PreviewRows => {
+                        "an integer from 1 to 100000. For larger datasets aggregate in SQL"
+                    }
                     Kind::Boolean => "a boolean",
                     Kind::View => "one of data, structure or diagram",
                     Kind::Names(_) => "a list of 1 to 10 names",
@@ -573,6 +593,11 @@ impl Tool {
             if *needed && !arguments.contains_key(*name) {
                 return Err(format!("`{}` needs `{name}`.", self.name()));
             }
+        }
+        if arguments.contains_key("preview_rows")
+            && arguments.get("preview") != Some(&Value::Bool(true))
+        {
+            return Err("Use preview_rows only with preview=true.".into());
         }
         if self.has_dashboard_layout()
             && arguments["layout"].as_str().is_some_and(|s| {
