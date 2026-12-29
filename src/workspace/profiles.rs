@@ -1430,11 +1430,16 @@ impl Workspace {
         if !depth_changed {
             return;
         }
-        self.queue_schema_refresh(index, cx);
+        self.queue_schema_refresh(index, true, cx);
     }
 
     // A read already in flight may predate a restore or a depth change.
-    pub(super) fn queue_schema_refresh(&mut self, index: usize, cx: &mut Context<Self>) {
+    pub(super) fn queue_schema_refresh(
+        &mut self,
+        index: usize,
+        announce: bool,
+        cx: &mut Context<Self>,
+    ) {
         let profile = &mut self.profiles[index];
         let under_way = profile.refreshing_schema()
             || matches!(
@@ -1443,7 +1448,7 @@ impl Workspace {
             );
         profile.reread_after_load = under_way;
         if !under_way {
-            self.refresh_schema_of(index, cx);
+            self.start_schema_refresh(index, announce, cx);
         }
     }
 
@@ -1833,6 +1838,10 @@ impl Workspace {
     /// saved comes
     /// back after the user moved on.
     pub(super) fn refresh_schema_of(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.start_schema_refresh(index, true, cx);
+    }
+
+    fn start_schema_refresh(&mut self, index: usize, announce: bool, cx: &mut Context<Self>) {
         let Some(id) = self.profiles.get(index).map(|profile| profile.id.clone()) else {
             return;
         };
@@ -1925,7 +1934,11 @@ impl Workspace {
                         // The depth's choice, not a failure: no notice.
                         None => Routines::Skipped,
                     };
-                    let complete = matches!(routines, Routines::Loaded | Routines::Skipped);
+                    // A restore may have finished while this read was running.
+                    // Its notice takes precedence over both refresh confirmations.
+                    let complete = announce
+                        && !profile.reread_after_load
+                        && matches!(routines, Routines::Loaded | Routines::Skipped);
                     // Worn until `load_sizes` answers, which a lock can hold up
                     // for as long as the transaction holding it stays open.
                     // What the catalog itself carries stays on top: on some
@@ -1962,7 +1975,7 @@ impl Workspace {
             return;
         };
         if std::mem::take(&mut self.profiles[index].reread_after_load) {
-            self.refresh_schema_of(index, cx);
+            self.start_schema_refresh(index, false, cx);
         }
     }
 

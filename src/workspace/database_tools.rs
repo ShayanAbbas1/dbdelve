@@ -336,7 +336,7 @@ impl Workspace {
                     {
                         workspace.refresh_restored_database(index, request.database, cx);
                     } else {
-                        workspace.queue_schema_refresh(index, cx);
+                        workspace.queue_schema_refresh(index, false, cx);
                     }
                 }
                 cx.notify();

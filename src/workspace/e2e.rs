@@ -56323,6 +56323,35 @@ fn native_restore_is_bound_to_the_connection_and_requires_confirmation(cx: &mut 
 }
 
 #[gpui::test]
+fn native_restore_notice_survives_immediate_and_queued_refreshes(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        for already_reading in [false, true] {
+            workspace.update(cx, |workspace, cx| {
+                let index = workspace.active.unwrap();
+                if already_reading {
+                    workspace.refresh_schema_of(index, cx);
+                }
+                workspace.profiles[index].session.notice =
+                    Some("Restore cancelled. Changes may have been applied.".into());
+                workspace.queue_schema_refresh(index, false, cx);
+                assert!(workspace.profiles[index].refreshing_schema());
+            });
+            settle(cx);
+            workspace.read_with(cx, |workspace, _| {
+                let profile = workspace.profile().unwrap();
+                assert!(!profile.refreshing_schema() && !profile.reread_after_load);
+                assert_eq!(
+                    profile.session.notice.as_deref(),
+                    Some("Restore cancelled. Changes may have been applied.")
+                );
+            });
+        }
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn native_restore_rereads_the_front_bound_preview(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = two_databases_each_holding_t(cx);
