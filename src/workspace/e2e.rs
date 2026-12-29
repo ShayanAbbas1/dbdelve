@@ -56240,6 +56240,52 @@ fn duplicate_database_stages_a_copy_without_overwriting_the_editor(cx: &mut Test
 }
 
 #[gpui::test]
+fn duplicate_table_stays_bound_after_switching_databases(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = two_databases_each_holding_t(cx);
+        workspace.update_in(cx, |workspace, window, cx| {
+            let node = crate::sidebar::SelectedNode {
+                profile: front_id(workspace),
+                database: Some("e2e".into()),
+                kind: crate::sidebar::NodeKind::Relation(crate::db::RelationKind::Table),
+                name: "t".into(),
+                schema: Some("main".into()),
+                arguments: None,
+                leaf: None,
+            };
+            workspace.run_node_action(
+                &node,
+                crate::sidebar::NodeAction::DuplicateTable,
+                window,
+                cx,
+            );
+        });
+        settle(cx);
+        click_selector(cx, "review-table-0");
+        for _ in 0..500 {
+            if front_dialog(&workspace, cx).is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            settle(cx);
+        }
+        assert_eq!(front_binding(&workspace, cx).unwrap().database, "e2e");
+        let own = workspace.read_with(cx, |workspace, _| {
+            workspace.profile().unwrap().connection().unwrap()
+        });
+        own.query("USE other", &CancelToken::default(), Fetch::default())
+            .unwrap();
+        assert_eq!(own_database(&workspace, cx), "other");
+        cx.dispatch_action(crate::actions::RunQuery);
+        settle(cx);
+        run_in_front(&workspace, cx, "SELECT name FROM main.t_copy");
+        assert_eq!(answer(&workspace, cx).as_deref(), Some("own"));
+        assert_eq!(own_database(&workspace, cx), "other");
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn duplicate_table_cancel_returns_focus_and_review_opens_only_a_draft(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);

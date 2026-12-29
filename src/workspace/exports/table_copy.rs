@@ -162,6 +162,8 @@ impl Workspace {
         let rows = open.rows;
         let name = copy.name.read(cx).value().to_string();
         let target = profile.config.target();
+        let binding =
+            crate::session::Binding::for_target(target, profile.active_database().as_deref(), None);
         let checked = (|| {
             if issued != profile.generation {
                 return Err("The source changed. Reopen this dialog.");
@@ -214,7 +216,6 @@ impl Workspace {
                         return;
                     }
                 };
-                profile.session.schema_export = None;
                 if !workspace
                     .profile()
                     .is_some_and(|profile| profile.id == source)
@@ -222,7 +223,10 @@ impl Workspace {
                     workspace.note("The connection changed. No copy was opened.".into(), cx);
                     return;
                 }
-                if let Some(tab) = workspace.create_query_tab(None, sql, window, cx) {
+                if let Some(tab) = workspace.create_query_tab(binding, sql, window, cx) {
+                    if let Some(profile) = workspace.issued_to(&source, issued) {
+                        profile.session.schema_export = None;
+                    }
                     workspace.activate_tab(tab, window, cx);
                 }
             });
