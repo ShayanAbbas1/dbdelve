@@ -979,6 +979,93 @@ fn compose_sequence(schema: &str, name: &str, numbers: [&str; 4], cycle: &str) -
     )
 }
 
+/// Only an explicit Create action may make a missing file. DuckDB rejects
+/// empty files, so initialize a private sibling and publish it without ever
+/// opening or replacing a file another process may have created meanwhile.
+pub(super) fn create_file(mut path: std::path::PathBuf) -> Result<String, String> {
+    if !path.is_absolute() || path.file_name().is_none() {
+        return Err("Choose a name for the new database file.".into());
+    }
+    let name = path
+        .to_str()
+        .ok_or("Choose a file name that is valid UTF-8.")?;
+    if name.trim() != name || name.ends_with('.') {
+        return Err("Choose a file name without a trailing space or period.".into());
+    }
+    if path.extension().is_none() {
+        path.set_extension("duckdb");
+    }
+    let destination = path.display().to_string();
+    // Match DuckDB's Path::AddSuffixToPath, including Unix file names
+    // containing '?' and Windows extended paths starting with \\?\.
+    let (base, tail) = match destination.find('?') {
+        Some(at) if !destination.starts_with(r"\\?\") => destination.split_at(at),
+        _ => (destination.as_str(), ""),
+    };
+    const LOG_SUFFIXES: [&str; 3] = [".wal", ".wal.checkpoint", ".wal.recovery"];
+    let lower = base.to_ascii_lowercase();
+    if LOG_SUFFIXES.iter().any(|suffix| lower.ends_with(suffix)) {
+        return Err("That name is reserved for DuckDB recovery files. Choose a new name.".into());
+    }
+    let failed = |error: std::io::Error| match error.kind() {
+        std::io::ErrorKind::AlreadyExists => {
+            "That file already exists. Choose a new name or open the existing file.".to_string()
+        }
+        _ => format!("Could not create the database file: {error}"),
+    };
+    let parent = path.parent().unwrap();
+    // DuckDB resolves symlinks before writing. A '?' in a directory
+    // would redirect the log outside the chosen folder.
+    #[cfg(unix)]
+    if tail.contains('/')
+        || parent
+            .canonicalize()
+            .map_err(failed)?
+            .as_os_str()
+            .as_encoded_bytes()
+            .contains(&b'?')
+    {
+        return Err("Choose a folder without '?' so DuckDB can write its recovery files beside the database.".into());
+    }
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".dbdelve-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    let dir = builder.tempdir_in(parent).map_err(failed)?;
+    let staged = dir.path().join("new.duckdb");
+    let db = duckdb::Connection::open(&staged)
+        .map_err(|error| format!("Could not initialize the database: {error}"))?;
+    db.close()
+        .map_err(|(_, error)| format!("Could not close the new database: {error}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o600))
+            .map_err(failed)?;
+    }
+    // DuckDB can replay, move or delete a previous database's recovery
+    // files on open or checkpoint. Only proceed if each one is absent.
+    for suffix in LOG_SUFFIXES {
+        match std::fs::symlink_metadata(format!("{base}{suffix}{tail}")) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(failed(error)),
+            Ok(_) => {
+                return Err(format!(
+                    "A DuckDB recovery file ({suffix}) already exists for that name. Choose a new name."
+                ));
+            }
+        }
+    }
+    tempfile::TempPath::try_from_path(staged)
+        .map_err(failed)?
+        .persist_noclobber(&path)
+        .map_err(|e| failed(e.error))?;
+    Ok(destination)
+}
+
 /// Arrow's export of a DuckDB type it has no type of its own for: tagged
 /// with the type's name rather than squeezed into the nearest Arrow type,
 /// where a `UHUGEINT` wraps into a negative `DECIMAL(38,0)` and a `HUGEINT`
@@ -3267,6 +3354,85 @@ mod tests {
         let ddl = connection.ddl("main", "facturas").unwrap();
         assert!(ddl.starts_with("CREATE TABLE facturas"), "{ddl}");
         assert!(ddl.contains("CREATE INDEX facturas_cliente"), "{ddl}");
+    }
+
+    #[test]
+    fn creating_a_database_never_overwrites_a_file_or_recovers_another_databases_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let chosen = dir.path().join("my sales");
+        let file = chosen.with_extension("duckdb");
+        for suffix in [".wal", ".wal.checkpoint", ".wal.recovery"] {
+            let log = dir.path().join(format!("my sales.duckdb{suffix}"));
+            assert!(
+                super::create_file(log.clone())
+                    .unwrap_err()
+                    .contains("reserved")
+            );
+            std::fs::write(&log, b"recover me").unwrap();
+            assert!(
+                super::create_file(chosen.clone())
+                    .unwrap_err()
+                    .contains(suffix)
+            );
+            assert!(!file.exists());
+            assert_eq!(std::fs::read(&log).unwrap(), b"recover me");
+            std::fs::remove_file(log).unwrap();
+        }
+        std::fs::write(&file, b"already here").unwrap();
+        assert!(
+            super::create_file(chosen)
+                .unwrap_err()
+                .contains("already exists")
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), b"already here");
+        assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+        let other = dir.path().join("memory.db");
+        let path = super::create_file(other.clone()).unwrap();
+        assert_eq!(std::path::Path::new(&path), other);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                other.metadata().unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        let db = Connection::open(&path, 0).unwrap();
+        assert_eq!(db.current_database(), "memory");
+        assert!(!super::super::ConnectionConfig::duckdb(path, 0).is_temporary_catalog("memory"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_question_mark_in_a_duckdb_path_moves_the_log_suffix() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("sales.wal?old.db");
+        std::os::unix::fs::symlink("missing", &log).unwrap();
+        let path = dir.path().join("sales?old.db");
+        assert!(
+            super::create_file(path.clone())
+                .unwrap_err()
+                .contains(".wal")
+        );
+        assert!(!path.exists());
+        assert!(log.is_symlink());
+        let parent = dir.path().join("folder?old");
+        std::fs::create_dir(&parent).unwrap();
+        let path = parent.join("sales.duckdb");
+        assert!(
+            super::create_file(path.clone())
+                .unwrap_err()
+                .contains("folder")
+        );
+        assert!(!path.exists());
+        let link = dir.path().join("alias");
+        std::os::unix::fs::symlink(&parent, &link).unwrap();
+        assert!(
+            super::create_file(link.join("sales.duckdb"))
+                .unwrap_err()
+                .contains("folder")
+        );
+        assert!(!path.exists());
     }
 
     #[test]

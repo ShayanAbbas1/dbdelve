@@ -16973,6 +16973,156 @@ fn form_error(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Opti
 }
 
 #[gpui::test]
+fn creating_a_duckdb_file_in_the_form_keeps_the_name_and_persists_tables(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        cx.executor().allow_parking();
+        workspace.update_in(cx, |w, window, cx| {
+            w.new_connection_on(crate::db::Target::built_in(Engine::DuckDb), window, cx);
+        });
+        settle(cx);
+        set_form_value(&workspace, cx, |form| &form.name, "Personal sales");
+        let dir = tempfile::tempdir().unwrap();
+        let chosen = dir.path().join("quarter one");
+        let file = chosen.with_extension("duckdb");
+        click_selector(cx, "create-database-file");
+        cx.simulate_new_path_selection(|_| None);
+        settle(cx);
+        assert!(form_value(&workspace, cx, |form| &form.path).is_empty());
+        click_selector(cx, "create-database-file");
+        // Neither the keyboard shortcut nor Test may open a temporary
+        // connection while the new file is being chosen.
+        cx.simulate_keystrokes("secondary-enter");
+        settle(cx);
+        assert!(workspace.read_with(cx, |w, _| w.form.is_some()));
+        cx.simulate_new_path_selection(|_| Some(chosen));
+        settle(cx);
+        assert_eq!(
+            form_value(&workspace, cx, |form| &form.path),
+            file.to_str().unwrap()
+        );
+        assert_eq!(
+            form_value(&workspace, cx, |form| &form.name),
+            "Personal sales"
+        );
+        update_form(&workspace, cx, |form| form.mode = crate::sql::Mode::Full);
+        cx.simulate_keystrokes("secondary-enter");
+        settle(cx);
+        run_in_front(&workspace, cx, "CREATE TABLE saved AS SELECT 42 AS id");
+        run_command(&workspace, cx, Command::Reconnect);
+        settle(cx);
+        run_in_front(&workspace, cx, "SELECT id FROM saved");
+        assert_eq!(first_cell(&workspace, cx).as_deref(), Some("42"));
+        run_command(&workspace, cx, Command::EditConnection(0));
+        settle(cx);
+        assert!(cx.debug_bounds("discard-temporary-database").is_none());
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn duckdb_creation_is_scoped_to_the_original_form_and_target(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        cx.executor().allow_parking();
+        workspace.update_in(cx, |w, window, cx| {
+            w.new_connection_on(crate::db::Target::built_in(Engine::DuckDb), window, cx);
+        });
+        settle(cx);
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("unwanted.duckdb");
+        click_selector(cx, "create-database-file");
+        update_form(&workspace, cx, |form| {
+            form.set_target(crate::db::Target::built_in(Engine::Sqlite))
+        });
+        assert!(cx.debug_bounds("create-database-file").is_none());
+        cx.simulate_new_path_selection(|_| Some(file.clone()));
+        settle(cx);
+        assert!(!file.exists());
+        assert!(form_value(&workspace, cx, |form| &form.path).is_empty());
+        update_form(&workspace, cx, |form| {
+            form.set_target(crate::db::Target::built_in(Engine::DuckDb))
+        });
+        click_selector(cx, "create-database-file");
+        workspace.update_in(cx, |w, window, cx| {
+            w.close_form(cx);
+            w.new_connection_on(crate::db::Target::built_in(Engine::DuckDb), window, cx);
+        });
+        cx.simulate_new_path_selection(|_| Some(file.clone()));
+        settle(cx);
+        assert!(!file.exists());
+        assert!(form_value(&workspace, cx, |form| &form.path).is_empty());
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn temporary_duckdb_keeps_its_sql_catalog_and_loses_tables_on_reconnect(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        cx.executor().allow_parking();
+        workspace.update_in(cx, |w, window, cx| {
+            w.new_connection_on(crate::db::Target::built_in(Engine::DuckDb), window, cx);
+        });
+        update_form(&workspace, cx, |form| form.mode = crate::sql::Mode::Full);
+        cx.simulate_keystrokes("secondary-enter");
+        settle(cx);
+        workspace.read_with(cx, |w, _| {
+            let p = w.profile().unwrap();
+            assert_eq!(p.name, "DuckDB");
+            assert_eq!(p.active_database().as_deref(), Some("memory"));
+            assert!(p.config.is_temporary_catalog("memory"));
+            assert!(!p.config.is_temporary_catalog("attached"));
+        });
+        click_selector(cx, "database-switcher");
+        assert!(workspace.read_with(cx, |w, _| w.crumb_picker.is_some()));
+        press(cx, "escape");
+        run_in_front(
+            &workspace,
+            cx,
+            "CREATE TABLE memory.main.scratch AS SELECT 1 AS id",
+        );
+        run_command(&workspace, cx, Command::EditConnection(0));
+        settle(cx);
+        assert!(form_value(&workspace, cx, |form| &form.path).is_empty());
+        assert!(cx.debug_bounds("connection-idle-timeout").is_none());
+        assert!(cx.debug_bounds("discard-temporary-database").is_none());
+        set_form_value(&workspace, cx, |form| &form.name, "Renamed");
+        assert!(cx.debug_bounds("discard-temporary-database").is_none());
+        set_form_value(&workspace, cx, |form| &form.statement_timeout, "20");
+        assert!(cx.debug_bounds("discard-temporary-database").is_some());
+        set_form_value(&workspace, cx, |form| &form.statement_timeout, "");
+        assert!(cx.debug_bounds("discard-temporary-database").is_none());
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("empty.duckdb");
+        click_selector(cx, "create-database-file");
+        cx.simulate_new_path_selection(|_| Some(file.clone()));
+        settle(cx);
+        assert!(file.exists());
+        assert!(cx.debug_bounds("discard-temporary-database").is_some());
+        assert!(cx.debug_bounds("connection-idle-timeout").is_some());
+        set_form_value(&workspace, cx, |form| &form.idle_timeout, "15");
+        set_form_value(&workspace, cx, |form| &form.path, ":memory:");
+        assert!(cx.debug_bounds("discard-temporary-database").is_none());
+        assert!(cx.debug_bounds("connection-idle-timeout").is_none());
+        set_form_value(&workspace, cx, |form| &form.path, file.to_str().unwrap());
+        assert_eq!(form_value(&workspace, cx, |form| &form.idle_timeout), "15");
+        click_selector(cx, "cancel-connection");
+        run_in_front(&workspace, cx, "SELECT id FROM scratch");
+        assert_eq!(first_cell(&workspace, cx).as_deref(), Some("1"));
+        run_command(&workspace, cx, Command::Reconnect);
+        settle(cx);
+        run_in_front(
+            &workspace,
+            cx,
+            "SELECT count(*) FROM duckdb_tables() WHERE table_name = 'scratch'",
+        );
+        assert_eq!(first_cell(&workspace, cx).as_deref(), Some("0"));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn file_locations_keep_local_and_remote_paths_separate(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch(cx);

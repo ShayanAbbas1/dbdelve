@@ -80,7 +80,7 @@ pub use builtins::{Builtin, BuiltinKind};
 pub(crate) use clickhouse::mock as clickhouse_mock;
 #[cfg(all(test, feature = "native-databricks"))]
 pub(crate) use databricks::mock as databricks_mock;
-pub use duckdb_info::{IN_MEMORY as DUCKDB_IN_MEMORY, is_in_memory as duckdb_in_memory};
+pub use duckdb_info::IN_MEMORY as DUCKDB_IN_MEMORY;
 pub use external::ExternalConfig;
 #[cfg(test)]
 pub(crate) use external::echo;
@@ -1919,7 +1919,13 @@ impl ConnectionConfig {
     /// A DuckDB profile on the database `path` opens, with nothing picked.
     pub fn duckdb(path: String, statement_timeout: u32) -> Self {
         Self::DuckDb {
-            path,
+            // A name-only edit must not reconnect and lose the tables of
+            // a stored profile that used a blank or padded temporary path.
+            path: if duckdb_info::is_in_memory(&path) {
+                DUCKDB_IN_MEMORY.to_owned()
+            } else {
+                path
+            },
             statement_timeout,
             database: String::new(),
             schema: None,
@@ -2703,6 +2709,12 @@ impl ConnectionConfig {
         matches!(self, Self::DuckDb { path, .. } if duckdb_info::is_in_memory(path))
     }
 
+    /// A file named memory.duckdb and an attached database on a temporary
+    /// connection must both keep their real names.
+    pub fn is_temporary_catalog(&self, database: &str) -> bool {
+        self.lives_with_its_connection() && database == "memory"
+    }
+
     /// The database file the profile opens, as its driver reads what is
     /// written: none for a server, or for DuckDB in memory.
     pub fn file(&self) -> Option<&str> {
@@ -2727,7 +2739,9 @@ impl ConnectionConfig {
             Self::MongoDb(mongo) => mongo.endpoint(),
             Self::SshFile { host, path, .. } => format!("{host}:{path}"),
             Self::Sqlite { path, .. } | Self::Turso { path, .. } => path.clone(),
-            Self::DuckDb { path, .. } if path == DUCKDB_IN_MEMORY => "in memory".to_string(),
+            Self::DuckDb { path, .. } if duckdb_info::is_in_memory(path) => {
+                "Temporary database".to_string()
+            }
             Self::DuckDb { path, .. } => path.clone(),
             Self::Snowflake(account) => account.host(),
             Self::Databricks(config) => config.host.clone(),

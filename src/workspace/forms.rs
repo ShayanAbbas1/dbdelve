@@ -343,12 +343,46 @@ impl Workspace {
                             "path",
                             "Database file",
                             &form.path,
-                            mono_field(&form.path),
+                            mono_field(&form.path).disabled(form.creating_database.is_some()),
                             t,
                         )
-                        .child(browse_button("browse-path", &form.path, t, cx))
+                        .child(
+                            browse_button("browse-path", &form.path, t, cx)
+                                .disabled(form.creating_database.is_some()),
+                        )
                         .into_any_element(),
                     );
+                    if form.target().can_create_database_file() {
+                        let (title, detail) = if form.temporary_database(cx) {
+                            (
+                                "Temporary database",
+                                "Tables created here disappear when you disconnect.",
+                            )
+                        } else {
+                            (
+                                "Database on disk",
+                                "Committed changes are saved in this file.",
+                            )
+                        };
+                        let busy = form.creating_database.is_some();
+                        connection.push(ui::option_row(
+                            title,
+                            Some(detail.into()),
+                            button_inked(
+                                "create-database-file",
+                                "Create new database…",
+                                Tone::Quiet,
+                                Control::Standard,
+                                if busy { t.text_faint } else { t.accent },
+                            )
+                            .debug_selector(|| "create-database-file".into())
+                            .accessibility_label("Create new database")
+                            .tooltip("Create an empty database file and select it for this connection")
+                            .disabled(busy)
+                            .on_click(cx.listener(Self::create_database_file)),
+                            t,
+                        ).into_any_element());
+                    }
                 }
             }
             // No encryption row: the transport is HTTPS and always verified,
@@ -1507,20 +1541,24 @@ impl Workspace {
                 .into_any_element(),
             );
         }
-        // Every engine's connection can be left unused, so every target draws it.
-        behaviour.push(
-            ui::option_row(
-                "Idle timeout",
-                Some(
-                    "Closes this connection's sessions after this long without use, never \
-                     while work is unfinished. Off when blank."
-                        .into(),
-                ),
-                number_field(&form.idle_timeout, "min", t),
-                t,
-            )
-            .into_any_element(),
-        );
+        // A temporary database cannot be closed for idleness without losing
+        // its tables. Keep the typed value if the user returns to a file.
+        if !form.temporary_database(cx) {
+            behaviour.push(
+                ui::option_row(
+                    "Idle timeout",
+                    Some(
+                        "Closes this connection's sessions after this long without use, never \
+                         while work is unfinished. Off when blank."
+                            .into(),
+                    ),
+                    number_field(&form.idle_timeout, "min", t),
+                    t,
+                )
+                .debug_selector(|| "connection-idle-timeout".into())
+                .into_any_element(),
+            );
+        }
         // Every target's connect runs the loads this chooses among.
         let depths = Depth::ALL.into_iter().enumerate().map(|(index, depth)| {
             ui::segmented_choice(
@@ -1594,7 +1632,26 @@ impl Workspace {
             form.test.as_ref(),
         );
         let missing = self.missing_driver(form.target()).is_some();
-        let can_commit = !missing || form.editing.is_some();
+        let can_commit = form.creating_database.is_none() && (!missing || form.editing.is_some());
+        // Keep the warning beside Save even when the file row is scrolled
+        // out of view. A timeout edit can also reconnect the database.
+        let discards_tables = form
+            .editing
+            .as_ref()
+            .and_then(|id| self.profiles.iter().find(|profile| profile.id == *id))
+            .filter(|profile| {
+                profile.config.lives_with_its_connection()
+                    && matches!(profile.state, ProfileState::Connected(_))
+            })
+            .is_some_and(|profile| {
+                if profile.config.target() != form.target() {
+                    return true;
+                }
+                form.config(cx).is_ok_and(|(_, mut edited)| {
+                    crate::connection_form::keep_schema(&mut edited, &profile.config);
+                    profile.config.needs_reconnect(&edited)
+                })
+            });
         let commit = if form.editing.is_some() {
             "Save"
         } else {
@@ -1611,7 +1668,7 @@ impl Workspace {
                     .tooltip("Test these details without saving the connection")
                     .border_1()
                     .border_color(t.border)
-                    .disabled(missing)
+                    .disabled(missing || form.creating_database.is_some())
                     .on_click(cx.listener(Self::test_connection)),
             )
             .child(div().flex_1())
@@ -1665,6 +1722,18 @@ impl Workspace {
                             })
                             .children(ui::lines(&text)),
                     )
+            }))
+            .children(discards_tables.then(|| {
+                let warning = if form.target().can_create_database_file() && !form.temporary_database(cx) {
+                    "Saving discards the temporary database. Its tables won’t be copied to the file."
+                } else {
+                    "Saving disconnects the temporary database. Its tables will be lost."
+                };
+                div()
+                    .debug_selector(|| "discard-temporary-database".into())
+                    .text_size(px(layout::chrome(layout::TEXT_SM)))
+                    .text_color(t.danger)
+                    .child(warning)
             }))
             .child(actions)
     }
@@ -2661,6 +2730,57 @@ impl Workspace {
             )
     }
 
+    fn create_database_file(
+        &mut self,
+        _: &ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(form) = &mut self.form else { return };
+        let target = form.target();
+        if !target.can_create_database_file() || form.creating_database.is_some() {
+            return;
+        }
+        let directory = crate::store::home().unwrap_or_else(|_| PathBuf::from("/"));
+        let chosen = cx.prompt_for_new_path(&directory, Some("database.duckdb"));
+        let executor = cx.background_executor().clone();
+        form.creating_database = Some(cx.spawn_in(window, async move |workspace, cx| {
+            let result = match chosen.await {
+                Ok(Ok(Some(path))) => {
+                    Some(spawn_blocking(&executor, move || target.create_database_file(path)).await)
+                }
+                Ok(Err(error)) => Some(Err(error.to_string())),
+                Ok(Ok(None)) | Err(_) => None,
+            };
+            _ = workspace.update_in(cx, |workspace, window, cx| {
+                let Some(form) = &mut workspace.form else {
+                    return;
+                };
+                let Some(task) = form.creating_database.take() else {
+                    return;
+                };
+                task.detach();
+                form.needs_focus = Some(form.path.clone());
+                match result {
+                    Some(Ok(path)) => {
+                        form.path
+                            .update(cx, |field, cx| field.set_value(path, window, cx));
+                        form.error = None;
+                        form.test = None;
+                        form.notice = None;
+                    }
+                    Some(Err(message)) => {
+                        form.notice = None;
+                        form.error = Some(message);
+                    }
+                    None => {}
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
     /// The native Open dialog, for a file found rather than typed into
     /// `input`. A dismissed dialog leaves the field as it was.
     fn browse_into(
@@ -2690,7 +2810,8 @@ impl Workspace {
                     // The dialog does not hold the window: by now the form may
                     // be another one, or its field gone with the engine or a
                     // switch, and the pick no longer has anywhere to go.
-                    if !shown_file_fields(form, cx).contains(&&input)
+                    if form.creating_database.is_some()
+                        || !shown_file_fields(form, cx).contains(&&input)
                         || wallet != (form.uses_oracle_wallet() && input == form.root_certificate)
                     {
                         return;
@@ -6293,12 +6414,29 @@ impl Workspace {
             let database = profile
                 .active_database()
                 .unwrap_or_else(|| "Database".into());
-            steps.push(separator());
-            steps.push(
+            let button = if profile.config.is_temporary_catalog(&database) {
+                let label = profile.config.target().label();
+                let button = if profile.name == label {
+                    // Keep the picker without repeating “DuckDB / DuckDB”.
+                    icon_button(
+                        "database-switcher",
+                        icon::DATABASE,
+                        Tone::Quiet,
+                        Control::Compact,
+                        t,
+                    )
+                    .debug_selector(|| "database-switcher".into())
+                } else {
+                    segment("database-switcher", label, false)
+                };
+                button
+                    .accessibility_label("DuckDB, temporary database. Switch database")
+                    .tooltip("Temporary DuckDB database. Tables disappear when you disconnect. Use memory in SQL.")
+            } else {
                 segment("database-switcher", database, false)
-                    .map(|button| Crumb::Database.picker(button, self, cx))
-                    .into_any_element(),
-            );
+            };
+            steps.push(separator());
+            steps.push(Crumb::Database.picker(button, self, cx).into_any_element());
         }
         if profile.config.target().picks_schema() {
             let schema = profile.active_schema();

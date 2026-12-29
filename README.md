@@ -125,6 +125,12 @@ InterSystems IRIS, Microsoft Access and more. See
   `.sql` file opens in a new query tab on the connection you're on, and runs
   only when you run it.
 
+- **Keep DuckDB tables between sessions.** Choose **Create new database** in
+  the DuckDB connection form or open an existing database file. Leave the
+  path blank for a temporary database whose tables disappear on disconnect.
+  For sensitive data, choose a private folder. DuckDB writes recovery files
+  beside the database, and their permissions can differ from the database’s.
+
 - **See the query plan** highlighted in its own pane, with bad row estimates
   called out.
 

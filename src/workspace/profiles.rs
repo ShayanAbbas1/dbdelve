@@ -905,11 +905,12 @@ impl Workspace {
                 (&form.file_host, host.clone()),
                 (&form.remote_path, path.clone()),
             ],
-            ConnectionConfig::Sqlite { path, .. }
-            | ConnectionConfig::Turso { path, .. }
-            | ConnectionConfig::DuckDb { path, .. } => {
-                vec![(&form.name, name.clone()), (&form.path, path.clone())]
-            }
+            ConnectionConfig::Sqlite { .. }
+            | ConnectionConfig::Turso { .. }
+            | ConnectionConfig::DuckDb { .. } => vec![
+                (&form.name, name.clone()),
+                (&form.path, config.file().unwrap_or_default().to_owned()),
+            ],
             ConnectionConfig::Postgres(crate::db::PostgresConfig { server, .. })
             | ConnectionConfig::MySql(server)
             | ConnectionConfig::MariaDb(server)
@@ -1241,7 +1242,9 @@ impl Workspace {
         let Some(form) = &self.form else {
             return;
         };
-        if form.editing.is_none() && self.missing_driver(form.target()).is_some() {
+        if form.creating_database.is_some()
+            || (form.editing.is_none() && self.missing_driver(form.target()).is_some())
+        {
             return;
         }
         let color = form.color;
@@ -1479,7 +1482,8 @@ impl Workspace {
         let Some(form) = &mut self.form else {
             return;
         };
-        if self.driver_manager.missing(form.target()).is_some() {
+        if form.creating_database.is_some() || self.driver_manager.missing(form.target()).is_some()
+        {
             return;
         }
         let mut config = match form.config(cx) {
@@ -5157,12 +5161,15 @@ fn stored_config(
             path: stored.path.clone().unwrap_or_default(),
             statement_timeout: stored.statement_timeout.unwrap_or_default(),
         },
-        Engine::DuckDb => ConnectionConfig::DuckDb {
-            path: stored.path.clone().unwrap_or_default(),
-            statement_timeout: stored.statement_timeout.unwrap_or_default(),
-            database: stored.database.clone(),
-            schema: stored.schema.clone(),
-        },
+        Engine::DuckDb => {
+            let mut config = ConnectionConfig::duckdb(
+                stored.path.clone().unwrap_or_default(),
+                stored.statement_timeout.unwrap_or_default(),
+            );
+            config.set_database(stored.database.clone());
+            config.set_schema(stored.schema.clone());
+            config
+        }
         Engine::Postgres
         | Engine::MySql
         | Engine::MariaDb
@@ -5464,6 +5471,22 @@ mod tests {
             .into_iter()
             .map(|(id, config)| format!("{id} {config:#?}\n"))
             .collect()
+    }
+
+    #[test]
+    fn restoring_a_temporary_duckdb_path_cannot_trigger_a_reconnect_when_renaming() {
+        for path in ["", "path = \"\"", "path = \" :memory: \""] {
+            let configs = restored(&format!(
+                "[[profiles]]\nid = \"temp\"\nname = \"Scratch\"\nhost = \"\"\n\
+                database = \"other\"\nschema = \"sales\"\nuser = \"\"\nengine = \"duckdb\"\n{path}\n"
+            ));
+            let original = &configs[0].1;
+            let mut edited = ConnectionConfig::duckdb(crate::db::DUCKDB_IN_MEMORY.into(), 0);
+            keep_schema(&mut edited, original);
+            assert!(!original.needs_reconnect(&edited));
+            assert_eq!(edited.database_name().as_deref(), Some("other"));
+            assert_eq!(edited.schema(), Some("sales"));
+        }
     }
 
     #[test]

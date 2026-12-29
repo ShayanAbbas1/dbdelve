@@ -1876,7 +1876,7 @@ pub(crate) const DUCKDB: EngineSpec = EngineSpec {
     numeric_types: &[],
     type_wrappers: &[],
     hints: Hints {
-        path: "Blank for a database in memory",
+        path: "Leave blank for a temporary database",
         startup_script: "SET threads = 4;",
         ..Hints::DEFAULT
     },

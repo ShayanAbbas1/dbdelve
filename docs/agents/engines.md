@@ -1009,7 +1009,14 @@ Decided, and not to be re-litigated:
 - **DuckDB is embedded through duckdb-rs, `bundled`: a file, or a database in
   memory.** A blank path is a database in memory, gone when the profile
   disconnects; a path that does not exist is refused rather than created, as
-  on SQLite. `parquet` and `json` are linked in, so reading those files
+  on SQLite. **Create new database** in the form is the explicit exception.
+  It initializes a private file on the destination volume and publishes it
+  without replacing a file. A missing extension becomes `.duckdb`. Leftover
+  write-ahead logs and their checkpoint or recovery files block creation.
+  Editing a live temporary connection to use a file warns that saving loses
+  its tables. The titlebar shows DuckDB for the temporary home
+  catalog while SQL, the picker and the database tree retain `memory`.
+  `parquet` and `json` are linked in, so reading those files
   downloads nothing. The catalog, structure, keys and DDL come from
   `duckdb_tables()`, `duckdb_views()`, `duckdb_columns()`,
   `duckdb_constraints()` and `duckdb_indexes()`. Results arrive as Arrow
