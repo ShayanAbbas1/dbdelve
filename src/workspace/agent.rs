@@ -1224,7 +1224,10 @@ impl Workspace {
     ) {
         let result = self.remember_profiles_after(
             |w, _| {
-                if w.store_unreadable || w.sole_profile(id).is_none() {
+                if w.store_unreadable
+                    || w.sole_profile(id).is_none()
+                    || !w.file_target_matches(id, false)
+                {
                     return Err("Unable to save file access.".into());
                 }
                 let p = w.profiles.iter_mut().find(|p| p.id == id).unwrap();

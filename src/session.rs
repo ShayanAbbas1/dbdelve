@@ -93,8 +93,8 @@ pub(crate) struct Profile {
     /// connect and a changed timeout end the old one.
     pub(crate) idle_task: Option<gpui::Task<()>>,
     /// Whether an agent may reach this connection. Off for every profile that
-    /// exists before its owner says otherwise. Read from `profiles.toml` only
-    /// at load, and granted through visibility or file confirmation.
+    /// exists before its owner says otherwise. Granted through visibility or
+    /// file confirmation and refreshed from `profiles.toml`.
     pub(crate) agent_visible: bool,
     pub(crate) chat_files: bool,
     pub(crate) file_grants: Vec<store::FileGrant>,

@@ -26833,6 +26833,32 @@ fn chat_data_files_revocation_beats_stale_tab_prompt(cx: &mut TestAppContext) {
 
 #[cfg(unix)]
 #[gpui::test]
+fn chat_data_files_remove_never_restores_a_deleted_profile(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_agent_files(cx, false);
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("one.csv");
+        std::fs::write(&file, "id\n1\n").unwrap();
+        click_selector(cx, "agent-chat");
+        click_selector(cx, "chat-attach-files");
+        cx.simulate_path_prompt_response(|_| Some(vec![file.clone()]));
+        settle(cx);
+        answer_platform_prompt(cx, "Share & remember");
+        settle(cx);
+        let mut disk = store::peek_profiles(&[]).unwrap();
+        let id = disk.profiles.pop().unwrap().id;
+        store::save_profiles(&disk).unwrap();
+        workspace.update(cx, |w, cx| {
+            w.remove_attached_file(&id, &file.canonicalize().unwrap(), cx)
+        });
+        assert_eq!(store::peek_profiles(&[]).unwrap().profiles.len(), 2);
+        workspace.read_with(cx, |w, _| assert!(!w.profiles[2].agent_visible));
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
 fn chat_data_files_picker_cancel_remember_and_remove(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_agent_files(cx, false);
