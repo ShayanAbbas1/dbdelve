@@ -30,18 +30,20 @@ plugin that ships. Where the code is:
   order and shows a text marker for non-NULL spatial cells, so a copy cannot
   pass a missing value off as NULL. The projection passes the select gate
   again and receives no edit target. A user's own query never takes this path.
-- **A plugin writes rows only in a proven dialect, and nothing else.**
-  `external::writes_rows` is the allowlist, Postgres and Generic SQL, each
-  with a conformance subject passing `generated_writes_round_trip` through a
-  real driver; adding a dialect means adding its subject first. Those get
-  edits and inserts, never imports, Copy DDL or database switching; every
-  other dialect is `Abilities::NONE`. Abilities are asked of `Target`; asking
-  `Engine` would hand a plugin profile its dialect's writes.
+- **Driver capabilities live on `Target`.** Only Generic SQL and PostgreSQL
+  have a live conformance subject for grid writes. Add one before extending
+  `external::writes_rows`. The bundled ODBC bridge also supports imports,
+  session options and reconstructed table DDL. PostgreSQL profiles whose
+  driver confirms the DBMS use the shared PostgreSQL catalog reader, schema
+  and database selection, schema export and role management. Choosing the
+  dialect alone never opts another plugin into those paths.
 - **The edit target is DBDelve's own reading** (`external/edit.rs`), held to
   the driver's word on where each column came from, and only on a connection
-  whose plugin offered `write`. One plain `SELECT` of a schema-qualified table
-  (the session's schema is not known to DBDelve), resolved through the
-  plugin's `structure`: a quoted name as written, an unquoted one folded as
+  whose plugin offered `write`. A plain `SELECT` must name one table with
+  its schema. PostgreSQL ODBC also accepts an unqualified table when every
+  column identifies the same schema. Never guess from the search path.
+  Resolve names through the plugin's `structure`. A quoted name is used
+  as written, an unquoted one folded as
   the server would: lower on Postgres; on Generic SQL as written, upper and
   lower, since a server may keep case, refusing a name more than one finds.
   `structure` answers only a relation named exactly as asked (the bridge
@@ -56,23 +58,23 @@ plugin that ships. Where the code is:
   names a base for any column, every column must name exactly the one DBDelve
   read, compared case and all (`edit::agrees`). A lookup that fails
   leaves the rows read-only and the query succeeded.
-- **The grid's writes are one `write`.** `Connection::generated` sends a batch
-  the gate admits as `write`, its statements cut from the gate's own tree
-  (`sql::generated_writes`) with the `BEGIN`/`COMMIT` bracket dropped; anything
-  else runs as `query`. A plugin target reviews query-tab edits in the dialog
-  (`Target::reviews_query_edits`), since a copy in the buffer would run
-  without the one-row rule.
-- **Autocommit only.** The bridge leaves the driver in autocommit and protocol 1
-  has no `begin` or `commit`; `write` turns autocommit off for its own
-  statements alone and back on before it answers. A typed `BEGIN … COMMIT` is
-  the user's text and reaches the server only as the driver passes it on
-  (psqlODBC does, and its conformance subject keeps such a transaction across a
-  capped read); a driver that commits each statement itself does not, so manual
-  transactions are not supported through the bridge. They come with protocol
-  messages for them. Until then a `write` is refused unsent while the
+- **Verified ODBC edits** hold the session across `run_verified`, with
+  serializable isolation checked on the driver handle. Only PostgreSQL may
+  fall back to matching every column, each checked like a primary key. Query
+  tab edits are reviewed because copied SQL would bypass verification.
+- **Driver transactions** use the negotiated `transactions` capability.
+  `transaction` begins an import or access change, verifies an edit, commits,
+  or rolls back. `change` is accepted only during verification and must affect
+  exactly one row. Imports and reviewed PostgreSQL role or grant batches run
+  on dedicated connections. A confirmed commit or rollback returns
+  `transaction_ended`. If restoring the session fails afterwards, the host
+  retires it and preserves the confirmed outcome. Losing the commit reply
+  itself requires fresh review.
+  Ordinary SQL, including a user's own transaction control, is sent as typed.
+  Both verified and legacy grid writes are refused while the
   statements sent on the session have left a transaction open
   (`Host::in_transaction`, read off each statement as `sql::leaves` reads it,
-  checked in `Connection::write`, which every grid write reaches): the driver's
+  checked before starting a driver transaction): the driver's
   commit would commit the user's changes, and its rollback lose them. Opening
   is marked once the statement is sent, as is anything that may open one
   where `sql::leaves` cannot say (`sql::transaction_uncertain`: an opening it
@@ -82,15 +84,18 @@ plugin that ships. Where the code is:
   and a plugin answers one cancelled before it ran without running it. Any
   other answer leaves it marked, and the user's own `COMMIT` or `ROLLBACK`
   clears it.
-- **What v1 leaves out:** `routines`, `sizes` and `databases` answer empty,
-  Copy DDL is off, and only a statement's first result set crosses (the rest
-  are counted, and the result says how many were not shown).
+- **Multiple grids** use `query_sets` when both peers support `result_sets`.
+  Each set has its own limit. A 12-byte data frame (`SET`, a zero byte and a
+  little-endian u64 count of the previous set) separates two Arrow streams.
+  It consumes credit like any batch. The terminal frame counts the final set.
+  Only the first set uses the live feed. The others populate `QueryResult::rest`.
+  The legacy query and sets beyond `MAX_RESULT_SETS` report omitted sets.
 
 ## The protocol
 
 **Frames,** both directions: `u32 LE len` (bytes after the length field), `u8
-kind` (0 control: one UTF-8 JSON object; 1 data: one Arrow IPC encapsulated
-message), `u64 LE request`, then `len - 9` bytes of payload. The request id is
+kind` (0 control: one UTF-8 JSON object, 1 data: an Arrow IPC encapsulated
+message or negotiated set boundary), `u64 LE request`, then `len - 9` bytes of payload. The request id is
 in the header only, never in the JSON, so the host's reader routes a frame
 without parsing it. A length over `MAX_FRAME` is refused before anything is
 allocated for it.
@@ -98,8 +103,10 @@ allocated for it.
 **Messages** (`plugins/protocol/src/message.rs`, `tag = "type"`). Host to
 plugin: `hello`, `prepare`, `open`, `query { sql, eligible }`, `credit`,
 `stop`, `cancel`, `catalog`, `structure`, `references`, `write { statements }`,
+`query_sets { sql, limit }`, `transaction { action }`, `change { sql }`,
 `graph { schema }`, `close`. Plugin to host:
-`hello`, `prepared`, `opened`, `end`, `error { kind, message, sqlstate,
+`hello`, `prepared`, `opened`, `end`, `transaction_ended { committed, lost }`,
+`error { kind, message, sqlstate,
 position, lost }`, `catalog`, `structure`, `references`, `graph`, `closed`. `credit`,
 `stop` and `cancel` carry the id of the query they target and get no answer of
 their own: that query's terminal frame is the answer. Unknown fields are
@@ -107,11 +114,12 @@ ignored; an unknown `type` is a violation on the host and `error { kind:
 unsupported }` from a plugin.
 
 - **Optional messages exist only once something sends them.** v1 defines
-  three, `references`, `write` and `graph`, each sent only when both the
+  `references`, `write`, `graph`, `transactions` and `result_sets`, used only when both the
   plugin's `hello` and its `opened` list it. A later one is added beside them
   with no protocol bump, because a host never sends what a plugin did not
-  list, and a plugin from before one keeps working as it did.
-- **`write` is the grid's edits, one transaction.** Statements DBDelve wrote,
+  list. An older ODBC bridge can still run queries. It needs an update
+  for verified editing if it lacks `transactions`.
+- **Legacy `write` requests run in one transaction.** Statements DBDelve wrote,
   each meant to change exactly one row, run through the driver's own
   transaction control, never as `BEGIN` text, which a driver that commits each
   statement itself would run as a no-op. Committed only if every statement
@@ -205,8 +213,9 @@ answers to refuse; see `ssh-tunnels.md` for what that means through a tunnel.
 
 ## The row limit: stop or drain
 
-The host sends `stop` once it has kept the limit's rows, for every capped
-query. The plugin stops sending rows at once and then either ends the statement
+With `query_sets` the bridge enforces the requested row limit on each set
+and drains excess rows before moving to the next. For a capped `query`
+the host sends `stop` once it has kept the requested rows. The plugin stops sending rows at once and then either ends the statement
 early, only when the query was `eligible` (a lone `sql::stoppable` read under
 a limit, on a connection whose `opened.stops_early` is true) and it establishes
 then that ending it keeps the session and any open transaction, answering
@@ -327,6 +336,10 @@ driver printing to stdout would corrupt them (`ponytail:` not on Windows).
 
 - **ODBC 3.0, not 3.80.** IBM's Db2 driver, told 3.80, answers every static
   `SQLGetInfo` string with `03.80`, and nothing here needs 3.80.
+- **Metadata calls** such as SQLTables and SQLColumns pass identifiers to
+  the catalog API. They can use a statement handle without configuring SQL
+  escape scanning because they never execute SQL text. Column comments use
+  SQLColumns REMARKS where provided.
 - **Escape scanning off** (`SQL_ATTR_NOSCAN`, read back, and the statement
   refused when the driver keeps its own value): a driver otherwise rewrites
   `{fn …}`, `{d '…'}` and `{call …}`, which is a rewrite of the user's statement

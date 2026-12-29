@@ -1155,7 +1155,7 @@ impl Profile {
         // path, rather than either writing a blank the loader would have to
         // decide the meaning of.
         let server = self.config.server();
-        let password_command = server.and_then(|server| server.password_command.as_ref());
+        let password_command = self.config.password_command();
         let warehouse = match &self.config {
             ConnectionConfig::Databricks(config) => Some(config),
             _ => None,
@@ -1260,7 +1260,9 @@ impl Profile {
                 .filter(|script| !script.trim().is_empty()),
             keep_alive_seconds: self.behaviour.keep_alive,
             idle_timeout_minutes: self.behaviour.idle_timeout,
-            time_zone: server.and_then(|server| server.time_zone.clone()),
+            time_zone: server
+                .and_then(|server| server.time_zone.clone())
+                .or_else(|| external.and_then(|c| c.options.time_zone.clone())),
             driver_properties: server
                 .map(|server| server.properties.stored())
                 .unwrap_or_default(),
@@ -6851,7 +6853,7 @@ mod tests {
             engine: Engine::Postgres,
             driver: crate::db::Driver::Plugin(odbc),
         };
-        assert_eq!(EditMode::Row.on(plugin), EditMode::Draft);
+        assert_eq!(EditMode::Row.on(plugin), EditMode::Row);
         for engine in Engine::ALL
             .into_iter()
             .filter(|engine| Target::built_in(*engine).row_edits())

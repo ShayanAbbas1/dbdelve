@@ -223,6 +223,7 @@ fn graph_from(
     for row in columns {
         if let Some(table) = mine(row, 0) {
             drawn[table].columns.push(Column {
+                comment: None,
                 name: name(row, 3),
                 data_type: data_type(
                     cell(row, 5).unwrap_or_default(),
@@ -445,7 +446,7 @@ fn read(
     last: u16,
     call: impl FnOnce(&StatementImpl) -> SqlReturn,
 ) -> Result<Vec<Row>, Response> {
-    let statement = session.statement()?;
+    let statement = session.catalog_statement()?;
     let rows = rows(&statement, control, function, last, call);
     control.settle(&statement);
     rows
@@ -553,6 +554,10 @@ fn data_type(
     digits: Option<&str>,
 ) -> String {
     let name = trim_name(type_name);
+    // SQLite ODBC and some vendor drivers include the arguments in TYPE_NAME.
+    if name.contains('(') {
+        return name.to_string();
+    }
     let number = |value: Option<&str>| value.and_then(|value| value.trim().parse::<u64>().ok());
     let sql_type = sql_type.and_then(|value| value.trim().parse::<i16>().ok());
     let arguments = match (sql_type, number(size), number(digits)) {
@@ -637,6 +642,9 @@ fn columns_from(rows: &[Row], schema: &str, relation: &str) -> Vec<Column> {
             ),
             nullable: cell(row, 10).map(str::trim) != Some(SQL_NO_NULLS),
             default: cell(row, 12).map(str::to_string),
+            comment: cell(row, 11)
+                .filter(|text| !text.trim().is_empty())
+                .map(str::to_owned),
         })
         .collect()
 }
@@ -829,6 +837,10 @@ mod tests {
     #[test]
     fn character_and_decimal_types_carry_their_size() {
         assert_eq!(
+            data_type("VARCHAR(32)", Some("12"), Some("32"), None),
+            "VARCHAR(32)"
+        );
+        assert_eq!(
             data_type("VARCHAR", Some("12"), Some("20"), None),
             "VARCHAR(20)"
         );
@@ -957,6 +969,18 @@ mod tests {
             None,
             None,
         ])
+    }
+
+    #[test]
+    fn column_remarks_are_distinct_from_defaults() {
+        let mut a = column("ORDERS", "QTY", "INTEGER", "0");
+        a[11] = Some("Items per box".into());
+        a[12] = Some("1".into());
+        let b = column("ORDERS", "ID", "INTEGER", "0");
+        let columns = columns_from(&[a, b], "S", "ORDERS");
+        assert_eq!(columns[0].comment.as_deref(), Some("Items per box"));
+        assert_eq!(columns[0].default.as_deref(), Some("1"));
+        assert_eq!(columns[1].comment, None);
     }
 
     fn primary(table: &str, column: &str, sequence: &str, name: &str) -> Row {

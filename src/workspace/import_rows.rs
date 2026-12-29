@@ -898,6 +898,7 @@ impl Workspace {
             Outcome::Cancelled { committed } => {
                 tracing::info!(?format, committed, "import cancelled")
             }
+            Outcome::CommitUnconfirmed(_) => tracing::warn!(?format, "import commit unconfirmed"),
             // Its message can quote the cell values of the row that failed.
             Outcome::Failed { committed, .. } | Outcome::Unconfirmed { committed, .. } => {
                 tracing::warn!(?format, committed, "import failed");
@@ -912,7 +913,7 @@ impl Workspace {
             Outcome::Cancelled { committed } => (committed > 0, true),
             // A lost acknowledgement may hide a committed chunk. Refresh
             // and require a fresh review before the file can be sent again.
-            Outcome::Unconfirmed { .. } => (true, true),
+            Outcome::Unconfirmed { .. } | Outcome::CommitUnconfirmed(_) => (true, true),
             Outcome::Failed { committed, .. } => {
                 dialog.committed = committed;
                 (committed > 0, false)

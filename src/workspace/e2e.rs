@@ -16120,8 +16120,16 @@ fn an_odbc_profile_saves_and_restores_as_it_was(cx: &mut TestAppContext) {
                 .collect::<Vec<_>>()
         };
         let restored = cx.update(|_, cx| external(workspace.read(cx)));
+        let mut unpicked = restored[2].clone();
+        assert_eq!(unpicked.database(), Some(""));
+        unpicked.set_database("other".into());
+        assert_eq!(unpicked.database(), Some("other"));
+        let pg = restored[2].target();
+        assert!(pg.picks_schema() && pg.switches_database() && pg.copies_ddl());
+        assert!(pg.takes_startup_script() && pg.keeps_alive() && pg.takes_password_command());
         let expected = |connection: &str, speaks, user: &str, timeout, ssh| {
             ConnectionConfig::External(ExternalConfig {
+                options: Default::default(),
                 plugin: odbc,
                 speaks,
                 connection: connection.into(),
@@ -16157,10 +16165,28 @@ fn an_odbc_profile_saves_and_restores_as_it_was(cx: &mut TestAppContext) {
             ]
         );
 
+        let options = crate::db::OdbcOptions {
+            database: Some("warehouse".into()),
+            schema: Some("reporting".into()),
+            time_zone: Some("Europe/Paris".into()),
+            password_command: Some(crate::db::PasswordCommand {
+                command: "printf token".into(),
+                expires: 30,
+            }),
+        };
+        let mut restored = restored;
+        let ConnectionConfig::External(pg) = &mut restored[2] else {
+            unreachable!()
+        };
+        pg.options = options.clone();
         workspace.update(cx, |workspace, cx| {
             for profile in &mut workspace.profiles {
                 if let ConnectionConfig::External(config) = &mut profile.config {
-                    config.password = "hunter2".into();
+                    if config.speaks == Engine::Postgres {
+                        config.options = options.clone();
+                    } else {
+                        config.password = "hunter2".into();
+                    }
                 }
             }
             workspace.remember_profiles(cx);

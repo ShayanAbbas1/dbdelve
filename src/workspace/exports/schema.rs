@@ -143,8 +143,13 @@ pub(super) fn export_schema(
             .iter()
             .find(|table| &table.name == name)
             .expect("ordered from what was read");
-        let refetch = relation_refetch(engine, schema, name, "", &[], &[])
+        let mut refetch = relation_refetch(engine, schema, name, "", &[], &[])
             .map_err(|reason| refused(reason.into()))?;
+        if request.rows {
+            refetch.sql = connection
+                .schema_export_read(schema, name, &table.structure, refetch.sql)
+                .map_err(|reason| refused(reason.into()))?;
+        }
         let target = InsertTarget {
             relation: Some((schema.to_string(), name.clone())),
             unqualified: !export.names.qualifies(schema),
