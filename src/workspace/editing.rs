@@ -594,7 +594,7 @@ impl Workspace {
                 choices.close(text.clone());
             }
             if let Some(card) = &field.date_card {
-                card.update(cx, |card, _| card.forget_time());
+                card.update(cx, |card, cx| card.forget_time(window, cx));
             }
             field
                 .input
@@ -1769,7 +1769,7 @@ impl Workspace {
                 choices.close(seed.clone());
             }
             if let Some(card) = &field.date_card {
-                card.update(cx, |card, _| card.forget_time());
+                card.update(cx, |card, cx| card.forget_time(window, cx));
             }
             field.seed = seed;
         }

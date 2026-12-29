@@ -828,6 +828,22 @@ fn a_waiting_time_given_up_does_not_come_back(cx: &mut TestAppContext) {
         settle(cx);
         press(cx, "enter");
         assert_eq!(input.read_with(cx, |input, _| input.value()), "2024-02-03");
+
+        // Nor to a day picked with the keyboard never having left the field.
+        press(cx, "secondary-a");
+        press(cx, "backspace");
+        click_hours(cx);
+        cx.simulate_keystrokes("0 8");
+        settle(cx);
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.toggle_insert_null(1, window, cx)
+        });
+        settle(cx);
+        let calendar = cx.debug_bounds("date-card-calendar").unwrap();
+        cx.simulate_click(calendar.center(), Modifiers::default());
+        settle(cx);
+        let text = input.read_with(cx, |input, _| input.value());
+        assert!(text.ends_with(" 00:00:00"), "{text}");
         quit(workspace, cx);
     });
 }

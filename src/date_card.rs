@@ -148,8 +148,11 @@ impl DateCard {
     }
 
     /// The value was replaced: a time that waited was not for that one.
-    pub fn forget_time(&mut self) {
-        self.waiting = false;
+    /// Nor is it left in the time field, where a day picked next would take it.
+    pub fn forget_time(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.waiting) {
+            self.show_text(window, cx);
+        }
     }
 
     /// Put what `text` is taken as in the input, where that is not `text`.
