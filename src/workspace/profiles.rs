@@ -3278,24 +3278,24 @@ impl Workspace {
                     let Some(profile) = workspace.issued_to(&id, generation) else {
                         return;
                     };
+                    let failed = result.is_err();
                     profile.catalog = match result {
                         Ok(catalog) => {
                             profile.catalog_include = include;
                             CatalogState::Loaded(catalog, Routines::Loading)
                         }
-                        Err(error) => {
-                            // A failed read stored nothing drawn with the old filter, and every
-                            // read takes `shown()` and the depth as it starts, so the next one
-                            // applies what was saved; reading again here would be a retry nobody
-                            // asked for.
-                            profile.reread_after_load = false;
-                            CatalogState::Failed(error.message)
-                        }
+                        Err(error) => CatalogState::Failed(error.message),
                     };
                     workspace.catalog_replaced(&id, generation, false, cx);
                     cx.notify();
-                    workspace.load_routines(&id, generation, cx);
-                    workspace.load_sizes(&id, generation, cx);
+                    if failed {
+                        // No routines will land to consume a queued refresh. Take
+                        // it once here, even if the next read also fails.
+                        workspace.reread_if_saved(&id, cx);
+                    } else {
+                        workspace.load_routines(&id, generation, cx);
+                        workspace.load_sizes(&id, generation, cx);
+                    }
                     workspace.list_databases(&id, generation, cx);
                 })
                 .ok();
