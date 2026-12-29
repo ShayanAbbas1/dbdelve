@@ -79,7 +79,8 @@ table definitions with backslash escapes that could change under a different SQL
 | PostgreSQL | LIKE includes defaults and indexes. Check identity counters and shared serial sequences. Foreign keys are omitted. |
 | MySQL and MariaDB | LIKE on local storage omits foreign keys and triggers. A zero AUTO_INCREMENT key requires NO_AUTO_VALUE_ON_ZERO in the session. Otherwise the insert stops with error 1242 to prevent renumbering. |
 | SQLite | Copies the ordinary table definition in main. Separate indexes and triggers are omitted. Foreign keys still reference the original targets. |
-| DuckDB and SQL Server | Copies columns and types. Keys, defaults and indexes are omitted. |
+| SQL Server | SELECT INTO retains types, nullability and directly selected identity columns. Indexes, defaults, keys and other constraints are omitted. |
+| DuckDB | Copies columns and types. Keys, defaults and indexes are omitted. |
 
 ## Duplicate a database
 
@@ -91,6 +92,7 @@ destination and run the whole script when ready.
 - Snowflake uses a database clone.
 - SQLite asks for a new file and prepares a VACUUM INTO statement.
 - MySQL and MariaDB copy visible base tables and columns on the server.
+  DBDelve refuses databases containing system-versioned tables to avoid dropping history.
   Metadata scripts over 2 MiB are refused. Each table is copied separately. Foreign keys, views, routines, triggers
   and grants are excluded. An error can leave a partial database.
   If a row has a zero in an AUTO_INCREMENT column, enable

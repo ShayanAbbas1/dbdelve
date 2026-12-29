@@ -111,11 +111,11 @@ fn server_copy(engine: Engine, source: &str) -> Result<String, String> {
 fn columns_sql(engine: Engine, source: &str) -> String {
     let database = engine.quote_literal(source);
     format!(
-        "SELECT t.TABLE_SCHEMA, t.TABLE_NAME, t.ENGINE, c.COLUMN_NAME, c.EXTRA
+        "SELECT t.TABLE_SCHEMA, t.TABLE_NAME, t.ENGINE, c.COLUMN_NAME, c.EXTRA, t.TABLE_TYPE
          FROM information_schema.TABLES AS t
          LEFT JOIN information_schema.COLUMNS AS c
            ON c.TABLE_SCHEMA = t.TABLE_SCHEMA AND c.TABLE_NAME = t.TABLE_NAME
-         WHERE t.TABLE_SCHEMA = {database} AND t.TABLE_TYPE = 'BASE TABLE'
+         WHERE t.TABLE_SCHEMA = {database} AND t.TABLE_TYPE IN ('BASE TABLE', 'SYSTEM VERSIONED')
          ORDER BY BINARY t.TABLE_NAME, c.ORDINAL_POSITION"
     )
 }
@@ -142,13 +142,18 @@ fn mysql_copy(engine: Engine, source: &str, rows: &[Row]) -> Result<String, Stri
         "-- Select all and run together. Each table is copied separately, without a shared snapshot.\n\
          -- Copies only visible base tables and columns. Excludes foreign keys, views, routines, triggers and grants.\n\
          -- A zero AUTO_INCREMENT value requires NO_AUTO_VALUE_ON_ZERO. Otherwise error 1242 stops that insert.\n\
-         -- DDL commits immediately. Stop on any error to avoid writing into existing tables.\n\
+         -- DDL commits immediately. If a statement fails, do not choose Continue. Later statements can write into an existing database of this name.\n\
          CREATE DATABASE {destination};\n"
     );
     // Bound the scratch buffer before it reaches the editor and syntax tree.
     const REVIEW_LIMIT: usize = 2 * 1024 * 1024;
     for table in rows.chunk_by(|left, right| left.get(1) == right.get(1)) {
         let name = table[0].get(1).ok_or("Missing table name.")?;
+        if table[0].get(5) == Some("SYSTEM VERSIONED") {
+            return Err(format!(
+                "Cannot duplicate system-versioned table {name} and its history. Use a native backup instead."
+            ));
+        }
         // A FEDERATED table could write straight back to its source.
         if !local_storage(table[0].get(2)) {
             return Err(format!(
@@ -242,6 +247,24 @@ mod tests {
     fn a_copy_line_must_be_exactly_one_statement() {
         assert!(review(Engine::MySql, "SELECT 1; SELECT 2;".into()).is_err());
         assert!(review(Engine::MySql, "SELECT 'a;b';".into()).is_ok());
+    }
+
+    #[test]
+    fn mariadb_refuses_to_silently_omit_versioned_tables() {
+        assert!(columns_sql(Engine::MariaDb, "sales").contains("'SYSTEM VERSIONED'"));
+        let rows = ["BASE TABLE", "SYSTEM VERSIONED"].map(|kind| {
+            let table = if kind == "BASE TABLE" {
+                "items"
+            } else {
+                "payments"
+            };
+            Row::new(["sales", table, "InnoDB", "id", "", kind].map(Some)).unwrap()
+        });
+        let problem = mysql_copy(Engine::MariaDb, "sales", &rows).unwrap_err();
+        assert!(
+            problem.contains("system-versioned table payments"),
+            "{problem}"
+        );
     }
 
     #[test]

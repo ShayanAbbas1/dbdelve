@@ -273,6 +273,9 @@ impl Target {
             Engine::Sqlite => {
                 "Copies the table definition without triggers or separate indexes. Foreign keys keep their original targets."
             }
+            Engine::SqlServer => {
+                "SELECT INTO retains column types, nullability and directly selected identity columns. It omits indexes, defaults, keys and other constraints."
+            }
             _ => {
                 "Only columns and their types are copied. Indexes, defaults, keys and constraints are omitted."
             }

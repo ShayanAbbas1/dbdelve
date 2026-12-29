@@ -22261,6 +22261,56 @@ fn save_the_filter_during_the_first_read(
 
 #[cfg(feature = "native-clickhouse")]
 #[gpui::test]
+fn a_depth_saved_during_a_failed_initial_catalog_read_is_applied_once(cx: &mut TestAppContext) {
+    use crate::db::clickhouse_mock::Response;
+    use crate::session::{Behaviour, Depth, Routines};
+
+    store::tests::with_home(|| {
+        let (mock, workspace, cx) = launch_beside_a_clickhouse_mock(cx);
+        cx.executor().allow_parking();
+        connect_clicks(&workspace, cx);
+        mock.on_statement(
+            "relation_kind",
+            [
+                Response::error(500, 241, "MEMORY_LIMIT_EXCEEDED", "Memory limit exceeded"),
+                Response::rows(
+                    &RELATION_COLUMNS,
+                    &[&["dbdelve_dev", "orders", "table", "\\N", "\\N"]],
+                ),
+            ],
+        );
+        let before = mock.hits("relation_kind");
+        workspace.update(cx, |workspace, cx| {
+            let profile = workspace.profile_mut().unwrap();
+            profile.catalog = CatalogState::Loading;
+            let generation = profile.generation;
+            workspace.load_catalog("clicks", generation, cx);
+            workspace.set_behaviour(
+                "clicks",
+                Behaviour {
+                    depth: Depth::Relations,
+                    ..Behaviour::default()
+                },
+                cx,
+            );
+            assert!(workspace.profile().unwrap().reread_after_load);
+        });
+        settle(cx);
+        workspace.read_with(cx, |workspace, _| {
+            let profile = workspace.profile().unwrap();
+            assert!(matches!(
+                profile.catalog,
+                CatalogState::Loaded(_, Routines::Skipped)
+            ));
+            assert!(!profile.reread_after_load);
+        });
+        assert_eq!(mock.hits("relation_kind"), before + 2);
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(feature = "native-clickhouse")]
+#[gpui::test]
 fn a_filter_saved_while_the_first_catalog_read_runs_is_not_left_waiting_when_that_read_fails(
     cx: &mut TestAppContext,
 ) {
@@ -22272,19 +22322,22 @@ fn a_filter_saved_while_the_first_catalog_read_runs_is_not_left_waiting_when_tha
             "relation_kind",
             [
                 Response::error(500, 241, "MEMORY_LIMIT_EXCEEDED", "Memory limit exceeded"),
+                Response::error(500, 241, "MEMORY_LIMIT_EXCEEDED", "Still over the limit"),
                 Response::rows(
                     &RELATION_COLUMNS,
                     &[&["dbdelve_dev", "orders", "table", "\\N", "\\N"]],
                 ),
             ],
         );
+        let before = mock.hits("relation_kind");
         save_the_filter_during_the_first_read(&workspace, cx, |_, _, _| {});
         settle(cx);
+        assert_eq!(mock.hits("relation_kind"), before + 2, "one queued refresh");
         workspace.read_with(cx, |workspace, _| {
             let profile = workspace.profile().expect("clicks is in front");
             assert!(
                 matches!(profile.catalog, CatalogState::Failed(_)),
-                "the first read failed"
+                "the initial read and the queued refresh both failed"
             );
             assert!(
                 !profile.reread_after_load,
@@ -56240,6 +56293,52 @@ fn duplicate_database_stages_a_copy_without_overwriting_the_editor(cx: &mut Test
 }
 
 #[gpui::test]
+fn duplicate_table_stays_bound_after_switching_databases(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = two_databases_each_holding_t(cx);
+        workspace.update_in(cx, |workspace, window, cx| {
+            let node = crate::sidebar::SelectedNode {
+                profile: front_id(workspace),
+                database: Some("e2e".into()),
+                kind: crate::sidebar::NodeKind::Relation(crate::db::RelationKind::Table),
+                name: "t".into(),
+                schema: Some("main".into()),
+                arguments: None,
+                leaf: None,
+            };
+            workspace.run_node_action(
+                &node,
+                crate::sidebar::NodeAction::DuplicateTable,
+                window,
+                cx,
+            );
+        });
+        settle(cx);
+        click_selector(cx, "review-table-0");
+        for _ in 0..500 {
+            if front_dialog(&workspace, cx).is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            settle(cx);
+        }
+        assert_eq!(front_binding(&workspace, cx).unwrap().database, "e2e");
+        let own = workspace.read_with(cx, |workspace, _| {
+            workspace.profile().unwrap().connection().unwrap()
+        });
+        own.query("USE other", &CancelToken::default(), Fetch::default())
+            .unwrap();
+        assert_eq!(own_database(&workspace, cx), "other");
+        cx.dispatch_action(crate::actions::RunQuery);
+        settle(cx);
+        run_in_front(&workspace, cx, "SELECT name FROM main.t_copy");
+        assert_eq!(answer(&workspace, cx).as_deref(), Some("own"));
+        assert_eq!(own_database(&workspace, cx), "other");
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn duplicate_table_cancel_returns_focus_and_review_opens_only_a_draft(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
@@ -56473,6 +56572,52 @@ fn native_restore_rereads_the_front_bound_preview(cx: &mut TestAppContext) {
             front_object_database_and_cell(&workspace, cx),
             Some((Some("other".into()), Some("restored".into())))
         );
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.open_relation_view(
+                Some("other".into()),
+                "main".into(),
+                "t".into(),
+                RelationKind::Table,
+                true,
+                window,
+                cx,
+            );
+        });
+        settle(cx);
+        workspace.update(cx, |workspace, cx| {
+            let index = workspace.active.unwrap();
+            let connection = workspace.profile().unwrap().connection().unwrap();
+            connection
+                .query(
+                    "ALTER TABLE other.main.t ADD COLUMN restored_id INTEGER",
+                    &CancelToken::default(),
+                    Fetch::default(),
+                )
+                .unwrap();
+            workspace.refresh_restored_database(index, "other".into(), cx);
+        });
+        settle(cx);
+        workspace.read_with(cx, |workspace, _| {
+            let tab = workspace
+                .profile()
+                .unwrap()
+                .session
+                .active_object()
+                .unwrap();
+            let ObjectBody::Structure {
+                structure: crate::StructureState::Loaded(structure),
+                ..
+            } = &tab.body
+            else {
+                panic!("the bound table's structure should have loaded");
+            };
+            assert!(
+                structure
+                    .columns
+                    .iter()
+                    .any(|column| column.name == "restored_id")
+            );
+        });
         quit(workspace, cx);
     });
 }
@@ -56488,8 +56633,10 @@ fn native_job_holds_profile_removal_and_quit_confirmation(cx: &mut TestAppContex
                 cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
             });
             workspace.quit_prompt = true;
+            workspace.leaving = super::Leaving::Restart(None);
             workspace.confirm_quit(cx);
             assert!(workspace.quit_prompt);
+            assert!(matches!(workspace.leaving, super::Leaving::Restart(None)));
             workspace.remove_profile(index, window, cx);
             assert!(
                 workspace
