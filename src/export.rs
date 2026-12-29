@@ -106,6 +106,7 @@ struct Inserts {
     engine: Engine,
     opening: String,
     batch: bool,
+    auto_increment: Option<usize>,
     /// The result columns that are written, by position.
     written: Vec<(usize, Column)>,
     /// The statements a file holds before its first row and after its last.
@@ -177,6 +178,14 @@ impl Inserts {
         Self {
             engine,
             batch: target.batch,
+            auto_increment: if target.batch && numbered && engine.renumbers_zero() {
+                written
+                    .iter()
+                    .find(|(_, name, _)| target.numbered.iter().any(|n| n == name))
+                    .map(|(index, _, _)| *index)
+            } else {
+                None
+            },
             opening: format!("INSERT INTO {into} ({names}){overriding} VALUES ("),
             written: written
                 .into_iter()
@@ -187,6 +196,11 @@ impl Inserts {
     }
 
     fn values(&self, row: &Row) -> io::Result<String> {
+        if self.auto_increment.and_then(|index| row.get(index)) == Some("0") {
+            return Err(io::Error::other(
+                "The destination could renumber a zero AUTO_INCREMENT key. Copy just the structure instead.",
+            ));
+        }
         for (index, column) in &self.written {
             if let (Some(value), Some(ty)) = (row.get(*index), column.data_type.as_deref()) {
                 self.engine
@@ -1619,6 +1633,23 @@ mod tests {
         let mut writer = writer(Format::Inserts, Engine::Postgres, target, &result.columns);
         writer.rows(&result.rows, &[]).unwrap();
         String::from_utf8(writer.finish().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn review_refuses_zero_auto_increment_keys() {
+        let target = InsertTarget {
+            numbered: vec!["id".into()],
+            batch: true,
+            ..InsertTarget::default()
+        };
+        for engine in [Engine::MySql, Engine::MariaDb] {
+            let mut writer = writer(Format::Inserts, engine, &target, &[column("id")]);
+            assert!(
+                writer
+                    .rows(&rows(vec![vec![Some("0".into())]]), &[])
+                    .is_err()
+            );
+        }
     }
 
     #[test]

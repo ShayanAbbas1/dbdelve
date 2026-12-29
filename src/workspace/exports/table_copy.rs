@@ -14,6 +14,14 @@ pub(super) struct TableCopy {
     problem: Option<String>,
 }
 
+impl SchemaExportDialog {
+    pub(crate) fn preparing_copy(&self) -> bool {
+        self.copy
+            .as_ref()
+            .is_some_and(|copy| copy.reading.is_some())
+    }
+}
+
 impl Drop for TableCopy {
     fn drop(&mut self) {
         if let Some(progress) = &self.reading {
@@ -411,6 +419,7 @@ impl Workspace {
                 return;
             }
         };
+        self.mark_activity(&source, cx);
         self.dialog_focus.focus(window, cx);
         let progress = Arc::new(ExportProgress::default());
         self.edit_schema_export(
@@ -571,6 +580,20 @@ mod tests {
         run(&source, "INSERT INTO notes(id, body) VALUES (3, X'01')");
         assert!(
             matches!(request(None, true).prepare(source.clone(), &ExportProgress::default()), Err(Ended::Failed(problem)) if problem.contains("storage class"))
+        );
+        run(&source, "CREATE TABLE dynamic_values(v)");
+        run(&source, "INSERT INTO dynamic_values VALUES (42), (1.25)");
+        let dynamic = |rows| CopyRequest {
+            table: "dynamic_values".into(),
+            ..request(None, rows)
+        };
+        assert!(
+            dynamic(false)
+                .prepare(source.clone(), &ExportProgress::default())
+                .is_ok()
+        );
+        assert!(
+            matches!(dynamic(true).prepare(source.clone(), &ExportProgress::default()), Err(Ended::Failed(problem)) if problem.contains("storage class"))
         );
         let cancelled = ExportProgress::default();
         cancelled.cancelled.store(true, Ordering::Relaxed);

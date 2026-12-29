@@ -7,6 +7,12 @@ use crate::db::{
     SchemaExport, Target, plain_error,
 };
 
+impl Engine {
+    pub(crate) fn renumbers_zero(self) -> bool {
+        matches!(self, Engine::MySql | Engine::MariaDb)
+    }
+}
+
 impl Target {
     pub(crate) fn copies_table(self) -> bool {
         self.table_export().is_some()
@@ -21,7 +27,14 @@ impl Target {
             // AS and SHOW CREATE can both duplicate remote storage or
             // replication paths. A copy must never write through to its source.
             Engine::ClickHouse => None,
-            _ => self.exports_schema(),
+            // Unlike a file export, a review tab never turns off session
+            // checks. Its INSERTs must already satisfy inline foreign keys.
+            _ => self.exports_schema().map(|mut export| {
+                if export.foreign_keys == ForeignKeyReplay::ChecksOff {
+                    export.foreign_keys = ForeignKeyReplay::RefusesCycles;
+                }
+                export
+            }),
         }
     }
 
@@ -274,6 +287,14 @@ mod tests {
         );
         for engine in [Engine::MySql, Engine::MariaDb] {
             let target = Target::built_in(engine);
+            assert_eq!(
+                target.table_export().unwrap().foreign_keys,
+                ForeignKeyReplay::RefusesCycles
+            );
+            assert_eq!(
+                target.exports_schema().unwrap().foreign_keys,
+                ForeignKeyReplay::ChecksOff
+            );
             let ddl = "CREATE TABLE `t` (
   `id` int NOT NULL,
   PRIMARY KEY (`id`)
