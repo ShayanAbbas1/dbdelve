@@ -266,9 +266,9 @@ impl Workspace {
                 &mut tab.body
             {
                 *stale = true;
-                if self.active == Some(index) && profile.session.active == Tab::Object(tab.id) {
-                    front = Some(tab.id);
-                }
+            }
+            if self.active == Some(index) && profile.session.active == Tab::Object(tab.id) {
+                front = Some(tab.id);
             }
         }
         self.reload_database(&id, database, cx);
