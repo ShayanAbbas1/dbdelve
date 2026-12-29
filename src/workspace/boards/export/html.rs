@@ -84,6 +84,9 @@ impl Report {
             if let Some(warning) = &self.warnings[i] {
                 write!(out, "<p class='warning'>{}</p>", escape(warning)).unwrap();
             }
+            if let Some(label) = &self.labels[i] {
+                write!(out, "<p class='caption'>{}</p>", escape(label)).unwrap();
+            }
             if !view.caption.is_empty() {
                 write!(out, "<p class='caption'>{}</p>", escape(&view.caption)).unwrap();
             }

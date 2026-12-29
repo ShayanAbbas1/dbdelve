@@ -58341,7 +58341,14 @@ fn dashboard_warns_on_each_partial_card(cx: &mut TestAppContext) {
             w.board_refreshed(42, Ok(vec![std::sync::Arc::new(data)]), cx);
         });
         settle(cx);
-        for id in ["board-warning-0", "board-warning-1", "board-warning-2"] {
+        for id in [
+            "board-warning-0",
+            "board-warning-1",
+            "board-warning-2",
+            "board-coverage-0",
+            "board-coverage-1",
+            "board-coverage-2",
+        ] {
             assert!(cx.debug_bounds(id).is_some(), "{id}");
         }
         quit(workspace, cx);
@@ -60115,10 +60122,13 @@ fn dashboard_preview_expansion_requires_a_fresh_choice_and_never_sends_extra_row
         run_command(&workspace, cx, Command::TurnOnAgentAccess);
         let call = standalone_session(crate::agent::socket_path().unwrap());
         let sql = "WITH RECURSIVE s(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM s WHERE i < 100001) SELECT i, CASE WHEN i > 5 THEN 'private-value' ELSE 'public-value' END AS label FROM s";
+        cx.simulate_resize(gpui::size(gpui::px(560.), gpui::px(600.)));
+        settle(cx);
         let request = |rows: usize| {
             call(
                 "execute_sql",
-                json!({"connection":"Birds","sql":sql,"preview":true,"preview_rows":rows}),
+                json!({"connection":"Birds","sql":sql,"preview":true,"preview_rows":rows,
+                    "reason":"Check the detailed distribution.\n".repeat(8)}),
             )
         };
         for (button, rows) in [
@@ -60134,6 +60144,9 @@ fn dashboard_preview_expansion_requires_a_fresh_choice_and_never_sends_extra_row
             settle(cx);
             assert!(!task.is_finished(), "an extended read ran without review");
             assert!(cx.debug_bounds("preview-cost").is_some());
+            assert!(cx.debug_bounds("agent-approval-reason").is_some());
+            let block = cx.debug_bounds("agent-approval-sql").unwrap();
+            assert!(block.size.height >= gpui::px(30.), "{block:?}");
             for id in [
                 "preview-aggregate",
                 "preview-default",
@@ -60144,7 +60157,7 @@ fn dashboard_preview_expansion_requires_a_fresh_choice_and_never_sends_extra_row
                 assert!(
                     bounds.left() >= gpui::px(0.)
                         && bounds.right() <= gpui::px(560.)
-                        && bounds.bottom() <= gpui::px(900.),
+                        && bounds.bottom() <= gpui::px(600.),
                     "{id} {bounds:?}"
                 );
             }
@@ -60170,6 +60183,11 @@ fn dashboard_preview_expansion_requires_a_fresh_choice_and_never_sends_extra_row
                 continue;
             }
             assert_eq!(reply.matches("public-value").count(), 5, "{reply}");
+            assert_eq!(
+                reply.contains("user chose the 2,000-row limit"),
+                button == "preview-default",
+                "{reply}"
+            );
             let expected = if button == "preview-default" || reply.contains("memory headroom") {
                 2000
             } else {
@@ -60201,7 +60219,49 @@ fn dashboard_preview_expansion_requires_a_fresh_choice_and_never_sends_extra_row
                 assert_eq!(read.sql, sql);
                 assert_eq!(read.sample_input().data.rows.len(), 5);
             });
+            if button == "agent-approval-approve" {
+                workspace.update(cx, |w, cx| {
+                    w.set_agent_policy(PolicyRow::OpenTabs, PolicyLevel::Auto, cx)
+                });
+                settle(cx);
+                let reply = dashboard_mcp_reply(
+                    &workspace,
+                    cx,
+                    call(
+                        "render_dashboard",
+                        json!({
+                            "connection":"Birds", "result_ids":[id],
+                            "layout":r#"{"title":"Detail","cards":[{"kind":"bar","title":"Rows by label","x":"label","aggregate":"count"}]}"#
+                        }),
+                    ),
+                );
+                assert!(reply.starts_with("status: executed"), "{reply}");
+                assert_eq!(
+                    workspace.read_with(cx, |w, _| w.board().unwrap().row_count()),
+                    expected
+                );
+                assert!(cx.debug_bounds("board-coverage-0").is_some());
+                if expected > 2000 {
+                    assert!(cx.debug_bounds("board-refresh-limits").is_some());
+                }
+            }
         }
+        let wide = call(
+            "execute_sql",
+            json!({"connection":"Birds","sql":
+            "WITH RECURSIVE s(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM s WHERE i < 10000) SELECT i, printf('%01500d',i) AS value FROM s",
+            "preview":true,"preview_rows":10000}),
+        );
+        drive_until(cx, |cx| !pending_calls(&workspace, cx).is_empty());
+        cx.executor().advance_clock(super::agent::ARM_DELAY);
+        settle(cx);
+        click_selector(cx, "agent-approval-approve");
+        let reply = dashboard_mcp_reply(&workspace, cx, wide);
+        assert!(
+            reply.contains("Dashboard has 2000 fetched rows (capped)")
+                && (reply.contains("Snapshot size budget") || reply.contains("memory headroom")),
+            "{reply}"
+        );
         let small = dashboard_mcp_reply(&workspace, cx, request(7));
         assert!(
             small.contains("Dashboard has 7 fetched rows (capped)"),

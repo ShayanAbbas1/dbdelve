@@ -977,6 +977,7 @@ impl Workspace {
                 self.chat_read_issue(tag, profile_id),
                 tag.preview,
                 tag.limit,
+                tag.kept_default,
             )
         });
         let sent = work.sql();
@@ -1055,13 +1056,15 @@ impl Workspace {
                     }
                     let (ran, lost) = spawn_blocking(cx.background_executor(), {
                         let (work, cancel) = (work.clone(), cancel.clone());
-                        let origin = capture.map(|(unavailable, preview, limit)| ChatRead {
-                            limit,
-                            id: profile_id.clone(),
-                            config: config.clone(),
-                            unavailable,
-                            preview,
-                        });
+                        let origin =
+                            capture.map(|(unavailable, preview, limit, kept_default)| ChatRead {
+                                kept_default,
+                                limit,
+                                id: profile_id.clone(),
+                                config: config.clone(),
+                                unavailable,
+                                preview,
+                            });
                         move || {
                             let ran =
                                 run_work(work, connection, hidden, &cancel, engine, origin, files);
@@ -1525,6 +1528,7 @@ struct ChatRead {
     unavailable: Option<&'static str>,
     preview: bool,
     limit: usize,
+    kept_default: bool,
 }
 
 /// The blocking half of any call: what `work` asks, on `connection`.
@@ -1629,7 +1633,9 @@ fn read_on(
         .map(|result| {
             let outcome =
                 snapshot.map(|read| read.map_err(String::from)?.capture(&result, limit).map(Box::new));
-            let fallback = if extended && requested > limit {
+            let fallback = if origin.as_ref().is_some_and(|o| o.kept_default) {
+                Some("The user chose the 2,000-row limit. Do not request more again for this plot.")
+            } else if extended && requested > limit {
                 Some("Insufficient or unknown memory headroom. Kept the default limit. Prefer SQL aggregation.")
             } else if matches!(&outcome, Some(Ok(read)) if read.data.rows.len() < result.rows.len()) {
                 Some("Snapshot size budget reached. Kept the default limit. Prefer SQL aggregation.")

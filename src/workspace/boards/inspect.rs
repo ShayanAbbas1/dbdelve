@@ -216,6 +216,9 @@ impl Canvas {
             "dataset": card.dataset, "visible_rows": rows,
             "tone":card.tone.unwrap_or(self.spec.tone),
         });
+        if let Some(label) = self.row_label(card, view) {
+            item["row_coverage"] = label.into();
+        }
         if let Some(message) = self.warning(card, view) {
             item["warning"] = message.into();
         }

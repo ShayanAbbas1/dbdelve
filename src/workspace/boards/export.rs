@@ -206,6 +206,7 @@ struct Report {
     summary: String,
     cards: Vec<Card>,
     sets: Vec<Rows>,
+    labels: Vec<Option<String>>,
     warnings: Vec<Option<String>>,
     errors: Vec<Option<String>>,
     tone: visual::Tone,
@@ -269,6 +270,13 @@ impl From<&Canvas> for Report {
                 .iter()
                 .chain(&c.program.computed)
                 .map(Rows::from)
+                .collect(),
+            labels: c
+                .spec
+                .cards
+                .iter()
+                .zip(&c.views)
+                .map(|(card, v)| c.row_label(card, v))
                 .collect(),
             warnings: c
                 .spec
@@ -410,7 +418,8 @@ impl Report {
                     Content::Heatmap(h) => 145. + h.groups.len() as f32 * 31.,
                     _ => 330.,
                 };
-                height = height.max(required.max(card.height.unwrap_or(0) as f32));
+                let extra = if self.labels[i].is_some() { 18. } else { 0. };
+                height = height.max((required + extra).max(card.height.unwrap_or(0) as f32));
                 panels.push((i, w, card, set, view));
             }
             let mut x = 36.;
@@ -430,7 +439,11 @@ impl Report {
                         }
                     },
                 );
-                let top = if caption.is_empty() { 52. } else { 74. };
+                let mut top = if caption.is_empty() { 52. } else { 74. };
+                if let Some(label) = &self.labels[i] {
+                    text(&mut body, 20., top, w - 40., 11., MUTED, label);
+                    top += 18.;
+                }
                 text(
                     &mut body,
                     20.,
@@ -1048,8 +1061,10 @@ mod tests {
         assert!(svg.contains("&lt;Coast&gt;"));
         assert!(svg.contains("$350.00") && svg.contains("2025-02"));
         assert_eq!(svg.matches("Partial data").count(), 5);
+        assert!(svg.contains("calculated rows") && html.contains("calculated rows"));
+        assert!(svg.contains("First 2 rows") && html.contains("First 2 rows"));
         // The shorter ranking shares a baseline with the time series.
-        assert_eq!(svg.matches("height='330' fill='white'").count(), 2);
+        assert_eq!(svg.matches("height='348' fill='white'").count(), 2);
         assert!(!svg.contains("local monthly") && !svg.contains("2025-01-15"));
         resvg::usvg::Tree::from_str(&svg, &Default::default()).unwrap();
     }

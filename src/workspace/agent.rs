@@ -1394,11 +1394,13 @@ impl Workspace {
                 let engine = approval.config.engine();
                 // The grant travels with just this request through the read lane.
                 // Nothing is persisted on a profile, conversation or refresh.
-                if allow_more
-                    && let Some(rows) = approval.larger_preview
+                if let Some(rows) = approval.larger_preview
                     && let Some(tag) = self.agent.chat_reads.get_mut(&id.0)
                 {
-                    tag.limit = rows;
+                    tag.kept_default = !allow_more;
+                    if allow_more {
+                        tag.limit = rows;
+                    }
                 }
                 let profile_id = profile_id.unwrap_or_default();
                 let profile_name = profile_name.unwrap_or_default();

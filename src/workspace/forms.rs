@@ -5061,7 +5061,14 @@ impl Workspace {
                                 .text_color(t.text_muted)
                                 .child("The agent's note, not checked"),
                         )
-                        .child(div().text_color(t.text).child(reason))
+                        .child(
+                            div()
+                                .id(("approval-note", id.0))
+                                .max_h(px(layout::chrome(layout::TEXT_SM) * 3.5))
+                                .overflow_y_scroll()
+                                .text_color(t.text)
+                                .child(reason),
+                        )
                 });
                 let database = approval.config.database_name();
                 let header = fixed()

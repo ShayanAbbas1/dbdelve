@@ -188,6 +188,7 @@ pub(super) struct Tag {
     turn: Option<usize>,
     pub(super) preview: bool,
     pub(super) limit: usize,
+    pub(super) kept_default: bool,
     unavailable: Option<&'static str>,
 }
 
@@ -237,6 +238,7 @@ impl Workspace {
             },
             preview,
             limit: board_data::LIMIT,
+            kept_default: false,
             unavailable,
         };
         tag.unavailable = self.chat_read_issue(&tag, profile_id);

@@ -1656,6 +1656,53 @@ impl Canvas {
         body.child(row).into_any_element()
     }
 
+    // Counts describe query results. SQL can itself contain LIMIT, sampling
+    // or aggregation, so even a complete result says nothing about table size.
+    fn row_label(&self, card: &Card, view: &View) -> Option<String> {
+        let points = match &view.content {
+            Content::Prose | Content::Error(_) => return None,
+            Content::Drawing(..) => {
+                let n = self.sets.iter().map(|s| s.rows.len()).sum::<usize>();
+                return Some(format!(
+                    "{} script input {}",
+                    group_thousands(n as u64),
+                    if n == 1 { "row" } else { "rows" }
+                ));
+            }
+            Content::Plot(plot, _) => Some(plot.points.len()),
+            Content::Scatter(data) => Some(data.marks.len()),
+            Content::Series(lines) => Some(lines.counts().0),
+            Content::Ranking(ranking) => Some(ranking.displayed().len()),
+            _ => None,
+        };
+        let set = self.projection(card.dataset);
+        let loaded = set.data.rows.len();
+        let visible = set.rows.len();
+        let n = group_thousands(loaded as u64);
+        let unit = if loaded == 1 { "row" } else { "rows" };
+        let mut label = if card.dataset >= self.sets.len() {
+            format!("{n} calculated {unit}")
+        } else if set.data.capped_from.is_some() || set.data.stopped.is_some() {
+            if visible == loaded {
+                format!("First {n} {unit}")
+            } else {
+                format!("{} of first {n} {unit}", group_thousands(visible as u64))
+            }
+        } else if visible == loaded {
+            format!("{n} query {unit}")
+        } else {
+            format!("{} of {n} {unit}", group_thousands(visible as u64))
+        };
+        if let Some(count) = points.filter(|&count| count != visible) {
+            label.push_str(&format!(
+                " · {} {}",
+                group_thousands(count as u64),
+                if count == 1 { "point" } else { "points" }
+            ));
+        }
+        Some(label)
+    }
+
     // Luau can combine any number of inputs in a single mark or label.
     // Without per-cell provenance, flag the whole projection conservatively.
     fn warning(&self, card: &Card, view: &View) -> Option<String> {
@@ -1736,6 +1783,16 @@ impl Canvas {
                     .bg(ink.alpha(0.12))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(message),
+            );
+        }
+        if let Some(label) = self.row_label(card, view) {
+            head = head.child(
+                div()
+                    .debug_selector(move || format!("board-coverage-{i}"))
+                    .max_w(gpui::relative(1.))
+                    .whitespace_normal()
+                    .text_color(t.text_muted)
+                    .child(label),
             );
         }
         if !kpi && !view.caption.is_empty() {
@@ -2510,6 +2567,53 @@ mod tests {
         })
         .unwrap()
     }
+    #[test]
+    fn chart_labels_distinguish_rows_from_points_after_filtering() {
+        let mut c = example();
+        let label = |c: &Canvas| c.row_label(&c.spec.cards[0], &c.views[0]).unwrap();
+        assert_eq!(label(&c), "4 query rows");
+        Arc::make_mut(&mut c.sets[0].data).stopped = Some(db::Stopped::AtLimit);
+        assert_eq!(label(&c), "First 4 rows");
+        c.sets[0].rows.truncate(2);
+        c.project_cards();
+        assert_eq!(label(&c), "2 of first 4 rows");
+        let data = &c.sets[0].data;
+        let spec = visual::parse_columns(r#"{"title":"Sales","cards":[{"kind":"bar","title":"Total","x":"month","y":"sales","aggregate":"sum"}]}"#, &[data.columns.as_slice()]).unwrap();
+        let card = &spec.cards[0];
+        let v = project(data, card, &[0, 2]);
+        assert_eq!(
+            c.row_label(card, &v).unwrap(),
+            "2 of first 4 rows · 1 point"
+        );
+    }
+
+    #[test]
+    #[ignore = "manual projection cost measurement"]
+    fn benchmark_extended_preview_projection() {
+        for n in [2_000, 10_000, 100_000] {
+            let mut input = db::result(&["x", "y"], &[]);
+            input.rows = (0..n)
+                .map(|i| db::Row::new([Some(i.to_string()), Some((i % 113).to_string())]).unwrap())
+                .collect();
+            let start = std::time::Instant::now();
+            let (data, size) = board_data::bounded_preview(&input, n).unwrap();
+            let snapshot = start.elapsed();
+            let projection = std::time::Instant::now();
+            let mut c = Canvas::new(Board{
+                name: "Bench".into(), extra: vec![], data, refresh: None,
+                source:r#"{"title":"Bench","cards":[{"kind":"kpi","title":"Count","aggregate":"count"},{"kind":"line","title":"Detail","x":"x","y":"y"},{"kind":"bar","title":"By y","x":"y","y":"x","aggregate":"sum"}]}"#.into(),
+            }).unwrap();
+            let build = projection.elapsed();
+            assert!(matches!(&c.views[1].content, Content::Plot(p,_) if p.points.len()==n));
+            let redraw = std::time::Instant::now();
+            c.project_cards();
+            println!(
+                "rows={n} encoded={size} snapshot={snapshot:?} build={build:?} reproject={:?}",
+                redraw.elapsed()
+            );
+        }
+    }
+
     #[test]
     fn coverage_distinguishes_known_result_size_from_filtered_and_stopped_rows() {
         let mut data = db::result(&["name"], &[&[Some("a")], &[Some("b")]]);
