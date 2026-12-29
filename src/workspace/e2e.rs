@@ -17013,8 +17013,13 @@ fn creating_a_duckdb_file_in_the_form_keeps_the_name_and_persists_tables(cx: &mu
         settle(cx);
         run_in_front(&workspace, cx, "SELECT id FROM saved");
         assert_eq!(first_cell(&workspace, cx).as_deref(), Some("42"));
-        run_command(&workspace, cx, Command::EditConnection(0));
+        let active = workspace.read_with(cx, |w, _| w.active.unwrap());
+        run_command(&workspace, cx, Command::EditConnection(active));
         settle(cx);
+        assert_eq!(
+            form_value(&workspace, cx, |form| &form.path),
+            file.to_str().unwrap()
+        );
         assert!(cx.debug_bounds("discard-temporary-database").is_none());
         quit(workspace, cx);
     });
