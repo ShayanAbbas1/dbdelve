@@ -164,37 +164,24 @@ impl OrderedRange {
         if busy {
             return trigger.disabled(true).into_any_element();
         }
-        trigger
-            .dropdown_menu(move |mut menu, _, _| {
-                let Some(slider) = &slider else { return menu };
-                menu = menu.scrollable(true);
-                for (i, category) in labels.iter().enumerate() {
-                    let workspace = workspace.clone();
-                    let slider = slider.clone();
-                    let text = category.label.clone();
-                    menu = menu.item(
-                        PopupMenuItem::element(move |_, _| {
-                            line(text.clone())
-                                .debug_selector(move || control_id(&format!("{id}-{i}"), dataset))
-                        })
-                        .element_label(category.label.clone())
-                        .checked(i == selected)
-                        .on_click(move |_, _, cx| {
-                            // When an endpoint crosses the other, move both
-                            // to that label. No invisible reversed interval.
-                            let (a, b) = if start {
-                                (i, last.max(i))
-                            } else {
-                                (first.min(i), i)
-                            };
-                            _ = workspace
-                                .update(cx, |w, cx| w.set_board_range(&slider, a, b, true, cx));
-                        }),
-                    );
-                }
-                menu
-            })
-            .into_any_element()
+        picker::menu(
+            (id, dataset),
+            trigger,
+            labels,
+            HashSet::from([selected]),
+            move |i, _, cx| {
+                let Some(slider) = &slider else {
+                    return;
+                };
+                // Crossing an endpoint moves both, keeping the range visible.
+                let (a, b) = if start {
+                    (i, last.max(i))
+                } else {
+                    (first.min(i), i)
+                };
+                _ = workspace.update(cx, |w, cx| w.set_board_range(slider, a, b, true, cx));
+            },
+        )
     }
 
     fn reset_action(&self) -> impl Fn(&mut Workspace, &mut Context<Workspace>) + use<> {

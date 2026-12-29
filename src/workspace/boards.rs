@@ -24,6 +24,7 @@ mod geography;
 mod history;
 mod inspect;
 mod motion;
+mod picker;
 mod programs;
 mod range;
 mod refresh;
@@ -1263,6 +1264,7 @@ fn title(text: impl Into<SharedString>) -> gpui::Div {
 }
 
 fn category_menu(
+    id: (&'static str, usize),
     trigger: gpui_component::button::Button,
     choices: &Arc<Vec<Category>>,
     generation: &Rc<()>,
@@ -1275,44 +1277,34 @@ fn category_menu(
         return trigger.disabled(true).into_any_element();
     }
     let generation = generation.clone();
-    let choices = choices.clone();
     let workspace = cx.weak_entity();
-    trigger
-        .dropdown_menu(move |mut menu, _, _| {
-            menu = menu.scrollable(true);
-            let filter = checked.is_some();
-            for (i, category) in choices.iter().enumerate() {
-                let key = category.key;
-                let second = category.second;
-                let generation = generation.clone();
-                let workspace = workspace.clone();
-                menu = menu.item(
-                    PopupMenuItem::new(category.label.clone())
-                        .checked(checked.as_ref().is_some_and(|active| active.contains(&i)))
-                        .on_click(move |_, _, cx| {
-                            _ = workspace.update(cx, |w, cx| {
-                                if w.accepts_board_input(&generation) {
-                                    if filter {
-                                        w.change_board_filter(
-                                            &generation,
-                                            key.dataset,
-                                            key.column,
-                                            Some(key.row),
-                                            cx,
-                                        );
-                                    } else if let Some(other) = second {
-                                        w.board_select_keys(&[key, other], cx);
-                                    } else {
-                                        w.board_select(Some(key), cx);
-                                    }
-                                }
-                            });
-                        }),
-                );
-            }
-            menu
-        })
-        .into_any_element()
+    let filter = checked.is_some();
+    picker::menu(
+        id,
+        trigger,
+        choices.clone(),
+        checked.unwrap_or_default(),
+        move |_, category, cx| {
+            let key = category.key;
+            _ = workspace.update(cx, |w, cx| {
+                if w.accepts_board_input(&generation) {
+                    if filter {
+                        w.change_board_filter(
+                            &generation,
+                            key.dataset,
+                            key.column,
+                            Some(key.row),
+                            cx,
+                        );
+                    } else if let Some(other) = category.second {
+                        w.board_select_keys(&[key, other], cx);
+                    } else {
+                        w.board_select(Some(key), cx);
+                    }
+                }
+            });
+        },
+    )
 }
 
 fn control_id(id: &str, dataset: usize) -> String {
@@ -1431,6 +1423,7 @@ impl Canvas {
                     "More  ▾".into()
                 };
                 row = row.child(category_menu(
+                    ("search-filter", dataset),
                     choice_button(("more-filter", dataset), label, hidden > 0, t, cx)
                         .debug_selector(move || control_id("board-filter-more", dataset)),
                     &set.filters,
@@ -1785,7 +1778,11 @@ impl Canvas {
                     .child(message),
             );
         }
-        if let Some(label) = self.row_label(card, view) {
+        // Luau can still be showing the previous projection while evaluating
+        // a new filter. Do not pair its marks with the new input count.
+        if self.program.ready()
+            && let Some(label) = self.row_label(card, view)
+        {
             head = head.child(
                 div()
                     .debug_selector(move || format!("board-coverage-{i}"))
@@ -1810,6 +1807,7 @@ impl Canvas {
         };
         if let Some(choices) = choices.filter(|c| !c.is_empty()) {
             let menu = category_menu(
+                ("search-drill", i),
                 choice_button(("board-drill", i), "Drill down  ▾", false, t, cx)
                     .accessibility_label(format!("Drill down in {}", card.title))
                     .debug_selector(move || format!("board-drill-{i}")),

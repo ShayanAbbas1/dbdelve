@@ -58320,6 +58320,47 @@ fn dashboard_retarget_waits_for_consent_and_keeps_the_old_target_on_cancel(
 }
 
 #[gpui::test]
+fn dashboard_searches_beyond_the_first_page_of_filters_and_range_labels(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        resize_to(&workspace, cx, 1340., true);
+        run_in_front(
+            &workspace,
+            cx,
+            "WITH RECURSIVE s(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM s WHERE i < 750) SELECT i, i*2 AS amount FROM s",
+        );
+        let history = history_sql(&workspace, cx);
+        let source = r#"{"title":"Rows","filter":"i","range":"i","cards":[{"title":"Trend","kind":"line","x":"i","y":"amount"}]}"#;
+        workspace.update_in(cx, |w, win, cx| w.open_board(source.into(), win, cx));
+        settle(cx);
+        let count = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |w, _| w.board().unwrap().visible_rows())
+        };
+        assert_eq!(count(cx), 750);
+        for (button, keys, visible) in [
+            ("board-filter-more", "7 5 0", 1),
+            ("board-drill-0", "7 4 9", 1),
+            ("board-range-end", "7 4 8", 748),
+        ] {
+            click_selector(cx, button);
+            assert!(cx.debug_bounds("board-search-list").is_some(), "{button}");
+            cx.simulate_keystrokes(keys);
+            settle(cx);
+            cx.simulate_keystrokes("enter");
+            settle(cx);
+            assert_eq!(count(cx), visible, "{button}");
+            assert!(cx.debug_bounds("board-search-list").is_none());
+            if visible == 1 {
+                click_selector(cx, "board-filter-all");
+                assert_eq!(count(cx), 750);
+            }
+        }
+        assert_eq!(history_sql(&workspace, cx), history);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn dashboard_warns_on_each_partial_card(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
@@ -60253,9 +60294,7 @@ fn dashboard_preview_expansion_requires_a_fresh_choice_and_never_sends_extra_row
             "preview":true,"preview_rows":10000}),
         );
         drive_until(cx, |cx| !pending_calls(&workspace, cx).is_empty());
-        cx.executor().advance_clock(super::agent::ARM_DELAY);
-        settle(cx);
-        click_selector(cx, "agent-approval-approve");
+        approve_front(cx);
         let reply = dashboard_mcp_reply(&workspace, cx, wide);
         assert!(
             reply.contains("Dashboard has 2000 fetched rows (capped)")
