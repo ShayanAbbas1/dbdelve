@@ -17,7 +17,7 @@ use gpui::{
 use gpui_component::plot::{
     AxisLabelSide, AxisText, Curve, Grid, Plot, PlotAxis, PlotElement, TooltipState, axis_gutter,
     label::{measure_text_width, truncate_text_to_width},
-    shape::Line,
+    shape::{Area, Line},
     tooltip::{Dot, Tooltip},
 };
 
@@ -159,6 +159,7 @@ impl Data {
         id: usize,
         t: Theme,
         bars: Option<Rc<Bars>>,
+        filled: bool,
     ) -> AnyElement {
         if self.marks.is_empty() {
             return div()
@@ -166,12 +167,18 @@ impl Data {
                 .child("No numeric points to plot.")
                 .into_any_element();
         }
+        let mut y = bars
+            .as_ref()
+            .map_or_else(|| Domain::of(self.marks.iter().map(|p| p.y)), |b| b.y);
+        if filled {
+            y.0 = y.0.min(0.);
+            y.1 = y.1.max(0.);
+        }
         Points {
             id,
             x: self.x_domain(),
-            y: bars
-                .as_ref()
-                .map_or_else(|| Domain::of(self.marks.iter().map(|p| p.y)), |b| b.y),
+            y,
+            filled,
             bars,
             data: self.clone(),
             inks: if self.groups.is_empty() {
@@ -347,8 +354,43 @@ impl Bars {
     }
 }
 
+// Only simplify the painted path. All observations remain available to
+// tooltips, drilling and export. Keep the first, low, high and last in
+// input order within each screen column, separately for each continuous run.
+fn paint_marks(run: &[Mark], x: Domain, width: f32) -> std::borrow::Cow<'_, [Mark]> {
+    if run.len() <= (width.ceil() as usize).saturating_mul(4) {
+        return std::borrow::Cow::Borrowed(run);
+    }
+    let column = |m: &Mark| (width * x.position(m.x)).floor();
+    let mut output = Vec::new();
+    for band in run.chunk_by(|a, b| column(a) == column(b)) {
+        if band.len() <= 4 {
+            output.extend_from_slice(band);
+            continue;
+        }
+        let (mut low, mut high) = (0, 0);
+        for (i, m) in band.iter().enumerate().skip(1) {
+            if m.y < band[low].y {
+                low = i
+            }
+            if m.y > band[high].y {
+                high = i
+            }
+        }
+        let mut previous = None;
+        for i in [0, low.min(high), low.max(high), band.len() - 1] {
+            if previous != Some(i) {
+                output.push(band[i]);
+                previous = Some(i);
+            }
+        }
+    }
+    std::borrow::Cow::Owned(output)
+}
+
 struct Points {
     id: usize,
+    filled: bool,
     x: Domain,
     y: Domain,
     data: Rc<Data>,
@@ -519,8 +561,21 @@ impl Plot for Points {
         } else {
             for run in self.data.marks.chunk_by(|a, b| self.data.connects(a, b)) {
                 let color = gpui::Hsla::from(self.inks[run[0].group]);
+                let marks = paint_marks(run, self.x, self.area.size.width.as_f32());
+                if self.filled && run.len() > 1 {
+                    Area::new()
+                        .data(marks.iter().map(|m| self.local(m)))
+                        .x(|p| Some(p.x.as_f32()))
+                        .y1(|p| Some(p.y.as_f32()))
+                        .y0(self.area.size.height.as_f32() * (1. - self.y.position(0.)))
+                        .curve(Curve::Linear)
+                        .fill(color.opacity(0.18))
+                        .stroke(color)
+                        .paint(&self.area, window);
+                    continue;
+                }
                 let line = Line::new()
-                    .data(run.iter().map(|m| self.local(m)))
+                    .data(marks.iter().map(|m| self.local(m)))
                     .x(|p| Some(p.x.as_f32()))
                     .y(|p| Some(p.y.as_f32()))
                     .curve(Curve::Linear)
@@ -617,6 +672,30 @@ impl Plot for Points {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dense_paths_keep_signed_spikes_in_order_and_never_drop_endpoints() {
+        let mut marks = (0..100_000)
+            .map(|i| Mark {
+                x: i as f64,
+                y: 0.,
+                group: 0,
+            })
+            .collect::<Vec<_>>();
+        marks[21].y = 900.;
+        marks[23].y = -450.;
+        marks[99_997].y = 500.;
+        let visible = paint_marks(&marks, Domain(0., 99999.), 500.);
+        assert!(visible.len() <= 501 * 4);
+        assert!(visible.windows(2).all(|pair| pair[0].x < pair[1].x));
+        for i in [0, 21, 23, 99997, 99999] {
+            assert!(visible.contains(&marks[i]));
+        }
+        assert_eq!(
+            paint_marks(&marks[0..20], Domain(0., 19.), 10.).as_ref(),
+            &marks[0..20]
+        );
+    }
 
     #[test]
     fn series_inks_stand_apart_on_every_built_in_background() {

@@ -58320,6 +58320,60 @@ fn dashboard_retarget_waits_for_consent_and_keeps_the_old_target_on_cancel(
 }
 
 #[gpui::test]
+fn dashboard_draws_large_lines_and_areas_with_the_whole_input(cx: &mut TestAppContext) {
+    use super::board_data::{self, Board};
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        resize_to(&workspace, cx, 1340., true);
+        let mut input = crate::db::result(&["id", "value"], &[]);
+        input.rows = (0..100_000)
+            .map(|i| {
+                crate::db::Row::new([Some(i.to_string()), Some(((i % 721) - 360).to_string())])
+                    .unwrap()
+            })
+            .collect();
+        let (data, _) = board_data::bounded_preview(&input, 100_000).unwrap();
+        let start = std::time::Instant::now();
+        let board = Board {
+            name: "Detail".into(),
+            data,
+            refresh: None,
+            extra: vec![],
+            source: r#"{"title":"Detail","cards":[
+              {"kind":"line","title":"Line","x":"id","y":"value"},
+              {"kind":"area","title":"Area","x":"id","y":"value"}
+            ]}"#
+            .into(),
+        };
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_benchmark_board(board, window, cx)
+        });
+        settle(cx);
+        println!(
+            "100k line and area through first GPUI frame: {:?}",
+            start.elapsed()
+        );
+        for id in ["board-coverage-0", "board-coverage-1"] {
+            assert!(cx.debug_bounds(id).is_some(), "{id}");
+        }
+        assert_eq!(
+            workspace.read_with(cx, |w, _| w.board().unwrap().visible_rows()),
+            100_000
+        );
+        click_selector(cx, "board-drill-0");
+        cx.simulate_keystrokes("9 9 9 9 9");
+        settle(cx);
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        assert_eq!(
+            workspace.read_with(cx, |w, _| w.board().unwrap().visible_rows()),
+            1
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn dashboard_searches_beyond_the_first_page_of_filters_and_range_labels(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite(cx);

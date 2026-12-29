@@ -293,6 +293,9 @@ impl PartialEq for Snapshot {
 
 pub(super) fn short(text: &str) -> String {
     // Short labels keep axes and table cells readable. Selections use raw values.
+    if text.len() <= 20 && !text.is_empty() && text.bytes().all(|b| b.is_ascii_graphic()) {
+        return text.to_owned();
+    }
     let mut label = text.chars().take(20).collect::<String>();
     if label.len() < text.len() {
         label.push('…');
@@ -533,12 +536,15 @@ impl Snapshot {
                         .filter_map(|(x, y)| Some((number(Some(x))?, *y)));
                     return Some(Rc::new(points::Data::scatter(numeric)));
                 }
-                if self.kind != Kind::Line
-                    || !self
+                // Keep dense categories and marks off the per-frame allocation path.
+                let dense = self.points.len() > board_data::LIMIT
+                    && matches!(self.kind, Kind::Line | Kind::Area);
+                let dates = self.kind == Kind::Line
+                    && self
                         .points
                         .first()
-                        .is_some_and(|(label, _)| matches!(label.len(), 7 | 10))
-                {
+                        .is_some_and(|(label, _)| matches!(label.len(), 7 | 10));
+                if !dense && !dates {
                     return None;
                 }
                 let mut series = points::Data {
@@ -555,7 +561,7 @@ impl Snapshot {
                         .collect(),
                     ..Default::default()
                 };
-                series.use_time_axis().then(|| Rc::new(series))
+                ((dates && series.use_time_axis()) || dense).then(|| Rc::new(series))
             })
             .as_ref()
     }
@@ -571,7 +577,7 @@ impl Snapshot {
                 .into_any_element();
         }
         if let Some(series) = self.prepared_series() {
-            let plot = series.series_plot(id, t, None);
+            let plot = series.series_plot(id, t, None, self.kind == Kind::Area);
             return if self.kind == Kind::Scatter {
                 div()
                     .size_full()

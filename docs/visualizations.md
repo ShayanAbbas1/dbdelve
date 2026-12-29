@@ -144,9 +144,13 @@ a region and a range of months to recalculate the whole board.
   Formatting affects only the display and never converts currencies.
 - A `table` shows six rows and 12 columns per page. Use **Previous columns**
   and **Next columns** for wide results. Omit `x`, `y` and `aggregate`.
-- A board accepts one to eight datasets of up to 2,000 fetched rows each.
-  Together they can have up to 512 columns and 4 MiB of serialized data. Lines, areas and scatter plots use up to 2,000
-  observations. Single lines above 256 points omit dots. Bars show up to
+- A board accepts one to eight datasets. Grid snapshots keep up to 2,000
+  fetched rows each. Agent previews default to 2,000 and can reach 100,000
+  per approved read. Together they can have up to 512 columns and 4 MiB of
+  serialized data. Lines, areas and scatter plots use the selected rows.
+  Dense lines and areas retain the first, lowest, highest and last values
+  in each screen column while drawing. Hover and exports use the full data.
+  Single lines above 256 points omit dots. Bars show up to
   256 categories. Dense scatter plots use smaller dots. Totals apply to the
   board rows in the current selection. For whole-table totals, aggregate in
   SQL before creating the board.
@@ -723,8 +727,8 @@ reconnect or complete a new switch first.
 To update a linked board, choose **Refresh**, review the SQL and choose
 **Run query** or **Run all queries**. DBDelve checks the connection and
 runs the reads separately from your editor. A changed column list requires
-a new board. A refresh can fetch up to 2,000 rows per read, so a board
-created from an MCP read may show more data after a refresh. If any read
+a new board. Refresh fetches up to 2,000 rows per read. This can expand a
+small MCP sample or shrink a larger one-time preview. If any read
 fails or the combined results exceed the board limits, the message names
 the dataset (D0, D1, …) and all original snapshots remain in place. Save again to keep the updated rows.
 

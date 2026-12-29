@@ -252,9 +252,12 @@ impl Series {
             );
         }
         div().flex().flex_col().gap(px(6.)).child(legend).child(
-            div()
-                .h(px(self.height))
-                .child(self.points.series_plot(id + 100, t, self.bars.clone())),
+            div().h(px(self.height)).child(self.points.series_plot(
+                id + 100,
+                t,
+                self.bars.clone(),
+                false,
+            )),
         )
     }
 }

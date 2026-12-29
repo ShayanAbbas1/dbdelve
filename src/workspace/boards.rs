@@ -177,7 +177,7 @@ fn categories(
     column: usize,
     group: bool,
 ) -> (Vec<Category>, Vec<usize>) {
-    let mut choices = vec![];
+    let mut choices = Vec::with_capacity(if group { 0 } else { rows.len() });
     let mut slots = Vec::with_capacity(rows.len());
     let mut seen = HashMap::new();
     let mut counts = HashMap::new();
@@ -200,13 +200,17 @@ fn categories(
         };
         // Most labels are unique. Allocate a suffix counter only when
         // ellipses, whitespace or literal values cause a collision.
-        if !used.insert(gpui::SharedString::from(&label)) {
+        let key = match value {
+            Some(text) if text == label => std::borrow::Cow::Borrowed(text),
+            _ => std::borrow::Cow::Owned(label.clone()),
+        };
+        if !used.insert(key) {
             let base = label;
             let count = counts.entry(base.clone()).or_insert(1);
             loop {
                 *count += 1;
                 label = format!("{base} · {count}");
-                if used.insert(gpui::SharedString::from(&label)) {
+                if used.insert(std::borrow::Cow::Owned(label.clone())) {
                     break;
                 }
             }
@@ -401,6 +405,13 @@ fn project(data: &db::QueryResult, card: &Card, rows: &[usize]) -> View {
         _ => {}
     }
     let aggregate = card.aggregate;
+    if card.kind == Kind::Kpi && aggregate == Aggregate::Count {
+        return View {
+            skipped: 0,
+            content: kpi(card, Some(rows.len() as f64)),
+            caption: caption(data, card),
+        };
+    }
     let (groups, slots) = card
         .x
         .map(|x| categories(data, rows, card.dataset, x, aggregate != Aggregate::None))
@@ -422,8 +433,13 @@ fn project(data: &db::QueryResult, card: &Card, rows: &[usize]) -> View {
     } else if card.kind == Kind::Ranking {
         Content::Ranking(rich::Ranking::new(groups, totals, card, &mut caption))
     } else {
-        let mut points = vec![];
-        let mut choices = vec![];
+        let capacity = if card.kind == Kind::Bar {
+            groups.len().min(chart::LIMIT)
+        } else {
+            groups.len()
+        };
+        let mut points = Vec::with_capacity(capacity);
+        let mut choices = Vec::with_capacity(capacity);
         let mut omitted = 0;
         for (group, total) in groups.into_iter().zip(totals) {
             if let Some(v) = total.result(card) {
@@ -1860,11 +1876,12 @@ impl Canvas {
             Content::Scatter(points) => {
                 item = item
                     .child(head)
-                    .child(
-                        div()
-                            .h(px(chart_height))
-                            .child(points.series_plot(i + 100, t, None)),
-                    );
+                    .child(div().h(px(chart_height)).child(points.series_plot(
+                        i + 100,
+                        t,
+                        None,
+                        false,
+                    )));
             }
             Content::Series(series) => {
                 item = item.child(head).child(series.render(i, input, t, cx));
