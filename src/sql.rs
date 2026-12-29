@@ -3144,11 +3144,9 @@ fn delimiter_scan(sql: &str) -> Option<Vec<(Range<usize>, &str)>> {
 
         if line_start
             && matches!(bytes[index], b'd' | b'D')
+            && trim_statement(sql, stmt_start..index).is_none()
             && let Some((next_delimiter, line_end)) = parse_delimiter_directive(sql, index)
         {
-            if let Some(range) = trim_statement(sql, stmt_start..index) {
-                statements.push((range, active));
-            }
             active = next_delimiter;
             seen_directive = true;
             index = line_end;
@@ -3198,6 +3196,16 @@ fn delimiter_scan(sql: &str) -> Option<Vec<(Range<usize>, &str)>> {
             continue;
         }
 
+        if rest.starts_with(active) {
+            if let Some(range) = trim_statement(sql, stmt_start..index) {
+                statements.push((range, active));
+            }
+            index += active.len();
+            stmt_start = index;
+            line_start = false;
+            continue;
+        }
+
         if rest.starts_with("/*") {
             let skip = rest[2..].find("*/").map_or(rest.len(), |at| at + 4);
             index += skip;
@@ -3216,16 +3224,6 @@ fn delimiter_scan(sql: &str) -> Option<Vec<(Range<usize>, &str)>> {
                     line_start = false;
                 }
             }
-            continue;
-        }
-
-        if rest.starts_with(active) {
-            if let Some(range) = trim_statement(sql, stmt_start..index) {
-                statements.push((range, active));
-            }
-            index += active.len();
-            stmt_start = index;
-            line_start = false;
             continue;
         }
 
@@ -3260,37 +3258,68 @@ fn delimiter_statements(engine: Engine, sql: &str) -> Option<Vec<Range<usize>>> 
         .map(|statements| statements.into_iter().map(|(range, _)| range).collect())
 }
 
+const MULTIPLE_DELIMITED: &str = "The selection holds more than one statement separated by a custom DELIMITER, \
+     and dbdelve sends one statement at a time.";
+
 /// When `selection` covers a single statement under a custom `DELIMITER`
-/// declared earlier in `sql` and includes that statement's trailing custom
-/// delimiter (e.g. `CREATE PROCEDURE ... END $$`), return the statement
-/// range without the delimiter. Selections strictly inside a statement body
-/// are left alone so the user can run them verbatim.
+/// declared earlier in `sql` and includes its trailing custom delimiter (and
+/// optionally the preceding statement's delimiter), return the statement range
+/// without those delimiters. Selections spanning multiple custom-delimited
+/// statements return an error rather than passing raw delimiters through.
+/// Selections strictly inside a statement body return `Ok(None)` so the user
+/// can run them verbatim.
 pub(crate) fn selection_without_delimiter(
     engine: Engine,
     sql: &str,
     selection: Range<usize>,
-) -> Option<Range<usize>> {
+) -> Result<Option<Range<usize>>, String> {
     if !delimiters_on(engine) {
-        return None;
+        return Ok(None);
     }
-    let scanned = delimiter_scan(sql)?;
-    let mut matches = scanned
-        .into_iter()
-        .filter(|(range, _)| range.start < selection.end && selection.start < range.end);
-    let (range, delimiter) = matches.next()?;
-    if matches.next().is_some() || delimiter == ";" {
-        return None;
+    let Some(scanned) = delimiter_scan(sql) else {
+        return Ok(None);
+    };
+    let mut prev_delimiter: Option<&str> = None;
+    let mut first: Option<(Range<usize>, &str, Option<&str>)> = None;
+    let mut count = 0usize;
+    let mut any_custom = false;
+    for (range, delimiter) in scanned {
+        if range.start < selection.end && selection.start < range.end {
+            if delimiter != ";" {
+                any_custom = true;
+            }
+            if first.is_none() {
+                first = Some((range, delimiter, prev_delimiter));
+            }
+            count += 1;
+        }
+        prev_delimiter = Some(delimiter);
     }
-    if selection.start > range.start || selection.end < range.end {
-        return None;
+    if count > 1 && any_custom {
+        return Err(MULTIPLE_DELIMITED.into());
     }
-    let lead_ok = trim_statement(sql, selection.start..range.start).is_none();
-    let tail = sql.get(range.end..selection.end)?.trim_start();
-    let tail_ok = tail.strip_prefix(delimiter).is_some_and(|rest| {
-        let offset = selection.end - rest.len();
-        trim_statement(sql, offset..selection.end).is_none()
-    });
-    (lead_ok && tail_ok).then_some(range)
+    let Some((range, delimiter, prev_delimiter)) = first else {
+        return Ok(None);
+    };
+    if delimiter == ";" || selection.start > range.start || selection.end < range.end {
+        return Ok(None);
+    }
+    let lead = sql.get(selection.start..range.start).unwrap_or("");
+    let lead_ok = trim_statement(sql, selection.start..range.start).is_none()
+        || prev_delimiter.is_some_and(|prev| {
+            lead.trim_start().strip_prefix(prev).is_some_and(|rest| {
+                let offset = range.start - rest.len();
+                trim_statement(sql, offset..range.start).is_none()
+            })
+        });
+    let tail_ok = sql
+        .get(range.end..selection.end)
+        .and_then(|tail| tail.trim_start().strip_prefix(delimiter))
+        .is_some_and(|rest| {
+            let offset = selection.end - rest.len();
+            trim_statement(sql, offset..selection.end).is_none()
+        });
+    Ok((lead_ok && tail_ok).then_some(range))
 }
 
 /// The text between `GO` lines.
@@ -3401,11 +3430,7 @@ pub(crate) fn one_batch(engine: Engine, sql: &str) -> Result<&str, String> {
         return match statements.as_slice() {
             [] => Ok(""),
             [only] => Ok(&sql[only.clone()]),
-            _ => Err(
-                "The selection holds more than one statement separated by a custom DELIMITER, \
-                 and dbdelve sends one statement at a time."
-                    .into(),
-            ),
+            _ => Err(MULTIPLE_DELIMITED.into()),
         };
     }
     if !batches_on(engine) {
@@ -7788,7 +7813,8 @@ pub(crate) fn format(engine: Engine, sql: &str) -> Result<String, &'static str> 
     }
     let reader = parser(engine.spec().sql.parser_dialect);
     let layout = sqlformat_dialect(engine.spec().sql.format_dialect);
-    if has_dollar_quote(sql) {
+    let delimited = delimiter_statements(engine, sql);
+    if delimited.is_none() && has_dollar_quote(sql) {
         return Err(DOLLAR_QUOTED);
     }
     let Some(tokens) = located_tokens(reader.as_ref(), sql) else {
@@ -7796,10 +7822,7 @@ pub(crate) fn format(engine: Engine, sql: &str) -> Result<String, &'static str> 
     };
     let statements = match batches_on(engine) {
         true => Buffer::for_engine(engine, sql).statements().to_vec(),
-        false if delimiters_on(engine) => {
-            delimiter_statements(engine, sql).unwrap_or_else(|| between_semicolons(&tokens))
-        }
-        false => between_semicolons(&tokens),
+        false => delimited.unwrap_or_else(|| between_semicolons(&tokens)),
     };
     let options = sqlformat::FormatOptions {
         dialect: layout,
@@ -9286,6 +9309,21 @@ DELIMITER ;";
                 "DELIMITER $$\n-- nothing here\nDELIMITER ;",
                 vec![],
             ),
+            (
+                "column named delimiter inside CREATE TABLE is not a directive",
+                "CREATE TABLE cfg (\n  id INT,\n  delimiter CHAR(1)\n);",
+                vec!["CREATE TABLE cfg (\n  id INT,\n  delimiter CHAR(1)\n)"],
+            ),
+            (
+                "custom delimiter starting with comment markers matches outside strings",
+                "DELIMITER ##\nSELECT '##' AS d ##\nCREATE PROCEDURE p() BEGIN SELECT 1; END ##\nDELIMITER --\nSELECT 2 --\nDELIMITER /*\nSELECT 3 /*\nDELIMITER ;",
+                vec![
+                    "SELECT '##' AS d",
+                    "CREATE PROCEDURE p() BEGIN SELECT 1; END",
+                    "SELECT 2",
+                    "SELECT 3",
+                ],
+            ),
         ];
         for (name, sql, expected) in cases {
             assert_eq!(statement_texts(Engine::MySql, sql), expected, "{name}");
@@ -9328,24 +9366,53 @@ DELIMITER ;";
         // Selecting the procedure together with its closing $$ strips $$.
         let with_delim = sql.find("CREATE").unwrap()..sql.find("DELIMITER ;").unwrap();
         assert_eq!(
-            selection_without_delimiter(Engine::MySql, sql, with_delim).map(|range| &sql[range]),
+            selection_without_delimiter(Engine::MySql, sql, with_delim)
+                .unwrap()
+                .map(|range| &sql[range]),
             Some("CREATE PROCEDURE p()\nBEGIN\n  SELECT 1;\nEND")
         );
         // Selecting just a query inside the body runs it verbatim.
         let inner = sql.find("SELECT 1;").unwrap()..sql.find("SELECT 1;").unwrap() + 9;
-        assert_eq!(selection_without_delimiter(Engine::MySql, sql, inner), None);
+        assert_eq!(
+            selection_without_delimiter(Engine::MySql, sql, inner),
+            Ok(None)
+        );
         // Selecting the procedure without its trailing $$ stays verbatim.
         let without_delim = sql.find("CREATE").unwrap()..sql.find(" $$").unwrap();
         assert_eq!(
             selection_without_delimiter(Engine::MySql, sql, without_delim),
-            None
+            Ok(None)
         );
+
+        let multi = "DELIMITER $$\nDROP PROCEDURE IF EXISTS p $$\nCREATE PROCEDURE p() BEGIN SELECT 1; END $$\nDELIMITER ;";
+        // Selecting multiple custom-delimited statements returns an error
+        // instead of forwarding raw $$ terminators (e.g. from Explain).
+        let both = multi.find("DROP").unwrap()..multi.find("DELIMITER ;").unwrap();
+        assert!(selection_without_delimiter(Engine::MySql, multi, both).is_err());
+        // Starting at the $$ after the first statement through the second.
+        let second_from_delim =
+            multi.find(" $$\nCREATE").unwrap()..multi.find("DELIMITER ;").unwrap();
+        assert_eq!(
+            selection_without_delimiter(Engine::MySql, multi, second_from_delim)
+                .unwrap()
+                .map(|range| &multi[range]),
+            Some("CREATE PROCEDURE p() BEGIN SELECT 1; END")
+        );
+
         // Directive lines that only appear in strings or comments do not activate.
         let fake = "SELECT '\nDELIMITER $$\n';\n-- DELIMITER //\nSELECT 'a;b';";
         assert_eq!(
             queued_texts(fake, &queued_statements(Engine::MySql, fake, None)),
             ["SELECT '\nDELIMITER $$\n'", "SELECT 'a;b'"]
         );
+    }
+
+    #[test]
+    fn formatting_a_mysql_delimiter_script_preserves_directives() {
+        let script = "DELIMITER $$\nselect 1 from t $$\nDELIMITER ;";
+        let formatted = format(Engine::MySql, script).unwrap();
+        assert!(formatted.starts_with("DELIMITER $$\n"), "{formatted}");
+        assert!(formatted.contains("$$\nDELIMITER ;"), "{formatted}");
     }
 
     #[test]

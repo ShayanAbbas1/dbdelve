@@ -4552,11 +4552,14 @@ impl Workspace {
             return match sql::one_batch(engine, selected) {
                 Ok(batch) if batch.trim().is_empty() => None,
                 Ok(batch) => {
-                    if batch.len() == selected.len()
-                        && let Some(range) =
-                            sql::selection_without_delimiter(engine, &sql, selection.clone())
-                    {
-                        return Some(Ok((range.start, sql[range].to_string())));
+                    if batch.len() == selected.len() {
+                        match sql::selection_without_delimiter(engine, &sql, selection.clone()) {
+                            Ok(Some(range)) => {
+                                return Some(Ok((range.start, sql[range].to_string())));
+                            }
+                            Ok(None) => {}
+                            Err(message) => return Some(Err(message)),
+                        }
                     }
                     // Past the empty case, `one_batch` hands back a slice of the
                     // selection, so the two pointers say where in it the batch sits.
