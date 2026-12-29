@@ -1917,7 +1917,7 @@ impl Workspace {
                         // among them, leaves the session and the sidebar as
                         // they were rather than trading them for an error.
                         Err((error, false)) => {
-                            profile.session.notice = Some(error.message);
+                            profile.session.metadata_error(error.message);
                             workspace.reread_if_saved(&id, cx);
                             return;
                         }
@@ -1928,7 +1928,7 @@ impl Workspace {
                             Routines::Loaded
                         }
                         Some(Err(error)) => {
-                            profile.session.notice = Some(error.message);
+                            profile.session.metadata_error(error.message);
                             Routines::Failed
                         }
                         // The depth's choice, not a failure: no notice.
@@ -3359,7 +3359,7 @@ impl Workspace {
                 }
                 match result {
                     Ok(databases) => profile.databases = databases,
-                    Err(error) => profile.session.notice = Some(error.message),
+                    Err(error) => profile.session.metadata_error(error.message),
                 }
                 workspace.rebuild_connections(cx);
                 cx.notify();
@@ -3723,7 +3723,7 @@ impl Workspace {
                     }
                     Err(error) => {
                         *routines = Routines::Failed;
-                        profile.session.notice = Some(error.message);
+                        profile.session.metadata_error(error.message);
                     }
                 }
                 workspace.rebuild_connections(cx);
@@ -3915,7 +3915,7 @@ impl Workspace {
                         // whichever one is active, and the user may have moved on.
                         Err(error) => {
                             *routines = Routines::Failed;
-                            profile.session.notice = Some(error.message);
+                            profile.session.metadata_error(error.message);
                         }
                     }
                     workspace.install_completions(&id, cx);

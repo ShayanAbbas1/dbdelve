@@ -323,13 +323,18 @@ impl Workspace {
                 let refresh = tool == NativeTool::Restore
                     && profile.generation == request.generation
                     && profile.connection().is_some();
-                profile.session.notice = Some(match result {
+                let outcome = match result {
                     Ok(_) if tool == NativeTool::Restore => {
                         format!("Restored {}.", request.database)
                     }
                     Ok(path) => format!("Backed up {} to {}.", request.database, path.display()),
                     Err(message) => message,
-                });
+                };
+                if tool == NativeTool::Restore {
+                    profile.session.report_restore(outcome);
+                } else {
+                    profile.session.notice = Some(outcome);
+                }
                 if refresh {
                     if profile.config.target().levels().lists_other_databases()
                         && profile.active_database().as_deref() != Some(&request.database)

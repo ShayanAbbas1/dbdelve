@@ -56322,6 +56322,51 @@ fn native_restore_is_bound_to_the_connection_and_requires_confirmation(cx: &mut 
     });
 }
 
+#[cfg(feature = "native-clickhouse")]
+#[gpui::test]
+fn native_restore_notice_survives_refresh_errors_until_dismissed(cx: &mut TestAppContext) {
+    use crate::db::clickhouse_mock::Response;
+    store::tests::with_home(|| {
+        let (mock, workspace, cx) = launch_beside_a_clickhouse_mock(cx);
+        cx.executor().allow_parking();
+        connect_clicks(&workspace, cx);
+        mock.on_statement(
+            "relation_kind",
+            [Response::error(
+                500,
+                241,
+                "MEMORY_LIMIT_EXCEEDED",
+                "Memory limit exceeded",
+            )],
+        );
+        workspace.update(cx, |workspace, cx| {
+            let index = workspace.active.unwrap();
+            workspace.profiles[index]
+                .session
+                .report_restore("Restore cancelled.".into());
+            workspace.queue_schema_refresh(index, false, cx);
+        });
+        settle(cx);
+        workspace.update(cx, |workspace, _| {
+            let session = &mut workspace.profile_mut().unwrap().session;
+            let notice = session.notice.as_deref().unwrap();
+            assert!(
+                notice.starts_with("Restore cancelled. Metadata refresh failed."),
+                "{notice}"
+            );
+            session.metadata_error("Routines unavailable.".into());
+            assert_eq!(
+                session.notice.as_deref(),
+                Some("Restore cancelled. Metadata refresh failed. Routines unavailable.")
+            );
+            session.notice = None;
+            session.metadata_error("Catalog unavailable.".into());
+            assert_eq!(session.notice.as_deref(), Some("Catalog unavailable."));
+        });
+        quit(workspace, cx);
+    });
+}
+
 #[gpui::test]
 fn native_restore_notice_survives_immediate_and_queued_refreshes(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
@@ -56332,8 +56377,9 @@ fn native_restore_notice_survives_immediate_and_queued_refreshes(cx: &mut TestAp
                 if already_reading {
                     workspace.refresh_schema_of(index, cx);
                 }
-                workspace.profiles[index].session.notice =
-                    Some("Restore cancelled. Changes may have been applied.".into());
+                workspace.profiles[index]
+                    .session
+                    .report_restore("Restore cancelled. Changes may have been applied.".into());
                 workspace.queue_schema_refresh(index, false, cx);
                 assert!(workspace.profiles[index].refreshing_schema());
             });
