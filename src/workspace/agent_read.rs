@@ -680,15 +680,22 @@ fn shaped(
     // the sample to JSON and render spatial cells after snapshot capture.
     let rows = result.rows.len();
     let total = row_total(&result);
+    let mut prefix = None;
+    if let Some(Ok(read)) = &outcome {
+        let kept = read.data.rows.len();
+        if kept < rows {
+            prefix = Some(format!(
+                "Snapshot size budget reached. Kept the first {kept} of {rows} fetched rows. Prefer SQL aggregation."
+            ));
+            result.rows.truncate(kept);
+        }
+    }
+    let rows = result.rows.len();
     if preview {
         result.rows.truncate(board_data::PREVIEW.sample_rows);
     }
     let mut table = table_of(engine, &result);
     table.total = total;
-    let rows = match &outcome {
-        Some(Ok(read)) => read.data.rows.len(),
-        _ => rows,
-    };
     let more = match total {
         result::Total::Exact(total) => total > rows,
         result::Total::AtLeast(_) => true,
@@ -699,14 +706,15 @@ fn shaped(
     );
     // The rows the byte budget dropped were not sent, so they are not counted.
     let summary;
-    let note = if rows > table.rows.len() {
+    let note = if rows > table.rows.len() || prefix.is_some() {
         summary = format!(
-            "Preview only. {} {rows} fetched rows{}.",
+            "Preview only. {} {rows} fetched row{}{}.",
             if matches!(outcome, Some(Ok(_))) {
                 "Dashboard has"
             } else {
                 "Showing up to five of"
             },
+            if rows == 1 { "" } else { "s" },
             if more { " (capped)" } else { "" }
         );
         Some(summary.as_str())
@@ -714,10 +722,11 @@ fn shaped(
         note
     };
     let combined;
-    let note = if files || fallback.is_some() {
+    let note = if files || fallback.is_some() || prefix.is_some() {
         combined = [
             files.then_some(crate::db::data_file::FILES_NOTE),
             note,
+            prefix.as_deref(),
             fallback,
         ]
         .into_iter()
@@ -1632,13 +1641,11 @@ fn read_on(
     let result = result
         .map(|result| {
             let outcome =
-                snapshot.map(|read| read.map_err(String::from)?.capture(&result, limit).map(Box::new));
+                snapshot.map(|read| read.map_err(String::from)?.capture(&result, limit, preview).map(Box::new));
             let fallback = if origin.as_ref().is_some_and(|o| o.kept_default) {
                 Some("The user chose the 2,000-row limit. Do not request more again for this plot.")
             } else if extended && requested > limit {
                 Some("Insufficient or unknown memory headroom. Kept the default limit. Prefer SQL aggregation.")
-            } else if matches!(&outcome, Some(Ok(read)) if read.data.rows.len() < result.rows.len()) {
-                Some("Snapshot size budget reached. Kept the default limit. Prefer SQL aggregation.")
             } else {
                 None
             };
@@ -3411,6 +3418,30 @@ mod tests {
             audited_open_error("no route to db.internal", &["db.internal".to_string()]),
             "no route to [hidden]"
         );
+    }
+
+    #[test]
+    fn preview_notice_reports_the_kept_prefix_and_samples_only_those_rows() {
+        let read = chat_result::ResultSet::for_test(1, "first");
+        let id = read.id.clone();
+        let result = db::result(&["name"], &[&[Some("first")], &[Some("omitted")]]);
+        let reply = shaped(
+            Engine::Sqlite,
+            result,
+            Some(Ok(Box::new(read))),
+            true,
+            false,
+            None,
+        );
+        assert!(
+            reply.text.contains("Kept the first 1 of 2 fetched rows"),
+            "{}",
+            reply.text
+        );
+        assert!(reply.text.contains("Dashboard has 1 fetched row (capped)"));
+        assert!(reply.text.contains(&id));
+        assert!(!reply.text.contains("omitted"));
+        assert_eq!(reply.capture.unwrap().sample_input().rows.len(), 1);
     }
 
     #[test]

@@ -134,6 +134,7 @@ impl<'a> SnapshotRead<'a> {
         self,
         result: &db::QueryResult,
         limit: usize,
+        preview: bool,
     ) -> Result<ResultSet, String> {
         let Self {
             profile_id,
@@ -153,13 +154,10 @@ impl<'a> SnapshotRead<'a> {
         if result.rows.len() > limit {
             return Err("row limit exceeded".into());
         }
-        // A wide result can hit the byte or cell guard before the requested
-        // row count. Keep a usable default prefix if that still fits.
-        let (data, serialized_bytes) = match board_data::bounded_preview(result, limit) {
-            Err(_) if result.rows.len() > board_data::LIMIT => {
-                board_data::bounded_with_size(result)?
-            }
-            other => other?,
+        let (data, serialized_bytes) = if preview {
+            board_data::chat_preview(result, limit)?
+        } else {
+            board_data::bounded_preview(result, limit)?
         };
         let mut nonce = [0_u8; 16];
         SystemRandom::new()
@@ -336,6 +334,39 @@ mod tests {
     }
 
     #[test]
+    fn wide_default_preview_keeps_the_largest_fitting_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wide.db");
+        rusqlite::Connection::open(&path).unwrap();
+        let config = ConnectionConfig::Sqlite {
+            path: path.to_string_lossy().into_owned(),
+            statement_timeout: 5,
+        };
+        let connection = db::Connection::open_for_agent(config.clone()).unwrap();
+        let sql = "SELECT 1 AS wide";
+        let mut data = db::result(&["wide"], &[]);
+        let value = "x".repeat(2500);
+        data.rows = vec![db::Row::new([Some(value.as_str())]).unwrap(); board_data::LIMIT];
+        data.bytes = value.len() * data.rows.len();
+        let receipt = SnapshotRead::check("demo", &config, &connection, sql)
+            .unwrap()
+            .capture(&data, board_data::LIMIT, true)
+            .unwrap();
+        let kept = receipt.data.rows.len();
+        assert!(!receipt.id.is_empty());
+        assert!(kept > 0 && kept < data.rows.len());
+        assert_eq!(receipt.data.capped_from, Some(data.rows.len()));
+        assert!(board_data::bounded_preview(&data, kept + 1).is_err());
+        // Ordinary tool reads keep their complete reply and no partial receipt.
+        assert!(
+            SnapshotRead::check("demo", &config, &connection, sql)
+                .unwrap()
+                .capture(&data, board_data::LIMIT, false)
+                .is_err()
+        );
+    }
+
+    #[test]
     fn receipts_are_unique_and_bound_to_one_bounded_read() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sales.db");
@@ -352,7 +383,7 @@ mod tests {
         let capture = |statement: &str, data: &db::QueryResult| {
             SnapshotRead::check("demo", &config, &connection, statement)
                 .map_err(String::from)?
-                .capture(data, board_data::LIMIT)
+                .capture(data, board_data::LIMIT, false)
         };
         let first = capture(sql, &result).unwrap();
         assert_eq!(first.id.len(), 32);

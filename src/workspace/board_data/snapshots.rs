@@ -14,6 +14,8 @@ pub(in crate::workspace) struct Entry {
     pub(in crate::workspace) rows: usize,
     pub(in crate::workspace) datasets: usize,
     pub(in crate::workspace) linked: bool,
+    #[serde(skip)]
+    pub(in crate::workspace) damaged: bool,
 }
 
 impl Entry {
@@ -23,6 +25,7 @@ impl Entry {
             rows: board.datasets().map(|r| r.rows.len()).sum(),
             datasets: board.extra.len() + 1,
             linked: board.refresh.is_some(),
+            damaged: false,
         }
     }
 }
@@ -83,17 +86,45 @@ pub(super) fn list(owner: &Owner) -> Result<Vec<File>, String> {
         if key.len() != 32 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
             continue;
         }
-        if files.len() >= MAX_BOARDS || !item.file_type().is_ok_and(|f| f.is_file()) {
-            return Err(INVALID.into());
-        }
         let path = item.path();
-        let mut reader = BufReader::new(fs::File::open(&path).map_err(|_| INVALID)?);
-        files.push(File {
-            path,
-            header: header(&mut reader)?,
+        // Never follow links or open a pipe/device while listing snapshots.
+        // A matching link can be unlinked explicitly, a directory cannot.
+        let kind = item.file_type().map_err(|_| INVALID)?;
+        if !kind.is_file() && !kind.is_symlink() {
+            continue;
+        }
+        let header = if kind.is_file() {
+            fs::File::open(&path).ok()
+        } else {
+            None
+        }
+        .and_then(|file| header(&mut BufReader::new(file)).ok())
+        .unwrap_or_else(|| {
+            // Keep the ordinary stale-write check for a repaired or
+            // replaced file while the removal confirmation is open.
+            let stamp = item.metadata().ok().map(|m| (m.len(), m.modified().ok()));
+            Header {
+                revision: format!("{stamp:?}"),
+                entry: Entry {
+                    name: format!("Damaged dashboard ({key})"),
+                    rows: 0,
+                    datasets: 0,
+                    linked: false,
+                    damaged: true,
+                },
+            }
         });
+        files.push(File { path, header });
     }
-    files.sort_by(|a, b| a.header.entry.name.cmp(&b.header.entry.name));
+    // Keep all existing files accessible for recovery. Library::replace
+    // enforces MAX_BOARDS on every save, including after external copies.
+    files.sort_by(|a, b| {
+        a.header
+            .entry
+            .name
+            .cmp(&b.header.entry.name)
+            .then_with(|| a.path.cmp(&b.path))
+    });
     Ok(files)
 }
 
@@ -123,7 +154,8 @@ impl File {
     }
 
     pub(super) fn read(&self) -> Result<Board, String> {
-        if !fs::symlink_metadata(&self.path).is_ok_and(|m| m.is_file()) {
+        if self.header.entry.damaged || !fs::symlink_metadata(&self.path).is_ok_and(|m| m.is_file())
+        {
             return Err(INVALID.into());
         }
         let file = fs::File::open(&self.path).map_err(|_| INVALID)?;

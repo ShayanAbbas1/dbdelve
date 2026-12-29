@@ -495,9 +495,10 @@ aggregation** rejects the original and asks the agent to group the data in SQL.
 
 DBDelve checks memory before an extended fetch. Low or unknown headroom
 restores the default cap. Agent previews and live editing have a 4 MiB
-combined data budget and a 512-column limit. If a larger preview exceeds
-the budget, DBDelve keeps the first 2,000 rows only when they fit. Manual
-refresh settings never change an agent's permission.
+combined data budget and a 512-column limit. When a preview exceeds the byte
+budget, DBDelve keeps as many complete rows as fit, in order, and tells the
+agent how many it kept. If even one row is too large, aggregate in SQL.
+Manual refresh settings never change an agent's permission.
 
 Read each chart’s row label alongside the plotted point count and any
 partial or skipped warnings. “First 2,000 rows · 12 points” means 12 points

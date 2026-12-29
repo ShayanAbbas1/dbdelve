@@ -2254,10 +2254,14 @@ impl Studio {
                                 .min_w_0()
                                 .child(title(board.name.clone()))
                                 .child(
-                                    line(format!(
-                                        "{source}   ·   {}",
-                                        summarize_rows(board.rows, board.datasets)
-                                    ))
+                                    line(if board.damaged {
+                                        "Cannot read the saved file.".to_owned()
+                                    } else {
+                                        format!(
+                                            "{source}   ·   {}",
+                                            summarize_rows(board.rows, board.datasets)
+                                        )
+                                    })
                                     .text_color(t.text_muted),
                                 ),
                         )
@@ -2269,6 +2273,7 @@ impl Studio {
                                 Control::Compact,
                                 t,
                             )
+                            .debug_selector(move || format!("remove-board-{i}"))
                             .on_click(cx.listener(
                                 move |w, _, window, cx| {
                                     if remove(w) {
@@ -2277,23 +2282,25 @@ impl Studio {
                                 },
                             )),
                         )
-                        .child(
-                            button(
-                                ("board-load", i),
-                                "Open",
-                                Tone::Primary,
-                                Control::Standard,
-                                t,
+                        .when(!board.damaged, |el| {
+                            el.child(
+                                button(
+                                    ("board-load", i),
+                                    "Open",
+                                    Tone::Primary,
+                                    Control::Standard,
+                                    t,
+                                )
+                                .debug_selector(move || format!("board-load-{i}"))
+                                .on_click(cx.listener(
+                                    move |w, _, window, cx| {
+                                        if load(w) {
+                                            w.board_action(Action::Load(i), window, cx)
+                                        }
+                                    },
+                                )),
                             )
-                            .debug_selector(move || format!("board-load-{i}"))
-                            .on_click(cx.listener(
-                                move |w, _, window, cx| {
-                                    if load(w) {
-                                        w.board_action(Action::Load(i), window, cx)
-                                    }
-                                },
-                            )),
-                        ),
+                        }),
                 ),
             );
         }

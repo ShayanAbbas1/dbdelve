@@ -60287,6 +60287,42 @@ fn dashboard_manual_limits_use_the_shared_control_and_no_limit_keeps_every_row(
 }
 
 #[gpui::test]
+fn dashboard_damaged_snapshot_requires_explicit_removal(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        resize_to(&workspace, cx, 1350., false);
+        run_in_front(&workspace, cx, "SELECT name, id FROM birds ORDER BY id");
+        click_selector(cx, "chart-results");
+        click_selector(cx, "new-board");
+        click_selector(cx, "board-save");
+        click_selector(cx, "board-save-confirm");
+        click_selector(cx, "board-close");
+        let key = workspace.read_with(cx, |w, _| w.profile().unwrap().config.snapshot_key());
+        let hash = ring::digest::digest(&ring::digest::SHA256, format!("{key}:e2e").as_bytes());
+        let damaged = store::query_directory("e2e").unwrap().join(format!(
+            ".boards-v3-{}-{:032x}.jsonl",
+            hex::encode(hash),
+            1
+        ));
+        std::fs::write(&damaged, b"broken\n").unwrap();
+        click_selector(cx, "dashboard");
+        click_selector(cx, "open-boards");
+        assert!(cx.debug_bounds("board-load-0").is_none());
+        assert!(cx.debug_bounds("board-load-1").is_some());
+        click_selector(cx, "remove-board-0");
+        assert_eq!(std::fs::read(&damaged).unwrap(), b"broken\n");
+        click_selector(cx, "board-remove-confirm");
+        assert!(!damaged.exists());
+        click_selector(cx, "board-load-0");
+        assert_eq!(
+            workspace.read_with(cx, |w, _| w.board().unwrap().row_count()),
+            2
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn a_live_board_opens_saved_rows_and_refreshes_only_after_review(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
@@ -61296,11 +61332,25 @@ fn dashboard_preview_expansion_requires_a_fresh_choice_and_never_sends_extra_row
         drive_until(cx, |cx| !pending_calls(&workspace, cx).is_empty());
         approve_front(cx);
         let reply = dashboard_mcp_reply(&workspace, cx, wide);
-        assert!(
-            reply.contains("Dashboard has 2000 fetched rows (capped)")
-                && (reply.contains("Snapshot size budget") || reply.contains("memory headroom")),
-            "{reply}"
-        );
+        let kept: usize = reply
+            .split_once("Dashboard has ")
+            .unwrap()
+            .1
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        if reply.contains("memory headroom") {
+            assert_eq!(kept, 2000);
+        } else {
+            assert!((2001..10_000).contains(&kept), "{reply}");
+            assert!(
+                reply.contains(&format!("Kept the first {kept} of")),
+                "{reply}"
+            );
+        }
+        assert!(reply.contains("fetched rows (capped)"), "{reply}");
         let small = dashboard_mcp_reply(&workspace, cx, request(7));
         assert!(
             small.contains("Dashboard has 7 fetched rows (capped)"),
@@ -61387,7 +61437,7 @@ fn dashboard_preview_keeps_the_full_local_page_and_sends_only_five_rows(cx: &mut
             });
         }
         // Exactly 16 rows of 256 KiB reach the byte guard. JSON overhead
-        // puts the snapshot over budget, so even this prefix gets no ID.
+        // puts the last row over budget. The first 15 still get a receipt.
         let wide = dashboard_mcp_reply(
             &workspace,
             cx,
@@ -61397,11 +61447,28 @@ fn dashboard_preview_keeps_the_full_local_page_and_sends_only_five_rows(cx: &mut
                 "sql":"WITH RECURSIVE series(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM series WHERE i < 50) SELECT printf('%0262144d', i) AS payload FROM series"}),
             ),
         );
-        assert!(wide.contains("16 fetched rows (capped)"), "{wide}");
         assert!(
-            wide.contains("result_id: none") && wide.contains("4 MiB"),
+            wide.contains("Dashboard has 15 fetched rows (capped)"),
             "{wide}"
         );
+        assert!(
+            wide.contains("Kept the first 15 of 16 fetched rows"),
+            "{wide}"
+        );
+        let id = wide
+            .lines()
+            .last()
+            .unwrap()
+            .strip_prefix("DBDelve result_id: ")
+            .unwrap();
+        drive_until(cx, |cx| {
+            workspace.read_with(cx, |w, _| {
+                w.agent
+                    .mcp_results
+                    .iter()
+                    .any(|(_, r)| r.id == id && r.data.rows.len() == 15)
+            })
+        });
         quit(workspace, cx);
     });
 }

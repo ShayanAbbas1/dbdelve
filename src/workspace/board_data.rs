@@ -202,25 +202,59 @@ mod dataset {
         sample(data).serialize(serializer)
     }
 
+    // Count the bytes that would actually be persisted, including
+    // escaping, without allocating a second potentially multi-MiB copy.
+    struct Counter(usize);
+    impl std::io::Write for Counter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if buf.len() > MAX_DATA - self.0 {
+                return Err(std::io::Error::other(LARGE));
+            }
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    // Count the header once, then each complete row and its separating comma.
+    // This also accounts for JSON escaping, NULLs and the coverage marker.
+    pub(super) fn fitting_prefix(data: &db::QueryResult) -> Result<usize, String> {
+        if data.columns.is_empty()
+            || data.columns.len() > MAX_COLUMNS
+            || data.rows.iter().any(|row| row.len() != data.columns.len())
+        {
+            return Err(LARGE.into());
+        }
+        let mut header = sample(data);
+        header.rows = &[];
+        if header.stopped.is_none() && header.capped_from.is_none() {
+            header.capped_from = Some(data.rows.len());
+        }
+        let mut count = Counter(0);
+        serde_json::to_writer(&mut count, &header).map_err(|_| LARGE)?;
+        for (i, row) in data.rows.iter().enumerate() {
+            if i > 0 {
+                count.0 += 1;
+            }
+            if count.0 >= MAX_DATA || serde_json::to_writer(&mut count, row).is_err() {
+                return Ok(i);
+            }
+        }
+        // A numeric capped_from can be shorter than the original null.
+        // The full result already failed, so try at most one fewer row.
+        Ok(if data.stopped.is_none() && data.capped_from.is_none() {
+            data.rows.len().saturating_sub(1)
+        } else {
+            data.rows.len()
+        })
+    }
+
     pub(super) fn size(data: &db::QueryResult) -> Result<usize, String> {
         if data.columns.is_empty() || data.rows.iter().any(|row| row.len() != data.columns.len()) {
             return Err(LARGE.into());
-        }
-        // Count the bytes that would actually be persisted, including
-        // escaping, without allocating a second potentially multi-MiB copy.
-        struct Counter(usize);
-        impl std::io::Write for Counter {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                if buf.len() > MAX_DATA - self.0 {
-                    return Err(std::io::Error::other(LARGE));
-                }
-                self.0 += buf.len();
-                Ok(buf.len())
-            }
-
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
         }
         let mut count = Counter(0);
         serde_json::to_writer(&mut count, &sample(data)).map_err(|_| LARGE)?;
@@ -263,6 +297,20 @@ pub(super) fn bounded_with_size(
     result: &db::QueryResult,
 ) -> Result<(Arc<db::QueryResult>, usize), String> {
     bounded_preview(result, LIMIT)
+}
+
+// Only a new chat receipt may shrink to fit. Refreshes must remain strict.
+pub(super) fn chat_preview(
+    result: &db::QueryResult,
+    limit: usize,
+) -> Result<(Arc<db::QueryResult>, usize), String> {
+    bounded_preview(result, limit).or_else(|err| {
+        let kept = dataset::fitting_prefix(result)?;
+        if kept == 0 || kept >= result.rows.len() {
+            return Err(err);
+        }
+        bounded_preview(result, kept)
+    })
 }
 
 pub(super) fn bounded_preview(
@@ -1000,13 +1048,14 @@ impl Library {
     // snapshots. Never rewrite the older file to disambiguate display names.
     fn relabel(&mut self) {
         let mut names: HashSet<_> = self.boards.iter().map(|b| b.name.clone()).collect();
+        let mut suffixes = std::collections::HashMap::new();
         self.labels = self
             .snapshots
             .iter()
             .map(|file| {
                 let mut summary = file.entry();
                 let original = summary.name.clone();
-                let mut i = 2;
+                let i = suffixes.entry(original.clone()).or_insert(2);
                 while !names.insert(summary.name.clone()) {
                     let suffix = format!(" ({i})");
                     let prefix = original
@@ -1014,7 +1063,7 @@ impl Library {
                         .take(100 - suffix.len())
                         .collect::<String>();
                     summary.name = format!("{}{suffix}", prefix.trim_end());
-                    i += 1;
+                    *i += 1;
                 }
                 summary
             })
@@ -1086,6 +1135,11 @@ impl Library {
     ) -> Result<(), String> {
         let index = self.boards.iter().position(|b| b.name == name);
         let external = self.labels.iter().position(|b| b.name == name);
+        if board.is_some() && external.is_some_and(|i| self.labels[i].damaged) {
+            return Err(
+                "Choose another name. A damaged board can only be removed explicitly.".into(),
+            );
+        }
         let existing = index.is_some() || external.is_some();
         if board.is_none() && !existing {
             return Err("This board is no longer available.".into());
@@ -1276,6 +1330,95 @@ mod tests {
                 .all(|b| b.source.len() <= 16 * 1024 && b.extra.len() < 3)
         );
         serde_json::to_string_pretty(boards).unwrap()
+    }
+
+    #[test]
+    fn preview_one_byte_over_budget_keeps_all_but_the_last_row() {
+        let mut data = db::result(&["wide"], &[&[Some("")][..]; 16]);
+        let value = "x".repeat(MAX_DATA + 1 - dataset::size(&data).unwrap());
+        data.rows[0] = db::Row::new([Some(value.as_str())]).unwrap();
+        data.bytes = value.len();
+        assert!(bounded_preview(&data, LIMIT).is_err());
+        let (prefix, bytes) = chat_preview(&data, LIMIT).unwrap();
+        assert_eq!(prefix.rows.len(), 15);
+        assert_eq!(prefix.capped_from, Some(16));
+        assert_eq!(bytes, dataset::size(&prefix).unwrap());
+        data.rows[0] = db::Row::new([Some("x".repeat(MAX_DATA))]).unwrap();
+        assert!(chat_preview(&data, LIMIT).is_err());
+    }
+
+    #[test]
+    fn damaged_snapshot_is_removable_without_blocking_the_library() {
+        store::tests::with_home(|| {
+            let config = save_dashboard_profile("shop", "shop.sqlite");
+            let open = || Library::open("shop", &config).unwrap();
+            let mut good = board(&config);
+            good.row_limit = None;
+            open().save(good.clone()).unwrap();
+            let dir = store::query_directory("shop").unwrap();
+            let damaged = dir.join(format!(
+                ".boards-v3-{}-{:032x}.jsonl",
+                target("shop", &config),
+                0
+            ));
+            std::fs::write(&damaged, b"broken\n").unwrap();
+            let mut library = open();
+            let labels: Vec<_> = library.entries().map(|e| e.name).collect();
+            assert_eq!(labels.len(), 2);
+            let valid = labels.iter().position(|n| n == &good.name).unwrap();
+            assert_eq!(library.load_at(valid).unwrap().name, good.name);
+            let bad = &labels[1 - valid];
+            assert!(bad.contains("Damaged"));
+            assert!(library.load_at(1 - valid).is_err());
+            good.name.clone_from(bad);
+            assert!(library.save(good).is_err());
+            assert_eq!(std::fs::read(&damaged).unwrap(), b"broken\n");
+            // A repair in another window invalidates a pending removal.
+            let original = std::fs::read_dir(&dir)
+                .unwrap()
+                .flatten()
+                .find(|f| f.path() != damaged && f.path().extension().is_some_and(|e| e == "jsonl"))
+                .unwrap()
+                .path();
+            std::fs::copy(original, &damaged).unwrap();
+            assert!(library.remove(bad).is_err());
+            assert!(damaged.exists());
+            std::fs::write(&damaged, b"broken\n").unwrap();
+            open().remove(bad).unwrap();
+            assert!(!damaged.exists());
+            assert_eq!(open().entries().count(), 1);
+        });
+    }
+
+    #[test]
+    fn excess_snapshot_files_allow_recovery_without_raising_the_save_limit() {
+        store::tests::with_home(|| {
+            let config = save_dashboard_profile("shop", "shop.sqlite");
+            let mut good = board(&config);
+            good.row_limit = None;
+            Library::open("shop", &config)
+                .unwrap()
+                .save(good.clone())
+                .unwrap();
+            let dir = store::query_directory("shop").unwrap();
+            let base = format!(".boards-v3-{}-", target("shop", &config));
+            let original = std::fs::read_dir(&dir)
+                .unwrap()
+                .flatten()
+                .find(|f| f.file_name().to_string_lossy().starts_with(&base))
+                .unwrap()
+                .path();
+            for i in 0..MAX_BOARDS {
+                std::fs::copy(&original, dir.join(format!("{base}{i:032x}.jsonl"))).unwrap();
+            }
+            let mut library = Library::open("shop", &config).unwrap();
+            assert_eq!(library.entries().count(), MAX_BOARDS + 1);
+            good.name = "New".into();
+            assert!(library.save(good).is_err());
+            let first = library.load_at(0).unwrap();
+            library.remove(&first.name).unwrap();
+            assert_eq!(library.entries().count(), MAX_BOARDS);
+        });
     }
 
     #[test]
