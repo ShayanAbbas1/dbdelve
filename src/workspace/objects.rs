@@ -968,7 +968,7 @@ impl Workspace {
             );
             return;
         }
-        if !self.make_front(&node.profile, cx) {
+        if !self.focus_for_draft(&node.profile, cx) {
             return;
         }
         let Some(profile) = self.profile() else {

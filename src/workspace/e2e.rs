@@ -35393,6 +35393,48 @@ fn table_maintenance_rechecks_access_before_creating_a_tab(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+fn table_maintenance_leaves_background_batches_parked(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = a_in_front_of_b(cx, "view_mode = \"complex\"");
+        let parked = workspace.update_in(cx, |workspace, window, cx| {
+            let b = workspace.profiles.iter_mut().find(|p| p.id == "b").unwrap();
+            let parked = (b.session.active, b.generation);
+            b.session.parked.push(parked);
+            let leaf = explorer::ExplorerLeaf {
+                target: explorer::ExplorerTarget::Relation {
+                    schema_index: 0,
+                    relation_index: 0,
+                },
+                kind: ObjectKind::Relation(RelationKind::Table),
+                size: None,
+            };
+            let node = workspace
+                .row_node(
+                    "b",
+                    None,
+                    &explorer::relation_row("main", "birds"),
+                    Some(leaf),
+                )
+                .unwrap();
+            let check = workspace
+                .table_maintenance(&node)
+                .into_iter()
+                .find(|action| action.label() == "Check Table Integrity…")
+                .unwrap();
+            workspace.run_node_action(&node, check, window, cx);
+            parked
+        });
+        settle(cx);
+        assert_eq!(front_profile(&workspace, cx), "b");
+        assert!(buffer(&workspace, cx).contains("pragma_integrity_check('birds'"));
+        workspace.read_with(cx, |workspace, _| {
+            assert_eq!(workspace.profile().unwrap().session.parked, [parked]);
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn table_maintenance_binds_the_selected_database(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = two_databases_each_holding_t(cx);

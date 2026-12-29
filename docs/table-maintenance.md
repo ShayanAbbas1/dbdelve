@@ -10,7 +10,7 @@ Close the tab to discard a draft without running it.
 
 | Database | Commands | What to expect |
 | --- | --- | --- |
-| PostgreSQL | Analyze Table, Vacuum Table | Refresh planner statistics or recover space for reuse. Run vacuum outside a transaction. A partitioned parent can include its partitions. |
+| PostgreSQL | Analyze Table, Vacuum Table | Refresh planner statistics or recover space for reuse. Run vacuum outside a transaction. A parent table can include its partitions or inheritance children. |
 | MySQL and MariaDB | Analyze Table, Optimize Table, Check Table | Refresh statistics, reorganize storage or check the table. These commands can commit an open transaction. Optimization can lock or rebuild the table. Check the returned status and any notes from the storage engine. |
 | SQLite | Analyze Table, Check Table Integrity | Refresh planner statistics or check the selected table and its indexes. The integrity check returns `ok` or a list of problems. It does not check foreign keys. |
 | DuckDB | Analyze Table | Refresh statistics used to plan joins. |
