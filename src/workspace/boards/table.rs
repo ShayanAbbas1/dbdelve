@@ -1,6 +1,21 @@
 //! Paging stays local to one dataset, even when reads differ in size.
 use super::*;
 
+pub(super) fn caption(unit: &str, page: std::ops::Range<usize>, total: usize) -> String {
+    let total = group_thousands(total as u64);
+    if page.is_empty() {
+        return format!("0 {}s", unit.to_ascii_lowercase());
+    }
+    let first = group_thousands((page.start + 1) as u64);
+    if page.len() == 1 {
+        return format!("{unit} {first} of {total}");
+    }
+    format!(
+        "{unit}s {first}–{} of {total}",
+        group_thousands(page.end as u64)
+    )
+}
+
 impl Projection {
     // Bound the number of mounted cells even for a 512-column result.
     // A new page gets its own scroll context, starting at its first column.
@@ -60,13 +75,8 @@ impl Projection {
         let mut footer = strip().flex_wrap();
         if data.columns.len() > TABLE_COLUMNS {
             footer = footer.child(
-                line(format!(
-                    "Columns {}–{} of {}",
-                    columns.start + 1,
-                    columns.end,
-                    data.columns.len()
-                ))
-                .text_color(t.text_muted),
+                line(caption("Column", columns.clone(), data.columns.len()))
+                    .text_color(t.text_muted),
             );
             for (name, path, tip, disabled, page) in [
                 (
@@ -105,15 +115,7 @@ impl Projection {
         div().flex().flex_col().gap(px(8.)).child(body).child(
             footer
                 .child(div().flex_1())
-                .child(
-                    line(format!(
-                        "Rows {}–{} of {}",
-                        usize::from(end > 0) + start,
-                        end,
-                        self.rows.len()
-                    ))
-                    .text_color(t.text_muted),
-                )
+                .child(line(caption("Row", start..end, self.rows.len())).text_color(t.text_muted))
                 .child(
                     icon_button(
                         ("prev", id),
@@ -161,5 +163,18 @@ impl Projection {
                     })),
                 ),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::caption;
+
+    #[test]
+    fn dashboard_pager_names_single_items_and_empty_results() {
+        assert_eq!(caption("Row", 0..0, 0), "0 rows");
+        assert_eq!(caption("Row", 0..1, 1), "Row 1 of 1");
+        assert_eq!(caption("Column", 12..13, 13), "Column 13 of 13");
+        assert_eq!(caption("Row", 6..12, 123_457), "Rows 7–12 of 123,457");
     }
 }

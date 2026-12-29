@@ -160,7 +160,11 @@ impl Rows {
             }
             out.push_str("</tr>");
         }
-        write!(out, "</tbody></table></div><p class='caption'>Rows {}–{end} of {} · Columns {}–{} of {}</p>",
-            start + usize::from(end > 0), self.visible.len(), self.columns.start + 1, self.columns.end, self.data.columns.len()).unwrap();
+        write!(
+            out,
+            "</tbody></table></div><p class='caption'>{}</p>",
+            self.caption(start..end)
+        )
+        .unwrap();
     }
 }

@@ -5,7 +5,7 @@ use super::board_data::{self, Board, Library, Source};
 use super::result_chart::{self as chart, Snapshot, number, operand, short};
 use super::visual::{self, Aggregate, Card, Kind};
 use super::*;
-use crate::ui::{choice_button, icon_label_button};
+use crate::ui::{choice_button, icon_label_button, rows_label};
 use gpui::SharedString;
 use gpui_component::input::{Editor, EditorState, InputEvent, Textarea, TextareaState};
 use std::sync::{
@@ -46,33 +46,30 @@ fn dataset_summary(board: &Board) -> String {
 }
 
 fn summarize_rows(rows: usize, count: usize) -> String {
-    let rows = group_thousands(rows as u64);
+    let label = rows_label(rows);
     if count == 1 {
-        format!("{rows} rows")
+        label
     } else {
-        format!("{rows} rows across {count} datasets")
+        format!("{label} across {count} datasets")
     }
 }
 
 fn coverage(data: &db::QueryResult, visible: usize) -> String {
-    let shown = group_thousands(visible as u64);
-    let total = group_thousands(data.rows.len() as u64);
+    let total = data.rows.len();
     let loaded = if let Some(n) = data
         .capped_from
-        .filter(|n| data.stopped.is_none() && *n > data.rows.len())
+        .filter(|n| data.stopped.is_none() && *n > total)
     {
-        format!("{total} of {} rows loaded", group_thousands(n as u64))
+        format!("{} loaded", row_readout(total, n))
     } else if data.stopped.is_some() || data.capped_from.is_some() {
-        format!("{total} rows loaded · Partial result")
-    } else if visible != data.rows.len() {
-        return format!("{shown} of {total} rows");
+        format!("{} loaded · Partial result", rows_label(total))
     } else {
-        return format!("{total} rows");
+        return row_readout(visible, total);
     };
-    if visible == data.rows.len() {
+    if visible == total {
         loaded
     } else {
-        format!("{shown} shown · {loaded}")
+        format!("{} shown · {loaded}", group_thousands(visible as u64))
     }
 }
 
@@ -1845,6 +1842,12 @@ impl Canvas {
         if count == 0 {
             return Some("Empty grid page".into());
         }
+        if count == 1 {
+            return Some(format!(
+                "Grid row {}",
+                group_thousands(offset.saturating_add(1) as u64)
+            ));
+        }
         Some(format!(
             "Grid rows {}–{}",
             group_thousands(offset.saturating_add(1) as u64),
@@ -2304,10 +2307,13 @@ impl Studio {
         for (dataset, data) in canvas.board.datasets().enumerate() {
             if canvas.sets.len() > 1 {
                 columns = columns.child(
-                    line(format!("Dataset {dataset}  ·  {} rows", data.rows.len()))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .py(px(6.))
-                        .text_color(t.accent),
+                    line(format!(
+                        "Dataset {dataset}  ·  {}",
+                        rows_label(data.rows.len())
+                    ))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .py(px(6.))
+                    .text_color(t.accent),
                 );
             }
             for (i, column) in data.columns.iter().enumerate() {
@@ -2669,14 +2675,14 @@ impl Studio {
                             .any(|s| s.data.capped_from.is_some() || s.data.stopped.is_some()))
                 {
                     let text = match limit {
+                        Some(1) if shrinking => {
+                            "Refresh keeps only the first row per query.".into()
+                        }
                         Some(n) if shrinking => format!(
-                            "Refresh replaces larger results with at most the first {} rows per query.",
-                            group_thousands(n as u64)
+                            "Refresh replaces larger results with at most the first {} per query.",
+                            rows_label(n)
                         ),
-                        Some(n) => format!(
-                            "Refresh loads up to {} rows per query.",
-                            group_thousands(n as u64)
-                        ),
+                        Some(n) => format!("Refresh loads up to {} per query.", rows_label(n)),
                         None => {
                             "No row limit on refresh. The current result is partial.".to_owned()
                         }
@@ -2723,7 +2729,7 @@ impl Studio {
                         ));
                     }
                     review = review.child(format!(
-                        "Save the definition and all {} locally on this connection, including filtered-out rows.",
+                        "Save the definition and {} locally on this connection, including filtered-out rows.",
                         dataset_summary(board)
                     ));
                     if board.refresh.is_some() {
@@ -2957,6 +2963,13 @@ mod tests {
         assert_eq!(coverage(&data, 2), "2 rows loaded · Partial result");
         data.capped_from = None;
         assert_eq!(coverage(&data, 2), "2 rows loaded · Partial result");
+        data.rows.truncate(1);
+        assert_eq!(coverage(&data, 1), "1 row loaded · Partial result");
+        data.stopped = None;
+        assert_eq!(coverage(&data, 1), "1 row");
+        assert_eq!(coverage(&data, 0), "0 of 1 row");
+        assert_eq!(summarize_rows(1, 1), "1 row");
+        assert_eq!(summarize_rows(1, 2), "1 row across 2 datasets");
     }
 
     #[test]

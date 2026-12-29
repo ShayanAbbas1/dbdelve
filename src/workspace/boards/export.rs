@@ -28,6 +28,14 @@ impl From<&Projection> for Rows {
 }
 
 impl Rows {
+    fn caption(&self, page: std::ops::Range<usize>) -> String {
+        format!(
+            "{} · {}",
+            table::caption("Row", page, self.visible.len()),
+            table::caption("Column", self.columns.clone(), self.data.columns.len())
+        )
+    }
+
     fn csv(&self) -> Vec<u8> {
         let mut csv = String::new();
         for row in std::iter::once(None).chain(self.visible.iter().copied().map(Some)) {
@@ -543,21 +551,7 @@ impl Panel<'_> {
                         );
                     }
                 }
-                text(
-                    out,
-                    0.,
-                    h - 3.,
-                    w,
-                    12.,
-                    MUTED,
-                    &format!(
-                        "{} of {} rows   ·   {} of {} columns",
-                        end - start,
-                        set.visible.len(),
-                        set.columns.len(),
-                        set.data.columns.len()
-                    ),
-                );
+                text(out, 0., h - 3., w, 12., MUTED, &set.caption(start..end));
             }
             Content::Ranking(rank) => {
                 let max = rank.displayed().map(|(_, v, _)| v.abs()).fold(0., f64::max);

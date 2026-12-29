@@ -83,7 +83,7 @@ use crate::{
     ui::{
         Code, Control, Tone, button, choice_button, chord_for, chord_hint, code_highlights,
         compact_count, group_thousands, icon_button, icon_label_button, keycap_text, keycaps,
-        kind_color, object_icon, reconnect_button, row_icon, section_label,
+        kind_color, object_icon, reconnect_button, row_icon, rows_label, section_label,
     },
     workspace::{DdlText, error_in_buffer},
 };
@@ -4444,7 +4444,6 @@ pub(crate) fn row_limit_menu(
             )
             .into_any_element();
     }
-    let rows_label = |rows: usize| format!("{} rows", group_thousands(rows as u64));
     let label = limit.map_or_else(|| "No limit".to_string(), rows_label);
     let pick = move |rows: Option<usize>| -> Box<dyn gpui::Action> {
         match target {

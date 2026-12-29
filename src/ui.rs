@@ -1862,6 +1862,10 @@ pub(crate) fn group_digits(digits: &str) -> String {
     grouped
 }
 
+pub(crate) fn rows_label(rows: usize) -> String {
+    row_readout(rows, rows)
+}
+
 /// The row count for the status bar.
 ///
 /// A restored snapshot keeps at most [`store::GRID_ROW_CAP`] rows of what the
@@ -2409,6 +2413,8 @@ mod tests {
         // Nothing was trimmed: the count it always was.
         assert_eq!(row_readout(842, 842), "842 rows");
         assert_eq!(row_readout(1, 1), "1 row");
+        assert_eq!(rows_label(1), "1 row");
+        assert_eq!(rows_label(123_457), "123,457 rows");
         assert_eq!(row_readout(0, 0), "0 rows");
         // A snapshot written before `total_rows` was kept reports zero over
         // rows it can still show, and must not read as "5,000 of 0".

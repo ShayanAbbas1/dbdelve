@@ -71,7 +71,7 @@ use crate::{
     ui::{
         Control, Tone, chord_for, group_thousands, highlighted, icon_button, key_chip,
         keycap_parts, keycaps, kind_color, object_icon, one_line, raised_card, row_icon,
-        row_icon_tinted, search_field, status_dot,
+        row_icon_tinted, rows_label, search_field, status_dot,
     },
     update,
     workspace::{ReferenceSource, opacity_for},
@@ -4399,10 +4399,6 @@ pub(crate) fn row_limit_target(session: &Session) -> Option<(LimitTarget, Option
         }
         _ => None,
     }
-}
-
-fn rows_label(rows: usize) -> String {
-    format!("{} rows", group_thousands(rows as u64))
 }
 
 /// What the row limit menu offers, the limit in force marked current.
