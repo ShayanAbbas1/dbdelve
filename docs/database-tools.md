@@ -56,3 +56,6 @@ destination and run the whole script when ready.
 - MySQL and MariaDB copy visible base tables and columns on the server.
   Metadata scripts over 2 MiB are refused. Each table is copied separately. Foreign keys, views, routines, triggers
   and grants are excluded. An error can leave a partial database.
+  If a row has a zero in an AUTO_INCREMENT column, enable
+  `NO_AUTO_VALUE_ON_ZERO` on the session before running the script. Otherwise
+  the insert fails with error 1242 to prevent the server from changing the key.

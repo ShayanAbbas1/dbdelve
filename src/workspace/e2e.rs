@@ -56213,6 +56213,18 @@ fn duplicate_database_stages_a_copy_without_overwriting_the_editor(cx: &mut Test
         );
         duplicate(cx);
         let path = store::dbdelve_directory().unwrap().join("copy.sqlite");
+        workspace.update(cx, |workspace, _| {
+            workspace.profile_mut().unwrap().generation += 1;
+        });
+        cx.simulate_new_path_selection(|_| Some(path.clone()));
+        settle(cx);
+        assert_eq!(query_tab(&workspace, cx, |tab, _, _| tab.id), before);
+        assert!(
+            shown_notice(&workspace, cx)
+                .unwrap()
+                .contains("connection changed")
+        );
+        duplicate(cx);
         cx.simulate_new_path_selection(|_| Some(path.clone()));
         settle(cx);
         assert!(buffer(&workspace, cx).starts_with("VACUUM main INTO "));

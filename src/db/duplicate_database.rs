@@ -124,6 +124,15 @@ pub(super) fn local_storage(engine: Option<&str>) -> bool {
     matches!(engine, Some("InnoDB" | "MyISAM" | "Aria" | "MEMORY"))
 }
 
+/// Fail the INSERT if an AUTO_INCREMENT zero would be renumbered. Check on
+/// the execution session, since its mode and the source rows can both change
+/// after preview. A scalar subquery returning two rows raises error 1242.
+pub(super) fn mysql_zero_guard(quoted_column: &str) -> String {
+    format!(
+        " WHERE IF({quoted_column} = 0 AND FIND_IN_SET('NO_AUTO_VALUE_ON_ZERO', @@SESSION.sql_mode) = 0, (SELECT 1 UNION ALL SELECT 2), 1)"
+    )
+}
+
 fn mysql_copy(engine: Engine, source: &str, rows: &[Row]) -> Result<String, String> {
     if rows.is_empty() {
         return Err("No readable base tables were found in this database.".into());
@@ -132,6 +141,7 @@ fn mysql_copy(engine: Engine, source: &str, rows: &[Row]) -> Result<String, Stri
     let mut sql = format!(
         "-- Select all and run together. Each table is copied separately, without a shared snapshot.\n\
          -- Copies only visible base tables and columns. Excludes foreign keys, views, routines, triggers and grants.\n\
+         -- A zero AUTO_INCREMENT value requires NO_AUTO_VALUE_ON_ZERO. Otherwise error 1242 stops that insert.\n\
          -- DDL commits immediately. Stop on any error to avoid writing into existing tables.\n\
          CREATE DATABASE {destination};\n"
     );
@@ -146,6 +156,7 @@ fn mysql_copy(engine: Engine, source: &str, rows: &[Row]) -> Result<String, Stri
             ));
         }
         let mut columns = Vec::new();
+        let mut guard = String::new();
         for row in table {
             if row.get(0) != Some(source) {
                 return Err("The catalog returned tables from another database.".into());
@@ -157,7 +168,14 @@ fn mysql_copy(engine: Engine, source: &str, rows: &[Row]) -> Result<String, Stri
             }
             // DEFAULT_GENERATED is a writable column with a default.
             if !extra.contains("VIRTUAL GENERATED") && !extra.contains("STORED GENERATED") {
-                columns.push(engine.quote_identifier(column));
+                let quoted = engine.quote_identifier(column);
+                if extra
+                    .split_whitespace()
+                    .any(|attr| attr.eq_ignore_ascii_case("auto_increment"))
+                {
+                    guard = mysql_zero_guard(&quoted);
+                }
+                columns.push(quoted);
             }
         }
         if columns.is_empty() {
@@ -169,7 +187,7 @@ fn mysql_copy(engine: Engine, source: &str, rows: &[Row]) -> Result<String, Stri
         writeln!(sql, "\nCREATE TABLE {to} LIKE {from};").unwrap();
         writeln!(
             sql,
-            "INSERT INTO {to} ({columns}) SELECT {columns} FROM {from};"
+            "INSERT INTO {to} ({columns}) SELECT {columns} FROM {from}{guard};"
         )
         .unwrap();
         if sql.len() > REVIEW_LIMIT {
@@ -232,7 +250,7 @@ mod tests {
             Row::new(["a b", table, "InnoDB", column, extra].map(Some)).unwrap()
         };
         let rows = [
-            row("t", "id", "auto_increment"),
+            row("t", "id", "auto_increment INVISIBLE"),
             row("t", "total", "STORED GENERATED"),
             row("t", "generated", "VIRTUAL GENERATED"),
             row("t", "a x", "INVISIBLE"),
@@ -243,7 +261,7 @@ mod tests {
             assert!(sql.contains("CREATE DATABASE `a b_copy`;"));
             assert!(sql.contains("CREATE TABLE `a b_copy`.`t` LIKE `a b`.`t`;"));
             assert!(sql.contains(
-                "INSERT INTO `a b_copy`.`t` (`id`, `a x`) SELECT `id`, `a x` FROM `a b`.`t`;"
+                "INSERT INTO `a b_copy`.`t` (`id`, `a x`) SELECT `id`, `a x` FROM `a b`.`t` WHERE IF(`id` = 0 AND FIND_IN_SET('NO_AUTO_VALUE_ON_ZERO', @@SESSION.sql_mode) = 0, (SELECT 1 UNION ALL SELECT 2), 1);"
             ));
             assert!(sql.contains("SELECT `created` FROM `a b`.`v`;"));
             assert_eq!(crate::sql::queued_statements(engine, &sql, None).len(), 5);
