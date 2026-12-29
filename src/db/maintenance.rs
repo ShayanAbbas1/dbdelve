@@ -1,0 +1,227 @@
+//! Statements for review in a new query tab. No maintenance runs here.
+use super::{Driver, Engine, RelationKind, Target};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TableMaintenance {
+    Analyze,
+    Vacuum,
+    Optimize,
+    Check,
+    Integrity,
+    UpdateStatistics,
+}
+
+impl TableMaintenance {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Analyze => "Analyze Table…",
+            Self::Vacuum => "Vacuum Table…",
+            Self::Optimize => "Optimize Table…",
+            Self::Check => "Check Table…",
+            Self::Integrity => "Check Table Integrity…",
+            Self::UpdateStatistics => "Update Table Statistics…",
+        }
+    }
+
+    pub(crate) fn advice(self, target: Target) -> &'static str {
+        match self {
+            Self::Integrity => {
+                "Review the SQL, then run it to check this table and its indexes. A healthy table returns “ok”."
+            }
+            Self::Vacuum => {
+                "Review the SQL, then run outside a transaction to reclaim space for reuse."
+            }
+            Self::Optimize => {
+                "Review before running. Optimization can rebuild and lock the table and commit an open transaction."
+            }
+            Self::Check => {
+                "Review before running. Checking the table can lock it and commit an open transaction."
+            }
+            Self::Analyze if matches!(target.engine, Engine::MySql | Engine::MariaDb) => {
+                "Review before running. Updating statistics can commit an open transaction."
+            }
+            Self::Analyze | Self::UpdateStatistics => {
+                "Review the SQL, then run it to update query planner statistics."
+            }
+        }
+    }
+}
+
+impl Target {
+    pub(crate) fn table_maintenance(
+        self,
+        kind: RelationKind,
+        full: bool,
+    ) -> &'static [TableMaintenance] {
+        use TableMaintenance::*;
+        if self.driver != Driver::BuiltIn
+            || !matches!(kind, RelationKind::Table | RelationKind::PartitionedTable)
+        {
+            return &[];
+        }
+        match self.engine {
+            Engine::Postgres if full => &[Analyze, Vacuum],
+            // CHECK TABLE also implicitly commits an open transaction.
+            Engine::MySql | Engine::MariaDb if full => &[Analyze, Optimize, Check],
+            Engine::Sqlite if full => &[Analyze, Integrity],
+            Engine::Sqlite => &[Integrity],
+            // DuckDB accepts VACUUM for compatibility but it does nothing.
+            Engine::DuckDb if full => &[Analyze],
+            Engine::SqlServer if full => &[UpdateStatistics],
+            _ => &[],
+        }
+    }
+
+    pub(crate) fn maintenance_sql(
+        self,
+        kind: RelationKind,
+        full: bool,
+        action: TableMaintenance,
+        schema: &str,
+        table: &str,
+    ) -> Result<String, &'static str> {
+        use TableMaintenance::*;
+        if !self.table_maintenance(kind, full).contains(&action) {
+            return Err("Table maintenance is unavailable for this table or access mode.");
+        }
+        if [schema, table]
+            .iter()
+            .any(|name| name.is_empty() || name.contains(char::is_control))
+        {
+            return Err("Maintenance requires table and schema names without control characters.");
+        }
+        let engine = self.engine;
+        let name = engine.qualified(schema, table);
+        let sql = match action {
+            Analyze if matches!(engine, Engine::MySql | Engine::MariaDb) => {
+                format!("ANALYZE TABLE {name};")
+            }
+            Analyze => format!("ANALYZE {name};"),
+            Vacuum => format!("VACUUM {name};"),
+            Optimize => format!("OPTIMIZE TABLE {name};"),
+            Check => format!("CHECK TABLE {name};"),
+            // A table-valued pragma accepts both names as data. Omitting
+            // the first argument would check the entire database.
+            Integrity => format!(
+                "SELECT * FROM main.pragma_integrity_check({}, {});",
+                engine.quote_literal(table),
+                engine.quote_literal(schema)
+            ),
+            UpdateStatistics => {
+                // SQL Server can have QUOTED_IDENTIFIER OFF in this session.
+                let bracket = |part: &str| format!("[{}]", part.replace(']', "]]"));
+                format!("UPDATE STATISTICS {}.{};", bracket(schema), bracket(table))
+            }
+        };
+        // A partial parse of VACUUM or ANALYZE can widen it to a database.
+        let ranges = crate::sql::queued_statements(engine, &sql, None);
+        if !matches!(ranges.as_slice(), [range] if range.start == 0 && range.end >= sql.len() - 1) {
+            return Err("The editor cannot safely isolate the complete maintenance statement.");
+        }
+        Ok(sql)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TableMaintenance::*, *};
+    use RelationKind::*;
+
+    #[test]
+    fn table_maintenance_uses_one_qualified_statement_per_action() {
+        for (engine, action, expected) in [
+            (Engine::Postgres, Analyze, r#"ANALYZE "s"."a""b";"#),
+            (Engine::Postgres, Vacuum, r#"VACUUM "s"."a""b";"#),
+            (Engine::DuckDb, Analyze, r#"ANALYZE "s"."a""b";"#),
+            (Engine::Sqlite, Analyze, r#"ANALYZE "s"."a""b";"#),
+            (
+                Engine::SqlServer,
+                UpdateStatistics,
+                r#"UPDATE STATISTICS [s].[a"b];"#,
+            ),
+        ] {
+            let target = Target::built_in(engine);
+            assert_eq!(
+                target.maintenance_sql(Table, true, action, "s", "a\"b"),
+                Ok(expected.into())
+            );
+            assert!(
+                target
+                    .maintenance_sql(Table, false, action, "s", "a")
+                    .is_err()
+            );
+        }
+        for engine in [Engine::MySql, Engine::MariaDb] {
+            let target = Target::built_in(engine);
+            for (action, name, expected) in [
+                (Analyze, "a b", "ANALYZE TABLE `s`.`a b`;"),
+                (Optimize, "a`b", "OPTIMIZE TABLE `s`.`a``b`;"),
+                (Check, "a`b", "CHECK TABLE `s`.`a``b`;"),
+            ] {
+                assert_eq!(
+                    target.maintenance_sql(Table, true, action, "s", name),
+                    Ok(expected.into())
+                );
+                assert!(
+                    target
+                        .maintenance_sql(Table, false, action, "s", "a")
+                        .is_err()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn table_maintenance_refuses_wrong_targets_and_unsafe_names() {
+        let pg = Target::built_in(Engine::Postgres);
+        assert_eq!(
+            pg.table_maintenance(PartitionedTable, true),
+            &[Analyze, Vacuum]
+        );
+        for kind in [View, MaterializedView, ForeignTable, Dictionary] {
+            assert!(pg.table_maintenance(kind, true).is_empty());
+        }
+        assert!(
+            Target::built_in(Engine::Redis)
+                .table_maintenance(Table, true)
+                .is_empty()
+        );
+        let remote = Target {
+            driver: Driver::SshFile,
+            engine: Engine::Sqlite,
+        };
+        assert!(remote.table_maintenance(Table, true).is_empty());
+        assert!(pg.maintenance_sql(Table, true, Check, "s", "t").is_err());
+        for name in ["", "t\0", "a\nGO", "x\r"] {
+            assert!(pg.maintenance_sql(Table, true, Vacuum, name, "t").is_err());
+            assert!(pg.maintenance_sql(Table, true, Vacuum, "s", name).is_err());
+        }
+    }
+
+    #[test]
+    fn table_maintenance_checks_only_the_named_sqlite_table() {
+        let target = Target::built_in(Engine::Sqlite);
+        assert_eq!(target.table_maintenance(Table, false), &[Integrity]);
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE \"it's here\" (id INTEGER); CREATE TABLE other (id INTEGER);",
+        )
+        .unwrap();
+        let sql = |action| {
+            target
+                .maintenance_sql(Table, true, action, "main", "it's here")
+                .unwrap()
+        };
+        let check = sql(Integrity);
+        assert_eq!(
+            check,
+            "SELECT * FROM main.pragma_integrity_check('it''s here', 'main');"
+        );
+        assert_eq!(
+            db.query_row(&check, [], |row| row.get::<_, String>(0))
+                .unwrap(),
+            "ok"
+        );
+        db.execute_batch(&sql(Analyze)).unwrap();
+    }
+}

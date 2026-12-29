@@ -120,6 +120,8 @@ engines above. Driver availability and features vary by platform.
 
 - **Edits you can read first.** Change a cell and DBDelve writes the `UPDATE`
   for you to check before it runs.
+- **[Maintain a table](docs/table-maintenance.md).** Review commands for
+  statistics, vacuuming, optimization or integrity checks in a new query tab.
 - **Compare two query results.** Choose Compare → Pin result, pick a unique key,
   then run a query with the same columns in that tab and choose Compare again.
   Only fetched rows count, and the view flags either result that hit its limit.

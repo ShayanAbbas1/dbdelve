@@ -35318,6 +35318,104 @@ fn the_palette_offers_the_selected_nodes_actions_as_its_menu_does(cx: &mut TestA
 }
 
 #[gpui::test]
+fn table_maintenance_menu_opens_the_first_command_from_the_keyboard(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, "CREATE TABLE birds(name TEXT);");
+        cx.simulate_keystrokes("secondary-k e");
+        settle(cx);
+        // The maintenance submenu follows the last copy command, Copy TRUNCATE.
+        pick_from_explorer_menu(&workspace, cx, &explorer::relation_row("main", "birds"), 12);
+        press(cx, "right");
+        press(cx, "enter");
+        settle(cx);
+        assert_eq!(
+            buffer(&workspace, cx),
+            "SELECT * FROM main.pragma_integrity_check('birds', 'main');"
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn table_maintenance_palette_opens_a_review_without_running(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, "CREATE TABLE birds(name TEXT);");
+        cx.simulate_input("select 42");
+        let original = query_tab(&workspace, cx, |tab, _, _| tab.id);
+        select_explorer_row(&workspace, cx, &explorer::relation_row("main", "birds"));
+        cx.simulate_keystrokes("secondary-shift-p");
+        settle(cx);
+        let labels = palette_labels(&workspace, cx);
+        assert!(labels.iter().any(|label| label == "Check Table Integrity…"));
+        assert!(!labels.iter().any(|label| label == "Analyze Table…"));
+        cx.simulate_input("Check Table Integrity");
+        press(cx, "enter");
+        settle(cx);
+        assert_eq!(
+            buffer(&workspace, cx),
+            "SELECT * FROM main.pragma_integrity_check('birds', 'main');"
+        );
+        assert!(editor_has_keyboard(&workspace, cx));
+        workspace.update_in(cx, |workspace, window, cx| {
+            assert!(workspace.profile().unwrap().session.history.is_empty());
+            workspace.activate_tab(Tab::Query(original), window, cx);
+        });
+        settle(cx);
+        assert_eq!(buffer(&workspace, cx), "select 42");
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn table_maintenance_rechecks_access_before_creating_a_tab(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, "CREATE TABLE birds(name TEXT);");
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_mode(crate::sql::Mode::Full, cx)
+        });
+        settle(cx);
+        select_explorer_row(&workspace, cx, &explorer::relation_row("main", "birds"));
+        let before = query_tab_count(&workspace, cx);
+        workspace.update_in(cx, |workspace, window, cx| {
+            let node = workspace.selected_node(cx).unwrap();
+            let analyze = workspace
+                .table_maintenance(&node)
+                .into_iter()
+                .find(|action| action.label() == "Analyze Table…")
+                .unwrap();
+            workspace.set_mode(crate::sql::Mode::ReadWrite, cx);
+            workspace.run_node_action(&node, analyze, window, cx);
+        });
+        settle(cx);
+        assert_eq!(query_tab_count(&workspace, cx), before);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn table_maintenance_binds_the_selected_database(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = two_databases_each_holding_t(cx);
+        click_t_under(&workspace, cx, "other");
+        workspace.update_in(cx, |workspace, window, cx| {
+            let row = scoped_row("e2e", Some("other"), &explorer::relation_row("main", "t"));
+            let node = workspace.connections_node(&row).unwrap();
+            let analyze = workspace
+                .table_maintenance(&node)
+                .into_iter()
+                .find(|action| action.label() == "Analyze Table…")
+                .unwrap();
+            workspace.run_node_action(&node, analyze, window, cx);
+        });
+        settle(cx);
+        assert_eq!(front_binding(&workspace, cx).unwrap().database, "other");
+        assert_eq!(buffer(&workspace, cx), r#"ANALYZE "main"."t";"#);
+        assert_eq!(own_database(&workspace, cx), "e2e");
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn no_node_action_sends_a_generated_statement(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite_holding(cx, "create table birds (name text);");

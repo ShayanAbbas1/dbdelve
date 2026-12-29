@@ -485,6 +485,11 @@ pub(crate) enum NodeAction {
     /// the server, through [`crate::explorer::relation_copies`].
     CopyDdl,
     ShowDdl,
+    Maintenance {
+        action: crate::db::TableMaintenance,
+        database: Option<String>,
+        generation: u64,
+    },
     ShowGrants,
     Refresh,
     /// Choose which of the server's databases the connection lists.
@@ -548,6 +553,7 @@ impl NodeAction {
             NodeAction::CopyName(_) => "Copy Name",
             NodeAction::CopyDdl => "Copy DDL",
             NodeAction::ShowDdl => "Show DDL",
+            NodeAction::Maintenance { action, .. } => action.label(),
             NodeAction::ShowGrants => "Show Grants",
             NodeAction::Refresh => "Refresh",
             NodeAction::FilterDatabases => "Filter Databases",

@@ -6869,19 +6869,36 @@ pub(super) fn explorer_menu(
         Some(_) => None,
     };
     let unknown = elsewhere.is_none() && profile.shortcut_database() == ShortcutDatabase::Unknown;
-    let with_shortcuts = |menu: PopupMenu, window: &mut Window, cx: &mut App| match member.clone() {
-        Some(member) => shortcut_menu(
-            menu,
-            member,
-            held_in.clone(),
-            &shortcuts,
-            &row.profile,
-            workspace,
-            window,
-            cx,
-        ),
-        None if unknown => unknown_database_items(menu),
-        None => menu,
+    let maintenance = node.as_ref().and_then(|node| {
+        let actions = state.table_maintenance(node);
+        (!actions.is_empty()).then(|| (node.clone(), actions))
+    });
+    let with_shortcuts = |mut menu: PopupMenu, window: &mut Window, cx: &mut App| {
+        if let Some((node, actions)) = maintenance {
+            let submenu = PopupMenu::build(window, cx, |menu, _, _| {
+                // Right-arrow selects item zero, so the hint belongs at the end.
+                node_items(menu, &node, actions, workspace)
+                    .separator()
+                    .item(PopupMenuItem::label("Opens SQL for review"))
+            });
+            menu = menu
+                .separator()
+                .item(PopupMenuItem::submenu("Table Maintenance", submenu));
+        }
+        match member.clone() {
+            Some(member) => shortcut_menu(
+                menu,
+                member,
+                held_in.clone(),
+                &shortcuts,
+                &row.profile,
+                workspace,
+                window,
+                cx,
+            ),
+            None if unknown => unknown_database_items(menu),
+            None => menu,
+        }
     };
     let Some(node) = node else {
         return with_shortcuts(menu, window, cx);
