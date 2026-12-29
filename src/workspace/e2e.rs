@@ -59438,6 +59438,36 @@ fn dashboard_manual_refresh_cancel_and_script_failure_keep_existing_rows(cx: &mu
 }
 
 #[gpui::test]
+fn dashboard_clean_tab_cannot_close_during_a_snapshot_save(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        resize_to(&workspace, cx, 1450., false);
+        run_in_front(&workspace, cx, "SELECT id,name FROM birds ORDER BY id");
+        workspace.update_in(cx, |w, window, cx| w.open_board(String::new(), window, cx));
+        settle(cx);
+        click_selector(cx, "board-save");
+        click_selector(cx, "board-save-confirm");
+        click_selector(cx, "board-save");
+        workspace.update_in(cx, |w, window, cx| {
+            w.start_snapshot_save(cx);
+            w.close_board(window, cx);
+            assert!(!w.may_quit(cx));
+            w.close_tab(&crate::actions::CloseTab, window, cx);
+            assert!(w.board().is_some());
+            assert!(w.board_leave.is_none());
+        });
+        settle(cx);
+        workspace.read_with(cx, |w, _| {
+            let library = super::board_data::Library::load(w.profile().unwrap()).unwrap();
+            assert_eq!(library.entries().count(), 1);
+            assert!(library.load_at(0).unwrap().refresh.is_none());
+            assert!(w.board().unwrap().row_limit_target().is_none());
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn dashboard_grid_page_refresh_removes_only_generated_pagination(cx: &mut TestAppContext) {
     use crate::actions::{NextPage, SetRowLimit};
     store::tests::with_home(|| {

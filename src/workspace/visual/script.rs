@@ -20,7 +20,7 @@ use std::{
 
 pub(in crate::workspace) struct Input {
     pub data: Arc<db::QueryResult>,
-    pub rows: Vec<usize>,
+    pub rows: Arc<[usize]>,
 }
 
 pub(in crate::workspace) struct Output {
@@ -482,12 +482,7 @@ fn execute(source: &str, inputs: &[Input], values: controls::Values) -> LuaResul
         .set_environment(env)
         .call::<Table>(())?;
     lua.remove_interrupt();
-    let originals = positions
-        .borrow()
-        .iter()
-        .map(|(&id, &(dataset, row))| (id, &inputs[dataset].data.rows[row]))
-        .collect();
-    let mut output = extract(board, inputs.len(), &originals, start)?;
+    let mut output = extract(board, inputs, &positions.borrow(), start)?;
     output.controls = controls.take();
     output.invalid_number = invalid.get();
     Ok(output)
@@ -650,11 +645,12 @@ fn check_source(index: &Json, input_count: usize) -> LuaResult<()> {
 
 fn extract(
     board: Table,
-    input_count: usize,
-    originals: &HashMap<usize, &db::Row>,
+    inputs: &[Input],
+    originals: &HashMap<usize, (usize, usize)>,
     start: Instant,
 ) -> LuaResult<Output> {
     check_time(start)?;
+    let input_count = inputs.len();
     let mut layout = fields(&board, Object::Board)?;
     if let Some(filters) = board.raw_get::<Option<Table>>("filters")? {
         let n = array_len(&filters, 1, MAX_DATASETS)?;
@@ -692,7 +688,7 @@ fn extract(
                     return Err(Error::runtime("Use either data or dataset on a card."));
                 }
                 Some(data) => {
-                    let id = series.add(data, originals, start)?;
+                    let id = series.add(data, inputs, originals, start)?;
                     item["dataset"] = Json::from(input_count + id);
                 }
                 None => check_source(&item["dataset"], input_count)?,
@@ -754,7 +750,8 @@ impl Computed {
     fn add(
         &mut self,
         data: Table,
-        originals: &HashMap<usize, &db::Row>,
+        inputs: &[Input],
+        originals: &HashMap<usize, (usize, usize)>,
         start: Instant,
     ) -> LuaResult<usize> {
         let key = data.to_pointer() as usize;
@@ -804,7 +801,7 @@ impl Computed {
             // representation without running any Lua, charging every copy.
             if let Some(original) = originals
                 .get(&id)
-                .copied()
+                .map(|&(dataset, row)| &inputs[dataset].data.rows[row])
                 .or_else(|| copied.get(&id).map(|&index| &result.rows[index]))
             {
                 if original.len() != width {
@@ -813,6 +810,13 @@ impl Computed {
                 charge(&mut room, original.text_len() + 3 * width)?;
                 result.rows.push(original.clone());
                 continue;
+            }
+            // A lazy dataset has no raw keys. It is a sequence of
+            // rows, never an empty row of NULLs.
+            if row.metatable().is_some() {
+                return Err(Error::runtime(
+                    "Use a single row from this dataset as a computed record.",
+                ));
             }
             // Check every supplied key before filling gaps as NULL. A huge
             // index or string key must never silently disappear or grow a row.
@@ -900,7 +904,7 @@ mod tests {
                     &[Some("C"), None],
                 ],
             )),
-            rows: vec![2, 3, 0],
+            rows: Arc::from([2, 3, 0]),
         }
     }
 
@@ -981,8 +985,9 @@ mod tests {
     #[test]
     fn large_inputs_support_random_access_and_iteration_without_eager_vm_allocation() {
         let mut input = sales();
-        input.rows = vec![0; 1_000_005];
-        input.rows[1_000_004] = 1;
+        let mut indices = vec![0; 1_000_005];
+        indices[1_000_004] = 1;
+        input.rows = indices.into();
         let script = r#"
             local source=rows(0)
             if #source ~= 1000005 or source[0] ~= nil or source[1000006] ~= nil then return nil end
@@ -996,7 +1001,8 @@ mod tests {
             out[3]=last
             return dashboard{title="Large",cards={
                 data_table{title="First and last",data=series({"key","value"},out)},
-                data_table{title="Oversized series",data={columns={"a","b"},rows=source}}
+                data_table{title="Oversized series",data={columns={"a","b"},rows=source}},
+                data_table{title="Nested source",data=series({"value"},{source})}
             }}
         "#;
         let output = run(script, std::slice::from_ref(&input)).unwrap();
@@ -1004,8 +1010,9 @@ mod tests {
             values(&output.computed[0], 1),
             [Some("20"), Some("20"), Some("-8")]
         );
-        assert_eq!(output.errors.len(), 1);
+        assert_eq!(output.errors.len(), 2);
         assert_eq!(output.errors[0].0, 1);
+        assert_eq!(output.errors[1].0, 2);
         for stmt in [
             "rows(0)[1]={}",
             "rows(0)[1][1]='bad'",
@@ -1189,7 +1196,7 @@ mod tests {
                     &[None, None],
                 ],
             )),
-            rows: vec![0, 1, 2, 3],
+            rows: Arc::from([0, 1, 2, 3]),
         };
         let source = r#"return dashboard {title="Sales", cards={
             data_table {title="Rows", data=group_by(rows(0), "region")},

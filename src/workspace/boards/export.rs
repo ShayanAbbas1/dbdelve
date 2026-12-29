@@ -1040,7 +1040,7 @@ mod tests {
         }}}}"#;
         let input = visual::script::Input {
             data: Arc::new(db::result(&["x"], &[&[Some("1")]])),
-            rows: vec![0],
+            rows: Arc::from([0]),
         };
         let result = visual::evaluate(source, &[input]).unwrap();
         assert_eq!(result.errors, [None]);

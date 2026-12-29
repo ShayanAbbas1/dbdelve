@@ -1615,6 +1615,34 @@ mod tests {
     }
 
     #[test]
+    fn cancelling_unlimited_dashboard_stream_interrupts_an_in_flight_sqlite_query() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cancel.sqlite");
+        let config = sqlite(path.to_str().unwrap());
+        let writer = rusqlite::Connection::open(&path).unwrap();
+        writer.execute_batch("CREATE TABLE nums(n INTEGER); WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n < 50000) INSERT INTO nums SELECT n FROM seq;").unwrap();
+        let reader = Connection::open_for_agent(config.clone()).unwrap();
+        let mut source = board(&config).refresh.unwrap();
+        source.sql = "SELECT sum(a.n*b.n) FROM nums a CROSS JOIN nums b".into();
+        let cancel = CancelToken::alongside();
+        let request = cancel.clone();
+        let start = std::time::Instant::now();
+        let trigger = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            request.ask();
+        });
+        let result = source.stream(&reader, config.engine(), None, &cancel);
+        trigger.join().unwrap();
+        assert_eq!(result.unwrap_err(), CANCELLED);
+        assert!(start.elapsed() < std::time::Duration::from_secs(4));
+        source.sql = "SELECT count(*) FROM nums".into();
+        let result = source
+            .stream(&reader, config.engine(), None, &CancelToken::alongside())
+            .unwrap();
+        assert_eq!(result.rows[0].get(0), Some("50000"));
+    }
+
+    #[test]
     fn refresh_reads_live_sqlite_data_and_rejects_schema_drift_and_changed_sql() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("shop.sqlite");

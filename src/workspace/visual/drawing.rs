@@ -283,7 +283,11 @@ fn take<T: DeserializeOwned>(
         .map_err(invalid_layout)
 }
 
-fn decode(mut shape: Json, dataset: usize, inputs: &[script::Input]) -> Result<Shape, String> {
+struct Parsed {
+    shape: Shape,
+    click: Option<(usize, String)>,
+}
+fn decode(mut shape: Json, dataset: usize, inputs: &[script::Input]) -> Result<Parsed, String> {
     if let Some(input) = inputs.get(dataset) {
         resolve_columns(&mut shape, &["filter"], &input.data.columns)?;
     }
@@ -309,13 +313,7 @@ fn decode(mut shape: Json, dataset: usize, inputs: &[script::Input]) -> Result<S
             if column >= input.data.columns.len() {
                 return Err("Unknown click filter column.".into());
             }
-            let row = input
-                .rows
-                .iter()
-                .copied()
-                .find(|&r| input.data.rows[r].get(column) == Some(value.as_str()))
-                .ok_or("Click filters must match a visible source cell.")?;
-            Some((column, row))
+            Some((column, value))
         }
         _ => return Err("Supply both filter and value for a clickable shape.".into()),
     };
@@ -350,19 +348,22 @@ fn decode(mut shape: Json, dataset: usize, inputs: &[script::Input]) -> Result<S
     {
         return Err("Use positive opacity up to 1 and a positive stroke up to 24 pixels.".into());
     }
-    Ok(Shape {
-        fill,
-        stroke: stroke.unwrap_or(if fill && stroke_tone.is_none() {
-            0.
-        } else {
-            2.
-        }),
-        stroke_tone,
-        opacity,
-        geometry,
-        tooltip,
-        tone,
-        filter,
+    Ok(Parsed {
+        click: filter,
+        shape: Shape {
+            fill,
+            stroke: stroke.unwrap_or(if fill && stroke_tone.is_none() {
+                0.
+            } else {
+                2.
+            }),
+            stroke_tone,
+            opacity,
+            geometry,
+            tooltip,
+            tone,
+            filter: None,
+        },
     })
 }
 
@@ -374,18 +375,97 @@ pub(super) fn parse(
     let Json::Array(items) = shapes else {
         return Err("Supply shapes for a drawing.".into());
     };
-    items
-        .into_iter()
-        .enumerate()
-        .map(|(i, item)| {
-            decode(item, dataset, inputs).map_err(|e| format!("Shape {} · {e}", i + 1))
-        })
-        .collect()
+    // Many marks can target the same value. Resolve the requested values
+    // together in one pass per column, preserving first-visible-row order.
+    // Only the bounded shape list contributes keys to this index.
+    use std::collections::HashMap;
+    let mut clicks = HashMap::<usize, HashMap<String, Vec<usize>>>::new();
+    let mut shapes = Vec::with_capacity(items.len());
+    for (i, item) in items.into_iter().enumerate() {
+        let Parsed { shape, click } =
+            decode(item, dataset, inputs).map_err(|e| format!("Shape {} · {e}", i + 1))?;
+        if let Some((column, value)) = click {
+            clicks
+                .entry(column)
+                .or_default()
+                .entry(value)
+                .or_default()
+                .push(i);
+        }
+        shapes.push(shape);
+    }
+    let mut missing = None;
+    for (column, mut wanted) in clicks {
+        let input = &inputs[dataset];
+        for &row in input.rows.iter() {
+            if let Some(value) = input.data.rows[row].get(column)
+                && let Some(indices) = wanted.remove(value)
+            {
+                for i in indices {
+                    shapes[i].filter = Some((column, row));
+                }
+                if wanted.is_empty() {
+                    break;
+                }
+            }
+        }
+        missing = missing
+            .into_iter()
+            .chain(wanted.values().map(|v| v[0]))
+            .min();
+    }
+    if let Some(i) = missing {
+        return Err(format!(
+            "Shape {} · Click filters must match a visible source cell.",
+            i + 1
+        ));
+    }
+    Ok(shapes.into())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drawing_clicks_resolve_duplicates_in_visible_order_and_reject_missing_cells() {
+        let input = script::Input {
+            data: Arc::new(db::result(
+                &["name", "key"],
+                &[
+                    &[Some("A"), Some("0")],
+                    &[Some("A"), Some("1")],
+                    &[Some("B"), None],
+                ],
+            )),
+            rows: Arc::from([1, 0, 2]),
+        };
+        let circle = |name: &str, value: &str| serde_json::json!({"kind":"circle","x":10,"y":10,"r":5,"filter":name,"value":value});
+        let shapes = parse(
+            Json::Array(vec![
+                circle("name", "A"),
+                circle("key", "0"),
+                circle("name", "A"),
+            ]),
+            0,
+            std::slice::from_ref(&input),
+        )
+        .unwrap();
+        assert_eq!(shapes[0].filter, Some((0, 1)));
+        assert_eq!(shapes[1].filter, Some((1, 0)));
+        assert_eq!(shapes[2].filter, Some((0, 1)));
+        let err = parse(
+            Json::Array(vec![
+                circle("name", "B"),
+                circle("key", "bad"),
+                circle("name", "bad"),
+            ]),
+            0,
+            &[input],
+        )
+        .unwrap_err();
+        assert!(err.starts_with("Shape 2"), "{err}");
+    }
 
     #[test]
     fn fill_work_is_bounded_even_for_crossing_edges() {

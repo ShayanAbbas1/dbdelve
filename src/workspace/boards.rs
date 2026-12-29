@@ -1249,6 +1249,11 @@ impl Workspace {
         .detach();
     }
 
+    #[cfg(test)]
+    pub(super) fn start_snapshot_save(&mut self, cx: &mut Context<Self>) {
+        self.board_storage(Action::Save(false), cx);
+    }
+
     fn board_action(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
         if self.board().is_some_and(|s| s.storage.is_some()) {
             return;

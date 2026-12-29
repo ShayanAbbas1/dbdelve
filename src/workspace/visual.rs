@@ -462,7 +462,7 @@ fn parse_bound(source: &str, widths: &[usize], datasets: &[&[Column]]) -> Result
                 .iter()
                 .map(|_| script::Input {
                     data: Arc::new(db::QueryResult::default()),
-                    rows: vec![],
+                    rows: Default::default(),
                 })
                 .collect::<Vec<_>>();
             let output = script::run(source, &inputs)?;

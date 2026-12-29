@@ -126,7 +126,10 @@ impl Workspace {
                             && s.draft(cx)
                     }
                 };
-                if included && !leave.approved.contains(&c.revision) && s.unsaved(cx) {
+                if included
+                    && ((s.page == Page::Save && s.storage.is_some())
+                        || (!leave.approved.contains(&c.revision) && s.unsaved(cx)))
+                {
                     return Some((p, i));
                 }
             }
@@ -160,6 +163,13 @@ impl Workspace {
         let ObjectBody::Board(studio) = &profile.session.objects[i].body else {
             unreachable!()
         };
+        if studio.page == Page::Save && studio.storage.is_some() {
+            self.note(
+                "A dashboard is still saving. Wait for it to finish before closing.".into(),
+                cx,
+            );
+            return true;
+        }
         let canvas = studio.canvas.as_ref().unwrap();
         leave.revision = canvas.revision;
         leave.save = !studio.draft(cx) && !matches!(leave.exit, Exit::Remove(_));

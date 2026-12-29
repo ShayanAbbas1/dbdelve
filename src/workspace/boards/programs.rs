@@ -145,7 +145,7 @@ impl Canvas {
             .iter()
             .map(|s| Input {
                 data: s.data.clone(),
-                rows: s.rows.clone(),
+                rows: Arc::from(s.rows.as_slice()),
             })
             .collect()
     }
@@ -245,7 +245,7 @@ mod tests {
                     &[Some("C"), Some("9")],
                 ],
             )),
-            rows: vec![0, 1, 2],
+            rows: Arc::from([0, 1, 2]),
         }
     }
 
@@ -390,7 +390,7 @@ mod tests {
     #[test]
     fn drawing_validation_checks_roles_colors_and_visible_source_filters_per_card() {
         let mut raw = input();
-        raw.rows = vec![2, 0];
+        raw.rows = Arc::from([2, 0]);
         let good = r#"return dashboard{title="Visuals",cards={
             draw{title="Draw",shapes={
                 {kind="rect",x=0,y=10,w=20,h=25,tone="positive",filter="name",value="A"},
@@ -466,7 +466,7 @@ mod tests {
         canvas.select(Some(choice));
         assert!(canvas.program.dirty);
         canvas.program.dirty = false;
-        raw.rows.clone_from(&canvas.sets[0].rows);
+        raw.rows = Arc::from(canvas.sets[0].rows.as_slice());
         canvas
             .accept(visual::evaluate(source, &[raw]).unwrap())
             .unwrap();
