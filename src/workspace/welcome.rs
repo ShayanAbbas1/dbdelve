@@ -62,8 +62,8 @@ pub(crate) fn recognise(text: &str) -> Recognised {
         .map(|(scheme, _)| scheme)
         .filter(|scheme| !scheme.is_empty());
     match scheme {
-        Some(scheme) => Engine::parse(scheme)
-            .ok()
+        Some(scheme) => Engine::remote_scheme(scheme)
+            .or_else(|| Engine::parse(scheme).ok())
             .filter(|engine| engine.has_built_in_driver())
             .map_or(Recognised::Unknown, Recognised::Url),
         None => {
@@ -946,7 +946,13 @@ impl Workspace {
         let Some(form) = &mut self.form else {
             return;
         };
-        if matches!(engine.fields(), Fields::Account | Fields::Warehouse) {
+        if matches!(engine.fields(), Fields::Account | Fields::Warehouse)
+            || (text
+                .split_once(':')
+                .and_then(|(scheme, _)| Engine::remote_scheme(scheme))
+                .is_some()
+                && ConnectionConfig::from_url(&text).is_err())
+        {
             // A later switch to a server engine would reveal the rejected
             // credentials in the shared URL field. Keep only the guidance.
             form.error = ConnectionConfig::from_url(&text).err();
@@ -1140,6 +1146,8 @@ mod tests {
             ("  MySQL://root@localhost/shop  ", Engine::MySql),
             ("mariadb://db/app", Engine::MariaDb),
             ("sqlite:///tmp/app.db", Engine::Sqlite),
+            ("sqlite+ssh://host/tmp/app.db", Engine::Sqlite),
+            ("turso+ssh://host/tmp/app.db", Engine::Turso),
             ("sqlite:app.db", Engine::Sqlite),
             ("file:app.db", Engine::Sqlite),
             ("turso://db.example", Engine::Turso),

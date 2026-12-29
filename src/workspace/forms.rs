@@ -293,21 +293,64 @@ impl Workspace {
         connection
             .push(field_row("name", "Name", &form.name, bare(&form.name), t).into_any_element());
         match fields {
-            // An engine that is a file has no host, no credentials and no
-            // transport, so those fields are absent rather than present and
-            // inert. A disabled field still reads as something the
-            // connection has.
-            Fields::File => connection.push(
-                field_row(
-                    "path",
-                    "Database file",
-                    &form.path,
-                    mono_field(&form.path),
-                    t,
-                )
-                .child(browse_button("browse-path", &form.path, t, cx))
-                .into_any_element(),
-            ),
+            Fields::File => {
+                let locations = form.file_locations();
+                if locations.len() > 1 {
+                    let choices =
+                        locations
+                            .into_iter()
+                            .enumerate()
+                            .map(|(index, (label, target))| {
+                                ui::segmented_choice(
+                                    ("file-location", index),
+                                    label,
+                                    target == form.target(),
+                                    true,
+                                    t,
+                                )
+                                .debug_selector(move || format!("file-location-{index}"))
+                                .on_click(cx.listener(
+                                    move |workspace, _, _, cx| {
+                                        if let Some(form) = &mut workspace.form {
+                                            form.set_target(target);
+                                            cx.notify();
+                                        }
+                                    },
+                                ))
+                            });
+                    connection.push(
+                        ui::option_row(
+                            "Location",
+                            form.file_hint(),
+                            ui::segmented(t).children(choices),
+                            t,
+                        )
+                        .into_any_element(),
+                    );
+                }
+                if form.ssh_file() {
+                    for (id, label, input) in [
+                        ("file-host", "SSH host", &form.file_host),
+                        ("remote-path", "Remote file", &form.remote_path),
+                    ] {
+                        connection.push(
+                            field_row(id, label, input, mono_field(input), t).into_any_element(),
+                        );
+                    }
+                } else {
+                    connection.push(
+                        field_row(
+                            "path",
+                            "Database file",
+                            &form.path,
+                            mono_field(&form.path),
+                            t,
+                        )
+                        .child(browse_button("browse-path", &form.path, t, cx))
+                        .into_any_element(),
+                    );
+                }
+            }
             // No encryption row: the transport is HTTPS and always verified,
             // so there is no choice to show. No password either; the key
             // file is the credential.
@@ -483,33 +526,6 @@ impl Workspace {
                         .map(IntoElement::into_any_element),
                     );
                 }
-                // Shown for every engine that takes one rather than only once
-                // typed, so no row leaves the screen with the focus in it.
-                if form.target().takes_password_command() {
-                    connection.push(
-                        field_row(
-                            "password-command",
-                            "Password command",
-                            &form.password_command,
-                            mono_field(&form.password_command),
-                            t,
-                        )
-                        .into_any_element(),
-                    );
-                    connection.push(
-                        ui::option_row(
-                            "Expires after",
-                            Some(
-                                "How long the command's password is reused for. 0 runs it \
-                                 at every login."
-                                    .into(),
-                            ),
-                            seconds_field(&form.password_expires, t),
-                            t,
-                        )
-                        .into_any_element(),
-                    );
-                }
                 if form.engine.takes_service() {
                     connection.push(
                         field_row("service", "Service", &form.service, bare(&form.service), t)
@@ -566,7 +582,11 @@ impl Workspace {
                             "password",
                             "Password",
                             &form.password,
-                            secret_field(form, SecretField::Password, t, cx),
+                            if form.typed_password_command(cx).is_some() {
+                                bare(&form.password).disabled(true)
+                            } else {
+                                secret_field(form, SecretField::Password, t, cx)
+                            },
                             t,
                         ),
                     ]
@@ -587,6 +607,34 @@ impl Workspace {
                 );
                 connection.extend(self.dialect_suggestion(t, cx));
             }
+        }
+
+        // Shown for every engine that takes one rather than only once
+        // typed, so no row leaves the screen with the focus in it.
+        if form.target().takes_password_command() {
+            connection.push(
+                field_row(
+                    "password-command",
+                    "Password command",
+                    &form.password_command,
+                    mono_field(&form.password_command),
+                    t,
+                )
+                .into_any_element(),
+            );
+            connection.push(
+                ui::option_row(
+                    "Expires after",
+                    Some(
+                        "How long the command's password is reused for. 0 runs it \
+                                 at every login."
+                            .into(),
+                    ),
+                    seconds_field(&form.password_expires, t),
+                    t,
+                )
+                .into_any_element(),
+            );
         }
 
         let mut security = Vec::new();
@@ -1861,8 +1909,8 @@ impl Workspace {
         };
         let built_in = engine.has_built_in_driver().then(|| {
             let more = match through_plugin.edits_rows() {
-                true => "imports rows and copies DDL",
-                false => "can edit rows",
+                true => "offers native TLS settings and PostgreSQL service files",
+                false => "offers engine-specific connection settings",
             };
             format!(
                 "DBDelve also has a built-in {} driver, which {more}.",
@@ -3030,7 +3078,27 @@ impl Workspace {
     /// Tab order through the import's controls, kept inside the dialog. Its
     /// preview grid and its SQL are passed over: each binds `tab` itself, and
     /// once in either the keyboard could never Tab back out.
-    fn step_dialog_focus(&mut self, backward: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn step_dialog_focus(
+        &mut self,
+        backward: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // A wheel scroll may have unmounted the focused button. Bring its
+        // neighbours back before asking GPUI to step to the next control.
+        if self.dialog_in_front.get() == Some("settings")
+            && self.settings_focus.is_focused(window)
+            && let Some(cursor) = &mut self.shortcut_cursor
+            && cursor.index < self.settings_list.item_count()
+        {
+            self.settings_list.scroll_to(gpui::ListOffset {
+                item_ix: cursor.index.saturating_sub(1),
+                offset_in_item: gpui::px(0.),
+            });
+            cursor.resume_backward = Some(backward);
+            cx.notify();
+            return;
+        }
         let passed_over = self
             .profile()
             .and_then(|profile| profile.session.import_rows.as_ref())
@@ -4009,13 +4077,19 @@ impl Workspace {
         let t = popup_theme(cx);
         let id = self.agent_visibility_prompt.as_deref()?;
         let profile = self.profiles.iter().find(|profile| profile.id == id)?;
-        let facts = visibility_facts(
+        let mut facts = visibility_facts(
             profile.config.engine(),
             profile.config.agent_reads_are_held(),
             self.agent_mode(profile),
             self.agent_visibility_blocks_commits,
             self.agent_privileged_warning(profile).is_some(),
         );
+        if profile.config.session_only_visibility() {
+            facts[0] =
+                "Agents get a separate read-only connection through this SSH session.".into();
+            facts[1] =
+                "Disconnecting, reconnecting or losing this session ends agent access.".into();
+        }
         let cancel_workspace = cx.entity().downgrade();
         let confirm_workspace = cancel_workspace.clone();
 
@@ -7758,6 +7832,7 @@ fn shown_file_fields<'a>(form: &'a ConnectionForm, cx: &App) -> Vec<&'a Entity<I
     let fields = form.target().fields();
     match fields {
         Fields::Warehouse => Vec::new(),
+        Fields::File if form.ssh_file() => Vec::new(),
         Fields::File => vec![&form.path],
         Fields::Account => vec![&form.private_key],
         Fields::Server | Fields::ConnectionString => {

@@ -39,6 +39,7 @@ pub(crate) enum Outcome {
     Cancelled {
         committed: usize,
     },
+    CommitUnconfirmed(String),
     Unconfirmed {
         message: String,
         chunk: usize,
@@ -96,6 +97,9 @@ impl Outcome {
             Self::Cancelled { committed: 1 } => "Cancelled after 1 row was committed.".into(),
             Self::Cancelled { committed } => {
                 format!("Cancelled after {} were committed.", rows(*committed))
+            }
+            Self::CommitUnconfirmed(message) => {
+                format!("{message}\n\nCommit was not confirmed. Check {target} before retrying.")
             }
             Self::Unconfirmed {
                 message,
@@ -225,6 +229,9 @@ impl Run {
                         committed: 0,
                     },
                 });
+            }
+            (Step::Commit, Err(failure)) if failure.error.lost_reply() => {
+                self.outcome = Some(Outcome::CommitUnconfirmed(failure.error.message));
             }
             (Step::Begin | Step::Commit, Err(failure)) => {
                 self.failure.get_or_insert((failure.error.message, None));
@@ -366,12 +373,18 @@ pub(crate) fn send(
         cancel
     };
     connection
-        .generated(sql, cancel, None, None)
+        .import_step(sql, cancel)
         .map(|result| result.rows_affected)
-        .map_err(|error| Failure {
-            cancel: db::is_cancel(target, &error),
-            applied: db::applied(engine, &error),
-            error,
+        .map_err(|error| {
+            if target.odbc() && connection.is_lost() {
+                db::lost_reply(&error.message).into()
+            } else {
+                Failure {
+                    cancel: db::is_cancel(target, &error),
+                    applied: db::applied(engine, &error),
+                    error,
+                }
+            }
         })
 }
 

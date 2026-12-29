@@ -624,6 +624,143 @@ fn spawn_bridge(args: &[String], askpass: Option<&Askpass>) -> io::Result<Proces
     }
 }
 
+/// Only the fixed command goes through a remote shell. The database name,
+/// file path and SQL travel in frames on the worker's standard input.
+pub(super) fn file_worker(host: &str, share: bool) -> Result<(Command, Option<String>), DbError> {
+    let mut args = under_test_config(session_args(
+        &SshTunnel {
+            host: host.into(),
+            ..Default::default()
+        },
+        [
+            "-oClearAllForwardings=yes",
+            "-oForwardAgent=no",
+            "-oForwardX11=no",
+            "-oConnectTimeout=15",
+        ]
+        .map(String::from),
+    )?);
+    let mut command = ssh_command();
+    // A file session trusts the server with database contents. Always
+    // require a previously verified key, including through ProxyJump.
+    let config = cfg!(target_os = "macos").then(|| resolved(&args)).flatten();
+    args.splice(
+        0..0,
+        host_key_options(config.as_deref(), true)
+            .into_iter()
+            .flat_map(|option| ["-o".to_owned(), option.to_owned()]),
+    );
+    args.push("dbdelve-file-worker --driver-stdio".into());
+    let key = if share {
+        Some(resolved(&args)
+            .and_then(|config| {
+                pin_file_login(&mut args, &config)?;
+                // Match rules can change when the command line pins a login.
+                // Key the worker by the options SSH will actually use.
+                let launch = resolved(&args)?;
+                if ["hostname", "user", "port"].iter().any(|field| {
+                    value_of(&launch, field) != value_of(&config, field)
+                }) {
+                    return None;
+                }
+                file_worker_key(host, launch, resolved_hop)
+            })
+            .ok_or_else(|| plain_error(
+                "Could not resolve the SSH destination and login for this Turso file. Check the SSH configuration.".into(),
+            ))?)
+    } else {
+        None
+    };
+    command.args(args);
+    #[cfg(unix)]
+    unmask_signals(&mut command);
+    Ok((command, key))
+}
+
+// ssh reads the config again at launch. Keep the alias for Host matching,
+// but bind the login to the destination used for the worker lookup. HostName
+// expands percent tokens a second time, including an IPv6 scope separator.
+fn pin_file_login(args: &mut Vec<String>, config: &str) -> Option<()> {
+    let host = value_of(config, "hostname")?;
+    if host.is_empty()
+        || host.starts_with('-')
+        || !host
+            .chars()
+            .all(|c| c.is_alphanumeric() || ".-_:%+".contains(c))
+    {
+        return None;
+    }
+    let user = value_of(config, "user")?;
+    let port = value_of(config, "port")?
+        .parse::<std::num::NonZeroU16>()
+        .ok()?;
+    let mut fixed = vec![
+        "-o".into(),
+        format!("HostName={}", host.replace('%', "%%")),
+        "-l".into(),
+        user.into(),
+        "-p".into(),
+        port.to_string(),
+        // Keep the second pass for Match canonical (e.g. IdentityFile),
+        // but never append another domain or follow another CNAME.
+        "-oCanonicalDomains=none".into(),
+    ];
+    // ssh before 8.8 refuses `none` here, so override with a rule nothing
+    // matches. Only where rules are set: any rule makes ssh look the host up.
+    if value_of(config, "canonicalizePermittedcnames")
+        .is_some_and(|rules| !rules.eq_ignore_ascii_case("none"))
+    {
+        fixed.push("-oCanonicalizePermittedCNAMEs=none.invalid:none.invalid".into());
+    }
+    if let Some(jump) = value_of(config, "proxyjump").filter(|s| !s.eq_ignore_ascii_case("none")) {
+        fixed.extend(["-J".into(), jump.into()]);
+    } else if value_of(config, "proxycommand").is_none() {
+        // Never copy a configured proxy command (possibly carrying credentials)
+        // to argv. A direct login can at least be kept direct.
+        fixed.push("-oProxyCommand=none".into());
+    }
+    args.splice(0..0, fixed);
+    Some(())
+}
+
+// An alias (including a jump host's alias) can be repointed while a Turso
+// worker still holds the previous server's file. Re-evaluate before every
+// lookup, including Test. Keep no ProxyCommand or other config text in the map.
+fn file_worker_key(
+    alias: &str,
+    mut config: String,
+    resolve: impl Fn(Vec<String>) -> Option<String>,
+) -> Option<String> {
+    use ring::digest::{Context, SHA256};
+    let mut key = Context::new(&SHA256);
+    key.update(alias.as_bytes());
+    for depth in 0..=DEEPEST_HOP {
+        if config.contains(char::REPLACEMENT_CHARACTER)
+            || ["hostname", "user", "port"]
+                .iter()
+                .any(|field| value_of(&config, field).is_none_or(|value| value.trim().is_empty()))
+        {
+            return None;
+        }
+        key.update(&[0]);
+        key.update(config.as_bytes());
+        let Some(chain) =
+            value_of(&config, "proxyjump").filter(|value| !value.eq_ignore_ascii_case("none"))
+        else {
+            return Some(hex::encode(key.finish()));
+        };
+        if depth == DEEPEST_HOP {
+            return None;
+        }
+        let (before, last) = match chain.rsplit_once(',') {
+            Some((before, last)) => (Some(before.trim()), last.trim()),
+            None => (None, chain.trim()),
+        };
+        config = resolve(jump_args(last, before, &config)?)?;
+    }
+    None
+}
+
 /// ssh's arguments for a forward, bar the program name and what `configured`
 /// adds.
 fn ssh_args(
@@ -1896,6 +2033,95 @@ mod tests {
             config.push_str(&format!("proxyjump {proxyjump}\n"));
         }
         config
+    }
+
+    #[test]
+    fn turso_launch_pins_the_resolved_login_before_the_alias() {
+        let pinned = |config: String| {
+            let mut args = vec!["--".into(), "reports".into()];
+            pin_file_login(&mut args, &config)?;
+            Some(args)
+        };
+        let config = host("reader@example", "fe80::1%eth0", 2222, None);
+        assert_eq!(
+            pinned(config.clone()).unwrap(),
+            [
+                "-o",
+                "HostName=fe80::1%%eth0",
+                "-l",
+                "reader@example",
+                "-p",
+                "2222",
+                "-oCanonicalDomains=none",
+                "-oProxyCommand=none",
+                "--",
+                "reports"
+            ]
+        );
+        let jump = pinned(format!("{config}proxyjump bastion,exit\n")).unwrap();
+        assert_eq!(&jump[7..], ["-J", "bastion,exit", "--", "reports"]);
+        let proxy = pinned(format!("{config}proxycommand helper secret\n")).unwrap();
+        assert_eq!(&proxy[7..], ["--", "reports"]);
+        let rule = "-oCanonicalizePermittedCNAMEs=none.invalid:none.invalid";
+        for (rules, overridden) in [("none", false), ("*.a.test:*.b.test", true)] {
+            let config = format!("{config}canonicalizePermittedcnames {rules}\n");
+            let args = pinned(config).unwrap();
+            assert_eq!(args.iter().any(|arg| arg == rule), overridden, "{rules}");
+        }
+        assert!(pinned(host("reader", "bad host", 22, None)).is_none());
+        assert!(pinned(host("reader", "db.example", 0, None)).is_none());
+    }
+
+    #[test]
+    #[ignore = "requires an ssh executable"]
+    fn live_ssh_pinned_turso_login_preserves_canonical_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config");
+        std::fs::write(&config,
+            "Host reports\n HostName 127.0.0.1\n CanonicalizeHostname yes\nMatch canonical\n IdentityFile ~/.ssh/only-canonical\n",
+        ).unwrap();
+        let mut args = vec![
+            "-F".into(),
+            config.display().to_string(),
+            "--".into(),
+            "reports".into(),
+        ];
+        let original = resolved(&args).unwrap();
+        pin_file_login(&mut args, &original).unwrap();
+        let launch = resolved(&args).unwrap();
+        for config in [&original, &launch] {
+            assert_eq!(
+                value_of(config, "identityfile"),
+                Some("~/.ssh/only-canonical")
+            );
+            assert_eq!(value_of(config, "hostname"), Some("127.0.0.1"));
+        }
+    }
+
+    #[test]
+    fn turso_worker_reuse_tracks_the_resolved_login_destination_and_jump_host() {
+        let key = |config| file_worker_key("reports", config, |_| None);
+        let original = host("reader", "old.example", 22, None);
+        let first = key(original.clone()).unwrap();
+        assert_eq!(first, key(original.clone()).unwrap());
+        for changed in [
+            host("reader", "new.example", 22, None),
+            host("writer", "old.example", 22, None),
+            host("reader", "old.example", 2022, None),
+            format!("{original}identityfile new-key\n"),
+        ] {
+            assert_ne!(first, key(changed).unwrap());
+        }
+        assert_eq!(key("hostname old.example\nport 22\n".into()), None);
+        let proxied = host("reader", "db.internal", 22, Some("jump"));
+        assert_eq!(key(proxied.clone()), None);
+        let via = |server| {
+            file_worker_key("reports", proxied.clone(), |_| {
+                Some(host("ops", server, 22, None))
+            })
+            .unwrap()
+        };
+        assert_ne!(via("old.example"), via("new.example"));
     }
 
     #[test]

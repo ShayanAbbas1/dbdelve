@@ -2196,6 +2196,164 @@ impl Connection {
     }
 
     pub fn databases(&self) -> Result<super::Databases, DbError> {
+        CatalogReader::Native(self).databases()
+    }
+
+    pub fn catalog(&self) -> Result<Catalog, DbError> {
+        CatalogReader::Native(self).catalog()
+    }
+
+    pub fn routines(&self) -> Result<Catalog, DbError> {
+        CatalogReader::Native(self).routines()
+    }
+
+    pub fn sequences(&self) -> Result<Catalog, DbError> {
+        CatalogReader::Native(self).sequences()
+    }
+
+    pub fn sequence_ddl(&self, schema: &str, name: &str) -> Result<String, DbError> {
+        CatalogReader::Native(self).sequence_ddl(schema, name)
+    }
+
+    pub fn references(&self, schema: &str, relation: &str) -> Result<Vec<IncomingKey>, DbError> {
+        CatalogReader::Native(self).references(schema, relation)
+    }
+
+    pub fn structure(&self, schema: &str, relation: &str) -> Result<Structure, DbError> {
+        CatalogReader::Native(self).structure(schema, relation)
+    }
+
+    pub fn structure_cancellable(
+        &self,
+        schema: &str,
+        relation: &str,
+        cancel: &super::CancelToken,
+    ) -> Result<Structure, DbError> {
+        CatalogReader::Native(self).structure_cancellable(schema, relation, cancel)
+    }
+
+    pub fn roles(&self) -> Result<super::roles::Roles, DbError> {
+        CatalogReader::Native(self).roles()
+    }
+
+    pub fn object_grants(
+        &self,
+        schema: &str,
+        name: &str,
+    ) -> Result<super::roles::ObjectGrants, DbError> {
+        CatalogReader::Native(self).object_grants(schema, name)
+    }
+
+    pub fn role_reach(&self, name: &str) -> Result<super::roles::Reach, DbError> {
+        CatalogReader::Native(self).role_reach(name)
+    }
+
+    pub fn role_grants(&self, name: &str) -> Result<super::roles::RoleGrants, DbError> {
+        CatalogReader::Native(self).role_grants(name)
+    }
+
+    pub fn role_access(&self, name: &str) -> Result<super::roles::RoleAccess, DbError> {
+        CatalogReader::Native(self).role_access(name)
+    }
+
+    pub fn role_reports(
+        &self,
+        roles: &super::roles::Roles,
+    ) -> Result<super::roles::Reports, DbError> {
+        CatalogReader::Native(self).role_reports(roles)
+    }
+
+    pub fn ddl(&self, schema: &str, relation: &str, kind: RelationKind) -> Result<String, DbError> {
+        CatalogReader::Native(self).ddl(schema, relation, kind)
+    }
+
+    pub fn export_ddl(&self, schema: &str, relation: &str) -> Result<ExportDdl, DbError> {
+        CatalogReader::Native(self).export_ddl(schema, relation)
+    }
+
+    pub fn export_sequences(&self, schema: &str, tables: &[String]) -> Result<Sequences, DbError> {
+        CatalogReader::Native(self).export_sequences(schema, tables)
+    }
+
+    /// On a connection of its own, opened exactly as this one was, so a size
+    /// waiting on a relation's lock never holds the mutex a user's query waits
+    /// on. The side connection is dropped on return.
+    pub fn sizes(&self) -> Result<Sizes, DbError> {
+        let side = self.side_session()?;
+        if let Ok(mut slot) = self.sizes_cancel.lock() {
+            *slot = Some(side.cancel.clone());
+        }
+        let result = assemble_sizes(side.internal_query(SIZES_SQL)?);
+        if let Ok(mut slot) = self.sizes_cancel.lock() {
+            *slot = None;
+        }
+        result
+    }
+
+    /// A session of its own, built from this connection's config, so it
+    /// carries whatever that config holds -- the read-only hold of an agent's
+    /// connection included -- from its first statement.
+    fn side_session(&self) -> Result<Self, DbError> {
+        Self::connect(
+            &self.server(),
+            self.route.clone(),
+            &self.startup,
+            self.held(),
+        )
+    }
+
+    /// A Cancel stops it before any of its statements as well as during one:
+    /// one that reaches the session while it is idle between them is dropped
+    /// by the server, and would let the rest run.
+    pub fn schema_graph(&self, schemas: &[String]) -> Result<SchemaGraph, DbError> {
+        self.graph.read(|held| {
+            let query = |template: &str| {
+                let held = Fetch {
+                    held: Some(held),
+                    ..Fetch::default()
+                };
+                let sql = template.replace(
+                    "{schemas}",
+                    &schema_literals(super::Engine::Postgres, schemas),
+                );
+                self.run(&sql, false, held, None)
+            };
+            let columns = query(GRAPH_COLUMNS_SQL)?;
+            let unique_keys = query(GRAPH_UNIQUE_KEYS_SQL)?;
+            let foreign_keys = query(GRAPH_FOREIGN_KEYS_SQL)?;
+            assemble_schema_graph(schemas, &columns, &unique_keys, &foreign_keys)
+        })
+    }
+}
+
+/// PostgreSQL's catalog is the same over both transports. Keeping these
+/// queries together also gives exported definitions identical quoting and
+/// dependency handling. Catalog reads never ask the grid for an edit target.
+pub(super) enum CatalogReader<'a> {
+    Native(&'a Connection),
+    Odbc(&'a super::external::Connection),
+}
+
+impl CatalogReader<'_> {
+    fn internal_query(&self, sql: &str) -> Result<QueryResult, DbError> {
+        match self {
+            Self::Native(connection) => connection.internal_query(sql),
+            Self::Odbc(connection) => connection.internal_query(sql),
+        }
+    }
+
+    fn membership_cache(&self) -> &OnceLock<bool> {
+        match self {
+            Self::Native(connection) => &connection.per_membership,
+            Self::Odbc(connection) => &connection.per_membership,
+        }
+    }
+
+    pub(super) fn sizes(&self) -> Result<Sizes, DbError> {
+        assemble_sizes(self.internal_query(SIZES_SQL)?)
+    }
+
+    pub fn databases(&self) -> Result<super::Databases, DbError> {
         assemble_databases(&self.internal_query(DATABASES_SQL)?)
     }
 
@@ -2232,33 +2390,6 @@ impl Connection {
                 cycle: cell("cycle")? == "true",
             },
         ))
-    }
-
-    /// On a connection of its own, opened exactly as this one was, so a size
-    /// waiting on a relation's lock never holds the mutex a user's query waits
-    /// on. The side connection is dropped on return.
-    pub fn sizes(&self) -> Result<Sizes, DbError> {
-        let side = self.side_session()?;
-        if let Ok(mut slot) = self.sizes_cancel.lock() {
-            *slot = Some(side.cancel.clone());
-        }
-        let result = assemble_sizes(side.internal_query(SIZES_SQL)?);
-        if let Ok(mut slot) = self.sizes_cancel.lock() {
-            *slot = None;
-        }
-        result
-    }
-
-    /// A session of its own, built from this connection's config, so it
-    /// carries whatever that config holds -- the read-only hold of an agent's
-    /// connection included -- from its first statement.
-    fn side_session(&self) -> Result<Self, DbError> {
-        Self::connect(
-            &self.server(),
-            self.route.clone(),
-            &self.startup,
-            self.held(),
-        )
     }
 
     pub fn references(&self, schema: &str, relation: &str) -> Result<Vec<IncomingKey>, DbError> {
@@ -2310,29 +2441,6 @@ impl Connection {
         Ok(structure)
     }
 
-    /// A Cancel stops it before any of its statements as well as during one:
-    /// one that reaches the session while it is idle between them is dropped
-    /// by the server, and would let the rest run.
-    pub fn schema_graph(&self, schemas: &[String]) -> Result<SchemaGraph, DbError> {
-        self.graph.read(|held| {
-            let query = |template: &str| {
-                let held = Fetch {
-                    held: Some(held),
-                    ..Fetch::default()
-                };
-                let sql = template.replace(
-                    "{schemas}",
-                    &schema_literals(super::Engine::Postgres, schemas),
-                );
-                self.run(&sql, false, held, None)
-            };
-            let columns = query(GRAPH_COLUMNS_SQL)?;
-            let unique_keys = query(GRAPH_UNIQUE_KEYS_SQL)?;
-            let foreign_keys = query(GRAPH_FOREIGN_KEYS_SQL)?;
-            assemble_schema_graph(schemas, &columns, &unique_keys, &foreign_keys)
-        })
-    }
-
     /// Whether the connection may read passwords (`pg_authid`), and whether
     /// the server keeps an inherit option per membership (Postgres 16 on).
     fn role_catalog(&self) -> Result<(bool, bool), DbError> {
@@ -2344,7 +2452,7 @@ impl Connection {
         )?;
         let row = probe.rows.first().cloned().unwrap_or_default();
         let per_membership = required_cell(&probe, &row, "per_membership")? == "y";
-        _ = self.per_membership.set(per_membership);
+        _ = self.membership_cache().set(per_membership);
         Ok((
             required_cell(&probe, &row, "passwords")? == "y",
             per_membership,
@@ -2353,7 +2461,7 @@ impl Connection {
 
     /// [`Self::role_catalog`]'s second answer, asked of the server once.
     fn per_membership(&self) -> Result<bool, DbError> {
-        cached_once(&self.per_membership, || Ok(self.role_catalog()?.1))
+        cached_once(self.membership_cache(), || Ok(self.role_catalog()?.1))
     }
 
     pub fn roles(&self) -> Result<super::roles::Roles, DbError> {
@@ -2871,13 +2979,25 @@ fn describe_columns(client: &mut Client, sql: &str) -> Vec<ProbedColumn> {
                 .columns()
                 .iter()
                 .map(|column| ProbedColumn {
-                    type_name: column.type_().name().to_string(),
+                    type_name: result_type_name(column.type_().schema(), column.type_().name()),
                     table: column.table_oid(),
                     attribute: column.column_id(),
                 })
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// A type's name as a result carries it. A type of the user's own that is
+/// named as the built-in boolean is, such as an enum `"Boolean"`, is quoted, or
+/// the grid would read it as that boolean and write `f` for `false`. Not told
+/// apart by its schema: `blob_store.bool` would read as a binary type.
+fn result_type_name(schema: &str, name: &str) -> String {
+    if schema != "pg_catalog" && super::Engine::Postgres.boolean_values(name).is_some() {
+        format!("\"{name}\"")
+    } else {
+        name.to_string()
+    }
 }
 
 /// The one table every column that came from a table came from.
@@ -4085,6 +4205,20 @@ mod tests {
             .iter()
             .map(|column| column.data_type.as_deref())
             .collect()
+    }
+
+    #[test]
+    fn only_a_users_type_named_as_the_boolean_is_quoted() {
+        for (schema, name, shown) in [
+            ("pg_catalog", "bool", "bool"),
+            ("public", "Boolean", "\"Boolean\""),
+            ("blob_store", "bool", "\"bool\""),
+            ("public", "mood", "mood"),
+        ] {
+            let named = result_type_name(schema, name);
+            assert_eq!(named, shown);
+            assert!(!Engine::Postgres.is_binary_type(&named));
+        }
     }
 
     fn probed(columns: &[(&str, Option<u32>, Option<i16>)]) -> Vec<ProbedColumn> {
@@ -9427,6 +9561,43 @@ wait $relay
                 ("id".to_string(), Some("The row's key".to_string())),
                 ("note".to_string(), None),
             ]
+        );
+    }
+
+    #[test]
+    #[ignore = "requires the repository development database configured through PG*"]
+    fn live_a_type_named_as_the_boolean_is_not_read_as_one() {
+        let connection = Connection::open(&live_config()).expect("connection should open");
+        let drop = "DROP SCHEMA IF EXISTS dbdelve_test_booleans CASCADE";
+        for statement in [
+            drop,
+            "CREATE SCHEMA dbdelve_test_booleans; \
+             CREATE TYPE dbdelve_test_booleans.\"Boolean\" AS ENUM ('true', 'false', 'unknown'); \
+             CREATE TYPE dbdelve_test_booleans.bool AS ENUM ('true', 'false'); \
+             CREATE TYPE dbdelve_test_booleans.mood AS ENUM ('sad'); \
+             CREATE TABLE dbdelve_test_booleans.t (done boolean, \
+                 \"cased\" dbdelve_test_booleans.\"Boolean\", \
+                 same dbdelve_test_booleans.bool, mood dbdelve_test_booleans.mood)",
+        ] {
+            connection
+                .query(statement, Fetch::default())
+                .expect("the fixture should be created");
+        }
+        let result = connection.query("SELECT * FROM dbdelve_test_booleans.t", Fetch::default());
+        connection
+            .query(drop, Fetch::default())
+            .expect("the fixture should be cleaned up");
+        let types: Vec<_> = result
+            .expect("the table should read")
+            .columns
+            .into_iter()
+            .map(|column| column.data_type.expect("a described type"))
+            .collect();
+        assert_eq!(types, ["bool", "\"Boolean\"", "\"bool\"", "mood"]);
+        let boolean = |name: &String| Engine::Postgres.boolean_values(name).is_some();
+        assert_eq!(
+            types.iter().map(boolean).collect::<Vec<_>>(),
+            [true, false, false, false]
         );
     }
 

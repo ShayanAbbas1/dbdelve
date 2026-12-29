@@ -2447,18 +2447,11 @@ impl Connection {
         let mut catalog = assemble_catalog(relations, QueryResult::default())?;
         let schemas = self
             .internal_query_cancellable(&SCHEMAS_SQL.replace("{system}", SYSTEM_SCHEMAS), cancel)?;
-        for name in column_of(&schemas, "schema_name")? {
-            // An empty database the filter left out stays out, as its tables do.
-            let hidden = names.is_some_and(|names| !names.contains(&name));
-            if !hidden && !catalog.schemas.iter().any(|schema| schema.name == name) {
-                catalog.schemas.push(Schema {
-                    name,
-                    relations: Vec::new(),
-                    routines: Vec::new(),
-                    sequences: Vec::new(),
-                });
-            }
-        }
+        add_schemas(
+            &mut catalog.schemas,
+            &column_of(&schemas, "schema_name")?,
+            names,
+        );
         catalog.left_out = left_out;
         Ok(catalog)
     }
@@ -2482,29 +2475,21 @@ impl Connection {
         )?;
         let matched = shown.matched_databases(&listed, self.engine);
         let left_out = matched.as_ref().map_or(0, |(_, left_out)| *left_out);
-        let drawn = |name: &String| {
-            matched
-                .as_ref()
-                .is_none_or(|(names, _)| names.contains(name))
-        };
-        let own = listed.current.as_ref().filter(|name| drawn(name));
+        let names = matched.as_ref().map(|(names, _)| names.as_slice());
+        let own = listed
+            .current
+            .as_ref()
+            .filter(|name| names.is_none_or(|names| names.contains(name)));
         let mut catalog = match own {
             Some(own) => self.schema_relations_with(own, cancel)?,
             None => Catalog::default(),
         };
-        for name in listed.names.iter().filter(|name| drawn(name)) {
-            if catalog.schemas.iter().any(|schema| &schema.name == name) {
-                continue;
+        let read = catalog.schemas.len();
+        add_schemas(&mut catalog.schemas, &listed.names, names);
+        for schema in &catalog.schemas[read..] {
+            if Some(&schema.name) != own {
+                catalog.unread.insert(schema.name.clone(), None);
             }
-            if Some(name) != own {
-                catalog.unread.insert(name.clone(), None);
-            }
-            catalog.schemas.push(Schema {
-                name: name.clone(),
-                relations: Vec::new(),
-                routines: Vec::new(),
-                sequences: Vec::new(),
-            });
         }
         catalog.left_out = left_out;
         Ok(catalog)
@@ -3358,6 +3343,35 @@ fn untransactional(engine: &str) -> String {
         "The table's storage engine, {engine}, has no transactions, so a failed edit \
          could not be rolled back; dbdelve will not edit it."
     )
+}
+
+/// Keep the server's order for databases without a relation in the result.
+/// Only the first listing of a database adds a row, even on a lazy read.
+fn add_schemas(schemas: &mut Vec<Schema>, listed: &[String], names: Option<&[String]>) {
+    let empty = |name: &String| Schema {
+        name: name.clone(),
+        relations: Vec::new(),
+        routines: Vec::new(),
+        sequences: Vec::new(),
+    };
+    // A short listing costs less to scan than to index.
+    if listed.len() <= 16 {
+        for name in listed {
+            if names.is_none_or(|names| names.contains(name))
+                && !schemas.iter().any(|schema| schema.name == *name)
+            {
+                schemas.push(empty(name));
+            }
+        }
+        return;
+    }
+    let drawn = names.map(|names| names.iter().collect::<HashSet<_>>());
+    let mut seen: HashSet<_> = schemas.iter().map(|schema| &schema.name).collect();
+    let missing: Vec<_> = listed
+        .iter()
+        .filter(|name| drawn.as_ref().is_none_or(|names| names.contains(name)) && seen.insert(name))
+        .collect();
+    schemas.extend(missing.into_iter().map(empty));
 }
 
 /// Every row's value for one column, for the catalog queries that return a
@@ -4249,6 +4263,20 @@ WHERE TABLE_TYPE = 'SEQUENCE'
   AND TABLE_SCHEMA NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys')
 ORDER BY 1, 2
 "#;
+
+    #[test]
+    fn listed_schemas_follow_relations_once_in_server_order_with_exact_names() {
+        let mut schemas = Vec::new();
+        add_schemas(&mut schemas, &["db".into(), "db".into()], None);
+        let mut listed = vec!["hidden".to_string(); 20];
+        listed.extend(["z", "db", "DB", "z", "a"].map(String::from));
+        let names = ["a", "DB", "z"].map(String::from);
+        add_schemas(&mut schemas, &listed, Some(&names));
+        assert_eq!(
+            schemas.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            ["db", "z", "DB", "a"]
+        );
+    }
 
     #[test]
     fn an_unfiltered_catalog_statement_is_byte_identical_to_the_one_before_the_filter() {

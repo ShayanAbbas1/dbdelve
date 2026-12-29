@@ -35,6 +35,14 @@ use crate::{
     ui::size_fact,
 };
 
+/// Changes read from the same snapshot as the visibility flags. A save
+/// carries the file's shortcuts forward without changing the running keymap.
+#[derive(Default)]
+pub(super) struct SavedChoices {
+    pub(super) hidden: Vec<String>,
+    pub(super) keybindings: HashMap<String, String>,
+}
+
 /// What the agent bridge holds while it is running.
 #[derive(Default)]
 pub(crate) struct AgentState {
@@ -970,6 +978,13 @@ impl Workspace {
         let Some(profile) = self.profiles.get(index) else {
             return;
         };
+        if !profile.agent_session_available() {
+            self.confirm(
+                "Connect to the SSH file before sharing this session with agents.".into(),
+                cx,
+            );
+            return;
+        }
         self.agent_visibility_blocks_commits = profile.config.commit_wait_on_file();
         self.agent_visibility_prompt = Some(profile.id.clone());
         cx.notify();
@@ -1043,10 +1058,22 @@ impl Workspace {
             return;
         }
         self.agent_visibility_prompt = None;
+        if !profile.agent_session_available() {
+            return;
+        }
         profile.agent_visible = true;
         self.agent.visibility_choices.insert(id.to_string());
         self.remember_profiles(cx);
         cx.notify();
+    }
+
+    pub(super) fn expire_ssh_visibility(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(profile) = self.profiles.get(index)
+            && profile.config.session_only_visibility()
+            && (profile.agent_visible || self.agent_visibility_prompt.as_ref() == Some(&profile.id))
+        {
+            self.withdraw_agent_visibility(&profile.id.clone(), cx);
+        }
     }
 
     /// The hide of [`Self::set_agent_visible`] without its save, for a caller
@@ -1306,7 +1333,7 @@ impl Workspace {
                 let profile = self
                     .profiles
                     .iter()
-                    .find(|profile| profile.id == profile_id && profile.agent_visible);
+                    .find(|profile| profile.id == profile_id && profile.agent_accessible());
                 let held = AuditVerdict::held_by(approval.verdict.clone());
                 let policy_decision = resolve_sql(&self.settings.agent_policy, &approval.verdict);
                 let (status, text, error) = match profile {
@@ -1549,7 +1576,7 @@ impl Workspace {
                 let profile = self
                     .profiles
                     .iter()
-                    .find(|profile| profile.id == profile_id && profile.agent_visible);
+                    .find(|profile| profile.id == profile_id && profile.agent_accessible());
                 let Some(profile) = profile else {
                     self.agent_answered(
                         id,
@@ -1799,7 +1826,16 @@ impl Workspace {
     /// stopped this one serving. Every read checks, the save's included: a
     /// read records the file's stamp, and the next one skips a file it has seen.
     pub(crate) fn adopt_saved_visibility(&mut self, cx: &mut Context<Self>) -> bool {
-        for id in self.read_saved_visibility() {
+        let choices = self.read_saved_choices().unwrap_or_default();
+        self.apply_visibility_changes(choices.hidden, cx)
+    }
+
+    pub(super) fn apply_visibility_changes(
+        &mut self,
+        hidden: Vec<String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        for id in hidden {
             self.reject_calls_for(&id, cx);
         }
         // Turned off in another window: this one stops serving as if its own
@@ -1813,16 +1849,15 @@ impl Workspace {
         turned_off
     }
 
-    /// The flags half of [`Self::adopt_saved_visibility`]: takes on what the
-    /// file holds and returns the ids it hid, whose calls the caller rejects.
-    pub(crate) fn read_saved_visibility(&mut self) -> Vec<String> {
+    /// Take on the file's choices and return the ids it hid, whose calls
+    /// the caller rejects, and the shortcuts to carry into the next write.
+    pub(super) fn read_saved_choices(&mut self) -> Result<SavedChoices, String> {
         // Sampled before the read, so a save landing during it reads as a
         // change, and kept only once the read has worked: a file that could
         // not be read is read again on the next call.
         let stamp = store::profiles_stamp();
-        let Some(saved) = store::peek_profiles(&self.plugins) else {
-            return Vec::new();
-        };
+        let saved = store::peek_profiles(&self.plugins)
+            .ok_or_else(|| "Could not read profiles.toml before saving.".to_string())?;
         self.agent.visibility_stamp = stamp;
         let settings = saved.settings.as_ref();
         self.settings.ai_features = self.agent.ai_features_choice.unwrap_or_else(|| {
@@ -1864,16 +1899,25 @@ impl Workspace {
                 _ => None,
             };
             let visible = sole.is_some_and(|stored| {
-                stored.agent_visible
-                    && profiles::stored_target(stored, &self.plugins)
-                        .is_some_and(|target| !profile.config.retargets(&target))
+                (if profile.config.session_only_visibility() {
+                    profile.agent_accessible()
+                } else {
+                    stored.agent_visible
+                }) && profiles::stored_target(stored, &self.plugins)
+                    .is_some_and(|target| !profile.config.retargets(&target))
             });
             if profile.agent_visible && !visible {
                 hidden.push(profile.id.clone());
             }
             profile.agent_visible = visible;
         }
-        hidden
+        Ok(SavedChoices {
+            hidden,
+            keybindings: saved
+                .settings
+                .and_then(|s| s.custom_keybindings)
+                .unwrap_or_default(),
+        })
     }
 
     /// [`Workspace::adopt_saved_visibility`] for a call that runs a statement
@@ -2444,7 +2488,9 @@ impl Workspace {
                             let current_ok = self
                                 .profiles
                                 .iter()
-                                .find(|profile| profile.id == resolved.id && profile.agent_visible)
+                                .find(|profile| {
+                                    profile.id == resolved.id && profile.agent_accessible()
+                                })
                                 .is_some_and(|profile| {
                                     profile.config == resolved.config
                                         && agent_gate_on(
@@ -3050,9 +3096,11 @@ impl Workspace {
         for profile in &self.profiles {
             *ids.entry(profile.id.as_str()).or_default() += 1;
         }
-        self.profiles
-            .iter()
-            .filter(move |profile| profile.agent_visible && ids[profile.id.as_str()] == 1)
+        self.profiles.iter().filter(move |profile| {
+            profile.agent_visible
+                && profile.agent_session_available()
+                && ids[profile.id.as_str()] == 1
+        })
     }
 
     /// The profile with this id, when exactly one has it.

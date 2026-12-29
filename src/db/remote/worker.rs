@@ -152,11 +152,15 @@ impl Call {
             }))
         });
         let held = || !self.token.is_asked();
+        let skip_edit_target = opts.skip_edit_target;
+        #[cfg(feature = "native-turso")]
+        let skip_edit_target = skip_edit_target
+            || (!opts.typed_turso && matches!(&driver, turso_worker::Driver::Turso(_)));
         let fetch = Fetch {
             held: Some(&held),
             limit: opts.limit,
             reads_only: opts.reads_only,
-            skip_edit_target: opts.skip_edit_target,
+            skip_edit_target,
             feed: feed.as_ref(),
             ..Default::default()
         };
@@ -243,7 +247,12 @@ pub(crate) fn serve() {
                     continue;
                 }
                 #[cfg(feature = "native-turso")]
-                if name == "open_turso" {
+                if matches!(name.as_str(), "open_turso" | "open_file") {
+                    let open = if name == "open_file" {
+                        turso_worker::open_file
+                    } else {
+                        open
+                    };
                     let sessions = sessions.clone();
                     thread::spawn(move || {
                         reply(

@@ -48,6 +48,11 @@ impl Choice {
 #[derive(Clone)]
 pub struct Choices {
     entries: Vec<Choice>,
+    /// The first two entries are a boolean column's true and false.
+    boolean: bool,
+    /// `true` and `false` typed name those two, whatever the engine spells
+    /// them as.
+    named: bool,
     /// What the input held when the list was opened on it. While it still
     /// holds that, nothing has been typed, and the whole list is shown rather
     /// than the entries matching the current value, which would be that value
@@ -89,10 +94,11 @@ impl Choices {
         if entries.is_empty() {
             return None;
         }
-        entries.extend(null.then_some(Choice::Null));
-        entries.extend(default.then_some(Choice::Default));
+        entries.extend(keywords(null, default));
         let mut choices = Self {
             entries,
+            boolean: false,
+            named: false,
             seed: SharedString::default(),
             narrowed_by: SharedString::default(),
             shown: Vec::new(),
@@ -102,6 +108,53 @@ impl Choices {
         };
         choices.open(seed);
         Some(choices)
+    }
+
+    /// The list of a boolean column: `values` are its true and its false, in
+    /// that order ([`Engine::boolean_values`](crate::db::Engine::boolean_values)).
+    pub fn boolean(
+        values: [&'static str; 2],
+        null: bool,
+        default: bool,
+        seed: SharedString,
+    ) -> Option<Self> {
+        // A cell holding other text, as a SQLite column of `true` and `false`
+        // stored as text does, keeps what is typed: an entry in its place
+        // would put a second spelling in the column.
+        let spelled_otherwise = !seed.is_empty() && seed.parse::<i64>().is_err();
+        let choices = Self::new(&values.map(Into::into), null, default, seed)?;
+        Some(Self {
+            boolean: true,
+            named: choices.highlight.is_some() || !spelled_otherwise,
+            ..choices
+        })
+    }
+
+    /// Offer `NULL` and `DEFAULT` as the column is now known to take them: a
+    /// boolean's list can open on the result's type, before the structure
+    /// says. What is highlighted stays so by value, and a list put away stays
+    /// away.
+    pub fn offer(&mut self, null: bool, default: bool) {
+        let values = self
+            .entries
+            .iter()
+            .take_while(|entry| matches!(entry, Choice::Value(_)))
+            .count();
+        if keywords(null, default).eq(self.entries[values..].iter().cloned()) {
+            return;
+        }
+        let (picked, closed) = (self.picked().cloned(), self.closed);
+        self.entries.truncate(values);
+        self.entries.extend(keywords(null, default));
+        self.show(&self.narrowed_by.clone());
+        let kept = self
+            .shown
+            .iter()
+            .copied()
+            .find(|&i| picked.as_ref() == Some(&self.entries[i]));
+        self.highlight = kept.or(self.highlight);
+        self.closed = closed;
+        self.reveal();
     }
 
     /// Show the whole list again, for an input that now holds `text`.
@@ -128,9 +181,12 @@ impl Choices {
     /// Nothing is highlighted when the text is empty either: that matches
     /// everything, and Enter on a cleared input would write the first value.
     pub fn narrow(&mut self, text: &str) {
-        if *self.narrowed_by == *text {
-            return;
+        if *self.narrowed_by != *text {
+            self.show(text);
         }
+    }
+
+    fn show(&mut self, text: &str) {
         if *self.seed == *text {
             return self.open(self.seed.clone());
         }
@@ -162,16 +218,17 @@ impl Choices {
                 self.shown.push(i);
             }
         }
-        self.highlight = self.exact(text);
+        self.highlight = self.exact(text).or_else(|| self.named_boolean(text));
         if let Some(exact) = self.highlight {
             self.shown.retain(|&i| i != exact);
             self.shown.insert(0, exact);
         } else if !query.is_empty() {
-            self.highlight = self
-                .shown
-                .iter()
-                .copied()
-                .find(|&i| starts_a_word(&labels[i], typed));
+            // `n` alone is a false of its own on Postgres, so on a boolean it
+            // is not `NULL` asked for.
+            let is_no = self.boolean && typed.eq_ignore_ascii_case("n");
+            self.highlight = self.shown.iter().copied().find(|&i| {
+                starts_a_word(&labels[i], typed) && !(is_no && self.entries[i] == Choice::Null)
+            });
         }
         self.narrowed_by = SharedString::from(text.to_string());
         self.closed = false;
@@ -182,6 +239,20 @@ impl Choices {
         self.entries
             .iter()
             .position(|entry| matches!(entry, Choice::Value(value) if **value == *text))
+    }
+
+    /// The entry of a boolean's list that `text` starts the name of. Asked only
+    /// of text typed: a cell opened on another spelling than the listed ones
+    /// highlights nothing, or Enter on it unchanged would write one.
+    fn named_boolean(&self, text: &str) -> Option<usize> {
+        let text = text.to_ascii_lowercase();
+        (self.named && !text.is_empty())
+            .then(|| {
+                ["true", "false"]
+                    .iter()
+                    .position(|name| name.starts_with(&text))
+            })
+            .flatten()
     }
 
     /// The entries to draw, in order, each with whether it is highlighted.
@@ -235,6 +306,12 @@ impl Choices {
             None => self.scroll.scroll_to_item(0, ScrollStrategy::Top),
         }
     }
+}
+
+/// The entries after the values, where the column takes them.
+fn keywords(null: bool, default: bool) -> impl Iterator<Item = Choice> {
+    let null = null.then_some(Choice::Null);
+    null.into_iter().chain(default.then_some(Choice::Default))
 }
 
 /// Whether a word of `label` starts with `typed`, whatever the case. A word
@@ -606,8 +683,88 @@ mod tests {
     }
 
     #[test]
+    fn a_booleans_name_highlights_its_entry_however_it_is_spelled() {
+        for [yes, no] in [["t", "f"], ["true", "false"], ["1", "0"]] {
+            let mut choices = Choices::boolean([yes, no], true, true, no.into()).unwrap();
+            let value = |value: &'static str| Some(Choice::Value(value.into()));
+            assert_eq!(choices.picked().cloned(), value(no));
+            for (typed, picked) in [
+                ("t", value(yes)),
+                ("TRUE", value(yes)),
+                ("fal", value(no)),
+                ("false", value(no)),
+                (yes, value(yes)),
+                ("n", None),
+                ("N", None),
+                ("nu", Some(Choice::Null)),
+                ("d", Some(Choice::Default)),
+                ("5", None),
+                ("10", None),
+                ("truest", None),
+                ("", None),
+            ] {
+                choices.narrow(typed);
+                assert_eq!(choices.picked().cloned(), picked, "{typed} of {yes}");
+            }
+        }
+    }
+
+    /// Enter on it unchanged would write the entry over the stored text.
+    #[test]
+    fn a_boolean_cell_opened_on_another_spelling_highlights_nothing() {
+        let mut choices = Choices::boolean(["1", "0"], true, false, "true".into()).unwrap();
+        choices.narrow("true");
+        assert_eq!(choices.picked(), None);
+        assert!(choices.is_shown());
+        // Nor is another value typed over it turned into an entry.
+        for typed in ["false", "n"] {
+            choices.narrow(typed);
+            assert_eq!(choices.picked(), None, "{typed}");
+        }
+
+        // A number is no spelling of its own: a `tinyint(1)` can hold 2.
+        let mut choices = Choices::boolean(["1", "0"], true, false, "2".into()).unwrap();
+        assert_eq!(choices.picked(), None);
+        choices.narrow("true");
+        assert_eq!(choices.picked(), Some(&Choice::Value("1".into())));
+    }
+
+    #[test]
     fn a_column_with_no_values_offers_no_list() {
         assert!(Choices::new(&[], true, true, "".into()).is_none());
         assert!(Choices::new(&["".into()], true, true, "".into()).is_none());
+    }
+
+    /// The structure can land under an open list.
+    #[test]
+    fn a_list_offers_the_keywords_the_column_turns_out_to_take() {
+        let open = |typed: &str| {
+            let mut choices = Choices::boolean(["t", "f"], true, false, "t".into()).unwrap();
+            choices.narrow(typed);
+            choices
+        };
+
+        let mut choices = open("nu");
+        assert_eq!(choices.picked(), Some(&Choice::Null));
+        choices.offer(false, true);
+        assert_eq!(choices.picked(), None);
+        assert!(!choices.is_shown());
+
+        let mut choices = open("def");
+        assert_eq!(choices.picked(), None);
+        choices.offer(false, true);
+        assert_eq!(choices.picked(), Some(&Choice::Default));
+
+        // The entry the arrows are on, whatever the text spells.
+        let mut choices = open("t");
+        choices.step(1);
+        assert_eq!(choices.picked(), Some(&Choice::Value("f".into())));
+        choices.offer(false, true);
+        assert_eq!(choices.picked(), Some(&Choice::Value("f".into())));
+
+        let mut choices = open("t");
+        choices.close("t".into());
+        choices.offer(false, true);
+        assert!(!choices.is_shown());
     }
 }

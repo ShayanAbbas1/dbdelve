@@ -23,7 +23,6 @@ struct FileState {
     exited: bool,
 }
 
-#[cfg(not(feature = "native-turso"))]
 impl FileExit {
     fn wait_for(&self, ready: impl Fn(&FileState) -> bool) -> Result<(), DbError> {
         let (state, _) = self
@@ -44,7 +43,7 @@ impl FileExit {
 }
 
 struct Process {
-    _driver: crate::drivers::Verified,
+    _driver: Option<crate::drivers::Verified>,
     child: Mutex<Option<Child>>,
     file_exit: Option<Arc<FileExit>>,
     serial: bool,
@@ -52,6 +51,7 @@ struct Process {
     tunnel: Option<ssm::Tunnel>,
     pending: Arc<Mutex<Pending>>,
     lost: AtomicBool,
+    ssh_ready: std::sync::OnceLock<bool>,
     next: AtomicU64,
 }
 
@@ -140,23 +140,38 @@ impl Drop for Handle {
 pub(super) struct Session(Arc<Handle>);
 
 impl Process {
+    #[cfg(remote_drivers)]
     fn spawn(driver: &str, tunnel: Option<ssm::Tunnel>) -> Result<Arc<Self>, DbError> {
         let path = crate::drivers::executable(driver).map_err(plain_error)?;
         let mut command = Command::new(&path);
+        command.arg("--driver-stdio");
+        Self::launch(command, driver, Some(path), tunnel)
+    }
+    fn launch(
+        mut command: Command,
+        driver: &str,
+        path: Option<crate::drivers::Verified>,
+        tunnel: Option<ssm::Tunnel>,
+    ) -> Result<Arc<Self>, DbError> {
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
             command.creation_flags(0x08000000);
         }
-        let mut child = command
-            .arg("--driver-stdio")
+        command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|_| {
-                plain_error("Cannot start database driver. Try reinstalling it.".into())
-            })?;
+            .stderr(Stdio::null());
+        let mut child = crate::db::spawn(&mut command).map_err(|_| {
+            plain_error(
+                if path.is_none() {
+                    "Cannot start the system SSH client."
+                } else {
+                    "Cannot start database driver. Try reinstalling it."
+                }
+                .into(),
+            )
+        })?;
         let input = Mutex::new(child.stdin.take().unwrap());
         let mut output = io::BufReader::new(child.stdout.take().unwrap());
         let pending = Arc::new(Mutex::new(Pending::new()));
@@ -165,11 +180,12 @@ impl Process {
             _driver: path,
             child: Mutex::new(Some(child)),
             file_exit: (driver == "turso").then(Arc::default),
-            serial: matches!(driver, "redis" | "turso"),
+            serial: matches!(driver, "redis" | "turso" | "sqlite"),
             input,
             tunnel,
             pending: pending.clone(),
             lost,
+            ssh_ready: Default::default(),
             next: AtomicU64::new(1),
         });
         let weak = Arc::downgrade(&process);
@@ -229,6 +245,58 @@ impl Session {
     // An agent and the user still need separate sessions and query_only flags.
     #[cfg(not(feature = "native-turso"))]
     pub(super) fn turso(path: &str, timeout: u32, query_only: bool) -> Result<Self, DbError> {
+        let file = crate::store::home_expanded(path);
+        let key = file.canonicalize().unwrap_or(file);
+        let process = Self::shared_file((None, key), || Process::spawn("turso", None))?;
+        Self::new(process, u64::MAX).branch("open_turso", (path, timeout, query_only))
+    }
+
+    // Use the exact SSH transport the user granted. Never resolve the alias
+    // again, including when replacing a failed agent session.
+    pub(super) fn file_reader(
+        &self,
+        engine: Engine,
+        path: &str,
+        timeout: u32,
+    ) -> Result<Self, DbError> {
+        Self::new(self.0.process.clone(), u64::MAX)
+            .branch("open_file", (engine.as_str(), path, timeout, true))
+    }
+
+    pub(super) fn ssh(
+        engine: Engine,
+        host: &str,
+        path: &str,
+        timeout: u32,
+        read_only: bool,
+    ) -> Result<Self, DbError> {
+        validate_file(engine, host, path).map_err(plain_error)?;
+        let (command, key) = ssh::file_worker(host, engine == Engine::Turso)?;
+        let start = || Process::launch(command, engine.as_str(), None, None);
+        let process = if let Some(key) = key {
+            Self::shared_file((Some(key), path.into()), start)?
+        } else {
+            start()?
+        };
+        let root = Self::new(process, u64::MAX);
+        root.branch("open_file", (engine.as_str(), path, timeout, read_only))
+            .map_err(|error| {
+                if root.is_lost() {
+                    plain_error(
+                        "SSH file connection failed. Check the host key, key-based login and \
+                         matching dbdelve-file-worker on the remote PATH."
+                            .into(),
+                    )
+                } else {
+                    error
+                }
+            })
+    }
+
+    fn shared_file(
+        key: (Option<String>, std::path::PathBuf),
+        start: impl FnOnce() -> Result<Arc<Process>, DbError>,
+    ) -> Result<Arc<Process>, DbError> {
         use std::{
             path::PathBuf,
             sync::{LazyLock, Weak},
@@ -237,9 +305,8 @@ impl Session {
             process: Weak<Process>,
             exit: Arc<FileExit>,
         }
-        static FILES: LazyLock<Mutex<HashMap<PathBuf, Worker>>> = LazyLock::new(Mutex::default);
-        let file = crate::store::home_expanded(path);
-        let key = file.canonicalize().unwrap_or(file);
+        type FileKey = (Option<String>, PathBuf);
+        static FILES: LazyLock<Mutex<HashMap<FileKey, Worker>>> = LazyLock::new(Mutex::default);
         let process = loop {
             let mut files = FILES.lock().unwrap();
             files.retain(|_, worker| !worker.exit.state.lock().unwrap().exited);
@@ -262,7 +329,7 @@ impl Session {
                 exit.wait_for(|state| state.exited)?;
                 continue;
             }
-            let process = Process::spawn("turso", None)?;
+            let process = start()?;
             files.insert(
                 key,
                 Worker {
@@ -272,8 +339,9 @@ impl Session {
             );
             break process;
         };
-        Self::new(process, u64::MAX).branch("open_turso", (path, timeout, query_only))
+        Ok(process)
     }
+    #[cfg(remote_drivers)]
     pub(super) fn server(driver: &str, config: &ServerConfig, port: u16) -> Result<Self, DbError> {
         let (tunnel, addr) = ssm::forward(config, port)?.unzip();
         let session = Self::new(Process::spawn(driver, tunnel)?, 0);
@@ -285,6 +353,7 @@ impl Session {
             })?;
         Ok(session)
     }
+    #[cfg(remote_drivers)]
     pub(super) fn open(driver: &str, args: impl Serialize) -> Result<Self, DbError> {
         let session = Self::new(Process::spawn(driver, None)?, 0);
         session.simple::<()>("open", args)?;
@@ -294,9 +363,13 @@ impl Session {
         let id = self.simple(name, args)?;
         Ok(Self::new(self.0.process.clone(), id))
     }
-    #[cfg(not(feature = "native-oracle"))]
     pub(super) fn retired(&self) -> bool {
         self.0.retired.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(super) fn disconnect_for_test(&self) {
+        self.0.process.fail();
     }
 
     pub(super) fn is_lost(&self) -> bool {
@@ -380,6 +453,7 @@ impl Session {
             stream: fetch.feed.is_some(),
             reads_only: fetch.reads_only,
             skip_edit_target: fetch.skip_edit_target,
+            typed_turso: true,
         };
         let bytes = encode(&(self.0.id, name, opts, args))?;
         // Keep registration and the write in order with an interrupt. A
@@ -414,7 +488,18 @@ impl Session {
             let mut chunks = Vec::new();
             let mut consumed = 0;
             loop {
-                let (kind, mut data) = rx.recv().map_err(|_| lost())?;
+                // Bound SSH startup only. Turso shares a process across
+                // sessions. A later open must never kill a user's transaction.
+                // Concurrent first opens agree on the first response or timeout.
+                let (kind, mut data) = if name == "open_file" && p.ssh_ready.get().is_none() {
+                    let first = rx.recv_timeout(Duration::from_secs(30));
+                    if !p.ssh_ready.get_or_init(|| first.is_ok()) {
+                        return Err(lost());
+                    }
+                    first.or_else(|_| rx.recv()).map_err(|_| lost())?
+                } else {
+                    rx.recv().map_err(|_| lost())?
+                };
                 if kind != MORE && !chunks.is_empty() {
                     chunks.extend_from_slice(&data);
                     data = std::mem::take(&mut chunks);

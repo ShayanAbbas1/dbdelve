@@ -1193,15 +1193,33 @@ pub(crate) fn control(id: impl Into<gpui::ElementId>, tone: Tone, size: Control)
 /// hairline between each two: a settings group, a section of the connection
 /// form.
 pub(crate) fn well(t: Theme, rows: impl IntoIterator<Item = AnyElement>) -> Div {
+    well_part(t, rows, true, true)
+}
+
+/// In a virtual list a well can span several items. Only its outer edges
+/// have a border and rounded corners, even when the rest is off screen.
+pub(crate) fn well_part(
+    t: Theme,
+    rows: impl IntoIterator<Item = AnyElement>,
+    first: bool,
+    last: bool,
+) -> Div {
+    let radius = px(layout::RADIUS_WELL);
     let mut card = div()
         .flex()
         .flex_col()
-        .rounded(px(layout::RADIUS_WELL))
-        .border_1()
+        .border_l_1()
+        .border_r_1()
+        .when(first, |card| {
+            card.border_t_1().rounded_tl(radius).rounded_tr(radius)
+        })
+        .when(last, |card| {
+            card.border_b_1().rounded_bl(radius).rounded_br(radius)
+        })
         .border_color(t.border)
         .bg(t.element_hover);
     for (index, row) in rows.into_iter().enumerate() {
-        if index > 0 {
+        if !first || index > 0 {
             card = card.child(div().mx(px(layout::SPACE_LG)).h(px(1.)).bg(t.border));
         }
         card = card.child(row);

@@ -199,7 +199,9 @@ pub fn object_row(catalog: &Catalog, schema: &str, name: &str, kind: ObjectKind)
         ObjectKind::Routine(kind) => schema
             .routines
             .iter()
-            .find(|routine| routine.kind == kind && crate::session::routine_name(routine) == name)
+            .find(|routine| {
+                routine.kind == kind && crate::session::matches_routine_name(routine, name)
+            })
             .map(|routine| routine_row(&schema.name, routine)),
         ObjectKind::Sequence => schema
             .sequences
@@ -239,7 +241,7 @@ pub enum ExplorerTarget {
 /// What kind of object a row stands for. The sidebar draws an icon from this;
 /// the kind lives here rather than an `IconName` so the tree stays comparable
 /// in tests and free of the widget library's types.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ObjectKind {
     Relation(RelationKind),
     Routine(RoutineKind),
@@ -639,10 +641,38 @@ pub fn files(
 /// Each of `files` by its name, and by its folder too where another listed
 /// beside it has the same name.
 pub fn file_labels(files: &[PathBuf]) -> Vec<String> {
-    files
-        .iter()
-        .map(|path| file_label(path, files.iter().map(PathBuf::as_path)))
-        .collect()
+    if let [only] = files {
+        return vec![crate::sql_file::file_name(only)];
+    }
+    let paths = files.iter().map(PathBuf::as_path);
+    paths.clone().map(file_labeler(paths)).collect()
+}
+
+/// Labels for a batch of files, disambiguated against the whole listing.
+/// Build the index only if needed: a strip can show no file tabs even when
+/// other profiles have files open.
+pub(crate) fn file_labeler<'a>(
+    listed: impl Iterator<Item = &'a Path> + 'a,
+) -> impl Fn(&Path) -> String + 'a {
+    let names = std::cell::LazyCell::new(move || {
+        let mut names = HashMap::with_capacity(listed.size_hint().0);
+        for path in listed {
+            // Repeated copies of the same path need no folder. None means
+            // two distinct paths share this display name.
+            let first = names
+                .entry(crate::sql_file::file_name(path))
+                .or_insert(Some(path));
+            if *first != Some(path) {
+                *first = None;
+            }
+        }
+        names
+    });
+    move |path| {
+        let own = crate::sql_file::file_name(path);
+        let shared = names.get(&own).is_some_and(|first| *first != Some(path));
+        qualified_file_label(path, own, shared)
+    }
 }
 
 /// `path` by its name, and by its folder too where another of `listed` has
@@ -651,6 +681,10 @@ pub fn file_label<'a>(path: &Path, mut listed: impl Iterator<Item = &'a Path>) -
     let name = crate::sql_file::file_name;
     let own = name(path);
     let shared = listed.any(|other| other != path && name(other) == own);
+    qualified_file_label(path, own, shared)
+}
+
+fn qualified_file_label(path: &Path, own: String, shared: bool) -> String {
     match path.parent().and_then(Path::file_name) {
         Some(folder) if shared => format!("{own} — {}", folder.to_string_lossy()),
         _ => own,
@@ -680,7 +714,7 @@ fn nested_row(parent: &str, row: &str) -> String {
 
 /// What a folder or the Pinned group lists: a shortcut, so the row it
 /// repeats stays where it is.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Member {
     /// A saved query, by name alone: queries are the profile's, not a
     /// database's.
@@ -710,7 +744,7 @@ impl Member {
 
 /// A database object by name, as a restored tab is, so a shortcut outlives
 /// the catalog it was made from.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ObjectRef {
     /// Where the catalog is one database's (`Target::catalog_is_per_database`),
     /// the database it is in: `public.users` is in every Postgres database.
@@ -771,7 +805,8 @@ impl ObjectRef {
                 .routines
                 .iter()
                 .position(|routine| {
-                    routine.kind == kind && crate::session::routine_name(routine) == self.name
+                    routine.kind == kind
+                        && crate::session::matches_routine_name(routine, &self.name)
                 })
                 .map(|routine_index| ExplorerLeaf {
                     target: ExplorerTarget::Routine {
@@ -797,7 +832,7 @@ impl ObjectRef {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Pin {
     Member(Member),
     /// A folder, by name. Pinned, it is listed in the Pinned group instead of
@@ -1088,6 +1123,14 @@ pub fn landing(
     }
 }
 
+/// The same validity and case folding on restore as on creation or rename.
+pub(crate) fn folder_name_key(name: &str) -> Result<String, &'static str> {
+    if name.is_empty() {
+        return Err("A folder needs a name.");
+    }
+    Ok(name.to_lowercase())
+}
+
 /// Why `name` cannot be a folder's, if it cannot. `keeping` is the folder's
 /// own name on a rename, which it may keep in another case.
 pub fn folder_name_refusal(
@@ -1095,16 +1138,17 @@ pub fn folder_name_refusal(
     keeping: Option<&str>,
     folders: &[Folder],
 ) -> Option<String> {
-    if name.is_empty() {
-        return Some("A folder needs a name.".to_string());
-    }
+    let key = match folder_name_key(name) {
+        Ok(key) => key,
+        Err(reason) => return Some(reason.into()),
+    };
     // Any case, as saved queries are: two folders that differ only by case
     // sort as one and read as one.
     folders
         .iter()
         .find(|folder| {
             Some(folder.name.as_str()) != keeping
-                && folder.name.to_lowercase() == name.to_lowercase()
+                && folder_name_key(&folder.name).is_ok_and(|held| held == key)
         })
         .map(|folder| format!("A folder named {} already exists.", folder.name))
 }
@@ -1221,6 +1265,8 @@ pub fn shortcuts(
         rows: HashMap::new(),
         catalog,
         queries,
+        // A single pin needs no separate pass to check the library order.
+        binary_lookup: (shortcuts.pins.len() <= 1 && shortcuts.folders.is_empty()).then_some(false),
         database,
         shown,
     };
@@ -1271,11 +1317,25 @@ struct ShortcutBuilder<'a> {
     rows: HashMap<String, Shortcut>,
     catalog: Option<&'a Catalog>,
     queries: &'a [String],
+    binary_lookup: Option<bool>,
     database: &'a ShortcutDatabase,
     shown: &'a Shown,
 }
 
 impl ShortcutBuilder<'_> {
+    // The store sorts the library. Check that once per build, and only if a
+    // query is pinned or in a folder. Other callers may supply any order.
+    fn has_query(&mut self, name: &String) -> bool {
+        if *self
+            .binary_lookup
+            .get_or_insert_with(|| self.queries.is_sorted())
+        {
+            self.queries.binary_search(name).is_ok()
+        } else {
+            self.queries.contains(name)
+        }
+    }
+
     fn folder(&mut self, parent: Option<&str>, folder: &Folder) -> Option<TreeItem> {
         let id = match parent {
             Some(parent) => nested_row(parent, &folder_row(&folder.name)),
@@ -1308,12 +1368,7 @@ impl ShortcutBuilder<'_> {
     ) -> Option<TreeItem> {
         let id = nested_row(parent, &member.id());
         let (label, leaf, present, hidden) = match member {
-            Member::Query(name) => (
-                query_file_name(name),
-                None,
-                self.queries.contains(name),
-                false,
-            ),
+            Member::Query(name) => (query_file_name(name), None, self.has_query(name), false),
             Member::Object(object) => {
                 let here = match (self.database, object.database.as_deref()) {
                     (ShortcutDatabase::Unnamed, _) => true,
@@ -1591,7 +1646,7 @@ pub fn relation_copies(
 ) -> [Vec<(&'static str, Option<String>)>; 2] {
     let engine = target.engine;
     let mut reads = vec![("Copy Name", Some(relation.to_string()))];
-    if target.copies_ddl() {
+    if target.copies_relation_ddl(kind) {
         reads.push(("Copy DDL", None));
     }
     if let Some(sql) = select_top_sql(engine, schema, relation) {
@@ -2127,6 +2182,17 @@ mod tests {
     }
 
     #[test]
+    fn repeated_paths_only_need_folders_when_a_different_path_shares_the_name() {
+        let a = PathBuf::from("work/a/query.sql");
+        let b = PathBuf::from("work/b/query.sql");
+        assert_eq!(file_labels(&[a.clone(), a.clone()]), ["query.sql"; 2]);
+        assert_eq!(
+            file_labels(&[a.clone(), b, a]),
+            ["query.sql — a", "query.sql — b", "query.sql — a"]
+        );
+    }
+
+    #[test]
     fn a_listed_file_is_named_by_its_file_and_by_its_folder_too_where_names_meet() {
         let files_listed = [
             PathBuf::from("/work/reports/orders.sql"),
@@ -2522,6 +2588,27 @@ mod tests {
         for item in items {
             into.push(item.id.to_string());
             every_id(&item.children, into);
+        }
+    }
+
+    #[test]
+    fn query_pins_match_exact_names_even_when_the_library_is_out_of_order() {
+        let shortcuts = Shortcuts {
+            pins: vec![Pin::Member(query("daily")), Pin::Member(query("Daily"))],
+            folders: vec![],
+        };
+        for names in [["daily", "weekly"], ["weekly", "daily"]] {
+            let tree = super::shortcuts(
+                &shortcuts,
+                None,
+                &names.map(String::from),
+                &ShortcutDatabase::Unnamed,
+                &Shown::everything(),
+                "",
+            );
+            let rows = &tree.items[0].children;
+            assert_eq!(tree.shortcuts[rows[0].id.as_ref()].query(), Some("daily"));
+            assert_eq!(tree.shortcuts[rows[1].id.as_ref()].query(), None);
         }
     }
 

@@ -202,7 +202,10 @@ impl Workspace {
 
         let id = profile.session.next_object_id;
         profile.session.next_object_id += 1;
-        let completions = profile.session.filter_completions(engine, &schema, &name);
+        let completions =
+            profile
+                .session
+                .filter_completions(engine, database.as_deref(), &schema, &name);
         // A data tab for the relation has already read this definition, and
         // reading it again is several statements -- on Snowflake, a warehouse
         // woken -- for the same answer. Recorded as asked, so `load_relation`
@@ -1725,6 +1728,11 @@ impl Workspace {
         let request = profile.session.last_structure_request;
         profile.session.structure_requests.insert(id, request);
         let key = (schema.clone(), relation.clone());
+        // Taken before the read, so an answer from before a refresh lands in
+        // the cache that refresh left behind.
+        let tab = profile.session.objects.iter().find(|tab| tab.id == id);
+        let database = tab.and_then(|tab| tab.database.as_deref());
+        let columns = profile.session.completion_columns.of(database);
         let structure_task = self.run_routed(
             &profile_id,
             generation,
@@ -1754,18 +1762,9 @@ impl Workspace {
                         return;
                     }
                     // The same call completion makes, so completion should not
-                    // make it again for this relation. Not for another
-                    // database's: the cache is keyed by schema and name alone,
-                    // and this would answer for the profile's own `main.t`.
-                    let own = !profile
-                        .session
-                        .objects
-                        .iter()
-                        .any(|tab| tab.id == id && tab.database.is_some());
-                    if own && let Ok(structure) = &result {
-                        profile
-                            .session
-                            .completion_columns
+                    // make it again for this relation.
+                    if let Ok(structure) = &result {
+                        columns
                             .borrow_mut()
                             .insert(key, completion::ColumnState::Loaded(structure.into()));
                     }
@@ -1969,6 +1968,7 @@ impl Workspace {
             grid.mark_columns(&not_nullable, &has_default);
             grid.mark_generated(&generated);
             grid.mark_choices(&choices);
+            grid.mark_booleans(&structure.columns);
             grid.mark_enums(&structure.columns);
             cx.notify();
         });
@@ -3371,7 +3371,7 @@ impl Workspace {
             group.selected = view;
         }
         if hide_current {
-            self.detach_views(Some(current), |_| true);
+            self.detach_views(Some(current), |_| true, cx);
         }
         self.profiles[index].session.active = tab;
         if self.active != Some(index) {

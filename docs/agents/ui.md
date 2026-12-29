@@ -143,8 +143,8 @@ the agent's own catalog read is not part of it). A relation category header (Tab
 On an object tab, an enum column's values are offered under every input that
 edits one: the grid's cell, the row panel's field and the New row form's
 (`choices.rs`, one list behind all three, so they cannot disagree about what is
-offered or what Enter takes). A query tab offers none, since the values come
-from the relation's structure, which only an object tab loads. The input
+offered or what Enter takes). A query tab offers no enum's, since the values
+come from the relation's structure, which only an object tab loads. The input
 stays the value and the list only helps fill it in:
 typing narrows it through the one fuzzy matcher, `up` and `down` move along it
 while it shows, and Enter (or Tab in the grid) takes the highlighted entry. With
@@ -170,6 +170,20 @@ writes it. Nor is one with a line break, which a single-line input drops.
 The values come with the structure, which can land after the rows, so an input
 already open asks for its list until it has one, and gets it narrowed to what
 was typed.
+
+A boolean column offers its true and false the same way, spelled as the engine's
+cells show them (`Engine::boolean_values`: `t`, `true` or `1`), so a cell opens
+highlighting what it holds. The type alone says enough, so a query tab offers
+them too, but on MySQL and MariaDB only the structure tells a `tinyint(1)` from
+any other `tinyint`: there an object tab has the list and a query tab does not.
+`true` and `false`, or the start of either, highlight their entry whatever its
+spelling, once typed. `n` alone highlights nothing and is written as typed,
+since Postgres reads it as false; `NULL` is highlighted from `nu` on. A cell
+opened on a spelling not listed highlights nothing, or Enter would write over it
+unasked: `true` stored as text in SQLite, or psqlODBC's `1`. Over text like the
+former a typed `false` stays `false` too, or the column would hold two
+spellings. The generic dialect lists none, since each ODBC driver shows a
+boolean its own way.
 
 It is our own card rather than the library's `Combobox` or `Select`, whose open
 state is private: a cell's input opens by key, and nothing outside those widgets

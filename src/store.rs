@@ -316,6 +316,8 @@ pub struct StoredProfile {
 #[serde(untagged, deny_unknown_fields)]
 pub enum StoredEngine {
     Plain(String),
+    // A string tag would let older builds open a server path on this machine.
+    SshFile { ssh_file: String },
     Ssm { ssm: GuardedEngine },
     Proxy { proxy: GuardedEngine },
     Kubernetes { kubernetes: GuardedEngine },
@@ -333,7 +335,7 @@ impl std::ops::Deref for StoredEngine {
 
     fn deref(&self) -> &str {
         match self {
-            Self::Plain(engine) => engine,
+            Self::Plain(engine) | Self::SshFile { ssh_file: engine } => engine,
             Self::Ssm { ssm: guarded }
             | Self::Proxy { proxy: guarded }
             | Self::Kubernetes {
@@ -389,6 +391,9 @@ impl StoredEngine {
 
 impl StoredProfile {
     fn persisted_engine(&self) -> Option<StoredEngine> {
+        if matches!(self.engine, Some(StoredEngine::SshFile { .. })) {
+            return self.engine.clone();
+        }
         StoredEngine::guarded(
             self.engine.as_deref(),
             self.ssm.is_some(),
@@ -1537,14 +1542,16 @@ fn decode_mixed(text: &str, unavailable: &[bool]) -> Result<ProfileList, String>
 /// Each supported profile above an unavailable one, as its id and how many
 /// above it share that id: where [`interleaved`] puts it back.
 fn follows<'a>(ids: impl Iterator<Item = &'a str>) -> Vec<(String, usize)> {
-    let ids = ids.collect::<Vec<_>>();
-    ids.iter()
-        .enumerate()
-        .map(|(at, id)| {
-            let before = ids[..at].iter().filter(|earlier| *earlier == id).count();
-            (id.to_string(), before)
-        })
-        .collect()
+    // A missing plugin can leave many profiles to place. Count each id as
+    // it passes rather than searching the whole prefix for every occurrence.
+    let mut seen = HashMap::with_capacity(ids.size_hint().0);
+    ids.map(|id| {
+        let count = seen.entry(id).or_insert(0);
+        let before = *count;
+        *count += 1;
+        (id.to_owned(), before)
+    })
+    .collect()
 }
 
 /// The profile file the way `ProfileFile`'s derive reads it, but with its
