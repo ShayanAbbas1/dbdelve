@@ -5193,7 +5193,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
                     let icon = match action {
                         NodeAction::NewQueryHere => icon::PLUS,
                         NodeAction::CopyName(_) | NodeAction::CopyDdl => icon::COPY,
-                        NodeAction::DuplicateTable => icon::COPY,
+                        NodeAction::DuplicateTable | NodeAction::CopyTableTo => icon::COPY,
                         NodeAction::ShowDdl => icon::STRUCTURE,
                         NodeAction::ShowGrants => icon::SHIELD,
                         NodeAction::Refresh => icon::REFRESH,

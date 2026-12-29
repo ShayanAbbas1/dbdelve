@@ -1,13 +1,69 @@
-//! Table duplication stays on the server.
-use crate::db::{ColumnDefinition, Connection, Driver, Engine, Target};
+//! Table duplication stays on the server. Cross-connection copies use
+//! the schema exporter with additional restrictions for interactive replay.
+
+use crate::db::spec::DdlNames;
+use crate::db::{
+    ColumnDefinition, Connection, DbError, Driver, Engine, ExportDdl, ForeignKeyReplay,
+    SchemaExport, Target, plain_error,
+};
 
 impl Target {
     pub(crate) fn copies_table(self) -> bool {
+        self.table_export().is_some()
+    }
+
+    pub(crate) fn table_export(self) -> Option<SchemaExport> {
         match self.engine {
-            Engine::Sqlite => self.driver == Driver::BuiltIn,
-            Engine::ClickHouse => false,
-            _ => self.exports_schema().is_some(),
+            Engine::Sqlite if self.driver == Driver::BuiltIn => Some(SchemaExport {
+                names: DdlNames::Qualified,
+                foreign_keys: ForeignKeyReplay::RefusesCycles,
+            }),
+            // AS and SHOW CREATE can both duplicate remote storage or
+            // replication paths. A copy must never write through to its source.
+            Engine::ClickHouse => None,
+            _ => self.exports_schema(),
         }
+    }
+
+    pub(crate) fn copy_names_database(self) -> bool {
+        matches!(self.engine, Engine::MySql | Engine::MariaDb)
+    }
+
+    /// SHOW CREATE omits the database. Bind the CREATE and every INSERT to
+    /// the chosen database even if another tab issues USE before this runs.
+    pub(crate) fn copy_create_in(
+        self,
+        create: &str,
+        database: &str,
+        table: &str,
+    ) -> Result<String, &'static str> {
+        use sqlparser::{ast::Statement, dialect::MySqlDialect, parser::Parser};
+
+        let refused = "The table definition cannot be safely qualified for this destination.";
+        if !self.copy_names_database() || database.is_empty() || database.contains(char::is_control)
+        {
+            return Err(refused);
+        }
+        let parsed = Parser::parse_sql(&MySqlDialect {}, create).map_err(|_| refused)?;
+        let [Statement::CreateTable(statement)] = parsed.as_slice() else {
+            return Err(refused);
+        };
+        let [part] = statement.name.0.as_slice() else {
+            return Err(refused);
+        };
+        let original = part
+            .as_ident()
+            .filter(|name| name.value == table)
+            .ok_or(refused)?;
+        let prefix = format!("CREATE TABLE {original}");
+        let body = create
+            .strip_prefix(&prefix)
+            .filter(|body| body.trim_start().starts_with('('))
+            .ok_or(refused)?;
+        Ok(format!(
+            "CREATE TABLE {}{body}",
+            self.engine.qualified(database, table)
+        ))
     }
 
     /// Server-side copies never round-trip the rows through the editor.
@@ -167,6 +223,23 @@ impl Connection {
         }
         Ok(())
     }
+
+    pub(crate) fn table_copy_ddl(
+        &self,
+        engine: Engine,
+        schema: &str,
+        table: &str,
+    ) -> Result<ExportDdl, DbError> {
+        self.check_copy_storage(engine, schema, table)
+            .map_err(plain_error)?;
+        match self {
+            Self::Sqlite(client) => Ok(ExportDdl {
+                create: client.copy_create(schema, table, table)?,
+                foreign_keys: vec![],
+            }),
+            _ => self.export_ddl(schema, table),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -201,6 +274,19 @@ mod tests {
         );
         for engine in [Engine::MySql, Engine::MariaDb] {
             let target = Target::built_in(engine);
+            let ddl = "CREATE TABLE `t` (
+  `id` int NOT NULL,
+  PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;";
+            assert_eq!(
+                target.copy_create_in(ddl, "other", "t").unwrap(),
+                ddl.replacen("`t`", "`other`.`t`", 1)
+            );
+            assert!(
+                target
+                    .copy_create_in(&format!("{ddl} SELECT 1;"), "other", "t")
+                    .is_err()
+            );
             let draft = target
                 .duplicate_sql_for_columns("a.b", "t", "a`b", None, None)
                 .unwrap();

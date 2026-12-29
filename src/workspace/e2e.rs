@@ -56340,3 +56340,75 @@ fn native_restore_is_bound_to_the_connection_and_requires_confirmation(cx: &mut 
         quit(workspace, cx);
     });
 }
+
+#[gpui::test]
+fn copying_a_table_stages_its_rows_on_the_chosen_connection_only(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        crate::IGNORE_ENVIRONMENT.set(true);
+        let directory = store::dbdelve_directory().unwrap();
+        std::fs::create_dir_all(&directory).unwrap();
+        let destination = directory.join("destination.db");
+        std::fs::write(&destination, []).unwrap();
+        let other = sqlite_profile("b", "Destination", "").replace(
+            "DB_PATH",
+            &format!("{:?}", destination.display().to_string()),
+        );
+        let (workspace, cx) = launch_connections(
+            cx,
+            BIRDS,
+            "view_mode = \"complex\"",
+            &format!("{}{other}", sqlite_profile("a", "Source", "")),
+        );
+        workspace.update(cx, |workspace, cx| assert!(workspace.make_front("b", cx)));
+        settle(cx);
+        assert_eq!(profile_state(&workspace, cx, "b"), "connected");
+        cx.simulate_input("select 99");
+        let before = query_tab(&workspace, cx, |tab, _, _| tab.id);
+        workspace.update(cx, |workspace, cx| assert!(workspace.make_front("a", cx)));
+        settle(cx);
+        cx.simulate_input("select 42");
+        workspace.update_in(cx, |workspace, window, cx| {
+            let node = crate::sidebar::SelectedNode {
+                profile: "a".into(),
+                database: None,
+                kind: crate::sidebar::NodeKind::Relation(crate::db::RelationKind::Table),
+                name: "birds".into(),
+                schema: Some("main".into()),
+                arguments: None,
+                leaf: None,
+            };
+            workspace.run_node_action(&node, crate::sidebar::NodeAction::CopyTableTo, window, cx);
+        });
+        settle(cx);
+        click_selector(cx, "review-table-0");
+        for _ in 0..500 {
+            if front_dialog(&workspace, cx).is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            settle(cx);
+        }
+        assert_eq!(front_profile(&workspace, cx), "b");
+        let text = buffer(&workspace, cx);
+        assert!(
+            text.contains("CREATE TABLE") && text.contains("wren") && text.contains("tit"),
+            "{text}"
+        );
+        assert!(editor_has_keyboard(&workspace, cx));
+        assert!(
+            rusqlite::Connection::open(&destination)
+                .unwrap()
+                .prepare("SELECT * FROM birds")
+                .is_err()
+        );
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.activate_tab(Tab::Query(before), window, cx);
+        });
+        settle(cx);
+        assert_eq!(buffer(&workspace, cx), "select 99");
+        workspace.update(cx, |workspace, cx| assert!(workspace.make_front("a", cx)));
+        settle(cx);
+        assert_eq!(buffer(&workspace, cx), "select 42");
+        quit(workspace, cx);
+    });
+}

@@ -33,6 +33,10 @@ use crate::db::{
     Column, ColumnDefinition, EditTarget, Engine, IdentityInsert, MISSING, Row, Syntax,
 };
 
+/// Keep a copied table's query queue small, including on SQL Server
+/// where one INSERT can carry at most 1,000 rows.
+pub(crate) const TABLE_COPY_BATCH: usize = 250;
+
 /// Where a result's `INSERT`s write. With no relation they say `table_name`
 /// and leave the naming to whoever runs them; with no columns they write each
 /// result column under its own (possibly aliased) name.
@@ -52,6 +56,9 @@ pub struct InsertTarget {
     /// The table named alone, as the `CREATE` written before these `INSERT`s
     /// names it, so the file fills the tables it creates wherever it is run.
     pub unqualified: bool,
+    /// Query tabs allocate a grid per statement. Batch the rows of a table
+    /// copy while keeping clipboard and file exports one statement per row.
+    pub batch: bool,
 }
 
 impl InsertTarget {
@@ -98,6 +105,7 @@ impl InsertTarget {
 struct Inserts {
     engine: Engine,
     opening: String,
+    batch: bool,
     /// The result columns that are written, by position.
     written: Vec<(usize, Column)>,
     /// The statements a file holds before its first row and after its last.
@@ -168,6 +176,7 @@ impl Inserts {
         });
         Self {
             engine,
+            batch: target.batch,
             opening: format!("INSERT INTO {into} ({names}){overriding} VALUES ("),
             written: written
                 .into_iter()
@@ -177,7 +186,7 @@ impl Inserts {
         }
     }
 
-    fn statement(&self, row: &Row) -> io::Result<String> {
+    fn values(&self, row: &Row) -> io::Result<String> {
         for (index, column) in &self.written {
             if let (Some(value), Some(ty)) = (row.get(*index), column.data_type.as_deref()) {
                 self.engine
@@ -191,7 +200,7 @@ impl Inserts {
             .map(|(index, column)| insert_literal(self.engine, row.get(*index), column, false))
             .collect::<Vec<_>>()
             .join(", ");
-        Ok(format!("{}{values});", self.opening))
+        Ok(values)
     }
 }
 
@@ -987,8 +996,16 @@ impl<W: Write> Writer<W> {
                     if let (0, Some((before, _))) = (self.written, &inserts.around) {
                         out.write_all(before.as_bytes())?;
                     }
-                    out.write_all(inserts.statement(row)?.as_bytes())?;
-                    out.write_all(b"\n")?;
+                    if !inserts.batch || self.written.is_multiple_of(TABLE_COPY_BATCH) {
+                        if inserts.batch && self.written > 0 {
+                            out.write_all(b";\n")?;
+                        }
+                        out.write_all(inserts.opening.as_bytes())?;
+                    } else {
+                        out.write_all(b",\n(")?;
+                    }
+                    out.write_all(inserts.values(row)?.as_bytes())?;
+                    out.write_all(if inserts.batch { b")" } else { b");\n" })?;
                     self.written += 1;
                 }
             }
@@ -1168,10 +1185,14 @@ impl<W: Write> Writer<W> {
                 0 => layout.empty,
                 _ => layout.close,
             })?,
-            Shape::Inserts(Inserts {
-                around: Some((_, after)),
-                ..
-            }) if self.written > 0 => self.out.write_all(after.as_bytes())?,
+            Shape::Inserts(inserts) if self.written > 0 => {
+                if inserts.batch {
+                    self.out.write_all(b";\n")?;
+                }
+                if let Some((_, after)) = &inserts.around {
+                    self.out.write_all(after.as_bytes())?;
+                }
+            }
             Shape::Table(table) => table.finish(&mut self.out, stop)?,
             Shape::Delimited {
                 options,
@@ -1598,6 +1619,29 @@ mod tests {
         let mut writer = writer(Format::Inserts, Engine::Postgres, target, &result.columns);
         writer.rows(&result.rows, &[]).unwrap();
         String::from_utf8(writer.finish().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn review_batches_span_feed_boundaries_and_end_cleanly() {
+        let target = InsertTarget {
+            relation: Some(("public".into(), "notes".into())),
+            batch: true,
+            ..InsertTarget::default()
+        };
+        let mut writer = writer(
+            Format::Inserts,
+            Engine::Postgres,
+            &target,
+            &[column("note")],
+        );
+        let batch = rows(vec![vec![Some("it's".into())]; TABLE_COPY_BATCH + 1]);
+        writer.rows(&batch[..1], &[]).unwrap();
+        writer.rows(&batch[1..], &[]).unwrap();
+        let text = String::from_utf8(writer.finish().unwrap()).unwrap();
+        assert_eq!(text.matches("INSERT INTO").count(), 2);
+        assert_eq!(text.matches("('it''s')").count(), TABLE_COPY_BATCH + 1);
+        assert_eq!(text.matches(";\n").count(), 2);
+        assert!(text.ends_with("('it''s');\n"));
     }
 
     #[test]

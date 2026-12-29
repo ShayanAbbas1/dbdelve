@@ -99,10 +99,48 @@ pub(super) fn export_schema(
     path: &Path,
     progress: &ExportProgress,
 ) -> Result<usize, Ended> {
+    write_schema(
+        connection,
+        schema,
+        request,
+        read_only,
+        engine,
+        Output::File(path),
+        progress,
+    )
+}
+
+pub(super) enum Output<'a> {
+    File(&'a Path),
+    Review(&'a mut dyn Write, Option<&'a str>),
+}
+
+pub(super) fn write_schema(
+    connection: &Connection,
+    schema: &str,
+    request: &SchemaRequest,
+    read_only: bool,
+    engine: Engine,
+    output: Output<'_>,
+    progress: &ExportProgress,
+) -> Result<usize, Ended> {
+    let path = match &output {
+        Output::File(path) => *path,
+        Output::Review(..) => Path::new("table copy"),
+    };
     let refused = |reason: String| Ended::Failed(format!("The schema was not exported: {reason}"));
-    let export = Target::built_in(engine)
-        .exports_schema()
-        .ok_or_else(|| refused("this engine's structure does not run back as written.".into()))?;
+    let review = matches!(output, Output::Review(..));
+    let database = match &output {
+        Output::Review(_, database) => *database,
+        Output::File(_) => None,
+    };
+    let target = Target::built_in(engine);
+    let export = if review {
+        target.table_export()
+    } else {
+        target.exports_schema()
+    }
+    .ok_or_else(|| refused("this engine's structure does not run back as written.".into()))?;
     let (asking, named, names) = (
         connection.clone(),
         schema.to_string(),
@@ -112,10 +150,11 @@ pub(super) fn export_schema(
     // schema lock must not hold a Cancel up.
     // `own` is the export's session for what it reads of the catalog, apart
     // from the one a query tab's transaction may be open on.
-    let (read, sequences, own) =
-        unless_cancelled(progress, move || read_tables(&asking, &named, &names))?
-            .ok_or_else(|| refused("the read of its tables stopped.".into()))?
-            .map_err(refused)?;
+    let (read, sequences, own) = unless_cancelled(progress, move || {
+        read_tables(&asking, &named, &names, review.then_some(engine))
+    })?
+    .ok_or_else(|| refused("the read of its tables stopped.".into()))?
+    .map_err(refused)?;
     if let Some(reason) = sequence_refusal(request, &sequences) {
         return Err(refused(reason));
     }
@@ -151,8 +190,9 @@ pub(super) fn export_schema(
                 .map_err(|reason| refused(reason.into()))?;
         }
         let target = InsertTarget {
-            relation: Some((schema.to_string(), name.clone())),
-            unqualified: !export.names.qualifies(schema),
+            relation: Some((database.unwrap_or(schema).to_string(), name.clone())),
+            unqualified: database.is_none() && !export.names.qualifies(schema),
+            batch: review,
             ..InsertTarget::default()
         }
         .knowing(engine, &table.structure.columns);
@@ -166,7 +206,9 @@ pub(super) fn export_schema(
         false => (&[], &[]),
     };
     let checks = match export.foreign_keys {
-        ForeignKeyReplay::ChecksOff => Some(
+        // A failed query queue would never reach the statement restoring
+        // the session's checks. Leave them on in an interactive SQL tab.
+        ForeignKeyReplay::ChecksOff if matches!(output, Output::File(_)) => Some(
             crate::db::checks_off(engine)
                 .ok_or_else(|| refused("this engine has no way to turn its checks off.".into()))?,
         ),
@@ -176,7 +218,7 @@ pub(super) fn export_schema(
         || (request.structure && !sequences.identity.is_empty())
         || (request.rows && !sequences.values.is_empty());
 
-    write_replacing(path, |out| {
+    let write = |out: &mut dyn Write| {
         let failed = could_not_write(path);
         out.write_all(header(schema, request, &ordered, sequenced).as_bytes())
             .map_err(&failed)?;
@@ -188,7 +230,14 @@ pub(super) fn export_schema(
         }
         if request.structure {
             for (table, _, _) in &planned {
-                write!(out, "{}\n\n", table.ddl.create).map_err(&failed)?;
+                if let Some(database) = database {
+                    let create = Target::built_in(engine)
+                        .copy_create_in(&table.ddl.create, database, &table.name)
+                        .map_err(|error| refused(error.into()))?;
+                    write!(out, "{create}\n\n").map_err(&failed)?;
+                } else {
+                    write!(out, "{}\n\n", table.ddl.create).map_err(&failed)?;
+                }
             }
             for statement in &sequences.identity {
                 write!(out, "{statement}\n\n").map_err(&failed)?;
@@ -254,7 +303,11 @@ pub(super) fn export_schema(
             true => Err(Ended::Cancelled),
             false => Ok(written),
         }
-    })
+    };
+    match output {
+        Output::File(path) => write_replacing(path, |out| write(out)),
+        Output::Review(out, _) => write(out),
+    }
 }
 
 /// Why an engine that refuses cycles (`ForeignKeyReplay::RefusesCycles`)
@@ -302,6 +355,7 @@ fn read_tables(
     connection: &Connection,
     schema: &str,
     tables: &[String],
+    review: Option<Engine>,
 ) -> Result<(Vec<Table>, Sequences, Connection), String> {
     let own = connection
         .apart_unpathed()
@@ -312,7 +366,11 @@ fn read_tables(
             let failed = |error: DbError| format!("could not read {name}: {error}");
             Ok(Table {
                 structure: own.structure(schema, name).map_err(failed)?,
-                ddl: own.export_ddl(schema, name).map_err(failed)?,
+                ddl: match review {
+                    Some(engine) => own.table_copy_ddl(engine, schema, name),
+                    None => own.export_ddl(schema, name),
+                }
+                .map_err(failed)?,
                 name: name.clone(),
             })
         })

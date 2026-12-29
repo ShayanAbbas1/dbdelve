@@ -5986,6 +5986,7 @@ struct Shared {
     /// Signalled whenever rows leave, for a push waiting under `bound`.
     room: Condvar,
     bound: Option<usize>,
+    table_copy: bool,
 }
 
 /// What a [`Feed`] holds since it was last taken from.
@@ -6020,6 +6021,16 @@ impl Feed {
     pub fn bounded(rows: usize) -> Self {
         Self(Arc::new(Shared {
             bound: Some(rows),
+            ..Shared::default()
+        }))
+    }
+
+    /// An INSERT draft needs to reject values that cannot be reconstructed
+    /// from the column type before the driver loses their storage class.
+    pub(crate) fn for_table_copy(rows: usize) -> Self {
+        Self(Arc::new(Shared {
+            bound: Some(rows),
+            table_copy: true,
             ..Shared::default()
         }))
     }

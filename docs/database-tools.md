@@ -49,10 +49,20 @@ verification.
 Right-click a regular table in the active database.
 
 - **Duplicate Table** takes a new table name and prepares a server-side copy.
+- **Copy Table To** lists other open connections using the same engine.
+  The table keeps its name. Choose a destination where it does not exist.
+  MySQL and MariaDB target the selected database explicitly. Check the
+  schema and foreign key references before running the SQL.
 
 Clear **Include all rows** for structure only. Review the new query tab,
 then select the whole script and run it. Stop if creation fails. The
-remaining statements assume a new table.
+remaining statements assume a new table. Cross-connection SQL includes
+all selected rows in a saved scratch tab and uses batches of up to 250
+rows per INSERT. DBDelve refuses scripts over 2 MiB or 128 editor statements
+without opening a partial copy. For larger transfers, copy the structure
+first and export the rows to a file. SQLite copies between connections
+require BLOB values to be stored in binary columns and vice versa, with
+NULL allowed in either case.
 
 | Engine | Duplicate Table behavior |
 | --- | --- |

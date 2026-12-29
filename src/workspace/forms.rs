@@ -7047,7 +7047,7 @@ pub(super) fn explorer_menu(
         node_items(
             menu.separator(),
             &node,
-            vec![NodeAction::DuplicateTable],
+            vec![NodeAction::DuplicateTable, NodeAction::CopyTableTo],
             workspace,
         )
     } else {

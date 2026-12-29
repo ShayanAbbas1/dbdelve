@@ -2064,6 +2064,19 @@ fn ran(
                     data_type: column.decl_type().map(str::to_lowercase),
                 })
                 .collect();
+            // A text value that looks like a blob is indistinguishable
+            // from one once rendered. Decide before feeding the exporter.
+            let binary = fetch.feed.filter(|feed| feed.0.table_copy).map(|_| {
+                columns
+                    .iter()
+                    .map(|column| {
+                        column
+                            .data_type
+                            .as_deref()
+                            .is_some_and(|ty| Engine::Sqlite.is_binary_type(ty))
+                    })
+                    .collect::<Vec<_>>()
+            });
             let mut described: Vec<ProbedColumn> = statement
                 .columns_with_metadata()
                 .iter()
@@ -2127,6 +2140,12 @@ fn ran(
                     let value = row
                         .get_ref(index)
                         .map_err(|error| query_error(&error, sql))?;
+                    if let Some(binary) = &binary
+                        && !matches!(value, ValueRef::Null)
+                        && matches!(value, ValueRef::Blob(_)) != binary[index]
+                    {
+                        return Err(plain_error("A value's storage class does not match the column's binary type. Copy just the structure or duplicate the database.".into()));
+                    }
                     if let Some(column) = described.get_mut(index) {
                         match value {
                             ValueRef::Blob(_) => column.blob = true,

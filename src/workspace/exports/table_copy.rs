@@ -1,21 +1,159 @@
-//! Prepare a server-side duplicate for review in a new query tab.
+//! Duplicate on the server, or carry one table's export to another open
+//! connection. Both paths end at a fresh query tab, never at Execute.
 
+use super::schema::{Output, SchemaRequest, write_schema};
 use super::schema_dialog::{SchemaExportDialog, checkbox};
 use super::*;
-use crate::db::RelationKind;
+use crate::db::{RelationKind, Target};
 use crate::sidebar::{NodeKind, SelectedNode};
 
 pub(super) struct TableCopy {
-    name: Entity<InputState>,
+    name: Option<Entity<InputState>>,
     source_generation: u64,
-    reading: bool,
+    reading: Option<Arc<ExportProgress>>,
     problem: Option<String>,
+}
+
+impl Drop for TableCopy {
+    fn drop(&mut self) {
+        if let Some(progress) = &self.reading {
+            progress.cancelled.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+// The editor stores a rope, a syntax tree and an on-disk scratch buffer.
+// Never give it an unbounded dump. The file exporter remains streaming.
+const REVIEW_LIMIT: usize = 2 * 1024 * 1024;
+
+#[derive(Default)]
+struct Review(Vec<u8>);
+
+impl io::Write for Review {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > REVIEW_LIMIT - self.0.len() {
+            return Err(io::Error::other(
+                "The SQL exceeds the 2 MiB editor preview. Copy just the structure and use Export All Rows to stream rows to a file.",
+            ));
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct CopyRequest {
+    schema: String,
+    table: String,
+    rows: bool,
+    name: Option<String>,
+    target: Target,
+    read_only: bool,
+    database: Option<String>,
+}
+
+impl CopyRequest {
+    fn prepare(self, connection: Connection, progress: &ExportProgress) -> Result<String, Ended> {
+        let Self {
+            schema,
+            table,
+            rows,
+            name,
+            target,
+            read_only,
+            database,
+        } = self;
+        if let Some(name) = name {
+            if name.len() > REVIEW_LIMIT {
+                return Err(Ended::Failed("The new table name is too long.".into()));
+            }
+            return target
+                .duplicate_table_sql(&connection, &schema, &table, &name, rows)
+                .map_err(Ended::Failed);
+        }
+        if target.copy_names_database() && database.is_none() {
+            return Err(Ended::Failed("Select a destination database.".into()));
+        }
+        let mut review = Review::default();
+        write_schema(
+            &connection,
+            &schema,
+            &SchemaRequest {
+                tables: vec![table],
+                rows,
+                structure: true,
+                partitioned: vec![],
+            },
+            read_only,
+            target.engine,
+            Output::Review(&mut review, database.as_deref()),
+            progress,
+        )?;
+        let draft = String::from_utf8(review.0)
+            .map_err(|_| Ended::Failed("Invalid SQL encoding.".into()))?;
+        let statements = sql::queued_statements(target.engine, &draft, None);
+        if statements.is_empty() || statements.len() > 128 {
+            return Err(Ended::Failed("This copy exceeds the editor limit of 128 statements. Copy just the structure or export the rows to a file.".into()));
+        }
+        if target.copy_names_database()
+            && statements.len()
+                != 1 + progress
+                    .rows
+                    .load(Ordering::Relaxed)
+                    .div_ceil(crate::export::TABLE_COPY_BATCH)
+        {
+            return Err(Ended::Failed(
+                "The editor cannot separate this table's statements safely.".into(),
+            ));
+        }
+        Ok(draft)
+    }
+
+    fn validate(&self, destination: &Profile) -> Result<(), &'static str> {
+        if destination.config.engine() != self.target.engine
+            || !destination.config.target().copies_table()
+            || destination.connection().is_none()
+        {
+            return Err("Open a destination connection using the same engine.");
+        }
+        let name = self.name.as_deref().unwrap_or(&self.table);
+        if self.name.is_some() {
+            self.target
+                .check_table_name(&self.schema, &self.table, name)?;
+        }
+        let qualified = self.name.is_some()
+            || self
+                .target
+                .table_export()
+                .is_some_and(|export| export.names.qualifies(&self.schema));
+        let schema = if qualified {
+            self.schema.clone()
+        } else {
+            destination
+                .schema_in()
+                .or_else(|| destination.active_database())
+                .unwrap_or_else(|| self.schema.clone())
+        };
+        if destination
+            .catalog_of(None)
+            .and_then(|catalog| catalog_relation(catalog, &schema, name))
+            .is_some()
+        {
+            return Err(
+                "This name already exists at the destination. Choose a different name or connection.",
+            );
+        }
+        Ok(())
+    }
 }
 
 impl Workspace {
     pub(crate) fn open_table_copy(
         &mut self,
         node: &SelectedNode,
+        duplicate: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -44,10 +182,12 @@ impl Workspace {
             );
             return;
         }
-        let name = cx.new(|cx| {
-            let mut input = InputState::new(window, cx).placeholder("New table name");
-            input.set_value(format!("{}_copy", node.name), window, cx);
-            input
+        let name = duplicate.then(|| {
+            cx.new(|cx| {
+                let mut input = InputState::new(window, cx).placeholder("New table name");
+                input.set_value(format!("{}_copy", node.name), window, cx);
+                input
+            })
         });
         profile.session.last_schema_export += 1;
         let mut dialog = SchemaExportDialog::new(
@@ -59,7 +199,7 @@ impl Workspace {
         dialog.copy = Some(TableCopy {
             name,
             source_generation: profile.generation,
-            reading: false,
+            reading: None,
             problem: None,
         });
         profile.session.schema_export = Some(dialog);
@@ -74,18 +214,33 @@ impl Workspace {
     ) -> AnyElement {
         let t = popup_theme(cx);
         let source = self.profile().expect("the dialog belongs to a profile");
+        let duplicate = copy.name.is_some();
         let mut panel = dialog(t)
-            .child(section_label(t, "Duplicate Table"))
+            .child(section_label(
+                t,
+                if duplicate {
+                    "Duplicate Table"
+                } else {
+                    "Copy Table To"
+                },
+            ))
             .child(format!(
                 "{} · {}.{}",
                 source.name, open.schema, open.tables[0].0
             ));
-        if copy.reading {
+        if copy.reading.is_some() {
             panel = panel.child("Preparing SQL for review…");
         } else {
-            let hint = source.config.target().duplicate_table_note();
+            let hint = match &copy.name {
+                Some(input) => {
+                    panel = panel.child(Input::new(input).w_full());
+                    source.config.target().duplicate_table_note()
+                }
+                None => {
+                    "Choose an open connection using the same engine. The table keeps its name. The destination tab saves the SQL and data. Triggers and separate indexes may be omitted. Above 2 MiB or 128 statements, copy structure only and export rows to a file."
+                }
+            };
             panel = panel
-                .child(Input::new(&copy.name).w_full())
                 .child(checkbox(
                     "copy-rows",
                     "Include all rows",
@@ -102,20 +257,62 @@ impl Workspace {
                 .child(
                     "Review the SQL in a new tab. Select all and Run to execute the full script.",
                 );
-            panel = panel.child(
-                div().debug_selector(|| "review-table-0".to_string()).child(
-                    button(
-                        ("review-table", 0usize),
-                        "Review SQL",
-                        Tone::Primary,
-                        Control::Standard,
-                        t,
+            let mut choices = div()
+                .id("table-copy-targets")
+                .flex()
+                .flex_col()
+                .gap(px(layout::SPACE_XS))
+                .max_h(px(layout::DIALOG_TEXT_MAX_HEIGHT))
+                .overflow_y_scroll();
+            let mut count = 0;
+            for profile in &self.profiles {
+                if (profile.id == source.id) != duplicate
+                    || profile.config.engine() != source.config.engine()
+                    || !profile.config.target().copies_table()
+                    || profile.connection().is_none()
+                {
+                    continue;
+                }
+                let id = profile.id.clone();
+                let generation = profile.generation;
+                let label = if duplicate {
+                    "Review SQL".to_owned()
+                } else {
+                    format!(
+                        "Review on {}{}",
+                        profile.name,
+                        profile
+                            .active_database()
+                            .map(|name| format!(" · {name}"))
+                            .unwrap_or_default()
                     )
-                    .on_click(cx.listener(move |workspace, _, window, cx| {
-                        workspace.prepare_table_copy(window, cx)
-                    })),
-                ),
-            );
+                };
+                let choice = button(
+                    ("review-table", count),
+                    label,
+                    if duplicate {
+                        Tone::Primary
+                    } else {
+                        Tone::Quiet
+                    },
+                    Control::Standard,
+                    t,
+                )
+                .on_click(cx.listener(move |workspace, _, window, cx| {
+                    workspace.prepare_table_copy(id.clone(), generation, window, cx)
+                }));
+                choices = choices.child(
+                    div()
+                        .debug_selector(move || format!("review-table-{count}"))
+                        .child(choice),
+                );
+                count += 1usize;
+            }
+            if count == 0 {
+                panel = panel.child("No compatible destination is open.");
+            } else {
+                panel = panel.child(choices);
+            }
             if let Some(problem) = &copy.problem {
                 panel = panel.child(div().text_color(t.danger).child(problem.clone()));
             }
@@ -143,7 +340,13 @@ impl Workspace {
             .into_any_element()
     }
 
-    fn prepare_table_copy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn prepare_table_copy(
+        &mut self,
+        id: String,
+        generation: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(profile) = self.profile() else {
             return;
         };
@@ -151,28 +354,50 @@ impl Workspace {
             return;
         };
         let Some(copy) = &open.copy else { return };
-        if copy.reading {
+        if copy.reading.is_some() {
             return;
         }
         let source = profile.id.clone();
         let issued = copy.source_generation;
         let number = open.generation;
-        let schema = open.schema.clone();
-        let table = open.tables[0].0.clone();
-        let rows = open.rows;
-        let name = copy.name.read(cx).value().to_string();
-        let target = profile.config.target();
+        let mut request = CopyRequest {
+            schema: open.schema.clone(),
+            table: open.tables[0].0.clone(),
+            rows: open.rows,
+            name: copy
+                .name
+                .as_ref()
+                .map(|name| name.read(cx).value().to_string()),
+            target: profile.config.target(),
+            read_only: profile.mode == Mode::ReadOnly,
+            database: None,
+        };
         let checked = (|| {
-            if issued != profile.generation {
+            if issued != profile.generation || (source == id) != request.name.is_some() {
                 return Err("The source changed. Reopen this dialog.");
             }
-            target.check_table_name(&schema, &table, &name)?;
-            if profile
-                .catalog_of(None)
-                .and_then(|catalog| catalog_relation(catalog, &schema, &name))
-                .is_some()
-            {
-                return Err("This table already exists. Choose a different name.");
+            let destination = self
+                .profiles
+                .iter()
+                .find(|p| p.id == id && p.generation == generation)
+                .ok_or("The destination changed.")?;
+            request.validate(destination)?;
+            if request.name.is_none() && request.target.copy_names_database() {
+                request.database = Some(
+                    destination
+                        .active_database()
+                        .ok_or("Select a database on the destination first.")?,
+                );
+            }
+            if request.rows && request.name.is_none() {
+                self.cleared(relation_refetch(
+                    request.target.engine,
+                    &request.schema,
+                    &request.table,
+                    "",
+                    &[],
+                    &[],
+                )?)?;
             }
             profile.connection().ok_or("The connection is closed.")
         })();
@@ -187,9 +412,13 @@ impl Workspace {
             }
         };
         self.dialog_focus.focus(window, cx);
-        self.edit_schema_export(|open| open.copy.as_mut().unwrap().reading = true, cx);
+        let progress = Arc::new(ExportProgress::default());
+        self.edit_schema_export(
+            |open| open.copy.as_mut().unwrap().reading = Some(progress.clone()),
+            cx,
+        );
         let task = spawn_blocking(cx.background_executor(), move || {
-            target.duplicate_table_sql(&connection, &schema, &table, &name, rows)
+            request.prepare(connection, &progress)
         });
         cx.spawn_in(window, async move |workspace, cx| {
             let result = task.await;
@@ -206,19 +435,24 @@ impl Workspace {
                     return;
                 };
                 let Some(copy) = &mut open.copy else { return };
-                copy.reading = false;
+                copy.reading = None;
                 cx.notify();
                 let sql = match result {
                     Ok(sql) => sql,
-                    Err(problem) => {
+                    Err(Ended::Failed(problem)) => {
                         copy.problem = Some(problem);
                         return;
                     }
+                    Err(Ended::Cancelled) => return,
                 };
                 profile.session.schema_export = None;
                 if !workspace
                     .profile()
                     .is_some_and(|profile| profile.id == source)
+                    || !workspace
+                        .issued_to(&id, generation)
+                        .is_some_and(|profile| profile.connection().is_some())
+                    || !workspace.make_front(&id, cx)
                 {
                     workspace.note("The connection changed. No copy was opened.".into(), cx);
                     return;
@@ -229,5 +463,120 @@ impl Workspace {
             });
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn the_editor_limit_is_in_bytes_and_never_truncates_a_statement() {
+        let mut review = Review(vec![b' '; REVIEW_LIMIT - 2]);
+        assert!(review.write_all("李".as_bytes()).is_err());
+        review.write_all("é".as_bytes()).unwrap();
+        assert_eq!(review.0.len(), REVIEW_LIMIT);
+        assert!(review.write_all(b";").is_err());
+    }
+    #[test]
+    fn sqlite_copies_only_the_requested_table_and_rows_after_review() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = |file: &str| {
+            let path = dir.path().join(file);
+            std::fs::write(&path, []).unwrap();
+            Connection::open(db::ConnectionConfig::Sqlite {
+                path: path.to_string_lossy().into_owned(),
+                statement_timeout: 0,
+            })
+            .unwrap()
+        };
+        let source = open("source.db");
+        let target = Target::built_in(Engine::Sqlite);
+        let run = |connection: &Connection, statement: &str| {
+            connection
+                .query(statement, &CancelToken::default(), Fetch::default())
+                .unwrap()
+        };
+        run(
+            &source,
+            "CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT, payload BLOB, amount INTEGER GENERATED ALWAYS AS (id + 2) STORED)",
+        );
+        run(
+            &source,
+            "INSERT INTO notes(id, body, payload) VALUES (1, 'I''m a ;', X'00FF'), (2, NULL, X'')",
+        );
+        run(&source, "CREATE INDEX by_body ON notes(body)");
+        run(
+            &source,
+            "CREATE TRIGGER after_notes AFTER INSERT ON notes BEGIN SELECT 1; END",
+        );
+        let request = |name: Option<&str>, rows| CopyRequest {
+            schema: "main".into(),
+            table: "notes".into(),
+            name: name.map(str::to_owned),
+            rows,
+            target,
+            read_only: true,
+            database: None,
+        };
+        let before = run(&source, "SELECT * FROM notes ORDER BY id").rows;
+        for (name, rows) in [
+            (Some("n\"1"), true),
+            (Some("empty"), false),
+            (None, true),
+            (None, false),
+        ] {
+            let destination = if name.is_some() {
+                source.clone()
+            } else {
+                open(if rows { "full.db" } else { "empty.db" })
+            };
+            let draft = request(name, rows)
+                .prepare(source.clone(), &ExportProgress::default())
+                .unwrap();
+            assert!(
+                !draft.contains("TRIGGER") && !draft.contains("INDEX"),
+                "{draft}"
+            );
+            let table = target.engine.qualified("main", name.unwrap_or("notes"));
+            assert!(
+                destination
+                    .query(
+                        &format!("SELECT * FROM {table}"),
+                        &CancelToken::default(),
+                        Fetch::default()
+                    )
+                    .is_err()
+            );
+            for range in sql::queued_statements(target.engine, &draft, None) {
+                run(&destination, &draft[range]);
+            }
+            let after = run(&destination, &format!("SELECT * FROM {table} ORDER BY id")).rows;
+            if rows {
+                assert_eq!(before, after, "{draft}");
+                assert_eq!(
+                    run(
+                        &destination,
+                        &format!("SELECT typeof(payload) FROM {table} WHERE id=1")
+                    )
+                    .rows[0]
+                        .get(0),
+                    Some("blob")
+                );
+            } else {
+                assert!(after.is_empty());
+            }
+        }
+        run(&source, "INSERT INTO notes(id, body) VALUES (3, X'01')");
+        assert!(
+            matches!(request(None, true).prepare(source.clone(), &ExportProgress::default()), Err(Ended::Failed(problem)) if problem.contains("storage class"))
+        );
+        let cancelled = ExportProgress::default();
+        cancelled.cancelled.store(true, Ordering::Relaxed);
+        assert_eq!(
+            request(None, true).prepare(source, &cancelled),
+            Err(Ended::Cancelled)
+        );
     }
 }
