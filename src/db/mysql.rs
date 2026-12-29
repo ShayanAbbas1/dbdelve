@@ -6776,6 +6776,27 @@ ORDER BY 1, 2
         assert!(databases.names.contains(&"dbdelve_dev".to_string()));
     }
 
+    fn live_a_database_copy_preserves_an_auto_increment_zero_or_stops(engine: Engine) {
+        let connection = live(engine);
+        let run = |sql| connection.internal_query(sql).unwrap();
+        run("CREATE TEMPORARY TABLE dup_source (id INT PRIMARY KEY AUTO_INCREMENT)");
+        run("CREATE TEMPORARY TABLE dup_target LIKE dup_source");
+        let guard = crate::db::duplicate_database::mysql_zero_guard("`id`");
+        let insert = format!("INSERT INTO dup_target (id) SELECT id FROM dup_source{guard}");
+
+        // A zero can arrive after the editor displays the script.
+        run("SET SESSION sql_mode = 'STRICT_TRANS_TABLES,NO_AUTO_VALUE_ON_ZERO'");
+        run("INSERT INTO dup_source VALUES (0), (2)");
+        run("SET SESSION sql_mode = 'STRICT_TRANS_TABLES'");
+        assert!(connection.internal_query(&insert).is_err());
+        assert!(run("SELECT id FROM dup_target").rows.is_empty());
+        run("SET SESSION sql_mode = 'STRICT_TRANS_TABLES,NO_AUTO_VALUE_ON_ZERO'");
+        run(&insert);
+        let copied = run("SELECT id FROM dup_target ORDER BY id");
+        assert_eq!(copied.rows[0].get(0), Some("0"));
+        assert_eq!(copied.rows[1].get(0), Some("2"));
+    }
+
     fn live_query_round_trip(engine: Engine) {
         let result = live(engine)
             .query(
@@ -8537,6 +8558,7 @@ ORDER BY 1, 2
         live_the_development_database_is_fully_seeded,
         live_the_databases_list_flags_the_one_connected_to,
         live_a_blank_database_connects_to_none,
+        live_a_database_copy_preserves_an_auto_increment_zero_or_stops,
         live_query_round_trip,
         live_a_write_reports_the_rows_it_affected,
         live_an_approved_write_session_carries_the_lock_wait,

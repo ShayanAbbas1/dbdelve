@@ -5818,12 +5818,15 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
         ));
     }
     for tool in crate::workspace::database_tools(profile) {
-        items.push(command(
-            tool.label(),
-            icon::DATABASE,
-            Command::DatabaseTool(tool),
-            "Database Tools",
-        ));
+        items.push(
+            command(
+                tool.label(),
+                icon::DATABASE,
+                Command::DatabaseTool(tool),
+                "Database Tools",
+            )
+            .also(vec!["Database Tools".into()]),
+        );
     }
     if profile.config.target().exports_schema().is_some() {
         items.push(command(

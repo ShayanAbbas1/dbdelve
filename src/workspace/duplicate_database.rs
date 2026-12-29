@@ -45,6 +45,11 @@ impl Workspace {
                     .profile()
                     .is_some_and(|profile| profile.id == id && profile.generation == generation)
                 {
+                    workspace.note(
+                        "The active connection changed. Discarded the draft. Start the copy again."
+                            .into(),
+                        cx,
+                    );
                     return;
                 }
                 match result {

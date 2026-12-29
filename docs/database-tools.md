@@ -11,6 +11,11 @@ Choose a new file. DBDelve streams the utility's output to a private temporary
 file beside it, then publishes the completed backup without replacing an
 existing file. The result grid's row limit has no effect.
 
+On Windows, the backup grants access only to your account, even in a shared
+folder. DBDelve checks these permissions before streaming data. If the file
+system cannot enforce them, choose a folder on a volume that supports Windows
+access control lists, such as NTFS.
+
 Install matching native utilities on the PATH seen by DBDelve. On macOS a
 GUI launch can have a different PATH from a terminal.
 
@@ -73,3 +78,6 @@ destination and run the whole script when ready.
 - MySQL and MariaDB copy visible base tables and columns on the server.
   Metadata scripts over 2 MiB are refused. Each table is copied separately. Foreign keys, views, routines, triggers
   and grants are excluded. An error can leave a partial database.
+  If a row has a zero in an AUTO_INCREMENT column, enable
+  `NO_AUTO_VALUE_ON_ZERO` on the session before running the script. Otherwise
+  the insert fails with error 1242 to prevent the server from changing the key.

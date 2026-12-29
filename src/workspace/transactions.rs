@@ -355,6 +355,9 @@ impl Workspace {
 
     /// The quit question's Quit.
     pub(crate) fn confirm_quit(&mut self, cx: &mut Context<Self>) {
+        if !self.may_quit(cx) {
+            return;
+        }
         self.quit_prompt = true;
         std::mem::take(&mut self.leaving).go(cx);
     }
