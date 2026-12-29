@@ -152,7 +152,7 @@ fn available() -> Option<u64> {
     let mut count = libc::HOST_VM_INFO64_COUNT;
     // SAFETY: the count describes this exact buffer. Only read it on full success.
     unsafe {
-        let host = *HOST.get_or_init(|| libc::mach_host_self());
+        let host = *HOST.get_or_init(|| mach2::mach_init::mach_host_self());
         if libc::host_statistics64(
             host,
             libc::HOST_VM_INFO64,

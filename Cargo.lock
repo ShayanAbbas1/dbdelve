@@ -2627,6 +2627,7 @@ dependencies = [
  "keyring",
  "libc",
  "lsp-types",
+ "mach2",
  "memchr",
  "minisign",
  "minisign-verify",
