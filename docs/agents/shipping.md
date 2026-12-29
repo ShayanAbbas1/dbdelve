@@ -462,6 +462,11 @@ Dev and Nightly builds that are installed this way are offered too.
 
 ## Releasing
 
+For handwritten stable release notes, include `docs/releases/v<version>.md`
+in the version bump. The workflow uses the file as the complete release body.
+Check GitHub's generated notes for first-time contributors and the commits for
+co-authors. With no notes file, or on Nightly, GitHub generates the notes.
+
 A release is cut from the Actions tab: run `.github/workflows/release.yml` with
 **publish** ticked. The version comes from `Cargo.toml`, so bump it first: a
 version that is already tagged fails before anything builds, and a stable
