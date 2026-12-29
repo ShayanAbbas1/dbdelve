@@ -14,7 +14,7 @@ Close the tab to discard a draft without running it.
 | MySQL and MariaDB | Analyze Table, Optimize Table, Check Table | Refresh statistics, reorganize storage or check the table. These commands can commit an open transaction. Optimization can lock or rebuild the table. Check the returned status and any notes from the storage engine. |
 | SQLite | Analyze Table, Check Table Integrity | Refresh planner statistics or check the selected table and its indexes. The integrity check returns `ok` or a list of problems. It does not check foreign keys. |
 | DuckDB | Analyze Table | Refresh statistics used to plan joins. |
-| SQL Server | Update Table Statistics | Refresh the selected table's optimizer statistics. |
+| SQL Server | Check Table Integrity | Run `DBCC CHECKTABLE` to check the table and its indexes. This can require extra disk space and locks. |
 
 The SQLite integrity check is available in all connection modes. The other
 commands require **Full** access to open a draft. Normal execution checks and

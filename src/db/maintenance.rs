@@ -8,7 +8,6 @@ pub(crate) enum TableMaintenance {
     Optimize,
     Check,
     Integrity,
-    UpdateStatistics,
 }
 
 impl TableMaintenance {
@@ -19,12 +18,14 @@ impl TableMaintenance {
             Self::Optimize => "Optimize Table…",
             Self::Check => "Check Table…",
             Self::Integrity => "Check Table Integrity…",
-            Self::UpdateStatistics => "Update Table Statistics…",
         }
     }
 
     pub(crate) fn advice(self, target: Target) -> &'static str {
         match self {
+            Self::Integrity if target.engine == Engine::SqlServer => {
+                "Review before running. Checking the table and its indexes can use substantial disk space and take locks."
+            }
             Self::Integrity => {
                 "Review the SQL, then run it to check this table and its indexes. A healthy table returns “ok”."
             }
@@ -40,9 +41,7 @@ impl TableMaintenance {
             Self::Analyze if matches!(target.engine, Engine::MySql | Engine::MariaDb) => {
                 "Review before running. Updating statistics can commit an open transaction."
             }
-            Self::Analyze | Self::UpdateStatistics => {
-                "Review the SQL, then run it to update query planner statistics."
-            }
+            Self::Analyze => "Review the SQL, then run it to update query planner statistics.",
         }
     }
 }
@@ -67,7 +66,7 @@ impl Target {
             Engine::Sqlite => &[Integrity],
             // DuckDB accepts VACUUM for compatibility but it does nothing.
             Engine::DuckDb if full => &[Analyze],
-            Engine::SqlServer if full => &[UpdateStatistics],
+            Engine::SqlServer if full => &[Integrity],
             _ => &[],
         }
     }
@@ -100,6 +99,13 @@ impl Target {
             Vacuum => format!("VACUUM {name};"),
             Optimize => format!("OPTIMIZE TABLE {name};"),
             Check => format!("CHECK TABLE {name};"),
+            Integrity if engine == Engine::SqlServer => {
+                // DBCC takes an object name inside a string. Protect both the
+                // bracketed identifiers and the enclosing Unicode literal.
+                let bracket = |part: &str| format!("[{}]", part.replace(']', "]]"));
+                let object = format!("{}.{}", bracket(schema), bracket(table));
+                format!("DBCC CHECKTABLE ({});", engine.quote_literal(&object))
+            }
             // A table-valued pragma accepts both names as data. Omitting
             // the first argument would check the entire database.
             Integrity => format!(
@@ -107,11 +113,6 @@ impl Target {
                 engine.quote_literal(table),
                 engine.quote_literal(schema)
             ),
-            UpdateStatistics => {
-                // SQL Server can have QUOTED_IDENTIFIER OFF in this session.
-                let bracket = |part: &str| format!("[{}]", part.replace(']', "]]"));
-                format!("UPDATE STATISTICS {}.{};", bracket(schema), bracket(table))
-            }
         };
         // A partial parse of VACUUM or ANALYZE can widen it to a database.
         let ranges = crate::sql::queued_statements(engine, &sql, None);
@@ -136,8 +137,8 @@ mod tests {
             (Engine::Sqlite, Analyze, r#"ANALYZE "s"."a""b";"#),
             (
                 Engine::SqlServer,
-                UpdateStatistics,
-                r#"UPDATE STATISTICS [s].[a"b];"#,
+                Integrity,
+                r#"DBCC CHECKTABLE (N'[s].[a"b]');"#,
             ),
         ] {
             let target = Target::built_in(engine);
@@ -151,6 +152,11 @@ mod tests {
                     .is_err()
             );
         }
+        assert_eq!(
+            Target::built_in(Engine::SqlServer)
+                .maintenance_sql(Table, true, Integrity, "dbo", "李]'s"),
+            Ok("DBCC CHECKTABLE (N'[dbo].[李]]''s]');".into())
+        );
         for engine in [Engine::MySql, Engine::MariaDb] {
             let target = Target::built_in(engine);
             for (action, name, expected) in [
