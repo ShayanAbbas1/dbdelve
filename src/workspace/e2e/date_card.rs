@@ -755,3 +755,79 @@ fn a_declined_mode_prompt_keeps_the_time(cx: &mut TestAppContext) {
         quit(workspace, cx);
     });
 }
+
+/// A waiting time is given up with the card put away over a typed day, and
+/// with the value replaced by NULL. Neither comes back as the field is entered
+/// again or given another day.
+#[gpui::test]
+fn a_waiting_time_given_up_does_not_come_back(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_events(cx);
+        cx.update(|window, _| window.activate_window());
+        let id = open_own_table(&workspace, cx, "events");
+        let grid = relation_grid(&workspace, cx, id);
+        let staged = |cx: &mut VisualTestContext| {
+            grid.read_with(cx, |grid, _| grid.delegate().pending_value(1, 1).cloned())
+        };
+        focus_grid(&grid, cx);
+        ring_on(&grid, cx, 1, 1);
+        cx.simulate_keystrokes("secondary-k r");
+        settle(cx);
+        press(cx, "secondary-shift-e");
+        let enter = |col: usize, cx: &mut VisualTestContext| {
+            let input = row_panel_input(&workspace, cx, col);
+            cx.update(|window, cx| input.update(cx, |input, cx| input.focus(window, cx)));
+            settle(cx);
+        };
+        enter(1, cx);
+        click_hours(cx);
+        cx.simulate_keystrokes("0 8");
+        enter(1, cx);
+        cx.simulate_input("2024-02-01");
+        settle(cx);
+        press(cx, "escape");
+        for _ in 0..2 {
+            enter(2, cx);
+            assert_eq!(staged(cx), value("2024-02-01"));
+            enter(1, cx);
+        }
+
+        press(cx, "secondary-a");
+        press(cx, "backspace");
+        click_hours(cx);
+        cx.simulate_keystrokes("0 8");
+        settle(cx);
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.stage_row_field(1, 1, NewValue::Null, window, cx)
+        });
+        enter(1, cx);
+        cx.simulate_input("2024-02-03");
+        settle(cx);
+        enter(2, cx);
+        assert_eq!(staged(cx), value("2024-02-03"));
+
+        cx.dispatch_action(crate::actions::NewRow);
+        settle(cx);
+        let input = workspace.read_with(cx, |workspace, _| {
+            let form = workspace.profile().unwrap().session.insert_form.as_ref();
+            form.unwrap().fields[1].input.clone()
+        });
+        let enter = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| input.update(cx, |input, cx| input.focus(window, cx)));
+            settle(cx);
+        };
+        enter(cx);
+        click_hours(cx);
+        cx.simulate_keystrokes("0 8");
+        settle(cx);
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.toggle_insert_null(1, window, cx)
+        });
+        enter(cx);
+        cx.simulate_input("2024-02-03");
+        settle(cx);
+        press(cx, "enter");
+        assert_eq!(input.read_with(cx, |input, _| input.value()), "2024-02-03");
+        quit(workspace, cx);
+    });
+}

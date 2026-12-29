@@ -593,6 +593,9 @@ impl Workspace {
             if let Some(choices) = &mut field.choices {
                 choices.close(text.clone());
             }
+            if let Some(card) = &field.date_card {
+                card.update(cx, |card, _| card.forget_time());
+            }
             field
                 .input
                 .update(cx, |input, cx| input.set_value(text, window, cx));
@@ -1764,6 +1767,9 @@ impl Workspace {
                 .update(cx, |input, cx| input.set_value(seed.clone(), window, cx));
             if let Some(choices) = &mut field.choices {
                 choices.close(seed.clone());
+            }
+            if let Some(card) = &field.date_card {
+                card.update(cx, |card, _| card.forget_time());
             }
             field.seed = seed;
         }

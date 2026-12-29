@@ -18,7 +18,6 @@ use gpui_base::actions::{
 };
 use gpui_component::{
     Sizable,
-    button::{Button, ButtonVariants},
     calendar::{Calendar, CalendarEvent, CalendarState, Date},
     time_field::{HourCycle, TimeField, TimeFieldEvent, TimeFieldState, TimePrecision},
 };
@@ -27,7 +26,7 @@ use crate::{
     actions::{CopySelection, EditCell, ImportRowsFromClipboard, SetNull, ShowEditor},
     db::Temporal,
     theme::{Theme, layout},
-    ui::raised_card,
+    ui::{Control, Tone, button, raised_card},
 };
 
 /// What the input's owner does for the card, which holds no input of its own.
@@ -122,9 +121,13 @@ impl DateCard {
         }
         self.text = SharedString::from(text.to_string());
         self.closed = false;
-        let (date, time) = match Parts::read(self.kind, text) {
+        self.show_text(window, cx);
+    }
+
+    fn show_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (date, time) = match Parts::read(self.kind, &self.text) {
             Some(parts) => (parts.date, parts.time),
-            None if text.is_empty() => (None, None),
+            None if self.text.is_empty() => (None, None),
             None => return,
         };
         self.waiting &= time.is_none();
@@ -144,7 +147,7 @@ impl DateCard {
         with_time(self.kind, &text, self.time.read(cx).time()).map_or(text, Into::into)
     }
 
-    /// The value was set elsewhere: a time that waited was not for that one.
+    /// The value was replaced: a time that waited was not for that one.
     pub fn forget_time(&mut self) {
         self.waiting = false;
     }
@@ -194,10 +197,13 @@ impl DateCard {
     }
 
     /// The input was entered: show the card.
-    pub fn open(&mut self, window: &mut Window, cx: &mut App) {
+    pub fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.closed = false;
         if std::mem::take(&mut self.interrupted) {
-            self.time.focus_handle(cx).focus(window, cx);
+            self.time_focus(cx).focus(window, cx);
+        } else {
+            // A time forgotten since is not the text's to show.
+            self.show_text(window, cx);
         }
     }
 
@@ -209,9 +215,11 @@ impl DateCard {
     }
 
     /// Put the card away. The keyboard goes back to the input if the time
-    /// field has it, or the window would be left with none.
+    /// field has it, or the window would be left with none. A time waiting
+    /// beside a day the text has by now was not wanted.
     pub fn close(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.closed = true;
+        self.waiting &= Parts::read(self.kind, &self.text).is_none();
         if self.has_focus(window, cx) {
             cx.emit(DateCardEvent::Left);
         }
@@ -335,18 +343,21 @@ pub fn under_input(card: &Entity<DateCard>, t: &Theme, cx: &App) -> impl IntoEle
                         })
                         .child(
                             div().debug_selector(|| "date-card-now".into()).child(
-                                Button::new("date-card-now")
-                                    .label(if kind == Temporal::Date {
+                                button(
+                                    "date-card-now",
+                                    if kind == Temporal::Date {
                                         "Today"
                                     } else {
                                         "Now"
-                                    })
-                                    .ghost()
-                                    .small()
-                                    .tab_stop(false)
-                                    .on_click(move |_, window, cx| {
-                                        now.update(cx, |card, cx| card.pick_now(window, cx));
-                                    }),
+                                    },
+                                    Tone::Quiet,
+                                    Control::Compact,
+                                    t,
+                                )
+                                .tab_stop(false)
+                                .on_click(move |_, window, cx| {
+                                    now.update(cx, |card, cx| card.pick_now(window, cx));
+                                }),
                             ),
                         ),
                 ),
