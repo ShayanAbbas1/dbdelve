@@ -3,7 +3,7 @@
 use super::*;
 use crate::diagram::{png, svg::escape};
 use crate::workspace::exports::{could_not_write, prompt_for_export, write_replacing};
-use chart::points::{Bars, Cadence, Data, Domain, Mark};
+use chart::points::{Bars, Cadence, Data, Mark};
 use std::fmt::Write as _;
 use visual::drawing::Geometry;
 
@@ -625,7 +625,7 @@ impl Panel<'_> {
                         })
                         .collect(),
                     bands: p.points.iter().map(|(label, _)| label.clone()).collect(),
-                    groups: vec![card.title.clone()],
+                    groups: Vec::new(),
                     cadence: None,
                 };
                 if card.kind == Kind::Line {
@@ -652,13 +652,7 @@ impl Panel<'_> {
         let height = self.h - 56.;
         let x = data.x_domain();
         let bars = (card.kind == Kind::Bar).then(|| Bars::new(data, card.stacked));
-        let mut y = bars
-            .as_ref()
-            .map_or_else(|| Domain::of(data.marks.iter().map(|m| m.y)), |b| b.y);
-        if card.kind == Kind::Area {
-            y.0 = y.0.min(0.);
-            y.1 = y.1.max(0.);
-        }
+        let y = data.y_domain(bars.as_ref());
         let point = |m: &Mark| {
             (
                 left + width * x.position(m.x),

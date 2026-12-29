@@ -2309,7 +2309,8 @@ mod tests {
         assert!(
             prompt.contains("JSON") && prompt.contains("Luau") && !prompt.contains("explicitly")
         );
-        assert!(!prompt.contains("execute_sql"));
+        assert!(!prompt.contains("execute_sql") && !prompt.contains("preview_rows"));
+        assert!(prompt.contains("actual rows used"));
         assert!(prompt.contains("1–36") && prompt.contains("64 KiB"));
         assert_eq!(prompt.matches(DASHBOARD).count(), 1);
     }

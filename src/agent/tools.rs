@@ -235,6 +235,9 @@ impl Tool {
             }
             Tool::RenderDashboard => concat!(
                 "Open a new dashboard tab. DBDelve validates JSON and tests Luau on delivered samples. Opening Luau requires a user click on Open dashboard. Standalone MCP waits for that decision. Use execute_sql with preview=true to get a result ID for eligible reads, up to five sample rows and 2,000 local rows by default. Use 1–8 recent IDs from this session and the active shared connection, within 512 columns and 4 MiB combined. Correct validation errors with the same IDs. To change a dashboard in place, see list_dashboards. ",
+                "Prefer SQL aggregation (GROUP BY, counts, sums or time buckets). More local rows use memory and can slow plotting. Order time series by date in SQL. ",
+                "For detail that needs more, set preview_rows (1–100000) and explain why in reason. Over 2,000 needs one-time approval and available memory, even on Auto. Above 10,000 strongly prefer aggregation. ",
+                "If the user requests aggregation, submit a grouped read. Respect lower limits and denials. Never split requests to bypass them. After update_dashboard review changes.added, changes.removed and changes.changed for unintended edits. ",
                 include_str!("dashboard.md")
             ),
             Tool::ListDashboards => {
@@ -266,7 +269,7 @@ impl Tool {
                 "Gives the definition of a function or procedure: every overload of that name in the schema, each with its arguments, result type, language and whole body."
             }
             Tool::ExecuteSql => {
-                "Runs one statement exactly as written; DBDelve never adds a LIMIT, so write your own. Ordinary reads return at most 100 rows when policy permits. The header reports omitted rows and clipped cells. For charts prefer SQL aggregation. With preview=true you receive up to five rows. More than 2,000 local rows requires one-time approval and available memory. A statement that changes data, reads a file or URL, or calls a function DBDelve does not know is held for the user to approve in the DBDelve window, or refused outright, as the user's AI settings say; a held call returns when they answer. Each held statement is its own approval, so put many rows in one INSERT. DELETE, DROP, TRUNCATE, ALTER other than ADD COLUMN, session and transaction statements, and more than one statement per call are always refused: put such a statement in open_query_tab for the user to run instead."
+                "Runs one statement exactly as written; DBDelve never adds a LIMIT, so write your own. Ordinary reads return at most 100 rows when policy permits. The header reports omitted rows and clipped cells. For charts prefer SQL aggregation. With preview=true you receive up to five rows. Loading more than 2,000 local rows requires one-time approval and available memory. A statement that changes data, reads a file or URL, or calls a function DBDelve does not know is held for the user to approve in the DBDelve window, or refused outright, as the user's AI settings say; a held call returns when they answer. Each held statement is its own approval, so put many rows in one INSERT. DELETE, DROP, TRUNCATE, ALTER other than ADD COLUMN, session and transaction statements, and more than one statement per call are always refused: put such a statement in open_query_tab for the user to run instead."
             }
             Tool::ExplainQuery => {
                 "Returns the plan the database would use for one statement, findings first and then the plan tree. Pass the statement itself, not wrapped in EXPLAIN. With `analyze` true it runs the statement to measure it, which only a read may do; without it nothing is run."
@@ -400,7 +403,7 @@ impl Tool {
                     "preview_rows",
                     false,
                     Kind::PreviewRows,
-                    "Only with preview=true. Local row limit, default 2000. Prefer SQL aggregation. Larger reads use more memory and require one-time approval and available memory. Do not retry a declined increase. Report actual local row coverage and any truncation. At most five rows reach you.",
+                    "Only with preview=true. Local row limit from 1 to 100000, default 2000. Prefer SQL aggregation, especially over 10000. Explain the need in reason. Larger reads use more memory and require one-time approval and available memory. Do not retry a declined increase. Report actual local row coverage and any truncation. At most five rows reach you.",
                 ),
                 (
                     "sql",

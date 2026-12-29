@@ -153,6 +153,21 @@ impl Data {
         }
     }
 
+    // Raw categorical lines and areas use the same zero-based axis both
+    // sides of the dense renderer threshold, including in exported panels.
+    pub(in crate::workspace) fn y_domain(&self, bars: Option<&Bars>) -> Domain {
+        if let Some(bars) = bars {
+            return bars.y;
+        }
+        let values = self.marks.iter().map(|p| p.y);
+        if self.groups.is_empty() && self.cadence.is_none() && !self.bands.is_empty() {
+            let axis = super::Axis::for_values(values, super::Kind::Line);
+            Domain(axis.low, axis.high)
+        } else {
+            Domain::of(values)
+        }
+    }
+
     // Keep long series and their labels in the projection across pointer redraws.
     pub(in crate::workspace) fn series_plot(
         self: &Rc<Self>,
@@ -167,13 +182,7 @@ impl Data {
                 .child("No numeric points to plot.")
                 .into_any_element();
         }
-        let mut y = bars
-            .as_ref()
-            .map_or_else(|| Domain::of(self.marks.iter().map(|p| p.y)), |b| b.y);
-        if filled {
-            y.0 = y.0.min(0.);
-            y.1 = y.1.max(0.);
-        }
+        let y = self.y_domain(bars.as_deref());
         Points {
             id,
             x: self.x_domain(),
@@ -623,18 +632,27 @@ impl Plot for Points {
                         .then(|| TooltipState::new(index, center, vec![center]))
                 });
         }
-        let (index, dot, distance) = self
-            .data
-            .marks
-            .iter()
-            .enumerate()
-            .map(|(index, m)| {
-                let dot = offset + self.local(m);
+        let marks = &self.data.marks;
+        // A single line has monotone X (index or sorted date). Scatter and
+        // grouped series need not be globally ordered. Search the original
+        // marks, not the compact path, and preserve the first hit on ties.
+        let radius = px(18.);
+        let mut candidates = 0..marks.len();
+        if self.data.groups.is_empty() && !self.data.bands.is_empty() {
+            let x = |m: &Mark| offset.x + self.area.size.width * self.x.position(m.x);
+            candidates = marks.partition_point(|m| x(m) < position.x - radius)
+                ..marks.partition_point(|m| x(m) <= position.x + radius);
+        }
+        let (index, dot, distance_squared) = candidates
+            .map(|index| {
+                let dot = offset + self.local(&marks[index]);
                 let diff = dot - position;
-                (index, dot, diff.x.as_f32().hypot(diff.y.as_f32()))
+                let (x, y) = (diff.x.as_f32(), diff.y.as_f32());
+                (index, dot, x * x + y * y)
             })
             .min_by(|a, b| a.2.total_cmp(&b.2))?;
-        (distance <= 18.).then(|| TooltipState::new(index, dot, vec![dot]))
+        (distance_squared <= radius.as_f32().powi(2))
+            .then(|| TooltipState::new(index, dot, vec![dot]))
     }
 
     fn tooltip(
@@ -672,6 +690,28 @@ impl Plot for Points {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn categorical_axis_is_stable_across_the_extended_preview_threshold() {
+        let mut data = Data::default();
+        for i in 0..=2_000 {
+            data.bands.push(i.to_string());
+            data.marks.push(Mark {
+                x: i as f64,
+                y: 100. + (i % 2) as f64,
+                group: 0,
+            });
+            if i >= 1_999 {
+                let domain = data.y_domain(None);
+                let small = super::super::Axis::for_points(
+                    &[("a".into(), 100.), ("b".into(), 101.)],
+                    super::super::Kind::Line,
+                );
+                assert_eq!((domain.0, domain.1), (small.low, small.high));
+                assert_eq!(domain.0, 0.);
+            }
+        }
+    }
 
     #[test]
     fn dense_paths_keep_signed_spikes_in_order_and_never_drop_endpoints() {

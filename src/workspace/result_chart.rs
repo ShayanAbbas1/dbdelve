@@ -343,9 +343,13 @@ struct Axis {
 
 impl Axis {
     fn for_points(data: &[(String, f64)], kind: Kind) -> Self {
-        let (low, high) = data
-            .iter()
-            .fold((0.0_f64, 0.0_f64), |(a, b), (_, v)| (a.min(*v), b.max(*v)));
+        Self::for_values(data.iter().map(|(_, v)| *v), kind)
+    }
+
+    fn for_values(values: impl Iterator<Item = f64>, kind: Kind) -> Self {
+        let (low, high, whole) = values.fold((0.0_f64, 0.0_f64, true), |(a, b, whole), v| {
+            (a.min(v), b.max(v), whole && v.fract() == 0.)
+        });
         let span = high - low;
         if span == 0. {
             return Self {
@@ -354,7 +358,6 @@ impl Axis {
                 ticks: 2,
             };
         }
-        let whole = data.iter().all(|(_, v)| v.fract() == 0.);
         if kind == Kind::Bar {
             // BarChart fits its own domain. Keep the ticks on actual data
             // coordinates, preferring intervals that divide an integer span.

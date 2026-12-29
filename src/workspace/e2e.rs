@@ -58341,7 +58341,8 @@ fn dashboard_draws_large_lines_and_areas_with_the_whole_input(cx: &mut TestAppCo
             extra: vec![],
             source: r#"{"title":"Detail","cards":[
               {"kind":"line","title":"Line","x":"id","y":"value"},
-              {"kind":"area","title":"Area","x":"id","y":"value"}
+              {"kind":"area","title":"Area","x":"id","y":"value"},
+              {"kind":"kpi","title":"Last ID","aggregate":"max","y":"id"}
             ]}"#
             .into(),
         };
@@ -58365,10 +58366,11 @@ fn dashboard_draws_large_lines_and_areas_with_the_whole_input(cx: &mut TestAppCo
         settle(cx);
         cx.simulate_keystrokes("enter");
         settle(cx);
-        assert_eq!(
-            workspace.read_with(cx, |w, _| w.board().unwrap().visible_rows()),
-            1
-        );
+        workspace.read_with(cx, |w, _| {
+            let board = w.board().unwrap();
+            assert_eq!(board.visible_rows(), 1);
+            assert_eq!(board.projected_cards()[2]["value"], 99_999.);
+        });
         quit(workspace, cx);
     });
 }
