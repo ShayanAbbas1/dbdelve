@@ -169,8 +169,7 @@ impl Workspace {
             target.check_table_name(&schema, &table, &name)?;
             if profile
                 .catalog_of(None)
-                .and_then(|catalog| catalog_relation(catalog, &schema, &name))
-                .is_some()
+                .is_some_and(|catalog| target.copy_name_taken(catalog, &schema, &name))
             {
                 return Err("This table already exists. Choose a different name.");
             }

@@ -403,7 +403,7 @@ impl Connection {
         let prefix = format!("CREATE TABLE {original}");
         let body = source
             .strip_prefix(&prefix)
-            .filter(|body| body.trim_start().starts_with('('))
+            .filter(|body| past_comments(body).starts_with('('))
             .ok_or_else(refused)?;
         Ok(format!(
             "CREATE TABLE {}{body}\n;",
@@ -4177,6 +4177,20 @@ CREATE TRIGGER accounts_touch AFTER INSERT ON Accounts BEGIN SELECT 1; END;"
                 .as_deref(),
             Some("INSERT INTO \"main\".\"test\" (\"id\", \"body\") VALUES (?, ?);")
         );
+    }
+
+    #[test]
+    fn copying_a_table_keeps_comments_before_the_body_and_checks_names_by_target() {
+        let db = memory("CREATE TABLE Foo /* note */ -- line\n (id INTEGER);");
+        let ddl = db.copy_create("main", "Foo", "birds").unwrap();
+        assert!(ddl.contains("/* note */ -- line\n (id INTEGER)"), "{ddl}");
+        db.query(&ddl, Fetch::default()).unwrap();
+        let catalog = db.catalog().unwrap();
+        let sqlite = crate::db::Target::built_in(Engine::Sqlite);
+        let postgres = crate::db::Target::built_in(Engine::Postgres);
+        assert!(sqlite.copy_name_taken(&catalog, "main", "foo"));
+        assert!(!postgres.copy_name_taken(&catalog, "main", "foo"));
+        assert!(postgres.copy_name_taken(&catalog, "main", "Foo"));
     }
 
     #[test]

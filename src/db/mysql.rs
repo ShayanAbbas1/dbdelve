@@ -5678,6 +5678,22 @@ ORDER BY 1, 2
         assert!(assembled_cols[1].nullable);
         assert_eq!(assembled_cols[1].default.as_deref(), Some("anon"));
 
+        for extra in ["VIRTUAL GENERATED", "STORED GENERATED"] {
+            let shown = QueryResult {
+                columns: columns_res.columns.clone(),
+                rows: crate::db::rows(vec![vec![
+                    Some("derived".into()),
+                    Some("int(11)".into()),
+                    Some("YES".into()),
+                    None,
+                    Some(extra.into()),
+                ]]),
+                ..QueryResult::default()
+            };
+            let derived = assemble_show_columns(&shown).unwrap();
+            assert!(Engine::MySql.spec().computes(&derived[0]), "{extra}");
+        }
+
         let index_res = QueryResult {
             columns: cols(&[
                 "Table",
