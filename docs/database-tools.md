@@ -11,6 +11,11 @@ Choose a new file. DBDelve streams the utility's output to a private temporary
 file beside it, then publishes the completed backup without replacing an
 existing file. The result grid's row limit has no effect.
 
+On Windows, the backup grants access only to your account, even in a shared
+folder. DBDelve checks these permissions before streaming data. If the file
+system cannot enforce them, choose a folder on a volume that supports Windows
+access control lists, such as NTFS.
+
 Install matching native utilities on the PATH seen by DBDelve. On macOS a
 GUI launch can have a different PATH from a terminal.
 

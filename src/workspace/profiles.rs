@@ -1430,8 +1430,12 @@ impl Workspace {
         if !depth_changed {
             return;
         }
-        // A refresh declines to start while a read is under way, so the one
-        // that lands reads again with the saved depth.
+        self.queue_schema_refresh(index, cx);
+    }
+
+    // A read already in flight may predate a restore or a depth change.
+    pub(super) fn queue_schema_refresh(&mut self, index: usize, cx: &mut Context<Self>) {
+        let profile = &mut self.profiles[index];
         let under_way = profile.refreshing_schema()
             || matches!(
                 profile.catalog,
@@ -1952,8 +1956,7 @@ impl Workspace {
         .detach();
     }
 
-    /// A filter or depth was saved while the read that has just landed was
-    /// under way: read again, which now starts, so what was saved applies.
+    /// A refresh was requested while the read that just landed was under way.
     fn reread_if_saved(&mut self, id: &str, cx: &mut Context<Self>) {
         let Some(index) = self.profiles.iter().position(|profile| profile.id == id) else {
             return;
@@ -4529,6 +4532,10 @@ impl Workspace {
         let Some(profile) = self.profiles.get(index) else {
             return;
         };
+        if profile.session.native_job.is_some() {
+            self.note(format!("Wait for the backup or restore on {} to finish before removing this connection.", profile.name), cx);
+            return;
+        }
         let id = profile.id.clone();
         let name = profile.name.clone();
         if self.active == Some(index)

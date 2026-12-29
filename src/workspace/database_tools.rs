@@ -117,7 +117,7 @@ impl Request {
             return Err("A backup or restore is already running on this connection.");
         }
         if self.tool == NativeTool::Restore && profile.mode != Mode::Full {
-            return Err("Restoring a database requires Full access.");
+            return Err("Switch to Full access before restoring a database.");
         }
         if !matches!(profile.state, ProfileState::Connected(_)) {
             return Err("Connect before starting a backup or restore.");
@@ -240,6 +240,37 @@ impl Workspace {
         .detach();
     }
 
+    // A bound database has its own catalog. Refreshing it does not run the
+    // active catalog's invalidation pass, so its previews need their own.
+    pub(super) fn refresh_restored_database(
+        &mut self,
+        index: usize,
+        database: String,
+        cx: &mut Context<Self>,
+    ) {
+        let profile = &mut self.profiles[index];
+        let id = profile.id.clone();
+        let mut front = None;
+        for tab in &mut profile.session.objects {
+            if tab.database.as_deref() != Some(database.as_str()) {
+                continue;
+            }
+            profile.session.structure_requests.remove(&tab.id);
+            if let ObjectBody::Relation { stale, .. } | ObjectBody::Diagram { stale, .. } =
+                &mut tab.body
+            {
+                *stale = true;
+                if self.active == Some(index) && profile.session.active == Tab::Object(tab.id) {
+                    front = Some(tab.id);
+                }
+            }
+        }
+        self.reload_database(&id, database, cx);
+        if let Some(object) = front {
+            self.load_relation(object, cx);
+        }
+    }
+
     fn start_native(&mut self, request: Request, path: PathBuf, cx: &mut Context<Self>) {
         let Some(profile) = self.profile_mut() else {
             return;
@@ -303,9 +334,9 @@ impl Workspace {
                     if profile.config.target().levels().lists_other_databases()
                         && profile.active_database().as_deref() != Some(&request.database)
                     {
-                        workspace.reload_database(&request.id, request.database, cx);
+                        workspace.refresh_restored_database(index, request.database, cx);
                     } else {
-                        workspace.refresh_schema_of(index, cx);
+                        workspace.queue_schema_refresh(index, cx);
                     }
                 }
                 cx.notify();
