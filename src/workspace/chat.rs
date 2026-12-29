@@ -2311,6 +2311,13 @@ mod tests {
         );
         assert!(!prompt.contains("execute_sql") && !prompt.contains("preview_rows"));
         assert!(prompt.contains("actual rows used"));
+        for instruction in [
+            "Sample script errors",
+            "Live editing grant",
+            "drawing.status",
+        ] {
+            assert!(!prompt.contains(instruction));
+        }
         assert!(prompt.contains("1–36") && prompt.contains("64 KiB"));
         assert_eq!(prompt.matches(DASHBOARD).count(), 1);
     }

@@ -313,7 +313,9 @@ impl Bars {
                 count += 1;
             }
         }
-        if stacked {
+        // A plain bar plot has no group labels but still occupies one
+        // lane. Keep its rectangles centered in their bands in exports.
+        if stacked || count == 0 {
             count = 1;
             lanes.fill(0);
         }
@@ -754,6 +756,27 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn plain_export_bars_stay_centered_in_narrow_bands() {
+        let data = Data {
+            bands: (0..24).map(|i| i.to_string()).collect(),
+            marks: (0..24)
+                .map(|i| Mark {
+                    x: i as f64,
+                    y: 5.,
+                    group: 0,
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let bars = Bars::new(&data, false);
+        for i in 0..24 {
+            let frame = bars.frame(&data, i, size(px(240.), px(160.)));
+            assert_eq!(frame.center().x, px(10. * i as f32 + 5.));
+            assert_eq!(frame.size.width, px(8.));
         }
     }
 
