@@ -1033,6 +1033,9 @@ pub enum StatementSplit {
     Semicolon,
     /// T-SQL batches separated by `GO` lines.
     Batches,
+    /// Semicolon-separated statements unless a client-side `DELIMITER <token>`
+    /// directive changes the active delimiter.
+    Delimiter,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1645,6 +1648,7 @@ pub(crate) const MYSQL: EngineSpec = EngineSpec {
         explain_analyze: Some(ExplainPrefix::ExplainAnalyze),
         typed_explain: TypedExplain::MySql,
         parser_dialect: ParserDialect::MySql,
+        statement_split: StatementSplit::Delimiter,
         regex: RegexMatch::RegexpLike,
         read_only_session: ReadOnlySession::SessionTransaction,
         session_time_zone: SessionTimeZone::TimeZoneVariable,
@@ -1762,6 +1766,7 @@ pub(crate) const MARIADB: EngineSpec = EngineSpec {
         // with no `EXPLAIN`.
         explain_analyze: Some(ExplainPrefix::Analyze),
         parser_dialect: ParserDialect::MySql,
+        statement_split: StatementSplit::Delimiter,
         regex: RegexMatch::RegexpInstr,
         read_only_session: ReadOnlySession::SessionTransaction,
         session_time_zone: SessionTimeZone::TimeZoneVariable,
