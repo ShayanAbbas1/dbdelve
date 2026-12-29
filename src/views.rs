@@ -223,7 +223,11 @@ pub fn render_main_content(
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
     let session = &profile.session;
-    let mut surface = |profile: &Profile, tab: Tab, pane: usize, cx: &mut Context<Workspace>| {
+    let mut surface = |profile: &Profile,
+                       tab: Tab,
+                       group: Option<&crate::session::Pane>,
+                       cx: &mut Context<Workspace>| {
+        let pane = group.map_or(0, |p| p.id);
         // Only the focused tab owns the shared inspector inputs and
         // commands. Its neighbour can still paint its own buffer and rows.
         let session = &profile.session;
@@ -241,7 +245,7 @@ pub fn render_main_content(
         match object {
             Some(tab) => render_object(
                 tab,
-                pane,
+                group,
                 mirrored,
                 profile,
                 // A diagram reads the connection's own database, so a tab of
@@ -262,7 +266,7 @@ pub fn render_main_content(
             ),
             None => render_query_surface(
                 profile,
-                pane,
+                group,
                 mirrored,
                 split.is_some(),
                 match tab {
@@ -297,7 +301,7 @@ pub fn render_main_content(
             let header = render_tab_strip(
                 profile,
                 Some(group),
-                active_pane,
+                active,
                 profiles,
                 mode,
                 color_titlebar,
@@ -319,7 +323,7 @@ pub fn render_main_content(
                         cx,
                     ))
             });
-            let body = surface(profile, tab, id, cx);
+            let body = surface(profile, tab, Some(group), cx);
             let body = if !active && query.is_none() {
                 inactive_preview(body, id, cx)
             } else {
@@ -372,8 +376,8 @@ pub fn render_main_content(
         div()
             .relative()
             .size_full()
-            .child(surface(profile, session.active, active_pane, cx))
-            .children(pane_target(false, active_pane, session.active, strip, cx))
+            .child(surface(profile, session.active, None, cx))
+            .children(pane_target(false, 0, session.active, strip, cx))
             .into_any_element()
     };
 
@@ -387,7 +391,7 @@ pub fn render_main_content(
             render_tab_strip(
                 profile,
                 None,
-                active_pane,
+                true,
                 profiles,
                 mode,
                 color_titlebar,
@@ -773,7 +777,7 @@ fn render_editor_surface(
 #[allow(clippy::too_many_arguments)]
 fn render_query_surface(
     profile: &Profile,
-    pane: usize,
+    group: Option<&crate::session::Pane>,
     mirrored: bool,
     in_split: bool,
     tab: Option<&QueryTab>,
@@ -826,7 +830,7 @@ fn render_query_surface(
             }
         }
         None => render_results(
-            pane,
+            group,
             mirrored,
             profile.config.engine(),
             matches!(profile.state, ProfileState::Failed(_)),
@@ -852,6 +856,7 @@ fn render_query_surface(
             cx,
         ),
     });
+    let pane = group.map_or(0, |p| p.id);
     // GPUI stores the caret, focus handle and last measured bounds on the editor.
     // Mounting it twice sends clicks to the wrong coordinates. Only the focused
     // view edits the document. Other visible views mirror its text.
@@ -1511,7 +1516,7 @@ fn round_count(value: f64) -> String {
 #[allow(clippy::too_many_arguments)]
 fn render_object(
     tab: &ObjectTab,
-    pane: usize,
+    group: Option<&crate::session::Pane>,
     mirrored: bool,
     profile: &Profile,
     draws_diagrams: bool,
@@ -1634,7 +1639,7 @@ fn render_object(
             filters, results, engine, *next_join, controls, t,
         ))
         .child(div().flex_1().min_h_0().child(render_results(
-            pane,
+            group,
             mirrored,
             engine,
             disconnected,
@@ -2331,7 +2336,7 @@ fn ring_to_library_first<A: gpui::Action>(
 /// which has no buffer.
 #[allow(clippy::too_many_arguments)]
 fn render_results(
-    pane: usize,
+    group: Option<&crate::session::Pane>,
     mirrored: bool,
     engine: Engine,
     // A failure on a connection that is gone is answered by reconnecting,
@@ -2357,30 +2362,11 @@ fn render_results(
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
     let t = *theme(cx);
-    // A shared tab swaps between the editable grid and a preview on focus.
-    // Keep the viewport with the pane across that swap, starting at the
-    // position the user was looking at when they split the tab.
-    let key = format!("grid-scroll-{}-{pane}", results.entity_id());
-    let viewport = window.use_keyed_state(key, cx, |_, cx| {
-        use gpui_component::scroll::ScrollbarHandle as _;
-
-        let grid = results.read(cx);
-        if !mirrored {
-            return (
-                grid.vertical_scroll_handle.clone(),
-                grid.horizontal_scroll_handle.clone(),
-            );
-        }
-        let rows = gpui::UniformListScrollHandle::new();
-        let columns = gpui_base::VirtualListScrollHandle::new();
-        rows.set_offset(grid.vertical_scroll_handle.offset());
-        columns.set_offset(grid.horizontal_scroll_handle.offset());
-        (rows, columns)
-    });
+    let live = results;
     let preview;
     let preview_scope;
-    let (results, scope) = if row_panel.is_none() && mirrored {
-        preview_scope = format!("{scope}-preview-{pane}");
+    let (results, scope) = if let Some(group) = group.filter(|_| row_panel.is_none() && mirrored) {
+        preview_scope = format!("{scope}-preview-{}", group.id);
         preview = window.use_keyed_state(preview_scope.clone(), cx, |window, cx| {
             TableState::new(ResultGrid::empty(), window, cx)
         });
@@ -2405,9 +2391,9 @@ fn render_results(
     } else {
         (results, scope)
     };
-    results.update(cx, |grid, cx| {
-        (grid.vertical_scroll_handle, grid.horizontal_scroll_handle) = viewport.read(cx).clone();
-    });
+    if let Some(group) = group {
+        group.show_grid(live, results, mirrored, cx);
+    }
     let grid = results.read(cx).delegate();
     let shown = if row_panel.is_some() {
         session.shown_view(cx)
@@ -5060,7 +5046,7 @@ fn flat_chips<T>(keys: &[TabKey], chips: Vec<T>, order: &[TabKey]) -> Vec<(usize
 fn render_tab_strip(
     front: &Profile,
     pane: Option<&crate::session::Pane>,
-    active_pane: usize,
+    focused: bool,
     profiles: &[Profile],
     mode: ViewMode,
     color_titlebar: bool,
@@ -5072,8 +5058,7 @@ fn render_tab_strip(
     let t = *theme(cx);
     let workspace = cx.entity().downgrade();
     let session = &front.session;
-    let pane_id = pane.map_or(active_pane, |p| p.id);
-    let focused = pane_id == active_pane;
+    let pane_id = pane.map_or(0, |p| p.id);
 
     let split = pane.is_some();
     let current = pane.map_or(session.active, |p| p.selected.tab);

@@ -1996,6 +1996,12 @@ fn split_screen_keeps_each_shared_table_view_scrolled_on_focus(cx: &mut TestAppC
         cx.simulate_keystrokes("secondary-k shift-right");
         settle(cx);
         assert_eq!(offset(cx), start);
+        // While the right tab is hidden, only the scrolled left view is visible.
+        new_query_tab(&workspace, cx);
+        assert_eq!(offset(cx), scrolled);
+        cx.simulate_keystrokes("secondary-w");
+        settle(cx);
+        assert_eq!(offset(cx), start);
         click_selector(cx, "split-preview");
         assert_eq!(offset(cx), scrolled);
         // Hiding the left pane keeps the right pane's original position.
