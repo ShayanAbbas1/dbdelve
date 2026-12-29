@@ -3558,6 +3558,15 @@ impl Workspace {
 
     pub(super) fn render_board_leave(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let leave = self.board_leave.as_ref()?;
+        if leave.saving {
+            return Some(self.question(
+                "board-leave",
+                "Saving dashboard",
+                "The tab will close when the snapshot is saved.".into(),
+                [],
+                cx,
+            ));
+        }
         let cancel: (_, _, _, DialogAnswer) =
             ("board-leave-cancel", "Cancel", Tone::Quiet, |w, _, cx| {
                 w.cancel_board_leave(cx)

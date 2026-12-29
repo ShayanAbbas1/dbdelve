@@ -299,16 +299,30 @@ struct Legend {
 pub(super) fn heatmap(data: &db::QueryResult, card: &Card, rows: &[usize]) -> View {
     let column = card.x.expect("validated heatmap x");
     let group = card.group.expect("validated heatmap group");
-    let (mut x, xs) = categories(data, rows, card.dataset, column, true);
-    let (mut groups, ys) = categories(data, rows, card.dataset, group, true);
-    let (width, height) = (x.len(), groups.len());
-    // Bound the matrix *before* allocating. Two high-cardinality dimensions
-    // can otherwise turn a small result into millions of empty cells.
-    x.truncate(COLUMNS);
-    groups.truncate(ROWS);
-    // Keep only the displayed matrix alive, even with millions of distinct keys.
-    x.shrink_to_fit();
-    groups.shrink_to_fit();
+    // Count all distinct keys for the caption, but only allocate labels
+    // and interaction targets for cells that the matrix will draw.
+    let axis = |column, limit| {
+        let mut indices = HashMap::new();
+        let mut first = Vec::with_capacity(limit);
+        let slots = rows
+            .iter()
+            .map(|&row| {
+                let i = indices.len();
+                *indices
+                    .entry(data.rows[row].get(column))
+                    .or_insert_with(|| {
+                        if i < limit {
+                            first.push(row);
+                        }
+                        i
+                    })
+            })
+            .collect::<Vec<_>>();
+        let labels = categories(data, &first, card.dataset, column, false).0;
+        (labels, slots, indices.len())
+    };
+    let (x, xs, width) = axis(column, COLUMNS);
+    let (groups, ys, height) = axis(group, ROWS);
     let mut totals = vec![Measure::default(); x.len() * groups.len()];
     let mut skipped = 0;
     for ((&row, i), j) in rows.iter().zip(xs).zip(ys) {

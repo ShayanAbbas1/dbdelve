@@ -270,18 +270,20 @@ fn check_time(start: Instant) -> LuaResult<()> {
     Ok(())
 }
 
-// Materialize only the outer array and a read-only proxy per visible row.
-// A wide, sparse snapshot can have a million cells. Eagerly storing both a
-// name and an index for every cell could exhaust the heap before the script.
-fn environment<'a>(
+// Build raw row proxies only when a script requests them. A dashboard
+// that reads the last row of a million-row result needs one small table.
+// Every cached proxy remains rooted for stable identity through extraction.
+type Positions = std::rc::Rc<std::cell::RefCell<HashMap<usize, (usize, usize)>>>;
+
+fn environment(
     lua: &Lua,
-    inputs: &'a [Input],
+    inputs: &[Input],
     start: Instant,
     invalid: std::rc::Rc<Cell<bool>>,
-    originals: &mut HashMap<usize, &'a db::Row>,
+    positions: &Positions,
 ) -> LuaResult<Table> {
     let mut datasets = Vec::with_capacity(inputs.len());
-    for input in inputs {
+    for (dataset, input) in inputs.iter().enumerate() {
         check_time(start)?;
         let data = input.data.clone();
         let mut names = HashMap::new();
@@ -291,24 +293,8 @@ fn environment<'a>(
                 .and_modify(|index| *index = None)
                 .or_insert(Some(i));
         }
-        let rows = lua.create_table_with_capacity(input.rows.len(), 0)?;
         let meta = lua.create_table()?;
-        let mut positions = HashMap::with_capacity(input.rows.len());
-        for (i, &index) in input.rows.iter().enumerate() {
-            if i % 256 == 0 {
-                check_time(start)?;
-            }
-            if index >= data.rows.len() {
-                return Err(Error::runtime("A filtered row is outside the result."));
-            }
-            let row = lua.create_table()?;
-            row.set_metatable(Some(meta.clone()))?;
-            row.set_readonly(true);
-            let id = row.to_pointer() as usize;
-            positions.insert(id, index);
-            originals.insert(id, &input.data.rows[index]);
-            rows.raw_set(i + 1, row)?;
-        }
+        let lookup = positions.clone();
         let width = data.columns.len();
         meta.raw_set("__len", lua.create_function(move |_, ()| Ok(width))?)?;
         meta.raw_set(
@@ -330,16 +316,83 @@ fn environment<'a>(
                         .filter(|&n| n < width)
                         .ok_or_else(|| Error::runtime("Row columns use one-based indexes."))?,
                 };
-                let index = positions
+                let index = lookup
+                    .borrow()
                     .get(&(row.to_pointer() as usize))
+                    .map(|&(_, index)| index)
                     .ok_or_else(|| Error::runtime("Unknown row."))?;
-                data.rows[*index]
+                data.rows[index]
                     .get(col)
                     .map(|s| lua.create_string(s))
                     .transpose()
             })?,
         )?;
         meta.set_readonly(true);
+        let visible = input.rows.len();
+        let count = input.data.rows.len();
+        let source = positions.clone();
+        let make = move |lua: &Lua, index: usize| -> LuaResult<Table> {
+            if index >= count {
+                return Err(Error::runtime("A filtered row is outside the result."));
+            }
+            let row = lua.create_table()?;
+            row.set_metatable(Some(meta.clone()))?;
+            row.set_readonly(true);
+            source
+                .borrow_mut()
+                .insert(row.to_pointer() as usize, (dataset, index));
+            Ok(row)
+        };
+        let rows = if visible <= board_data::LIMIT {
+            // Small inputs also serve as literal computed series. Preserve
+            // their dense raw keys so extraction never runs user callbacks.
+            let rows = lua.create_table_with_capacity(visible, 0)?;
+            for (i, &index) in input.rows.iter().enumerate() {
+                if i % 256 == 0 {
+                    check_time(start)?;
+                }
+                rows.raw_set(i + 1, make(lua, index)?)?;
+            }
+            rows
+        } else {
+            let rows = lua.create_table()?;
+            let mt = lua.create_table()?;
+            let indices = input.rows.clone();
+            let cache = lua.create_table()?;
+            mt.raw_set("__len", lua.create_function(move |_, ()| Ok(visible))?)?;
+            mt.raw_set(
+                "__index",
+                lua.create_function(move |lua, (_, key): (Table, Value)| {
+                    let Some(i) = key
+                        .as_usize()
+                        .and_then(|n| n.checked_sub(1))
+                        .filter(|&i| i < visible)
+                    else {
+                        return Ok(None::<Table>);
+                    };
+                    if let Some(row) = cache.raw_get::<Option<Table>>(i + 1)? {
+                        return Ok(Some(row));
+                    }
+                    check_time(start)?;
+                    let row = make(lua, indices[i])?;
+                    cache.raw_set(i + 1, row.clone())?;
+                    Ok(Some(row))
+                })?,
+            )?;
+            let next = lua.create_function(move |_, (t, i): (Table, usize)| {
+                if i >= visible {
+                    return Ok((None::<usize>, None::<Table>));
+                }
+                Ok((Some(i + 1), Some(t.get::<Table>(i + 1)?)))
+            })?;
+            mt.raw_set(
+                "__iter",
+                lua.create_function(move |_, t: Table| Ok((next.clone(), t, 0)))?,
+            )?;
+            mt.set_readonly(true);
+            rows.set_metatable(Some(mt))?;
+            rows
+        };
         rows.set_readonly(true);
         datasets.push(rows);
     }
@@ -406,9 +459,9 @@ fn execute(source: &str, inputs: &[Input], values: controls::Values) -> LuaResul
     let lua = Lua::new_with(StdLib::NONE, Default::default())?;
     lua.set_memory_limit(HEAP)?;
     lua.sandbox(true)?;
-    let mut originals = HashMap::new();
+    let positions = Positions::default();
     let invalid = std::rc::Rc::new(Cell::new(false));
-    let env = environment(&lua, inputs, start, invalid.clone(), &mut originals)?;
+    let env = environment(&lua, inputs, start, invalid.clone(), &positions)?;
     let controls = controls::install(&lua, &env, values)?;
     env.set_readonly(true);
     let remaining = Cell::new(CHECKS);
@@ -429,6 +482,11 @@ fn execute(source: &str, inputs: &[Input], values: controls::Values) -> LuaResul
         .set_environment(env)
         .call::<Table>(())?;
     lua.remove_interrupt();
+    let originals = positions
+        .borrow()
+        .iter()
+        .map(|(&id, &(dataset, row))| (id, &inputs[dataset].data.rows[row]))
+        .collect();
     let mut output = extract(board, inputs.len(), &originals, start)?;
     output.controls = controls.take();
     output.invalid_number = invalid.get();
@@ -438,7 +496,9 @@ fn execute(source: &str, inputs: &[Input], values: controls::Values) -> LuaResul
 // Read only the known levels. A generic recursive conversion would expand
 // cycles and repeated references before a size or shape check could run.
 pub(super) fn array_len(list: &Table, min: usize, max: usize) -> LuaResult<usize> {
-    let len = list.raw_len();
+    // The read-only lazy input has no raw keys. Never let a large input
+    // masquerade as an empty computed series. Scripts cannot set metatables.
+    let len = list.len()? as usize;
     if !(min..=max).contains(&len) {
         return Err(Error::runtime(format!("Include {min}–{max} entries.")));
     }
@@ -916,6 +976,43 @@ mod tests {
             values(&answer.computed[1], 0),
             [Some("A"), Some("C"), Some("A")]
         );
+    }
+
+    #[test]
+    fn large_inputs_support_random_access_and_iteration_without_eager_vm_allocation() {
+        let mut input = sales();
+        input.rows = vec![0; 1_000_005];
+        input.rows[1_000_004] = 1;
+        let script = r#"
+            local source=rows(0)
+            if #source ~= 1000005 or source[0] ~= nil or source[1000006] ~= nil then return nil end
+            local last=source[#source]
+            if last.sales ~= "-8" or last[1] ~= "B" or last ~= source[#source] then return nil end
+            local out={}
+            for i,row in source do
+                if i==3 then break end
+                out[i]=row
+            end
+            out[3]=last
+            return dashboard{title="Large",cards={
+                data_table{title="First and last",data=series({"key","value"},out)},
+                data_table{title="Oversized series",data={columns={"a","b"},rows=source}}
+            }}
+        "#;
+        let output = run(script, std::slice::from_ref(&input)).unwrap();
+        assert_eq!(
+            values(&output.computed[0], 1),
+            [Some("20"), Some("20"), Some("-8")]
+        );
+        assert_eq!(output.errors.len(), 1);
+        assert_eq!(output.errors[0].0, 1);
+        for stmt in [
+            "rows(0)[1]={}",
+            "rows(0)[1][1]='bad'",
+            "rows(0)[1].unknown='bad'",
+        ] {
+            assert!(run(&format!("{stmt}\n{script}"), std::slice::from_ref(&input)).is_err());
+        }
     }
 
     #[test]

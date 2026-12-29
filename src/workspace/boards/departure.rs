@@ -88,7 +88,7 @@ pub(in crate::workspace) struct Leave {
     pub(in crate::workspace) message: String,
     pub(in crate::workspace) save: bool,
     resuming: bool,
-    saving: bool,
+    pub(in crate::workspace) saving: bool,
 }
 
 impl Workspace {
@@ -186,6 +186,9 @@ impl Workspace {
     }
 
     pub(in crate::workspace) fn cancel_board_leave(&mut self, cx: &mut Context<Self>) {
+        if self.board_leave.as_ref().is_some_and(|l| l.saving) {
+            return;
+        }
         if self
             .board_leave
             .take()

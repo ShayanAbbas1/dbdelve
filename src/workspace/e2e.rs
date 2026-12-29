@@ -58284,9 +58284,16 @@ fn dashboard_bulk_close_reviews_each_tab_and_saves_distinct_local_copies(cx: &mu
         let library = workspace.read_with(cx, |w, _| {
             super::board_data::Library::load(w.profile().unwrap()).unwrap()
         });
-        assert_eq!(library.boards.len(), 2);
-        assert_ne!(library.boards[0].name, library.boards[1].name);
-        assert!(library.boards.iter().all(|b| b.refresh.is_none()));
+        assert_eq!(library.entries().count(), 2);
+        assert_ne!(
+            library.load_at(0).unwrap().name,
+            library.load_at(1).unwrap().name
+        );
+        for i in 0..2 {
+            let board = library.load_at(i).unwrap();
+            assert_eq!(board.data.rows.len(), 2);
+            assert!(board.refresh.is_none());
+        }
         quit(workspace, cx);
     });
 }
@@ -59426,6 +59433,61 @@ fn dashboard_manual_refresh_cancel_and_script_failure_keep_existing_rows(cx: &mu
             );
         });
         assert!(cx.debug_bounds("board-stop-refresh").is_none());
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn dashboard_grid_page_refresh_removes_only_generated_pagination(cx: &mut TestAppContext) {
+    use crate::actions::{NextPage, SetRowLimit};
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, FIVE_BIRDS);
+        resize_to(&workspace, cx, 1450., false);
+        let id = open_own_table(&workspace, cx, "birds");
+        cx.dispatch_action(SetRowLimit { rows: Some(2) });
+        settle(cx);
+        cx.dispatch_action(NextPage);
+        settle(cx);
+        assert_eq!(relation_view(&workspace, cx, id).3, 2);
+        let open = |cx: &mut VisualTestContext| {
+            workspace.update_in(cx, |w, window, cx| w.open_board(String::new(), window, cx));
+            settle(cx);
+        };
+        let refresh = |cx: &mut VisualTestContext| {
+            click_selector(cx, "board-row-limit");
+            cx.simulate_keystrokes("down enter");
+            settle(cx);
+            click_selector(cx, "board-refresh");
+            click_selector(cx, "board-refresh-confirm");
+            settle(cx);
+        };
+        let state = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |w, _| {
+                let b = w.board().unwrap();
+                (
+                    b.row_limit_target().unwrap().1,
+                    b.row_count(),
+                    b.grid_page_label(),
+                )
+            })
+        };
+        open(cx);
+        assert_eq!(state(cx), (Some(2), 2, Some("Grid rows 3–4".to_owned())));
+        refresh(cx);
+        assert_eq!(state(cx), (None, 5, None));
+        click_selector(cx, "board-close");
+        click_selector(cx, "board-leave-discard");
+        assert_eq!(relation_view(&workspace, cx, id).3, 2);
+        cx.dispatch_action(crate::actions::PreviousTab);
+        settle(cx);
+        run_in_front(
+            &workspace,
+            cx,
+            "SELECT id,name FROM birds ORDER BY id LIMIT 3",
+        );
+        open(cx);
+        refresh(cx);
+        assert_eq!(state(cx), (None, 3, None));
         quit(workspace, cx);
     });
 }
@@ -61373,11 +61435,12 @@ fn exercise_mcp_board(cx: &mut TestAppContext, multi: bool) {
         let saved = workspace.read_with(cx, |w, _| {
             super::board_data::Library::load(w.profile().unwrap()).unwrap()
         });
-        assert_eq!(saved.boards[0].data.rows.len(), 3);
-        assert!(saved.boards[0].refresh.is_none());
+        let snapshot = saved.load_at(0).unwrap();
+        assert_eq!(snapshot.data.rows.len(), 3);
+        assert!(snapshot.refresh.is_none());
         if multi {
-            assert_eq!(saved.boards[0].extra[0].data.rows.len(), 3);
-            assert!(saved.boards[0].extra[0].refresh.is_none());
+            assert_eq!(snapshot.extra[0].data.rows.len(), 3);
+            assert!(snapshot.extra[0].refresh.is_none());
             click_selector(cx, "board-library");
             click_selector(cx, "board-load-0");
             wait_for_board_script(&workspace, cx);

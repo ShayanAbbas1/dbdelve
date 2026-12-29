@@ -872,7 +872,7 @@ fn valid_name(name: &str) -> bool {
 pub(super) struct Library {
     snapshots: Vec<snapshots::File>,
     labels: Vec<Entry>,
-    pub(super) boards: Vec<Board>,
+    boards: Vec<Board>,
     // The tail of boards comes from the old file. Preserve those original
     // names separately so temporary labels never rename unrelated entries.
     legacy_names: Vec<String>,

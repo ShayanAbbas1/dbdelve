@@ -1216,7 +1216,12 @@ impl Workspace {
                 };
                 studio.storage = None;
                 cx.notify();
-                if !Rc::ptr_eq(&studio.page_id, &page) {
+                // A grant can be revoked during Save. That invalidates
+                // action callbacks, while this exact tab still owns the
+                // storage token and the unchanged snapshot under review.
+                if !Rc::ptr_eq(&studio.page_id, &page)
+                    && !(matches!(action, Action::Save(_)) && studio.page == Page::Save)
+                {
                     return;
                 }
                 let result = result.and_then(|board| {
@@ -2169,6 +2174,11 @@ impl Studio {
     #[cfg(test)]
     pub(super) fn refresh_pending(&self) -> bool {
         self.pending.is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn grid_page_label(&self) -> Option<String> {
+        self.canvas.as_ref()?.page_label(0)
     }
 
     #[cfg(test)]
