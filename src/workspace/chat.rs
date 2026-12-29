@@ -302,9 +302,9 @@ impl Workspace {
             let chat = self.chat.get_or_insert_with(|| {
                 let input = cx.new(|cx| {
                     TextareaState::new(window, cx)
-                        .auto_grow(3, 6)
+                        .auto_grow(2, 6)
                         .submit_on_enter(true)
-                        .placeholder("Ask a question…")
+                        .placeholder("Ask about your data…")
                 });
                 // Programmatic edits (suggestions and send) skip Change events.
                 // Refresh buttons only when the draft's readiness changes.
@@ -976,7 +976,7 @@ Use bar, line, area or scatter. Use distinct exact names or zero-based indexes f
         listening
     }
 
-    pub(super) fn render_chat(&self, cx: &Context<Self>) -> Option<AnyElement> {
+    pub(super) fn render_chat(&self, window: &Window, cx: &Context<Self>) -> Option<AnyElement> {
         if !self.chat_open || !self.settings.ai_features {
             return None;
         }
@@ -1019,6 +1019,7 @@ Use bar, line, area or scatter. Use distinct exact names or zero-based indexes f
         let current = grid.map(ResultGrid::fetched_revision);
         let mut history = div()
             .id("agent-history")
+            .debug_selector(|| "agent-history".into())
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
@@ -1128,7 +1129,7 @@ Use bar, line, area or scatter. Use distinct exact names or zero-based indexes f
         Some(
             panel
                 .children(chat.history.status(chat.installed(), t, cx))
-                .child(chat.composer(grid, self, &profiles, valid, t, cx))
+                .child(chat.composer(grid, self, &profiles, valid, window, cx))
                 .into_any_element(),
         )
     }
@@ -1606,9 +1607,9 @@ impl Chat {
             .flex()
             .flex_col()
             .items_center()
-            .pt(px(4. * layout::SPACE_LG))
+            .pt(px(2. * layout::SPACE_LG))
             .min_w_0()
-            .gap(px(layout::SPACE_LG))
+            .gap(px(layout::SPACE_MD))
             .child(
                 Self::provider_mark(t, layout::TITLEBAR_HEIGHT)
                     .debug_selector(|| "chat-welcome-mark".into()),
@@ -1618,6 +1619,22 @@ impl Chat {
                     .font_weight(FontWeight::MEDIUM)
                     .text_size(px(layout::chrome(layout::TEXT_LG)))
                     .child(heading),
+            )
+            // Keep the sharing notice ahead of suggestions in a short panel.
+            .child(
+                div()
+                    .debug_selector(|| "chat-scope-hint".into())
+                    .text_center()
+                    .whitespace_normal()
+                    .text_size(px(layout::chrome(layout::TEXT_SM)))
+                    .text_color(t.text_muted)
+                    .child(if tools {
+                        "Your provider may receive messages and query results."
+                    } else if attached {
+                        "This message includes column names and types."
+                    } else {
+                        "Choose a database below to give this chat access."
+                    }),
             )
             .child(
                 div()
@@ -1640,20 +1657,6 @@ impl Chat {
                     ))
                     .child(starter("chat-explore", icon::SEARCH, explore.0, explore.1))
                     .child(starter("chat-example", icon::CHART, first, prompt)),
-            )
-            .child(
-                div()
-                    .text_center()
-                    .whitespace_normal()
-                    .text_size(px(layout::chrome(layout::TEXT_SM)))
-                    .text_color(t.text_muted)
-                    .child(if tools {
-                        "Your provider may receive messages and query results."
-                    } else if attached {
-                        "This message includes column names and types."
-                    } else {
-                        "Choose a database below to give this chat access."
-                    }),
             )
     }
 }

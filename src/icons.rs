@@ -83,7 +83,8 @@ const ICONS: &[(&str, &IconData)] = &[
     ("icons/square-play.svg", icondata_lu::LuSquarePlay),
     ("icons/list-ordered.svg", icondata_lu::LuListOrdered),
     ("icons/play.svg", icondata_lu::LuPlay),
-    ("icons/send.svg", icondata_lu::LuSend),
+    ("icons/paperclip.svg", icondata_lu::LuPaperclip),
+    ("icons/sparkles.svg", icondata_lu::LuSparkles),
     ("icons/circle-stop.svg", icondata_lu::LuCircleStop),
     ("icons/square-pen.svg", icondata_lu::LuSquarePen),
     ("icons/history.svg", icondata_lu::LuHistory),
@@ -291,7 +292,9 @@ pub mod icon {
     pub const SAVE: &str = "icons/save.svg";
     pub const RENAME: &str = "icons/pencil.svg";
     pub const RUN: &str = "icons/play.svg";
-    pub const SEND: &str = "icons/send.svg";
+    pub const SEND: &str = "icons/arrow-up.svg";
+    pub const ATTACH: &str = "icons/paperclip.svg";
+    pub const MODEL: &str = "icons/sparkles.svg";
     pub const STOP: &str = "icons/circle-stop.svg";
     /// A query plan: the branching the server said it would do.
     pub const PLAN: &str = "icons/git-fork.svg";
@@ -479,6 +482,8 @@ mod tests {
             icon::RENAME,
             icon::RUN,
             icon::SEND,
+            icon::ATTACH,
+            icon::MODEL,
             icon::STOP,
             icon::PLAN,
             icon::SCRATCH_QUERY,

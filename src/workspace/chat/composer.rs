@@ -303,19 +303,20 @@ impl Chat {
                 .map(|m| model_name(&m.name))
                 .unwrap_or_else(|| model_name(id))
         } else {
-            default.to_owned()
+            "Default".to_owned()
         };
         let title = match id {
             Some(id) if id != &label => format!("{label} · {id}"),
+            None if !custom => format!("{} · {default}", adapter.label()),
             _ => label.clone(),
         };
         let trigger = ui::control("chat-model", Tone::Quiet, Control::Compact)
             .min_w_0()
             .max_w_full()
-            .rounded(px(layout::RADIUS_WELL))
+            .rounded_full()
             .border_1()
             .border_color(t.border)
-            .bg(t.element_hover)
+            .bg(t.text.alpha(0.045))
             .px(px(layout::SPACE_SM))
             .child(
                 div()
@@ -330,6 +331,12 @@ impl Chat {
                     .flex()
                     .items_center()
                     .gap(px(layout::SPACE_XS))
+                    .child(
+                        icon(icon::MODEL)
+                            .flex_shrink_0()
+                            .size(px(layout::chrome(layout::ICON_SIZE)))
+                            .text_color(t.accent),
+                    )
                     .child(
                         div()
                             .min_w_0()
@@ -347,7 +354,10 @@ impl Chat {
         if locked {
             return trigger
                 .debug_selector(|| "chat-model-current".into())
-                .accessibility_label(format!("Model, {title}"))
+                .disabled(true)
+                .accessibility_label(format!(
+                    "Model, {title}. Start a new chat to change models."
+                ))
                 .into_any_element();
         }
         let models = self.models.clone();
@@ -484,9 +494,11 @@ impl Chat {
         workspace: &Workspace,
         profiles: &[(&Profile, Option<&'static str>)],
         access: bool,
-        t: Theme,
+        window: &Window,
         cx: &Context<Workspace>,
     ) -> gpui::Div {
+        let t = *theme(cx);
+        let focused = self.input.focus_handle(cx).contains_focused(window, cx);
         let attached = self.attachment.is_some();
         let stale = attached && self.attachment != grid.map(ResultGrid::fetched_revision);
         let model = self.model.id(cx);
@@ -515,24 +527,21 @@ impl Chat {
                 button
                     .custom(
                         ButtonCustomVariant::new(cx)
-                            .color(t.accent.into())
-                            .foreground(t.on_accent.into())
-                            .hover(t.accent.alpha(layout::ACCENT_HOVER).into())
-                            .active(t.accent.alpha(layout::ACCENT_PRESSED).into()),
+                            .color(t.text.into())
+                            .foreground(t.overlay.into())
+                            .hover(t.text.alpha(layout::ACCENT_HOVER).into())
+                            .active(t.text.alpha(layout::ACCENT_PRESSED).into()),
                     )
-                    .bg(t.accent)
+                    .bg(t.text)
             })
             .when(!ready, |button| button.bg(t.element_hover))
             .child(
                 icon(icon::SEND)
-                    .size(px(layout::chrome(layout::ICON_SIZE)))
-                    .text_color(if ready { t.on_accent } else { t.text_muted }),
+                    .size(px(layout::chrome(18.)))
+                    .text_color(if ready { t.overlay } else { t.text_muted }),
             )
             .on_click(cx.listener(|w, _, window, cx| w.send_chat(window, cx)));
-        // Keep the database and its policy together. A full column label
-        // also needs the room on the model row.
         let approval = self.native_tools() && access;
-        let separate = approval || attached;
         let row = || {
             div()
                 .flex()
@@ -540,61 +549,68 @@ impl Chat {
                 .items_center()
                 .gap(px(layout::SPACE_XS))
         };
-        // The popup's own wrapper is unconstrained. Bound it to a line
-        // so a long name truncates inside its picker, clear of the actions.
+        // The popup wrapper has no intrinsic limit. Truncate each picker
+        // within a line and wrap whole controls before they crowd Send.
         let slot = || div().min_w_0().max_w_full().flex_shrink_0();
         let database = || slot().child(self.database_picker(workspace, profiles, t, cx));
-        // Let the attachment wrap with the pickers. Only Send or Stop
-        // needs a fixed slot at the bottom right.
-        let mut pickers = row()
+        let context = attached.then(|| {
+            let label = match grid {
+                Some(grid) if !stale => match grid.columns().len() {
+                    1 => "1 column".into(),
+                    n => format!("{n} columns"),
+                },
+                _ => "Detach columns".to_owned(),
+            };
+            let tip = "Remove column names and types from this message";
+            let ink = if stale { t.danger } else { t.accent };
+            let chip = ui::control("chat-columns", Tone::Quiet, Control::Compact)
+                .debug_selector(|| "chat-columns".into())
+                .accessibility_label(format!("{label}. {tip}"))
+                .tooltip(tip)
+                .rounded_full()
+                .bg(ink.alpha(0.12))
+                .px(px(layout::SPACE_SM))
+                .when(!stale, |b| b.child(ui::row_icon(t, icon::TABLE)))
+                .child(ui::button_label(label, Tone::Quiet, Control::Compact, t))
+                .child(ui::row_icon(t, icon::CLOSE))
+                .on_click(cx.listener(|w, _, window, cx| {
+                    w.toggle_chat_columns(window, cx);
+                }));
+            row()
+                .flex_wrap()
+                .justify_between()
+                .child(chip)
+                .when(!approval, |r| r.child(database()))
+        });
+        let pickers = row()
             .flex_1()
             .min_h(side)
             .flex_wrap()
             .when(self.installed(), |r| {
                 r.child(slot().child(self.model_picker(t, cx)))
             })
-            .when(!separate, |r| r.child(database()));
-        if attached || grid.is_some() {
-            let label: String = match (attached, grid) {
-                (true, Some(grid)) if !stale => match grid.columns().len() {
-                    1 => "1 column".into(),
-                    n => format!("{n} columns"),
-                },
-                (true, _) => "Detach columns".into(),
-                _ => "Attach columns".into(),
-            };
-            let tip = if attached {
-                "Remove column names and types from this message"
-            } else {
-                "Share only column names and types with your next message"
-            };
-            let columns = ui::control("chat-columns", Tone::Quiet, Control::Compact)
-                .debug_selector(|| "chat-columns".into())
-                .accessibility_label(format!("{label}. {tip}"))
-                .tooltip(tip)
-                .when_else(
-                    separate,
-                    |b| b.px(px(layout::SPACE_XS)).min_w_0().max_w_full(),
-                    |b| {
-                        b.ml_auto()
-                            .p_0()
-                            .w(px(Control::Compact.height()))
-                            .flex_shrink_0()
-                    },
+            .when(!attached && !approval, |r| r.child(database()))
+            .when(!attached && grid.is_some(), |r| {
+                r.child(
+                    ui::control("chat-columns", Tone::Quiet, Control::Compact)
+                        .debug_selector(|| "chat-columns".into())
+                        .accessibility_label("Attach column names and types to this message")
+                        .tooltip("Attach columns · Share names and types only")
+                        .ml_auto()
+                        .rounded_full()
+                        .p_0()
+                        .w(px(Control::Standard.height()))
+                        .flex_shrink_0()
+                        .child(
+                            icon(icon::ATTACH)
+                                .size(px(layout::chrome(17.)))
+                                .text_color(t.text_muted),
+                        )
+                        .on_click(cx.listener(|w, _, window, cx| {
+                            w.toggle_chat_columns(window, cx);
+                        })),
                 )
-                .when(attached, |b| b.bg(t.element_active))
-                // "Detach columns" and the close icon already identify
-                // a stale attachment. Reserve the rest for the full label.
-                .when(!stale, |b| b.child(ui::row_icon(t, icon::TABLE)))
-                .when(separate, |b| {
-                    b.child(ui::button_label(label, Tone::Quiet, Control::Compact, t))
-                })
-                .when(attached, |b| b.child(ui::row_icon(t, icon::CLOSE)))
-                .on_click(cx.listener(|w, _, window, cx| {
-                    w.toggle_chat_columns(window, cx);
-                }));
-            pickers = pickers.child(columns);
-        }
+            });
         let controls = row().items_end().child(pickers).when_else(
             self.busy,
             |row| {
@@ -637,23 +653,35 @@ impl Chat {
         let mut pane = div()
             .debug_selector(|| "chat-composer".into())
             .min_w_0()
-            .px(px(layout::SPACE_MD))
+            .px(px(10.))
             .pt(px(layout::SPACE_MD))
-            .pb(px(layout::SPACE_SM))
+            .pb(px(10.))
             .flex()
             .flex_col()
             .gap(px(layout::SPACE_SM))
             .border_1()
             .border_color(if stale || !access {
                 t.danger.alpha(0.7)
+            } else if focused {
+                t.accent.alpha(0.42)
             } else {
-                t.border
+                t.border_strong
             })
-            .rounded(px(layout::RADIUS_LARGE))
+            .rounded(px(20.))
             .when_else(
                 t.is_glass,
                 |card| card.bg(t.data_glass()),
-                |card| ui::raised_card(card, t),
+                |card| {
+                    let top = t
+                        .accent
+                        .over(t.overlay, if focused { 0.055 } else { 0.018 });
+                    let bottom = t.bg.over(t.overlay, 0.38);
+                    card.shadow_lg().bg(gpui::linear_gradient(
+                        155.,
+                        gpui::linear_color_stop(top, 0.),
+                        gpui::linear_color_stop(bottom, 1.),
+                    ))
+                },
             )
             .child(
                 div()
@@ -662,16 +690,19 @@ impl Chat {
                     .child(
                         Textarea::new(&self.input)
                             .appearance(false)
+                            .px(px(6.))
+                            .py(px(layout::SPACE_XS))
                             .aria_label("Message to agent"),
                     ),
             )
-            .when(separate, |card| {
+            .children(context)
+            .when(approval, |card| {
                 card.child(
                     row()
                         .flex_wrap()
                         .justify_between()
                         .child(database())
-                        .when(approval, |row| row.child(self.approval_picker(t, cx))),
+                        .child(self.approval_picker(t, cx)),
                 )
             });
         if let setup::Model::Custom(input) = &self.model

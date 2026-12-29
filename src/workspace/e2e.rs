@@ -56725,6 +56725,19 @@ fn the_agent_shortcut_opens_a_resizable_panel_and_keeps_sql_shortcuts_out(cx: &m
         cx.simulate_keystrokes("secondary-enter");
         settle(cx);
         assert_eq!(history_sql(&workspace, cx), before);
+        let compact = cx.debug_bounds("chat-composer").unwrap();
+        cx.simulate_input("one\ntwo\nthree\nfour");
+        settle(cx);
+        let expanded = cx.debug_bounds("chat-composer").unwrap();
+        assert!(expanded.size.height > compact.size.height);
+        assert_eq!(expanded.bottom(), compact.bottom());
+        assert!(
+            cx.debug_bounds("agent-chat-input").unwrap().bottom()
+                <= cx.debug_bounds("send-chat").unwrap().top()
+        );
+        cx.simulate_keystrokes("secondary-a backspace");
+        settle(cx);
+        assert_eq!(cx.debug_bounds("chat-composer").unwrap(), compact);
         cx.simulate_input("Draft question");
         let panel = cx.debug_bounds("agent-panel").unwrap();
         let edge = gpui::point(panel.left(), panel.center().y);
@@ -56951,6 +56964,44 @@ fn selecting_a_model_preserves_the_draft_and_rejects_invalid_custom_ids(cx: &mut
     });
 }
 
+// Check that wrapping preserves the full width of each control at the
+// minimum panel width, including with enlarged interface text.
+fn check_chat_toolbar<const N: usize>(
+    workspace: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+    ids: [&'static str; N],
+) {
+    for size in [17., 13.] {
+        workspace.update(cx, |w, cx| {
+            w.set_font_size(super::FontSlot::Chrome, size, cx)
+        });
+        resize_to(workspace, cx, 1500., false);
+        let widths = ids.map(|id| cx.debug_bounds(id).unwrap().size.width);
+        cx.simulate_resize(gpui::size(gpui::px(560.), gpui::px(760.)));
+        settle(cx);
+        let card = cx.debug_bounds("chat-composer").unwrap();
+        let hint = cx.debug_bounds("chat-scope-hint").unwrap();
+        let history = cx.debug_bounds("agent-history").unwrap();
+        assert_eq!(hint.intersect(&history), hint, "notice clipped at {size}");
+        let input = cx.debug_bounds("agent-chat-input").unwrap();
+        let controls = ids.map(|id| cx.debug_bounds(id).unwrap());
+        for (i, b) in controls.iter().enumerate() {
+            assert_eq!(b.intersect(&card), *b, "{} clipped in {card:?}", ids[i]);
+            assert!(
+                b.top() >= input.bottom() && b.size.width >= widths[i] - gpui::px(1.),
+                "{} squeezed at {size}: {controls:?} vs {widths:?}",
+                ids[i]
+            );
+            assert!(
+                !controls[..i].iter().any(|other| b.intersects(other)),
+                "{} overlaps another control at {size}: {controls:?}",
+                ids[i]
+            );
+        }
+    }
+    resize_to(workspace, cx, 1500., false);
+}
+
 #[cfg(unix)]
 #[gpui::test]
 fn chat_auto_approval_only_forwards_native_dbdelve_calls(cx: &mut TestAppContext) {
@@ -56974,6 +57025,7 @@ fn chat_auto_approval_only_forwards_native_dbdelve_calls(cx: &mut TestAppContext
             });
         });
         run_command(&workspace, cx, Command::TurnOnAgentAccess);
+        run_in_front(&workspace, cx, "select 1 as month, 2 as orders");
         click_selector(cx, "agent-chat");
         assert!(cx.debug_bounds("chat-auto").is_none());
         click_selector(cx, "chat-mcp");
@@ -56999,6 +57051,19 @@ fn chat_auto_approval_only_forwards_native_dbdelve_calls(cx: &mut TestAppContext
                 top = bottom;
             }
         }
+        click_selector(cx, "chat-columns");
+        check_chat_toolbar(
+            &workspace,
+            cx,
+            [
+                "chat-columns",
+                "chat-mcp",
+                "chat-auto",
+                "chat-model",
+                "send-chat",
+            ],
+        );
+        click_selector(cx, "chat-columns");
         let (prompts, mut sent) = mpsc::channel(1);
         let (adapter, events) = mpsc::channel(4);
         workspace.update(cx, |w, cx| {
@@ -58142,35 +58207,12 @@ fn chat_attachments_stay_on_the_chosen_result_and_stop_cancels_permission(cx: &m
                 .listen(Connection { prompts, events }, cx);
         });
         cx.simulate_input("Chart this result");
-        // Check the compact attach icon, column count and stale attachment
-        // label at the minimum panel width, including enlarged UI text.
         let check_toolbar = |cx: &mut VisualTestContext| {
-            for size in [17., 13.] {
-                workspace.update(cx, |w, cx| {
-                    w.set_font_size(super::FontSlot::Chrome, size, cx)
-                });
-                resize_to(&workspace, cx, 1500., false);
-                let ids = ["chat-model", "chat-mcp", "chat-columns", "send-chat"];
-                let widths = ids.map(|id| cx.debug_bounds(id).unwrap().size.width);
-                resize_to(&workspace, cx, 560., true);
-                let card = cx.debug_bounds("chat-composer").unwrap();
-                let input = cx.debug_bounds("agent-chat-input").unwrap();
-                let controls = ids.map(|id| cx.debug_bounds(id).unwrap());
-                for (i, b) in controls.iter().enumerate() {
-                    assert_eq!(b.intersect(&card), *b, "{} clipped in {card:?}", ids[i]);
-                    assert!(
-                        b.top() >= input.bottom() && b.size.width >= widths[i] - gpui::px(1.),
-                        "{} squeezed at {size}: {controls:?} vs {widths:?}",
-                        ids[i]
-                    );
-                    assert!(
-                        !controls[..i].iter().any(|other| b.intersects(other)),
-                        "{} overlaps another control at {size}: {controls:?}",
-                        ids[i]
-                    );
-                }
-            }
-            resize_to(&workspace, cx, 1500., false);
+            check_chat_toolbar(
+                &workspace,
+                cx,
+                ["chat-model", "chat-mcp", "chat-columns", "send-chat"],
+            );
         };
         check_toolbar(cx);
         click_selector(cx, "chat-columns");

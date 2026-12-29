@@ -3368,7 +3368,9 @@ impl Render for Workspace {
 
         // Snapshot cards and chat share the same edge. Keep the split's state
         // while hidden so a user's drag survives switching or reopening either.
-        let right = self.render_chat(cx).or_else(|| self.render_dashboard(cx));
+        let right = self
+            .render_chat(window, cx)
+            .or_else(|| self.render_dashboard(cx));
         let main_pane = if let Some(panel) = right {
             let max = window.viewport_size().width / 2.;
             let min = px(layout::AGENT_PANEL_MIN_WIDTH).min(max);
