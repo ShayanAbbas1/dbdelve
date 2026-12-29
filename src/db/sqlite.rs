@@ -363,6 +363,54 @@ impl Connection {
         self.schema().structure(schema, relation)
     }
 
+    /// Read just the table. The normal DDL includes triggers and indexes,
+    /// which have their own names and can refer to the original table.
+    pub(super) fn copy_create(
+        &self,
+        schema: &str,
+        table: &str,
+        name: &str,
+    ) -> Result<String, DbError> {
+        let refused = || {
+            plain_error(
+                "Only ordinary tables in main with a readable CREATE TABLE can be copied.".into(),
+            )
+        };
+        if schema != "main" {
+            return Err(refused());
+        }
+        let sql = format!(
+            "SELECT sql FROM main.sqlite_master AS m WHERE m.type = 'table' AND m.name = {}
+             AND EXISTS (SELECT 1 FROM pragma_table_list AS p
+                         WHERE p.schema = 'main' AND p.name = m.name AND p.type = 'table')",
+            Engine::Sqlite.quote_literal(table)
+        );
+        let listed = self.internal_query(&sql)?;
+        let source = column_of(&listed, "sql")?.pop().ok_or_else(refused)?;
+        let parsed = Parser::parse_sql(&SQLiteDialect {}, &source).map_err(|_| refused())?;
+        let [Statement::CreateTable(created)] = parsed.as_slice() else {
+            return Err(refused());
+        };
+        let [part] = created.name.0.as_slice() else {
+            return Err(refused());
+        };
+        let original = part
+            .as_ident()
+            .filter(|part| part.value == table)
+            .ok_or_else(refused)?;
+        // sqlite_master normalizes this prefix. Keep everything after the
+        // parsed identifier byte for byte, including comments and expressions.
+        let prefix = format!("CREATE TABLE {original}");
+        let body = source
+            .strip_prefix(&prefix)
+            .filter(|body| body.trim_start().starts_with('('))
+            .ok_or_else(refused)?;
+        Ok(format!(
+            "CREATE TABLE {}{body}\n;",
+            Engine::Sqlite.qualified(schema, name)
+        ))
+    }
+
     pub fn ddl(&self, schema: &str, relation: &str) -> Result<String, DbError> {
         self.schema().ddl(schema, relation)
     }

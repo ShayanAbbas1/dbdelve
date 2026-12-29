@@ -926,6 +926,9 @@ impl Workspace {
             // The connection stays where it is: bringing it to the front can
             // connect it and run its tab, and a copy sends nothing.
             NodeAction::CopyDdl => self.copy_routine(node, cx),
+            NodeAction::DuplicateTable => {
+                self.open_table_copy(node, window, cx);
+            }
             NodeAction::ShowDdl => {
                 if !self.make_front(&node.profile, cx) {
                     return;

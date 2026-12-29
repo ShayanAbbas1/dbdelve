@@ -56228,6 +56228,55 @@ fn duplicate_database_stages_a_copy_without_overwriting_the_editor(cx: &mut Test
 }
 
 #[gpui::test]
+fn duplicate_table_cancel_returns_focus_and_review_opens_only_a_draft(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        cx.simulate_input("select 42");
+        let before = query_tab(&workspace, cx, |tab, _, _| tab.id);
+        let duplicate = |cx: &mut VisualTestContext| {
+            workspace.update_in(cx, |workspace, window, cx| {
+                let id = front_id(workspace);
+                let row = explorer::relation_row("main", "birds");
+                let leaf = workspace.profile().unwrap().session.explorer_leaves[row.as_str()];
+                let node = workspace.row_node(&id, None, &row, Some(leaf)).unwrap();
+                workspace.run_node_action(
+                    &node,
+                    crate::sidebar::NodeAction::DuplicateTable,
+                    window,
+                    cx,
+                );
+            });
+            settle(cx);
+            assert_eq!(front_dialog(&workspace, cx), Some("schema-export"));
+        };
+        duplicate(cx);
+        press(cx, "tab");
+        press(cx, "escape");
+        assert_eq!(buffer(&workspace, cx), "select 42");
+        assert!(editor_has_keyboard(&workspace, cx));
+        duplicate(cx);
+        click_selector(cx, "review-table-0");
+        for _ in 0..500 {
+            if front_dialog(&workspace, cx).is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            settle(cx);
+        }
+        assert_eq!(front_dialog(&workspace, cx), None);
+        assert!(buffer(&workspace, cx).contains("INSERT INTO \"main\".\"birds_copy\""));
+        assert!(editor_has_keyboard(&workspace, cx));
+        workspace.update_in(cx, |workspace, window, cx| {
+            assert!(workspace.profile().unwrap().session.history.is_empty());
+            workspace.activate_tab(Tab::Query(before), window, cx);
+        });
+        settle(cx);
+        assert_eq!(buffer(&workspace, cx), "select 42");
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn native_restore_is_bound_to_the_connection_and_requires_confirmation(cx: &mut TestAppContext) {
     use crate::{db::NativeTool, sql::Mode, workspace::DatabaseTool};
     store::tests::with_home(|| {

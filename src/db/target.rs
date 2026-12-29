@@ -3,6 +3,8 @@
 //! a `Target` rather than an `Engine`, because a plugin driver speaking a
 //! dialect DBDelve knows has few of them, whatever that dialect could do.
 
+mod table_copy;
+
 use super::plugin::Plugin;
 use super::spec::{Abilities, SessionTimeZone};
 use super::{

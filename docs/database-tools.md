@@ -44,6 +44,23 @@ can fall back to plaintext cannot guarantee require or verify-ca, so those
 modes are refused. Configure an explicit CA for MySQL or MariaDB certificate
 verification.
 
+## Copy tables
+
+Right-click a regular table in the active database.
+
+- **Duplicate Table** takes a new table name and prepares a server-side copy.
+
+Clear **Include all rows** for structure only. Review the new query tab,
+then select the whole script and run it. Stop if creation fails. The
+remaining statements assume a new table.
+
+| Engine | Duplicate Table behavior |
+| --- | --- |
+| PostgreSQL | LIKE includes defaults and indexes. Check identity counters and shared serial sequences. Foreign keys are omitted. |
+| MySQL and MariaDB | LIKE on local storage omits foreign keys and triggers. |
+| SQLite | Copies the ordinary table definition in main. Separate indexes and triggers are omitted. Foreign keys still reference the original targets. |
+| DuckDB and SQL Server | Copies columns and types. Keys, defaults and indexes are omitted. |
+
 ## Duplicate a database
 
 **Duplicate Database** opens a new tab with SQL to review. Edit the proposed

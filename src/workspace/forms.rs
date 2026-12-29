@@ -7042,7 +7042,17 @@ pub(super) fn explorer_menu(
                     }
                 })
         });
-    with_shortcuts(menu, window, cx)
+    let menu = with_shortcuts(menu, window, cx);
+    if elsewhere.is_none() && kind == crate::db::RelationKind::Table && target.copies_table() {
+        node_items(
+            menu.separator(),
+            &node,
+            vec![NodeAction::DuplicateTable],
+            workspace,
+        )
+    } else {
+        menu
+    }
 }
 
 /// Whether `id` is a row [`shortcut_row_menu`] draws the menu of: a saved
