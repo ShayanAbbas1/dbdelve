@@ -151,6 +151,9 @@ impl DateCard {
     /// Nor is it left in the time field, where a day picked next would take it.
     pub fn forget_time(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if std::mem::take(&mut self.waiting) {
+            // First, since text that cannot be read shows nothing.
+            self.time
+                .update(cx, |state, cx| state.set_time(NaiveTime::MIN, window, cx));
             self.show_text(window, cx);
         }
     }

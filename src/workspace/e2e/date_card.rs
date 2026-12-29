@@ -806,6 +806,27 @@ fn a_waiting_time_given_up_does_not_come_back(cx: &mut TestAppContext) {
         enter(2, cx);
         assert_eq!(staged(cx), value("2024-02-03"));
 
+        // Nor over text with no day to read.
+        let stage = |text: &str, cx: &mut VisualTestContext| {
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.stage_row_field(1, 1, value(text).unwrap(), window, cx)
+            });
+            settle(cx);
+        };
+        stage("infinity", cx);
+        enter(1, cx);
+        click_hours(cx);
+        cx.simulate_keystrokes("0 8");
+        settle(cx);
+        stage("-infinity", cx);
+        let calendar = cx.debug_bounds("date-card-calendar").unwrap();
+        cx.simulate_click(calendar.center(), Modifiers::default());
+        settle(cx);
+        let Some(NewValue::Value(text)) = staged(cx) else {
+            panic!("nothing staged");
+        };
+        assert!(text.ends_with(" 00:00:00"), "{text}");
+
         cx.dispatch_action(crate::actions::NewRow);
         settle(cx);
         let input = workspace.read_with(cx, |workspace, _| {
