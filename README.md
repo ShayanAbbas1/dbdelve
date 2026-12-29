@@ -131,7 +131,7 @@ engines above. Driver availability and features vary by platform.
   ![A table open in the grid, with the row panel showing one row's values and its JSON highlighted](assets/screenshots/table-dark.png)
 
 - **[Back up and restore](docs/database-tools.md)** with native PostgreSQL,
-  MySQL and MariaDB utilities.
+  MySQL and MariaDB utilities. Duplicate a database with the SQL ready to review.
 - **Import rows** from CSV, TSV or JSON, with every row checked and every
   statement shown before anything runs.
 

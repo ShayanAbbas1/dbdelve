@@ -15,6 +15,7 @@ mod database_tools;
 mod diagrams;
 mod driver_manager;
 pub(crate) use database_tools::{DatabaseTool, database_tools};
+mod duplicate_database;
 #[cfg(test)]
 mod e2e;
 mod editing;
