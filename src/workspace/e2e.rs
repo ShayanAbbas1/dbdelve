@@ -33185,6 +33185,90 @@ fn a_query_tab_opened_on_an_attached_database_runs_there_and_moves_nothing_else(
 }
 
 #[gpui::test]
+fn server_reports_open_for_review_from_search_and_the_connection_menu(cx: &mut TestAppContext) {
+    use crate::sidebar::{NodeKind, node_actions};
+
+    store::tests::with_home(|| {
+        crate::IGNORE_ENVIRONMENT.set(true);
+        let (workspace, cx) = launch_on_sqlite(cx);
+        assert!(
+            !palette_hints(&workspace, cx)
+                .iter()
+                .any(|(label, _)| label == "Process List")
+        );
+        cx.simulate_input("SELECT 42");
+        settle(cx);
+        assert_eq!(buffer(&workspace, cx), "SELECT 42");
+        as_postgres(&workspace, cx);
+        press(cx, "secondary-shift-p");
+        cx.simulate_input("Server Reports");
+        settle(cx);
+        workspace.read_with(cx, |workspace, cx| {
+            let palette = workspace.palette.as_ref().unwrap().read(cx);
+            let matched = palette.matched_labels();
+            assert!(matched.contains(&"Process List") && matched.contains(&"Blocking Sessions"));
+        });
+        press(cx, "escape");
+        press(cx, "secondary-shift-p");
+        cx.simulate_input("Process List");
+        settle(cx);
+        press(cx, "enter");
+        assert!(buffer(&workspace, cx).contains("pg_catalog.pg_stat_activity"));
+        assert!(editor_has_keyboard(&workspace, cx));
+        query_tab(&workspace, cx, |tab, _, _| {
+            assert!(matches!(tab.query, QueryState::Idle))
+        });
+        assert_eq!(buffers_of(&workspace, cx)[0], "SELECT 42");
+
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_view_mode(ViewMode::Complex, cx)
+        });
+        settle(cx);
+        let downs = workspace.read_with(cx, |workspace, _| {
+            node_actions(NodeKind::Connection, "E2E", workspace.target())
+                .iter()
+                .position(|action| action.label() == "Blocking Sessions")
+                .unwrap()
+                + 1
+        });
+        let at = connections_row(&workspace, cx, &connection_row("e2e")).unwrap();
+        pick_from_connections_menu(cx, at, downs);
+        assert!(buffer(&workspace, cx).contains("pg_catalog.pg_blocking_pids"));
+        assert_eq!(query_tab_count(&workspace, cx), 3);
+        assert!(editor_has_keyboard(&workspace, cx));
+        workspace.read_with(cx, |workspace, _| {
+            let session = &workspace.profile().unwrap().session;
+            assert!(session.history.is_empty());
+            assert!(
+                session
+                    .queries
+                    .iter()
+                    .all(|tab| matches!(tab.query, QueryState::Idle))
+            );
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_server_report_cannot_follow_a_change_of_driver(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        let report = crate::db::Target::built_in(Engine::Postgres)
+            .server_reports()
+            .next()
+            .unwrap();
+        let before = query_tab_count(&workspace, cx);
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.run_command(Command::ServerReport(report), window, cx)
+        });
+        assert_eq!(query_tab_count(&workspace, cx), before);
+        assert!(buffer(&workspace, cx).is_empty());
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn new_query_here_on_a_connection_row_opens_an_ordinary_tab(cx: &mut TestAppContext) {
     use crate::session::Binding;
     store::tests::with_home(|| {

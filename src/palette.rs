@@ -352,6 +352,7 @@ pub enum Command {
     SetK8s(K8sChoice),
     OpenScratch,
     NewQuery,
+    ServerReport(crate::db::ServerReport),
     RunQuery,
     /// Ask how the statement would run. Both modes are offered as their own
     /// row: which one is which is the whole decision, and a palette that made
@@ -5185,6 +5186,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
                 // once, as that one, which carries the count.
                 .filter(|action| match action {
                     NodeAction::FilterDatabases => filterable && node.profile != profile.id,
+                    NodeAction::ServerReport(_) => node.profile != profile.id,
                     NodeAction::FilterTables => workspace.table_scope_of(&node).is_some(),
                     _ => true,
                 })
@@ -5197,6 +5199,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
                         NodeAction::Refresh => icon::REFRESH,
                         NodeAction::FilterDatabases => icon::DATABASE,
                         NodeAction::FilterTables => icon::TABLE,
+                        NodeAction::ServerReport(_) => icon::SCRATCH_QUERY,
                     };
                     command(
                         action.label(),
@@ -5718,6 +5721,19 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
         Command::Reconnect,
         CONNECTION,
     ));
+    const REPORTS: &str = "Server Reports";
+    for report in profile.config.target().server_reports() {
+        items.push(
+            command(
+                report.label,
+                icon::SCRATCH_QUERY,
+                Command::ServerReport(report),
+                REPORTS,
+            )
+            .also(vec![REPORTS.into(), report.aliases.into()])
+            .hint("Open SQL"),
+        );
+    }
     if profile.config.target().switches_database() {
         items.push(bound(
             command(
