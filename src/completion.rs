@@ -617,8 +617,9 @@ impl SchemaCompletions {
         let ctes = ctes(&code);
         // A CTE hides the table it shares a name with, and has none of its
         // keys.
-        let sources = sources(&reach(&code))
+        let sources = sources(&spelled_out(&reach(&code, self.engine)), self.engine)
             .into_iter()
+            .filter(|source| !source.unknown_columns)
             .filter(|source| {
                 source.schema.is_some()
                     || !ctes
@@ -729,11 +730,14 @@ impl SchemaCompletions {
         // Without the word being typed, which `FROM o` would otherwise bind
         // as a relation called `o` and cost `orders` its alias.
         let rest = code(&format!("{} {}", around.head, around.tail), self.engine);
-        let taken = bindings(&rest)
+        let taken = sources(&rest, self.engine)
             .into_iter()
-            .map(|(binding, _)| binding)
+            .flat_map(|source| std::iter::once(source.relation).chain(source.alias))
             .collect::<Vec<_>>();
-        let here = sources(&reach(&code(around.head, self.engine)));
+        let here = sources(
+            &reach(&code(around.head, self.engine), self.engine),
+            self.engine,
+        );
         // A relation the statement already reaches into by name keeps it:
         // `SELECT orders.id FROM orders o` no longer has an `orders`.
         let words = tokens(&rest);
@@ -801,21 +805,34 @@ impl SchemaCompletions {
         scope: Option<&(String, String)>,
         wanted: &mut Vec<(String, String)>,
     ) -> Vec<Candidate> {
-        let Around {
-            statement, before, ..
-        } = *around;
+        let before = around.before;
         if let Some(qualifier) = qualifier {
             // `x.` — `x` is an alias if the statement bound one, otherwise the
             // relation or schema it looks like. An alias wins: a query that
             // says `FROM orders o` has made `o` mean something here, and a
             // table elsewhere in the database called `o` has not.
-            let relation = bindings(statement)
-                .into_iter()
-                .find(|(binding, _)| binding.eq_ignore_ascii_case(qualifier))
-                .map(|(_, relation)| relation)
-                .unwrap_or_else(|| qualifier.to_string());
-
-            let columns = self.columns_of(&relation, wanted);
+            let sources = around.column_sources(self.engine);
+            let bound = sources
+                .iter()
+                .find(|source| {
+                    source
+                        .alias
+                        .as_deref()
+                        .unwrap_or(&source.relation)
+                        .eq_ignore_ascii_case(qualifier)
+                })
+                .or_else(|| {
+                    sources
+                        .iter()
+                        .find(|source| source.relation.eq_ignore_ascii_case(qualifier))
+                });
+            let relation = match bound {
+                // The alias still hides a real table or schema of that name.
+                Some(source) if source.unknown_columns => return Vec::new(),
+                Some(source) => source.relation.as_str(),
+                None => qualifier,
+            };
+            let columns = self.columns_of(relation, wanted);
             if !columns.is_empty() {
                 return columns;
             }
@@ -844,9 +861,11 @@ impl SchemaCompletions {
             .map(|scope| self.columns_in(scope, wanted))
             .unwrap_or_default();
         candidates.extend(
-            bindings(statement)
+            around
+                .column_sources(self.engine)
                 .into_iter()
-                .map(|(_, relation)| relation)
+                .filter(|source| !source.unknown_columns)
+                .map(|source| source.relation)
                 .fold(Vec::new(), |mut relations, relation| {
                     if !relations.iter().any(|held| held == &relation) {
                         relations.push(relation);
@@ -920,7 +939,7 @@ impl SchemaCompletions {
         // Read with a literal in the gap, as it will be: without one, or with
         // its quote still open, the statement may end anywhere.
         let filled = format!("{}''{}", &sql[..gap.start], &sql[gap.end..]);
-        let statement = sql::Buffer::parse(&filled)
+        let statement = sql::Buffer::for_completion(self.engine, &filled)
             .statement_at(gap.start)
             .filter(|range| range.start <= gap.start && range.end >= gap.start + 2)
             .unwrap_or(0..filled.len());
@@ -955,11 +974,11 @@ impl SchemaCompletions {
     ) -> Option<Vec<String>> {
         let whole = format!("{head} {tail}");
         let ctes = ctes(&whole);
-        let mut levels = scopes(head, tail)
+        let mut levels = scopes(head, tail, self.engine)
             .iter()
             .map(|query| {
                 let query = spelled_out(query);
-                (sources(&query), query)
+                (sources(&query, self.engine), query)
             })
             .collect::<Vec<_>>();
         levels.extend(scope.map(|(schema, relation)| {
@@ -969,7 +988,7 @@ impl SchemaCompletions {
                 relation: relation.clone(),
                 alias: None,
                 doubtful: false,
-                renamed: false,
+                unknown_columns: false,
             };
             (vec![source], String::new())
         }));
@@ -1075,7 +1094,7 @@ impl SchemaCompletions {
                 // has.
                 let unseen = source.schema.is_none()
                     && (self.other.is_some() || self.hides(&source.relation));
-                let keys = match is_cte || elsewhere || unseen || source.renamed {
+                let keys = match is_cte || elsewhere || unseen || source.unknown_columns {
                     true => Vec::new(),
                     false => self.named(source),
                 };
@@ -1257,7 +1276,8 @@ impl SchemaCompletions {
             }
         }
         let mut in_name = false;
-        match enclosing(sql, word.start, self.engine) {
+        // A dollar-quote delimiter is itself made of identifier bytes.
+        match enclosing(sql, offset, self.engine) {
             None => {}
             Some(Enclosing::Name) => in_name = true,
             Some(Enclosing::Silent) => return (Vec::new(), wanted),
@@ -1276,22 +1296,12 @@ impl SchemaCompletions {
             }
         }
 
-        // Only where a literal can stand by itself. The edit ends at the
-        // caret, so what follows it directly would be glued to the value, and
-        // a literal already there would make two side by side, which read as
-        // one or as an error.
-        let rest = &sql[offset..];
-        let room = rest
-            .chars()
-            .next()
-            .is_none_or(|next| next.is_whitespace() || "),;".contains(next))
-            && !rest.trim_start().starts_with(['\'', '"']);
         // Straight behind a list's parenthesis or comma Enter breaks the line,
         // and a menu nobody asked for would take it for its first row.
         let breaks = trigger != CompletionTriggerKind::INVOKED
             && word.is_empty()
             && sql[..offset].ends_with(['(', ',']);
-        let values = match room && !breaks && !in_name {
+        let values = match !breaks && !in_name && room_for_value(&sql[offset..], self.engine) {
             true => self.values(sql, word.clone(), scope, &mut wanted),
             false => Vec::new(),
         };
@@ -1307,7 +1317,7 @@ impl SchemaCompletions {
             return (Vec::new(), wanted);
         }
 
-        let statement = sql::Buffer::parse(sql)
+        let statement = sql::Buffer::for_completion(self.engine, sql)
             .statement_at(offset)
             .filter(|range| range.contains(&word.start) || range.end >= word.start)
             .unwrap_or(0..sql.len());
@@ -2123,8 +2133,7 @@ enum Enclosing {
 /// rewrites data rather than a query.
 ///
 /// Double quotes count only where the engine reads a string in them: elsewhere
-/// they hold a name, where completing is exactly right. Dollar-quoted bodies
-/// are absent because the text inside one is SQL too.
+/// they hold a name, where completing is exactly right.
 fn enclosing(sql: &str, at: usize, engine: Engine) -> Option<Enclosing> {
     let spec = &engine.spec().sql;
     let bytes = sql.as_bytes();
@@ -2133,6 +2142,17 @@ fn enclosing(sql: &str, at: usize, engine: Engine) -> Option<Enclosing> {
 
     while index < at {
         match bytes[index] {
+            b'$' if let Some(tag) = dollar_delimiter(sql, index, engine) => {
+                if let Some(end) = dollar_end(sql, index, tag).filter(|end| *end <= at) {
+                    index = end;
+                } else if routine_body(&code(&sql[..index], engine), engine) {
+                    // Keep name completion inside a routine. `code` still
+                    // shields the body from the outer statement's enum lookup.
+                    index += tag.len();
+                } else {
+                    return Some(Enclosing::Silent);
+                }
+            }
             b'\'' => match string_end(sql, index, engine) {
                 Some(end) if end <= at => index = end,
                 _ if delimiter(sql, index, engine).is_some() => return Some(Enclosing::Silent),
@@ -2141,6 +2161,10 @@ fn enclosing(sql: &str, at: usize, engine: Engine) -> Option<Enclosing> {
             b'"' if spec.double_quoted_strings => match string_end(sql, index, engine) {
                 Some(end) if end <= at => index = end,
                 _ => return Some(Enclosing::Silent),
+            },
+            b'[' if spec.bracketed_names() => match bracket_end(sql, index) {
+                Some(end) if end <= at => index = end,
+                _ => return Some(Enclosing::Name),
             },
             b'"' | b'`' => match name_end(sql, index, engine) {
                 Some(end) if end <= at => index = end,
@@ -2155,7 +2179,7 @@ fn enclosing(sql: &str, at: usize, engine: Engine) -> Option<Enclosing> {
                 }
                 _ => index += 1,
             },
-            byte if opens_line_comment(byte, bytes.get(index + 1), engine) => {
+            _ if spec.opens_line_comment(&bytes[index..]) => {
                 let end = sql[index..]
                     .find('\n')
                     .map_or(bytes.len(), |offset| index + offset);
@@ -2175,35 +2199,48 @@ fn enclosing(sql: &str, at: usize, engine: Engine) -> Option<Enclosing> {
     None
 }
 
-/// Whether `byte`, with `next` behind it, opens a comment to the line's end.
-fn opens_line_comment(byte: u8, next: Option<&u8>, engine: Engine) -> bool {
-    match byte {
-        b'-' => next == Some(&b'-'),
-        b'#' => engine.spec().sql.hash_comments,
-        _ => false,
+/// Read the end of an already cleaned prefix. Comments may separate any
+/// of the words, and `code` leaves a single-quoted language name as `''`.
+fn routine_body(prefix: &str, engine: Engine) -> bool {
+    let prefix = prefix.trim_end();
+    if without_word(prefix, "as").is_some() || without_word(prefix, "do").is_some() {
+        return true;
     }
+    prefix
+        .strip_suffix("''")
+        .or_else(|| name_before(engine, prefix).map(|(before, _)| before))
+        .and_then(|before| without_word(before, "language"))
+        .and_then(|before| without_word(before, "do"))
+        .is_some()
+}
+
+/// A tag follows identifier rules, except that it cannot contain a dollar
+/// sign. In particular, neither `$1` nor the end of `price$usd$` opens one.
+fn dollar_delimiter(sql: &str, open: usize, engine: Engine) -> Option<&str> {
+    let ident = |byte: u8| is_ident_byte(byte) || !byte.is_ascii();
+    if open > 0 && ident(sql.as_bytes()[open - 1]) {
+        return None;
+    }
+    let rest = &sql[open + 1..];
+    let end = rest.bytes().position(|b| b == b'$' || !ident(b))?;
+    if rest.as_bytes()[end] != b'$'
+        || rest.as_bytes()[0].is_ascii_digit()
+        || !engine.spec().sql.dollar_quotes(end != 0)
+    {
+        return None;
+    }
+    Some(&sql[open..open + end + 2])
+}
+
+fn dollar_end(sql: &str, open: usize, tag: &str) -> Option<usize> {
+    let start = open + tag.len();
+    sql[start..].find(tag).map(|at| start + at + tag.len())
 }
 
 /// Past the end of the block comment opened at `open`, or `None` when nothing
 /// ends it.
 fn comment_end(sql: &str, open: usize, engine: Engine) -> Option<usize> {
-    let nests = engine.spec().sql.nested_comments;
-    let bytes = sql.as_bytes();
-    let (mut index, mut depth) = (open + 2, 1);
-    while depth > 0 {
-        index += match bytes.get(index..index + 2)? {
-            b"*/" => {
-                depth -= 1;
-                2
-            }
-            b"/*" if nests => {
-                depth += 1;
-                2
-            }
-            _ => 1,
-        };
-    }
-    Some(index)
+    sql::block_comment_end(sql, open, engine.spec().sql.nested_comments)
 }
 
 /// Whether a backslash escapes in the literal opened at `open`.
@@ -2246,6 +2283,18 @@ fn string_end(sql: &str, open: usize, engine: Engine) -> Option<usize> {
     sql[text..]
         .find(&close)
         .map(|offset| text + offset + close.len())
+}
+
+/// A doubled closing bracket belongs to the identifier, as in `[a]]--b]`.
+fn bracket_end(sql: &str, open: usize) -> Option<usize> {
+    let mut index = open + 1;
+    loop {
+        let end = index + sql[index..].find(']')? + 1;
+        if sql.as_bytes().get(end) != Some(&b']') {
+            return Some(end);
+        }
+        index = end + 1;
+    }
 }
 
 /// Past the quote that closes the name opened at `open`, in which a `#`, a `--`
@@ -2313,6 +2362,154 @@ fn literal_extent(sql: &str, open: usize, offset: usize, escapes: bool) -> (usiz
             (word_end, sure && calls && !is_keyword(&behind[..next]))
         }
     }
+}
+
+/// The first word past whitespace and comments, and what follows it. At
+/// punctuation the word is empty and the punctuation stays in the tail.
+fn next_word(mut rest: &str, engine: Engine) -> Option<(&str, &str)> {
+    loop {
+        rest = rest.trim_start();
+        if rest.starts_with("/*") {
+            rest = &rest[comment_end(rest, 0, engine)?..];
+        } else if engine.spec().sql.opens_line_comment(rest.as_bytes()) {
+            rest = rest.split_once('\n').map_or("", |(_, tail)| tail);
+        } else {
+            let end = rest
+                .bytes()
+                .position(|b| b.is_ascii() && !is_ident_byte(b))
+                .unwrap_or(rest.len());
+            return Some(rest.split_at(end));
+        }
+    }
+}
+
+/// Read past a format or setting name, which may itself be a keyword
+/// (FORMAT Null, FORMAT Values) or a quoted identifier.
+fn after_option_name(rest: &str, engine: Engine) -> Option<(&str, &str)> {
+    let (name, mut tail) = next_word(rest, engine)?;
+    if name.is_empty() && tail.starts_with(['`', '"']) {
+        tail = &tail[name_end(tail, 0, engine)?..];
+    } else if !name.starts_with(|c: char| c.is_alphabetic() || c == '_') {
+        return None;
+    }
+    next_word(tail, engine)
+}
+
+/// An unquoted edit ends at the caret. Only insert before a boundary or a
+/// clause that can follow the value, or `SET status =  DEFAULT` would get two
+/// right-hand sides. A comment can hide the existing value from a space check.
+fn room_for_value(mut rest: &str, engine: Engine) -> bool {
+    if rest.starts_with(|c: char| !c.is_whitespace() && !"),;".contains(c))
+        && !rest.starts_with("::")
+        && !rest.starts_with("/*")
+        && !engine.spec().sql.opens_line_comment(rest.as_bytes())
+    {
+        return false;
+    }
+    let mut joining = false;
+    while let Some((word, tail)) = next_word(rest, engine) {
+        // LEFT and RIGHT can also be functions. Look for the JOIN.
+        if is_join_modifier(word) {
+            joining = true;
+            rest = tail;
+            continue;
+        }
+        if joining {
+            return word.eq_ignore_ascii_case("join");
+        }
+        if word.is_empty() {
+            return tail.is_empty()
+                || tail.starts_with([')', ',', ';'])
+                || tail.starts_with("::") && engine.spec().sql.postfix_cast();
+        }
+        if let Some(required) = engine.spec().sql.following_clause(word) {
+            rest = tail;
+            for expected in required {
+                let Some((word, next)) = next_word(rest, engine) else {
+                    return false;
+                };
+                if !word.eq_ignore_ascii_case(expected) {
+                    return false;
+                }
+                rest = next;
+            }
+            return true;
+        }
+        if word.eq_ignore_ascii_case("collate") {
+            return next_word(tail, engine).is_some_and(|(name, rest)| {
+                if name.is_empty() {
+                    return rest.starts_with(['`', '"']) && name_end(rest, 0, engine).is_some();
+                }
+                name.starts_with(|c: char| c.is_alphabetic() || c == '_')
+                    && !is_keyword(name)
+                    && !opens_clause(name)
+            });
+        }
+        if word.eq_ignore_ascii_case("qualify") {
+            // Skip unary NOT, but keep rejecting a column followed by NOT IN,
+            // NOT LIKE or NOT BETWEEN.
+            if !engine.spec().sql.qualify_clause() {
+                return false;
+            }
+            let mut predicate = tail;
+            while let Some((first, rest)) = next_word(predicate, engine) {
+                if first.eq_ignore_ascii_case("not") {
+                    predicate = rest;
+                    continue;
+                }
+                if first.is_empty() {
+                    return rest.starts_with(['(', '`', '"']);
+                }
+                return !is_keyword(first) && !opens_clause(first)
+                    || ["case", "true", "false", "cast", "coalesce", "exists"]
+                        .iter()
+                        .any(|word| first.eq_ignore_ascii_case(word));
+            }
+            return false;
+        }
+        // Both can be columns (`status = format AND settings = 1`),
+        // and format(...) is a call. Require the shape of a clause.
+        if engine.spec().sql.query_option(word) {
+            let setting = |text: &str| {
+                after_option_name(text, engine)
+                    .is_some_and(|(word, tail)| word.is_empty() && tail.starts_with('='))
+            };
+            if word.eq_ignore_ascii_case("settings") {
+                return setting(tail);
+            }
+            return after_option_name(tail, engine).is_some_and(|(next, rest)| {
+                next.is_empty() && (rest.is_empty() || rest.starts_with([')', ';']))
+                    || next.eq_ignore_ascii_case("settings") && setting(rest)
+            });
+        }
+        const FOLLOWING: &[&str] = &[
+            "join",
+            "and",
+            "or",
+            "is",
+            "then",
+            "else",
+            "end",
+            "when",
+            "as",
+            "from",
+            "where",
+            "returning",
+            "group",
+            "having",
+            "order",
+            "limit",
+            "offset",
+            "fetch",
+            "for",
+            "union",
+            "intersect",
+            "except",
+            "window",
+        ];
+        return FOLLOWING.iter().any(|next| word.eq_ignore_ascii_case(next));
+    }
+    false
 }
 
 /// A column whose value is being written.
@@ -2466,6 +2663,13 @@ struct Around<'a> {
 }
 
 impl Around<'_> {
+    /// Keep the whole statement for column completion, including grouped
+    /// joins, subqueries and the SQL inside a routine.
+    fn column_sources(&self, engine: Engine) -> Vec<Source> {
+        let sql = code_with_routines(self.statement, engine, true);
+        sources(&spelled_out(&sql), engine)
+    }
+
     /// The keyword the name being typed follows, past a schema typed in
     /// front of it.
     fn source(&self) -> Option<&str> {
@@ -2552,7 +2756,17 @@ impl Around<'_> {
 /// A word that may stand between a join's kind and its `JOIN`.
 fn is_join_modifier(token: &str) -> bool {
     [
-        "cross", "natural", "inner", "left", "right", "full", "outer",
+        "cross",
+        "natural",
+        "inner",
+        "left",
+        "right",
+        "full",
+        "outer",
+        "semi",
+        "anti",
+        "asof",
+        "positional",
     ]
     .iter()
     .any(|modifier| token.eq_ignore_ascii_case(modifier))
@@ -2562,24 +2776,30 @@ fn is_join_modifier(token: &str) -> bool {
 /// every parenthesis already closed, and from the one the caret is inside.
 /// A subquery's relations, or a CTE's, are out of reach of the query around
 /// it, and the reverse.
-fn reach(head: &str) -> String {
+fn reach(head: &str, engine: Engine) -> String {
     let mut reach = String::new();
     let mut opened = Vec::new();
-    for character in head.chars() {
+    for (index, character) in head.char_indices() {
         match character {
-            '(' => opened.push(reach.len()),
-            ')' => reach.truncate(opened.pop().unwrap_or(0)),
-            _ => {}
-        }
-        // An empty group where one closed: the words around it stay two, and
-        // `spelled_out` sees a subquery stood there.
-        match character {
-            ')' => reach.push_str("()"),
+            '(' => {
+                opened.push((reach.len(), index));
+                reach.push('(');
+            }
+            ')' => match opened.pop() {
+                Some((start, open)) => {
+                    reach.truncate(start);
+                    reach.push_str(reached_group(&head[open..=index], engine));
+                }
+                None => {
+                    reach.clear();
+                    reach.push_str("()");
+                }
+            },
             _ => reach.push(character),
         }
     }
     let mut reach = match opened.last() {
-        Some(&open) => reach.split_off(open),
+        Some(&(open, _)) => reach.split_off(open),
         None => reach,
     };
     // The query on the other side of a `UNION` is as far out of reach.
@@ -2589,24 +2809,39 @@ fn reach(head: &str) -> String {
     }
 }
 
+/// A closed group keeps the words on either side apart. Keep a lone
+/// table hint too, or `orders (NOLOCK)` would read as `orders()`.
+fn reached_group(group: &str, engine: Engine) -> &str {
+    if engine.spec().sql.bare_table_hint(&group[1..]) {
+        group
+    } else {
+        "()"
+    }
+}
+
 /// [`reach`] for the text behind the caret: what of `tail` belongs to the
 /// query the caret is in, and where the parenthesis around that query closes.
-fn reach_ahead(tail: &str) -> (String, Option<usize>) {
+fn reach_ahead(tail: &str, engine: Engine) -> (String, Option<usize>) {
     let mut reach = String::new();
     let mut depth = 0;
+    let mut open = 0;
     let mut close = None;
     for (index, character) in tail.char_indices() {
         match character {
-            '(' => depth += 1,
+            '(' => {
+                if depth == 0 {
+                    open = index;
+                }
+                depth += 1;
+            }
             ')' if depth == 0 => {
                 close = Some(index);
                 break;
             }
-            // An empty group where one closed, for the reasons `reach` gives.
             ')' => {
                 depth -= 1;
                 if depth == 0 {
-                    reach.push_str("()");
+                    reach.push_str(reached_group(&tail[open..=index], engine));
                 }
             }
             _ if depth == 0 => reach.push(character),
@@ -2645,7 +2880,7 @@ fn open_parenthesis(text: &str) -> Option<usize> {
     })
 }
 
-/// `query`, one of [`scopes`], with everything it reads from where [`sources`]
+/// `query` with everything it reads from where [`sources`]
 /// finds it: a `FROM` of its own for each relation behind a comma, and a `.`,
 /// which names nothing in the catalog, for each source that is no bare name, or
 /// `..` where it is a name all the same. A
@@ -2675,6 +2910,7 @@ fn spelled_out(query: &str) -> String {
     let mut spelled = String::with_capacity(query.len());
     // Whether a comma here sets two sources apart, and whether one is due.
     let (mut list, mut due) = (false, false);
+    let mut outer_lists = Vec::new();
     let mut index = 0;
     while index < bytes.len() {
         let start = index;
@@ -2704,9 +2940,21 @@ fn spelled_out(query: &str) -> String {
                 spelled.push_str(" from ");
                 due = true;
             }
-            b'(' if due => {
-                spelled.push_str(" . (");
+            b'(' => {
+                // Only an empty group stands for a hidden subquery. A
+                // grouped join still starts with the table we are due.
+                if due && bytes.get(index) == Some(&b')') {
+                    spelled.push_str(" . ");
+                    due = false;
+                }
+                outer_lists.push(list);
+                list = due;
+                spelled.push('(');
+            }
+            b')' => {
+                list = outer_lists.pop().unwrap_or(false);
                 due = false;
+                spelled.push(')');
             }
             byte if named(byte) => {
                 while index < bytes.len() && named(bytes[index]) {
@@ -2761,11 +3009,11 @@ fn spelled_out(query: &str) -> String {
 /// The text of each query around a caret between `head` and `tail`, innermost
 /// first, without the queries nested in it. A parenthesis that holds no query,
 /// an `IN` list's say, is one here that names no relation.
-fn scopes(mut head: &str, mut tail: &str) -> Vec<String> {
+fn scopes(mut head: &str, mut tail: &str, engine: Engine) -> Vec<String> {
     let mut scopes = Vec::new();
     loop {
-        let (ahead, close) = reach_ahead(tail);
-        scopes.push(format!("{} {ahead}", reach(head)));
+        let (ahead, close) = reach_ahead(tail, engine);
+        scopes.push(format!("{} {ahead}", reach(head, engine)));
         let Some(open) = open_parenthesis(head) else {
             return scopes;
         };
@@ -2781,29 +3029,63 @@ fn scopes(mut head: &str, mut tail: &str) -> Vec<String> {
 /// quote or a parenthesis of the statement's, so a column named with one is not
 /// found by it.
 fn code(sql: &str, engine: Engine) -> String {
-    let double_quoted = engine.spec().sql.double_quoted_strings;
+    code_with_routines(sql, engine, false)
+}
+
+fn code_with_routines(sql: &str, engine: Engine, keep_routines: bool) -> String {
+    let spec = &engine.spec().sql;
     let bytes = sql.as_bytes();
     let mut code = String::with_capacity(sql.len());
     let (mut index, mut copied) = (0, 0);
     while index < bytes.len() {
         let (end, blank) = match bytes[index] {
-            quote if quote == b'\'' || (quote == b'"' && double_quoted) => {
+            b'$' if let Some(tag) = dollar_delimiter(sql, index, engine) => {
+                let end = dollar_end(sql, index, tag);
+                // Reuse the prefix already scanned. Cleaning it again for
+                // every value in a multi-row INSERT would be quadratic.
+                code.push_str(&sql[copied..index]);
+                if keep_routines && routine_body(&code, engine) {
+                    let body =
+                        &sql[index + tag.len()..end.map_or(sql.len(), |end| end - tag.len())];
+                    code.push_str(&code_with_routines(body, engine, false));
+                } else {
+                    code.push_str("''");
+                }
+                index = end.unwrap_or(bytes.len());
+                copied = index;
+                continue;
+            }
+            quote if quote == b'\'' || (quote == b'"' && spec.double_quoted_strings) => {
                 (string_end(sql, index, engine).unwrap_or(bytes.len()), "''")
             }
-            b'"' | b'`' => {
-                if let Some(end) = name_end(sql, index, engine) {
+            quote @ (b'"' | b'`' | b'[') if quote != b'[' || spec.bracketed_names() => {
+                let end = if quote == b'[' {
+                    bracket_end(sql, index)
+                } else {
+                    name_end(sql, index, engine)
+                };
+                if let Some(end) = end {
                     let name = &sql[index + 1..end - 1];
-                    code.push_str(&sql[copied..=index]);
+                    // Readers below understand symmetric quotes.
+                    let quote = if quote == b'[' { '"' } else { quote as char };
+                    code.push_str(&sql[copied..index]);
+                    code.push(quote);
                     let name = name.replace(['(', ')', '\'', '"', '`', '\\'], "?");
                     // Its dots are its own, and put back below.
                     code.push_str(&name.replace('.', "\0"));
-                    (index, copied) = (end, end - 1);
+                    code.push(quote);
+                    (index, copied) = (end, end);
                 } else {
+                    // A stray quote, as in [5" pipe], must not open a
+                    // quoted name again when spelled_out reads the result.
+                    code.push_str(&sql[copied..index]);
+                    code.push(' ');
                     index += 1;
+                    copied = index;
                 }
                 continue;
             }
-            byte if opens_line_comment(byte, bytes.get(index + 1), engine) => (
+            _ if spec.opens_line_comment(&bytes[index..]) => (
                 sql[index..]
                     .find('\n')
                     .map_or(bytes.len(), |offset| index + offset),
@@ -3037,21 +3319,6 @@ fn expects_relation(before: &str) -> bool {
     })
 }
 
-/// Every name this statement binds to a relation: the relation's own name, and
-/// its alias where it has one.
-///
-/// Returned as pairs rather than a map because the same alias can legitimately
-/// be bound twice in one buffer and the first binding is the one in scope.
-fn bindings(statement: &str) -> Vec<(String, String)> {
-    sources(statement)
-        .into_iter()
-        .flat_map(|source| {
-            let alias = source.alias.map(|alias| (alias, source.relation.clone()));
-            std::iter::once((source.relation.clone(), source.relation)).chain(alias)
-        })
-        .collect()
-}
-
 /// A relation a statement reads from or writes to, as it names it.
 struct Source {
     database: Option<String>,
@@ -3061,12 +3328,12 @@ struct Source {
     /// Whether the alias may be no alias but the word that opens the next
     /// clause.
     doubtful: bool,
-    /// Whether the alias comes with names of its own for the columns.
-    renamed: bool,
+    /// A table function or a column alias list changes what the name exposes.
+    unknown_columns: bool,
 }
 
 /// Every relation named after a source keyword, in order.
-fn sources(statement: &str) -> Vec<Source> {
+fn sources(statement: &str, engine: Engine) -> Vec<Source> {
     let ranges = token_ranges(statement);
     let tokens = tokens(statement);
     let mut sources = Vec::new();
@@ -3094,12 +3361,43 @@ fn sources(statement: &str) -> Vec<Source> {
         let schema = segments.next().map(str::to_string);
         let database = segments.next().map(str::to_string);
 
+        // A single table hint can follow either the name or its alias.
+        let list = |i: usize| statement[ranges[i].end..].trim_start().strip_prefix('(');
+        let changes_columns = |rest: &str| !engine.spec().sql.bare_table_hint(rest);
+        // An INSERT's list names the columns it writes.
+        let into = tokens[index].eq_ignore_ascii_case("into");
+        let arguments = list(index + 1).filter(|_| !into);
+        let function = arguments.is_some_and(changes_columns);
+        // A table function's alias follows the closing parenthesis and
+        // optional WITH ORDINALITY. No argument can be its alias.
+        let after_list = |args: &str| {
+            let end =
+                statement.len() - args.len() + reach_ahead(args, engine).1.unwrap_or(args.len());
+            ranges.partition_point(|range| range.start < end)
+        };
+        let mut after = arguments.map_or(index + 2, after_list);
+        let partition = |token: &str| token.eq_ignore_ascii_case("partition");
+        if arguments.is_none()
+            && engine.spec().sql.partition_selection()
+            && tokens.get(after).is_some_and(|token| partition(token))
+            && let Some(partitions) = list(after)
+        {
+            after = after_list(partitions);
+        }
+        if function
+            && let Some([with, ordinality]) = tokens.get(after..after + 2)
+            && with.eq_ignore_ascii_case("with")
+            && ordinality.eq_ignore_ascii_case("ordinality")
+        {
+            after += 2;
+        }
         let named = tokens
-            .get(index + 2)
+            .get(after)
             .is_some_and(|token| token.eq_ignore_ascii_case("as"));
-        let at = index + if named { 3 } else { 2 };
-        let alias = tokens.get(at).filter(|alias| !is_keyword(alias));
-        // An `INSERT`'s list names the columns it writes.
+        let at = after + usize::from(named);
+        let alias = tokens
+            .get(at)
+            .filter(|alias| !is_keyword(alias) || (partition(alias) && list(at).is_some()));
         let doubtful = !named && alias.is_some_and(|alias| opens_clause(alias));
         let pivots = |alias: &&&str| {
             ["pivot", "unpivot"]
@@ -3107,14 +3405,14 @@ fn sources(statement: &str) -> Vec<Source> {
                 .any(|word| word.eq_ignore_ascii_case(alias))
         };
         let renamed = alias.filter(|alias| !doubtful || pivots(alias)).is_some()
-            && !tokens[index].eq_ignore_ascii_case("into")
-            && statement[ranges[at].end..].trim_start().starts_with('(');
+            && list(at).is_some_and(changes_columns);
+        let unknown_columns = function || (!into && renamed);
         sources.push(Source {
             database,
             schema,
             relation,
             alias: alias.map(|alias| (*alias).to_string()),
-            renamed,
+            unknown_columns,
             doubtful,
         });
 
@@ -4069,6 +4367,8 @@ mod tests {
         }
         let sql = "SELECT [5\" pipe] FROM accounts WHERE id = '3\"' AND sta|";
         assert!(labels(Engine::SqlServer, sql).contains(&"status".to_string()));
+        let sql = "SELECT [5\" pipe], count(*) FROM accounts a WHERE a.sta| = [3\" pipe]";
+        assert!(labels(Engine::SqlServer, sql).contains(&"status".to_string()));
     }
 
     #[test]
@@ -4151,6 +4451,461 @@ mod tests {
             let sql = format!("SELECT * FROM orders WHERE mark = '{typed}|'");
             assert_eq!(values(&sql), [wanted], "{sql}");
         }
+    }
+
+    #[test]
+    fn no_enum_edit_inside_a_dollar_quoted_text_value() {
+        for sql in [
+            "UPDATE accounts SET note = $$old status = | here$$ WHERE id = 1",
+            "UPDATE accounts SET note = $msg$old status = | here$msg$ WHERE id = 1",
+            "UPDATE accounts SET note = $msg$old status = 'dr|'",
+            "SELECT * FROM accounts WHERE note = $α$it's $$ status = | here$α$",
+            "SELECT * FROM accounts WHERE note = $msg$ $MSG$ status = | $msg$",
+        ] {
+            assert!(values(sql).is_empty(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_dollar_quoted_routine_still_offers_names() {
+        assert!(labels("SELECT $$SELECT * FROM acc|$$").is_empty());
+        assert!(labels("SELECT /* DO */ $$SELECT * FROM acc|$$").is_empty());
+        assert!(labels("SELECT language plpgsql $$SELECT * FROM acc|$$").is_empty());
+        assert!(
+            values("DO LANGUAGE plpgsql $$ SELECT * FROM accounts WHERE status = |; $$").is_empty()
+        );
+        assert!(values("DO /* task */ $$ SELECT * FROM accounts WHERE status = | $$").is_empty());
+        for sql in [
+            "DO $$ BEGIN SELECT * FROM acc|; END $$",
+            "DO /* task */ $$ BEGIN SELECT * FROM acc|; END $$",
+            "DO LANGUAGE plpgsql $$ BEGIN PERFORM 1 FROM acc|; END $$",
+            "DO /* task */ LANGUAGE -- name\n \"plpgsql\" $body$ SELECT * FROM acc| $body$",
+            "DO LANGUAGE 'plpgsql' /* task */ $$ SELECT * FROM acc| $$",
+            "DO -- task\n /* nested /* note */ */ $$ SELECT * FROM acc| $$",
+            "CREATE FUNCTION f() RETURNS int AS -- body\n $q$ SELECT id FROM acc| $q$ LANGUAGE sql",
+            "CREATE FUNCTION f() RETURNS int AS $body$ SELECT id FROM acc| $body$ LANGUAGE sql",
+        ] {
+            assert!(labels(sql).iter().any(|label| label == "accounts"), "{sql}");
+        }
+    }
+
+    #[test]
+    fn an_apostrophe_in_a_previous_statement_cannot_expose_a_text_value() {
+        let sql = "SELECT $$it's$$; UPDATE accounts SET note = 'old status = | here' WHERE id = 1";
+        assert!(values(sql).is_empty());
+        let wanted = ["'draft'", "'in progress'"];
+        for sql in [
+            "SELECT $$it's$$; SELECT * FROM accounts WHERE status = |",
+            "SELECT * FROM accounts WHERE note = $a$it's $b$ from orders$a$ AND status = |",
+            "SELECT price$usd$ FROM accounts WHERE id = $1 AND status = |",
+        ] {
+            assert_eq!(values(sql), wanted, "{sql}");
+        }
+        let sql = "SELECT $$, status = | FROM accounts";
+        assert_eq!(values_on(Engine::MySql, sql), wanted);
+    }
+
+    #[test]
+    fn no_enum_edit_in_front_of_an_existing_assignment_value() {
+        for rhs in [
+            "DEFAULT",
+            "NULL",
+            "$1",
+            "/* keep */ 'draft'",
+            "-- keep\n DEFAULT",
+            "lower(note)",
+            "LEFT('draft', 5)::ast",
+            "right /* keep */ ('draft', 5)::ast",
+            "(SELECT status FROM orders)",
+        ] {
+            let sql = format!("UPDATE accounts SET status = | {rhs} WHERE id = 1");
+            assert!(values(&sql).is_empty(), "{sql}");
+        }
+        let joined = "SELECT * FROM accounts a JOIN orders o ON a.status = | LEFT OUTER JOIN audit.events e ON true";
+        assert_eq!(values(joined), ["'draft'", "'in progress'"]);
+        assert_eq!(
+            accepted("UPDATE accounts SET status = | /* keep */ WHERE id = 1").as_deref(),
+            Some("UPDATE accounts SET status = 'draft' /* keep */ WHERE id = 1"),
+        );
+    }
+
+    #[test]
+    fn enum_values_are_offered_before_joins_but_not_calls() {
+        for join in [
+            "ANTI JOIN audit.events e ON true",
+            "semi /* keep */ join audit.events e ON true",
+            "ASOF LEFT JOIN audit.events e ON a.id >= e.id",
+            "POSITIONAL JOIN audit.events e",
+        ] {
+            let sql = format!("SELECT * FROM accounts a JOIN orders o ON a.status = | {join}");
+            assert_eq!(
+                values_on(Engine::DuckDb, &sql),
+                ["'draft'", "'in progress'"],
+                "{sql}"
+            );
+        }
+        for rhs in [
+            "anti(note)",
+            "semi",
+            "ANTI /* keep */ (note)",
+            "asof(note)",
+            "positional",
+        ] {
+            let sql = format!("SELECT * FROM accounts WHERE status = | {rhs}");
+            assert!(values_on(Engine::DuckDb, &sql).is_empty(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_postfix_is_predicate_leaves_room_for_the_missing_value() {
+        for predicate in ["IS TRUE", "IS NULL", "IS NOT NULL", "/*keep*/ IS NOT FALSE"] {
+            let sql = format!("SELECT status = | {predicate} FROM accounts");
+            assert_eq!(accepted(&sql), Some(sql.replace('|', "'draft'")), "{sql}");
+            assert_eq!(
+                values_on(Engine::DuckDb, &sql),
+                ["'draft'", "'in progress'"]
+            );
+        }
+        for value in ["NULL", "'draft'", "$1", "other_column"] {
+            let sql = format!("SELECT status = | {value} IS NULL FROM accounts");
+            assert!(values(&sql).is_empty(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_postfix_cast_leaves_room_for_the_value_it_casts() {
+        for suffix in ["::ast", " ::ast", " /* cast */ ::ast"] {
+            let sql = format!("UPDATE accounts SET status = |{suffix} WHERE id = 1");
+            assert_eq!(accepted(&sql), Some(sql.replace('|', "'draft'")), "{sql}");
+            assert_eq!(
+                values_on(Engine::DuckDb, &sql),
+                ["'draft'", "'in progress'"]
+            );
+            assert!(values_on(Engine::MySql, &sql).is_empty());
+        }
+        for suffix in [":parameter", "DEFAULT::ast", "$1::ast", "'draft'::ast"] {
+            let sql = format!("UPDATE accounts SET status = | {suffix}");
+            assert!(values(&sql).is_empty(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_comment_can_separate_an_enum_value_from_the_next_clause() {
+        let sql = "UPDATE accounts SET status =|--1";
+        assert_eq!(values(sql), ["'draft'", "'in progress'"]);
+        for engine in [Engine::MySql, Engine::MariaDb] {
+            assert!(values_on(engine, sql).is_empty());
+            assert_eq!(
+                values_on(engine, "UPDATE accounts SET status =|-- 1"),
+                ["'draft'", "'in progress'"]
+            );
+        }
+        for suffix in ["/* keep */", "-- keep\nAND id = 1", "/* keep */AND id = 1"] {
+            let sql = format!("SELECT * FROM accounts WHERE status =|{suffix}");
+            assert_eq!(accepted(&sql), Some(sql.replace('|', "'draft'")), "{sql}");
+        }
+        for suffix in [
+            "-1",
+            "/2",
+            "/* keep */DEFAULT",
+            "-- keep\n'draft'",
+            "/* open",
+        ] {
+            let sql = format!("UPDATE accounts SET status =|{suffix}");
+            assert!(values(&sql).is_empty(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn qualify_leaves_room_for_a_value_only_where_it_opens_a_clause() {
+        let sql = "SELECT * FROM accounts WHERE status = | QUALIFY row_number() OVER () = 1";
+        for engine in [
+            Engine::DuckDb,
+            Engine::Snowflake,
+            Engine::ClickHouse,
+            Engine::Databricks,
+        ] {
+            assert_eq!(values_on(engine, sql), ["'draft'", "'in progress'"]);
+        }
+        let sql = "SELECT * FROM accounts WHERE status = | QUALIFY /* keep */ (rank() OVER () = 1)";
+        assert_eq!(
+            values_on(Engine::ClickHouse, sql),
+            ["'draft'", "'in progress'"]
+        );
+        for suffix in ["", " = 1", " AND id = 1", " ORDER BY id", " FORMAT JSON"] {
+            let sql = format!("SELECT * FROM accounts WHERE status = | qualify{suffix}");
+            assert!(values(&sql).is_empty(), "{sql}");
+            assert!(values_on(Engine::ClickHouse, &sql).is_empty(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn enum_values_are_offered_before_query_options_but_not_calls_or_columns() {
+        for clause in [
+            "FORMAT JSON",
+            "FORMAT Null",
+            "FORMAT Values;",
+            "FORMAT Null SETTINGS max_threads = 1",
+            "FORMAT Values /* keep */ SETTINGS `max_threads` = 1",
+            "FORMAT `JSON`",
+            "settings /* keep */ max_threads = 1",
+        ] {
+            let sql = format!("SELECT * FROM accounts WHERE status = | {clause}");
+            assert_eq!(
+                values_on(Engine::ClickHouse, &sql),
+                ["'draft'", "'in progress'"],
+                "{sql}"
+            );
+            assert!(values(&sql).is_empty(), "{sql}");
+        }
+        for rhs in [
+            "format('draft')",
+            "FORMAT /* keep */ ('draft')",
+            "format",
+            "format FORMAT JSON",
+            "format AND settings = 'draft'",
+            "format SETTINGS max_threads = 1",
+            "settings SETTINGS max_threads = 1",
+            "settings AND id = 1",
+            "DEFAULT",
+        ] {
+            let sql = format!("SELECT * FROM accounts WHERE status = | {rhs}");
+            assert!(values_on(Engine::ClickHouse, &sql).is_empty(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn grouped_joins_and_routine_bodies_keep_their_ordinary_column_bindings() {
+        for sql in [
+            "SELECT a.| FROM (accounts a JOIN orders o ON o.account_id = a.id)",
+            "SELECT a.| FROM (accounts a JOIN orders o ON o.account_id = a.id) JOIN audit.events() e ON true",
+            "DO LANGUAGE plpgsql $$ BEGIN SELECT count(*) FROM accounts a WHERE a.|; END $$",
+            "CREATE FUNCTION f() RETURNS int AS $$ SELECT count(*) FROM accounts a WHERE a.| $$ LANGUAGE sql",
+        ] {
+            assert!(labels(sql).iter().any(|label| label == "email"), "{sql}");
+        }
+    }
+
+    #[test]
+    fn only_real_sources_bind_column_names() {
+        for sql in [
+            "SELECT o.| FROM accounts WHERE note = 'from orders o'",
+            "SELECT o.| FROM accounts WHERE note = $$from orders o$$",
+            "SELECT o.| /* FROM orders o */ FROM accounts",
+            "SELECT o.| -- FROM orders o\n FROM accounts",
+        ] {
+            assert!(labels(sql).is_empty(), "{sql}");
+        }
+        let rows = "($$a$$),".repeat(4_000);
+        let sql = format!("INSERT INTO accounts(note) VALUES {rows}($$b$$)");
+        let clean = code_with_routines(&sql, Engine::Postgres, true);
+        assert_eq!(clean.matches("('')").count(), 4_001);
+    }
+
+    #[test]
+    fn batch_separators_in_nested_comments_do_not_hide_sources() {
+        for sql in [
+            "SELECT a.| /* a /* b */\nGO\n*/ FROM accounts a",
+            "SELECT a.| /* a /* b */\nGO 2\n; ' */ FROM [accounts] a",
+            "SELECT /* α /* β */\nGO\n; */ a.| FROM accounts a\nGO\nSELECT * FROM orders a",
+        ] {
+            let fields = labels_on(Engine::SqlServer, sql);
+            assert!(fields.iter().any(|s| s == "email"), "{sql}");
+            assert!(!fields.iter().any(|s| s == "total"), "{sql}");
+        }
+    }
+
+    #[test]
+    fn queries_in_a_procedure_have_their_own_aliases() {
+        for sql in [
+            "CREATE PROC [p] AS SELECT a.id FROM accounts a; SELECT a.| FROM orders a",
+            "CREATE PROC p AS SELECT a.id FROM accounts a; SELECT a.| FROM orders a",
+            "CREATE PROC p AS SELECT a.id FROM accounts a; SELECT a.| FROM orders a WHERE note = '['",
+            "CREATE PROC [p] AS BEGIN SELECT a.id FROM accounts a; SELECT a.| FROM [orders] a; END",
+            "BEGIN SELECT a.id FROM accounts a; SELECT a.| FROM orders a WHERE note = '['; END",
+            "BEGIN SELECT a.id FROM accounts a; SELECT a.|, [x]];b], ';' /* ; */ FROM orders a; END",
+            "SELECT * FROM accounts a\nGO\nSELECT a.| FROM orders a",
+            "SELECT a.id FROM accounts a\nSELECT a.| FROM orders a",
+            "SELECT a.id FROM accounts a -- still separate\nSELECT a.| FROM [orders] a",
+        ] {
+            let fields = labels_on(Engine::SqlServer, sql);
+            assert!(fields.iter().any(|s| s == "total"), "{sql}");
+            assert!(!fields.iter().any(|s| s == "email"), "{sql}");
+        }
+    }
+
+    #[test]
+    fn brackets_protect_a_names_own_quotes_and_comments() {
+        for sql in [
+            "SELECT a.|, [a--b] FROM accounts a",
+            "SELECT a.|, [a]]--b] FROM accounts a",
+            "SELECT a.|, [a]];b] FROM accounts a; SELECT * FROM orders",
+            "SELECT [a]]--b], a.| FROM accounts a",
+            "SELECT [a/*b] FROM [accounts] [a] WHERE a.|",
+            "SELECT [it's] FROM accounts a WHERE a.|",
+        ] {
+            assert!(
+                labels_on(Engine::SqlServer, sql)
+                    .iter()
+                    .any(|s| s == "email"),
+                "{sql}"
+            );
+        }
+        assert!(
+            labels_on(
+                Engine::SqlServer,
+                "SELECT o.|, [from orders o] FROM accounts a"
+            )
+            .is_empty()
+        );
+        assert!(values_on(Engine::SqlServer, "SELECT [status = |] FROM accounts").is_empty());
+        assert!(values("SELECT * FROM accounts WHERE status = ANY(ARRAY[|])").is_empty());
+    }
+
+    #[test]
+    fn a_single_table_hint_keeps_the_tables_columns() {
+        for sql in [
+            "SELECT accounts.| FROM accounts (NOLOCK)",
+            "SELECT a.| FROM accounts AS a ( readuncommitted )",
+            "SELECT a.| FROM accounts a (TABLOCK)",
+            "SELECT a.| FROM accounts a WITH (NOLOCK)",
+        ] {
+            assert!(
+                labels_on(Engine::SqlServer, sql)
+                    .iter()
+                    .any(|s| s == "email"),
+                "{sql}"
+            );
+        }
+        assert!(labels("SELECT accounts.| FROM accounts(nolock)").is_empty());
+        for sql in [
+            "SELECT accounts.| FROM accounts(1)",
+            "SELECT a.| FROM accounts a (id, address)",
+        ] {
+            assert!(labels_on(Engine::SqlServer, sql).is_empty(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn table_functions_do_not_inherit_columns_or_keys_from_a_table_of_the_same_name() {
+        for sql in [
+            "SELECT a.| FROM accounts() a",
+            "SELECT accounts.| FROM accounts()",
+            "SELECT orders.| FROM accounts() AS orders",
+            "SELECT orders.| FROM accounts(lower('x')) AS orders",
+            "SELECT orders.| FROM accounts() WITH ORDINALITY AS orders",
+            "SELECT orders.| FROM accounts(1) WITH /* index */ ordinality orders",
+            "SELECT orders.| FROM orders o JOIN LATERAL accounts(o.id) AS orders ON true",
+            "SELECT orders.| FROM accounts a, accounts(1) AS orders",
+            "SELECT orders.| FROM (accounts a JOIN accounts(1) AS orders ON true)",
+            "CREATE FUNCTION f() RETURNS int AS $$ SELECT count(*) FROM accounts(1) AS orders WHERE orders.| $$ LANGUAGE sql",
+        ] {
+            assert!(labels(sql).is_empty(), "{sql}");
+        }
+        for sql in [
+            "SELECT em| FROM accounts()",
+            "SELECT em| FROM accounts /* call */ (1)",
+        ] {
+            assert!(!labels(sql).iter().any(|label| label == "email"), "{sql}");
+            let offset = sql.find('|').unwrap();
+            let (_, wanted) = detached(schemas(), &[]).items(&sql.replace('|', ""), offset);
+            assert!(wanted.is_empty(), "{sql}");
+        }
+        for sql in [
+            "SELECT o.| FROM accounts() a JOIN orders o ON true",
+            "SELECT orders.| FROM accounts('orders') f JOIN orders ON true",
+        ] {
+            assert!(labels(sql).iter().any(|label| label == "total"), "{sql}");
+        }
+        let sql = "SELECT accounts.| FROM accounts(1) f JOIN accounts ON true";
+        assert!(labels(sql).iter().any(|label| label == "email"));
+        assert!(
+            shop()
+                .joins("SELECT * FROM orders() o JOIN ", &mut Vec::new())
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_complete_clause_after_an_enum_leaves_room_for_its_value() {
+        for engine in [Engine::MySql, Engine::MariaDb] {
+            for sql in [
+                "INSERT INTO accounts SET status = | ON DUPLICATE KEY UPDATE note = 'existing'",
+                "INSERT INTO accounts SET status = | ON /* keep */ DUPLICATE KEY UPDATE note = 'x'",
+                "SELECT * FROM accounts WHERE status = | COLLATE utf8mb4_bin",
+                "SELECT * FROM accounts WHERE status = | LOCK IN SHARE MODE",
+                "SELECT * FROM accounts WHERE status = | LOCK IN /* keep */ SHARE MODE",
+            ] {
+                assert_eq!(
+                    accepted_on(engine, sql),
+                    Some(sql.replace('|', "'draft'")),
+                    "{sql}"
+                );
+            }
+            for suffix in [
+                "ON",
+                "ON DUPLICATE KEY",
+                "LOCK IN SHARE",
+                "LOCK(id)",
+                "COLLATE(id)",
+                "DEFAULT ON DUPLICATE KEY UPDATE note = 'x'",
+                "note COLLATE utf8mb4_bin",
+            ] {
+                let sql = format!("SELECT * FROM accounts WHERE status = | {suffix}");
+                assert!(values_on(engine, &sql).is_empty(), "{sql}");
+            }
+        }
+        assert!(values("SELECT * FROM accounts WHERE status = | LOCK IN SHARE MODE").is_empty());
+    }
+
+    #[test]
+    fn partition_selection_precedes_the_alias_and_keeps_the_table_columns() {
+        for engine in [Engine::MySql, Engine::MariaDb] {
+            for sql in [
+                "SELECT accounts.| FROM accounts PARTITION (p0)",
+                "SELECT a.| FROM accounts PARTITION (p0) a",
+                "SELECT orders.| FROM accounts PARTITION (p0, p1) AS orders",
+            ] {
+                let fields = labels_on(engine, sql);
+                assert!(fields.iter().any(|s| s == "email"), "{sql}");
+                assert!(!fields.iter().any(|s| s == "total"), "{sql}");
+            }
+            let sql = "SELECT * FROM accounts PARTITION (p0) AS a WHERE a.status = |";
+            assert_eq!(values_on(engine, sql), ["'draft'", "'in progress'"]);
+            assert!(labels_on(engine, "SELECT a.| FROM accounts(1) AS a").is_empty());
+        }
+        assert!(labels("SELECT accounts.| FROM accounts partition (p0)").is_empty());
+        assert!(labels("SELECT a.| FROM accounts AS a (id, address)").is_empty());
+    }
+
+    #[test]
+    fn a_straight_join_can_follow_an_enum_value() {
+        let sql = "SELECT * FROM accounts a JOIN orders o ON a.status = | STRAIGHT_JOIN audit.events e ON true";
+        for engine in [Engine::MySql, Engine::MariaDb] {
+            assert_eq!(values_on(engine, sql), ["'draft'", "'in progress'"]);
+        }
+        assert!(values(sql).is_empty());
+    }
+
+    #[test]
+    fn a_negated_qualify_predicate_leaves_room_for_an_enum_value() {
+        let sql = "SELECT * FROM accounts WHERE status = | QUALIFY NOT (row_number() OVER () > 1)";
+        assert_eq!(values_on(Engine::DuckDb, sql), ["'draft'", "'in progress'"]);
+        for rhs in [
+            "qualify NOT IN ('draft')",
+            "qualify NOT LIKE 'x'",
+            "qualify NOT BETWEEN 1 AND 2",
+        ] {
+            let sql = format!("SELECT * FROM accounts WHERE status = | {rhs}");
+            assert!(values_on(Engine::ClickHouse, &sql).is_empty(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_table_function_does_not_inherit_the_choices_of_a_table_with_its_name() {
+        // A function accounts() returning SETOF orders has orders.status.
+        let sql = "SELECT * FROM accounts() a WHERE a.status = |";
+        assert!(values(sql).is_empty());
     }
 
     #[test]
@@ -4872,6 +5627,8 @@ mod tests {
             assert_eq!(accepted(text).as_deref(), Some(wanted), "{text}");
         }
         assert_eq!(accepted("orders.status = |"), None);
+        assert_eq!(accepted("status = | NULL"), None);
+        assert_eq!(accepted("note = $$old status = | here$$"), None);
     }
 
     #[test]
@@ -5122,6 +5879,24 @@ mod tests {
 
     fn first(sql: &str) -> String {
         offered(&shop(), sql).remove(0)
+    }
+
+    #[test]
+    fn table_hints_keep_join_keys_while_calls_hide_them() {
+        let mut tables = shop();
+        tables.engine = Engine::SqlServer;
+        for table in [
+            "orders (NOLOCK)",
+            "orders AS o (UPDLOCK)",
+            "[orders] o ( /* read */ TABLOCK )",
+        ] {
+            let sql = format!("SELECT * FROM {table} JOIN ");
+            assert_eq!(tables.joins(&sql, &mut Vec::new()).len(), 2, "{sql}");
+        }
+        for table in ["orders()", "orders(1)", "orders(lower('x'))"] {
+            let sql = format!("SELECT * FROM {table} JOIN ");
+            assert!(tables.joins(&sql, &mut Vec::new()).is_empty(), "{sql}");
+        }
     }
 
     #[test]
