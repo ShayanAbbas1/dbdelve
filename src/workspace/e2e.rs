@@ -56180,3 +56180,65 @@ fn each_key_tree_tab_keeps_its_own_scroll(cx: &mut TestAppContext) {
         quit(workspace, cx);
     });
 }
+
+#[gpui::test]
+fn native_restore_is_bound_to_the_connection_and_requires_confirmation(cx: &mut TestAppContext) {
+    use crate::{db::NativeTool, sql::Mode, workspace::DatabaseTool};
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        let restore = |cx: &mut VisualTestContext| {
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.run_command(
+                    Command::DatabaseTool(DatabaseTool::Native(NativeTool::Restore)),
+                    window,
+                    cx,
+                );
+            });
+            settle(cx);
+        };
+        workspace.read_with(cx, |workspace, _| {
+            assert!(super::database_tools(workspace.profile().unwrap()).is_empty());
+        });
+        as_postgres(&workspace, cx);
+        workspace.update(cx, |workspace, _| {
+            let profile = workspace.profile_mut().unwrap();
+            profile.mode = Mode::ReadWrite;
+            profile.config.server_mut().unwrap().host = "db.example".into();
+            assert_eq!(super::database_tools(profile).len(), 4);
+        });
+        restore(cx);
+        assert!(!cx.did_prompt_for_paths());
+        workspace.update(cx, |workspace, _| {
+            let profile = workspace.profile_mut().unwrap();
+            assert!(profile.session.notice.as_deref().unwrap().contains("Full"));
+            profile.mode = Mode::Full;
+        });
+        restore(cx);
+        assert!(cx.did_prompt_for_paths());
+        let path = store::dbdelve_directory().unwrap().join("archive.backup");
+        cx.simulate_path_prompt_response(|_| Some(vec![path.clone()]));
+        settle(cx);
+        let prompt = platform_prompt(cx).unwrap();
+        assert!(prompt.contains("archive.backup") && prompt.contains("db.example"));
+        answer_platform_prompt(cx, "Cancel");
+        restore(cx);
+        cx.simulate_path_prompt_response(|_| Some(vec![path]));
+        settle(cx);
+        workspace.update(cx, |workspace, _| {
+            workspace.profile_mut().unwrap().generation += 1;
+        });
+        answer_platform_prompt(cx, "Restore");
+        workspace.read_with(cx, |workspace, _| {
+            let session = &workspace.profile().unwrap().session;
+            assert!(session.native_job.is_none());
+            assert!(
+                session
+                    .notice
+                    .as_deref()
+                    .unwrap()
+                    .contains("connection changed")
+            );
+        });
+        quit(workspace, cx);
+    });
+}

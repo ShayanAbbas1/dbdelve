@@ -318,6 +318,20 @@ impl Workspace {
     /// Whether the app may go now: nothing a quit would roll back is open, or
     /// the user was asked and asked again. Otherwise the question goes up.
     pub(crate) fn may_quit(&mut self, cx: &mut Context<Self>) -> bool {
+        if let Some(profile) = self
+            .profiles
+            .iter()
+            .find(|p| p.session.native_job.is_some())
+        {
+            self.note(
+                format!(
+                    "Wait for the backup or restore on {} to finish, or cancel it before quitting.",
+                    profile.name
+                ),
+                cx,
+            );
+            return false;
+        }
         if self.open_transactions().is_empty() {
             self.quit_prompt = false;
             return true;

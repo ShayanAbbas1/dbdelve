@@ -1558,6 +1558,7 @@ pub(crate) struct Session {
     pub(crate) last_schema_export: u64,
     /// The export of every row this connection is running, at most one.
     pub(crate) exporting: Option<Exporting>,
+    pub(crate) native_job: Option<NativeJob>,
     /// The query tab whose queue stopped on a failed statement, held until
     /// the user says whether the rest of it still runs. Nothing after the
     /// failure is sent from here without an explicit Continue.
@@ -2017,6 +2018,18 @@ pub(crate) struct Refetch {
     pub(crate) binding: Option<Binding>,
 }
 
+pub(crate) struct NativeJob {
+    pub(crate) tool: crate::db::NativeTool,
+    pub(crate) cancel: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for NativeJob {
+    fn drop(&mut self) {
+        self.cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// An export of every row, running on a connection of its own.
 pub(crate) struct Exporting {
     /// The file's name, for the notice that refuses to close the connection
@@ -2201,6 +2214,7 @@ impl Session {
             schema_export: None,
             last_schema_export: 0,
             exporting: None,
+            native_job: None,
             queue_failure: None,
             parked: Vec::new(),
             refresh_on_connect: None,

@@ -2076,6 +2076,16 @@ impl Workspace {
             );
             return false;
         }
+        if self
+            .profile()
+            .is_some_and(|p| p.session.native_job.is_some())
+        {
+            self.note(
+                "Wait for the backup or restore to finish before switching databases.".into(),
+                cx,
+            );
+            return false;
+        }
         // An export reads table after table on the connection a switch moves,
         // so the rows after it would come from the other database.
         if self
@@ -2240,6 +2250,16 @@ impl Workspace {
         }
         if let Some(edited) = self.unapplied_edits(cx) {
             self.note(format!("{edited}, so the connection was not closed."), cx);
+            return;
+        }
+        if self
+            .profile()
+            .is_some_and(|p| p.session.native_job.is_some())
+        {
+            self.note(
+                "Wait for the backup or restore to finish, or cancel it first.".into(),
+                cx,
+            );
             return;
         }
         // Home has no status bar to cancel it from, and the export holds a
