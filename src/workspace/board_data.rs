@@ -1100,9 +1100,18 @@ impl Library {
                 b.page_offset.is_some()
                     || !is_default_limit(&b.row_limit)
                     || b.validate_size().is_err()
-                    || (!existing && self.near_capacity())
             });
-        let staged = if let Some(b) = board.as_ref().filter(|_| separate) {
+        let board = if separate {
+            board
+        } else {
+            let _lock = self.owner.lock()?;
+            let previous = self.checked_files()?;
+            let Some(overflow) = self.replace_small(index, board, previous, &write)? else {
+                return Ok(());
+            };
+            Some(overflow)
+        };
+        let staged = if let Some(b) = board.as_ref() {
             self.owner.check_saved()?;
             Some(snapshots::File::stage(
                 &self.owner,
@@ -1113,13 +1122,7 @@ impl Library {
             None
         };
         let _lock = self.owner.lock()?;
-        let previous = read_libraries(&self.path, &self.legacy_path)?;
-        if revision(&previous) != self.revision || snapshots::list(&self.owner)? != self.snapshots {
-            return Err(STALE.into());
-        }
-        if !separate {
-            return self.replace_small(index, board, previous, write);
-        }
+        let previous = self.checked_files()?;
         if let Some(staged) = staged {
             let file = staged.install()?;
             // Install the replacement first. If the older library can't
@@ -1139,25 +1142,24 @@ impl Library {
         Ok(())
     }
 
-    // Reserve space for one maximum preview and its SQL. New entries
-    // can always use an individual snapshot when the old array is full.
-    fn near_capacity(&self) -> bool {
-        let used = [&self.path, &self.legacy_path]
-            .into_iter()
-            .filter_map(|p| std::fs::metadata(p).ok())
-            .map(|m| m.len())
-            .fold(0u64, u64::saturating_add);
-        used >= (MAX_LIBRARY - MAX_DATA - visual::MAX_DATASETS * MAX_SQL_BYTES - visual::MAX_SOURCE)
-            as u64
+    // Under the profile lock, including after staging a snapshot outside it.
+    fn checked_files(&self) -> Result<[Option<String>; 2], String> {
+        let previous = read_libraries(&self.path, &self.legacy_path)?;
+        if revision(&previous) != self.revision || snapshots::list(&self.owner)? != self.snapshots {
+            return Err(STALE.into());
+        }
+        Ok(previous)
     }
 
+    // Return the proposed board untouched if its encoded bytes would
+    // overflow a healthy library. The caller stages it as a separate file.
     fn replace_small(
         &mut self,
         index: Option<usize>,
         board: Option<Board>,
         previous: [Option<String>; 2],
         write: impl Fn(&Path, &str) -> Result<(), String>,
-    ) -> Result<(), String> {
+    ) -> Result<Option<Board>, String> {
         let removing = board.is_none();
         let split = self.boards.len() - self.legacy_names.len();
         let mut current = self.boards.clone();
@@ -1177,7 +1179,7 @@ impl Library {
         if let Some(board) = board {
             current.insert(0, board);
         }
-        let saved = SavedBoards {
+        let mut saved = SavedBoards {
             version: 2,
             boards: current,
         };
@@ -1198,9 +1200,15 @@ impl Library {
         // A removal may need several steps to restore the shared budget.
         // Never emit an oversized individual file, even during recovery.
         let sizes = next.map(|file| file.map_or(0, String::len));
-        if sizes.iter().any(|&size| size > MAX_LIBRARY)
-            || (!removing && sizes.iter().sum::<usize>() > MAX_LIBRARY)
-        {
+        let overflow = !removing && sizes.iter().sum::<usize>() > MAX_LIBRARY;
+        if overflow {
+            let used = previous.as_ref().map_or(0, String::len)
+                + previous_legacy.as_ref().map_or(0, String::len);
+            if used <= MAX_LIBRARY {
+                return Ok(Some(saved.boards.remove(0)));
+            }
+        }
+        if overflow || sizes.iter().any(|&size| size > MAX_LIBRARY) {
             return Err(
                 "This connection’s boards exceed 16 MiB. Save fewer rows or remove another board."
                     .into(),
@@ -1227,7 +1235,7 @@ impl Library {
         }
         self.revision = revision(&[update.or(previous), update_legacy.or(previous_legacy)]);
         self.merge(saved.boards, legacy);
-        Ok(())
+        Ok(None)
     }
 }
 
@@ -1499,6 +1507,50 @@ mod tests {
             };
             store::write_file(&library.path, &serde_json::to_string(&current).unwrap()).unwrap();
             assert!(open().is_err());
+        });
+    }
+
+    #[test]
+    fn dashboard_replacements_can_outgrow_a_nearly_full_old_library() {
+        store::tests::with_home(|| {
+            let config = save_dashboard_profile("shop", "shop.sqlite");
+            let open = || Library::open("shop", &config).unwrap();
+            let mut library = open();
+            let mut existing = board(&config);
+            library.save(existing.clone()).unwrap();
+            let mut old = legacy_library(&[Board {
+                name: "Older".into(),
+                ..existing.clone()
+            }]);
+            // Leave 5.5 MiB. The data and raw SQL fit, but the escaped SQL
+            // adds almost another MiB to the serialized replacement.
+            old.push_str(&" ".repeat(MAX_LIBRARY - 11 * 512 * 1024 - old.len()));
+            store::write_file(&library.legacy_path, &old).unwrap();
+            let sql = &mut existing.refresh.as_mut().unwrap().sql;
+            sql.push_str(&"\n".repeat(MAX_SQL_BYTES - sql.len()));
+            existing.extra = vec![
+                Dataset {
+                    data: existing.data.clone(),
+                    refresh: existing.refresh.clone(),
+                };
+                visual::MAX_DATASETS - 1
+            ];
+            let cell = "x".repeat(MAX_DATA - 4096);
+            Arc::make_mut(&mut existing.data).rows =
+                vec![db::Row::new([Some(cell.as_str()), None]).unwrap()];
+            existing.validate_size().unwrap();
+            assert!(old.len() + serde_json::to_vec(&existing).unwrap().len() > MAX_LIBRARY);
+            open().save(existing).unwrap();
+            let updated = open();
+            assert_eq!(updated.entries().count(), 2);
+            assert_eq!(
+                updated.load_at(0).unwrap().data.rows[0].get(0),
+                Some(cell.as_str())
+            );
+            assert_eq!(
+                store::read_file(&updated.legacy_path).unwrap().as_deref(),
+                Some(old.as_str())
+            );
         });
     }
 

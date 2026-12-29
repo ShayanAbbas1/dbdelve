@@ -76,6 +76,9 @@ impl Canvas {
                 None if i == 0 => (spec.filter, spec.range),
                 None => continue,
             };
+            if filter.is_none() && range.is_none() {
+                continue;
+            }
             let rows: Vec<_> = (0..set.data.rows.len()).collect();
             set.filter = filter;
             if let Some(x) = filter {
@@ -89,6 +92,9 @@ impl Canvas {
             let Some(column) = sets[from].range.as_ref().map(|r| r.column) else {
                 continue;
             };
+            if !(0..sets.len()).any(|to| to != from && linked(&sets, from, column, to).is_some()) {
+                continue;
+            }
             let data = sets[from].data.clone();
             let periods: HashMap<_, _> = data
                 .rows
@@ -262,16 +268,26 @@ impl Canvas {
         }
         let set = &self.sets[dataset];
         let range = set.range.as_ref().filter(|r| r.active());
+        let linked_ranges: Vec<_> = set
+            .range_rows
+            .iter()
+            .filter_map(|(from, shared)| {
+                self.sets[*from]
+                    .range
+                    .as_ref()
+                    .filter(|r| r.active())
+                    .map(|r| (r, shared))
+            })
+            .collect();
+        if filters.is_empty() && range.is_none() && linked_ranges.is_empty() {
+            return (0..rows.len()).collect();
+        }
         (0..rows.len())
             .filter(|&i| {
                 range.is_none_or(|r| r.contains(i))
-                    && set.range_rows.iter().all(|(from, shared)| {
-                        self.sets[*from]
-                            .range
-                            .as_ref()
-                            .filter(|r| r.active())
-                            .is_none_or(|r| shared[i].is_some_and(|row| r.contains(row)))
-                    })
+                    && linked_ranges
+                        .iter()
+                        .all(|(r, shared)| shared[i].is_some_and(|row| r.contains(row)))
                     && filters
                         .iter()
                         .all(|(&column, values)| values.contains(&rows[i].get(column)))

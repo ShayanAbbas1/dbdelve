@@ -1168,33 +1168,29 @@ impl Workspace {
         let Some(mut library) = studio.library.clone() else {
             return;
         };
-        enum Request {
-            Save(Board),
-            Load(usize),
-        }
-        let request = match action {
-            Action::Load(i) if studio.page == Page::Library => Ok(Request::Load(i)),
+        let work = match action {
+            Action::Load(i) if studio.page == Page::Library => {
+                spawn_blocking(cx.background_executor(), move || library.load_at(i))
+            }
             Action::Save(linked) if studio.page == Page::Save => {
-                studio.board_to_save(linked).map(Request::Save)
+                let board = match studio.board_to_save(linked) {
+                    Ok(board) => board,
+                    Err(error) => {
+                        studio.feedback = Some(Err(error));
+                        cx.notify();
+                        return;
+                    }
+                };
+                spawn_blocking(cx.background_executor(), move || {
+                    library.save(board.clone()).map(|_| board)
+                })
             }
             _ => return,
-        };
-        let request = match request {
-            Ok(r) => r,
-            Err(e) => {
-                studio.feedback = Some(Err(e));
-                cx.notify();
-                return;
-            }
         };
         let page = studio.page_id.clone();
         studio.storage = Some(page.clone());
         studio.feedback = None;
         cx.notify();
-        let work = spawn_blocking(cx.background_executor(), move || match request {
-            Request::Save(board) => library.save(board.clone()).map(|_| board),
-            Request::Load(i) => library.load_at(i),
-        });
         cx.spawn(async move |workspace, cx| {
             let result = work.await;
             _ = workspace.update(cx, |w, cx| {

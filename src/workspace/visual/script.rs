@@ -41,7 +41,7 @@ const CHECKS: u32 = 250_000;
 const TIME: Duration = Duration::from_millis(250);
 const TIMEOUT: &str = "Dashboard execution limit exceeded.";
 const TOO_LARGE: &str = "Computed data exceeds 2,000 rows, 512 columns or 4 MiB across cards.";
-// Allow one simple mark per possible input row. Count each path segment
+// Drawing work is bounded independently of input rows. Count each path segment
 // and each stroke or label of an axis to bound painting and hit testing.
 const MAX_PRIMITIVES: usize = 2_000;
 const AXIS_COST: usize = 1 + 5 + 5; // baseline, tick strokes and labels
