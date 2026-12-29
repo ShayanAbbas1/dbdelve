@@ -501,8 +501,8 @@ fn scratch_label(position: usize) -> String {
     }
 }
 
-/// Grids can have a live edit under the pointer. The first press
-/// selects the pane without changing a cell or firing a grid command.
+/// Scrolling follows the pointer without taking focus. Grids can have a live
+/// edit under the pointer, so the first press only selects the pane.
 fn inactive_preview(body: AnyElement, pane: usize, cx: &mut Context<Workspace>) -> AnyElement {
     div()
         .relative()
@@ -514,10 +514,10 @@ fn inactive_preview(body: AnyElement, pane: usize, cx: &mut Context<Workspace>) 
                 .top_0()
                 .left_0()
                 .size_full()
-                .occlude()
+                .block_mouse_except_scroll()
                 .debug_selector(|| "split-preview".into())
                 .cursor_pointer()
-                // Occlusion hides the parent hitbox from capture too.
+                // The overlay hides the parent hitbox from press capture too.
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |workspace, _, window, cx| {

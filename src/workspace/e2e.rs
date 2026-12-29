@@ -1906,6 +1906,54 @@ fn split_screen_keeps_both_buffers_and_runs_only_the_focused_one(cx: &mut TestAp
 }
 
 #[gpui::test]
+fn split_screen_scrolls_inactive_results_without_moving_focus(cx: &mut TestAppContext) {
+    use gpui_component::scroll::ScrollbarHandle as _;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_input(
+            "with recursive s(i) as (select 1 union all select i + 1 from s where i < 60) \
+             select i from s",
+        );
+        cx.simulate_keystrokes("secondary-enter");
+        settle(cx);
+        let scroll = query_tab(&workspace, cx, |tab, _, cx| {
+            tab.results.read(cx).vertical_scroll_handle.clone()
+        });
+        cx.simulate_keystrokes("secondary-k right");
+        settle(cx);
+        let active = workspace.read_with(cx, |w, _| w.active_pane);
+        let position = cx.debug_bounds("row-number-3").unwrap().center();
+        assert!(
+            cx.debug_bounds("split-preview")
+                .unwrap()
+                .contains(&position)
+        );
+        cx.simulate_mouse_move(position, None, gpui::Modifiers::default());
+        for delta in [
+            gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(-120.))),
+            gpui::ScrollDelta::Lines(gpui::point(0., -3.)),
+        ] {
+            let before = scroll.offset().y;
+            cx.simulate_event(gpui::ScrollWheelEvent {
+                position,
+                delta,
+                modifiers: gpui::Modifiers::default(),
+                touch_phase: gpui::TouchPhase::Moved,
+            });
+            settle(cx);
+            assert!(
+                scroll.offset().y < before,
+                "inactive results did not scroll"
+            );
+            assert_eq!(workspace.read_with(cx, |w, _| w.active_pane), active);
+            assert!(editor_has_keyboard(&workspace, cx));
+        }
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn split_screen_run_buttons_target_their_own_buffer_on_the_first_click(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite(cx);
