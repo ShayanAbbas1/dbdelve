@@ -292,8 +292,34 @@ fn staging(directory: &Path) -> io::Result<tempfile::NamedTempFile> {
     tempfile::NamedTempFile::new_in(directory)
 }
 
+#[cfg(unix)]
+fn verify_backup(file: &std::fs::File, path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let held = file.metadata()?;
+    let named = path.symlink_metadata()?;
+    if (held.dev(), held.ino()) != (named.dev(), named.ino()) {
+        return Err(io::Error::other(
+            "The backup file changed during publication.",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn publish(mut file: tempfile::NamedTempFile, path: &Path) -> io::Result<()> {
+    // A writable directory allows renaming even a 0600 file. Do not
+    // publish or unlink an observed replacement. The portable Unix rename
+    // takes a path, so recheck the destination against the still-open file.
+    if let Err(error) = verify_backup(file.as_file(), file.path()) {
+        file.disable_cleanup(true);
+        return Err(error);
+    }
+    let held = file.persist_noclobber(path).map_err(|error| error.error)?;
+    verify_backup(&held, path)
+}
+
 #[cfg(windows)]
-use windows_backup::staging;
+use windows_backup::{publish, staging};
 
 #[cfg(windows)]
 mod windows_backup {
@@ -317,8 +343,9 @@ mod windows_backup {
             TokenUser,
         },
         Storage::FileSystem::{
-            CREATE_NEW, CreateFileW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_TEMPORARY, FILE_GENERIC_READ,
-            FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            CREATE_NEW, CreateFileW, DELETE, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL,
+            FILE_DISPOSITION_INFO, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_RENAME_INFO,
+            FILE_SHARE_READ, FileDispositionInfo, FileRenameInfo, SetFileInformationByHandle,
         },
         System::{
             SystemServices::{ACCESS_ALLOWED_ACE_TYPE, SECURITY_DESCRIPTOR_REVISION},
@@ -326,7 +353,86 @@ mod windows_backup {
         },
     };
 
-    pub(super) fn staging(directory: &Path) -> io::Result<tempfile::NamedTempFile> {
+    pub(super) struct Staged {
+        inner: tempfile::NamedTempFile,
+        published: bool,
+    }
+
+    impl Staged {
+        pub(super) fn as_file(&self) -> &File {
+            self.inner.as_file()
+        }
+
+        #[cfg(test)]
+        pub(super) fn path(&self) -> &Path {
+            self.inner.path()
+        }
+    }
+
+    impl Drop for Staged {
+        fn drop(&mut self) {
+            if !self.published {
+                // No pathname cleanup. Even a renamed parent must not turn
+                // cancellation into deleting a different file.
+                let discard = FILE_DISPOSITION_INFO { DeleteFile: true };
+                // SAFETY: the handle stays open and discard has the layout
+                // and size required by FileDispositionInfo.
+                unsafe {
+                    SetFileInformationByHandle(
+                        self.as_file().as_raw_handle(),
+                        FileDispositionInfo,
+                        (&raw const discard).cast(),
+                        size_of_val(&discard) as u32,
+                    );
+                }
+            }
+        }
+    }
+
+    pub(super) fn publish(mut file: Staged, path: &Path) -> io::Result<()> {
+        let name: Vec<u16> = std::path::absolute(path)?
+            .as_os_str()
+            .encode_wide()
+            .collect();
+        if name.contains(&0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Invalid backup path.",
+            ));
+        }
+        let bytes = size_of_val(name.as_slice());
+        let length = u32::try_from(size_of::<FILE_RENAME_INFO>() + bytes)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Backup path too long."))?;
+        // The variable-length Windows structure needs pointer alignment.
+        // Zero initialization leaves ReplaceIfExists false and RootDirectory
+        // null, so a destination that appeared during the dump wins.
+        let mut storage = vec![0usize; (length as usize).div_ceil(size_of::<usize>())];
+        let info = storage.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+        // SAFETY: storage holds the fixed header and the UTF-16 name plus
+        // terminator. The same open handle that passed the ACL check, with
+        // DELETE access, supplies the source of the rename.
+        unsafe {
+            (*info).FileNameLength = bytes as u32;
+            std::ptr::copy_nonoverlapping(
+                name.as_ptr(),
+                (&raw mut (*info).FileName).cast(),
+                name.len(),
+            );
+            if SetFileInformationByHandle(
+                file.as_file().as_raw_handle(),
+                FileRenameInfo,
+                info.cast(),
+                length,
+            ) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        file.published = true;
+        Ok(())
+    }
+
+    pub(super) fn staging(directory: &Path) -> io::Result<Staged> {
         // An elevated token can default to a group as owner. Use the user
         // explicitly, both as owner and as the sole grantee. Protect the DACL
         // from inherited grants before the file exists, never after opening.
@@ -374,32 +480,38 @@ mod windows_backup {
             lpSecurityDescriptor: security,
             bInheritHandle: 0,
         };
-        let file = tempfile::Builder::new().make_in(directory, |path| {
-            let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-            if path[..path.len() - 1].contains(&0) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "Invalid backup path.",
-                ));
-            }
-            // SAFETY: the path is terminated and the descriptor, SID and ACL
-            // stay live through CreateFileW. File takes the sole owned handle.
-            unsafe {
-                let handle = CreateFileW(
-                    path.as_ptr(),
-                    FILE_GENERIC_READ | FILE_GENERIC_WRITE,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                    &attributes,
-                    CREATE_NEW,
-                    FILE_ATTRIBUTE_TEMPORARY,
-                    null_mut(),
-                );
-                if handle == INVALID_HANDLE_VALUE {
-                    return Err(io::Error::last_os_error());
+        let inner = tempfile::Builder::new()
+            .disable_cleanup(true)
+            .make_in(directory, |path| {
+                let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+                if path[..path.len() - 1].contains(&0) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Invalid backup path.",
+                    ));
                 }
-                Ok(File::from_raw_handle(handle))
-            }
-        })?;
+                // SAFETY: the path is terminated and the descriptor, SID and ACL
+                // stay live through CreateFileW. File takes the sole owned handle.
+                unsafe {
+                    let handle = CreateFileW(
+                        path.as_ptr(),
+                        FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE,
+                        FILE_SHARE_READ,
+                        &attributes,
+                        CREATE_NEW,
+                        FILE_ATTRIBUTE_NORMAL,
+                        null_mut(),
+                    );
+                    if handle == INVALID_HANDLE_VALUE {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(File::from_raw_handle(handle))
+                }
+            })?;
+        let file = Staged {
+            inner,
+            published: false,
+        };
         // Some file systems ignore security descriptors. Check the handle
         // before passing it to the child, while the staging file is empty.
         // SAFETY: the process user's SID is still in the live user buffer.
@@ -470,8 +582,7 @@ fn backup(mut command: Command, path: &Path, cancel: &AtomicBool) -> Result<(), 
     }
     file.as_file().sync_all().map_err(failed)?;
     check_cancel(cancel)?;
-    file.persist_noclobber(path).map_err(|e| failed(e.error))?;
-    Ok(())
+    publish(file, path).map_err(failed)
 }
 
 fn check_cancel(cancel: &AtomicBool) -> Result<(), String> {
@@ -613,6 +724,47 @@ mod tests {
     }
 
     #[test]
+    fn publication_never_replaces_a_late_destination_and_discards_the_partial() {
+        let directory = tempfile::tempdir().unwrap();
+        let staged = staging(directory.path()).unwrap();
+        let temporary = staged.path().to_owned();
+        let destination = directory.path().join("backup");
+        std::fs::write(&destination, b"existing").unwrap();
+        assert!(publish(staged, &destination).is_err());
+        assert_eq!(std::fs::read(destination).unwrap(), b"existing");
+        assert!(!temporary.exists());
+    }
+
+    #[test]
+    fn a_different_file_cannot_take_the_staged_backups_place() {
+        use std::io::Write;
+        let directory = tempfile::tempdir().unwrap();
+        let staged = staging(directory.path()).unwrap();
+        staged.as_file().write_all(b"original").unwrap();
+        let original = directory.path().join("moved");
+        let destination = directory.path().join("backup");
+        let moved = std::fs::rename(staged.path(), &original);
+        #[cfg(windows)]
+        {
+            assert!(moved.is_err());
+            publish(staged, &destination).unwrap();
+            assert_eq!(std::fs::read(destination).unwrap(), b"original");
+        }
+        #[cfg(unix)]
+        {
+            moved.unwrap();
+            let temporary = staged.path().to_owned();
+            std::fs::write(&temporary, b"replacement").unwrap();
+            assert!(publish(staged, &destination).is_err());
+            assert!(!destination.exists());
+            assert_eq!(std::fs::read(&temporary).unwrap(), b"replacement");
+            let held = std::fs::File::open(&original).unwrap();
+            std::os::unix::fs::symlink(original, &destination).unwrap();
+            assert!(verify_backup(&held, &destination).is_err());
+        }
+    }
+
+    #[test]
     #[cfg(windows)]
     fn shared_folder_read_access_never_reaches_the_staged_or_published_backup() {
         let directory = tempfile::tempdir().unwrap();
@@ -655,7 +807,7 @@ mod tests {
         let staged = staging(dir).unwrap();
         inspect(staged.path());
         let destination = dir.join("published.backup");
-        staged.persist_noclobber(&destination).unwrap();
+        publish(staged, &destination).unwrap();
         inspect(&destination);
     }
 
