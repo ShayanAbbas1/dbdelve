@@ -267,9 +267,9 @@ fn sample_into(
         columns: result.columns.clone(),
         rows: rows.to_vec(),
         bytes,
-        capped_from: result
-            .capped_from
-            .or_else(|| (result.rows.len() > limit).then_some(result.rows.len())),
+        capped_from: result.capped_from.or_else(|| {
+            (result.stopped.is_none() && result.rows.len() > limit).then_some(result.rows.len())
+        }),
         stopped: result.stopped,
         ..Default::default()
     };

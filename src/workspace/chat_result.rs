@@ -350,7 +350,7 @@ mod tests {
         let capture = |statement: &str, data: &db::QueryResult| {
             SnapshotRead::check("demo", &config, &connection, statement)
                 .map_err(String::from)?
-                .capture(data)
+                .capture(data, board_data::LIMIT)
         };
         let first = capture(sql, &result).unwrap();
         assert_eq!(first.id.len(), 32);

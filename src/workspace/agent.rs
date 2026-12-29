@@ -2639,15 +2639,8 @@ impl Workspace {
                     // transport that cannot enforce the local byte budget.
                     let eligible = self.agent.chat_reads.get(&id.0).is_some_and(|tag| {
                         tag.preview && self.chat_read_issue(tag, &resolved.id).is_none()
-                    }) && matches!(
-                        &resolved.config,
-                        ConnectionConfig::Postgres(_)
-                            | ConnectionConfig::MySql(_)
-                            | ConnectionConfig::MariaDb(_)
-                            | ConnectionConfig::SqlServer(_)
-                            | ConnectionConfig::Sqlite { .. }
-                            | ConnectionConfig::DuckDb { .. }
-                    ) && crate::sql::stoppable(engine, &sql)
+                    }) && resolved.config.supports_dashboard_preview()
+                        && crate::sql::stoppable(engine, &sql)
                         && crate::sql::agent_snapshot_read(&resolved.config, &sql).is_ok();
                     if !eligible {
                         self.agent_answered(id, Tool::ExecuteSql, Some(resolved.name), None, &reply,

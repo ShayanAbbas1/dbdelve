@@ -42,9 +42,8 @@ use crate::{
     sql::{AgentVerdict, agent_gate_on},
 };
 
-// ponytail: an agent is told the first hundred rows, and the tool takes no
-// count, so what a call can cost the model's context does not depend on what
-// the model asks for. The upgrade is a setting, if a user ever needs one.
+// Ordinary tool replies show up to 100 rows. Dashboard previews keep a
+// separate local snapshot and send at most five rows, regardless of its size.
 pub(crate) const AGENT_ROWS: usize = 100;
 
 // ponytail: the most rows of a plan that are read back. A real plan is tens of

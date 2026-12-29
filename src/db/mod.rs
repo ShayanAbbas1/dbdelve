@@ -1894,6 +1894,20 @@ pub enum ConnectionConfig {
 pub const DUCKDB_WRITE_REFUSED: &str = "Agents cannot write to DuckDB. Shared data files are read-only, and writes through a second connection to a database file could be lost.";
 
 impl ConnectionConfig {
+    /// The configured driver must support bounded snapshot fetches. Recheck
+    /// the live transport with Connection::bounds_preview_bytes before use.
+    pub(crate) fn supports_dashboard_preview(&self) -> bool {
+        matches!(
+            self,
+            Self::Postgres(_)
+                | Self::MySql(_)
+                | Self::MariaDb(_)
+                | Self::SqlServer(_)
+                | Self::Sqlite { .. }
+                | Self::DuckDb { .. }
+        )
+    }
+
     /// A Postgres profile that names no connection service.
     pub fn postgres(server: ServerConfig) -> Self {
         Self::Postgres(PostgresConfig {

@@ -51,7 +51,10 @@ fn dataset_summary(board: &Board) -> String {
 fn coverage(data: &db::QueryResult, visible: usize) -> String {
     let shown = group_thousands(visible as u64);
     let total = group_thousands(data.rows.len() as u64);
-    let loaded = if let Some(n) = data.capped_from.filter(|n| *n > data.rows.len()) {
+    let loaded = if let Some(n) = data
+        .capped_from
+        .filter(|n| data.stopped.is_none() && *n > data.rows.len())
+    {
         format!("{total} of {} rows loaded", group_thousands(n as u64))
     } else if data.stopped.is_some() || data.capped_from.is_some() {
         format!("{total} rows loaded · Partial result")
@@ -2295,16 +2298,25 @@ impl Studio {
                         .overflow_y_scroll()
                         .child(canvas.filters(busy, t, cx)),
                 );
+                let extended = canvas
+                    .sets
+                    .iter()
+                    .any(|s| s.data.rows.len() > board_data::LIMIT);
                 if canvas.board.refresh.is_some()
-                    && canvas
-                        .sets
-                        .iter()
-                        .any(|s| s.data.capped_from.is_some() || s.data.stopped.is_some())
+                    && (extended
+                        || canvas
+                            .sets
+                            .iter()
+                            .any(|s| s.data.capped_from.is_some() || s.data.stopped.is_some()))
                 {
                     body = body.child(div()
                         .debug_selector(|| "board-refresh-limits".into())
                         .text_color(visual::Tone::Warning.apply(t).accent)
-                        .child("This sample may grow on refresh. Each query can load 2,000 rows. All results must fit in 4 MiB."));
+                        .child(if extended {
+                            "Refresh replaces larger previews with at most the first 2,000 rows per query. All results must fit in 4 MiB."
+                        } else {
+                            "This sample may grow on refresh. Each query can load 2,000 rows. All results must fit in 4 MiB."
+                        }));
                 }
                 canvas.grid(&self.page_id, &self.viewport, busy, app, cx)
             }
@@ -2504,8 +2516,9 @@ mod tests {
         data.capped_from = Some(42);
         assert_eq!(coverage(&data, 2), "2 of 42 rows loaded");
         assert_eq!(coverage(&data, 1), "1 shown · 2 of 42 rows loaded");
-        data.capped_from = None;
         data.stopped = Some(db::Stopped::AtLimit);
+        assert_eq!(coverage(&data, 2), "2 rows loaded · Partial result");
+        data.capped_from = None;
         assert_eq!(coverage(&data, 2), "2 rows loaded · Partial result");
     }
 

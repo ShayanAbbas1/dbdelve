@@ -21,7 +21,7 @@ impl Reservation {
         let available = available()?;
         // Concurrent read lanes must not each promise the same free memory.
         IN_FLIGHT
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |other| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |other| {
                 fits(available, other, bytes).then(|| other + bytes)
             })
             .ok()?;
