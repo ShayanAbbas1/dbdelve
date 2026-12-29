@@ -4086,6 +4086,7 @@ mod tests {
         let cores = std::thread::available_parallelism().map_or(2, |cores| cores.get().max(2));
         let pool = BLOCKING_POOL_CAP + cores;
         let connection = db::Connection::open(db::ConnectionConfig::External(db::ExternalConfig {
+            options: Default::default(),
             plugin: db::echo::plugin(),
             speaks: db::Engine::Postgres,
             connection: "DSN=echo".to_owned(),

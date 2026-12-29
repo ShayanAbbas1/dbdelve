@@ -2778,9 +2778,8 @@ pub(crate) const GENERIC: EngineSpec = EngineSpec {
         truncate: Truncate::DeleteFrom,
         // Db2, like the standard, has no default `LIKE` escape.
         substring: SubstringMatch::LikePlain,
-        // `literal_offsets` only feeds Import Rows' date values, which no
-        // plugin target admits yet; false is the answer that cannot send an
-        // offset to a server whose timestamp literal takes none (Db2).
+        drafts: true,
+        // Db2's timestamp literal does not take an offset.
         literal_offsets: false,
         // Generic reads the list the human path always held: calls outside it need Read-write there. Hand-kept, no pin.
         builtin_functions: include_str!("functions/generic.txt"),

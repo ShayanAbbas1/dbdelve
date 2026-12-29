@@ -227,9 +227,14 @@ impl Host {
         // to credit.
         let query = matches!(
             request,
-            Request::Query { .. } | Request::Write { .. } | Request::Graph { .. }
+            Request::Query { .. }
+                | Request::QuerySets { .. }
+                | Request::Write { .. }
+                | Request::Graph { .. }
+                | Request::Change { .. }
         );
-        let credit = matches!(request, Request::Query { .. }).then_some(WINDOW as i64);
+        let credit = matches!(request, Request::Query { .. } | Request::QuerySets { .. })
+            .then_some(WINDOW as i64);
         {
             let mut routing = lock(&self.shared.routing);
             if let Some(cause) = &routing.reset {

@@ -1646,7 +1646,7 @@ pub fn relation_copies(
 ) -> [Vec<(&'static str, Option<String>)>; 2] {
     let engine = target.engine;
     let mut reads = vec![("Copy Name", Some(relation.to_string()))];
-    if target.copies_ddl() {
+    if target.copies_relation_ddl(kind) {
         reads.push(("Copy DDL", None));
     }
     if let Some(sql) = select_top_sql(engine, schema, relation) {

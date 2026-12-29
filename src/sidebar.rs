@@ -525,7 +525,10 @@ pub(crate) fn node_actions(kind: NodeKind, name: &str, target: Target) -> Vec<No
         // A target with no definition to write out has none to show.
         NodeKind::Relation(_) | NodeKind::Sequence => {
             let mut actions = vec![copy];
-            if target.copies_ddl() {
+            if match kind {
+                NodeKind::Relation(relation) => target.copies_relation_ddl(relation),
+                _ => target.copies_ddl(),
+            } {
                 actions.push(NodeAction::ShowDdl);
             }
             if target.lists_roles() {

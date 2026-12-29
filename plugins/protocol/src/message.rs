@@ -36,6 +36,12 @@ pub enum Request {
         sql: String,
         eligible: bool,
     },
+    /// Stream each result set with its own row cap. A boundary between
+    /// two sets reports the preceding set's total. End counts the last.
+    QuerySets {
+        sql: String,
+        limit: Option<u64>,
+    },
     Credit {
         bytes: u64,
     },
@@ -79,7 +85,46 @@ pub enum Request {
     Graph {
         schema: String,
     },
+    /// The host holds one session across the whole reviewed operation.
+    Transaction {
+        action: Transaction,
+    },
+    /// One checked grid mutation inside a verified transaction.
+    Change {
+        sql: String,
+    },
     Close,
+}
+
+pub const RESULT_SETS: &str = "result_sets";
+
+/// Bound the number of grids a single statement can allocate. Any
+/// additional sets are counted in End.more_sets, as in the old protocol.
+pub const MAX_RESULT_SETS: usize = 16;
+
+/// A boundary uses the same data credit as schemas and batches. Its
+/// prefix is disjoint from the Arrow IPC continuation marker.
+pub fn set_boundary(rows: u64) -> [u8; 12] {
+    let mut frame = *b"SET\0........";
+    frame[4..].copy_from_slice(&rows.to_le_bytes());
+    frame
+}
+
+pub fn preceding_rows(frame: &[u8]) -> Option<u64> {
+    Some(u64::from_le_bytes(
+        frame.strip_prefix(b"SET\0")?.try_into().ok()?,
+    ))
+}
+
+pub const TRANSACTIONS: &str = "transactions";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Transaction {
+    Begin,
+    Verify,
+    Commit,
+    Rollback,
 }
 
 /// Its own type so no `{:?}` of a request can put the password in a log.
@@ -142,6 +187,12 @@ pub enum Response {
         /// ending a read early keeps the session and any open transaction.
         stops_early: bool,
         optional: Vec<String>,
+    },
+    /// The driver confirmed the requested commit or rollback. Restoring
+    /// session settings can still fail, in which case the host retires it.
+    TransactionEnded {
+        committed: bool,
+        lost: bool,
     },
     /// A query's successful terminal frame.
     End {
@@ -230,6 +281,8 @@ pub struct Column {
     pub data_type: String,
     pub nullable: bool,
     pub default: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -359,6 +412,10 @@ mod tests {
                 sql: "SELECT 1 -- x".to_string(),
                 eligible: true,
             },
+            Request::QuerySets {
+                sql: "CALL reports()".into(),
+                limit: Some(200),
+            },
             Request::Credit { bytes: 1 << 20 },
             Request::Stop,
             Request::Cancel,
@@ -376,6 +433,12 @@ mod tests {
             },
             Request::Graph {
                 schema: "s".to_string(),
+            },
+            Request::Transaction {
+                action: Transaction::Verify,
+            },
+            Request::Change {
+                sql: "UPDATE t SET a=1 WHERE id=1".into(),
             },
             Request::Close,
         ];
@@ -407,6 +470,10 @@ mod tests {
                 driver: "libdb2.so".to_string(),
                 stops_early: false,
                 optional: Vec::new(),
+            },
+            Response::TransactionEnded {
+                committed: true,
+                lost: true,
             },
             Response::End {
                 rows: 1_000_000,
@@ -446,6 +513,7 @@ mod tests {
             },
             Response::Structure(Structure {
                 columns: vec![Column {
+                    comment: None,
                     name: "id".to_string(),
                     data_type: "INTEGER".to_string(),
                     nullable: false,
@@ -477,6 +545,7 @@ mod tests {
                 tables: vec![GraphTable {
                     name: "orders".to_string(),
                     columns: vec![Column {
+                        comment: None,
                         name: "account_id".to_string(),
                         data_type: "BIGINT".to_string(),
                         nullable: false,

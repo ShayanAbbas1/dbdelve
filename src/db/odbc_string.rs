@@ -591,8 +591,68 @@ fn verify(original: &str, rewritten: &str, local: SocketAddr) -> Result<(), Refu
     Ok(())
 }
 
+/// Keep the saved address intact. Only PostgreSQL's Database attribute
+/// is overridden, and the caller checks current_database() after login.
+pub(super) fn postgres_database(source: &str, name: &str) -> Result<String, Refusal> {
+    if name.is_empty()
+        || name.trim() != name
+        || name.contains([';', '{', '}', '='])
+        || name.chars().any(char::is_control)
+    {
+        return Err(Refusal(
+            "This database name cannot be represented safely in an ODBC connection string.".into(),
+        ));
+    }
+    if !source.contains('=') {
+        if source.contains([';', '{', '}']) {
+            return Err(Refusal(
+                "This DSN cannot be combined with a database name.".into(),
+            ));
+        }
+        return Ok(format!("DSN={source};Database={name}"));
+    }
+    let (attributes, error) = scan(source);
+    if let Some(reason) = error {
+        return Err(Refusal(reason.into()));
+    }
+    let mut found = attributes.iter().filter(|a| a.is(source, &["DATABASE"]));
+    let mut text = source.to_string();
+    if let Some(attribute) = found.next() {
+        if found.next().is_some() {
+            return Err(Refusal(
+                "Multiple Database attributes prevent switching databases.".into(),
+            ));
+        }
+        text.replace_range(attribute.span.clone(), name);
+    } else {
+        if !text.ends_with(';') {
+            text.push(';');
+        }
+        text.push_str(&format!("Database={name}"));
+    }
+    storable(&text)?;
+    Ok(text)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn database_override_changes_only_the_database() {
+        let source = "DRIVER={PostgreSQL Unicode};SERVER=db;Database=old;Port=5432";
+        assert_eq!(
+            super::postgres_database(source, "new").unwrap(),
+            source.replace("old", "new")
+        );
+        assert_eq!(
+            super::postgres_database("Sales", "new").unwrap(),
+            "DSN=Sales;Database=new"
+        );
+        for name in ["", "x;Server=other", "x\n", "{bad}", " new"] {
+            assert!(super::postgres_database(source, name).is_err());
+        }
+        assert!(super::postgres_database("Database=x;database=y", "new").is_err());
+    }
+
     use super::*;
 
     fn local() -> SocketAddr {

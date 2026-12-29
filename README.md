@@ -5,6 +5,9 @@ with GPUI, no Electron and no JVM: instant startup, friendly on your memory,
 and smooth scrolling through large tables where other clients crash or
 introduce limits.
 
+Use [native connections](#supported-databases) for Postgres, MySQL and SQLite,
+or [connect through ODBC](#connect-through-odbc) to **Google BigQuery,
+Amazon Redshift, IBM Db2, SAP HANA, Microsoft Access** and more.
 
 ## Community
 
@@ -72,12 +75,24 @@ Parquet files.
 
 [Connect to remote SQLite and Turso](docs/remote-sqlite.md) over SSH.
 
-Any other database with an ODBC driver is reachable through ODBC, with that
-driver installed: IBM Db2, SAP HANA, SAP ASE
-(Sybase), Informix, Teradata, Vertica, Exasol, Firebird, Amazon Redshift,
-Google BigQuery, Apache Hive, Trino and Presto, Dremio,
-InterSystems IRIS, Microsoft Access and more. See
-[Connecting through ODBC](docs/odbc.md).
+### Connect through ODBC
+
+DBDelve includes an ODBC bridge. Install a compatible driver for your
+database, then [choose **ODBC** when adding a connection](docs/odbc.md).
+
+| Category | Examples |
+| --- | --- |
+| Cloud analytics | Google BigQuery, Amazon Redshift, Amazon Athena, Azure Synapse Analytics |
+| Enterprise databases | IBM Db2, SAP HANA, SAP ASE (Sybase), Informix, InterSystems IRIS |
+| Data warehouses | Teradata, Vertica, Exasol, IBM Netezza |
+| Distributed SQL | Apache Hive, Spark SQL, Trino, Presto, Dremio |
+| Desktop and embedded databases | Microsoft Access, FileMaker, Firebird |
+
+**Over 100 database systems** list ODBC as an access method in a
+[snapshot of DB-Engines data][odbc-coverage], including some of the native
+engines above. Driver availability and features vary by platform.
+
+[odbc-coverage]: https://github.com/birdflyi/db_engines_ranking_table_crawling/blob/2087c17d801cc9253d1e11d66ff053855f583969/data/db_engines_ranking_table_full/dbms_info_crawling_202611_raw.csv
 
 ![The welcome screen: paste a connection URL or pick one of the engines, import from DBeaver or TablePlus, or pick a theme](assets/screenshots/welcome.png)
 
