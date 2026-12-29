@@ -2688,13 +2688,21 @@ impl ConnectionConfig {
                 account.database.clone(),
                 account.user.clone(),
             ],
-            Self::External(external) => vec![
-                external.plugin.id.to_string(),
-                external.connection.clone(),
-                // Distinguish even a tunnel-shaped login from an old snapshot
-                // whose key went straight from connection string to tunnel.
-                format!("user {}", external.user),
-            ],
+            Self::External(external) => {
+                let mut parts = vec![
+                    external.plugin.id.to_string(),
+                    external.connection.clone(),
+                    // Distinguish even a tunnel-shaped login from an old snapshot
+                    // whose key went straight from connection string to tunnel.
+                    format!("user {}", external.user),
+                ];
+                // A driver can override the DSN's database without changing the
+                // connection string. Keep existing keys for unmodified DSNs.
+                if let Some(database) = self.database().filter(|name| !name.is_empty()) {
+                    parts.push(format!("database {database}"));
+                }
+                parts
+            }
         };
         place
             .into_iter()
@@ -9453,6 +9461,24 @@ mod tests {
             assert!(stored.retargets(&other));
             assert_ne!(stored.snapshot_key(), other.snapshot_key());
         }
+    }
+
+    #[test]
+    fn odbc_snapshot_key_follows_the_selected_database() {
+        let mut profile = every_shape()
+            .into_iter()
+            .find(|c| matches!(c, ConnectionConfig::External(_)))
+            .unwrap();
+        let ConnectionConfig::External(external) = &mut profile else {
+            unreachable!()
+        };
+        external.speaks = Engine::Postgres;
+        let mut other = profile.clone();
+        other.set_database("other".into());
+        let switched = profile.target().switches_database();
+        assert_eq!(other.database() == Some("other"), switched);
+        assert_eq!(profile.retargets(&other), switched);
+        assert_eq!(profile.snapshot_key() != other.snapshot_key(), switched);
     }
 
     #[test]
