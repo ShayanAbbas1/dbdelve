@@ -59,6 +59,7 @@ destination and run the whole script when ready.
 - Snowflake uses a database clone.
 - SQLite asks for a new file and prepares a VACUUM INTO statement.
 - MySQL and MariaDB copy visible base tables and columns on the server.
+  DBDelve refuses databases containing system-versioned tables to avoid dropping history.
   Metadata scripts over 2 MiB are refused. Each table is copied separately. Foreign keys, views, routines, triggers
   and grants are excluded. An error can leave a partial database.
   If a row has a zero in an AUTO_INCREMENT column, enable
