@@ -72,9 +72,14 @@ fn connect(path: Option<&Path>) -> Result<Connection> {
         Some(path) => {
             // SQLite's default creation permissions can expose the transcript
             // to other users. Create the empty file privately before opening it.
-            if let Some(folder) = path.parent() {
-                fs::create_dir_all(folder).map_err(|_| FAILED)?;
-            }
+            // SQLite applies NOFOLLOW to every component, including /tmp
+            // on macOS. Resolve ancestors only, never the transcript itself.
+            let folder = path.parent().ok_or(FAILED)?;
+            fs::create_dir_all(folder).map_err(|_| FAILED)?;
+            let path = folder
+                .canonicalize()
+                .map_err(|_| FAILED)?
+                .join(path.file_name().ok_or(FAILED)?);
             let mut options = fs::OpenOptions::new();
             options.write(true).create_new(true);
             #[cfg(unix)]
@@ -82,12 +87,12 @@ fn connect(path: Option<&Path>) -> Result<Connection> {
                 use std::os::unix::fs::OpenOptionsExt;
                 options.mode(0o600);
             }
-            match options.open(path) {
+            match options.open(&path) {
                 Ok(_) => (),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
                 Err(_) => return Err(FAILED),
             }
-            let metadata = fs::symlink_metadata(path).map_err(|_| FAILED)?;
+            let metadata = fs::symlink_metadata(&path).map_err(|_| FAILED)?;
             if !metadata.is_file() {
                 return Err(FAILED);
             }
@@ -443,6 +448,21 @@ impl Library {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn history_allows_a_symlinked_parent_but_never_a_symlinked_file() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("link");
+        symlink(dir.path(), &link).unwrap();
+        let file = link.join("nested").join(FILE);
+        drop(connect(Some(&file)).unwrap());
+        drop(connect(Some(&file)).unwrap());
+        let other = link.join("other");
+        symlink(&file, &other).unwrap();
+        assert!(connect(Some(&other)).is_err());
+    }
 
     #[cfg(unix)]
     #[test]

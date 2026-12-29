@@ -1734,6 +1734,7 @@ impl Turn {
             .child(
                 div().flex().justify_end().child(
                     div()
+                        .debug_selector(move || format!("chat-question-{index}"))
                         .max_w(gpui::relative(0.94))
                         .min_w_0()
                         .rounded(px(layout::RADIUS_PANEL))
@@ -1748,7 +1749,20 @@ impl Turn {
                                     cx,
                                 ))
                             } else {
-                                bubble.child(self.question.clone())
+                                bubble
+                                    .on_mouse_down(gpui::MouseButton::Left, {
+                                        let focus = workspace.focus.clone();
+                                        move |_, window, cx| focus.focus(window, cx)
+                                    })
+                                    .on_mouse_move(|event, window, _| {
+                                        if event.pressed_button == Some(gpui::MouseButton::Left) {
+                                            window.refresh();
+                                        }
+                                    })
+                                    .child(gpui_base::SelectableText::new(
+                                        ("sent-prompt", index),
+                                        self.question.clone(),
+                                    ))
                             }
                         })
                         .when(self.source.is_some(), |bubble| {

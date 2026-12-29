@@ -58100,6 +58100,14 @@ fn chat_history_survives_panel_teardown_only_after_opt_in(cx: &mut TestAppContex
     use super::acp::{Connection, Event};
     use tokio::sync::mpsc;
     store::tests::with_home(|| {
+        // Exercise macOS-style symlinked ancestors even on Linux.
+        #[cfg(unix)]
+        {
+            let path = store::dbdelve_directory().unwrap();
+            let real = path.with_extension("real");
+            std::fs::create_dir_all(&real).unwrap();
+            std::os::unix::fs::symlink(&real, path).unwrap();
+        }
         let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
         resize_to(&workspace, cx, 1150., false);
         workspace.update(cx, |w, cx| {
@@ -58181,6 +58189,50 @@ fn chat_history_survives_panel_teardown_only_after_opt_in(cx: &mut TestAppContex
         click_selector(cx, "chat-history-confirm");
         restart(cx);
         assert!(cx.debug_bounds("chat-open-0").is_none());
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn chat_sent_prompt_can_be_selected_and_copied(cx: &mut TestAppContext) {
+    use super::acp::{Connection, Event};
+    use tokio::sync::mpsc;
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        resize_to(&workspace, cx, 1150., false);
+        workspace.update(cx, |w, cx| w.set_ai_features(true, cx));
+        settle(cx);
+        click_selector(cx, "agent-chat");
+        let (prompts, mut sent) = mpsc::channel(1);
+        let (peer, events) = mpsc::channel(2);
+        workspace.update(cx, |w, cx| {
+            w.chat
+                .as_mut()
+                .unwrap()
+                .listen(Connection { prompts, events }, cx)
+        });
+        let question = "Show **raw** totals";
+        cx.simulate_input(question);
+        click_selector(cx, "send-chat");
+        assert_eq!(sent.try_recv().unwrap(), question);
+        peer.try_send(Event::Text("Done".into())).unwrap();
+        peer.try_send(Event::Done(true)).unwrap();
+        settle(cx);
+        let bounds = cx.debug_bounds("chat-question-0").unwrap();
+        drag(
+            cx,
+            gpui::point(
+                bounds.left() + gpui::px(theme::layout::SPACE_MD + 1.),
+                bounds.center().y,
+            ),
+            gpui::point(
+                bounds.right() - gpui::px(theme::layout::SPACE_MD),
+                bounds.center().y,
+            ),
+        );
+        cx.simulate_keystrokes("secondary-c");
+        settle(cx);
+        assert_eq!(clipboard_text(cx), question);
         quit(workspace, cx);
     });
 }

@@ -82,7 +82,7 @@ impl Adapter {
             label: "Cursor",
             program: "cursor-agent",
             guide: "https://cursor.com/docs/cli/installation",
-            args: &["acp"],
+            args: &["--trust", "acp"],
             missing: "DBDelve couldn’t find the Cursor CLI. Follow the setup steps and check again.",
             sign_in_command: "cursor-agent login",
             sign_in: "Sign in to Cursor with “cursor-agent login” in a terminal, then start a new chat.",
@@ -795,6 +795,13 @@ impl<'a, W: AsyncWrite + Unpin, R: AsyncBufRead + Unpin> Peer<'a, W, R> {
                             "initialize" => {
                                 "The adapter rejected ACP initialization. Check that it supports ACP v1."
                             }
+                            "session/new"
+                                if self.adapter.program == "cursor-agent"
+                                    && error["code"] == -32600
+                                    && error["message"] == "Workspace Trust Required" =>
+                            {
+                                "Cursor requires workspace trust for this chat. Update the Cursor CLI and start a new chat."
+                            }
                             "session/new" if with_mcp => {
                                 "The adapter rejected session setup. Check sign-in or start a new chat and turn off database tools."
                             }
@@ -1103,7 +1110,7 @@ mod tests {
             ("Claude Code", "claude-agent-acp", &[]),
             ("OpenCode", "opencode", &["acp"]),
             ("Antigravity", "agy", &["acp", "--process-per-session"]),
-            ("Cursor", "cursor-agent", &["acp"]),
+            ("Cursor", "cursor-agent", &["--trust", "acp"]),
         ];
         assert_eq!(Adapter::ALL.len(), expected.len());
         for (adapter, (label, program, args)) in Adapter::ALL.into_iter().zip(expected) {
@@ -1403,6 +1410,28 @@ mod tests {
         let oversized = json!({"toolCall":{"title":"Read","rawInput":"x".repeat(16384)},"options":[{"kind":"allow_once","optionId":"once"}]});
         assert_eq!(peer.permission(&oversized, None).await.unwrap(), None);
         assert!(matches!(updates.try_recv(), Ok(Event::Tool(_))));
+    }
+
+    #[tokio::test]
+    async fn cursor_workspace_trust_error_is_not_a_sign_in_failure() {
+        let adapter = Adapter::ALL
+            .into_iter()
+            .find(|a| a.label() == "Cursor")
+            .unwrap();
+        let (events, _) = mpsc::channel(1);
+        let error = json!({"jsonrpc":"2.0","id":2,"error":{"code":-32600,"message":"Workspace Trust Required","data":"secret"}});
+        let wire = format!("{error}\n");
+        let mut peer = Peer::new(adapter, tokio::io::sink(), wire.as_bytes(), &events);
+        let issue = peer
+            .call(2, "session/new", json!({"mcpServers":[]}))
+            .await
+            .unwrap_err();
+        assert!(
+            issue.contains("workspace trust")
+                && !issue.contains("sign-in")
+                && !issue.contains("secret"),
+            "{issue}"
+        );
     }
 
     #[tokio::test]

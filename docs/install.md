@@ -405,7 +405,7 @@ runs a shell to load aliases or execute a `.cmd` file.
 | Claude Code | [Claude Code](https://code.claude.com/docs/en/setup) | `claude` in streaming mode | `claude auth login` |
 | OpenCode | [OpenCode CLI](https://opencode.ai/docs/) | `opencode acp` | `opencode auth login` |
 | Antigravity | [Antigravity CLI](https://antigravity.google/docs/cli/overview) | `agy acp --process-per-session` | `agy acp --login` |
-| Cursor | [Cursor CLI](https://cursor.com/docs/cli/installation) | `cursor-agent acp` | `cursor-agent login` |
+| Cursor | [Cursor CLI](https://cursor.com/docs/cli/installation) | `cursor-agent --trust acp` | `cursor-agent login` |
 
 If the Codex or Claude Code CLI is absent, DBDelve can also use an
 existing `codex-acp` or `claude-agent-acp` connector. The picker shows
