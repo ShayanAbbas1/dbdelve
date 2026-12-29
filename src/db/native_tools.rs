@@ -287,13 +287,180 @@ fn mysql(
     Ok(())
 }
 
+#[cfg(not(windows))]
+fn staging(directory: &Path) -> io::Result<tempfile::NamedTempFile> {
+    tempfile::NamedTempFile::new_in(directory)
+}
+
+#[cfg(windows)]
+use windows_backup::staging;
+
+#[cfg(windows)]
+mod windows_backup {
+    use std::fs::File;
+    use std::io;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::path::Path;
+    use std::ptr::null_mut;
+
+    use windows_sys::Win32::{
+        Foundation::{INVALID_HANDLE_VALUE, LocalFree},
+        Security::{
+            ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, AddAccessAllowedAce,
+            Authorization::{GetSecurityInfo, SE_FILE_OBJECT},
+            DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetSecurityDescriptorControl,
+            GetTokenInformation, InitializeAcl, InitializeSecurityDescriptor,
+            OWNER_SECURITY_INFORMATION, PSID, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES,
+            SECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE, SetSecurityDescriptorControl,
+            SetSecurityDescriptorDacl, SetSecurityDescriptorOwner, TOKEN_QUERY, TOKEN_USER,
+            TokenUser,
+        },
+        Storage::FileSystem::{
+            CREATE_NEW, CreateFileW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_TEMPORARY, FILE_GENERIC_READ,
+            FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        },
+        System::{
+            SystemServices::{ACCESS_ALLOWED_ACE_TYPE, SECURITY_DESCRIPTOR_REVISION},
+            Threading::{GetCurrentProcess, OpenProcessToken},
+        },
+    };
+
+    pub(super) fn staging(directory: &Path) -> io::Result<tempfile::NamedTempFile> {
+        // An elevated token can default to a group as owner. Use the user
+        // explicitly, both as owner and as the sole grantee. Protect the DACL
+        // from inherited grants before the file exists, never after opening.
+        let mut token = null_mut();
+        let mut user = [0usize;
+            (size_of::<TOKEN_USER>() + SECURITY_MAX_SID_SIZE as usize).div_ceil(size_of::<usize>())];
+        let mut entries = [0u32;
+            (size_of::<ACL>() + size_of::<ACCESS_ALLOWED_ACE>() + SECURITY_MAX_SID_SIZE as usize)
+                .div_ceil(4)];
+        let acl = entries.as_mut_ptr().cast();
+        let mut descriptor = SECURITY_DESCRIPTOR::default();
+        let security = (&raw mut descriptor).cast();
+        // SAFETY: both variable-length buffers are aligned for their headers
+        // and sized for a maximum-length SID. The descriptor borrows them
+        // only during this function. OwnedHandle closes the token once.
+        let sid = unsafe {
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let token = OwnedHandle::from_raw_handle(token);
+            if GetTokenInformation(
+                token.as_raw_handle(),
+                TokenUser,
+                user.as_mut_ptr().cast(),
+                size_of_val(&user) as u32,
+                &mut 0,
+            ) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            let sid = (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid;
+            if InitializeAcl(acl, size_of_val(&entries) as u32, ACL_REVISION) == 0
+                || AddAccessAllowedAce(acl, ACL_REVISION, FILE_ALL_ACCESS, sid) == 0
+                || InitializeSecurityDescriptor(security, SECURITY_DESCRIPTOR_REVISION) == 0
+                || SetSecurityDescriptorOwner(security, sid, 0) == 0
+                || SetSecurityDescriptorDacl(security, 1, acl, 0) == 0
+                || SetSecurityDescriptorControl(security, SE_DACL_PROTECTED, SE_DACL_PROTECTED) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            sid
+        };
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: security,
+            bInheritHandle: 0,
+        };
+        let file = tempfile::Builder::new().make_in(directory, |path| {
+            let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+            if path[..path.len() - 1].contains(&0) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Invalid backup path.",
+                ));
+            }
+            // SAFETY: the path is terminated and the descriptor, SID and ACL
+            // stay live through CreateFileW. File takes the sole owned handle.
+            unsafe {
+                let handle = CreateFileW(
+                    path.as_ptr(),
+                    FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    &attributes,
+                    CREATE_NEW,
+                    FILE_ATTRIBUTE_TEMPORARY,
+                    null_mut(),
+                );
+                if handle == INVALID_HANDLE_VALUE {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(File::from_raw_handle(handle))
+            }
+        })?;
+        // Some file systems ignore security descriptors. Check the handle
+        // before passing it to the child, while the staging file is empty.
+        // SAFETY: the process user's SID is still in the live user buffer.
+        if !unsafe { private(file.as_file(), sid) } {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Choose a folder that supports private Windows file permissions.",
+            ));
+        }
+        Ok(file)
+    }
+
+    /// # Safety
+    /// `user` points to a valid SID for the duration of the call.
+    unsafe fn private(file: &File, user: PSID) -> bool {
+        let mut owner = null_mut();
+        let mut acl = null_mut();
+        let mut descriptor = null_mut();
+        let mut control = 0;
+        let mut ace = null_mut();
+        // SAFETY: GetSecurityInfo owns the returned SID and ACL in one
+        // allocation. Access them only on success and before LocalFree.
+        unsafe {
+            if GetSecurityInfo(
+                file.as_raw_handle(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                &mut owner,
+                null_mut(),
+                &mut acl,
+                null_mut(),
+                &mut descriptor,
+            ) != 0
+            {
+                return false;
+            }
+            let restricted = !owner.is_null()
+                && EqualSid(owner, user) != 0
+                && GetSecurityDescriptorControl(descriptor, &mut control, &mut 0) != 0
+                && control & SE_DACL_PROTECTED != 0
+                && !acl.is_null()
+                && (*acl).AceCount == 1
+                && GetAce(acl, 0, &mut ace) != 0
+                && (*ace.cast::<ACCESS_ALLOWED_ACE>()).Header.AceType as u32
+                    == ACCESS_ALLOWED_ACE_TYPE
+                && EqualSid(
+                    (&raw mut (*ace.cast::<ACCESS_ALLOWED_ACE>()).SidStart).cast(),
+                    user,
+                ) != 0;
+            LocalFree(descriptor);
+            restricted
+        }
+    }
+}
+
 fn backup(mut command: Command, path: &Path, cancel: &AtomicBool) -> Result<(), String> {
     let failed = |e: io::Error| format!("Could not write the backup: {e}");
     if path.try_exists().map_err(failed)? {
         return Err("Choose a new file. A backup will not replace an existing file.".into());
     }
-    let file =
-        tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new("."))).map_err(failed)?;
+    let file = staging(path.parent().unwrap_or(Path::new("."))).map_err(failed)?;
     command
         .stdin(Stdio::null())
         .stdout(file.as_file().try_clone().map_err(failed)?);
@@ -443,6 +610,53 @@ mod tests {
                 .native_command(NativeTool::Full, Mode::Full)
                 .is_err()
         );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn shared_folder_read_access_never_reaches_the_staged_or_published_backup() {
+        let directory = tempfile::tempdir().unwrap();
+        let dir = directory.path();
+        // Use the well-known Everyone SID so this works on localized Windows.
+        assert!(
+            Command::new("icacls.exe")
+                .arg(dir)
+                .args(["/grant", "*S-1-1-0:(OI)(CI)(R)"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let ordinary = dir.join("ordinary");
+        std::fs::write(&ordinary, b"control").unwrap();
+        let inspect = |path: &Path| {
+            let result = Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-Command", r#"
+                    $ErrorActionPreference = 'Stop'
+                    $sid = [System.Security.Principal.SecurityIdentifier]
+                    $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+                    $shared = Get-Acl -LiteralPath $env:CONTROL_FILE
+                    $inherited = $shared.GetAccessRules($false,$true,$sid)
+                    if ('S-1-1-0' -notin $inherited.IdentityReference.Value) { throw 'Control did not inherit Everyone read' }
+                    $acl = Get-Acl -LiteralPath $env:BACKUP_FILE
+                    $rules = $acl.GetAccessRules($true,$true,$sid)
+                    if (!$acl.AreAccessRulesProtected -or $acl.GetOwner($sid) -ne $me -or
+                        $rules.Count -ne 1 -or $rules[0].IdentityReference -ne $me -or
+                        $rules[0].AccessControlType -ne 'Allow') { throw 'Expected only the current user' }
+                "#])
+                .env("CONTROL_FILE", &ordinary)
+                .env("BACKUP_FILE", path)
+                .output().unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        };
+        let staged = staging(dir).unwrap();
+        inspect(staged.path());
+        let destination = dir.join("published.backup");
+        staged.persist_noclobber(&destination).unwrap();
+        inspect(&destination);
     }
 
     #[test]

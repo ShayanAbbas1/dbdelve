@@ -56267,6 +56267,15 @@ fn native_restore_is_bound_to_the_connection_and_requires_confirmation(cx: &mut 
             profile.config.server_mut().unwrap().host = "db.example".into();
             assert_eq!(super::database_tools(profile).len(), 5);
         });
+        cx.simulate_keystrokes("secondary-shift-p");
+        settle(cx);
+        cx.simulate_input("Database Tools");
+        settle(cx);
+        workspace.read_with(cx, |workspace, cx| {
+            let palette = workspace.palette.as_ref().unwrap().read(cx);
+            assert!(palette.matched_labels().contains(&"Restore Database…"));
+        });
+        press(cx, "escape");
         restore(cx);
         assert!(!cx.did_prompt_for_paths());
         workspace.update(cx, |workspace, _| {
@@ -56282,6 +56291,23 @@ fn native_restore_is_bound_to_the_connection_and_requires_confirmation(cx: &mut 
         let prompt = platform_prompt(cx).unwrap();
         assert!(prompt.contains("archive.backup") && prompt.contains("db.example"));
         answer_platform_prompt(cx, "Cancel");
+        restore(cx);
+        cx.simulate_path_prompt_response(|_| Some(vec![path.clone()]));
+        settle(cx);
+        workspace.update(cx, |workspace, _| {
+            workspace.profile_mut().unwrap().mode = Mode::ReadWrite;
+        });
+        answer_platform_prompt(cx, "Restore");
+        workspace.update(cx, |workspace, _| {
+            let profile = workspace.profile_mut().unwrap();
+            assert!(profile.session.native_job.is_none());
+            // Distinguish the workspace refusal from the utility's own check.
+            assert_eq!(
+                profile.session.notice.as_deref(),
+                Some("Switch to Full access before restoring a database.")
+            );
+            profile.mode = Mode::Full;
+        });
         restore(cx);
         cx.simulate_path_prompt_response(|_| Some(vec![path]));
         settle(cx);
@@ -56299,6 +56325,61 @@ fn native_restore_is_bound_to_the_connection_and_requires_confirmation(cx: &mut 
                     .unwrap()
                     .contains("connection changed")
             );
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn native_restore_rereads_the_front_bound_preview(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = two_databases_each_holding_t(cx);
+        click_t_under(&workspace, cx, "other");
+        workspace.update(cx, |workspace, cx| {
+            let index = workspace.active.unwrap();
+            let connection = workspace.profile().unwrap().connection().unwrap();
+            connection
+                .query(
+                    "UPDATE other.main.t SET name = 'restored'",
+                    &CancelToken::default(),
+                    Fetch::default(),
+                )
+                .unwrap();
+            workspace.refresh_restored_database(index, "other".into(), cx);
+        });
+        settle(cx);
+        assert_eq!(
+            front_object_database_and_cell(&workspace, cx),
+            Some((Some("other".into()), Some("restored".into())))
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn native_job_holds_profile_removal_and_quit_confirmation(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        workspace.update_in(cx, |workspace, window, cx| {
+            let index = workspace.active.unwrap();
+            workspace.profile_mut().unwrap().session.native_job = Some(crate::session::NativeJob {
+                tool: crate::db::NativeTool::Full,
+                cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            });
+            workspace.quit_prompt = true;
+            workspace.confirm_quit(cx);
+            assert!(workspace.quit_prompt);
+            workspace.remove_profile(index, window, cx);
+            assert!(
+                workspace
+                    .profile_mut()
+                    .unwrap()
+                    .session
+                    .native_job
+                    .take()
+                    .is_some()
+            );
+            workspace.cancel_quit(cx);
         });
         quit(workspace, cx);
     });
