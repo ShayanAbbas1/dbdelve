@@ -319,8 +319,8 @@ impl Workspace {
                 };
                 let profile = &mut workspace.profiles[index];
                 profile.session.native_job = None;
-                let refresh = result.is_ok()
-                    && tool == NativeTool::Restore
+                // A failed or cancelled utility can already have committed changes.
+                let refresh = tool == NativeTool::Restore
                     && profile.generation == request.generation
                     && profile.connection().is_some();
                 profile.session.notice = Some(match result {
