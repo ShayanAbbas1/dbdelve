@@ -8,6 +8,22 @@ use crate::db::{
 };
 
 impl Engine {
+    /// A drafted statement may be run under either backslash mode. Carry
+    /// text containing escapes as bytes with an explicit character set.
+    pub(crate) fn copy_text_literal(self, text: &str) -> Option<String> {
+        if matches!(self, Engine::MySql | Engine::MariaDb) && text.contains(['\\', '\0']) {
+            use std::fmt::Write;
+            let mut literal = String::from("CONVERT(X'");
+            for byte in text.bytes() {
+                write!(literal, "{byte:02X}").unwrap();
+            }
+            literal.push_str("' USING utf8mb4)");
+            Some(literal)
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn renumbers_zero(self) -> bool {
         matches!(self, Engine::MySql | Engine::MariaDb)
     }
@@ -53,6 +69,11 @@ impl Target {
         use sqlparser::{ast::Statement, dialect::MySqlDialect, parser::Parser};
 
         let refused = "The table definition cannot be safely qualified for this destination.";
+        if create.contains('\\') {
+            return Err(
+                "The table definition contains backslash escapes that depend on the destination SQL mode.",
+            );
+        }
         if !self.copy_names_database() || database.is_empty() || database.contains(char::is_control)
         {
             return Err(refused);

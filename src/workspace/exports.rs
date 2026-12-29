@@ -1341,7 +1341,7 @@ fn stream(
     progress: &ExportProgress,
 ) -> Result<usize, Ended> {
     let feed = if sink.target.batch {
-        Feed::for_table_copy(HELD_ROWS)
+        Feed::for_table_copy(HELD_ROWS, &sink.target.computed)
     } else {
         Feed::bounded(HELD_ROWS)
     };

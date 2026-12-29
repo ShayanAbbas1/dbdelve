@@ -2067,18 +2067,24 @@ fn ran(
             // The exporter selects literal syntax from the declared type,
             // but SQLite can store a different class in every row. Check
             // before rendering loses the distinction between 42 and '42'.
-            let copy_types = fetch.feed.filter(|feed| feed.0.table_copy).map(|_| {
-                columns
-                    .iter()
-                    .map(|column| {
-                        let ty = column.data_type.as_deref().unwrap_or_default();
-                        (
-                            Engine::Sqlite.is_binary_type(ty),
-                            Engine::Sqlite.is_numeric_type(ty),
-                        )
-                    })
-                    .collect::<Vec<_>>()
-            });
+            let copy_types = fetch
+                .feed
+                .and_then(|feed| feed.0.copy_computed.as_ref())
+                .map(|computed| {
+                    columns
+                        .iter()
+                        .map(|column| {
+                            if computed.contains(&column.name) {
+                                return None;
+                            }
+                            let ty = column.data_type.as_deref().unwrap_or_default();
+                            Some((
+                                Engine::Sqlite.is_binary_type(ty),
+                                Engine::Sqlite.is_numeric_type(ty),
+                            ))
+                        })
+                        .collect::<Vec<_>>()
+                });
             let mut described: Vec<ProbedColumn> = statement
                 .columns_with_metadata()
                 .iter()
@@ -2142,8 +2148,9 @@ fn ran(
                     let value = row
                         .get_ref(index)
                         .map_err(|error| query_error(&error, sql))?;
-                    if let Some(types) = &copy_types {
-                        let (binary, numeric) = types[index];
+                    if let Some((binary, numeric)) =
+                        copy_types.as_ref().and_then(|types| types[index])
+                    {
                         let safe = match value {
                             ValueRef::Null => true,
                             ValueRef::Blob(_) => binary,

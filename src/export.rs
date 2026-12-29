@@ -211,7 +211,16 @@ impl Inserts {
         let values = self
             .written
             .iter()
-            .map(|(index, column)| insert_literal(self.engine, row.get(*index), column, false))
+            .map(|(index, column)| {
+                let value = row.get(*index);
+                if self.batch
+                    && let Some(literal) =
+                        value.and_then(|text| self.engine.copy_text_literal(text))
+                {
+                    return literal;
+                }
+                insert_literal(self.engine, value, column, false)
+            })
             .collect::<Vec<_>>()
             .join(", ");
         Ok(values)
@@ -1633,6 +1642,25 @@ mod tests {
         let mut writer = writer(Format::Inserts, Engine::Postgres, target, &result.columns);
         writer.rows(&result.rows, &[]).unwrap();
         String::from_utf8(writer.finish().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn review_escapes_are_independent_of_destination_sql_mode() {
+        let target = InsertTarget {
+            batch: true,
+            ..InsertTarget::default()
+        };
+        for engine in [Engine::MySql, Engine::MariaDb] {
+            let mut writer = writer(Format::Inserts, engine, &target, &[column("note")]);
+            writer
+                .rows(&rows(vec![vec![Some("a\\b\0李".into())]]), &[])
+                .unwrap();
+            let sql = String::from_utf8(writer.finish().unwrap()).unwrap();
+            assert!(
+                sql.contains("CONVERT(X'615C6200E69D8E' USING utf8mb4)"),
+                "{sql}"
+            );
+        }
     }
 
     #[test]

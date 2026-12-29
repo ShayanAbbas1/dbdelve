@@ -10,21 +10,23 @@ use crate::sidebar::{NodeKind, SelectedNode};
 pub(super) struct TableCopy {
     name: Option<Entity<InputState>>,
     source_generation: u64,
-    reading: Option<Arc<ExportProgress>>,
+    reading: Option<(String, Arc<ExportProgress>)>,
     problem: Option<String>,
 }
 
 impl SchemaExportDialog {
-    pub(crate) fn preparing_copy(&self) -> bool {
+    pub(crate) fn copy_destination(&self) -> Option<&str> {
         self.copy
+            .as_ref()?
+            .reading
             .as_ref()
-            .is_some_and(|copy| copy.reading.is_some())
+            .map(|(id, _)| id.as_str())
     }
 }
 
 impl Drop for TableCopy {
     fn drop(&mut self) {
-        if let Some(progress) = &self.reading {
+        if let Some((_, progress)) = &self.reading {
             progress.cancelled.store(true, Ordering::Relaxed);
         }
     }
@@ -408,9 +410,17 @@ impl Workspace {
                     &[],
                 )?)?;
             }
-            profile.connection().ok_or("The connection is closed.")
+            let binding = crate::session::Binding::for_target(
+                destination.config.target(),
+                destination.active_database().as_deref(),
+                None,
+            );
+            Ok((
+                profile.connection().ok_or("The connection is closed.")?,
+                binding,
+            ))
         })();
-        let connection = match checked {
+        let (connection, binding) = match checked {
             Ok(connection) => connection,
             Err(reason) => {
                 self.edit_schema_export(
@@ -421,10 +431,13 @@ impl Workspace {
             }
         };
         self.mark_activity(&source, cx);
+        if id != source {
+            self.mark_activity(&id, cx);
+        }
         self.dialog_focus.focus(window, cx);
         let progress = Arc::new(ExportProgress::default());
         self.edit_schema_export(
-            |open| open.copy.as_mut().unwrap().reading = Some(progress.clone()),
+            |open| open.copy.as_mut().unwrap().reading = Some((id.clone(), progress.clone())),
             cx,
         );
         let task = spawn_blocking(cx.background_executor(), move || {
@@ -455,7 +468,6 @@ impl Workspace {
                     }
                     Err(Ended::Cancelled) => return,
                 };
-                profile.session.schema_export = None;
                 if !workspace
                     .profile()
                     .is_some_and(|profile| profile.id == source)
@@ -467,7 +479,10 @@ impl Workspace {
                     workspace.note("The connection changed. No copy was opened.".into(), cx);
                     return;
                 }
-                if let Some(tab) = workspace.create_query_tab(None, sql, window, cx) {
+                if let Some(tab) = workspace.create_query_tab(binding, sql, window, cx) {
+                    if let Some(profile) = workspace.issued_to(&source, issued) {
+                        profile.session.schema_export = None;
+                    }
                     workspace.activate_tab(tab, window, cx);
                 }
             });
@@ -582,6 +597,19 @@ mod tests {
         assert!(
             matches!(request(None, true).prepare(source.clone(), &ExportProgress::default()), Err(Ended::Failed(problem)) if problem.contains("storage class"))
         );
+        run(
+            &source,
+            "CREATE TABLE generated_blob(id INTEGER, derived BLOB GENERATED ALWAYS AS ('hello') STORED)",
+        );
+        run(&source, "INSERT INTO generated_blob(id) VALUES (1)");
+        let generated = CopyRequest {
+            table: "generated_blob".into(),
+            ..request(None, true)
+        };
+        let sql = generated
+            .prepare(source.clone(), &ExportProgress::default())
+            .unwrap();
+        assert!(sql.contains("VALUES (1)"), "{sql}");
         run(&source, "CREATE TABLE dynamic_values(v)");
         run(&source, "INSERT INTO dynamic_values VALUES (42), (1.25)");
         let dynamic = |rows| CopyRequest {

@@ -65,10 +65,14 @@ remaining statements assume a new table. Cross-connection SQL includes
 all selected rows in a saved scratch tab and uses batches of up to 250
 rows per INSERT. DBDelve refuses scripts over 2 MiB or 128 editor statements
 without opening a partial copy. For larger transfers, copy the structure
-first and export the rows to a file. When copying SQLite rows between connections, DBDelve checks that binary and
+first and export the rows to a file.
+
+When copying SQLite rows between connections, DBDelve checks that binary and
 numeric values can be replayed with their storage classes intact. A structure-only
 copy skips these checks. MySQL and MariaDB row transfers reject zero
 AUTO_INCREMENT keys and cyclic foreign keys to avoid changed keys or partial imports.
+Text with backslashes or NUL bytes uses UTF-8 hex literals. DBDelve refuses
+table definitions with backslash escapes that could change under a different SQL mode.
 
 | Engine | Duplicate Table behavior |
 | --- | --- |
