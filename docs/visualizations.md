@@ -476,13 +476,29 @@ as usual. Query results can reach the agent’s provider.
 With chat database tools enabled, the last 12 eligible `execute_sql`
 reads stay available across messages. A read ends with a result ID or
 the reason a snapshot was unavailable. With `preview: true` the agent
-sees up to five sample rows. Eligible previews keep up to 2,000 rows
-locally per dataset on built-in PostgreSQL, MySQL, MariaDB, SQL Server,
-SQLite and DuckDB connections. These drivers check the byte budget as
-rows arrive. Other drivers, including SSH files and plugins, and ordinary
-agent reads fetch up to 100 rows. Datasets must fit the dashboard’s
-4 MiB and 512-column limits. Aggregate larger results in SQL
-and check for a partial result before using a total.
+sees up to five sample rows. Eligible previews normally keep up to 2,000
+rows locally per dataset on built-in PostgreSQL, MySQL, MariaDB, SQL Server,
+SQLite and DuckDB connections. Other drivers, including SSH files and
+plugins, and ordinary agent reads fetch up to 100 rows.
+
+For detailed plots the agent can request `preview_rows` from 1 to 100,000.
+Over 2,000, DBDelve asks even when reads are automatic. Review the exact SQL,
+the agent’s reason and the estimated working memory. **Allow once** applies
+only to this read. **Keep 2,000** runs it with the default cap. **Use
+aggregation** rejects the original and asks the agent to group the data in SQL.
+**Deny** cancels it. More rows use memory and slow plotting, especially above
+10,000. Prefer database aggregates when you need trends or totals.
+
+DBDelve checks memory before an extended fetch. Low or unknown headroom
+restores the default cap. The dashboard still has a 4 MiB combined data
+budget and a 512-column limit. If a larger snapshot exceeds the budget,
+DBDelve keeps the first 2,000 rows only when they fit. Refreshes use the
+default cap. These limits affect local fetching and leave the SQL intact.
+
+Read each chart’s row label alongside the plotted point count and any
+partial or skipped warnings. “First 2,000 rows · 12 points” means 12 points
+derived from a partial query result. A query can itself group or limit the
+data. Its row count cannot establish the size of the underlying table.
 
 The agent can call `render_dashboard` with `connection`, `result_ids`
 in dataset order and `layout` containing a JSON or Luau string. DBDelve

@@ -15,6 +15,8 @@ pub(super) struct Projection {
     pub(super) range: Option<OrderedRange>,
     pub(super) filter: Option<usize>,
     pub(super) filters: Arc<Vec<Category>>,
+    // (category index, linked selection index), refreshed with the visible rows.
+    pub(super) checked: Vec<(usize, usize)>,
 }
 
 impl Projection {
@@ -28,6 +30,7 @@ impl Projection {
             range: None,
             filter: None,
             filters: Arc::default(),
+            checked: Vec::new(),
         }
     }
 }
@@ -275,8 +278,36 @@ impl Canvas {
             .collect()
     }
 
+    fn checked_filters(&self, dataset: usize) -> Vec<(usize, usize)> {
+        let set = &self.sets[dataset];
+        let Some(column) = set.filter else {
+            return Vec::new();
+        };
+        if set.filters.len() <= 5 || self.selections.is_empty() {
+            return Vec::new();
+        }
+        let mut values: HashMap<_, _> = self
+            .selections
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| self.linked_column(**s, dataset) == Some(column))
+            .map(|(i, s)| (self.sets[s.dataset].data.rows[s.row].get(s.column), i))
+            .collect();
+        let mut checked = Vec::with_capacity(values.len());
+        for (i, category) in set.filters.iter().enumerate() {
+            if values.is_empty() {
+                break;
+            }
+            if let Some(index) = values.remove(&set.data.rows[category.key.row].get(column)) {
+                checked.push((i, index));
+            }
+        }
+        checked
+    }
+
     pub(super) fn recompute_rows(&mut self) {
         for i in 0..self.sets.len() {
+            self.sets[i].checked = self.checked_filters(i);
             self.sets[i].rows = self.filtered(i);
             self.sets[i].page = 0;
         }

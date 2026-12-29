@@ -683,6 +683,29 @@ impl Panel<'_> {
             text(out, 0., pos + 5., left - 4., 12., MUTED, &number.display(v));
             write!(out, "<path d='M{left} {pos}h{width}' stroke='#dfe5ee'/>").unwrap();
         }
+        // One path per continuous run keeps dense series within the file
+        // budget. Never bridge a missing date, category or group boundary.
+        if matches!(card.kind, Kind::Area | Kind::Line) {
+            for run in data.marks.chunk_by(|a, b| data.connects(a, b)) {
+                if run.len() < 2 {
+                    continue;
+                }
+                let ink = color(run[0].group);
+                let (first, y0) = point(&run[0]);
+                let mut path = format!("M{first} {y0}");
+                let mut last = first;
+                for mark in &run[1..] {
+                    let (x1, y1) = point(mark);
+                    write!(path, "L{x1} {y1}").unwrap();
+                    last = x1;
+                }
+                if card.kind == Kind::Area {
+                    let base = height * (1. - y.position(0.));
+                    write!(out,"<path d='{path}L{last} {base}L{first} {base}Z' fill='{ink}' opacity='.17'/>").unwrap();
+                }
+                write!(out,"<path d='{path}' stroke='{ink}' stroke-width='2' stroke-linejoin='round' fill='none'/>").unwrap();
+            }
+        }
         for (i, m) in data.marks.iter().enumerate() {
             let (px1, py1) = point(m);
             let ink = color(m.group);
@@ -703,18 +726,6 @@ impl Panel<'_> {
                 .checked_sub(1)
                 .map(|j| &data.marks[j])
                 .filter(|p| data.connects(p, m));
-            if let Some(p) = prev.filter(|_| card.kind != Kind::Scatter) {
-                let (x0, y0) = point(p);
-                if card.kind == Kind::Area {
-                    let base = height * (1. - y.position(0.));
-                    write!(out,"<path d='M{x0} {base}L{x0} {y0}L{px1} {py1}L{px1} {base}Z' fill='{ink}' opacity='.17'/>").unwrap();
-                }
-                write!(
-                    out,
-                    "<path d='M{x0} {y0}L{px1} {py1}' stroke='{ink}' stroke-width='2'/>"
-                )
-                .unwrap();
-            }
             if card.kind == Kind::Scatter || data.marks.len() <= 256 || prev.is_none() {
                 let r = if card.kind == Kind::Scatter && data.marks.len() > chart::LIMIT {
                     2
@@ -962,6 +973,35 @@ impl Panel<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dense_area_exports_every_point_and_leaves_breaks_open() {
+        let card: Card =
+            serde_json::from_str(r#"{"kind":"area","title":"Detail","x":0,"y":1}"#).unwrap();
+        let data = Data {
+            marks: (0..100_000)
+                .map(|i| Mark {
+                    x: (i + if i >= 50_000 { 2 } else { 0 }) as f64,
+                    y: ((i * 71) % 400) as f64,
+                    group: 0,
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let mut out = String::new();
+        Panel {
+            out: &mut out,
+            w: 640.,
+            h: 300.,
+            color: INK,
+        }
+        .chart(&card, &data);
+        assert_eq!(out.matches("opacity='.17'").count(), 2);
+        assert_eq!(out.matches("stroke-linejoin='round'").count(), 2);
+        assert_eq!(out.matches('L').count(), 200_000);
+        check_size(&out).unwrap();
+        println!("100,000-point area chart exported in {} bytes", out.len());
+    }
 
     #[test]
     fn a_grouped_line_keeps_both_empty_end_bands_in_exports() {

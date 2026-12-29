@@ -1398,24 +1398,8 @@ impl Canvas {
                 row = row.child(button);
             }
             if set.filters.len() > 5 {
-                let mut checked = HashSet::new();
-                if !all {
-                    let values: HashMap<_, _> = self
-                        .selections
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, s)| self.linked_column(**s, dataset) == Some(column))
-                        .map(|(i, s)| (self.sets[s.dataset].data.rows[s.row].get(s.column), i))
-                        .collect();
-                    for (i, category) in set.filters.iter().enumerate() {
-                        if let Some(&index) =
-                            values.get(&set.data.rows[category.key.row].get(column))
-                        {
-                            checked.insert(i);
-                            shown.insert(index);
-                        }
-                    }
-                }
+                let checked = set.checked.iter().map(|&(i, _)| i).collect::<HashSet<_>>();
+                shown.extend(set.checked.iter().map(|&(_, index)| index));
                 let hidden = checked.iter().filter(|&&i| i >= 5).count();
                 let label = if hidden > 0 {
                     format!("More ({hidden})  ▾")
@@ -1780,17 +1764,24 @@ impl Canvas {
         }
         // Luau can still be showing the previous projection while evaluating
         // a new filter. Do not pair its marks with the new input count.
-        if self.program.ready()
-            && let Some(label) = self.row_label(card, view)
-        {
-            head = head.child(
+        let coverage = self
+            .program
+            .ready()
+            .then(|| self.row_label(card, view))
+            .flatten()
+            .map(|label| {
                 div()
                     .debug_selector(move || format!("board-coverage-{i}"))
                     .max_w(gpui::relative(1.))
                     .whitespace_normal()
                     .text_color(t.text_muted)
-                    .child(label),
-            );
+                    .child(label)
+            });
+        let mut kpi_coverage = None;
+        if kpi {
+            kpi_coverage = coverage;
+        } else {
+            head = head.children(coverage);
         }
         if !kpi && !view.caption.is_empty() {
             head = head.child(
@@ -1854,7 +1845,12 @@ impl Canvas {
                 item = item
                     .child(head)
                     .child(self.motion.value(i, card, value))
-                    .child(line(view.caption.clone()).text_color(t.text_muted));
+                    .child(
+                        strip()
+                            .flex_wrap()
+                            .child(line(view.caption.clone()).text_color(t.text_muted))
+                            .children(kpi_coverage),
+                    );
             }
             Content::Plot(plot, _) => {
                 item = item

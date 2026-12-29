@@ -107,8 +107,8 @@ impl ListDelegate for Choices {
     fn perform_search(
         &mut self,
         query: &str,
-        _: &mut Window,
-        _: &mut Context<ListState<Self>>,
+        window: &mut Window,
+        cx: &mut Context<ListState<Self>>,
     ) -> Task<()> {
         let query = query.to_lowercase();
         self.matches = (!query.is_empty()).then(|| {
@@ -117,6 +117,13 @@ impl ListDelegate for Choices {
                 .enumerate()
                 .filter_map(|(i, c)| c.label.to_lowercase().contains(&query).then_some(i))
                 .collect()
+        });
+        // List selects using the previous row count. Reconcile after its
+        // handler, including when a typo produced zero matches.
+        cx.defer_in(window, |list, window, cx| {
+            let first = list.delegate().index(0).map(|_| IndexPath::default());
+            list.set_selected_index(first, window, cx);
+            cx.notify();
         });
         Task::ready(())
     }
@@ -131,6 +138,7 @@ impl ListDelegate for Choices {
         Some(
             ListItem::new(index)
                 .accessibility_label(label.clone())
+                .check_icon(gpui_component::IconName::Check)
                 .confirmed(self.checked.contains(&index))
                 .child(line(label)),
         )

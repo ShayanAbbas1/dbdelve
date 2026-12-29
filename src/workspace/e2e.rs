@@ -58346,6 +58346,10 @@ fn dashboard_searches_beyond_the_first_page_of_filters_and_range_labels(cx: &mut
             assert!(cx.debug_bounds("board-search-list").is_some(), "{button}");
             cx.simulate_keystrokes(keys);
             settle(cx);
+            cx.simulate_keystrokes("0");
+            settle(cx);
+            cx.simulate_keystrokes("backspace");
+            settle(cx);
             cx.simulate_keystrokes("enter");
             settle(cx);
             assert_eq!(count(cx), visible, "{button}");
