@@ -3144,8 +3144,8 @@ fn delimiter_scan(sql: &str) -> Option<Vec<(Range<usize>, &str)>> {
 
         if line_start
             && matches!(bytes[index], b'd' | b'D')
-            && trim_statement(sql, stmt_start..index).is_none()
             && let Some((next_delimiter, line_end)) = parse_delimiter_directive(sql, index)
+            && trim_statement(sql, stmt_start..index).is_none()
         {
             active = next_delimiter;
             seen_directive = true;
@@ -7813,8 +7813,35 @@ pub(crate) fn format(engine: Engine, sql: &str) -> Result<String, &'static str> 
     }
     let reader = parser(engine.spec().sql.parser_dialect);
     let layout = sqlformat_dialect(engine.spec().sql.format_dialect);
-    let delimited = delimiter_statements(engine, sql);
-    if delimited.is_none() && has_dollar_quote(sql) {
+    let options = sqlformat::FormatOptions {
+        dialect: layout,
+        ..sqlformat::FormatOptions::default()
+    };
+    if let Some(statements) = delimiter_statements(engine, sql) {
+        let mut formatted = String::with_capacity(sql.len());
+        let mut written = 0;
+        for (index, statement) in statements.iter().enumerate() {
+            let slice = &sql[statement.clone()];
+            let Some(tokens) = located_tokens(reader.as_ref(), slice) else {
+                return Err(UNENDED);
+            };
+            let piece = sqlformat::format(slice, &sqlformat::QueryParams::default(), &options);
+            let before = layout_free(tokens.into_iter().map(|(token, _)| token));
+            let after = Tokenizer::new(reader.as_ref(), &piece)
+                .tokenize()
+                .ok()
+                .map(layout_free);
+            if after != Some(before) {
+                return Err(FORMAT_CHANGED);
+            }
+            append_gap(&mut formatted, &sql[written..statement.start], index);
+            formatted += &piece;
+            written = statement.end;
+        }
+        formatted += &sql[written..];
+        return Ok(formatted);
+    }
+    if has_dollar_quote(sql) {
         return Err(DOLLAR_QUOTED);
     }
     let Some(tokens) = located_tokens(reader.as_ref(), sql) else {
@@ -7822,27 +7849,13 @@ pub(crate) fn format(engine: Engine, sql: &str) -> Result<String, &'static str> 
     };
     let statements = match batches_on(engine) {
         true => Buffer::for_engine(engine, sql).statements().to_vec(),
-        false => delimited.unwrap_or_else(|| between_semicolons(&tokens)),
-    };
-    let options = sqlformat::FormatOptions {
-        dialect: layout,
-        ..sqlformat::FormatOptions::default()
+        false => between_semicolons(&tokens),
     };
 
     let mut formatted = String::with_capacity(sql.len());
     let mut written = 0;
     for (index, statement) in statements.iter().enumerate() {
-        let gap = &sql[written..statement.start];
-        let gap = match gap.rfind('\n') {
-            Some(line) if gap[line + 1..].trim().is_empty() => &gap[..=line],
-            Some(_) => gap,
-            None if index > 0 => {
-                formatted += gap.trim_end();
-                "\n"
-            }
-            None => gap,
-        };
-        formatted += gap;
+        append_gap(&mut formatted, &sql[written..statement.start], index);
         formatted += &sqlformat::format(
             &sql[statement.clone()],
             &sqlformat::QueryParams::default(),
@@ -7859,7 +7872,19 @@ pub(crate) fn format(engine: Engine, sql: &str) -> Result<String, &'static str> 
         .map(layout_free);
     match after == Some(before) {
         true => Ok(formatted),
-        false => Err("Not formatting: the new layout would read as different SQL."),
+        false => Err(FORMAT_CHANGED),
+    }
+}
+
+fn append_gap(formatted: &mut String, gap: &str, index: usize) {
+    match gap.rfind('\n') {
+        Some(line) if gap[line + 1..].trim().is_empty() => *formatted += &gap[..=line],
+        Some(_) => *formatted += gap,
+        None if index > 0 => {
+            *formatted += gap.trim_end();
+            *formatted += "\n";
+        }
+        None => *formatted += gap,
     }
 }
 
@@ -7872,6 +7897,7 @@ fn sqlformat_dialect(dialect: FormatDialect) -> sqlformat::Dialect {
 
 const DOLLAR_QUOTED: &str = "Not formatting: a dollar-quoted body would be rewritten.";
 const UNENDED: &str = "Not formatting: a string, quoted name or comment does not end.";
+const FORMAT_CHANGED: &str = "Not formatting: the new layout would read as different SQL.";
 
 /// [`format`] of the `selection` of `sql` alone.
 ///
@@ -7883,6 +7909,16 @@ pub(crate) fn format_selection(
     sql: &str,
     selection: Range<usize>,
 ) -> Result<String, &'static str> {
+    if delimiters_on(engine)
+        && let Ok(Some(range)) = selection_without_delimiter(engine, sql, selection.clone())
+    {
+        let body = format(engine, &sql[range.clone()])?;
+        return Ok(format!(
+            "{}{body}{}",
+            &sql[selection.start..range.start],
+            &sql[range.end..selection.end]
+        ));
+    }
     let splits = match dialect(engine) {
         Some(reader) => {
             // Text past the end's line cannot change how the text up to it
@@ -9413,6 +9449,18 @@ DELIMITER ;";
         let formatted = format(Engine::MySql, script).unwrap();
         assert!(formatted.starts_with("DELIMITER $$\n"), "{formatted}");
         assert!(formatted.contains("$$\nDELIMITER ;"), "{formatted}");
+
+        // A delimiter that starts with `/*` must not be tokenized as SQL.
+        let slash_star = "DELIMITER /*\nselect 1 from t /*\nDELIMITER ;";
+        let formatted = format(Engine::MySql, slash_star).unwrap();
+        assert!(formatted.starts_with("DELIMITER /*\n"), "{formatted}");
+        assert!(formatted.contains("/*\nDELIMITER ;"), "{formatted}");
+
+        // Formatting a selected custom-delimited statement keeps its delimiter.
+        let selection = script.find("select").unwrap()..script.find("\nDELIMITER ;").unwrap();
+        let selected = format_selection(Engine::MySql, script, selection).unwrap();
+        assert!(selected.ends_with(" $$"), "{selected}");
+        assert!(selected.contains("from\n"), "{selected}");
     }
 
     #[test]
