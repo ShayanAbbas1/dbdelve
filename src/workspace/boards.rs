@@ -232,7 +232,7 @@ fn categories(
 
 // Preserve small contributions when large positive and negative amounts
 // cancel (Neumaier summation). An overflowing sum remains undefined.
-fn add_compensated(value: &mut f64, correction: &mut f64, term: f64) {
+pub(super) fn add_compensated(value: &mut f64, correction: &mut f64, term: f64) {
     let sum = *value + term;
     *correction += if value.abs() >= term.abs() {
         (*value - sum) + term

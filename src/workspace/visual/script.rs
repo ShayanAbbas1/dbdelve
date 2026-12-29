@@ -47,8 +47,7 @@ const MAX_PRIMITIVES: usize = 2_000;
 const AXIS_COST: usize = 1 + 5 + 5; // baseline, tick strokes and labels
 const TOO_MANY_SHAPES: &str = "Use at most 2,000 drawing primitives across cards. Each axis costs 11 and each path segment costs 1.";
 
-// Pure Luau keeps work in the same VM, subject to the same memory and
-// interrupt limits as the supplied source. Series helpers preserve order
+// Series helpers preserve order
 // and column names unless they explicitly group or rank.
 const HELPERS: &str = r#"
 local function card(kind)
@@ -81,6 +80,11 @@ local function group_by(input, key, value, op)
     op = op or (value and "sum" or "count")
     if op ~= "sum" and op ~= "count" and op ~= "avg" and op ~= "min" and op ~= "max" then
         return {}
+    end
+    local native = source_groups[input]
+    if native then
+        local grouped = native(key, value, op)
+        if grouped then return series({"key", "value"}, grouped) end
     end
     -- A nil key can't index a table. Keep SQL NULL distinct from "NULL".
     local groups, counts, out, null, errors = {}, {}, {}, {}, {}
@@ -249,15 +253,52 @@ return {
 }
 "#;
 
+// Group packed source rows without allocating a VM table per input.
+// The output stays in first-seen order, including the SQL NULL group.
+#[derive(Default)]
+struct Group {
+    at: usize,
+    count: usize,
+    value: f64,
+    correction: f64,
+}
+
+impl Group {
+    fn push(&mut self, n: f64, op: &str) {
+        match op {
+            "min" if self.count > 0 => self.value = self.value.min(n),
+            "max" if self.count > 0 => self.value = self.value.max(n),
+            "sum" | "avg" => {
+                crate::workspace::boards::add_compensated(&mut self.value, &mut self.correction, n)
+            }
+            _ => self.value = n,
+        }
+        self.count += 1;
+    }
+
+    fn result(&self, op: &str) -> Option<f64> {
+        match op {
+            "count" => Some(self.count as f64),
+            _ if self.count == 0 => None,
+            "avg" => Some((self.value + self.correction) / self.count as f64),
+            _ => Some(self.value + self.correction),
+        }
+    }
+}
+
+fn amount(text: &str) -> Option<f64> {
+    if text.len() > 256 {
+        return None;
+    }
+    crate::workspace::result_chart::amount(text).filter(|v| v.is_finite())
+}
+
 fn number(_: &Lua, value: Value) -> LuaResult<Option<f64>> {
     let n = match value {
         Value::Integer(i) => Some(i as f64),
         Value::Number(n) => Some(n),
         // Avoid repeatedly parsing multi-MiB strings in a tight loop.
-        Value::String(s) if s.as_bytes().len() <= 256 => s
-            .to_str()
-            .ok()
-            .and_then(|s| crate::workspace::result_chart::amount(&s)),
+        Value::String(s) if s.as_bytes().len() <= 256 => s.to_str().ok().and_then(|s| amount(&s)),
         _ => None,
     };
     Ok(n.filter(|v| v.is_finite()))
@@ -283,6 +324,7 @@ fn environment(
     positions: &Positions,
 ) -> LuaResult<Table> {
     let mut datasets = Vec::with_capacity(inputs.len());
+    let source_groups = lua.create_table()?;
     for (dataset, input) in inputs.iter().enumerate() {
         check_time(start)?;
         let data = input.data.clone();
@@ -296,26 +338,30 @@ fn environment(
         let meta = lua.create_table()?;
         let lookup = positions.clone();
         let width = data.columns.len();
+        let column = std::rc::Rc::new(move |key: Value| -> LuaResult<usize> {
+            Ok(match key {
+                Value::String(s) => match names.get(&*s.to_str()?) {
+                    Some(Some(i)) => *i,
+                    Some(None) => {
+                        return Err(Error::runtime(
+                            "Ambiguous column name. Use row[1] or another one-based index.",
+                        ));
+                    }
+                    None => return Err(Error::runtime("Unknown column name in row.")),
+                },
+                _ => key
+                    .as_usize()
+                    .and_then(|n| n.checked_sub(1))
+                    .filter(|&n| n < width)
+                    .ok_or_else(|| Error::runtime("Row columns use one-based indexes."))?,
+            })
+        });
+        let group_column = column.clone();
         meta.raw_set("__len", lua.create_function(move |_, ()| Ok(width))?)?;
         meta.raw_set(
             "__index",
             lua.create_function(move |lua, (row, key): (Table, Value)| {
-                let col = match key {
-                    Value::String(s) => match names.get(&*s.to_str()?) {
-                        Some(Some(i)) => *i,
-                        Some(None) => {
-                            return Err(Error::runtime(
-                                "Ambiguous column name. Use row[1] or another one-based index.",
-                            ));
-                        }
-                        None => return Err(Error::runtime("Unknown column name in row.")),
-                    },
-                    _ => key
-                        .as_usize()
-                        .and_then(|n| n.checked_sub(1))
-                        .filter(|&n| n < width)
-                        .ok_or_else(|| Error::runtime("Row columns use one-based indexes."))?,
-                };
+                let col = column(key)?;
                 let index = lookup
                     .borrow()
                     .get(&(row.to_pointer() as usize))
@@ -394,9 +440,62 @@ fn environment(
             rows
         };
         rows.set_readonly(true);
+        if visible > board_data::LIMIT {
+            let data = input.data.clone();
+            let indices = input.rows.clone();
+            let invalid = invalid.clone();
+            source_groups.raw_set(
+                rows.clone(),
+                lua.create_function(move |lua, (key, value, op): (Value, Value, String)| {
+                    let key = group_column(key)?;
+                    let value = (!value.is_nil() || op != "count")
+                        .then(|| group_column(value))
+                        .transpose()?;
+                    let mut groups = HashMap::new();
+                    for (i, &index) in indices.iter().enumerate() {
+                        if i % 128 == 0 {
+                            check_time(start)?;
+                        }
+                        let row = data.rows.get(index).ok_or_else(|| {
+                            Error::runtime("A filtered row is outside the result.")
+                        })?;
+                        let at = groups.len() + 1;
+                        let group = groups.entry(row.get(key)).or_insert_with(|| Group {
+                            at,
+                            ..Default::default()
+                        });
+                        // Larger intermediate series (e.g. before top_n) still
+                        // use the heap-limited VM. Never grow a native map without bound.
+                        if group.at > board_data::LIMIT {
+                            return Ok(None);
+                        }
+                        let cell = value.and_then(|column| row.get(column));
+                        if op == "count" {
+                            group.count += usize::from(value.is_none() || cell.is_some());
+                        } else if let Some(text) = cell {
+                            if let Some(n) = amount(text) {
+                                group.push(n, &op);
+                            } else {
+                                invalid.set(true);
+                            }
+                        }
+                    }
+                    let out = lua.create_table_with_capacity(groups.len(), 0)?;
+                    for (label, group) in groups {
+                        check_time(start)?;
+                        let row = lua.create_table_with_capacity(2, 0)?;
+                        row.raw_set(1, label)?;
+                        row.raw_set(2, group.result(&op))?;
+                        out.raw_set(group.at, row)?;
+                    }
+                    Ok(Some(out))
+                })?,
+            )?;
+        }
         datasets.push(rows);
     }
     let globals = lua.create_table()?;
+    globals.raw_set("source_groups", source_groups)?;
     globals.raw_set(
         "rows",
         lua.create_function(move |_, id: Value| {
@@ -980,6 +1079,68 @@ mod tests {
             values(&answer.computed[1], 0),
             [Some("A"), Some("C"), Some("A")]
         );
+    }
+
+    #[test]
+    fn group_by_sums_one_hundred_thousand_approved_rows() {
+        let mut data = db::result(
+            &["region", "amount"],
+            &[&[Some("West"), Some("2")], &[Some("East"), Some("3")]],
+        );
+        data.rows = data.rows.iter().cycle().take(100_000).cloned().collect();
+        data.bytes = data.rows.iter().map(db::Row::text_len).sum();
+        let input = Input {
+            rows: (0..data.rows.len()).collect::<Vec<_>>().into(),
+            data: Arc::new(data),
+        };
+        let output = run(
+            r#"return dashboard {title="Groups", cards={
+            data_table{title="Sum",data=group_by(rows(0),"region","amount","sum")}
+        }}"#,
+            &[input],
+        )
+        .unwrap();
+        assert_eq!(values(&output.computed[0], 0), [Some("West"), Some("East")]);
+        assert_eq!(
+            values(&output.computed[0], 1),
+            [Some("100000"), Some("150000")]
+        );
+    }
+
+    #[test]
+    fn native_groups_match_luau_for_nulls_invalid_numbers_and_filtered_order() {
+        let data = Arc::new(db::result(
+            &["region", "amount"],
+            &[
+                &[None, Some("6")],
+                &[Some("NULL"), None],
+                &[None, Some("2")],
+                &[Some("NULL"), Some("bad")],
+            ],
+        ));
+        let input = Input {
+            data,
+            rows: [1, 2, 3, 0].repeat(501).into(),
+        };
+        let out = run(
+            r#"local r = rows(0)
+            return dashboard{title="Groups",cards={
+                data_table{title="Count",data=group_by(r,1,2,"count")},
+                data_table{title="Rows",data=group_by(r,1)},
+                data_table{title="Mean",data=group_by(r,1,2,"avg")},
+                data_table{title="Min",data=group_by(r,1,2,"min")},
+                data_table{title="Max",data=group_by(r,1,2,"max")}
+            }}"#,
+            &[input],
+        )
+        .unwrap();
+        assert!(out.invalid_number);
+        assert_eq!(values(&out.computed[0], 0), [Some("NULL"), None]);
+        assert_eq!(values(&out.computed[0], 1), [Some("501"), Some("1002")]);
+        assert_eq!(values(&out.computed[1], 1), [Some("1002"), Some("1002")]);
+        assert_eq!(values(&out.computed[2], 1), [None, Some("4")]);
+        assert_eq!(values(&out.computed[3], 1), [None, Some("2")]);
+        assert_eq!(values(&out.computed[4], 1), [None, Some("6")]);
     }
 
     #[test]
