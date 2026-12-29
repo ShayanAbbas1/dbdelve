@@ -2383,7 +2383,7 @@ impl Studio {
                         .child(if extended {
                             "Refresh replaces larger previews with at most the first 2,000 rows per query. All results must fit in 4 MiB."
                         } else {
-                            "This sample may grow on refresh. Each query can load 2,000 rows. All results must fit in 4 MiB."
+                            "Refresh loads up to 2,000 rows per query. All results must fit in 4 MiB."
                         }));
                 }
                 canvas.grid(&self.page_id, &self.viewport, busy, app, cx)
