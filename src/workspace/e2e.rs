@@ -17082,7 +17082,9 @@ fn temporary_duckdb_keeps_its_sql_catalog_and_loses_tables_on_reconnect(cx: &mut
             cx,
             "CREATE TABLE memory.main.scratch AS SELECT 1 AS id",
         );
-        run_command(&workspace, cx, Command::EditConnection(0));
+        // CI's PG* environment can put another profile ahead of DuckDB.
+        let active = workspace.read_with(cx, |w, _| w.active.unwrap());
+        run_command(&workspace, cx, Command::EditConnection(active));
         settle(cx);
         assert!(form_value(&workspace, cx, |form| &form.path).is_empty());
         assert!(cx.debug_bounds("connection-idle-timeout").is_none());
