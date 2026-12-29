@@ -979,7 +979,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(view) = self.detach_views(None, |t| t.profile == id)
+        if let Some(view) = self.detach_views(None, |t| t.profile == id, cx)
             && let Some(index) = self.profiles.iter().position(|p| p.id == view.profile)
         {
             self.active = Some(index);
@@ -999,6 +999,7 @@ impl Workspace {
         &mut self,
         from: Option<usize>,
         remove: impl Fn(&PaneTab) -> bool,
+        cx: &mut Context<Self>,
     ) -> Option<PaneTab> {
         let mut tree = self.split.take()?;
         tree.detach(from, &remove);
@@ -1029,6 +1030,7 @@ impl Workspace {
             }
             other => self.split = other,
         }
+        cx.notify();
         selected
     }
 
@@ -1043,7 +1045,7 @@ impl Workspace {
             return;
         };
         let view = PaneTab::new(profile, tab);
-        let next = self.detach_views(None, |t| t == &view);
+        let next = self.detach_views(None, |t| t == &view, cx);
         if let Some(fallback) = in_front {
             if let Some(next) = next {
                 if next.profile != view.profile
@@ -1330,7 +1332,7 @@ impl Workspace {
         let view = PaneTab::new(profile, other);
         if let Some(id) = self.place_beside(target, view.clone(), side, window, cx) {
             if other != active {
-                self.detach_views(Some(target), |t| t == &view);
+                self.detach_views(Some(target), |t| t == &view, cx);
             }
             self.switch_view(id, view, false, window, cx);
             cx.notify();
@@ -1401,7 +1403,7 @@ impl Workspace {
             p.tabs.insert(at, view.clone());
         }
         if dest != drag.pane {
-            self.detach_views(Some(drag.pane), |t| t == &view);
+            self.detach_views(Some(drag.pane), |t| t == &view, cx);
         }
         self.switch_view(
             if self.split.is_some() { dest } else { 0 },
@@ -2764,7 +2766,7 @@ impl Workspace {
         };
         let view = PaneTab::new(profile, tab);
         let active = profile.session.active == tab;
-        let next = self.detach_views(Some(self.active_pane), |t| t == &view);
+        let next = self.detach_views(Some(self.active_pane), |t| t == &view, cx);
         if active && let Some(next) = next {
             self.switch_view(self.active_pane, next, false, window, cx);
         }

@@ -3385,7 +3385,7 @@ impl Workspace {
             group.selected = view;
         }
         if hide_current {
-            self.detach_views(Some(current), |_| true);
+            self.detach_views(Some(current), |_| true, cx);
         }
         self.profiles[index].session.active = tab;
         if self.active != Some(index) {

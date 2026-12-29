@@ -2681,7 +2681,7 @@ fn collect_statements(tree: &Tree, sql: &str) -> Vec<Range<usize>> {
         // ERROR in place of a program: children can be arbitrary fragments
         // of a VALUES CTE and even omit the tail of a following DELETE.
         // Account for every source byte, including gaps between children.
-        return unread_pieces(sql, root).0;
+        return unread_node(sql, root).0;
     }
     let mut cursor = root.walk();
     let mut statements: Vec<Range<usize>> = Vec::new();
@@ -2705,7 +2705,7 @@ fn collect_statements(tree: &Tree, sql: &str) -> Vec<Range<usize>> {
             // It can swallow the `;` that ends it -- and whole statements
             // after that, readable ones included -- so it is cut at its own
             // separators before anything is made of it.
-            let (pieces, closed) = unread_pieces(sql, node);
+            let (pieces, closed) = unread_node(sql, node);
             let mut opened = false;
             for (index, piece) in pieces.into_iter().enumerate() {
                 // After a statement with no `;` between, the first piece is
@@ -2782,15 +2782,39 @@ fn contains_with(node: Node<'_>) -> bool {
 /// server then rejects. Reading them would break Postgres, where `#` is an
 /// operator and `\` is not an escape -- the fix is a dialect here, not a
 /// bigger scanner, and it can wait for someone who hits it.
-fn unread_pieces(sql: &str, node: Node<'_>) -> (Vec<Range<usize>>, bool) {
-    let whole = node.parent().is_none();
-    // A final separator can move the same broken CTE one level down.
-    let cte = whole || contains_with(node);
-    let range = if whole {
-        0..sql.len()
-    } else {
-        node.byte_range()
-    };
+fn unread_pieces(sql: &str, range: Range<usize>) -> (Vec<Range<usize>>, bool) {
+    scan_pieces(sql, range, false, std::iter::empty())
+}
+
+fn unread_node(sql: &str, node: Node<'_>) -> (Vec<Range<usize>>, bool) {
+    if node.parent().is_some() {
+        // A final separator can move the same broken CTE one level down.
+        return if contains_with(node) {
+            scan_pieces(sql, node.byte_range(), true, std::iter::empty())
+        } else {
+            unread_pieces(sql, node.byte_range())
+        };
+    }
+    // A broken root can still contain complete statements or transactions.
+    // Step over those children as units, never splitting their internal ';'s.
+    let mut cursor = node.walk();
+    let parsed = node
+        .children(&mut cursor)
+        // A dialect-specific command inside a transaction can have a
+        // parse error while the surrounding block is still recognized.
+        .filter(|n| {
+            matches!(n.kind(), "transaction" | "block")
+                || (n.kind() == "statement" && !n.has_error())
+        });
+    scan_pieces(sql, 0..sql.len(), true, parsed)
+}
+
+fn scan_pieces<'tree>(
+    sql: &str,
+    range: Range<usize>,
+    cte: bool,
+    parsed: impl Iterator<Item = Node<'tree>>,
+) -> (Vec<Range<usize>>, bool) {
     let text = sql.get(range.clone()).unwrap_or_default();
     let bytes = text.as_bytes();
     let mut pieces = Vec::new();
@@ -2798,27 +2822,14 @@ fn unread_pieces(sql: &str, node: Node<'_>) -> (Vec<Range<usize>>, bool) {
     let mut index = 0;
     let mut closed = false;
 
-    // A broken root can still contain complete statements or transactions.
-    // Step over those children as units, never splitting their internal ';'s.
-    let mut cursor = node.walk();
-    let mut parsed = node
-        .children(&mut cursor)
-        // A dialect-specific command inside a transaction can have a
-        // parse error while the surrounding block is still recognized.
-        .filter(|n| {
-            matches!(n.kind(), "transaction" | "block")
-                || (n.kind() == "statement" && !n.has_error())
-        })
-        .peekable();
+    let mut parsed = parsed.peekable();
     while index < bytes.len() {
-        if whole {
-            while parsed.peek().is_some_and(|n| n.start_byte() < index) {
-                parsed.next();
-            }
-            if let Some(child) = parsed.next_if(|n| n.start_byte() == index) {
-                index = child.end_byte();
-                continue;
-            }
+        while parsed.peek().is_some_and(|n| n.start_byte() < index) {
+            parsed.next();
+        }
+        if let Some(child) = parsed.next_if(|n| n.start_byte() == index) {
+            index = child.end_byte();
+            continue;
         }
         let rest = &text[index..];
         // Comments between statements are gaps, never standalone commands.

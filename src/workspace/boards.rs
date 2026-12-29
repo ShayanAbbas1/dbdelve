@@ -952,7 +952,7 @@ impl Workspace {
     /// A disconnect or retarget retires snapshots for that connection only.
     /// Retargeting can happen from a different profile, so avoid close_object,
     /// which resolves a tab ID on the front connection and loads its neighbour.
-    pub(super) fn drop_board_tabs(&mut self, index: usize) {
+    pub(super) fn drop_board_tabs(&mut self, index: usize, cx: &mut Context<Self>) {
         let profile = &mut self.profiles[index];
         let session = &mut profile.session;
         let mut closing = Vec::new();
@@ -975,9 +975,11 @@ impl Workspace {
             session.editor_needs_focus = true;
         }
         let owner = profile.id.clone();
-        let next = self.detach_views(None, |view| {
-            view.profile == owner && closing.contains(&view.tab)
-        });
+        let next = self.detach_views(
+            None,
+            |view| view.profile == owner && closing.contains(&view.tab),
+            cx,
+        );
         if front
             && self.active == Some(index)
             && let Some(view) = next

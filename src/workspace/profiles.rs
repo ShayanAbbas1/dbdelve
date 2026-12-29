@@ -1822,7 +1822,7 @@ impl Workspace {
                 forget_what_was_read(profile, window, cx);
             }
             // Removing a split pane may activate a different profile.
-            self.drop_board_tabs(index);
+            self.drop_board_tabs(index, cx);
         }
         if discarded {
             self.note(
@@ -2367,7 +2367,7 @@ impl Workspace {
         self.dashboard = None;
         self.active = None;
         self.leave_connection(&departing, window, cx);
-        self.drop_board_tabs(index);
+        self.drop_board_tabs(index, cx);
         self.remember_profiles(cx);
         self.rebuild_connections(cx);
         if was_split && self.view_mode() == crate::sidebar::ViewMode::Complex {
