@@ -1460,26 +1460,31 @@ impl Workspace {
     /// before opening the report, leaving execution to the normal Run path.
     pub(super) fn open_server_report(
         &mut self,
+        id: &str,
         report: crate::db::ServerReport,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(profile) = self.profile() else {
-            return;
-        };
-        if !profile
-            .config
-            .target()
-            .server_reports()
-            .any(|item| item == report)
-        {
+        // Validate before focusing. Activating a disconnected profile
+        // would reconnect it and could run its connection script.
+        if !self.profiles.iter().any(|profile| {
+            profile.id == id
+                && profile.connection().is_some()
+                && profile
+                    .config
+                    .target()
+                    .server_reports()
+                    .any(|item| item == report)
+        }) {
             self.note(
                 "This report is unavailable on the current connection.".into(),
                 cx,
             );
             return;
         }
-        if let Some(tab) = self.create_query_tab(None, report.sql.into(), window, cx) {
+        if self.focus_for_draft(id, cx)
+            && let Some(tab) = self.create_query_tab(None, report.sql.into(), window, cx)
+        {
             self.activate_tab(tab, window, cx);
         }
     }

@@ -33260,10 +33260,75 @@ fn a_server_report_cannot_follow_a_change_of_driver(cx: &mut TestAppContext) {
             .unwrap();
         let before = query_tab_count(&workspace, cx);
         workspace.update_in(cx, |workspace, window, cx| {
-            workspace.run_command(Command::ServerReport(report), window, cx)
+            let current = workspace.profile().unwrap();
+            workspace.run_command(
+                Command::ServerReport {
+                    profile: current.id.clone(),
+                    generation: current.generation,
+                    report,
+                },
+                window,
+                cx,
+            )
         });
         assert_eq!(query_tab_count(&workspace, cx), before);
         assert!(buffer(&workspace, cx).is_empty());
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn server_reports_refuse_stale_or_disconnected_targets_and_leave_batches_parked(
+    cx: &mut TestAppContext,
+) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = a_in_front_of_b(cx, r#"view_mode = "complex""#);
+        as_postgres(&workspace, cx);
+        let (report, generation, tab) = workspace.read_with(cx, |w, _| {
+            let a = w.profile().unwrap();
+            (
+                a.config
+                    .target()
+                    .server_reports()
+                    .find(|item| item.label == "Process List")
+                    .unwrap(),
+                a.generation,
+                a.session.active,
+            )
+        });
+        activate_by_id(&workspace, cx, "b");
+        as_postgres(&workspace, cx);
+        let before = query_tab_count(&workspace, cx);
+        workspace.update_in(cx, |w, window, cx| {
+            let a = w.profiles.iter_mut().find(|p| p.id == "a").unwrap();
+            a.session.parked.push((tab, generation));
+            w.run_command(
+                Command::ServerReport {
+                    profile: "a".into(),
+                    generation,
+                    report,
+                },
+                window,
+                cx,
+            );
+        });
+        assert_eq!(front_profile(&workspace, cx), "b");
+        assert_eq!(query_tab_count(&workspace, cx), before);
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_server_report("a", report, window, cx);
+        });
+        settle(cx);
+        assert_eq!(front_profile(&workspace, cx), "a");
+        assert_eq!(buffer(&workspace, cx), report.sql);
+        workspace.update_in(cx, |w, window, cx| {
+            assert_eq!(w.profile().unwrap().session.parked, [(tab, generation)]);
+            let b = w.profiles.iter_mut().find(|p| p.id == "b").unwrap();
+            b.state = ProfileState::Idle;
+            w.open_server_report("b", report, window, cx);
+            let b = w.profiles.iter().find(|p| p.id == "b").unwrap();
+            assert!(matches!(b.state, ProfileState::Idle));
+        });
+        assert_eq!(front_profile(&workspace, cx), "a");
         quit(workspace, cx);
     });
 }

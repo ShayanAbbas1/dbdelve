@@ -4412,6 +4412,21 @@ impl Workspace {
     }
 
     pub(crate) fn activate(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.activate_connection(index, true, cx);
+    }
+
+    /// Opening a SQL draft must not resume a parked batch or run a restored tab.
+    pub(super) fn focus_for_draft(&mut self, id: &str, cx: &mut Context<Self>) -> bool {
+        let Some(index) = self.profiles.iter().position(|profile| profile.id == id) else {
+            return false;
+        };
+        if self.active != Some(index) {
+            self.activate_connection(index, false, cx);
+        }
+        self.active == Some(index)
+    }
+
+    fn activate_connection(&mut self, index: usize, explicit: bool, cx: &mut Context<Self>) {
         if index >= self.profiles.len() {
             return;
         }
@@ -4421,7 +4436,7 @@ impl Workspace {
             }
             self.show_connection(index);
         }
-        self.activate_profile(index, true, cx);
+        self.activate_profile(index, explicit, cx);
         if self.split.is_some() {
             self.select_front_row(cx);
         }

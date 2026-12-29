@@ -1,6 +1,6 @@
 # Server reports
 
-Open the command palette and search for **Server Reports**, or right-click a
+Connect to the server and open the command palette and search for **Server Reports**, or right-click a
 connection in the connections tree. Choose **Process List** to see what is
 running or **Blocking Sessions** to find which sessions are waiting on others.
 

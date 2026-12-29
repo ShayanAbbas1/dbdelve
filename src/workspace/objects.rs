@@ -996,9 +996,7 @@ impl Workspace {
                 }
             }
             NodeAction::ServerReport(report) => {
-                if self.make_front(&node.profile, cx) {
-                    self.open_server_report(report, window, cx);
-                }
+                self.open_server_report(&node.profile, report, window, cx);
             }
             NodeAction::FilterDatabases => {
                 if self.make_front(&node.profile, cx) {

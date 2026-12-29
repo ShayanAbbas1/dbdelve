@@ -1018,7 +1018,17 @@ impl Workspace {
             Command::MoveSavedQueries => self.pick_queries_folder(window, cx),
             Command::OpenScratch => self.open_scratch_query(window, cx),
             Command::NewQuery => self.new_query(&NewQuery, window, cx),
-            Command::ServerReport(report) => self.open_server_report(report, window, cx),
+            Command::ServerReport {
+                profile,
+                generation,
+                report,
+            } => {
+                if self.profile().is_some_and(|current| {
+                    current.id == profile && current.generation == generation
+                }) {
+                    self.open_server_report(&profile, report, window, cx);
+                }
+            }
             Command::RunQuery => self.run_query(&RunQuery, window, cx),
             Command::ExplainQuery(mode) => self.explain_query(&ExplainQuery { mode }, window, cx),
             Command::FormatQuery => self.format_query(&FormatQuery, window, cx),
