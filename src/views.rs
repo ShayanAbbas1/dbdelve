@@ -297,7 +297,7 @@ pub fn render_main_content(
             let header = render_tab_strip(
                 profile,
                 Some(group),
-                active,
+                active_pane,
                 profiles,
                 mode,
                 color_titlebar,
@@ -372,8 +372,8 @@ pub fn render_main_content(
         div()
             .relative()
             .size_full()
-            .child(surface(profile, session.active, 0, cx))
-            .children(pane_target(false, 0, session.active, strip, cx))
+            .child(surface(profile, session.active, active_pane, cx))
+            .children(pane_target(false, active_pane, session.active, strip, cx))
             .into_any_element()
     };
 
@@ -387,7 +387,7 @@ pub fn render_main_content(
             render_tab_strip(
                 profile,
                 None,
-                true,
+                active_pane,
                 profiles,
                 mode,
                 color_titlebar,
@@ -2357,6 +2357,26 @@ fn render_results(
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
     let t = *theme(cx);
+    // A shared tab swaps between the editable grid and a preview on focus.
+    // Keep the viewport with the pane across that swap, starting at the
+    // position the user was looking at when they split the tab.
+    let key = format!("grid-scroll-{}-{pane}", results.entity_id());
+    let viewport = window.use_keyed_state(key, cx, |_, cx| {
+        use gpui_component::scroll::ScrollbarHandle as _;
+
+        let grid = results.read(cx);
+        if !mirrored {
+            return (
+                grid.vertical_scroll_handle.clone(),
+                grid.horizontal_scroll_handle.clone(),
+            );
+        }
+        let rows = gpui::UniformListScrollHandle::new();
+        let columns = gpui_base::VirtualListScrollHandle::new();
+        rows.set_offset(grid.vertical_scroll_handle.offset());
+        columns.set_offset(grid.horizontal_scroll_handle.offset());
+        (rows, columns)
+    });
     let preview;
     let preview_scope;
     let (results, scope) = if row_panel.is_none() && mirrored {
@@ -2385,6 +2405,9 @@ fn render_results(
     } else {
         (results, scope)
     };
+    results.update(cx, |grid, cx| {
+        (grid.vertical_scroll_handle, grid.horizontal_scroll_handle) = viewport.read(cx).clone();
+    });
     let grid = results.read(cx).delegate();
     let shown = if row_panel.is_some() {
         session.shown_view(cx)
@@ -5037,7 +5060,7 @@ fn flat_chips<T>(keys: &[TabKey], chips: Vec<T>, order: &[TabKey]) -> Vec<(usize
 fn render_tab_strip(
     front: &Profile,
     pane: Option<&crate::session::Pane>,
-    focused: bool,
+    active_pane: usize,
     profiles: &[Profile],
     mode: ViewMode,
     color_titlebar: bool,
@@ -5049,7 +5072,8 @@ fn render_tab_strip(
     let t = *theme(cx);
     let workspace = cx.entity().downgrade();
     let session = &front.session;
-    let pane_id = pane.map_or(0, |p| p.id);
+    let pane_id = pane.map_or(active_pane, |p| p.id);
+    let focused = pane_id == active_pane;
 
     let split = pane.is_some();
     let current = pane.map_or(session.active, |p| p.selected.tab);

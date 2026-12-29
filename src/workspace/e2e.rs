@@ -1954,6 +1954,64 @@ fn split_screen_scrolls_inactive_results_without_moving_focus(cx: &mut TestAppCo
 }
 
 #[gpui::test]
+fn split_screen_keeps_each_shared_table_view_scrolled_on_focus(cx: &mut TestAppContext) {
+    use gpui::{Modifiers, point, px};
+    use gpui_component::scroll::ScrollbarHandle as _;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(
+            cx,
+            "create table numbers as with recursive s(i) as \
+             (select 1 union all select i + 1 from s where i < 100) \
+             select i,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20 from s",
+        );
+        let id = open_own_table(&workspace, cx, "numbers");
+        let grid = relation_grid(&workspace, cx, id);
+        let offset = |cx: &mut VisualTestContext| {
+            grid.read_with(cx, |table, _| {
+                point(
+                    table.horizontal_scroll_handle.offset().x,
+                    table.vertical_scroll_handle.offset().y,
+                )
+            })
+        };
+        cx.simulate_keystrokes("secondary-k right");
+        settle(cx);
+        let start = offset(cx);
+        let position = cx.debug_bounds("split-preview").unwrap().center();
+        cx.simulate_mouse_move(position, None, Modifiers::default());
+        for modifiers in [Modifiers::default(), Modifiers::secondary_key()] {
+            cx.simulate_event(gpui::ScrollWheelEvent {
+                position,
+                delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-120.))),
+                modifiers,
+                ..Default::default()
+            });
+            settle(cx);
+        }
+        assert_eq!(offset(cx), start);
+        click_selector(cx, "split-preview");
+        let scrolled = offset(cx);
+        assert!(scrolled.y < start.y && scrolled.x < start.x, "{scrolled:?}");
+        cx.simulate_keystrokes("secondary-k shift-right");
+        settle(cx);
+        assert_eq!(offset(cx), start);
+        click_selector(cx, "split-preview");
+        assert_eq!(offset(cx), scrolled);
+        // Hiding the left pane keeps the right pane's original position.
+        cx.dispatch_action(crate::actions::HidePane);
+        settle(cx);
+        assert!(cx.debug_bounds("split-preview").is_none());
+        assert_eq!(offset(cx), start);
+        cx.simulate_keystrokes("secondary-k right");
+        settle(cx);
+        assert!(cx.debug_bounds("split-preview").is_some());
+        assert_eq!(offset(cx), start);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn split_screen_run_buttons_target_their_own_buffer_on_the_first_click(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite(cx);

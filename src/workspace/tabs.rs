@@ -1006,10 +1006,10 @@ impl Workspace {
                 .or_else(|| t.find(&|_| true))
         });
         let selected = next.map(|p| p.selected.clone());
+        // Keep the survivor's identity and viewport after the last divider goes.
         self.active_pane = next.map_or(0, |p| p.id);
         match tree {
             Some(TabSplit::Pane(p)) => {
-                self.active_pane = 0;
                 for profile in &mut self.profiles {
                     let mut keys = profile.session.strip_order();
                     keys.sort_by_key(|k| {
@@ -1200,7 +1200,6 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if self.split.take().is_some() {
-            self.active_pane = 0;
             self.refocus_front();
             cx.notify();
             return;
@@ -1358,7 +1357,7 @@ impl Workspace {
                 return;
             }
             source.tabs.len()
-        } else if target == 0 && drag.pane == 0 {
+        } else if target == self.active_pane && drag.pane == target {
             self.strip_chips().len()
         } else {
             return;
@@ -1399,13 +1398,7 @@ impl Workspace {
         if dest != drag.pane {
             self.detach_views(Some(drag.pane), |t| t == &view);
         }
-        self.switch_view(
-            if self.split.is_some() { dest } else { 0 },
-            view,
-            false,
-            window,
-            cx,
-        );
+        self.switch_view(dest, view, false, window, cx);
     }
 
     fn place_beside(
