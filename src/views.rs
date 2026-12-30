@@ -68,7 +68,7 @@ use crate::{
     palette::Command,
     result_grid,
     result_grid::{NewValue, ResultGrid},
-    scroller::{SmoothScrollable, scroll_to, smooth_for, smooth_scoped},
+    scroller::{SmoothScrollable, in_view, scroll_to, smooth_for, smooth_scoped},
     selectable::SelectableStyledText,
     session::{
         Conflict, EditMode, Explained, FileBinding, ObjectBody, ObjectTab, OpenRoutine, Profile,
@@ -123,10 +123,11 @@ pub struct RowPanel {
     /// value typed out of the filter's reach does not take the focused input
     /// off screen with it.
     pub typing: Option<usize>,
-    /// The tab and grid cell the panel last scrolled to, so it scrolls once
-    /// per click or arrow key and then leaves the panel to the wheel. Cleared
-    /// whenever the panel is folded or off screen, so reopening it scrolls
-    /// again.
+    /// The tab and grid cell the panel last followed, so it scrolls at most
+    /// once per click or arrow key and then leaves the panel to the wheel. It
+    /// stays put on a move to another row once the user has scrolled the
+    /// cell's field away. Cleared whenever the panel is folded or off screen,
+    /// so reopening it scrolls again.
     pub revealed: std::cell::RefCell<Option<(String, usize, usize)>>,
     /// The maps of the selected row's spatial fields, built before the frame
     /// by `sync_row_panel_maps`.
@@ -3808,11 +3809,21 @@ fn render_row_inspector(
         .collect();
 
     let reveal = active.map(|(row, col)| (scope.to_owned(), row, col));
-    if *row_panel.revealed.borrow() != reveal {
-        if let Some(ix) = active.and_then(|(_, col)| fields.iter().position(|(c, _)| *c == col)) {
+    let last = row_panel.revealed.replace(reveal.clone());
+    if last != reveal {
+        let field = |col: usize| fields.iter().position(|(c, _)| *c == col);
+        // Another row, with the last cell's field scrolled out of view: the
+        // user is reading other fields, and going from row to row to compare
+        // them.
+        let reading = match (&last, active) {
+            (Some((tab, from, col)), Some((to, _))) if tab == scope && *from != to => {
+                field(*col).is_some_and(|ix| !in_view("row-inspector", scope, ix, cx))
+            }
+            _ => false,
+        };
+        if !reading && let Some(ix) = active.and_then(|(_, col)| field(col)) {
             scroll_to("row-inspector", scope, ix, cx);
         }
-        row_panel.revealed.replace(reveal);
     }
 
     // The inputs in the order they are drawn, each with its place among the
@@ -4006,6 +4017,7 @@ fn render_row_inspector(
                             _ => None,
                         };
                         div()
+                            .debug_selector(move || format!("row-field-{col_ix}"))
                             .group(group)
                             .flex()
                             .flex_col()
