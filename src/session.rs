@@ -1412,6 +1412,7 @@ impl Profile {
             startup_script: Some(self.behaviour.startup_script.clone())
                 .filter(|script| !script.trim().is_empty()),
             keep_alive_seconds: self.behaviour.keep_alive,
+            auto_reconnect: self.behaviour.auto_reconnect,
             idle_timeout_minutes: self.behaviour.idle_timeout,
             time_zone: server
                 .and_then(|server| server.time_zone.clone())
@@ -3842,6 +3843,7 @@ pub(crate) struct Behaviour {
     /// Seconds between pings of the sessions the user holds open; `None` is
     /// off. Never read by anything but the keep-alive timer.
     pub(crate) keep_alive: Option<u32>,
+    pub(crate) auto_reconnect: bool,
     /// Whole minutes without use after which the profile closes its
     /// sessions; `None` is off. Read by the idle timer only.
     pub(crate) idle_timeout: Option<u32>,

@@ -205,6 +205,7 @@ pub(crate) struct ConnectionForm {
     /// only under a target where `Target::keeps_alive`. Kept, not read, under
     /// any other.
     pub(crate) keep_alive: Entity<InputState>,
+    pub(crate) auto_reconnect: bool,
     pub(crate) idle_timeout: Entity<InputState>,
     /// Which connect-time loads run, read on save for every target as the
     /// statement timeout is.
@@ -1035,6 +1036,7 @@ impl ConnectionForm {
             statement_timeout,
             keep_alive,
             idle_timeout,
+            auto_reconnect: false,
             depth: Depth::default(),
             startup_script,
             error: None,
@@ -1082,6 +1084,7 @@ impl ConnectionForm {
             form.saved_workspace = Some(crate::db::databricks_host(&config.host));
         }
         form.color = profile.color;
+        form.auto_reconnect = profile.behaviour.auto_reconnect;
         form.depth = profile.behaviour.depth;
         form.startup_script.update(cx, |input, cx| {
             input.set_value(profile.behaviour.startup_script.clone(), window, cx);
@@ -1236,6 +1239,7 @@ impl ConnectionForm {
         }
         let mut form = Self::new(Some(&config), window, cx);
         form.color = profile.color;
+        form.auto_reconnect = profile.behaviour.auto_reconnect;
         form.depth = profile.behaviour.depth;
         form.startup_script.update(cx, |input, cx| {
             input.set_value(profile.behaviour.startup_script.clone(), window, cx);
@@ -1295,6 +1299,7 @@ impl ConnectionForm {
     /// by `Workspace::set_behaviour` after the profile is saved.
     pub(crate) fn behaviour(&self, cx: &App) -> Result<Behaviour, String> {
         Ok(Behaviour {
+            auto_reconnect: self.target().can_auto_reconnect() && self.auto_reconnect,
             depth: self.depth,
             startup_script: match self.target().takes_startup_script() {
                 true => self.startup_script.read(cx).value().to_string(),

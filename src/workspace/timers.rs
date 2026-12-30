@@ -200,7 +200,7 @@ impl Workspace {
     /// Whether the profile has something unfinished that closing would lose or
     /// roll back, front or not. Asked at the deadline, so none of it is watched
     /// for in between.
-    fn idle_blocked(&self, index: usize, cx: &App) -> bool {
+    pub(super) fn idle_blocked(&self, index: usize, cx: &App) -> bool {
         let Some(profile) = self.profiles.get(index) else {
             return false;
         };

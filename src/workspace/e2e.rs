@@ -52996,6 +52996,60 @@ fn a_postgres_mode_upgrade_waits_for_the_user_to_end_the_transaction(cx: &mut Te
 }
 
 #[gpui::test]
+#[ignore = "terminates its own test sessions on the compose MySQL"]
+fn live_mysql_auto_reconnect_leaves_the_failed_query_for_the_user(cx: &mut TestAppContext) {
+    on_the_seed(cx, "mysql", "dbdelve_MYSQL_URL", |workspace, cx| {
+        let generation = workspace.update(cx, |workspace, _| {
+            let profile = workspace.profile_mut().unwrap();
+            profile.config =
+                ConnectionConfig::from_url(&std::env::var("dbdelve_MYSQL_URL").unwrap()).unwrap();
+            profile.behaviour.auto_reconnect = true;
+            profile.generation
+        });
+        let lose_session = |cx: &mut VisualTestContext| {
+            let connection =
+                workspace.read_with(cx, |w, _| w.profile().unwrap().connection().unwrap());
+            assert!(
+                connection
+                    .query(
+                        "KILL CONNECTION_ID()",
+                        &CancelToken::default(),
+                        Fetch::default()
+                    )
+                    .is_err()
+            );
+            workspace.update(cx, |workspace, cx| {
+                let tab = workspace.profile().unwrap().session.active;
+                workspace.execute_own("SELECT 2".into(), tab, None, cx);
+            });
+            settle(cx);
+            query_tab(workspace, cx, |tab, _, _| {
+                assert!(matches!(tab.query, QueryState::Failed(_)))
+            });
+        };
+        lose_session(cx);
+        workspace.read_with(cx, |workspace, _| {
+            let profile = workspace.profile().unwrap();
+            assert!(matches!(profile.state, ProfileState::Connected(_)));
+            assert_ne!(profile.generation, generation);
+            assert!(
+                profile
+                    .session
+                    .notice
+                    .as_deref()
+                    .is_some_and(|s| s.contains("Reconnected"))
+            );
+        });
+        run_in_front(workspace, cx, "SELECT 3");
+        assert_eq!(answer(workspace, cx).as_deref(), Some("3"));
+        run_in_front(workspace, cx, "BEGIN");
+        assert!(in_transaction(workspace, cx));
+        lose_session(cx);
+        assert_eq!(state_of(workspace, cx, "live"), "failed");
+    });
+}
+
+#[gpui::test]
 #[ignore = "terminates its own test sessions on the compose Postgres"]
 fn live_postgres_mode_failure_recovers_lost_sessions(cx: &mut TestAppContext) {
     use crate::{session::Binding, sql::Mode};
@@ -54615,13 +54669,17 @@ fn a_stored_keep_alive_is_kept_only_where_a_session_stays_open_and_from_ten_seco
             )
         };
         let profiles = [
-            postgres("kept", "keep_alive_seconds = 120"),
+            postgres("kept", "keep_alive_seconds = 120\nauto_reconnect = true"),
             postgres("floor", "keep_alive_seconds = 10"),
             postgres("low", "keep_alive_seconds = 9"),
             postgres("ceiling", "keep_alive_seconds = 3600"),
             postgres("high", "keep_alive_seconds = 3601"),
             postgres("none", ""),
-            sqlite_profile("file", "File", "keep_alive_seconds = 120"),
+            sqlite_profile(
+                "file",
+                "File",
+                "keep_alive_seconds = 120\nauto_reconnect = true",
+            ),
         ]
         .concat();
         let (workspace, cx) = launch_with_profiles(cx, &profiles);
@@ -54633,6 +54691,8 @@ fn a_stored_keep_alive_is_kept_only_where_a_session_stays_open_and_from_ten_seco
                         .iter()
                         .find(|profile| profile.id == id)
                         .expect("the profile is restored");
+                    assert_eq!(profile.behaviour.auto_reconnect, id == "kept");
+                    assert_eq!(profile.stored(cx).auto_reconnect, id == "kept");
                     (
                         profile.behaviour.keep_alive,
                         profile.stored(cx).keep_alive_seconds,

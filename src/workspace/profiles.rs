@@ -552,6 +552,7 @@ impl Workspace {
         );
         let takes_script = config.target().takes_startup_script();
         let keeps_alive = config.target().keeps_alive();
+        let auto_reconnect = config.target().can_auto_reconnect() && stored.auto_reconnect;
         let closes_idle = !config.lives_with_its_connection();
         let hide = read_as_postgres || config.session_only_visibility();
         if hide && stored.agent_visible {
@@ -583,6 +584,7 @@ impl Workspace {
                 ),
             // A slug this build cannot read costs this one field: every load.
             behaviour: Behaviour {
+                auto_reconnect,
                 depth: stored
                     .introspection_depth
                     .as_deref()
@@ -3043,7 +3045,27 @@ impl Workspace {
         }
     }
 
+    pub(super) fn recover_connection(&mut self, id: &str, generation: u64, cx: &mut Context<Self>) {
+        let Some(index) = self.profiles.iter().position(|profile| {
+            profile.id == id
+                && profile.generation == generation
+                && matches!(profile.state, ProfileState::Failed(_))
+        }) else {
+            return;
+        };
+        if self.idle_blocked(index, cx) {
+            return;
+        }
+        self.cancel_diagram_reads(index, cx);
+        mark_objects_stale(&mut self.profiles[index]);
+        self.start_connection(index, true, cx);
+    }
+
     pub(crate) fn begin_connect(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.start_connection(index, false, cx);
+    }
+
+    fn start_connection(&mut self, index: usize, recovering: bool, cx: &mut Context<Self>) {
         self.expire_ssh_visibility(index, cx);
         self.next_generation += 1;
         let generation = self.next_generation;
@@ -3246,7 +3268,7 @@ impl Workspace {
                     let refresh = profile.session.refresh_on_connect.take();
                     if ((held_otherwise || regate) && result.is_ok()) || script_moved {
                         if let Some(index) = workspace.profiles.iter().position(|p| p.id == id) {
-                            workspace.begin_connect(index, cx);
+                            workspace.start_connection(index, recovering, cx);
                             if !script_moved {
                                 workspace.profiles[index].session.refresh_on_connect = refresh;
                             } else if refresh.is_some() {
@@ -3296,7 +3318,15 @@ impl Workspace {
                     };
                     // A plugin's driver is the user's own, so what it reached
                     // is news; what a built-in reached is the profile.
-                    if let Some(reported) = reported
+                    if recovering
+                        && matches!(profile.state, ProfileState::Connected(_))
+                        && unpicked.is_none()
+                    {
+                        let sentence = "Reconnected. Session state was reset. The failed query was not retried."
+                            .to_string();
+                        profile.session.notice = Some(sentence.clone());
+                        workspace.clear_notice_later(id.clone(), generation, sentence, cx);
+                    } else if let Some(reported) = reported
                         && profile.session.notice.is_none()
                     {
                         let sentence = reported.sentence();
@@ -3315,8 +3345,11 @@ impl Workspace {
                         false => workspace.load_catalog(&id, generation, cx),
                     }
                     workspace.load_import_columns(&id, cx);
-                    workspace.reload_front_object(&id, cx);
-                    workspace.run_waiting_files(&id, cx);
+                    // A failing preview must not start another recovery loop.
+                    if !recovering {
+                        workspace.reload_front_object(&id, cx);
+                        workspace.run_waiting_files(&id, cx);
+                    }
                     if let Some(refresh) = refresh {
                         workspace.resume_snapshot_refresh(&id, refresh, cx);
                     }
