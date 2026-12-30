@@ -7282,7 +7282,7 @@ fn filter_tables_on_a_schema_menu_saves_a_ticked_list_and_rereads_without_reconn
         assert!(cx.debug_bounds("filter-picker-list-tables").is_some());
         workspace.read_with(cx, |workspace, _| {
             let picker = workspace.filter_picker.as_ref().expect("the picker is up");
-            assert_eq!(picker.heading(), "Filter Tables");
+            assert_eq!(picker.heading(), "Filter tables");
             assert_eq!(
                 picker.databases.listing,
                 Listing::Loaded(vec![
@@ -7491,7 +7491,7 @@ fn filter_tables_in_the_palette_opens_the_picker_and_carries_the_count(cx: &mut 
         assert_eq!(front_dialog(&workspace, cx), Some("filter-picker"));
         workspace.read_with(cx, |workspace, _| {
             let picker = workspace.filter_picker.as_ref().expect("the picker is up");
-            assert_eq!(picker.heading(), "Filter Tables");
+            assert_eq!(picker.heading(), "Filter tables");
             assert_eq!(picker.databases.ticked, ["orders", "users"]);
             assert!(matches!(
                 &picker.databases.listing,
@@ -7735,7 +7735,7 @@ fn a_connection_that_is_not_open_offers_no_filter_until_it_connects(cx: &mut Tes
             let has = |wanted: &str| labels.iter().any(|label| label == wanted);
             (
                 has("Refresh"),
-                has("Filter Databases"),
+                has("Filter Databases…"),
                 has("Filter databases…"),
             )
         };
@@ -14386,8 +14386,8 @@ fn a_right_click_on_a_users_row_offers_the_detail_panels_actions_for_that_row(
             }
             press(cx, "enter");
         };
-        // bo: Edit…, Show Grants, Reset Password…, Copy DROP ROLE,
-        // Deactivate…. The right click picks the row first, as a left one
+        // bo: Edit…, Show Grants, Change Password…, Copy DROP ROLE,
+        // Block Login…. The right click picks the row first, as a left one
         // does.
         menu_item(cx, "users-row-bo", 0);
         assert_eq!(*events.borrow(), ["select bo", "edit bo"]);
@@ -14707,7 +14707,7 @@ fn a_second_role_change_is_refused_while_one_runs_and_the_first_keeps_its_slot(
             };
             let refused = workspace.review_role_change(
                 &id,
-                "Deactivate login",
+                "Block login",
                 crate::db::roles::set_login("ana", false),
                 window,
                 cx,
@@ -20583,7 +20583,7 @@ fn file_exports_from_the_menu_ask_for_the_selected_formats_file(cx: &mut TestApp
                 .expect("Export button is drawn");
             cx.simulate_click(bounds.center(), gpui::Modifiers::default());
             settle(cx);
-            // "Copy to clipboard", then "Export to file".
+            // "Copy to clipboard", then "Export to file…".
             cx.simulate_keystrokes("down down");
             press(cx, "enter");
             let path = directory.join(format!("{format:?}-{name}"));
@@ -21232,7 +21232,7 @@ fn ctrl_c_in_csv_ignores_the_csv_options(cx: &mut TestAppContext) {
             .expect("Export button is drawn");
         cx.simulate_click(bounds.center(), gpui::Modifiers::default());
         settle(cx);
-        // "Copy to clipboard", then "Export to file".
+        // "Copy to clipboard", then "Export to file…".
         cx.simulate_keystrokes("down down");
         press(cx, "enter");
         let chosen = path.clone();

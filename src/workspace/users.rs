@@ -123,7 +123,7 @@ pub(crate) enum RoleFormKind {
     Password(String),
 }
 
-/// What a Reset Password review adds when the role is the one the profile
+/// What a Change Password review adds when the role is the one the profile
 /// signs in as (`connected`): the password the profile saved stops matching
 /// once the change runs, and only the user knows to update it. Names the
 /// role, never the password.
@@ -138,7 +138,7 @@ fn own_password_note(kind: &RoleFormKind, connected: Option<&str>) -> Option<Str
     }
 }
 
-/// The New User, New Role, Edit and Reset Password dialog.
+/// The New User, New Role, Edit and Change Password dialog.
 pub(crate) struct RoleForm {
     pub(crate) profile: String,
     pub(crate) kind: RoleFormKind,
@@ -186,7 +186,7 @@ impl RoleForm {
             RoleFormKind::New { login: true } => "New User".into(),
             RoleFormKind::New { login: false } => "New Role".into(),
             RoleFormKind::Edit(role) => format!("Edit {}", role.name),
-            RoleFormKind::Password(name) => format!("Reset the password of {name}"),
+            RoleFormKind::Password(name) => format!("Change the password of {name}"),
         }
     }
 }
@@ -652,7 +652,7 @@ impl Workspace {
             event,
             UsersEvent::NewRole { .. }
                 | UsersEvent::Edit(_)
-                | UsersEvent::ResetPassword(_)
+                | UsersEvent::ChangePassword(_)
                 | UsersEvent::SetLogin(..)
         );
         if writes && !self.manages_roles_of(id) {
@@ -671,17 +671,13 @@ impl Workspace {
                     self.open_role_form(id, RoleFormKind::Edit(role), window, cx);
                 }
             }
-            UsersEvent::ResetPassword(name) => {
+            UsersEvent::ChangePassword(name) => {
                 self.open_role_form(id, RoleFormKind::Password(name.clone()), window, cx)
             }
             UsersEvent::CopyDropRole(name) => self.copy_drop_role(id, name, cx),
             UsersEvent::ShowGrants(name) => self.show_role_grants(id, name.clone(), window, cx),
             UsersEvent::SetLogin(name, login) => {
-                let title = if *login {
-                    "Allow login"
-                } else {
-                    "Deactivate login"
-                };
+                let title = if *login { "Allow login" } else { "Block login" };
                 self.review_from_tab(id, title, roles::set_login(name, *login), window, cx);
             }
             UsersEvent::Export => self.export_reports(id, cx),
@@ -1086,7 +1082,7 @@ impl Workspace {
                     .ok_or_else(|| "Nothing was changed.".into())
             }
             RoleFormKind::Password(name) => match password {
-                Some(password) => Ok((roles::reset_password(name, &password), "Reset password")),
+                Some(password) => Ok((roles::reset_password(name, &password), "Change password")),
                 None => Err("Type the new password.".into()),
             },
         }
@@ -1713,12 +1709,12 @@ mod tests {
     }
 
     #[test]
-    fn resetting_the_connections_own_password_says_the_saved_one_stops_matching() {
-        let reset = |name: &str| RoleFormKind::Password(name.into());
-        let note = own_password_note(&reset("ana"), Some("ana")).expect("its own role");
+    fn changing_the_connections_own_password_says_the_saved_one_stops_matching() {
+        let change = |name: &str| RoleFormKind::Password(name.into());
+        let note = own_password_note(&change("ana"), Some("ana")).expect("its own role");
         assert!(note.contains("saved password"), "{note}");
-        assert_eq!(own_password_note(&reset("bo"), Some("ana")), None);
-        assert_eq!(own_password_note(&reset("ana"), None), None);
+        assert_eq!(own_password_note(&change("bo"), Some("ana")), None);
+        assert_eq!(own_password_note(&change("ana"), None), None);
         assert_eq!(
             own_password_note(&RoleFormKind::New { login: true }, Some("ana")),
             None

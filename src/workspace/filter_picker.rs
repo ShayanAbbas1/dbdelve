@@ -529,7 +529,7 @@ impl FilterPicker {
 
     pub(crate) fn heading(&self) -> &'static str {
         if self.tables.is_some() {
-            return "Filter Tables";
+            return "Filter tables";
         }
         match self.schemas {
             Some(_) => "Filter databases and schemas",
