@@ -222,6 +222,15 @@ impl Workspace {
                 .any(|tab| session.running(Tab::Object(tab.id)))
             || self.running_import_into(&profile.id).is_some()
             || session.exporting.is_some()
+            || self.profiles.iter().any(|source| {
+                source
+                    .session
+                    .schema_export
+                    .as_ref()
+                    .and_then(|dialog| dialog.copy_destination())
+                    .is_some_and(|destination| source.id == profile.id || destination == profile.id)
+            })
+            || session.native_job.is_some()
             || (session.apply_review.as_ref())
                 .and_then(|review| review.grants.as_ref())
                 .is_some_and(|run| run.running.is_some())

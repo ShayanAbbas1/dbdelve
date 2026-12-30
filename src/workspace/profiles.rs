@@ -706,8 +706,9 @@ impl Workspace {
             mode,
             // Every way a profile is made starts unfiltered, for the same
             // reason it starts hidden: the lists are the owner's to write.
+            // `save_form` applies the form's "List only this database" and
+            // its behaviour once this returns.
             include: Include::default(),
-            // The form's value is applied by `save_form` once this returns.
             behaviour: Behaviour::default(),
             keep_alive_task: None,
             last_activity: cx.background_executor().now(),
@@ -1264,6 +1265,7 @@ impl Workspace {
                 return;
             }
         };
+        let only_database = form.only_database(&config);
         // As Test connection and every connect will judge it: under the mode
         // the profile has, which for a new one is the form's.
         let (script_mode, script_confirmed) = editing
@@ -1352,6 +1354,10 @@ impl Workspace {
                 // connect has to read with the form's settings.
                 let id = self.profiles[index].id.clone();
                 self.set_behaviour(&id, behaviour, cx);
+                if let Some(database) = only_database {
+                    self.profiles[index].include.databases = vec![database];
+                    self.remember_profiles(cx);
+                }
                 if shortcuts != Shortcuts::default() || !folds.is_empty() {
                     self.profiles[index].shortcuts = shortcuts;
                     self.profiles[index].folds = folds;
@@ -1430,8 +1436,17 @@ impl Workspace {
         if !depth_changed {
             return;
         }
-        // A refresh declines to start while a read is under way, so the one
-        // that lands reads again with the saved depth.
+        self.queue_schema_refresh(index, true, cx);
+    }
+
+    // A read already in flight may predate a restore or a depth change.
+    pub(super) fn queue_schema_refresh(
+        &mut self,
+        index: usize,
+        announce: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let profile = &mut self.profiles[index];
         let under_way = profile.refreshing_schema()
             || matches!(
                 profile.catalog,
@@ -1439,7 +1454,7 @@ impl Workspace {
             );
         profile.reread_after_load = under_way;
         if !under_way {
-            self.refresh_schema_of(index, cx);
+            self.start_schema_refresh(index, announce, cx);
         }
     }
 
@@ -1661,6 +1676,19 @@ impl Workspace {
         if profile.config.engine().syntax() != syntax {
             profile.session.set_syntax(syntax, window, cx);
         }
+        // A filter on nothing but the own database means "only this one", so
+        // it follows the profile to another; any other list is left as written.
+        // Compared as the filter compares names, and only between names an entry
+        // can list alone.
+        if let (Some(old), Some(new)) = (profile.config.database_name(), config.database_name())
+            && crate::db::lists_only_itself(&old)
+            && crate::db::lists_only_itself(&new)
+            && !crate::db::same_name(&old, &new)
+            && let [entry] = profile.include.databases.as_slice()
+            && crate::db::same_name(entry, &old)
+        {
+            profile.include.databases = vec![new];
+        }
         profile.name = name.clone();
         profile.color = color;
         profile.config = config;
@@ -1829,6 +1857,10 @@ impl Workspace {
     /// saved comes
     /// back after the user moved on.
     pub(super) fn refresh_schema_of(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.start_schema_refresh(index, true, cx);
+    }
+
+    fn start_schema_refresh(&mut self, index: usize, announce: bool, cx: &mut Context<Self>) {
         let Some(id) = self.profiles.get(index).map(|profile| profile.id.clone()) else {
             return;
         };
@@ -1904,7 +1936,7 @@ impl Workspace {
                         // among them, leaves the session and the sidebar as
                         // they were rather than trading them for an error.
                         Err((error, false)) => {
-                            profile.session.notice = Some(error.message);
+                            profile.session.metadata_error(error.message);
                             workspace.reread_if_saved(&id, cx);
                             return;
                         }
@@ -1915,13 +1947,17 @@ impl Workspace {
                             Routines::Loaded
                         }
                         Some(Err(error)) => {
-                            profile.session.notice = Some(error.message);
+                            profile.session.metadata_error(error.message);
                             Routines::Failed
                         }
                         // The depth's choice, not a failure: no notice.
                         None => Routines::Skipped,
                     };
-                    let complete = matches!(routines, Routines::Loaded | Routines::Skipped);
+                    // A restore may have finished while this read was running.
+                    // Its notice takes precedence over both refresh confirmations.
+                    let complete = announce
+                        && !profile.reread_after_load
+                        && matches!(routines, Routines::Loaded | Routines::Skipped);
                     // Worn until `load_sizes` answers, which a lock can hold up
                     // for as long as the transaction holding it stays open.
                     // What the catalog itself carries stays on top: on some
@@ -1952,14 +1988,13 @@ impl Workspace {
         .detach();
     }
 
-    /// A filter or depth was saved while the read that has just landed was
-    /// under way: read again, which now starts, so what was saved applies.
+    /// A refresh was requested while the read that just landed was under way.
     fn reread_if_saved(&mut self, id: &str, cx: &mut Context<Self>) {
         let Some(index) = self.profiles.iter().position(|profile| profile.id == id) else {
             return;
         };
         if std::mem::take(&mut self.profiles[index].reread_after_load) {
-            self.refresh_schema_of(index, cx);
+            self.start_schema_refresh(index, false, cx);
         }
     }
 
@@ -2072,6 +2107,16 @@ impl Workspace {
         {
             self.note(
                 format!("An import into {running} is running, so the database was not switched."),
+                cx,
+            );
+            return false;
+        }
+        if self
+            .profile()
+            .is_some_and(|p| p.session.native_job.is_some())
+        {
+            self.note(
+                "Wait for the backup or restore to finish before switching databases.".into(),
                 cx,
             );
             return false;
@@ -2240,6 +2285,16 @@ impl Workspace {
         }
         if let Some(edited) = self.unapplied_edits(cx) {
             self.note(format!("{edited}, so the connection was not closed."), cx);
+            return;
+        }
+        if self
+            .profile()
+            .is_some_and(|p| p.session.native_job.is_some())
+        {
+            self.note(
+                "Wait for the backup or restore to finish, or cancel it first.".into(),
+                cx,
+            );
             return;
         }
         // Home has no status bar to cancel it from, and the export holds a
@@ -3255,24 +3310,24 @@ impl Workspace {
                     let Some(profile) = workspace.issued_to(&id, generation) else {
                         return;
                     };
+                    let failed = result.is_err();
                     profile.catalog = match result {
                         Ok(catalog) => {
                             profile.catalog_include = include;
                             CatalogState::Loaded(catalog, Routines::Loading)
                         }
-                        Err(error) => {
-                            // A failed read stored nothing drawn with the old filter, and every
-                            // read takes `shown()` and the depth as it starts, so the next one
-                            // applies what was saved; reading again here would be a retry nobody
-                            // asked for.
-                            profile.reread_after_load = false;
-                            CatalogState::Failed(error.message)
-                        }
+                        Err(error) => CatalogState::Failed(error.message),
                     };
                     workspace.catalog_replaced(&id, generation, false, cx);
                     cx.notify();
-                    workspace.load_routines(&id, generation, cx);
-                    workspace.load_sizes(&id, generation, cx);
+                    if failed {
+                        // No routines will land to consume a queued refresh. Take
+                        // it once here, even if the next read also fails.
+                        workspace.reread_if_saved(&id, cx);
+                    } else {
+                        workspace.load_routines(&id, generation, cx);
+                        workspace.load_sizes(&id, generation, cx);
+                    }
                     workspace.list_databases(&id, generation, cx);
                 })
                 .ok();
@@ -3323,7 +3378,7 @@ impl Workspace {
                 }
                 match result {
                     Ok(databases) => profile.databases = databases,
-                    Err(error) => profile.session.notice = Some(error.message),
+                    Err(error) => profile.session.metadata_error(error.message),
                 }
                 workspace.rebuild_connections(cx);
                 cx.notify();
@@ -3687,7 +3742,7 @@ impl Workspace {
                     }
                     Err(error) => {
                         *routines = Routines::Failed;
-                        profile.session.notice = Some(error.message);
+                        profile.session.metadata_error(error.message);
                     }
                 }
                 workspace.rebuild_connections(cx);
@@ -3879,7 +3934,7 @@ impl Workspace {
                         // whichever one is active, and the user may have moved on.
                         Err(error) => {
                             *routines = Routines::Failed;
-                            profile.session.notice = Some(error.message);
+                            profile.session.metadata_error(error.message);
                         }
                     }
                     workspace.install_completions(&id, cx);
@@ -4412,6 +4467,34 @@ impl Workspace {
     }
 
     pub(crate) fn activate(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.activate_connection(index, true, cx);
+    }
+
+    /// Opening a SQL draft must not resume a parked batch or run a restored tab.
+    pub(super) fn focus_for_draft(&mut self, id: &str, cx: &mut Context<Self>) -> bool {
+        let Some(index) = self.profiles.iter().position(|profile| profile.id == id) else {
+            return false;
+        };
+        // Manually edited profiles can share an ID. A menu identifies
+        // its target by ID alone, so it cannot disambiguate those entries.
+        if self.profiles[index + 1..]
+            .iter()
+            .any(|profile| profile.id == id)
+        {
+            self.note("Multiple connections share this ID. Give each connection a unique ID before opening a draft.".into(), cx);
+            return false;
+        }
+        if self.profiles[index].connection().is_none() {
+            self.note("Connect before opening a draft.".into(), cx);
+            return false;
+        }
+        if self.active != Some(index) {
+            self.activate_connection(index, false, cx);
+        }
+        self.active == Some(index)
+    }
+
+    fn activate_connection(&mut self, index: usize, explicit: bool, cx: &mut Context<Self>) {
         if index >= self.profiles.len() {
             return;
         }
@@ -4421,7 +4504,7 @@ impl Workspace {
             }
             self.show_connection(index);
         }
-        self.activate_profile(index, true, cx);
+        self.activate_profile(index, explicit, cx);
         if self.split.is_some() {
             self.select_front_row(cx);
         }
@@ -4509,6 +4592,10 @@ impl Workspace {
         let Some(profile) = self.profiles.get(index) else {
             return;
         };
+        if profile.session.native_job.is_some() {
+            self.note(format!("Wait for the backup or restore on {} to finish before removing this connection.", profile.name), cx);
+            return;
+        }
         let id = profile.id.clone();
         let name = profile.name.clone();
         if self.active == Some(index)

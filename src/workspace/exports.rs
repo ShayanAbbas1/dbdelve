@@ -1340,7 +1340,11 @@ fn stream(
     mut sink: Sink,
     progress: &ExportProgress,
 ) -> Result<usize, Ended> {
-    let feed = Feed::bounded(HELD_ROWS);
+    let feed = if sink.target.batch {
+        Feed::for_table_copy(HELD_ROWS, &sink.target.computed)
+    } else {
+        Feed::bounded(HELD_ROWS)
+    };
     // A user's statement goes out on a connection `query_alongside` opens and
     // stops under the run's token; a generated one on a session of its own,
     // stopped as that session, once it is open.
@@ -1455,8 +1459,8 @@ struct Sink<'a> {
     target: &'a InsertTarget,
     path: &'a Path,
     csv: &'a Delimited,
-    out: Option<&'a mut BufWriter<File>>,
-    writer: Option<Writer<&'a mut BufWriter<File>>>,
+    out: Option<&'a mut dyn io::Write>,
+    writer: Option<Writer<&'a mut dyn io::Write>>,
     progress: &'a ExportProgress,
 }
 
@@ -1563,6 +1567,7 @@ fn rendered(engine: Engine, columns: &[Column], rows: Vec<Row>) -> Vec<Row> {
 mod csv_options;
 mod schema;
 mod schema_dialog;
+mod table_copy;
 
 pub(crate) use csv_options::CsvOptionsDialog;
 #[cfg(test)]
@@ -1620,7 +1625,11 @@ mod tests {
     fn the_export_menu_holds_the_two_actions_of_the_selector_and_the_csv_options() {
         assert_eq!(
             [ExportMenu::COPY, ExportMenu::FILE, ExportMenu::CSV_OPTIONS],
-            ["Copy to clipboard", "Export to file", "CSV Options\u{2026}"]
+            [
+                "Copy to clipboard",
+                "Export to file\u{2026}",
+                "CSV Options\u{2026}"
+            ]
         );
     }
 
@@ -2197,7 +2206,7 @@ pub(super) struct ExportMenu {
 
 impl ExportMenu {
     pub(super) const COPY: &'static str = "Copy to clipboard";
-    pub(super) const FILE: &'static str = "Export to file";
+    pub(super) const FILE: &'static str = "Export to file…";
     pub(super) const CSV_OPTIONS: &'static str = "CSV Options…";
 
     pub(super) fn build(

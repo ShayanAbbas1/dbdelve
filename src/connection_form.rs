@@ -17,9 +17,9 @@ use crate::{
     Workspace,
     db::{
         CloudSqlIp, CloudSqlTunnel, ConnectionConfig, Driver, Engine, ExternalConfig, Fields,
-        K8sResourceKind, K8sTunnel, MongoConfig, PasswordCommand, Plugin, PostgresConfig,
+        K8sResourceKind, K8sTunnel, Levels, MongoConfig, PasswordCommand, Plugin, PostgresConfig,
         Properties, ServerConfig, SnowflakeConfig, SshTunnel, SslMode, SsmTunnel, Target,
-        check_time_zone, cloudsql, k8s, odbc_string,
+        check_time_zone, cloudsql, k8s, lists_only_itself, odbc_string,
         proxy::{self, Proxy, ProxyKind},
     },
     explorer::Shortcuts,
@@ -168,6 +168,10 @@ pub(crate) struct ConnectionForm {
     /// The profile's login database, which the form does not show and keeps
     /// as it was.
     pub(crate) login_database: Option<String>,
+    /// Whether the new profile starts with a filter showing only its own
+    /// database. Read through [`Self::only_database`], since the database or
+    /// the engine can change after it is switched on.
+    pub(crate) only_database: bool,
     /// The AWS profile and region a login signed with AWS credentials
     /// resolves them with, where `Target::takes_aws_iam`. Blank is the AWS
     /// SDK's own choice of each.
@@ -1013,6 +1017,7 @@ impl ConnectionForm {
             service,
             srv: mongo.is_some_and(|mongo| mongo.srv),
             login_database: mongo.and_then(|mongo| mongo.login_database.clone()),
+            only_database: false,
             aws_profile,
             aws_region,
             aws_profiles: None,
@@ -1261,6 +1266,25 @@ impl ConnectionForm {
         });
         form.auto_name = default_profile_name(&config);
         form
+    }
+
+    /// Whether the form offers to list only the database it names. Only while
+    /// creating: a saved profile's list is Filter Databases' to change.
+    pub(crate) fn offers_only_database(&self) -> bool {
+        self.editing.is_none() && self.target().levels() != Levels::Flat
+    }
+
+    /// The one database the new profile lists, spelled as the server lists it.
+    /// Asked of `config` rather than the field, which can hold text left from
+    /// an engine that had one. None for a name no entry can list
+    /// alone.
+    pub(crate) fn only_database(&self, config: &ConnectionConfig) -> Option<String> {
+        let named = config.database().is_some_and(|name| !name.is_empty())
+            && config.target().levels() != Levels::Flat;
+        (self.only_database && named)
+            .then(|| config.database_name())
+            .flatten()
+            .filter(|name| lists_only_itself(name))
     }
 
     /// What the profile does with its connection, as the form has it. Applied

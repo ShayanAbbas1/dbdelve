@@ -40,14 +40,13 @@ impl Workspace {
             self.refresh_roles(cx);
             return;
         }
-        if let Some((schema, relation)) = self
+        if self
             .profile()
             .and_then(|profile| profile.session.objects.iter().find(|tab| tab.id == id))
             // A routine has no structure to ask for.
-            .filter(|tab| !matches!(tab.body, ObjectBody::Routine(_)))
-            .map(|tab| (tab.schema.clone(), tab.name.clone()))
+            .is_some_and(|tab| !matches!(tab.body, ObjectBody::Routine(_)))
         {
-            self.load_structure(id, schema, relation, cx);
+            self.load_structure(id, cx);
         }
         if let Some(ObjectBody::Relation { count, stale, .. }) = self
             .profile_mut()

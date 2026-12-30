@@ -34,16 +34,19 @@ mod driver_capabilities;
 #[cfg(feature = "desktop")]
 mod duckdb;
 mod duckdb_info;
+mod duplicate_database;
 mod external;
 mod graph;
 use graph::{assemble_schema_graph, schema_literals};
 pub(crate) mod cloudsql;
 mod include;
 pub(crate) mod k8s;
+pub(crate) mod maintenance;
 mod mongo;
 mod mssql;
 mod mysql;
 mod mysql_roles;
+mod native_tools;
 pub(crate) mod odbc_string;
 mod oracle;
 mod password_command;
@@ -55,6 +58,8 @@ mod redis;
 pub(crate) mod remote;
 mod rewrites;
 pub mod roles;
+mod server_activity;
+mod server_status;
 mod snowflake;
 mod spec;
 #[cfg(test)]
@@ -86,11 +91,13 @@ pub use external::{ExternalConfig, SessionOptions as OdbcOptions};
 pub use graph::{GraphColumn, KeyTarget, SchemaGraph};
 #[cfg(test)]
 pub use graph::{GraphKey, GraphTable};
-pub(crate) use include::same_name;
 pub use include::{Include, Shown, TableFilter};
+pub(crate) use include::{is_pattern, lists_only_itself, same_name};
+pub(crate) use native_tools::NativeTool;
 pub use password_command::{PasswordCommand, loggable_error};
 pub use plugin::Plugin;
 pub use properties::{Properties, Property};
+pub(crate) use server_activity::ServerReport;
 #[cfg(all(test, feature = "native-snowflake"))]
 pub(crate) use snowflake::mock as snowflake_mock;
 #[cfg(test)]
@@ -2289,10 +2296,11 @@ impl ConnectionConfig {
             Self::Postgres(postgres) if database.is_empty() && postgres.service.is_none() => {
                 Some("postgres".into())
             }
-            Self::Redis(_) => Some(format!(
-                "db{}",
-                if database.is_empty() { "0" } else { database }
-            )),
+            // One that is no number is refused at connect, which names it as typed.
+            Self::Redis(_) => Some(match redis::database_number(database) {
+                Ok(number) => format!("db{number}"),
+                Err(_) => database.to_string(),
+            }),
             _ => Some(database.to_string()).filter(|name| !name.is_empty()),
         }
     }
@@ -5983,6 +5991,7 @@ struct Shared {
     /// Signalled whenever rows leave, for a push waiting under `bound`.
     room: Condvar,
     bound: Option<usize>,
+    copy_computed: Option<Vec<String>>,
 }
 
 /// What a [`Feed`] holds since it was last taken from.
@@ -6017,6 +6026,16 @@ impl Feed {
     pub fn bounded(rows: usize) -> Self {
         Self(Arc::new(Shared {
             bound: Some(rows),
+            ..Shared::default()
+        }))
+    }
+
+    /// An INSERT draft needs to reject values that cannot be reconstructed
+    /// from the column type before the driver loses their storage class.
+    pub(crate) fn for_table_copy(rows: usize, computed: &[String]) -> Self {
+        Self(Arc::new(Shared {
+            bound: Some(rows),
+            copy_computed: Some(computed.to_vec()),
             ..Shared::default()
         }))
     }
@@ -10433,6 +10452,17 @@ mod tests {
             ..PostgresConfig::default()
         });
         assert_eq!(config.database_name(), None);
+    }
+
+    #[test]
+    fn a_redis_database_is_named_as_the_server_lists_it_however_it_was_typed() {
+        for (typed, listed) in [("", "db0"), ("3", "db3"), ("db3", "db3"), ("03", "db3")] {
+            let config = ConnectionConfig::Redis(ServerConfig {
+                database: typed.into(),
+                ..ServerConfig::default()
+            });
+            assert_eq!(config.database_name().as_deref(), Some(listed), "{typed:?}");
+        }
     }
 
     #[test]

@@ -1109,6 +1109,8 @@ impl StoredSettings {
 /// project.
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StoredProject {
+    /// Unique, and where it is nested: `Clients/Acme` sits in a project called
+    /// `Clients` if there is one.
     pub name: String,
     /// Profile ids, in the order they were added.
     #[serde(default)]

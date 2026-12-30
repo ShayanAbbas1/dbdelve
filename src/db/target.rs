@@ -3,6 +3,8 @@
 //! a `Target` rather than an `Engine`, because a plugin driver speaking a
 //! dialect DBDelve knows has few of them, whatever that dialect could do.
 
+mod table_copy;
+
 use super::plugin::Plugin;
 use super::spec::{Abilities, SessionTimeZone};
 use super::{
@@ -69,6 +71,12 @@ impl Target {
             engine,
             driver: Driver::BuiltIn,
         }
+    }
+
+    /// Incoming foreign keys can scan the whole server's KEY_COLUMN_USAGE
+    /// on the same session the preview needs, even for a one-row table.
+    pub fn previews_before_structure(self) -> bool {
+        self.driver == Driver::BuiltIn && matches!(self.engine, Engine::MySql | Engine::MariaDb)
     }
 
     /// Whether `self`, a tile, is the one `current` was picked under: a built-in

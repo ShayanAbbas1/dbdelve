@@ -1456,6 +1456,42 @@ impl Workspace {
         }
     }
 
+    /// A menu can outlive a change of driver. Check the live target again
+    /// before opening the report, leaving execution to the normal Run path.
+    pub(super) fn open_server_report(
+        &mut self,
+        id: &str,
+        report: crate::db::ServerReport,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Validate before focusing. Activating a disconnected profile
+        // would reconnect it and could run its connection script.
+        if !self
+            .profiles
+            .iter()
+            .find(|profile| profile.id == id)
+            .is_some_and(|profile| {
+                profile
+                    .config
+                    .target()
+                    .server_reports()
+                    .any(|item| item == report)
+            })
+        {
+            self.note(
+                "This report is unavailable on the current connection.".into(),
+                cx,
+            );
+            return;
+        }
+        if self.focus_for_draft(id, cx)
+            && let Some(tab) = self.create_query_tab(None, report.sql.into(), window, cx)
+        {
+            self.activate_tab(tab, window, cx);
+        }
+    }
+
     /// A split must know both tabs before activation, which can wait for a Row save.
     pub(super) fn create_query_tab(
         &mut self,
@@ -4111,6 +4147,16 @@ impl Workspace {
                             profile.session.drop_apply_review_of(tab);
                         }
                     }
+                    // Tab numbers are local to a profile. The user can
+                    // switch connections while the first page is in flight.
+                    if !lost
+                        && let Tab::Object(object) = tab
+                        && let Some(index) = workspace.profiles.iter().position(|p| {
+                            p.id == id && p.generation == generation && p.structure_after_preview(object)
+                        })
+                    {
+                        workspace.load_structure_on(index, object, cx);
+                    }
                     // The other side of the pair in `load_structure`: a run
                     // replaces the whole delegate, so a fresh grid has to be
                     // marked again from the structure the tab already holds.
@@ -4551,12 +4597,23 @@ impl Workspace {
             let selected = &sql[selection.clone()];
             return match sql::one_batch(engine, selected) {
                 Ok(batch) if batch.trim().is_empty() => None,
-                // Past the empty case, `one_batch` hands back a slice of the
-                // selection, so the two pointers say where in it the batch sits.
-                Ok(batch) => Some(Ok((
-                    selection.start + (batch.as_ptr() as usize - selected.as_ptr() as usize),
-                    batch.to_string(),
-                ))),
+                Ok(batch) => {
+                    if batch.len() == selected.len() {
+                        match sql::selection_without_delimiter(engine, &sql, selection.clone()) {
+                            Ok(Some(range)) => {
+                                return Some(Ok((range.start, sql[range].to_string())));
+                            }
+                            Ok(None) => {}
+                            Err(message) => return Some(Err(message)),
+                        }
+                    }
+                    // Past the empty case, `one_batch` hands back a slice of the
+                    // selection, so the two pointers say where in it the batch sits.
+                    Some(Ok((
+                        selection.start + (batch.as_ptr() as usize - selected.as_ptr() as usize),
+                        batch.to_string(),
+                    )))
+                }
                 Err(message) => Some(Err(message)),
             };
         }

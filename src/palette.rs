@@ -74,7 +74,10 @@ use crate::{
         row_icon_tinted, search_field, status_dot,
     },
     update,
-    workspace::{ReferenceSource, opacity_for},
+    workspace::{
+        ReferenceSource, depth_of, opacity_for, parent_of, project_placed, project_short_name,
+        project_within,
+    },
 };
 
 /// How many rows each group shows under All, which is for reaching across
@@ -186,9 +189,14 @@ pub enum Mode {
     References,
     /// The projects one connection can move into, and No project.
     MoveToProject(usize),
+    /// The projects the one at this index can be nested in, and the top level.
+    NestProject(usize),
     /// The field takes a project's name, and the one row confirms it: a new
     /// project, or the one at this index renamed.
     NameProject(Option<usize>),
+    /// [`Mode::NameProject`] for a new project, its name begun with the one at
+    /// this index, which is what nests it there.
+    NameProjectIn(usize),
     /// Every project, to rename or delete one.
     Projects(ProjectVerb),
     /// Every saved query, to delete one.
@@ -256,8 +264,8 @@ impl Mode {
             Mode::K8s(K8sPicker::Resource) => "Explore resources and ports…",
             Mode::ImportProject => "Choose the project they join…",
             Mode::References => "Open a referencing table…",
-            Mode::MoveToProject(_) => "Move to a project…",
-            Mode::NameProject(None) => "Name the new project…",
+            Mode::MoveToProject(_) | Mode::NestProject(_) => "Move to a project…",
+            Mode::NameProject(None) | Mode::NameProjectIn(_) => "Name the new project…",
             Mode::NameProject(Some(_)) => "Rename the project…",
             Mode::Projects(ProjectVerb::Rename) => "Rename a project…",
             Mode::Projects(ProjectVerb::Delete) => "Delete a project…",
@@ -292,8 +300,8 @@ impl Mode {
             Mode::ImportProject => "Project",
             Mode::References => "Referenced by",
             Mode::DeleteQuery => "Delete query",
-            Mode::MoveToProject(_) => "Move to project",
-            Mode::NameProject(None) => "New project",
+            Mode::MoveToProject(_) | Mode::NestProject(_) => "Move to project",
+            Mode::NameProject(None) | Mode::NameProjectIn(_) => "New project",
             Mode::NameProject(Some(_)) | Mode::Projects(ProjectVerb::Rename) => "Rename project",
             Mode::Projects(ProjectVerb::Delete) | Mode::Confirm(Target::Project(_)) => {
                 "Delete project"
@@ -308,8 +316,8 @@ impl Mode {
             Mode::Search(Scope::Commands) => "Run",
             Mode::Search(Scope::Connections) => "Switch",
             Mode::Search(_) | Mode::Columns | Mode::References => "Open",
-            Mode::MoveToProject(_) => "Move",
-            Mode::NameProject(None) => "Create",
+            Mode::MoveToProject(_) | Mode::NestProject(_) => "Move",
+            Mode::NameProject(None) | Mode::NameProjectIn(_) => "Create",
             Mode::NameProject(Some(_)) | Mode::NameTheme(_) => "Rename",
             Mode::Confirm(Target::Connection(_) | Target::Unavailable(_)) => "Remove",
             Mode::Confirm(Target::Project(_)) | Mode::DeleteQuery => "Delete",
@@ -322,7 +330,12 @@ impl Mode {
     pub(crate) fn blocked_by_import(self) -> bool {
         matches!(
             self,
-            Mode::NameProject(_) | Mode::Projects(_) | Mode::MoveToProject(_) | Mode::Confirm(_)
+            Mode::NameProject(_)
+                | Mode::NameProjectIn(_)
+                | Mode::Projects(_)
+                | Mode::MoveToProject(_)
+                | Mode::NestProject(_)
+                | Mode::Confirm(_)
         )
     }
 }
@@ -352,6 +365,11 @@ pub enum Command {
     SetK8s(K8sChoice),
     OpenScratch,
     NewQuery,
+    ServerReport {
+        profile: String,
+        generation: u64,
+        report: crate::db::ServerReport,
+    },
     RunQuery,
     /// Ask how the statement would run. Both modes are offered as their own
     /// row: which one is which is the whole decision, and a palette that made
@@ -455,6 +473,8 @@ pub enum Command {
     ChooseProject(usize),
     /// `None` is No project.
     MoveToProject(usize, Option<String>),
+    /// Put the palette back up over the projects this one can be nested in.
+    ChooseParentProject(usize),
     /// Put the palette back up over the one row that does it.
     Confirm(Target),
     RemoveConnection(usize),
@@ -470,6 +490,8 @@ pub enum Command {
     PickProject(ProjectVerb),
     /// Put the palette back up to take a project's name.
     NameProject(Option<usize>),
+    /// The same for a new project nested in this one.
+    NameProjectIn(usize),
     CreateProject(String),
     /// From the first name to the second.
     RenameProject(String, String),
@@ -507,6 +529,7 @@ pub enum Command {
     SetSchema(String),
     /// Put the palette back up over the catalog's schemas, to export one.
     PickSchemaToExport,
+    DatabaseTool(crate::workspace::DatabaseTool),
     /// The schema, and the database the list was of where the connections
     /// tree names one, so a switch that landed meanwhile is refused.
     ExportSchema(Option<String>, String),
@@ -639,6 +662,9 @@ pub(crate) struct Item {
     in_all: bool,
     /// The header the row sits under.
     group: Group,
+    /// How far in the Connections tree draws it: a project by how many it is
+    /// nested in, what it holds one further.
+    depth: usize,
     /// What History filters and sorts a row by.
     ran: Ran,
     /// Stable `(is_routine, schema, name)` identity for catalog objects, so
@@ -793,6 +819,7 @@ impl Item {
             scope: Scope::Commands,
             in_all: true,
             group: Group::Bare,
+            depth: 0,
             ran: Ran::default(),
             object_identity: None,
             command,
@@ -832,6 +859,17 @@ impl Item {
     fn muted(mut self) -> Self {
         self.muted = true;
         self
+    }
+
+    fn depth(mut self, depth: usize) -> Self {
+        self.depth = depth;
+        self
+    }
+
+    /// Whether a project's row is among the `collapsed`, which are by whole
+    /// name: what it is labelled can be another project's label too.
+    fn is_folded(&self, collapsed: &HashSet<String>) -> bool {
+        matches!(&self.group, Group::Project(_, name) if collapsed.contains(name.as_str()))
     }
 
     fn scope(mut self, scope: Scope) -> Self {
@@ -996,7 +1034,7 @@ enum Branch {
     /// A connection in no project.
     Loose,
     /// A project's own row, or a row beneath it.
-    Project(usize),
+    Project,
     Manage,
 }
 
@@ -1005,7 +1043,7 @@ fn branch(item: &Item) -> Branch {
         return Branch::Front;
     }
     match item.group {
-        Group::Project(at, _) => Branch::Project(at),
+        Group::Project(..) => Branch::Project,
         Group::Named(MANAGE) => Branch::Manage,
         _ => Branch::Loose,
     }
@@ -1015,13 +1053,15 @@ fn branch(item: &Item) -> Branch {
 /// project's own row with its connections beneath it, then the ways to add
 /// one or a project, which stay at the bottom whatever is typed.
 ///
+/// A project nested in another is drawn beneath it, after its connections.
+///
 /// With nothing typed, a folded project shows its row alone. With something
 /// typed nothing is folded, so a match is never hidden: a connection that
-/// matches comes with its project's row above it, and a project that matches
-/// with every connection it holds. The project holding the best match comes
-/// first, and the loose connections go above the projects or below them by
-/// the same rule. The best match is where the list opens, which is not its
-/// first row when a project's row stands above it as context.
+/// matches comes with the row of every project it is in above it, and a
+/// project that matches with everything it holds. The project holding the
+/// best match comes first, and the loose connections go above the projects or
+/// below them by the same rule. The best match is where the list opens, which
+/// is not its first row when a project's row stands above it as context.
 fn tree(items: &[Item], query: &Query, fuzzy: &mut Fuzzy, collapsed: &HashSet<String>) -> Arranged {
     let ranked: Vec<usize> = fuzzy
         .rank(
@@ -1052,29 +1092,17 @@ fn tree(items: &[Item], query: &Query, fuzzy: &mut Fuzzy, collapsed: &HashSet<St
     let loose = in_branch(Branch::Loose);
     let manage = in_branch(Branch::Manage);
 
-    // Each project as its row and the rows beneath it, with the rank of the
-    // best of them.
+    // Each project no other holds, as its row and the rows beneath it, with
+    // the rank of the best of them.
     let mut projects: Vec<(usize, Vec<usize>)> = Vec::new();
     for (head, item) in items.iter().enumerate() {
-        let Command::ToggleProject(at) = item.command else {
+        if item.depth > 0 || !matches!(item.command, Command::ToggleProject(_)) {
             continue;
-        };
-        let members = (0..items.len())
-            .filter(|&index| index != head && branch(&items[index]) == Branch::Project(at));
-        let (best, beneath): (Option<usize>, Vec<usize>) = if !searching {
-            let open = !collapsed.contains(item.label.as_str());
-            (Some(head), members.filter(|_| open).collect())
-        } else if let Some(hit) = rank[head] {
-            let beneath: Vec<usize> = members.collect();
-            let best = beneath.iter().filter_map(|&index| rank[index]).min();
-            (Some(best.map_or(hit, |best| best.min(hit))), beneath)
+        }
+        if searching {
+            projects.extend(matched_project(items, head, &rank, false));
         } else {
-            let mut hits: Vec<usize> = members.filter(|&index| rank[index].is_some()).collect();
-            hits.sort_by_key(|&index| rank[index]);
-            (hits.first().and_then(|&index| rank[index]), hits)
-        };
-        if let Some(best) = best {
-            projects.push((best, std::iter::once(head).chain(beneath).collect()));
+            projects.push((head, open_project(items, head, collapsed)));
         }
     }
     projects.sort_by_key(|(best, _)| *best);
@@ -1125,6 +1153,70 @@ fn tree(items: &[Item], query: &Query, fuzzy: &mut Fuzzy, collapsed: &HashSet<St
             .or_else(|| first_item(&rows)),
     };
     Arranged { rows, lead }
+}
+
+/// The rows a project's row at `head` has directly beneath it: its connections
+/// and the projects nested in it. They follow it in `items`, further in than
+/// it is, up to the next row that is not.
+fn held_by(items: &[Item], head: usize) -> impl Iterator<Item = usize> {
+    let depth = items[head].depth;
+    (head + 1..items.len())
+        .take_while(move |&index| items[index].depth > depth)
+        .filter(move |&index| items[index].depth == depth + 1)
+}
+
+/// A project's row and what is beneath it with nothing typed: none of it where
+/// the project is folded.
+fn open_project(items: &[Item], head: usize, collapsed: &HashSet<String>) -> Vec<usize> {
+    let mut rows = vec![head];
+    if items[head].is_folded(collapsed) {
+        return rows;
+    }
+    for index in held_by(items, head) {
+        match items[index].command {
+            Command::ToggleProject(_) => rows.extend(open_project(items, index, collapsed)),
+            _ => rows.push(index),
+        }
+    }
+    rows
+}
+
+/// A project's row and what is kept beneath it with something typed, with the
+/// rank of the best match among them, or `None` where nothing matches. `whole`
+/// is that a project it is nested in matched, which brings everything.
+fn matched_project(
+    items: &[Item],
+    head: usize,
+    rank: &[Option<usize>],
+    whole: bool,
+) -> Option<(usize, Vec<usize>)> {
+    let whole = whole || rank[head].is_some();
+    // Each connection as itself, and each nested project as its own rows.
+    let mut held: Vec<(usize, Vec<usize>)> = held_by(items, head)
+        .filter_map(|index| match items[index].command {
+            Command::ToggleProject(_) => matched_project(items, index, rank, whole),
+            _ if whole => Some((rank[index].unwrap_or(usize::MAX), vec![index])),
+            _ => rank[index].map(|at| (at, vec![index])),
+        })
+        .collect();
+    let best = held
+        .iter()
+        .map(|(best, _)| *best)
+        .chain(rank[head])
+        .min()
+        .or(whole.then_some(usize::MAX))?;
+    if !whole {
+        // Connections stay above the projects beside them, as when nothing is
+        // typed: below one, a row reads as something that project holds.
+        held.sort_by_key(|(best, rows)| {
+            let project = matches!(items[rows[0]].command, Command::ToggleProject(_));
+            (project, *best)
+        });
+    }
+    let rows = std::iter::once(head)
+        .chain(held.into_iter().flat_map(|(_, rows)| rows))
+        .collect();
+    Some((best, rows))
 }
 
 /// The row `delta` rows on from `from`, skipping headers and wrapping: a list
@@ -1202,6 +1294,7 @@ pub fn waits_for_import(scope: Scope, command: &Command) -> bool {
                 | Command::SetProjectListing(..)
                 | Command::ChooseProject(_)
                 | Command::MoveToProject(..)
+                | Command::ChooseParentProject(_)
                 | Command::Confirm(_)
                 | Command::RemoveConnection(_)
                 | Command::RemoveUnavailable(_)
@@ -1209,6 +1302,7 @@ pub fn waits_for_import(scope: Scope, command: &Command) -> bool {
                 | Command::NewProject
                 | Command::PickProject(_)
                 | Command::NameProject(_)
+                | Command::NameProjectIn(_)
                 | Command::CreateProject(_)
                 | Command::RenameProject(..)
                 | Command::DeleteProject(_)
@@ -1440,10 +1534,11 @@ impl Palette {
                 .get(index)
                 .map(|profile| move_items(index, &profile.id, &workspace.projects))
                 .unwrap_or_default(),
+            (Mode::NestProject(at), _) => nest_items(at, &workspace.projects),
             (Mode::Projects(verb), _) => project_items(verb, &workspace.projects),
             (Mode::DeleteQuery, Some(profile)) => delete_query_items(profile),
             (Mode::Confirm(target), _) => confirm_items(workspace, target),
-            (Mode::NameProject(_), _) => Vec::new(),
+            (Mode::NameProject(_) | Mode::NameProjectIn(_), _) => Vec::new(),
             (Mode::Search(_), Some(profile)) => search_items(workspace, profile, cx),
             (Mode::Font(slot), _) => font_items(slot, cx),
             (Mode::Database, Some(profile)) => database_items(profile),
@@ -1470,10 +1565,12 @@ impl Palette {
                     .collect(),
                 refusal: None,
             }),
-            Mode::NameProject(renaming) => Some(Naming {
-                renaming: renaming
-                    .and_then(|at| workspace.projects.get(at))
-                    .map(|project| project.name.clone()),
+            Mode::NameProject(_) | Mode::NameProjectIn(_) => Some(Naming {
+                renaming: match mode {
+                    Mode::NameProject(Some(at)) => workspace.projects.get(at),
+                    _ => None,
+                }
+                .map(|project| project.name.clone()),
                 taken: workspace
                     .projects
                     .iter()
@@ -1483,10 +1580,14 @@ impl Palette {
             }),
             _ => None,
         };
-        let prefill = naming
-            .as_ref()
-            .and_then(|naming| naming.renaming.clone())
-            .unwrap_or_default();
+        let prefill = match mode {
+            Mode::NameProjectIn(at) => workspace
+                .projects
+                .get(at)
+                .map(|project| format!("{}/", project.name)),
+            _ => naming.as_ref().and_then(|naming| naming.renaming.clone()),
+        }
+        .unwrap_or_default();
         let input = cx.new(|cx| {
             let mut input = InputState::new(window, cx).placeholder(mode.placeholder());
             input.set_value(prefill, window, cx);
@@ -1987,12 +2088,9 @@ impl Palette {
         let items = match &item.command {
             Command::SetTheme(_, theme) => theme_action_items(theme.name),
             Command::SwitchProfile(index) => connection_action_items(workspace.read(cx), *index),
-            Command::ToggleProject(at) => workspace
-                .read(cx)
-                .projects
-                .get(*at)
-                .map(|project| project_action_items(*at, project, Group::Bare))
-                .unwrap_or_default(),
+            Command::ToggleProject(at) => {
+                project_action_items(*at, &workspace.read(cx).projects, Group::Bare)
+            }
             _ => return,
         };
         if items.is_empty() {
@@ -2121,10 +2219,10 @@ impl Palette {
         // Only drawn in the Connections scope: under All the same rows are a
         // flat list of the project in front.
         let folded = match item.command {
-            Command::ToggleProject(_) if tree => Some(self.collapsed.contains(item.label.as_str())),
+            Command::ToggleProject(_) if tree => Some(item.is_folded(&self.collapsed)),
             _ => None,
         };
-        let nested = tree && folded.is_none() && matches!(item.group, Group::Project(..));
+        let depth = if tree { item.depth } else { 0 };
         let status = item.status.and_then(|profile| {
             let workspace = self.workspace.upgrade()?;
             let state = &workspace.read(cx).profiles.get(profile)?.state;
@@ -2149,8 +2247,8 @@ impl Palette {
         let row_height = layout::chrome(layout::PALETTE_ROW_HEIGHT);
         let tile = layout::chrome(layout::PALETTE_TILE_SIZE);
         let bar = layout::chrome(layout::PALETTE_ACCENT_BAR_HEIGHT);
-        // A project's connections start where its name does, and the guide
-        // runs down from the middle of its tile.
+        // What a project holds starts where its name does, and the guide runs
+        // down from the middle of its tile: one for each project a row is in.
         let indent = tile + layout::SPACE_MD;
         let guide = 2. * layout::SPACE_SM + tile / 2.;
 
@@ -2160,17 +2258,16 @@ impl Palette {
             .relative()
             .h(px(row_height))
             .px(px(layout::SPACE_SM))
-            .when(nested, |row| {
-                row.pl(px(layout::SPACE_SM + indent)).child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .bottom_0()
-                        .left(px(guide))
-                        .border_l_1()
-                        .border_color(t.border),
-                )
-            })
+            .pl(px(layout::SPACE_SM + depth as f32 * indent))
+            .children((0..depth).map(|level| {
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(px(guide + level as f32 * indent))
+                    .border_l_1()
+                    .border_color(t.border)
+            }))
             .child(
                 div()
                     .relative()
@@ -2485,7 +2582,7 @@ impl Palette {
 
     fn render_empty(&self, t: Theme) -> impl IntoElement {
         let (title, line) = match self.mode {
-            Mode::NameProject(_) | Mode::NameTheme(_) => {
+            Mode::NameProject(_) | Mode::NameProjectIn(_) | Mode::NameTheme(_) => {
                 match self.naming.as_ref().and_then(|n| n.refusal.clone()) {
                     Some(refusal) => ("Pick another name".to_string(), refusal),
                     None => (
@@ -3023,7 +3120,7 @@ fn object_items(profile: &Profile) -> Vec<Item> {
 fn row_verb(mode: Mode, item: Option<&Item>, collapsed: &HashSet<String>) -> &'static str {
     match item {
         Some(item) if matches!(item.command, Command::ToggleProject(_)) => {
-            if collapsed.contains(item.label.as_str()) {
+            if item.is_folded(collapsed) {
                 "Expand"
             } else {
                 "Collapse"
@@ -3056,7 +3153,12 @@ pub fn without_a_connection(mode: Mode, profiles: bool, unavailable: bool) -> Op
         Mode::Search(Scope::Commands | Scope::All | Scope::Connections) if profiles => Some(mode),
         Mode::Search(_) if profiles || unavailable => Some(Mode::Search(Scope::Connections)),
         Mode::Search(Scope::Commands | Scope::All) => Some(mode),
-        Mode::MoveToProject(_) | Mode::Projects(_) | Mode::NameProject(_) | Mode::Confirm(_)
+        Mode::MoveToProject(_)
+        | Mode::NestProject(_)
+        | Mode::Projects(_)
+        | Mode::NameProject(_)
+        | Mode::NameProjectIn(_)
+        | Mode::Confirm(_)
             if profiles =>
         {
             Some(mode)
@@ -3067,6 +3169,7 @@ pub fn without_a_connection(mode: Mode, profiles: bool, unavailable: bool) -> Op
 }
 
 const NO_PROJECT: &str = "No project";
+const TOP_LEVEL: &str = "Top level";
 const PROJECTS: &str = "Projects";
 const MANAGE: &str = "Manage";
 
@@ -3171,7 +3274,9 @@ fn disconnect_row(front: Option<&str>) -> Option<Item> {
 
 /// The connections by project: No project first, then each project in its
 /// order, its own row ahead of its members in the order the profiles are
-/// kept, which [`tree`] draws beneath it. An empty project keeps its place
+/// kept, which [`tree`] draws beneath it, and those ahead of the projects
+/// nested in it, which are next in that order. A project's count is of every
+/// connection in it, however deep. An empty project keeps its place
 /// with a row that adds a connection to it. Under All only the other
 /// connections in the project in front are listed, which is all the palette
 /// ever offered there.
@@ -3199,20 +3304,36 @@ fn listed_connections(
             None if projects.is_empty() => Group::Bare,
             None => Group::Named(NO_PROJECT),
         };
+        // Found by the names above it too, which only its place in the tree
+        // says: two clients can each hold a Dev.
+        let depth = group.map_or(0, |at| depth_of(&projects[at].name, projects));
+        let holds = |other: usize| {
+            group.is_some_and(|at| {
+                other == at || project_within(&projects[other].name, &projects[at].name)
+            })
+        };
         if let Some(at) = group {
-            let held = project_of.iter().filter(|of| **of == group).count();
+            let held = project_of.iter().flatten().filter(|of| holds(**of)).count();
+            let name = &projects[at].name;
             items.push(
                 Item::new(
-                    projects[at].name.clone(),
+                    project_short_name(name, projects).to_string(),
                     icon::PROJECT,
                     Command::ToggleProject(at),
                 )
+                .also(if depth > 0 {
+                    vec![name.clone()]
+                } else {
+                    Vec::new()
+                })
                 .hint(connection_count(held))
                 .scope(Scope::Connections)
                 .group(header.clone())
+                .depth(depth)
                 .beyond_all(),
             );
         }
+        let beneath = if group.is_some() { depth + 1 } else { 0 };
         let before = items.len();
         for (index, connection) in connections.iter().enumerate() {
             if project_of[index] != group {
@@ -3229,6 +3350,7 @@ fn listed_connections(
                     .muted()
                     .scope(Scope::Connections)
                     .group(header.clone())
+                    .depth(beneath)
                     .beyond_all(),
                 );
                 continue;
@@ -3245,7 +3367,8 @@ fn listed_connections(
             .hint(if Some(index) == active { "current" } else { "" })
             .also(vec![connection.host.clone()])
             .scope(Scope::Connections)
-            .group(header.clone());
+            .group(header.clone())
+            .depth(beneath);
             items.push(if Some(index) == active || group != current {
                 item.beyond_all()
             } else {
@@ -3254,6 +3377,7 @@ fn listed_connections(
         }
         if let Some(at) = group
             && items.len() == before
+            && !(0..projects.len()).any(|other| other != at && holds(other))
         {
             let name = &projects[at].name;
             items.push(
@@ -3264,6 +3388,7 @@ fn listed_connections(
                 )
                 .scope(Scope::Connections)
                 .group(header)
+                .depth(beneath)
                 .beyond_all(),
             );
         }
@@ -3388,7 +3513,7 @@ fn connection_action_items(workspace: &Workspace, index: usize) -> Vec<Item> {
     if let Some(at) = project {
         items.extend(project_action_items(
             at,
-            &workspace.projects[at],
+            &workspace.projects,
             Group::Named(PROJECT),
         ));
     }
@@ -3396,7 +3521,10 @@ fn connection_action_items(workspace: &Workspace, index: usize) -> Vec<Item> {
 }
 
 /// Everything that can be done to one project.
-fn project_action_items(at: usize, project: &StoredProject, group: Group) -> Vec<Item> {
+fn project_action_items(at: usize, projects: &[StoredProject], group: Group) -> Vec<Item> {
+    let Some(project) = projects.get(at) else {
+        return Vec::new();
+    };
     let name = project.name.as_str();
     let view = ViewMode::parse(project.view_mode.as_deref());
     let scope = ListingScope::parse(project.listing_scope.as_deref());
@@ -3406,6 +3534,16 @@ fn project_action_items(at: usize, project: &StoredProject, group: Group) -> Vec
             format!("New connection in {name}…"),
             icon::PLUS,
             Command::NewConnectionIn(Some(name.to_string())),
+        ),
+        Item::new(
+            format!("New project in {name}…"),
+            icon::ADD_TO_PROJECT,
+            Command::NameProjectIn(at),
+        ),
+        Item::new(
+            format!("Move {name} to a project…"),
+            icon::PROJECT,
+            Command::ChooseParentProject(at),
         ),
         Item::new(
             format!("Rename {name}…"),
@@ -3455,6 +3593,8 @@ fn project_action_items(at: usize, project: &StoredProject, group: Group) -> Vec
         .hint(hint(scope == Some(ListingScope::All))),
     ]
     .into_iter()
+    // With no other project there is nowhere to move it.
+    .filter(|item| projects.len() > 1 || !matches!(item.command, Command::ChooseParentProject(_)))
     .map(|item| item.group(group.clone()))
     .collect()
 }
@@ -3483,6 +3623,49 @@ fn move_items(index: usize, id: &str, projects: &[StoredProject]) -> Vec<Item> {
         .hint(hint(current == Some(at)))
     }))
     .collect()
+}
+
+/// The top level, then every project the one at `at` can be nested in: not
+/// itself, nor one nested in it. Nesting is part of the name, so each row is
+/// the rename that puts it there.
+fn nest_items(at: usize, projects: &[StoredProject]) -> Vec<Item> {
+    let Some(name) = projects.get(at).map(|project| project.name.as_str()) else {
+        return Vec::new();
+    };
+    let own = project_short_name(name, projects);
+    let current = parent_of(name, projects);
+    let row = |label: &str, icon, above: Option<&str>, here: bool| {
+        Item::new(
+            label.to_string(),
+            icon,
+            Command::RenameProject(name.to_string(), project_placed(own, above, projects)),
+        )
+        .hint(if here { "current" } else { "" })
+    };
+    std::iter::once(row(TOP_LEVEL, icon::LEAVE_PROJECT, None, current.is_none()))
+        .chain(
+            projects
+                .iter()
+                .enumerate()
+                .filter(|(other, project)| *other != at && !project_within(&project.name, name))
+                .map(|(other, project)| {
+                    row(
+                        &project.name,
+                        icon::PROJECT,
+                        Some(&project.name),
+                        current == Some(other),
+                    )
+                }),
+        )
+        .collect()
+}
+
+/// Where [`nest_items`] lists the project's own place, for the palette to open
+/// on.
+pub(crate) fn current_parent_row(at: usize, projects: &[StoredProject]) -> Option<usize> {
+    nest_items(at, projects)
+        .iter()
+        .position(|item| item.hint.as_ref() == "current")
 }
 
 /// Where an import's connections can go, as its dialog's list offers them.
@@ -3627,7 +3810,8 @@ fn confirm_items(workspace: &Workspace, target: Target) -> Vec<Item> {
 /// has now, which would rename it to itself.
 fn naming_items(typed: &str, naming: &Naming) -> (Vec<Item>, Option<String>) {
     let name = typed.trim();
-    if name.is_empty() {
+    // As the field opens for a nested project, with its own name still to type.
+    if name.is_empty() || name.ends_with('/') {
         return (Vec::new(), None);
     }
     if let Some(refusal) = crate::workspace::project_name_refusal(
@@ -5171,32 +5355,48 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
                 }),
         );
     } else if let Some(node) = workspace.selected_node(cx)
-        && let Some((target, filterable)) = workspace
+        && let Some((target, filterable, connected)) = workspace
             .profiles
             .iter()
             .find(|found| found.id == node.profile)
-            .map(|found| (found.config.target(), found.offers_filter()))
+            .map(|found| {
+                (
+                    found.config.target(),
+                    found.offers_filter(),
+                    found.connection().is_some(),
+                )
+            })
     {
         items.extend(
             node_actions(node.kind, &node.name, target)
                 .into_iter()
+                .chain(workspace.table_maintenance(&node))
                 // The profile's own `Filter databases…` runs the same
                 // command where the node is the profile in front: listed
                 // once, as that one, which carries the count.
                 .filter(|action| match action {
                     NodeAction::FilterDatabases => filterable && node.profile != profile.id,
+                    NodeAction::ServerReport(_) => connected && node.profile != profile.id,
                     NodeAction::FilterTables => workspace.table_scope_of(&node).is_some(),
                     _ => true,
                 })
                 .map(|action| {
                     let icon = match action {
+                        NodeAction::Maintenance { .. } => icon::SETTINGS,
                         NodeAction::NewQueryHere => icon::PLUS,
                         NodeAction::CopyName(_) | NodeAction::CopyDdl => icon::COPY,
+                        NodeAction::DuplicateTable | NodeAction::CopyTableTo => icon::COPY,
                         NodeAction::ShowDdl => icon::STRUCTURE,
                         NodeAction::ShowGrants => icon::SHIELD,
                         NodeAction::Refresh => icon::REFRESH,
                         NodeAction::FilterDatabases => icon::DATABASE,
                         NodeAction::FilterTables => icon::TABLE,
+                        NodeAction::ServerReport(_) => icon::SCRATCH_QUERY,
+                    };
+                    let detail = if matches!(action, NodeAction::Maintenance { .. }) {
+                        format!("Table Maintenance · {}", node.name)
+                    } else {
+                        node.name.clone()
                     };
                     command(
                         action.label(),
@@ -5204,7 +5404,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
                         Command::NodeAction(node.clone(), action),
                         SIDEBAR,
                     )
-                    .detail(node.name.clone())
+                    .detail(detail)
                 }),
         );
     }
@@ -5718,6 +5918,25 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
         Command::Reconnect,
         CONNECTION,
     ));
+    const REPORTS: &str = "Server Reports";
+    if profile.connection().is_some() {
+        for report in profile.config.target().server_reports() {
+            items.push(
+                command(
+                    report.label,
+                    icon::SCRATCH_QUERY,
+                    Command::ServerReport {
+                        profile: profile.id.clone(),
+                        generation: profile.generation,
+                        report,
+                    },
+                    REPORTS,
+                )
+                .also(vec![REPORTS.into(), report.aliases.into()])
+                .hint("Open SQL"),
+            );
+        }
+    }
     if profile.config.target().switches_database() {
         items.push(bound(
             command(
@@ -5814,6 +6033,17 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
             Command::SelectSchema,
             CONNECTION,
         ));
+    }
+    for tool in crate::workspace::database_tools(profile) {
+        items.push(
+            command(
+                tool.label(),
+                icon::DATABASE,
+                Command::DatabaseTool(tool),
+                "Database Tools",
+            )
+            .also(vec!["Database Tools".into()]),
+        );
     }
     if profile.config.target().exports_schema().is_some() {
         items.push(command(
@@ -6909,8 +7139,8 @@ mod tests {
         }
     }
 
-    /// The Connections scope's rows, each child of a project marked with
-    /// `|`, and the row it opens on.
+    /// The Connections scope's rows, each marked with a `|` for every project
+    /// it is in, and the row it opens on.
     fn tree_of(items: &[Item], query: &str, collapsed: &[&str]) -> (Vec<String>, Option<String>) {
         let collapsed = collapsed.iter().map(|name| name.to_string()).collect();
         let Arranged { rows, lead } = arrange(
@@ -6928,9 +7158,7 @@ mod tests {
                 Row::Header(name) => format!("# {name}"),
                 Row::Item(index) => {
                     let item = &items[*index];
-                    let child = matches!(item.group, Group::Project(..))
-                        && !matches!(item.command, Command::ToggleProject(_));
-                    format!("{}{}", if child { "| " } else { "" }, item.label)
+                    format!("{}{}", "| ".repeat(item.depth), item.label)
                 }
             })
             .collect();
@@ -7092,6 +7320,97 @@ mod tests {
         assert_eq!(lead.as_deref(), Some("Analytics"));
     }
 
+    fn nested() -> Vec<Item> {
+        let (listed, _) = connections();
+        let projects = [
+            project("Clients", &["orders"]),
+            project("Clients/Acme", &[]),
+            project("Clients/Acme/Dev", &["ledger"]),
+            project("Clients/Beta", &["warehouse"]),
+            project("Dev", &["scratch"]),
+        ];
+        listed_connections(&listed, &projects, Some(0))
+    }
+
+    #[test]
+    fn a_nested_project_is_drawn_in_the_one_that_holds_it_and_folds_with_it() {
+        let items = nested();
+        let (rows, _) = tree_of(&items, "", &[]);
+        assert_eq!(
+            rows,
+            [
+                "# Projects",
+                "Clients",
+                "| Orders",
+                "| Acme",
+                "| | Dev",
+                "| | | Ledger",
+                "| Beta",
+                "| | Warehouse",
+                "Dev",
+                "| Scratch",
+            ]
+        );
+        assert_eq!(hint_of(&items, "Clients"), "3 connections");
+        assert_eq!(hint_of(&items, "Acme"), "1 connection");
+        // Told apart by its whole name: folding one Dev leaves the other open.
+        let (rows, _) = tree_of(&items, "", &["Clients/Acme/Dev", "Clients/Beta"]);
+        assert_eq!(rows[4..], ["| | Dev", "| Beta", "Dev", "| Scratch"]);
+        let (rows, _) = tree_of(&items, "", &["Clients"]);
+        assert_eq!(rows, ["# Projects", "Clients", "Dev", "| Scratch"]);
+    }
+
+    #[test]
+    fn a_match_in_a_nested_project_brings_every_project_it_is_in() {
+        let items = nested();
+        let (rows, lead) = tree_of(&items, "ledg", &["Clients"]);
+        assert_eq!(
+            rows,
+            ["# Projects", "Clients", "| Acme", "| | Dev", "| | | Ledger"]
+        );
+        assert_eq!(lead.as_deref(), Some("Ledger"));
+        // A project that matches brings what is nested in it, and is found by
+        // the names above it.
+        let (rows, lead) = tree_of(&items, "acme/dev", &[]);
+        assert_eq!(
+            rows,
+            ["# Projects", "Clients", "| Acme", "| | Dev", "| | | Ledger"]
+        );
+        assert_eq!(lead.as_deref(), Some("Dev"));
+        let (rows, _) = tree_of(&items, "acme", &[]);
+        assert_eq!(rows[1..], ["Clients", "| Acme", "| | Dev", "| | | Ledger"]);
+    }
+
+    #[test]
+    fn a_project_moves_to_the_top_level_or_any_project_not_inside_it() {
+        let projects =
+            ["Clients", "Clients/Acme", "Clients/Acme/Dev", "Ops"].map(|name| project(name, &[]));
+        let rows = |at| {
+            nest_items(at, &projects)
+                .into_iter()
+                .map(|item| match item.command {
+                    Command::RenameProject(_, to) => (item.label.to_string(), to),
+                    _ => unreachable!("every row renames"),
+                })
+                .collect::<Vec<_>>()
+        };
+        let row = |label: &str, to: &str| (label.to_string(), to.to_string());
+        assert_eq!(
+            rows(1),
+            [
+                row("Top level", "Acme"),
+                row("Clients", "Clients/Acme"),
+                row("Ops", "Ops/Acme")
+            ]
+        );
+        assert_eq!(current_parent_row(1, &projects), Some(1));
+        assert_eq!(
+            rows(0),
+            [row("Top level", "Clients"), row("Ops", "Ops/Clients")]
+        );
+        assert_eq!(current_parent_row(0, &projects), Some(0));
+    }
+
     #[test]
     fn an_empty_project_holds_one_row_that_adds_a_connection_to_it() {
         let (listed, projects) = connections();
@@ -7111,7 +7430,7 @@ mod tests {
     #[test]
     fn a_projects_actions_offer_its_sidebar_view_with_its_own_choice_marked() {
         let rows = |project: &StoredProject| {
-            project_action_items(0, project, Group::Bare)
+            project_action_items(0, std::slice::from_ref(project), Group::Bare)
                 .into_iter()
                 .filter(|item| item.label.starts_with("Sidebar in "))
                 .map(|item| (item.label, item.hint.to_string(), item.command))
@@ -7160,7 +7479,7 @@ mod tests {
     #[test]
     fn a_projects_actions_offer_its_listing_scope_with_its_own_choice_marked() {
         let rows = |project: &StoredProject| {
-            project_action_items(0, project, Group::Bare)
+            project_action_items(0, std::slice::from_ref(project), Group::Bare)
                 .into_iter()
                 .filter(|item| item.label.starts_with("Connections in "))
                 .map(|item| (item.label, item.hint.to_string(), item.command))
@@ -7212,7 +7531,7 @@ mod tests {
         let billing = items.iter().find(|item| item.label == "Billing").unwrap();
         assert!(matches!(billing.command, Command::ToggleProject(0)));
         assert!(!billing.in_all);
-        let actions: Vec<_> = project_action_items(0, &project("Billing", &[]), Group::Bare)
+        let actions: Vec<_> = project_action_items(0, &[project("Billing", &[])], Group::Bare)
             .into_iter()
             .map(|item| item.label)
             .collect();
@@ -7220,6 +7539,7 @@ mod tests {
             actions,
             [
                 "New connection in Billing…",
+                "New project in Billing…",
                 "Rename Billing…",
                 "Delete Billing…",
                 "Sidebar in Billing: follow the setting",
@@ -7231,7 +7551,7 @@ mod tests {
             ]
         );
         assert!(
-            project_action_items(0, &project("Billing", &[]), Group::Bare)
+            project_action_items(0, &[project("Billing", &[])], Group::Bare)
                 .iter()
                 .all(|item| waits_for_import(Scope::Commands, &item.command))
         );

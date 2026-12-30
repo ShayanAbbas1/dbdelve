@@ -363,6 +363,23 @@ fn explorer_opens_on(
 }
 
 impl Profile {
+    /// A refresh can forget the request while retaining the previous
+    /// structure. Only defer a first read, never a replacement for old keys.
+    pub(crate) fn structure_after_preview(&self, id: u64) -> bool {
+        self.config.target().previews_before_structure()
+            && !self.session.structure_requests.contains_key(&id)
+            && self.session.objects.iter().any(|tab| {
+                tab.id == id
+                    && matches!(
+                        tab.body,
+                        ObjectBody::Relation {
+                            structure: StructureState::Loading,
+                            ..
+                        }
+                    )
+            })
+    }
+
     /// Directional navigation must not dismiss an unanswered question
     /// or replace an action waiting for an edit to finish.
     pub(crate) fn has_pending_prompt(&self) -> bool {
@@ -1558,6 +1575,10 @@ pub(crate) struct Session {
     pub(crate) last_schema_export: u64,
     /// The export of every row this connection is running, at most one.
     pub(crate) exporting: Option<Exporting>,
+    pub(crate) native_job: Option<NativeJob>,
+    /// The restore outcome and the exact notice currently showing it.
+    /// A later user action can clear or replace the notice at any time.
+    restore_notice: Option<(String, String)>,
     /// The query tab whose queue stopped on a failed statement, held until
     /// the user says whether the rest of it still runs. Nothing after the
     /// failure is sent from here without an explicit Continue.
@@ -2017,6 +2038,18 @@ pub(crate) struct Refetch {
     pub(crate) binding: Option<Binding>,
 }
 
+pub(crate) struct NativeJob {
+    pub(crate) tool: crate::db::NativeTool,
+    pub(crate) cancel: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for NativeJob {
+    fn drop(&mut self) {
+        self.cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// An export of every row, running on a connection of its own.
 pub(crate) struct Exporting {
     /// The file's name, for the notice that refuses to close the connection
@@ -2201,12 +2234,33 @@ impl Session {
             schema_export: None,
             last_schema_export: 0,
             exporting: None,
+            native_job: None,
+            restore_notice: None,
             queue_failure: None,
             parked: Vec::new(),
             refresh_on_connect: None,
             stale_edit: None,
             structure_requests: HashMap::new(),
             last_structure_request: 0,
+        }
+    }
+
+    pub(crate) fn report_restore(&mut self, outcome: String) {
+        self.restore_notice = Some((outcome.clone(), outcome.clone()));
+        self.notice = Some(outcome);
+    }
+
+    /// Parallel metadata reads can fail independently. Keep the restore
+    /// outcome alongside the latest error, without reviving a dismissed notice.
+    pub(crate) fn metadata_error(&mut self, error: String) {
+        if let Some((outcome, displayed)) = &mut self.restore_notice
+            && self.notice.as_ref() == Some(displayed)
+        {
+            *displayed = format!("{outcome} Metadata refresh failed. {error}");
+            self.notice = Some(displayed.clone());
+        } else {
+            self.restore_notice = None;
+            self.notice = Some(error);
         }
     }
 
