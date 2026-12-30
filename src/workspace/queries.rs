@@ -3272,6 +3272,7 @@ impl Workspace {
                     })
                     .unwrap_or_default()
             };
+            let mut recover = false;
             workspace
                 .update(cx, |workspace, cx| {
                     // A landing for a profile since reconnected is not use of
@@ -3295,7 +3296,6 @@ impl Workspace {
                     {
                         profile.session.draft_out.retain(|out| *out != tab);
                     }
-                    let mut recover = false;
                     // Losing the granted desktop session also ends cached SSH
                     // readers, even if the worker process itself survived.
                     if lost && loss_database.is_none()
@@ -4307,17 +4307,19 @@ impl Workspace {
                         }
                         None => {}
                     }
-                    // Finish recording the failed statement and stopping its
-                    // queue before replacing the generation it ran on.
-                    if recover {
-                        workspace.recover_connection(&id, generation, cx);
-                    }
                 })
                 .ok();
             if let Some(entry) = unrecorded {
                 let _ = store::append_history(&id, &entry);
                 workspace
                     .update(cx, |workspace, _| workspace.remember_run(&id, entry))
+                    .ok();
+            }
+            // A closed tab also gets here. Finish its history or stop the
+            // surviving tab's queue before replacing the generation it ran on.
+            if recover {
+                workspace
+                    .update(cx, |workspace, cx| workspace.recover_connection(&id, generation, cx))
                     .ok();
             }
         })
