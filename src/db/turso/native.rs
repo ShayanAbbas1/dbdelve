@@ -206,13 +206,16 @@ impl Connection {
         }
         let _held = fetch.hold()?;
         let mut unmatchable = Vec::new();
-        let target = (!fetch.skip_edit_target
+        // A bounded feed is an export. Like the worker, omit both the edit
+        // target and the grid's explanation for a missing target.
+        let check_edits = !fetch.skip_edit_target
             && !self.query_only
-            && !fetch.feed.is_some_and(|f| f.0.bound.is_some()))
-        .then(|| wildcard_table(Engine::Turso, sql))
-        .flatten();
+            && !fetch.feed.is_some_and(|f| f.0.bound.is_some());
+        let target = check_edits
+            .then(|| wildcard_table(Engine::Turso, sql))
+            .flatten();
         let mut result = self.run_locked(sql, fetch, target.as_ref().map(|_| &mut unmatchable))?;
-        if !fetch.skip_edit_target && !self.query_only && !result.columns.is_empty() {
+        if check_edits && !result.columns.is_empty() {
             result.edit = target
                 .as_ref()
                 .and_then(|table| self.edit_target(table, &result.columns, &unmatchable));
@@ -1147,6 +1150,29 @@ mod tests {
         assert!(clone.query("COMMIT", Fetch::default()).is_err());
         assert!(!other.is_lost());
         assert_eq!(count(&other), "0");
+    }
+
+    #[test]
+    fn a_bounded_export_omits_the_grids_edit_metadata() {
+        let db = memory("CREATE TABLE t (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1)");
+        for sql in ["SELECT id FROM main.t", "SELECT * FROM main.t"] {
+            let feed = crate::db::Feed::bounded(2);
+            let result = db
+                .query(
+                    sql,
+                    Fetch {
+                        feed: Some(&feed),
+                        ..Fetch::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(feed.take().rows[0].get(0), Some("1"));
+            assert!(result.edit.is_none());
+            assert!(result.read_only_reason.is_none());
+            assert!(result.cell_types.is_empty());
+        }
+        let grid = db.query("SELECT id FROM main.t", Fetch::default()).unwrap();
+        assert!(grid.read_only_reason.is_some());
     }
 
     #[test]

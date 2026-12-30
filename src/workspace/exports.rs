@@ -1620,7 +1620,11 @@ mod tests {
     fn the_export_menu_holds_the_two_actions_of_the_selector_and_the_csv_options() {
         assert_eq!(
             [ExportMenu::COPY, ExportMenu::FILE, ExportMenu::CSV_OPTIONS],
-            ["Copy to clipboard", "Export to file", "CSV Options\u{2026}"]
+            [
+                "Copy to clipboard",
+                "Export to file\u{2026}",
+                "CSV Options\u{2026}"
+            ]
         );
     }
 
@@ -2197,7 +2201,7 @@ pub(super) struct ExportMenu {
 
 impl ExportMenu {
     pub(super) const COPY: &'static str = "Copy to clipboard";
-    pub(super) const FILE: &'static str = "Export to file";
+    pub(super) const FILE: &'static str = "Export to file…";
     pub(super) const CSV_OPTIONS: &'static str = "CSV Options…";
 
     pub(super) fn build(

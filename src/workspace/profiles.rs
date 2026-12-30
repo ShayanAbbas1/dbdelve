@@ -706,8 +706,9 @@ impl Workspace {
             mode,
             // Every way a profile is made starts unfiltered, for the same
             // reason it starts hidden: the lists are the owner's to write.
+            // `save_form` applies the form's "List only this database" and
+            // its behaviour once this returns.
             include: Include::default(),
-            // The form's value is applied by `save_form` once this returns.
             behaviour: Behaviour::default(),
             keep_alive_task: None,
             last_activity: cx.background_executor().now(),
@@ -1264,6 +1265,7 @@ impl Workspace {
                 return;
             }
         };
+        let only_database = form.only_database(&config);
         // As Test connection and every connect will judge it: under the mode
         // the profile has, which for a new one is the form's.
         let (script_mode, script_confirmed) = editing
@@ -1352,6 +1354,10 @@ impl Workspace {
                 // connect has to read with the form's settings.
                 let id = self.profiles[index].id.clone();
                 self.set_behaviour(&id, behaviour, cx);
+                if let Some(database) = only_database {
+                    self.profiles[index].include.databases = vec![database];
+                    self.remember_profiles(cx);
+                }
                 if shortcuts != Shortcuts::default() || !folds.is_empty() {
                     self.profiles[index].shortcuts = shortcuts;
                     self.profiles[index].folds = folds;
@@ -1669,6 +1675,19 @@ impl Workspace {
         let syntax = config.engine().syntax();
         if profile.config.engine().syntax() != syntax {
             profile.session.set_syntax(syntax, window, cx);
+        }
+        // A filter on nothing but the own database means "only this one", so
+        // it follows the profile to another; any other list is left as written.
+        // Compared as the filter compares names, and only between names an entry
+        // can list alone.
+        if let (Some(old), Some(new)) = (profile.config.database_name(), config.database_name())
+            && crate::db::lists_only_itself(&old)
+            && crate::db::lists_only_itself(&new)
+            && !crate::db::same_name(&old, &new)
+            && let [entry] = profile.include.databases.as_slice()
+            && crate::db::same_name(entry, &old)
+        {
+            profile.include.databases = vec![new];
         }
         profile.name = name.clone();
         profile.color = color;
