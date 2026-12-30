@@ -3261,13 +3261,169 @@ fn delimiter_statements(engine: Engine, sql: &str) -> Option<Vec<Range<usize>>> 
 const MULTIPLE_DELIMITED: &str = "The selection holds more than one statement separated by a custom DELIMITER, \
      and dbdelve sends one statement at a time.";
 
+/// Whether `range` holds only whitespace, plain comments (`--`, `#`, `/* */`
+/// excluding executable MySQL/MariaDB comments), and valid `DELIMITER` lines.
+fn only_trivia_or_directives(sql: &str, range: Range<usize>) -> bool {
+    let mut start = range.start;
+    let end = range.end;
+    let mut line_start = start == 0 || sql.as_bytes().get(start - 1) == Some(&b'\n');
+    while start < end {
+        let rest = &sql[start..end];
+        if let Some(byte) = rest.as_bytes().first() {
+            match byte {
+                b'\n' => {
+                    start += 1;
+                    line_start = true;
+                    continue;
+                }
+                b' ' | b'\t' | b'\r' => {
+                    start += 1;
+                    continue;
+                }
+                b'd' | b'D' if line_start => {
+                    if let Some((_, line_end)) = parse_delimiter_directive(sql, start)
+                        && (line_end <= end
+                            || (line_end == end + 1 && sql.as_bytes().get(end) == Some(&b'\n')))
+                    {
+                        start = line_end;
+                        line_start = true;
+                        continue;
+                    }
+                    return false;
+                }
+                _ => {}
+            }
+        }
+        if is_mysql_line_comment(rest) {
+            match rest.find('\n') {
+                Some(at) => {
+                    start += at + 1;
+                    line_start = true;
+                }
+                None => return true,
+            }
+            continue;
+        }
+        if rest.starts_with("/*") && !rest.starts_with("/*!") && !rest.starts_with("/*M!") {
+            let Some(close) = rest[2..].find("*/") else {
+                return false;
+            };
+            start += close + 4;
+            line_start = false;
+            continue;
+        }
+        return false;
+    }
+    true
+}
+
+/// Whether `offset` falls strictly inside a skipped plain comment when scanning
+/// `sql` under MySQL/MariaDB `DELIMITER` rules (so a custom delimiter like
+/// `/*` is not treated as starting a comment).
+fn in_delimited_comment(sql: &str, offset: usize) -> bool {
+    let bytes = sql.as_bytes();
+    let mut active = ";";
+    let mut stmt_start = 0;
+    let mut index = 0;
+    let mut line_start = true;
+    while index < bytes.len() && index < offset {
+        let rest = &sql[index..];
+        if line_start
+            && matches!(bytes[index], b'd' | b'D')
+            && let Some((next_delimiter, line_end)) = parse_delimiter_directive(sql, index)
+            && trim_statement(sql, stmt_start..index).is_none()
+        {
+            active = next_delimiter;
+            index = line_end;
+            stmt_start = index;
+            line_start = true;
+            continue;
+        }
+        if let quote @ (b'\'' | b'"') = bytes[index] {
+            index += 1;
+            while index < bytes.len() {
+                if bytes[index] == b'\\' {
+                    index += 1;
+                    if index < bytes.len() {
+                        index += sql[index..].chars().next().map_or(1, char::len_utf8);
+                    }
+                    continue;
+                }
+                if bytes[index] == quote {
+                    if bytes.get(index + 1) == Some(&quote) {
+                        index += 2;
+                        continue;
+                    }
+                    index += 1;
+                    break;
+                }
+                index += sql[index..].chars().next().map_or(1, char::len_utf8);
+            }
+            line_start = false;
+            continue;
+        }
+        if bytes[index] == b'`' {
+            index += 1;
+            while index < bytes.len() {
+                if bytes[index] == b'`' {
+                    if bytes.get(index + 1) == Some(&b'`') {
+                        index += 2;
+                        continue;
+                    }
+                    index += 1;
+                    break;
+                }
+                index += sql[index..].chars().next().map_or(1, char::len_utf8);
+            }
+            line_start = false;
+            continue;
+        }
+        if rest.starts_with(active) {
+            index += active.len();
+            stmt_start = index;
+            line_start = false;
+            continue;
+        }
+        if rest.starts_with("/*") {
+            let end = index + rest[2..].find("*/").map_or(rest.len(), |at| at + 4);
+            if index < offset && offset < end {
+                return true;
+            }
+            index = end;
+            line_start = false;
+            continue;
+        }
+        if is_mysql_line_comment(rest) {
+            let end = rest.find('\n').map_or(bytes.len(), |at| index + at);
+            if index < offset && offset < end {
+                return true;
+            }
+            index = (end + 1).min(bytes.len());
+            line_start = rest.find('\n').is_some();
+            continue;
+        }
+        match bytes[index] {
+            b'\n' => {
+                line_start = true;
+                index += 1;
+            }
+            b' ' | b'\t' | b'\r' => index += 1,
+            _ => {
+                line_start = false;
+                index += rest.chars().next().map_or(1, char::len_utf8);
+            }
+        }
+    }
+    false
+}
+
 /// When `selection` covers a single statement under a custom `DELIMITER`
 /// declared earlier in `sql` and includes its trailing custom delimiter (and
-/// optionally the preceding statement's delimiter), return the statement range
-/// without those delimiters. Selections spanning multiple custom-delimited
-/// statements return an error rather than passing raw delimiters through.
-/// Selections strictly inside a statement body return `Ok(None)` so the user
-/// can run them verbatim.
+/// optionally the preceding statement's delimiter or trailing `DELIMITER`
+/// directive lines), return the statement range without those delimiters.
+/// Selections spanning multiple custom-delimited statements return an error
+/// rather than passing raw delimiters through. Selections strictly inside a
+/// statement body return `Ok(None)` so the user can run them verbatim.
 pub(crate) fn selection_without_delimiter(
     engine: Engine,
     sql: &str,
@@ -3317,7 +3473,7 @@ pub(crate) fn selection_without_delimiter(
         .and_then(|tail| tail.trim_start().strip_prefix(delimiter))
         .is_some_and(|rest| {
             let offset = selection.end - rest.len();
-            trim_statement(sql, offset..selection.end).is_none()
+            only_trivia_or_directives(sql, offset..selection.end)
         });
     Ok((lead_ok && tail_ok).then_some(range))
 }
@@ -7894,14 +8050,40 @@ fn same_delimited_statements(
             .iter()
             .zip(after)
             .all(|((b_range, b_delim), (a_range, a_delim))| {
+                let b_slice = &before_sql[b_range.clone()];
+                let a_slice = &after_sql[a_range.clone()];
                 b_delim == a_delim
-                    && located_tokens(reader, &before_sql[b_range.clone()])
-                        .zip(located_tokens(reader, &after_sql[a_range.clone()]))
-                        .is_some_and(|(b_tok, a_tok)| {
-                            layout_free(b_tok.into_iter().map(|(token, _)| token))
-                                == layout_free(a_tok.into_iter().map(|(token, _)| token))
-                        })
+                    && (b_slice == a_slice
+                        || located_tokens(reader, b_slice)
+                            .zip(located_tokens(reader, a_slice))
+                            .is_some_and(|(b_tok, a_tok)| {
+                                layout_free(b_tok.into_iter().map(|(token, _)| token))
+                                    == layout_free(a_tok.into_iter().map(|(token, _)| token))
+                            }))
             })
+}
+
+fn check_assembled_delimited(
+    engine: Engine,
+    sql: &str,
+    selection: Range<usize>,
+    replaced: String,
+) -> Result<String, &'static str> {
+    let assembled = format!(
+        "{}{replaced}{}",
+        &sql[..selection.start],
+        &sql[selection.end..]
+    );
+    let reader = parser(engine.spec().sql.parser_dialect);
+    let unchanged = delimiter_scan(sql)
+        .zip(delimiter_scan(&assembled))
+        .is_some_and(|(before_scan, after_scan)| {
+            same_delimited_statements(reader.as_ref(), sql, &before_scan, &assembled, &after_scan)
+        });
+    match unchanged {
+        true => Ok(replaced),
+        false => Err(FORMAT_CHANGED),
+    }
 }
 
 fn append_gap(formatted: &mut String, gap: &str, index: usize) {
@@ -7937,36 +8119,23 @@ pub(crate) fn format_selection(
     sql: &str,
     selection: Range<usize>,
 ) -> Result<String, &'static str> {
-    if delimiters_on(engine)
-        && let Ok(Some(range)) = selection_without_delimiter(engine, sql, selection.clone())
-    {
-        let body = format(engine, &sql[range.clone()])?;
-        let replaced = format!(
-            "{}{body}{}",
-            &sql[selection.start..range.start],
-            &sql[range.end..selection.end]
-        );
-        let assembled = format!(
-            "{}{replaced}{}",
-            &sql[..selection.start],
-            &sql[selection.end..]
-        );
-        let reader = parser(engine.spec().sql.parser_dialect);
-        let unchanged = delimiter_scan(sql)
-            .zip(delimiter_scan(&assembled))
-            .is_some_and(|(before_scan, after_scan)| {
-                same_delimited_statements(
-                    reader.as_ref(),
-                    sql,
-                    &before_scan,
-                    &assembled,
-                    &after_scan,
-                )
-            });
-        return match unchanged {
-            true => Ok(replaced),
-            false => Err(FORMAT_CHANGED),
-        };
+    if delimiters_on(engine) {
+        match selection_without_delimiter(engine, sql, selection.clone()) {
+            Ok(Some(range)) => {
+                let body = format(engine, &sql[range.clone()])?;
+                let replaced = format!(
+                    "{}{body}{}",
+                    &sql[selection.start..range.start],
+                    &sql[range.end..selection.end]
+                );
+                return check_assembled_delimited(engine, sql, selection, replaced);
+            }
+            Err(_) if delimiter_scan(&sql[selection.clone()]).is_none() => {
+                let replaced = format(engine, &sql[selection.clone()])?;
+                return check_assembled_delimited(engine, sql, selection, replaced);
+            }
+            Ok(None) | Err(_) => {}
+        }
     }
     if delimiters_on(engine)
         && delimiter_scan(&sql[selection.clone()]).is_some()
@@ -7974,17 +8143,18 @@ pub(crate) fn format_selection(
     {
         let reader = parser(engine.spec().sql.parser_dialect);
         let splits = [selection.start, selection.end].iter().any(|&at| {
-            full_scan
-                .iter()
-                .find(|(range, _)| range.start < at && at < range.end)
-                .is_some_and(|(range, _)| {
-                    let local = at - range.start;
-                    located_tokens(reader.as_ref(), &sql[range.clone()]).is_none_or(|tokens| {
-                        tokens.iter().any(|(token, span)| {
-                            !is_layout(token) && span.start < local && local < span.end
+            in_delimited_comment(sql, at)
+                || full_scan
+                    .iter()
+                    .find(|(range, _)| range.start < at && at < range.end)
+                    .is_some_and(|(range, _)| {
+                        let local = at - range.start;
+                        located_tokens(reader.as_ref(), &sql[range.clone()]).is_none_or(|tokens| {
+                            tokens.iter().any(|(token, span)| {
+                                !is_layout(token) && span.start < local && local < span.end
+                            })
                         })
                     })
-                })
         });
         if splits {
             return Err(
@@ -9510,6 +9680,43 @@ DELIMITER ;";
             Some("CREATE PROCEDURE p() BEGIN SELECT 1; END")
         );
 
+        // Extending a selection through the trailing reset directive strips
+        // both the custom delimiter and the directive on MySQL and MariaDB.
+        let reset = "DELIMITER //\nSELECT 1//\nDELIMITER ;";
+        for engine in [Engine::MySql, Engine::MariaDb] {
+            let up_to_delim = reset.find("SELECT 1").unwrap()..reset.find("\nDELIMITER ;").unwrap();
+            assert_eq!(
+                selection_without_delimiter(engine, reset, up_to_delim)
+                    .unwrap()
+                    .map(|range| &reset[range]),
+                Some("SELECT 1"),
+                "{engine:?}"
+            );
+            let through_reset = reset.find("SELECT 1").unwrap()..reset.len();
+            assert_eq!(
+                selection_without_delimiter(engine, reset, through_reset)
+                    .unwrap()
+                    .map(|range| &reset[range]),
+                Some("SELECT 1"),
+                "{engine:?}"
+            );
+        }
+
+        // Trailing SQL text after the delimiter is still rejected.
+        let extra = "DELIMITER //\nSELECT 1//\nSELECT 2//\nDELIMITER ;";
+        assert!(
+            selection_without_delimiter(
+                Engine::MySql,
+                extra,
+                extra.find("SELECT 1").unwrap()..extra.find("DELIMITER ;").unwrap()
+            )
+            .is_err()
+        );
+        // Selecting a statement plus a half-selected directive is rejected.
+        let trailing_words = "DELIMITER //\nSELECT 1//\nDELIMITER ; extra";
+        let half = trailing_words.find("SELECT 1").unwrap()..trailing_words.find(" extra").unwrap();
+        assert!(selection_without_delimiter(Engine::MySql, trailing_words, half).is_err());
+
         // Directive lines that only appear in strings or comments do not activate.
         let fake = "SELECT '\nDELIMITER $$\n';\n-- DELIMITER //\nSELECT 'a;b';";
         assert_eq!(
@@ -9548,6 +9755,24 @@ DELIMITER ;";
         assert!(format(Engine::MySql, parens).is_err());
         let parens_sel = parens.find("CREATE").unwrap()..parens.find("\nDELIMITER ;").unwrap();
         assert!(format_selection(Engine::MySql, parens, parens_sel).is_err());
+
+        // Multi-statement selection without its own directive also checks boundaries.
+        let parens_multi =
+            "DELIMITER ()\nCREATE PROCEDURE p ( ) BEGIN SELECT 1; END ()\nSELECT 2 ()\nDELIMITER ;";
+        let multi_sel =
+            parens_multi.find("CREATE").unwrap()..parens_multi.find("\nDELIMITER ;").unwrap();
+        assert!(format_selection(Engine::MySql, parens_multi, multi_sel).is_err());
+
+        // An unchanged unfinished statement outside the selection does not block formatting.
+        let unfinished = "DELIMITER //\nselect 1 from t //\nSELECT 'unterminated";
+        let valid_sel = unfinished.find("select").unwrap()..unfinished.find("\nSELECT").unwrap();
+        let formatted_sel = format_selection(Engine::MySql, unfinished, valid_sel).unwrap();
+        assert!(formatted_sel.ends_with(" //"), "{formatted_sel}");
+
+        // Selection endpoints strictly inside a skipped comment are refused.
+        let commented = "/*\nDELIMITER //\nselect 1 from t //\n*/\nDELIMITER ;\nselect 2;";
+        let in_comment = commented.find("DELIMITER //").unwrap()..commented.find("\n*/").unwrap();
+        assert!(format_selection(Engine::MySql, commented, in_comment).is_err());
     }
 
     #[test]
