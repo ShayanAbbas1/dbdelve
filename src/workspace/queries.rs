@@ -4597,12 +4597,23 @@ impl Workspace {
             let selected = &sql[selection.clone()];
             return match sql::one_batch(engine, selected) {
                 Ok(batch) if batch.trim().is_empty() => None,
-                // Past the empty case, `one_batch` hands back a slice of the
-                // selection, so the two pointers say where in it the batch sits.
-                Ok(batch) => Some(Ok((
-                    selection.start + (batch.as_ptr() as usize - selected.as_ptr() as usize),
-                    batch.to_string(),
-                ))),
+                Ok(batch) => {
+                    if batch.len() == selected.len() {
+                        match sql::selection_without_delimiter(engine, &sql, selection.clone()) {
+                            Ok(Some(range)) => {
+                                return Some(Ok((range.start, sql[range].to_string())));
+                            }
+                            Ok(None) => {}
+                            Err(message) => return Some(Err(message)),
+                        }
+                    }
+                    // Past the empty case, `one_batch` hands back a slice of the
+                    // selection, so the two pointers say where in it the batch sits.
+                    Some(Ok((
+                        selection.start + (batch.as_ptr() as usize - selected.as_ptr() as usize),
+                        batch.to_string(),
+                    )))
+                }
                 Err(message) => Some(Err(message)),
             };
         }
