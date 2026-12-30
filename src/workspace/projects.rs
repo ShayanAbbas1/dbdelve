@@ -3,8 +3,132 @@
 //! connection in front is the one the titlebar names and the palette and
 //! next/previous connection keep to; nothing about a connection itself
 //! changes, so its tabs, saved queries and history come back as they were.
+//!
+//! A project nests by its name alone: `Clients/Acme` sits in `Clients` while
+//! there is a project called that, and is a project of its own when there is
+//! not. So a name is still all that tells two projects apart, two clients can
+//! each hold a `Dev`, a cycle cannot be written, and a build from before this
+//! lists the same projects flat and saves them back unchanged.
 
 use super::*;
+
+/// Whether the project called `name` is nested in the one called `above`, at
+/// any depth. A name an earlier build let end in `/` holds what follows it
+/// and one more, so that is not in the one without.
+pub(crate) fn within(name: &str, above: &str) -> bool {
+    name.strip_prefix(above)
+        .and_then(|rest| rest.strip_prefix('/'))
+        .is_some_and(|rest| !rest.is_empty() && !rest.starts_with('/'))
+}
+
+/// The project that directly holds the one called `name`, by its place in
+/// `projects`: the innermost of those it is within.
+pub(crate) fn parent_of(name: &str, projects: &[store::StoredProject]) -> Option<usize> {
+    (0..projects.len())
+        .filter(|&at| within(name, &projects[at].name))
+        .max_by_key(|&at| projects[at].name.len())
+}
+
+/// How many projects the one called `name` is within.
+pub(crate) fn depth_of(name: &str, projects: &[store::StoredProject]) -> usize {
+    projects
+        .iter()
+        .filter(|project| within(name, &project.name))
+        .count()
+}
+
+/// What a project is called where it is drawn under the one it sits in.
+pub(crate) fn short_name<'a>(name: &'a str, projects: &[store::StoredProject]) -> &'a str {
+    match parent_of(name, projects) {
+        Some(parent) => &name[projects[parent].name.len() + 1..],
+        None => name,
+    }
+}
+
+/// What the project called `name` is called once `old` is called `new`, or
+/// `None` where that changes nothing: its own name, and the start of the name
+/// of every project nested in it.
+fn renamed(name: &str, old: &str, new: &str) -> Option<String> {
+    (name == old || within(name, old)).then(|| format!("{new}{}", &name[old.len()..]))
+}
+
+/// The name that puts a project drawn as `own` directly in the one called
+/// `above`, or at the top level. An `own` with a `/` in it can start with the
+/// name of another project there, which would take it in, so it loses them.
+pub(crate) fn placed(own: &str, above: Option<&str>, projects: &[store::StoredProject]) -> String {
+    let join = |own: &str| match above {
+        Some(above) => format!("{above}/{own}"),
+        None => own.to_string(),
+    };
+    let name = join(own);
+    let holder = parent_of(&name, projects).map(|at| projects[at].name.as_str());
+    if holder == above {
+        name
+    } else {
+        join(&own.replace('/', "-"))
+    }
+}
+
+/// What each project nested in the one called `name` is called once that one
+/// is gone, by what it was: moved up to where that was, and numbered where the
+/// name is taken there or already holds others, as a loaded one is, rather
+/// than merged.
+fn lifted(name: &str, projects: &[store::StoredProject]) -> HashMap<String, String> {
+    let above = parent_of(name, projects).map(|at| projects[at].name.as_str());
+    let (nested, mut settled): (Vec<_>, Vec<_>) = projects
+        .iter()
+        .filter(|project| project.name != name)
+        .cloned()
+        .partition(|project| within(&project.name, name));
+    let mut names = HashMap::new();
+    for top in &nested {
+        if nested.iter().any(|other| within(&top.name, &other.name)) {
+            continue;
+        }
+        // Against the projects already in place and never one still to move:
+        // what that is called now may be the new name of another.
+        let base = placed(&top.name[name.len() + 1..], above, &settled);
+        let moved = |to: &str| -> Vec<(String, String)> {
+            nested
+                .iter()
+                .filter_map(|each| Some((each.name.clone(), renamed(&each.name, &top.name, to)?)))
+                .collect()
+        };
+        let mut group = moved(&base);
+        let mut suffix = 2;
+        while group.iter().any(|(_, to)| {
+            settled
+                .iter()
+                .any(|project| project.name == *to || within(&project.name, to))
+        }) {
+            group = moved(&format!("{base} {suffix}"));
+            suffix += 1;
+        }
+        settled.extend(group.iter().map(|(_, to)| store::StoredProject {
+            name: to.clone(),
+            ..Default::default()
+        }));
+        names.extend(group);
+    }
+    names
+}
+
+/// Every project followed by the ones nested in it, and otherwise in the order
+/// they were in, which is the order every list of them draws.
+fn in_tree_order(projects: Vec<store::StoredProject>) -> Vec<store::StoredProject> {
+    let path = |at: usize| {
+        let mut path: Vec<usize> = (0..projects.len())
+            .filter(|&above| within(&projects[at].name, &projects[above].name))
+            .collect();
+        path.sort_by_key(|&above| projects[above].name.len());
+        path.push(at);
+        path
+    };
+    let paths: Vec<Vec<usize>> = (0..projects.len()).map(path).collect();
+    let mut ordered: Vec<_> = paths.into_iter().zip(projects).collect();
+    ordered.sort_by(|(a, _), (b, _)| a.cmp(b));
+    ordered.into_iter().map(|(_, project)| project).collect()
+}
 
 impl Workspace {
     /// The project a connection is in, by name, or `None` for No project.
@@ -156,15 +280,15 @@ impl Workspace {
         self.open_palette(PaletteMode::Search(Scope::Connections), window, cx);
     }
 
-    /// Opens the name field: for a new project with `renaming` empty, or in
-    /// place of an existing project's name, prefilled with it.
+    /// Opens the name field on `prefill`: for a new project with `renaming`
+    /// empty, or in place of an existing project's name.
     pub(crate) fn start_naming_project(
         &mut self,
         renaming: Option<String>,
+        prefill: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let prefill = renaming.clone().unwrap_or_default();
         let input = cx.new(|cx| {
             let mut input = InputState::new(window, cx).placeholder("Project name");
             input.set_value(prefill, window, cx);
@@ -210,7 +334,7 @@ impl Workspace {
             return;
         }
         self.close_settings(window, cx);
-        self.start_naming_project(None, window, cx);
+        self.start_naming_project(None, String::new(), window, cx);
     }
 
     /// The project called `name`, made if there is none. Where a name comes
@@ -224,14 +348,44 @@ impl Workspace {
         {
             Some(at) => at,
             None => {
-                self.projects.push(store::StoredProject {
-                    name: name.to_string(),
-                    ..Default::default()
-                });
-                self.projects.len() - 1
+                self.add_project(name.to_string());
+                self.projects
+                    .iter()
+                    .position(|project| project.name == name)
+                    .expect("the project was just added")
             }
         };
         &mut self.projects[at]
+    }
+
+    fn add_project(&mut self, name: String) {
+        self.projects.push(store::StoredProject {
+            name,
+            ..Default::default()
+        });
+        self.projects = in_tree_order(std::mem::take(&mut self.projects));
+    }
+
+    /// Gives a project another name, and every project nested in it the same
+    /// start, which is also what moves one into another or back out.
+    fn rename_with_nested(&mut self, old: &str, new: &str) {
+        self.rename_projects(|name| renamed(name, old, new));
+    }
+
+    /// Gives every project `to` has a name for that name, all at once, and
+    /// keeps the folded ones folded.
+    fn rename_projects(&mut self, to: impl Fn(&str) -> Option<String>) {
+        let folded = std::mem::take(&mut self.collapsed_projects);
+        self.collapsed_projects = folded
+            .into_iter()
+            .map(|name| to(&name).unwrap_or(name))
+            .collect();
+        for project in &mut self.projects {
+            if let Some(name) = to(&project.name) {
+                project.name = name;
+            }
+        }
+        self.projects = in_tree_order(std::mem::take(&mut self.projects));
     }
 
     /// Whether `name` cannot be given to a project, saying why when it
@@ -258,12 +412,7 @@ impl Workspace {
         if self.name_refused(&name, Some(old), cx) {
             return;
         }
-        if self.collapsed_projects.remove(old) {
-            self.collapsed_projects.insert(name.clone());
-        }
-        if let Some(project) = self.projects.iter_mut().find(|project| project.name == old) {
-            project.name = name;
-        }
+        self.rename_with_nested(old, &name);
         self.drop_project_name();
         self.remember_profiles(cx);
         self.rebuild_connections(cx);
@@ -275,10 +424,7 @@ impl Workspace {
             return;
         }
         self.drop_project_name();
-        self.projects.push(store::StoredProject {
-            name,
-            ..Default::default()
-        });
+        self.add_project(name);
         self.remember_profiles(cx);
         self.rebuild_connections(cx);
         cx.notify();
@@ -311,11 +457,25 @@ impl Workspace {
         self.remove_project(name, cx);
     }
 
-    /// The project goes; its connections stay, under No project.
+    /// The project goes; what it holds moves up to where it was: its
+    /// connections to the project it sat in, or to No project, and the projects
+    /// nested in it beside it, named as [`lifted`] has them.
     pub(crate) fn remove_project(&mut self, name: &str, cx: &mut Context<Self>) {
         self.pending_project_deletion = None;
         self.collapsed_projects.remove(name);
-        self.projects.retain(|project| project.name != name);
+        if let Some(at) = self
+            .projects
+            .iter()
+            .position(|project| project.name == name)
+        {
+            let names = lifted(name, &self.projects);
+            let connections = std::mem::take(&mut self.projects[at].connections);
+            if let Some(parent) = parent_of(name, &self.projects) {
+                self.projects[parent].connections.extend(connections);
+            }
+            self.projects.remove(at);
+            self.rename_projects(|name| names.get(name).cloned());
+        }
         self.remember_profiles(cx);
         self.rebuild_connections(cx);
         cx.notify();
@@ -350,25 +510,47 @@ impl Workspace {
 }
 
 /// Why `name` cannot be given to a project, if it cannot: it is empty, or
-/// another project in `taken` has it. `keeping` is the project's current name
-/// on a rename, which it may keep.
+/// names only the project it would sit in, or another project in `taken` has
+/// it. `keeping` is the project's current name on a rename, which it may keep;
+/// the projects nested in it take its new name with it, so none of theirs may
+/// be another's either, nor put one of them in a project that is not moving:
+/// the names alone say what holds it, and it would leave the one it was in.
 pub(crate) fn project_name_refusal<'a>(
     name: &str,
     keeping: Option<&str>,
-    mut taken: impl Iterator<Item = &'a str>,
+    taken: impl Iterator<Item = &'a str>,
 ) -> Option<String> {
-    if name.is_empty() {
-        Some("A project needs a name.".to_string())
-    } else if Some(name) != keeping && taken.any(|other| other == name) {
-        Some(format!("A project named {name} already exists."))
-    } else {
-        None
+    if name.is_empty() || name.ends_with('/') {
+        return Some("A project needs a name.".to_string());
     }
+    let (mut moving, mut staying) = (Vec::new(), Vec::new());
+    for other in taken {
+        match keeping.and_then(|old| renamed(other, old, name)) {
+            Some(to) => moving.push((other, to)),
+            None => staying.push(other),
+        }
+    }
+    if let Some(name) = std::iter::once(name)
+        .chain(moving.iter().map(|(_, to)| to.as_str()))
+        .find(|name| staying.contains(name))
+    {
+        return Some(format!("A project named {name} already exists."));
+    }
+    staying
+        .iter()
+        .filter(|other| within(other, name))
+        .find_map(|other| {
+            let (from, _) = moving.iter().find(|(_, to)| within(to, other))?;
+            Some(format!(
+                "A project named {other} already exists and would take in {from}."
+            ))
+        })
 }
 
 /// Projects as read from disk, held to what the palette assumes: names are
-/// unique, every id names a live connection, and each connection is in one
-/// project at most, the first that lists it. A hand-edited file, or one an
+/// unique, every id names a live connection, each connection is in one
+/// project at most, the first that lists it, and a project is followed by the
+/// ones nested in it. A hand-edited file, or one an
 /// earlier build wrote, can break any of them, and a stale id would quietly
 /// claim the next connection given the same name.
 pub(crate) fn normalized_projects(
@@ -388,7 +570,7 @@ pub(crate) fn normalized_projects(
             suffix += 1;
         }
     }
-    projects
+    in_tree_order(projects)
 }
 
 /// The project a saved connection form puts its connection in: the one named
@@ -401,7 +583,9 @@ pub(crate) fn chosen_project(
     projects: &[store::StoredProject],
 ) -> Result<Option<String>, String> {
     match typed.map(str::trim) {
-        Some("") => Err("A project needs a name.".to_string()),
+        Some(name) if name.is_empty() || name.ends_with('/') => {
+            Err("A project needs a name.".to_string())
+        }
         Some(name) => Ok(Some(name.to_string())),
         None => Ok(picked
             .filter(|picked| projects.iter().any(|project| project.name == *picked))
@@ -486,5 +670,120 @@ mod tests {
         );
         assert!(project_name_refusal("Analytics", Some("Billing"), taken.into_iter()).is_some());
         assert_eq!(project_name_refusal("Ops", None, taken.into_iter()), None);
+    }
+
+    #[test]
+    fn a_project_nests_in_the_innermost_one_its_name_starts_with() {
+        let projects = ["Clients", "Clients/Acme", "TCP/IP"].map(|name| project(name, &[]));
+        let place = |name| (parent_of(name, &projects), depth_of(name, &projects));
+        assert_eq!(place("Clients/Acme/Dev"), (Some(1), 2));
+        assert_eq!(place("Clients/Acme"), (Some(0), 1));
+        assert_eq!(place("Clients Old"), (None, 0));
+        assert_eq!(place("TCP/IP"), (None, 0));
+        assert_eq!(short_name("Clients/Acme/Dev", &projects), "Dev");
+        assert_eq!(short_name("TCP/IP", &projects), "TCP/IP");
+    }
+
+    #[test]
+    fn a_loaded_project_is_followed_by_the_ones_nested_in_it() {
+        let names = ["B/Dev", "A", "A/Two/Dev", "B", "A/Two", "A/One"];
+        let ordered = normalized_projects(names.map(|name| project(name, &[])).into(), &[]);
+        let ordered: Vec<&str> = ordered
+            .iter()
+            .map(|project| project.name.as_str())
+            .collect();
+        assert_eq!(ordered, ["A", "A/Two", "A/Two/Dev", "A/One", "B", "B/Dev"]);
+    }
+
+    #[test]
+    fn a_name_an_earlier_build_let_end_in_a_slash_holds_its_own() {
+        let names = ["A//Dev", "A", "A/", "A/Dev"].map(|name| project(name, &[]));
+        let ordered = normalized_projects(names.into(), &[]);
+        let drawn: Vec<_> = ordered
+            .iter()
+            .map(|project| {
+                let name = project.name.as_str();
+                (name, depth_of(name, &ordered), short_name(name, &ordered))
+            })
+            .collect();
+        assert_eq!(
+            drawn,
+            [
+                ("A", 0, "A"),
+                ("A/Dev", 1, "Dev"),
+                ("A/", 0, "A/"),
+                ("A//Dev", 1, "Dev")
+            ]
+        );
+    }
+
+    #[test]
+    fn a_moved_project_lands_where_it_was_sent_and_in_no_other() {
+        let projects =
+            ["Clients", "Clients/Acme/Dev", "Acme", "Ops"].map(|name| project(name, &[]));
+        assert_eq!(placed("Acme/Dev", Some("Ops"), &projects), "Ops/Acme/Dev");
+        assert_eq!(placed("Acme/Dev", None, &projects), "Acme-Dev");
+        assert_eq!(placed("Dev", None, &projects), "Dev");
+    }
+
+    #[test]
+    fn a_move_that_would_give_a_nested_project_to_another_is_refused() {
+        let refusal = |name: &str, names: &[&str]| {
+            project_name_refusal(name, Some("A"), names.iter().copied())
+        };
+        let names = ["A", "A/C/D", "X", "X/A/C"];
+        let to = placed("A", Some("X"), &names.map(|name| project(name, &[])));
+        assert_eq!(to, "X/A");
+        assert_eq!(
+            refusal(&to, &names).as_deref(),
+            Some("A project named X/A/C already exists and would take in A/C/D.")
+        );
+        // A rename in place splits it the same way.
+        assert!(refusal("B", &["A", "A/C/D", "B/C"]).is_some());
+        // `X/A/C` holds nothing of its, so all of it stays together.
+        assert_eq!(refusal("X/A", &["A", "A/D", "X", "X/A/C"]), None);
+        assert_eq!(refusal("X/A", &["A", "A/C/D", "X"]), None);
+    }
+
+    #[test]
+    fn what_a_deleted_project_held_moves_up_and_no_further_in() {
+        let lifted = |names: &[&str]| {
+            let projects: Vec<_> = names.iter().map(|name| project(name, &[])).collect();
+            let mut names: Vec<_> = lifted("A", &projects).into_iter().collect();
+            names.sort();
+            names
+        };
+        let pair = |old: &str, new: &str| (old.to_string(), new.to_string());
+        // `B` is another project's, and no way into it.
+        assert_eq!(lifted(&["A", "A/B/C", "B"]), [pair("A/B/C", "B-C")]);
+        // Numbered with what it holds.
+        assert_eq!(
+            lifted(&["A", "A/B", "A/B/C", "B"]),
+            [pair("A/B", "B 2"), pair("A/B/C", "B 2/C")]
+        );
+        // `B/C` stays out of it, and what it holds out of `B/C`.
+        assert_eq!(
+            lifted(&["A", "A/B", "A/B/C/D", "B/C"]),
+            [pair("A/B", "B 2"), pair("A/B/C/D", "B 2/C/D")]
+        );
+        // The first is called what the second was on the way.
+        assert_eq!(
+            lifted(&["A", "A/A", "A/A/B/C", "A/B"]),
+            [pair("A/A", "A"), pair("A/A/B/C", "A/B/C"), pair("A/B", "B")]
+        );
+    }
+
+    #[test]
+    fn a_rename_is_refused_when_a_nested_project_would_take_a_name_in_use() {
+        let taken = ["Clients", "Clients/Dev", "Ops/Dev"];
+        let refusal = |name, keeping| project_name_refusal(name, keeping, taken.into_iter());
+        assert_eq!(
+            refusal("Ops", Some("Clients")).as_deref(),
+            Some("A project named Ops/Dev already exists.")
+        );
+        assert_eq!(refusal("Work", Some("Clients")), None);
+        assert_eq!(refusal("Clients/Dev", Some("Clients")), None);
+        assert_eq!(refusal("Clients/Prod", None), None);
+        assert!(refusal("Clients/", None).is_some());
     }
 }

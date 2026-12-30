@@ -925,6 +925,91 @@ impl Workspace {
         Some(routine.identity_arguments.clone())
     }
 
+    pub(crate) fn table_maintenance(&self, node: &SelectedNode) -> Vec<NodeAction> {
+        let (NodeKind::Relation(kind), Some(schema)) = (node.kind, node.schema.as_deref()) else {
+            return Vec::new();
+        };
+        let Some(profile) = self
+            .profiles
+            .iter()
+            .find(|profile| profile.id == node.profile)
+        else {
+            return Vec::new();
+        };
+        let target = profile.config.target();
+        // Simple mode has no database in its row ids. Capture the database
+        // now, before a switch could put an identically named table in front.
+        let database = if target.catalog_lists_databases() {
+            Some(schema.to_owned())
+        } else {
+            node.database.clone().or_else(|| profile.listed_database())
+        };
+        if target.switches_database() && database.as_deref().is_none_or(str::is_empty) {
+            return Vec::new();
+        }
+        target
+            .table_maintenance(kind, profile.effective_mode() == crate::sql::Mode::Full)
+            .iter()
+            .map(|&action| NodeAction::Maintenance {
+                action,
+                database: database.clone(),
+                generation: profile.generation,
+            })
+            .collect()
+    }
+
+    fn review_table_maintenance(
+        &mut self,
+        node: &SelectedNode,
+        request: &NodeAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let NodeAction::Maintenance {
+            action, database, ..
+        } = request
+        else {
+            return;
+        };
+        let (NodeKind::Relation(kind), Some(schema), Some(leaf)) =
+            (node.kind, node.schema.as_deref(), node.leaf)
+        else {
+            return;
+        };
+        if !self.table_maintenance(node).contains(request)
+            || !matches!(self.object_in(&node.profile, node.database.as_deref(), leaf.target),
+                Some((listed, name, kind)) if listed == schema && name == node.name && kind == node.kind)
+        {
+            self.note(
+                "The table, connection or access mode changed. Choose the table again.".into(),
+                cx,
+            );
+            return;
+        }
+        if !self.focus_for_draft(&node.profile, cx) {
+            return;
+        }
+        let Some(profile) = self.profile() else {
+            return;
+        };
+        let target = profile.config.target();
+        let binding = Binding::for_target(target, database.as_deref(), None);
+        let sql = match target.maintenance_sql(
+            kind,
+            profile.effective_mode() == crate::sql::Mode::Full,
+            *action,
+            schema,
+            &node.name,
+        ) {
+            Ok(sql) => sql,
+            Err(message) => return self.note(message.into(), cx),
+        };
+        if let Some(tab) = self.create_query_tab(binding, sql, window, cx) {
+            self.activate_tab(tab, window, cx);
+            self.note(action.advice(target).into(), cx);
+        }
+    }
+
     /// What `action` does to `node`, from a menu or the palette alike. The
     /// node's connection comes to the front first, so the gate, the mode and
     /// the engine anything it sends meets are that connection's. Nothing here
@@ -944,6 +1029,9 @@ impl Workspace {
             // The connection stays where it is: bringing it to the front can
             // connect it and run its tab, and a copy sends nothing.
             NodeAction::CopyDdl => self.copy_routine(node, cx),
+            NodeAction::DuplicateTable | NodeAction::CopyTableTo => {
+                self.open_table_copy(node, action == NodeAction::DuplicateTable, window, cx);
+            }
             NodeAction::ShowDdl => {
                 if !self.make_front(&node.profile, cx) {
                     return;
@@ -966,6 +1054,9 @@ impl Workspace {
                     (NodeKind::Routine, _, Some(_)) => self.open_node(node, window, cx),
                     _ => {}
                 }
+            }
+            NodeAction::Maintenance { .. } => {
+                self.review_table_maintenance(node, &action, window, cx)
             }
             NodeAction::ShowGrants => {
                 let kind = match node.kind {
@@ -1012,6 +1103,9 @@ impl Workspace {
                     Some(database) => self.reload_database(&node.profile, database, cx),
                     None => self.refresh_schema(cx),
                 }
+            }
+            NodeAction::ServerReport(report) => {
+                self.open_server_report(&node.profile, report, window, cx);
             }
             NodeAction::FilterDatabases => {
                 if self.make_front(&node.profile, cx) {

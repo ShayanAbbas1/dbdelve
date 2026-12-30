@@ -11,8 +11,11 @@ mod agent_workspace;
 mod agent_write;
 mod cleanup;
 mod commands;
+mod database_tools;
 mod diagrams;
 mod driver_manager;
+pub(crate) use database_tools::{DatabaseTool, database_tools};
+mod duplicate_database;
 #[cfg(test)]
 mod e2e;
 mod editing;
@@ -80,7 +83,10 @@ pub(crate) use launch::{Opener, paths_from_args, paths_from_urls};
 #[cfg(test)]
 pub(crate) use profiles::restored;
 pub(crate) use profiles::unavailable_reason;
-pub(crate) use projects::project_name_refusal;
+pub(crate) use projects::{
+    depth_of, parent_of, placed as project_placed, project_name_refusal,
+    short_name as project_short_name, within as project_within,
+};
 pub(crate) use queries::error_in_buffer;
 pub(crate) use result_map::{ResultMap, render_result_map};
 pub(crate) use users::RolesSide;
@@ -2840,6 +2846,23 @@ impl Render for Workspace {
                         }),
                 )
         });
+        let native_status = profile.session.native_job.as_ref().map(|job| {
+            let cancelling = job.cancel.load(std::sync::atomic::Ordering::Relaxed);
+            let label = if cancelling {
+                "Cancelling…"
+            } else if job.tool == db::NativeTool::Restore {
+                "Restoring · Cancel"
+            } else {
+                "Backing up · Cancel"
+            };
+            let cancel = job.cancel.clone();
+            button("cancel-native", label, Tone::Primary, Control::Compact, t)
+                .disabled(cancelling)
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                    cx.notify();
+                }))
+        });
         let query_status = match profile.session.active_query() {
             Some(QueryState::Complete {
                 rows,
@@ -3033,7 +3056,7 @@ impl Render for Workspace {
         // The status bar owns the content's bottom edge when it is there; a
         // notice line below the body does too. Only when nothing sits below
         // the body do its corners meet the frame.
-        let has_strip = export_status.is_some() || notice.is_some();
+        let has_strip = native_status.is_some() || export_status.is_some() || notice.is_some();
         let content_corners = if bar_has_content || has_strip {
             gpui::Corners::default()
         } else {
@@ -3079,6 +3102,7 @@ impl Render for Workspace {
                         .min_w_0()
                         .children(notice.as_deref().map(one_line)),
                 )
+                .children(native_status)
                 .children(export_status)
         });
 

@@ -1371,7 +1371,11 @@ fn stream(
     mut sink: Sink,
     progress: &ExportProgress,
 ) -> Result<usize, Ended> {
-    let feed = Feed::bounded(HELD_ROWS);
+    let feed = if sink.target.batch {
+        Feed::for_table_copy(HELD_ROWS, &sink.target.computed)
+    } else {
+        Feed::bounded(HELD_ROWS)
+    };
     // A user's statement goes out on a connection `query_alongside` opens and
     // stops under the run's token; a generated one on a session of its own,
     // stopped as that session, once it is open.
@@ -1486,8 +1490,8 @@ struct Sink<'a> {
     target: &'a InsertTarget,
     path: &'a Path,
     csv: &'a Delimited,
-    out: Option<&'a mut BufWriter<File>>,
-    writer: Option<Writer<&'a mut BufWriter<File>>>,
+    out: Option<&'a mut dyn io::Write>,
+    writer: Option<Writer<&'a mut dyn io::Write>>,
     progress: &'a ExportProgress,
 }
 
@@ -1594,6 +1598,7 @@ fn rendered(engine: Engine, columns: &[Column], rows: Vec<Row>) -> Vec<Row> {
 mod csv_options;
 mod schema;
 mod schema_dialog;
+mod table_copy;
 
 pub(crate) use csv_options::CsvOptionsDialog;
 #[cfg(test)]

@@ -107,8 +107,9 @@ engines above. Driver availability and features vary by platform.
 - **Bring your connections with you.** Import every saved connection,
   passwords and SSH settings included, from DBeaver or TablePlus on macOS,
   and DBeaver's SOCKS proxy too.
-- **Organize your connections into projects,** and jump to any of them from
-  the palette, or disconnect back to a home screen that lists them all.
+- **Organize your connections into projects,** and projects into projects,
+  and jump to any of them from the palette, or disconnect back to a home
+  screen that lists them all.
 
   ![The palette scoped to connections, grouped into two projects, with the current connection marked](assets/screenshots/projects.png)
 
@@ -120,6 +121,8 @@ engines above. Driver availability and features vary by platform.
 
 - **Edits you can read first.** Change a cell and DBDelve writes the `UPDATE`
   for you to check before it runs.
+- **[Maintain a table](docs/table-maintenance.md).** Review commands for
+  statistics, vacuuming, optimization or integrity checks in a new query tab.
 - **Compare two query results.** Choose Compare → Pin result, pick a unique key,
   then run a query with the same columns in that tab and choose Compare again.
   Only fetched rows count, and the view flags either result that hit its limit.
@@ -130,6 +133,9 @@ engines above. Driver availability and features vary by platform.
 
   ![A table open in the grid, with the row panel showing one row's values and its JSON highlighted](assets/screenshots/table-dark.png)
 
+- **[Back up and restore](docs/database-tools.md)** with native PostgreSQL,
+  MySQL and MariaDB utilities. Duplicate a database or table, or copy a
+  table to another open connection, with the SQL ready to review.
 - **Import rows** from CSV, TSV or JSON, with every row checked and every
   statement shown before anything runs.
 
@@ -160,6 +166,10 @@ engines above. Driver availability and features vary by platform.
   path blank for a temporary database whose tables disappear on disconnect.
   For sensitive data, choose a private folder. DuckDB writes recovery files
   beside the database, and their permissions can differ from the database’s.
+
+- **Inspect server activity.** Search for [Server Reports](docs/server-reports.md)
+  to see active sessions or find which sessions are blocking others. Each
+  report opens as SQL in a fresh tab for you to review and run.
 
 - **See the query plan** highlighted in its own pane, with bad row estimates
   called out.

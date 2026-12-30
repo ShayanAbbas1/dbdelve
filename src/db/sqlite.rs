@@ -363,6 +363,54 @@ impl Connection {
         self.schema().structure(schema, relation)
     }
 
+    /// Read just the table. The normal DDL includes triggers and indexes,
+    /// which have their own names and can refer to the original table.
+    pub(super) fn copy_create(
+        &self,
+        schema: &str,
+        table: &str,
+        name: &str,
+    ) -> Result<String, DbError> {
+        let refused = || {
+            plain_error(
+                "Only ordinary tables in main with a readable CREATE TABLE can be copied.".into(),
+            )
+        };
+        if schema != "main" {
+            return Err(refused());
+        }
+        let sql = format!(
+            "SELECT sql FROM main.sqlite_master AS m WHERE m.type = 'table' AND m.name = {}
+             AND EXISTS (SELECT 1 FROM pragma_table_list AS p
+                         WHERE p.schema = 'main' AND p.name = m.name AND p.type = 'table')",
+            Engine::Sqlite.quote_literal(table)
+        );
+        let listed = self.internal_query(&sql)?;
+        let source = column_of(&listed, "sql")?.pop().ok_or_else(refused)?;
+        let parsed = Parser::parse_sql(&SQLiteDialect {}, &source).map_err(|_| refused())?;
+        let [Statement::CreateTable(created)] = parsed.as_slice() else {
+            return Err(refused());
+        };
+        let [part] = created.name.0.as_slice() else {
+            return Err(refused());
+        };
+        let original = part
+            .as_ident()
+            .filter(|part| part.value == table)
+            .ok_or_else(refused)?;
+        // sqlite_master normalizes this prefix. Keep everything after the
+        // parsed identifier byte for byte, including comments and expressions.
+        let prefix = format!("CREATE TABLE {original}");
+        let body = source
+            .strip_prefix(&prefix)
+            .filter(|body| past_comments(body).starts_with('('))
+            .ok_or_else(refused)?;
+        Ok(format!(
+            "CREATE TABLE {}{body}\n;",
+            Engine::Sqlite.qualified(schema, name)
+        ))
+    }
+
     pub fn ddl(&self, schema: &str, relation: &str) -> Result<String, DbError> {
         self.schema().ddl(schema, relation)
     }
@@ -2016,6 +2064,27 @@ fn ran(
                     data_type: column.decl_type().map(str::to_lowercase),
                 })
                 .collect();
+            // The exporter selects literal syntax from the declared type,
+            // but SQLite can store a different class in every row. Check
+            // before rendering loses the distinction between 42 and '42'.
+            let copy_types = fetch
+                .feed
+                .and_then(|feed| feed.0.copy_computed.as_ref())
+                .map(|computed| {
+                    columns
+                        .iter()
+                        .map(|column| {
+                            if computed.contains(&column.name) {
+                                return None;
+                            }
+                            let ty = column.data_type.as_deref().unwrap_or_default();
+                            Some((
+                                Engine::Sqlite.is_binary_type(ty),
+                                Engine::Sqlite.is_numeric_type(ty),
+                            ))
+                        })
+                        .collect::<Vec<_>>()
+                });
             let mut described: Vec<ProbedColumn> = if fetch.skip_edit_target {
                 Vec::new()
             } else {
@@ -2083,6 +2152,27 @@ fn ran(
                     let value = row
                         .get_ref(index)
                         .map_err(|error| query_error(&error, sql))?;
+                    if let Some((binary, numeric)) =
+                        copy_types.as_ref().and_then(|types| types[index])
+                    {
+                        let safe = match value {
+                            ValueRef::Null => true,
+                            ValueRef::Blob(_) => binary,
+                            ValueRef::Integer(_) => numeric && !binary,
+                            ValueRef::Real(real) => numeric && !binary && real.is_finite(),
+                            ValueRef::Text(text) => {
+                                !(binary
+                                    || numeric
+                                        && std::str::from_utf8(text)
+                                            .ok()
+                                            .and_then(|s| s.parse::<f64>().ok())
+                                            .is_some_and(f64::is_finite))
+                            }
+                        };
+                        if !safe {
+                            return Err(plain_error("A value's storage class cannot be preserved by the column's SQL literal. Copy just the structure or duplicate the database.".into()));
+                        }
+                    }
                     if let Some(column) = described.get_mut(index) {
                         match value {
                             ValueRef::Blob(_) => column.blob = true,
@@ -4165,6 +4255,20 @@ CREATE TRIGGER accounts_touch AFTER INSERT ON Accounts BEGIN SELECT 1; END;"
                 .as_deref(),
             Some("INSERT INTO \"main\".\"test\" (\"id\", \"body\") VALUES (?, ?);")
         );
+    }
+
+    #[test]
+    fn copying_a_table_keeps_comments_before_the_body_and_checks_names_by_target() {
+        let db = memory("CREATE TABLE Foo /* note */ -- line\n (id INTEGER);");
+        let ddl = db.copy_create("main", "Foo", "birds").unwrap();
+        assert!(ddl.contains("/* note */ -- line\n (id INTEGER)"), "{ddl}");
+        db.query(&ddl, Fetch::default()).unwrap();
+        let catalog = db.catalog().unwrap();
+        let sqlite = crate::db::Target::built_in(Engine::Sqlite);
+        let postgres = crate::db::Target::built_in(Engine::Postgres);
+        assert!(sqlite.copy_name_taken(&catalog, "main", "foo"));
+        assert!(!postgres.copy_name_taken(&catalog, "main", "foo"));
+        assert!(postgres.copy_name_taken(&catalog, "main", "Foo"));
     }
 
     #[test]

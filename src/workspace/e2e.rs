@@ -33,6 +33,7 @@ use crate::{
 };
 
 mod boolean;
+mod nested_projects;
 
 /// What `main` sets up before the window opens, minus the menu bar and the
 /// panic log, which the test platform has no use for.
@@ -15711,6 +15712,42 @@ fn launch_on_duckdb_holding<'a>(
     (workspace, cx)
 }
 
+#[gpui::test]
+fn server_status_and_variables_open_reviewable_tabs_and_run_on_request(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_duckdb_holding(cx, "CREATE TABLE entries(id INTEGER)");
+        cx.simulate_input("select 42");
+        let first = query_tab(&workspace, cx, |tab, _, _| tab.id);
+        for (count, (name, sql)) in [
+            ("Server Status", "duckdb_memory()"),
+            ("Server Variables", "duckdb_settings()"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            cx.simulate_keystrokes("secondary-shift-p");
+            settle(cx);
+            cx.simulate_input(name);
+            settle(cx);
+            press(cx, "enter");
+            assert!(buffer(&workspace, cx).contains(sql), "{name}");
+            assert!(editor_has_keyboard(&workspace, cx));
+            workspace.read_with(cx, |workspace, _| {
+                assert_eq!(workspace.profile().unwrap().session.history.len(), count);
+            });
+            cx.dispatch_action(crate::actions::RunQuery);
+            settle(cx);
+            assert!(answer(&workspace, cx).is_some(), "{name}");
+        }
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.activate_tab(Tab::Query(first), window, cx)
+        });
+        settle(cx);
+        assert_eq!(buffer(&workspace, cx), "select 42");
+        quit(workspace, cx);
+    });
+}
+
 /// A session moved on behind the modeless save panel still gets its rows, under
 /// every column they hold, rather than what its connection now says of a table
 /// of that name.
@@ -18524,9 +18561,34 @@ fn a_service_launch_does_not_reuse_a_profiles_explicit_port(cx: &mut TestAppCont
 }
 
 #[cfg(debug_assertions)]
+fn copy_last_cell_via_horizontal_track(grid: &Grid, cx: &mut VisualTestContext) {
+    use gpui_component::scroll::ScrollbarHandle as _;
+
+    let scroll = grid.read_with(cx, |grid, _| grid.horizontal_scroll_handle.clone());
+    assert_eq!(scroll.offset().x, gpui::px(0.));
+
+    // No keystroke or wheel event to wake the scrollbar first.
+    let track = cx.debug_bounds("table-scrollbar-horizontal").unwrap();
+    assert!(scroll.content_size().width > track.size.width);
+    let at = gpui::point(track.right() - gpui::px(5.), track.center().y);
+    cx.simulate_mouse_move(at, None, gpui::Modifiers::default());
+    settle(cx);
+    cx.simulate_click(at, gpui::Modifiers::default());
+    settle(cx);
+    assert!(scroll.offset().x < gpui::px(0.));
+
+    let x = cx.debug_bounds("column-header-23").unwrap().center().x;
+    let y = cx.debug_bounds("row-number-0").unwrap().center().y;
+    cx.simulate_click(gpui::point(x, y), gpui::Modifiers::default());
+    settle(cx);
+    cx.simulate_keystrokes("secondary-c");
+    assert_eq!(clipboard_text(cx), "24");
+}
+
+#[cfg(debug_assertions)]
 #[gpui::test]
 fn hovering_the_idle_horizontal_track_lets_a_mouse_reach_more_columns(cx: &mut TestAppContext) {
-    use gpui_component::scroll::{ScrollbarHandle as _, ScrollbarMode};
+    use gpui_component::scroll::ScrollbarMode;
 
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite_holding(
@@ -18538,18 +18600,26 @@ fn hovering_the_idle_horizontal_track_lets_a_mouse_reach_more_columns(cx: &mut T
         cx.update(|_, cx| gpui_component::Theme::set_scrollbar_mode(ScrollbarMode::Scrolling, cx));
         let id = open_own_table(&workspace, cx, "wide");
         let grid = relation_grid(&workspace, cx, id);
-        let scroll = grid.read_with(cx, |grid, _| grid.horizontal_scroll_handle.clone());
-        assert_eq!(scroll.offset().x, gpui::px(0.));
+        copy_last_cell_via_horizontal_track(&grid, cx);
+        quit(workspace, cx);
+    });
+}
 
-        // No keystroke or wheel event to wake the scrollbar first.
-        let track = cx.debug_bounds("table-scrollbar-horizontal").unwrap();
-        assert!(scroll.content_size().width > track.size.width);
-        let at = gpui::point(track.right() - gpui::px(5.), track.center().y);
-        cx.simulate_mouse_move(at, None, gpui::Modifiers::default());
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn the_horizontal_track_reaches_the_last_query_column_after_resize(cx: &mut TestAppContext) {
+    use gpui_component::scroll::ScrollbarMode;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.update(|_, cx| gpui_component::Theme::set_scrollbar_mode(ScrollbarMode::Scrolling, cx));
+        cx.simulate_input("select 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24");
+        cx.simulate_keystrokes("secondary-enter");
         settle(cx);
-        cx.simulate_click(at, gpui::Modifiers::default());
+        cx.simulate_resize(gpui::size(gpui::px(960.), gpui::px(720.)));
         settle(cx);
-        assert!(scroll.offset().x < gpui::px(0.));
+        let grid = query_tab(&workspace, cx, |tab, _, _| tab.results.clone());
+        copy_last_cell_via_horizontal_track(&grid, cx);
         quit(workspace, cx);
     });
 }
@@ -22763,6 +22833,56 @@ fn save_the_filter_during_the_first_read(
 
 #[cfg(feature = "native-clickhouse")]
 #[gpui::test]
+fn a_depth_saved_during_a_failed_initial_catalog_read_is_applied_once(cx: &mut TestAppContext) {
+    use crate::db::clickhouse_mock::Response;
+    use crate::session::{Behaviour, Depth, Routines};
+
+    store::tests::with_home(|| {
+        let (mock, workspace, cx) = launch_beside_a_clickhouse_mock(cx);
+        cx.executor().allow_parking();
+        connect_clicks(&workspace, cx);
+        mock.on_statement(
+            "relation_kind",
+            [
+                Response::error(500, 241, "MEMORY_LIMIT_EXCEEDED", "Memory limit exceeded"),
+                Response::rows(
+                    &RELATION_COLUMNS,
+                    &[&["dbdelve_dev", "orders", "table", "\\N", "\\N"]],
+                ),
+            ],
+        );
+        let before = mock.hits("relation_kind");
+        workspace.update(cx, |workspace, cx| {
+            let profile = workspace.profile_mut().unwrap();
+            profile.catalog = CatalogState::Loading;
+            let generation = profile.generation;
+            workspace.load_catalog("clicks", generation, cx);
+            workspace.set_behaviour(
+                "clicks",
+                Behaviour {
+                    depth: Depth::Relations,
+                    ..Behaviour::default()
+                },
+                cx,
+            );
+            assert!(workspace.profile().unwrap().reread_after_load);
+        });
+        settle(cx);
+        workspace.read_with(cx, |workspace, _| {
+            let profile = workspace.profile().unwrap();
+            assert!(matches!(
+                profile.catalog,
+                CatalogState::Loaded(_, Routines::Skipped)
+            ));
+            assert!(!profile.reread_after_load);
+        });
+        assert_eq!(mock.hits("relation_kind"), before + 2);
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(feature = "native-clickhouse")]
+#[gpui::test]
 fn a_filter_saved_while_the_first_catalog_read_runs_is_not_left_waiting_when_that_read_fails(
     cx: &mut TestAppContext,
 ) {
@@ -22774,19 +22894,22 @@ fn a_filter_saved_while_the_first_catalog_read_runs_is_not_left_waiting_when_tha
             "relation_kind",
             [
                 Response::error(500, 241, "MEMORY_LIMIT_EXCEEDED", "Memory limit exceeded"),
+                Response::error(500, 241, "MEMORY_LIMIT_EXCEEDED", "Still over the limit"),
                 Response::rows(
                     &RELATION_COLUMNS,
                     &[&["dbdelve_dev", "orders", "table", "\\N", "\\N"]],
                 ),
             ],
         );
+        let before = mock.hits("relation_kind");
         save_the_filter_during_the_first_read(&workspace, cx, |_, _, _| {});
         settle(cx);
+        assert_eq!(mock.hits("relation_kind"), before + 2, "one queued refresh");
         workspace.read_with(cx, |workspace, _| {
             let profile = workspace.profile().expect("clicks is in front");
             assert!(
                 matches!(profile.catalog, CatalogState::Failed(_)),
-                "the first read failed"
+                "the initial read and the queued refresh both failed"
             );
             assert!(
                 !profile.reread_after_load,
@@ -35173,6 +35296,192 @@ fn a_query_tab_opened_on_an_attached_database_runs_there_and_moves_nothing_else(
 }
 
 #[gpui::test]
+fn server_reports_open_for_review_from_search_and_the_connection_menu(cx: &mut TestAppContext) {
+    use crate::sidebar::{NodeKind, node_actions};
+
+    store::tests::with_home(|| {
+        crate::IGNORE_ENVIRONMENT.set(true);
+        let (workspace, cx) = launch_on_sqlite(cx);
+        assert!(
+            !palette_hints(&workspace, cx)
+                .iter()
+                .any(|(label, _)| label == "Process List")
+        );
+        cx.simulate_input("SELECT 42");
+        settle(cx);
+        assert_eq!(buffer(&workspace, cx), "SELECT 42");
+        as_postgres(&workspace, cx);
+        press(cx, "secondary-shift-p");
+        cx.simulate_input("Server Reports");
+        settle(cx);
+        workspace.read_with(cx, |workspace, cx| {
+            let palette = workspace.palette.as_ref().unwrap().read(cx);
+            let matched = palette.matched_labels();
+            assert!(matched.contains(&"Process List") && matched.contains(&"Blocking Sessions"));
+        });
+        press(cx, "escape");
+        press(cx, "secondary-shift-p");
+        cx.simulate_input("Process List");
+        settle(cx);
+        press(cx, "enter");
+        assert!(buffer(&workspace, cx).contains("pg_catalog.pg_stat_activity"));
+        assert!(editor_has_keyboard(&workspace, cx));
+        query_tab(&workspace, cx, |tab, _, _| {
+            assert!(matches!(tab.query, QueryState::Idle))
+        });
+        assert_eq!(buffers_of(&workspace, cx)[0], "SELECT 42");
+
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_view_mode(ViewMode::Complex, cx)
+        });
+        settle(cx);
+        let downs = workspace.read_with(cx, |workspace, _| {
+            node_actions(NodeKind::Connection, "E2E", workspace.target())
+                .iter()
+                .position(|action| action.label() == "Blocking Sessions")
+                .unwrap()
+                + 1
+        });
+        let at = connections_row(&workspace, cx, &connection_row("e2e")).unwrap();
+        pick_from_connections_menu(cx, at, downs);
+        assert!(buffer(&workspace, cx).contains("pg_catalog.pg_blocking_pids"));
+        assert_eq!(query_tab_count(&workspace, cx), 3);
+        assert!(editor_has_keyboard(&workspace, cx));
+        workspace.read_with(cx, |workspace, _| {
+            let session = &workspace.profile().unwrap().session;
+            assert!(session.history.is_empty());
+            assert!(
+                session
+                    .queries
+                    .iter()
+                    .all(|tab| matches!(tab.query, QueryState::Idle))
+            );
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_server_report_cannot_follow_a_change_of_driver(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        let report = crate::db::Target::built_in(Engine::Postgres)
+            .server_reports()
+            .next()
+            .unwrap();
+        let before = query_tab_count(&workspace, cx);
+        workspace.update_in(cx, |workspace, window, cx| {
+            let current = workspace.profile().unwrap();
+            workspace.run_command(
+                Command::ServerReport {
+                    profile: current.id.clone(),
+                    generation: current.generation,
+                    report,
+                },
+                window,
+                cx,
+            )
+        });
+        assert_eq!(query_tab_count(&workspace, cx), before);
+        assert!(buffer(&workspace, cx).is_empty());
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn server_reports_refuse_stale_or_disconnected_targets_and_leave_batches_parked(
+    cx: &mut TestAppContext,
+) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = a_in_front_of_b(cx, r#"view_mode = "complex""#);
+        as_postgres(&workspace, cx);
+        let (report, generation, tab) = workspace.read_with(cx, |w, _| {
+            let a = w.profile().unwrap();
+            (
+                a.config
+                    .target()
+                    .server_reports()
+                    .find(|item| item.label == "Process List")
+                    .unwrap(),
+                a.generation,
+                a.session.active,
+            )
+        });
+        let original = buffer(&workspace, cx);
+        let before = query_tab_count(&workspace, cx);
+        workspace.update_in(cx, |w, window, cx| {
+            w.run_command(
+                Command::ServerReport {
+                    profile: "a".into(),
+                    generation: generation.wrapping_sub(1),
+                    report,
+                },
+                window,
+                cx,
+            );
+        });
+        settle(cx);
+        assert_eq!(query_tab_count(&workspace, cx), before);
+        assert_eq!(buffer(&workspace, cx), original);
+        activate_by_id(&workspace, cx, "b");
+        as_postgres(&workspace, cx);
+        workspace.update_in(cx, |w, window, cx| {
+            let first = w.profiles.iter().position(|p| p.id == "a").unwrap();
+            let active = w.active.unwrap();
+            assert_ne!(first, active);
+            w.profiles[first].id = "b".into();
+            let tabs = w
+                .profiles
+                .iter()
+                .map(|p| p.session.queries.len())
+                .sum::<usize>();
+            w.open_server_report("b", report, window, cx);
+            assert_eq!(w.active, Some(active));
+            assert_eq!(
+                w.profiles
+                    .iter()
+                    .map(|p| p.session.queries.len())
+                    .sum::<usize>(),
+                tabs
+            );
+            w.profiles[first].id = "a".into();
+        });
+        let before = query_tab_count(&workspace, cx);
+        workspace.update_in(cx, |w, window, cx| {
+            let a = w.profiles.iter_mut().find(|p| p.id == "a").unwrap();
+            a.session.parked.push((tab, generation));
+            w.run_command(
+                Command::ServerReport {
+                    profile: "a".into(),
+                    generation,
+                    report,
+                },
+                window,
+                cx,
+            );
+        });
+        assert_eq!(front_profile(&workspace, cx), "b");
+        assert_eq!(query_tab_count(&workspace, cx), before);
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_server_report("a", report, window, cx);
+        });
+        settle(cx);
+        assert_eq!(front_profile(&workspace, cx), "a");
+        assert_eq!(buffer(&workspace, cx), report.sql);
+        workspace.update_in(cx, |w, window, cx| {
+            assert_eq!(w.profile().unwrap().session.parked, [(tab, generation)]);
+            let b = w.profiles.iter_mut().find(|p| p.id == "b").unwrap();
+            b.state = ProfileState::Idle;
+            w.open_server_report("b", report, window, cx);
+            let b = w.profiles.iter().find(|p| p.id == "b").unwrap();
+            assert!(matches!(b.state, ProfileState::Idle));
+        });
+        assert_eq!(front_profile(&workspace, cx), "a");
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn new_query_here_on_a_connection_row_opens_an_ordinary_tab(cx: &mut TestAppContext) {
     use crate::session::Binding;
     store::tests::with_home(|| {
@@ -37301,6 +37610,151 @@ fn the_palette_offers_the_selected_nodes_actions_as_its_menu_does(cx: &mut TestA
         let text = ddl_text(&workspace, cx).expect("the dialog holds a definition");
         assert!(text.contains("CREATE TABLE birds"), "{text}");
         press(cx, "escape");
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn table_maintenance_menu_opens_the_first_command_from_the_keyboard(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, "CREATE TABLE birds(name TEXT);");
+        cx.simulate_keystrokes("secondary-k e");
+        settle(cx);
+        // The maintenance submenu follows the last copy command, Copy TRUNCATE.
+        pick_from_explorer_menu(&workspace, cx, &explorer::relation_row("main", "birds"), 12);
+        press(cx, "right");
+        press(cx, "enter");
+        settle(cx);
+        assert_eq!(
+            buffer(&workspace, cx),
+            "SELECT * FROM main.pragma_integrity_check('birds', 'main');"
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn table_maintenance_palette_opens_a_review_without_running(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, "CREATE TABLE birds(name TEXT);");
+        cx.simulate_input("select 42");
+        let original = query_tab(&workspace, cx, |tab, _, _| tab.id);
+        select_explorer_row(&workspace, cx, &explorer::relation_row("main", "birds"));
+        cx.simulate_keystrokes("secondary-shift-p");
+        settle(cx);
+        let labels = palette_labels(&workspace, cx);
+        assert!(labels.iter().any(|label| label == "Check Table Integrity…"));
+        assert!(!labels.iter().any(|label| label == "Analyze Table…"));
+        cx.simulate_input("Check Table Integrity");
+        press(cx, "enter");
+        settle(cx);
+        assert_eq!(
+            buffer(&workspace, cx),
+            "SELECT * FROM main.pragma_integrity_check('birds', 'main');"
+        );
+        assert!(editor_has_keyboard(&workspace, cx));
+        workspace.update_in(cx, |workspace, window, cx| {
+            assert!(workspace.profile().unwrap().session.history.is_empty());
+            workspace.activate_tab(Tab::Query(original), window, cx);
+        });
+        settle(cx);
+        assert_eq!(buffer(&workspace, cx), "select 42");
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn table_maintenance_rechecks_access_before_creating_a_tab(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, "CREATE TABLE birds(name TEXT);");
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_mode(crate::sql::Mode::Full, cx)
+        });
+        settle(cx);
+        select_explorer_row(&workspace, cx, &explorer::relation_row("main", "birds"));
+        let before = query_tab_count(&workspace, cx);
+        workspace.update_in(cx, |workspace, window, cx| {
+            let node = workspace.selected_node(cx).unwrap();
+            let analyze = workspace
+                .table_maintenance(&node)
+                .into_iter()
+                .find(|action| action.label() == "Analyze Table…")
+                .unwrap();
+            workspace.set_mode(crate::sql::Mode::ReadWrite, cx);
+            workspace.run_node_action(&node, analyze, window, cx);
+        });
+        settle(cx);
+        assert_eq!(query_tab_count(&workspace, cx), before);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn table_maintenance_leaves_background_batches_parked(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = a_in_front_of_b(cx, "view_mode = \"complex\"");
+        let parked = workspace.update_in(cx, |workspace, window, cx| {
+            let b = workspace.profiles.iter_mut().find(|p| p.id == "b").unwrap();
+            let parked = (b.session.active, b.generation);
+            b.session.parked.push(parked);
+            let leaf = explorer::ExplorerLeaf {
+                target: explorer::ExplorerTarget::Relation {
+                    schema_index: 0,
+                    relation_index: 0,
+                },
+                kind: ObjectKind::Relation(RelationKind::Table),
+                size: None,
+            };
+            let node = workspace
+                .row_node(
+                    "b",
+                    None,
+                    &explorer::relation_row("main", "birds"),
+                    Some(leaf),
+                )
+                .unwrap();
+            let check = workspace
+                .table_maintenance(&node)
+                .into_iter()
+                .find(|action| action.label() == "Check Table Integrity…")
+                .unwrap();
+            let active = workspace.active.unwrap();
+            workspace.profiles[active].id = "b".into();
+            assert!(!workspace.focus_for_draft("b", cx));
+            assert_eq!(workspace.active, Some(active));
+            workspace.profiles[active].id = "a".into();
+            workspace.run_node_action(&node, check, window, cx);
+            parked
+        });
+        settle(cx);
+        assert_eq!(front_profile(&workspace, cx), "b");
+        assert!(buffer(&workspace, cx).contains("pragma_integrity_check('birds'"));
+        workspace.read_with(cx, |workspace, _| {
+            assert_eq!(workspace.profile().unwrap().session.parked, [parked]);
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn table_maintenance_binds_the_selected_database(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = two_databases_each_holding_t(cx);
+        click_t_under(&workspace, cx, "other");
+        workspace.update_in(cx, |workspace, window, cx| {
+            let row = scoped_row("e2e", Some("other"), &explorer::relation_row("main", "t"));
+            let node = workspace.connections_node(&row).unwrap();
+            let analyze = workspace
+                .table_maintenance(&node)
+                .into_iter()
+                .find(|action| action.label() == "Analyze Table…")
+                .unwrap();
+            workspace.run_node_action(&node, analyze, window, cx);
+        });
+        settle(cx);
+        assert_eq!(front_binding(&workspace, cx).unwrap().database, "other");
+        assert_eq!(buffer(&workspace, cx), r#"ANALYZE "main"."t";"#);
+        assert_eq!(own_database(&workspace, cx), "e2e");
         quit(workspace, cx);
     });
 }
@@ -58215,6 +58669,500 @@ fn each_key_tree_tab_keeps_its_own_scroll(cx: &mut TestAppContext) {
         assert_eq!(first_scroll.offset().y, gpui::px(-200.0));
         assert_eq!(second_scroll.offset().y, gpui::px(-50.0));
 
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn duplicate_database_stages_a_copy_without_overwriting_the_editor(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_input("select 42");
+        let before = query_tab(&workspace, cx, |tab, _, _| tab.id);
+        let duplicate = |cx: &mut VisualTestContext| {
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.run_command(
+                    Command::DatabaseTool(super::DatabaseTool::Duplicate),
+                    window,
+                    cx,
+                );
+            });
+            settle(cx);
+        };
+        duplicate(cx);
+        cx.simulate_new_path_selection(|_| None);
+        settle(cx);
+        assert_eq!(buffer(&workspace, cx), "select 42");
+        duplicate(cx);
+        let existing = store::dbdelve_directory().unwrap().join("e2e.db");
+        cx.simulate_new_path_selection(|_| Some(existing));
+        settle(cx);
+        assert_eq!(query_tab(&workspace, cx, |tab, _, _| tab.id), before);
+        assert!(
+            shown_notice(&workspace, cx)
+                .unwrap()
+                .contains("already exists")
+        );
+        duplicate(cx);
+        let path = store::dbdelve_directory().unwrap().join("copy.sqlite");
+        workspace.update(cx, |workspace, _| {
+            workspace.profile_mut().unwrap().generation += 1;
+        });
+        cx.simulate_new_path_selection(|_| Some(path.clone()));
+        settle(cx);
+        assert_eq!(query_tab(&workspace, cx, |tab, _, _| tab.id), before);
+        assert!(
+            shown_notice(&workspace, cx)
+                .unwrap()
+                .contains("connection changed")
+        );
+        duplicate(cx);
+        cx.simulate_new_path_selection(|_| Some(path.clone()));
+        settle(cx);
+        assert!(buffer(&workspace, cx).starts_with("VACUUM main INTO "));
+        assert!(editor_has_keyboard(&workspace, cx));
+        assert!(!path.exists());
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.activate_tab(Tab::Query(before), window, cx);
+        });
+        settle(cx);
+        assert_eq!(buffer(&workspace, cx), "select 42");
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn duplicate_table_stays_bound_after_switching_databases(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = two_databases_each_holding_t(cx);
+        workspace.update_in(cx, |workspace, window, cx| {
+            let node = crate::sidebar::SelectedNode {
+                profile: front_id(workspace),
+                database: Some("e2e".into()),
+                kind: crate::sidebar::NodeKind::Relation(crate::db::RelationKind::Table),
+                name: "t".into(),
+                schema: Some("main".into()),
+                arguments: None,
+                leaf: None,
+            };
+            workspace.run_node_action(
+                &node,
+                crate::sidebar::NodeAction::DuplicateTable,
+                window,
+                cx,
+            );
+        });
+        settle(cx);
+        click_selector(cx, "review-table-0");
+        for _ in 0..500 {
+            if front_dialog(&workspace, cx).is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            settle(cx);
+        }
+        assert_eq!(front_binding(&workspace, cx).unwrap().database, "e2e");
+        let own = workspace.read_with(cx, |workspace, _| {
+            workspace.profile().unwrap().connection().unwrap()
+        });
+        own.query("USE other", &CancelToken::default(), Fetch::default())
+            .unwrap();
+        assert_eq!(own_database(&workspace, cx), "other");
+        cx.dispatch_action(crate::actions::RunQuery);
+        settle(cx);
+        run_in_front(&workspace, cx, "SELECT name FROM main.t_copy");
+        assert_eq!(answer(&workspace, cx).as_deref(), Some("own"));
+        assert_eq!(own_database(&workspace, cx), "other");
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn duplicate_table_cancel_returns_focus_and_review_opens_only_a_draft(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        cx.simulate_input("select 42");
+        let before = query_tab(&workspace, cx, |tab, _, _| tab.id);
+        let duplicate = |cx: &mut VisualTestContext| {
+            workspace.update_in(cx, |workspace, window, cx| {
+                let id = front_id(workspace);
+                let row = explorer::relation_row("main", "birds");
+                let leaf = workspace.profile().unwrap().session.explorer_leaves[row.as_str()];
+                let node = workspace.row_node(&id, None, &row, Some(leaf)).unwrap();
+                workspace.run_node_action(
+                    &node,
+                    crate::sidebar::NodeAction::DuplicateTable,
+                    window,
+                    cx,
+                );
+            });
+            settle(cx);
+            assert_eq!(front_dialog(&workspace, cx), Some("schema-export"));
+        };
+        duplicate(cx);
+        press(cx, "tab");
+        press(cx, "escape");
+        assert_eq!(buffer(&workspace, cx), "select 42");
+        assert!(editor_has_keyboard(&workspace, cx));
+        duplicate(cx);
+        click_selector(cx, "review-table-0");
+        for _ in 0..500 {
+            if front_dialog(&workspace, cx).is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            settle(cx);
+        }
+        assert_eq!(front_dialog(&workspace, cx), None);
+        assert!(buffer(&workspace, cx).contains("INSERT INTO \"main\".\"birds_copy\""));
+        assert!(editor_has_keyboard(&workspace, cx));
+        workspace.update_in(cx, |workspace, window, cx| {
+            assert!(workspace.profile().unwrap().session.history.is_empty());
+            workspace.activate_tab(Tab::Query(before), window, cx);
+        });
+        settle(cx);
+        assert_eq!(buffer(&workspace, cx), "select 42");
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn native_restore_is_bound_to_the_connection_and_requires_confirmation(cx: &mut TestAppContext) {
+    use crate::{db::NativeTool, sql::Mode, workspace::DatabaseTool};
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        let restore = |cx: &mut VisualTestContext| {
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.run_command(
+                    Command::DatabaseTool(DatabaseTool::Native(NativeTool::Restore)),
+                    window,
+                    cx,
+                );
+            });
+            settle(cx);
+        };
+        workspace.read_with(cx, |workspace, _| {
+            assert_eq!(
+                super::database_tools(workspace.profile().unwrap()),
+                [DatabaseTool::Duplicate]
+            );
+        });
+        as_postgres(&workspace, cx);
+        workspace.update(cx, |workspace, _| {
+            let profile = workspace.profile_mut().unwrap();
+            profile.mode = Mode::ReadWrite;
+            profile.config.server_mut().unwrap().host = "db.example".into();
+            assert_eq!(super::database_tools(profile).len(), 5);
+        });
+        cx.simulate_keystrokes("secondary-shift-p");
+        settle(cx);
+        cx.simulate_input("Database Tools");
+        settle(cx);
+        workspace.read_with(cx, |workspace, cx| {
+            let palette = workspace.palette.as_ref().unwrap().read(cx);
+            assert!(palette.matched_labels().contains(&"Restore Database…"));
+        });
+        press(cx, "escape");
+        restore(cx);
+        assert!(!cx.did_prompt_for_paths());
+        workspace.update(cx, |workspace, _| {
+            let profile = workspace.profile_mut().unwrap();
+            assert!(profile.session.notice.as_deref().unwrap().contains("Full"));
+            profile.mode = Mode::Full;
+        });
+        restore(cx);
+        assert!(cx.did_prompt_for_paths());
+        let path = store::dbdelve_directory().unwrap().join("archive.backup");
+        cx.simulate_path_prompt_response(|_| Some(vec![path.clone()]));
+        settle(cx);
+        let prompt = platform_prompt(cx).unwrap();
+        assert!(prompt.contains("archive.backup") && prompt.contains("db.example"));
+        answer_platform_prompt(cx, "Cancel");
+        restore(cx);
+        cx.simulate_path_prompt_response(|_| Some(vec![path.clone()]));
+        settle(cx);
+        workspace.update(cx, |workspace, _| {
+            workspace.profile_mut().unwrap().mode = Mode::ReadWrite;
+        });
+        answer_platform_prompt(cx, "Restore");
+        workspace.update(cx, |workspace, _| {
+            let profile = workspace.profile_mut().unwrap();
+            assert!(profile.session.native_job.is_none());
+            // Distinguish the workspace refusal from the utility's own check.
+            assert_eq!(
+                profile.session.notice.as_deref(),
+                Some("Switch to Full access before restoring a database.")
+            );
+            profile.mode = Mode::Full;
+        });
+        restore(cx);
+        cx.simulate_path_prompt_response(|_| Some(vec![path]));
+        settle(cx);
+        workspace.update(cx, |workspace, _| {
+            workspace.profile_mut().unwrap().generation += 1;
+        });
+        answer_platform_prompt(cx, "Restore");
+        workspace.read_with(cx, |workspace, _| {
+            let session = &workspace.profile().unwrap().session;
+            assert!(session.native_job.is_none());
+            assert!(
+                session
+                    .notice
+                    .as_deref()
+                    .unwrap()
+                    .contains("connection changed")
+            );
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(feature = "native-clickhouse")]
+#[gpui::test]
+fn native_restore_notice_survives_refresh_errors_until_dismissed(cx: &mut TestAppContext) {
+    use crate::db::clickhouse_mock::Response;
+    store::tests::with_home(|| {
+        let (mock, workspace, cx) = launch_beside_a_clickhouse_mock(cx);
+        cx.executor().allow_parking();
+        connect_clicks(&workspace, cx);
+        mock.on_statement(
+            "relation_kind",
+            [Response::error(
+                500,
+                241,
+                "MEMORY_LIMIT_EXCEEDED",
+                "Memory limit exceeded",
+            )],
+        );
+        workspace.update(cx, |workspace, cx| {
+            let index = workspace.active.unwrap();
+            workspace.profiles[index]
+                .session
+                .report_restore("Restore cancelled.".into());
+            workspace.queue_schema_refresh(index, false, cx);
+        });
+        settle(cx);
+        workspace.update(cx, |workspace, _| {
+            let session = &mut workspace.profile_mut().unwrap().session;
+            let notice = session.notice.as_deref().unwrap();
+            assert!(
+                notice.starts_with("Restore cancelled. Metadata refresh failed."),
+                "{notice}"
+            );
+            session.metadata_error("Routines unavailable.".into());
+            assert_eq!(
+                session.notice.as_deref(),
+                Some("Restore cancelled. Metadata refresh failed. Routines unavailable.")
+            );
+            session.notice = None;
+            session.metadata_error("Catalog unavailable.".into());
+            assert_eq!(session.notice.as_deref(), Some("Catalog unavailable."));
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn native_restore_notice_survives_immediate_and_queued_refreshes(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        for already_reading in [false, true] {
+            workspace.update(cx, |workspace, cx| {
+                let index = workspace.active.unwrap();
+                if already_reading {
+                    workspace.refresh_schema_of(index, cx);
+                }
+                workspace.profiles[index]
+                    .session
+                    .report_restore("Restore cancelled. Changes may have been applied.".into());
+                workspace.queue_schema_refresh(index, false, cx);
+                assert!(workspace.profiles[index].refreshing_schema());
+            });
+            settle(cx);
+            workspace.read_with(cx, |workspace, _| {
+                let profile = workspace.profile().unwrap();
+                assert!(!profile.refreshing_schema() && !profile.reread_after_load);
+                assert_eq!(
+                    profile.session.notice.as_deref(),
+                    Some("Restore cancelled. Changes may have been applied.")
+                );
+            });
+        }
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn copying_a_table_stages_its_rows_on_the_chosen_connection_only(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        crate::IGNORE_ENVIRONMENT.set(true);
+        let directory = store::dbdelve_directory().unwrap();
+        std::fs::create_dir_all(&directory).unwrap();
+        let destination = directory.join("destination.db");
+        std::fs::write(&destination, []).unwrap();
+        let other = sqlite_profile("b", "Destination", "").replace(
+            "DB_PATH",
+            &format!("{:?}", destination.display().to_string()),
+        );
+        let (workspace, cx) = launch_connections(
+            cx,
+            BIRDS,
+            "view_mode = \"complex\"",
+            &format!("{}{other}", sqlite_profile("a", "Source", "")),
+        );
+        workspace.update(cx, |workspace, cx| assert!(workspace.make_front("b", cx)));
+        settle(cx);
+        assert_eq!(profile_state(&workspace, cx, "b"), "connected");
+        cx.simulate_input("select 99");
+        let before = query_tab(&workspace, cx, |tab, _, _| tab.id);
+        workspace.update(cx, |workspace, cx| assert!(workspace.make_front("a", cx)));
+        settle(cx);
+        cx.simulate_input("select 42");
+        workspace.update_in(cx, |workspace, window, cx| {
+            let node = crate::sidebar::SelectedNode {
+                profile: "a".into(),
+                database: None,
+                kind: crate::sidebar::NodeKind::Relation(crate::db::RelationKind::Table),
+                name: "birds".into(),
+                schema: Some("main".into()),
+                arguments: None,
+                leaf: None,
+            };
+            workspace.run_node_action(&node, crate::sidebar::NodeAction::CopyTableTo, window, cx);
+        });
+        settle(cx);
+        click_selector(cx, "review-table-0");
+        for _ in 0..500 {
+            if front_dialog(&workspace, cx).is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            settle(cx);
+        }
+        assert_eq!(front_profile(&workspace, cx), "b");
+        let text = buffer(&workspace, cx);
+        assert!(
+            text.contains("CREATE TABLE") && text.contains("wren") && text.contains("tit"),
+            "{text}"
+        );
+        assert!(editor_has_keyboard(&workspace, cx));
+        assert!(
+            rusqlite::Connection::open(&destination)
+                .unwrap()
+                .prepare("SELECT * FROM birds")
+                .is_err()
+        );
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.activate_tab(Tab::Query(before), window, cx);
+        });
+        settle(cx);
+        assert_eq!(buffer(&workspace, cx), "select 99");
+        workspace.update(cx, |workspace, cx| assert!(workspace.make_front("a", cx)));
+        settle(cx);
+        assert_eq!(buffer(&workspace, cx), "select 42");
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn native_restore_rereads_the_front_bound_preview(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = two_databases_each_holding_t(cx);
+        click_t_under(&workspace, cx, "other");
+        workspace.update(cx, |workspace, cx| {
+            let index = workspace.active.unwrap();
+            let connection = workspace.profile().unwrap().connection().unwrap();
+            connection
+                .query(
+                    "UPDATE other.main.t SET name = 'restored'",
+                    &CancelToken::default(),
+                    Fetch::default(),
+                )
+                .unwrap();
+            workspace.refresh_restored_database(index, "other".into(), cx);
+        });
+        settle(cx);
+        assert_eq!(
+            front_object_database_and_cell(&workspace, cx),
+            Some((Some("other".into()), Some("restored".into())))
+        );
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.open_relation_view(
+                Some("other".into()),
+                "main".into(),
+                "t".into(),
+                RelationKind::Table,
+                true,
+                window,
+                cx,
+            );
+        });
+        settle(cx);
+        workspace.update(cx, |workspace, cx| {
+            let index = workspace.active.unwrap();
+            let connection = workspace.profile().unwrap().connection().unwrap();
+            connection
+                .query(
+                    "ALTER TABLE other.main.t ADD COLUMN restored_id INTEGER",
+                    &CancelToken::default(),
+                    Fetch::default(),
+                )
+                .unwrap();
+            workspace.refresh_restored_database(index, "other".into(), cx);
+        });
+        settle(cx);
+        workspace.read_with(cx, |workspace, _| {
+            let tab = workspace
+                .profile()
+                .unwrap()
+                .session
+                .active_object()
+                .unwrap();
+            let ObjectBody::Structure {
+                structure: crate::StructureState::Loaded(structure),
+                ..
+            } = &tab.body
+            else {
+                panic!("the bound table's structure should have loaded");
+            };
+            assert!(
+                structure
+                    .columns
+                    .iter()
+                    .any(|column| column.name == "restored_id")
+            );
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn native_job_holds_profile_removal_and_quit_confirmation(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        workspace.update_in(cx, |workspace, window, cx| {
+            let index = workspace.active.unwrap();
+            workspace.profile_mut().unwrap().session.native_job = Some(crate::session::NativeJob {
+                tool: crate::db::NativeTool::Full,
+                cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            });
+            workspace.quit_prompt = true;
+            workspace.leaving = super::Leaving::Restart(None);
+            workspace.confirm_quit(cx);
+            assert!(workspace.quit_prompt);
+            assert!(matches!(workspace.leaving, super::Leaving::Restart(None)));
+            workspace.remove_profile(index, window, cx);
+            assert!(
+                workspace
+                    .profile_mut()
+                    .unwrap()
+                    .session
+                    .native_job
+                    .take()
+                    .is_some()
+            );
+            workspace.cancel_quit(cx);
+        });
         quit(workspace, cx);
     });
 }

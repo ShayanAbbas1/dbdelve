@@ -35,16 +35,19 @@ mod driver_capabilities;
 #[cfg(feature = "desktop")]
 mod duckdb;
 mod duckdb_info;
+mod duplicate_database;
 mod external;
 mod graph;
 use graph::{assemble_schema_graph, schema_literals};
 pub(crate) mod cloudsql;
 mod include;
 pub(crate) mod k8s;
+pub(crate) mod maintenance;
 mod mongo;
 mod mssql;
 mod mysql;
 mod mysql_roles;
+mod native_tools;
 pub(crate) mod odbc_string;
 mod oracle;
 mod password_command;
@@ -56,6 +59,8 @@ mod redis;
 pub(crate) mod remote;
 mod rewrites;
 pub mod roles;
+mod server_activity;
+mod server_status;
 mod snowflake;
 mod spec;
 #[cfg(test)]
@@ -89,9 +94,11 @@ pub use graph::{GraphColumn, KeyTarget, SchemaGraph};
 pub use graph::{GraphKey, GraphTable};
 pub use include::{Include, Shown, TableFilter};
 pub(crate) use include::{is_pattern, lists_only_itself, same_name};
+pub(crate) use native_tools::NativeTool;
 pub use password_command::{PasswordCommand, loggable_error};
 pub use plugin::Plugin;
 pub use properties::{Properties, Property};
+pub(crate) use server_activity::ServerReport;
 #[cfg(all(test, feature = "native-snowflake"))]
 pub(crate) use snowflake::mock as snowflake_mock;
 #[cfg(test)]
@@ -6075,6 +6082,7 @@ struct Shared {
     room: Condvar,
     ready: Condvar,
     bound: Option<usize>,
+    copy_computed: Option<Vec<String>>,
 }
 
 /// What a [`Feed`] holds since it was last taken from.
@@ -6109,6 +6117,16 @@ impl Feed {
     pub fn bounded(rows: usize) -> Self {
         Self(Arc::new(Shared {
             bound: Some(rows),
+            ..Shared::default()
+        }))
+    }
+
+    /// An INSERT draft needs to reject values that cannot be reconstructed
+    /// from the column type before the driver loses their storage class.
+    pub(crate) fn for_table_copy(rows: usize, computed: &[String]) -> Self {
+        Self(Arc::new(Shared {
+            bound: Some(rows),
+            copy_computed: Some(computed.to_vec()),
             ..Shared::default()
         }))
     }

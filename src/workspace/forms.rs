@@ -6466,6 +6466,7 @@ impl Workspace {
                         Some(row_icon(t, icon::PROJECT).into_any_element()),
                         name,
                         false,
+                        true,
                         layout::SIDEBAR_DEFAULT_WIDTH / 2.,
                     )
                     .map(|button| Crumb::Project.picker(button, self, cx)),
@@ -6478,6 +6479,7 @@ impl Workspace {
                     t,
                     Some(active_logo),
                     active_name,
+                    false,
                     false,
                     layout::SIDEBAR_DEFAULT_WIDTH,
                 )
@@ -6507,6 +6509,7 @@ impl Workspace {
                 None,
                 label,
                 placeholder,
+                false,
                 layout::SIDEBAR_DEFAULT_WIDTH / 2.,
             )
         };
@@ -6570,7 +6573,9 @@ impl Workspace {
     ) -> gpui::Div {
         let workspace = cx.entity().downgrade();
         let rename_workspace = workspace.clone();
+        let nest_workspace = workspace.clone();
         let rename_name = name.to_string();
+        let nest_name = format!("{name}/");
         let delete_name = name.to_string();
         let pending = self.pending_project_deletion.as_deref() == Some(name);
         let held = self.welcome_project_focus(index, cx);
@@ -6587,6 +6592,22 @@ impl Workspace {
             })
             .child(
                 icon_button(
+                    ("nest-project", index),
+                    icon::ADD_TO_PROJECT,
+                    Tone::Quiet,
+                    Control::Inline,
+                    t,
+                )
+                .tooltip("New project in this one")
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    _ = nest_workspace.update(cx, |workspace, cx| {
+                        workspace.start_naming_project(None, nest_name.clone(), window, cx);
+                    });
+                }),
+            )
+            .child(
+                icon_button(
                     ("rename-project", index),
                     icon::RENAME,
                     Tone::Quiet,
@@ -6597,7 +6618,8 @@ impl Workspace {
                 .on_click(move |_, window, cx| {
                     cx.stop_propagation();
                     _ = rename_workspace.update(cx, |workspace, cx| {
-                        workspace.start_naming_project(Some(rename_name.clone()), window, cx);
+                        let name = rename_name.clone();
+                        workspace.start_naming_project(Some(name.clone()), name, window, cx);
                     });
                 }),
             )
@@ -7283,6 +7305,13 @@ pub(super) fn explorer_menu(
             *action != NodeAction::FilterTables || state.table_scope_of(&node).is_some()
         });
         let menu = node_items(menu, &node, actions, workspace);
+        let menu = if target.levels() == crate::db::Levels::DatabaseIsSchema
+            || (elsewhere.is_none() && state.view_mode() == crate::sidebar::ViewMode::Simple)
+        {
+            super::database_tools::tools_menu(menu, &node, workspace, window, cx)
+        } else {
+            menu
+        };
         // Last, below the node's own actions. The export reads the
         // connection's own database, so another one's schemas offer none.
         if !is_schema_row(&row.id) || elsewhere.is_some() || target.exports_schema().is_none() {
@@ -7306,19 +7335,36 @@ pub(super) fn explorer_menu(
         Some(_) => None,
     };
     let unknown = elsewhere.is_none() && profile.shortcut_database() == ShortcutDatabase::Unknown;
-    let with_shortcuts = |menu: PopupMenu, window: &mut Window, cx: &mut App| match member.clone() {
-        Some(member) => shortcut_menu(
-            menu,
-            member,
-            held_in.clone(),
-            &shortcuts,
-            &row.profile,
-            workspace,
-            window,
-            cx,
-        ),
-        None if unknown => unknown_database_items(menu),
-        None => menu,
+    let maintenance = node.as_ref().and_then(|node| {
+        let actions = state.table_maintenance(node);
+        (!actions.is_empty()).then(|| (node.clone(), actions))
+    });
+    let with_shortcuts = |mut menu: PopupMenu, window: &mut Window, cx: &mut App| {
+        if let Some((node, actions)) = maintenance {
+            let submenu = PopupMenu::build(window, cx, |menu, _, _| {
+                // Right-arrow selects item zero, so the hint belongs at the end.
+                node_items(menu, &node, actions, workspace)
+                    .separator()
+                    .item(PopupMenuItem::label("Opens SQL for review"))
+            });
+            menu = menu
+                .separator()
+                .item(PopupMenuItem::submenu("Table Maintenance", submenu));
+        }
+        match member.clone() {
+            Some(member) => shortcut_menu(
+                menu,
+                member,
+                held_in.clone(),
+                &shortcuts,
+                &row.profile,
+                workspace,
+                window,
+                cx,
+            ),
+            None if unknown => unknown_database_items(menu),
+            None => menu,
+        }
     };
     let Some(node) = node else {
         return with_shortcuts(menu, window, cx);
@@ -7472,7 +7518,17 @@ pub(super) fn explorer_menu(
                     }
                 })
         });
-    with_shortcuts(menu, window, cx)
+    let menu = with_shortcuts(menu, window, cx);
+    if elsewhere.is_none() && kind == crate::db::RelationKind::Table && target.copies_table() {
+        node_items(
+            menu.separator(),
+            &node,
+            vec![NodeAction::DuplicateTable, NodeAction::CopyTableTo],
+            workspace,
+        )
+    } else {
+        menu
+    }
 }
 
 /// Whether `id` is a row [`shortcut_row_menu`] draws the menu of: a saved
@@ -8089,12 +8145,15 @@ pub(super) fn name_field(input: &Entity<InputState>) -> AnyElement {
 
 /// One step of the titlebar's path. The project, the connection, its database
 /// and its schema all look and hover alike, so the path reads as one thing.
+/// `keep_end` cuts a label that does not fit at its start: a nested project's
+/// own name is the last part of it.
 fn crumb(
     id: &'static str,
     t: Theme,
     marker: Option<AnyElement>,
     label: impl Into<gpui::SharedString>,
     placeholder: bool,
+    keep_end: bool,
     max_width: f32,
 ) -> Button {
     let label = label.into();
@@ -8116,6 +8175,7 @@ fn crumb(
                 .max_w(px(max_width))
                 .overflow_hidden()
                 .text_ellipsis()
+                .when(keep_end, |label| label.text_ellipsis_start())
                 .whitespace_nowrap()
                 .when(placeholder, |label| label.italic())
                 .child(label),

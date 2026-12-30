@@ -21,7 +21,8 @@ publish = false
 # republish of zed main. gpui-component depends on it under the name `gpui`, so
 # taking it here is what keeps one copy of the framework in the graph.
 [dependencies]
-# Empty working directory for each local ACP session.
+# Empty working directory for each local ACP session, and private staging
+# files beside a backup, published without replacing a file.
 tempfile = "=3.27.0"
 # Dashboard constructors run on a private Luau VM without I/O or host objects.
 mlua = { version = "=0.12.3", default-features = false, features = ["luau"] }
@@ -495,6 +496,8 @@ windows = { version = "=0.62.2", default-features = false, features = ["UI_ViewM
 windows-sys = { version = "=0.61.2", features = [
     "Win32_Foundation",
     "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_SystemServices",
     "Win32_System_JobObjects",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
