@@ -6771,6 +6771,206 @@ fn editing_a_filtered_profile_in_the_form_keeps_its_filter_and_a_duplicate_start
 }
 
 #[gpui::test]
+fn a_new_connection_can_be_saved_listing_only_its_own_database(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        crate::IGNORE_ENVIRONMENT.set(true);
+        let (workspace, cx) = launch(cx);
+        cx.executor().allow_parking();
+        cx.simulate_resize(gpui::size(gpui::px(1024.), gpui::px(1600.)));
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.new_connection_in(None, window, cx);
+            let form = workspace.form.as_mut().expect("the form is open");
+            form.set_target(crate::db::Target::built_in(Engine::Postgres));
+        });
+        settle(cx);
+        // Nothing listens there: what is saved does not wait for a connect.
+        set_form_value(&workspace, cx, |form| &form.host, "127.0.0.1");
+        set_form_value(&workspace, cx, |form| &form.port, "1");
+        click_selector(cx, "only-database");
+        workspace.read_with(cx, |workspace, _| {
+            let form = workspace.form.as_ref().expect("the form is open");
+            assert!(
+                !form.only_database,
+                "drawn, but a blank database names nothing to list"
+            );
+        });
+        set_form_value(&workspace, cx, |form| &form.database, "app");
+        click_selector(cx, "only-database");
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.submit_connection(&SubmitConnection, window, cx);
+        });
+        settle(cx);
+
+        let index = workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.form.is_none(), "the form saved");
+            let index = workspace.profiles.len() - 1;
+            assert_eq!(workspace.profiles[index].include.databases, ["app"]);
+            index
+        });
+        let saved = std::fs::read_to_string(
+            store::dbdelve_directory()
+                .expect("the test home has a data directory")
+                .join("profiles.toml"),
+        )
+        .expect("profiles.toml was written");
+        assert!(saved.contains("include_databases = [\"app\"]"), "{saved}");
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.edit_profile(index, window, cx);
+        });
+        settle(cx);
+        assert!(
+            cx.debug_bounds("only-database").is_none(),
+            "Filter Databases is where a saved profile's list changes"
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_database_whose_name_reads_as_a_pattern_cannot_be_listed_alone(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        crate::IGNORE_ENVIRONMENT.set(true);
+        let (workspace, cx) = launch(cx);
+        cx.executor().allow_parking();
+        cx.simulate_resize(gpui::size(gpui::px(1024.), gpui::px(1600.)));
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.new_connection_in(None, window, cx);
+            let form = workspace.form.as_mut().expect("the form is open");
+            form.set_target(crate::db::Target::built_in(Engine::Postgres));
+        });
+        settle(cx);
+        set_form_value(&workspace, cx, |form| &form.host, "127.0.0.1");
+        set_form_value(&workspace, cx, |form| &form.port, "1");
+        for name in ["app?", "app*"] {
+            set_form_value(&workspace, cx, |form| &form.database, name);
+            click_selector(cx, "only-database");
+            workspace.read_with(cx, |workspace, _| {
+                let form = workspace.form.as_ref().expect("the form is open");
+                assert!(!form.only_database, "{name} would list others too");
+            });
+        }
+        // Switched on for a plain name, which is then changed.
+        set_form_value(&workspace, cx, |form| &form.database, "app");
+        click_selector(cx, "only-database");
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.form.as_ref().expect("open").only_database);
+        });
+        set_form_value(&workspace, cx, |form| &form.database, "app*");
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.submit_connection(&SubmitConnection, window, cx);
+        });
+        settle(cx);
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.form.is_none(), "the form saved");
+            let profile = workspace.profiles.last().expect("the profile was saved");
+            assert!(profile.include.databases.is_empty());
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_database_whose_name_has_edge_spaces_cannot_be_listed_alone(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        crate::IGNORE_ENVIRONMENT.set(true);
+        let (workspace, cx) = launch(cx);
+        cx.executor().allow_parking();
+        cx.simulate_resize(gpui::size(gpui::px(1024.), gpui::px(1600.)));
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.new_connection_in(None, window, cx);
+            let form = workspace.form.as_mut().expect("the form is open");
+            form.set_target(crate::db::Target::built_in(Engine::Snowflake));
+        });
+        settle(cx);
+        // Only a quoted name keeps its spaces: the form trims the field.
+        set_form_value(&workspace, cx, |form| &form.database, "\" app \"");
+        click_selector(cx, "only-database");
+        workspace.read_with(cx, |workspace, _| {
+            let form = workspace.form.as_ref().expect("the form is open");
+            assert!(!form.only_database, "a saved entry is read back trimmed");
+        });
+        set_form_value(&workspace, cx, |form| &form.database, "app");
+        click_selector(cx, "only-database");
+        workspace.read_with(cx, |workspace, _| {
+            let form = workspace.form.as_ref().expect("the form is open");
+            let listed = |database: &str| {
+                form.only_database(&crate::db::ConnectionConfig::Snowflake(
+                    crate::db::SnowflakeConfig {
+                        database: database.into(),
+                        ..Default::default()
+                    },
+                ))
+            };
+            assert_eq!(listed("app").as_deref(), Some("APP"));
+            assert_eq!(listed("\" app \""), None);
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_filter_on_only_the_own_database_follows_it_to_another(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        crate::IGNORE_ENVIRONMENT.set(true);
+        let profile = |id: &str, include: &str| {
+            format!(
+                "[[profiles]]\nid = \"{id}\"\nname = \"{id}\"\nhost = \"127.0.0.1\"\n\
+                 port = 1\ndatabase = \"old\"\nuser = \"\"\nengine = \"postgres\"\n\
+                 include_databases = {include}\n"
+            )
+        };
+        let profiles = [
+            profile("only", "[\"old\"]"),
+            profile("more", "[\"old\", \"app*\"]"),
+            profile("none", "[]"),
+            profile("spelled", "[\"OLD\"]"),
+            profile("glob", "[\"app?\"]").replace("\"old\"", "\"app?\""),
+        ]
+        .concat();
+        let (workspace, cx) = launch_with_profiles(cx, &profiles);
+        cx.executor().allow_parking();
+        let mut move_to = |id: &str, database: &str| {
+            workspace.update_in(cx, |workspace, window, cx| {
+                let index = workspace
+                    .profiles
+                    .iter()
+                    .position(|profile| profile.id == id)
+                    .expect("the profile is listed");
+                workspace.edit_profile(index, window, cx);
+                let form = workspace.form.as_mut().expect("the edit form is open");
+                form.database.update(cx, |input, cx| {
+                    input.set_value(database.to_string(), window, cx)
+                });
+                workspace.submit_connection(&SubmitConnection, window, cx);
+                assert!(workspace.form.is_none(), "the form saved");
+                workspace.profiles[index].include.databases.clone()
+            })
+        };
+        assert_eq!(move_to("only", "new"), ["new"]);
+        assert_eq!(move_to("more", "new"), ["old", "app*"]);
+        assert!(move_to("none", "new").is_empty());
+        assert_eq!(
+            move_to("spelled", "new"),
+            ["new"],
+            "the filter ignores case, so its entry is still the own database"
+        );
+        assert_eq!(
+            move_to("only", "app*"),
+            ["new"],
+            "a name the filter would read as a pattern is not written into it"
+        );
+        assert_eq!(
+            move_to("glob", "new"),
+            ["app?"],
+            "a pattern is not the own database's name, even spelled alike"
+        );
+        settle(cx);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn escape_closes_the_filter_picker_without_saving_and_hands_the_keyboard_back(
     cx: &mut TestAppContext,
 ) {
