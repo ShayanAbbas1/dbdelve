@@ -2210,7 +2210,7 @@ impl Studio {
         self.canvas.as_ref()?.page_label(0)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn first_cells(&self) -> Vec<Option<&str>> {
         let data = &self.canvas.as_ref().unwrap().board.data;
         (0..data.columns.len())

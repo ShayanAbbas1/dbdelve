@@ -172,7 +172,6 @@ pub(crate) fn expand(path: &Path) -> Result<Vec<PickedFile>, String> {
 
 /// Whether `path` is a folder with a table directly in it, by its files' names
 /// alone. JSON, text and `.db` do not count: a code project has those as often.
-#[cfg(feature = "desktop")]
 pub(crate) fn is_data_folder(path: &Path) -> bool {
     std::fs::read_dir(path).is_ok_and(|entries| {
         entries.flatten().take(1000).any(|entry| {
@@ -189,7 +188,6 @@ pub(crate) fn is_data_folder(path: &Path) -> bool {
 const UNSUPPORTED: &str = "not found, unreadable or not a file DuckDB reads here. Supported: CSV, TSV, text, JSON, Parquet, spreadsheets and DuckDB databases. A SQLite database needs its own connection.";
 
 /// Whether two looks at one open file saw the same, finished contents.
-#[cfg(feature = "desktop")]
 fn same_snapshot(before: &Metadata, after: &Metadata) -> bool {
     #[cfg(unix)]
     {
@@ -204,11 +202,9 @@ fn same_snapshot(before: &Metadata, after: &Metadata) -> bool {
 
 /// What a connection holding shared files read them as, so a later statement
 /// can use the copy while it is still what the paths hold.
-#[cfg(feature = "desktop")]
 #[derive(Clone)]
 pub(crate) struct Snapshot(Vec<(DataFile, Metadata)>);
 
-#[cfg(feature = "desktop")]
 impl Snapshot {
     /// The most source bytes whose rows are worth holding on to.
     const MOST_BYTES: u64 = 256 * 1024 * 1024;
