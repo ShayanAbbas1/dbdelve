@@ -97,21 +97,42 @@ impl Target {
             }))
     }
 
-    /// A plugin edits, deletes and inserts rows only in a dialect proven
-    /// through a real driver (`external::writes_rows`), and nothing else
-    /// whatever it speaks: no import, no Copy DDL, no moving between
-    /// databases or schemas. Even then a connection's rows are editable only
-    /// once its plugin offers transactional writes and reads their key back
-    /// exactly, which each result says.
+    pub(crate) fn odbc(self) -> bool {
+        matches!(self.driver, Driver::Plugin(plugin) if plugin.id == "odbc")
+    }
+
+    /// The packaged bridge can read PostgreSQL's own catalog. Other
+    /// plugins never acquire those capabilities by picking a dialect.
     pub fn abilities(self) -> Abilities {
         match self.driver {
             Driver::BuiltIn | Driver::SshFile => self.engine.spec().abilities,
+            Driver::Plugin(_) if self.odbc() && self.engine == Engine::Postgres => Abilities {
+                edits: true,
+                inserts: true,
+                inserts_into_views: true,
+                imports: true,
+                copies_ddl: true,
+                exports_schema: self.engine.spec().abilities.exports_schema,
+                switches_database: true,
+                picks_schema: true,
+                lists_sequences: true,
+                schema_switch_waits_for_transaction: true,
+                lists_roles: true,
+                manages_roles: true,
+                assigns_default: true,
+                ..Abilities::NONE
+            },
             Driver::Plugin(_) if external::writes_rows(self.engine) => Abilities {
                 edits: true,
                 inserts: true,
+                imports: self.odbc(),
+                copies_ddl: self.odbc(),
                 ..Abilities::NONE
             },
-            Driver::Plugin(_) => Abilities::NONE,
+            Driver::Plugin(_) => Abilities {
+                copies_ddl: self.odbc(),
+                ..Abilities::NONE
+            },
         }
     }
 
@@ -150,16 +171,17 @@ impl Target {
     /// redials with the credentials it parsed at connect, so a token would go
     /// stale under it unseen.
     pub fn takes_password_command(self) -> bool {
-        self.driver == Driver::BuiltIn
-            && matches!(
-                self.engine,
-                Engine::Postgres
-                    | Engine::MySql
-                    | Engine::MariaDb
-                    | Engine::SqlServer
-                    | Engine::Redis
-                    | Engine::ClickHouse
-            )
+        self.odbc()
+            || (self.driver == Driver::BuiltIn
+                && matches!(
+                    self.engine,
+                    Engine::Postgres
+                        | Engine::MySql
+                        | Engine::MariaDb
+                        | Engine::SqlServer
+                        | Engine::Redis
+                        | Engine::ClickHouse
+                ))
     }
 
     /// A proxy forwards to a server's host and port or an ODBC string's: a
@@ -211,18 +233,14 @@ impl Target {
         }
     }
 
-    /// Whether a profile can carry a startup script: DBDelve's own driver
-    /// replays it on every session it opens for the user, and a plugin's
-    /// process is its own.
     pub fn takes_startup_script(self) -> bool {
-        matches!(self.driver, Driver::BuiltIn | Driver::SshFile)
-            && self.engine.spec().takes_startup_script
+        self.odbc()
+            || (matches!(self.driver, Driver::BuiltIn | Driver::SshFile)
+                && self.engine.spec().takes_startup_script)
     }
 
-    /// Whether a profile can keep its sessions alive with a ping: DBDelve's
-    /// own driver sends it, and a plugin's process keeps its own session.
     pub fn keeps_alive(self) -> bool {
-        self.driver == Driver::BuiltIn && self.engine.spec().keeps_alive
+        self.odbc() || (self.driver == Driver::BuiltIn && self.engine.spec().keeps_alive)
     }
 
     /// The driver properties a profile can set: DBDelve's own driver maps each
@@ -234,10 +252,9 @@ impl Target {
         }
     }
 
-    /// Whether a profile can carry a session time zone: DBDelve's own driver
-    /// sets it as a default of each session, and a plugin's process is its own.
+    /// A default applied on each new session before the startup script.
     pub fn takes_time_zone(self) -> bool {
-        self.driver == Driver::BuiltIn
+        (self.driver == Driver::BuiltIn || self.odbc())
             && self.engine.spec().sql.session_time_zone != SessionTimeZone::None
     }
 
@@ -302,10 +319,10 @@ impl Target {
     }
 
     /// Whether a grid's binary cells are written back, as bytes in the
-    /// engine's own literal ([`Engine::binary_literal`]): only through a
-    /// built-in driver, the one each literal is proven against.
+    /// engine's own literal ([`Engine::binary_literal`]).
     pub fn edits_bytes(self) -> bool {
-        !matches!(self.driver, Driver::Plugin(_))
+        (!matches!(self.driver, Driver::Plugin(_))
+            || (self.odbc() && self.engine == Engine::Postgres))
             && self.edits_rows()
             && self.engine.spec().sql.binary_literal.is_some()
     }
@@ -379,13 +396,12 @@ impl Target {
         self.row_edits() || self.ordered_edits()
     }
 
-    /// Whether this target is one of the transactional SQL engines dbdelve
-    /// drives itself: a built-in driver speaking SQL that edits rows and names
-    /// a row by its key in the statement text. An edit sent to one keeps the
-    /// grid and the draft until the server answers; the others apply as they
-    /// always have, because a batch there has no transaction and a draft kept
-    /// after a part-way failure would be sent twice.
+    /// Transactional targets can keep a draft after a failed save and
+    /// support Row mode. The ODBC bridge verifies each change on the driver.
     pub fn row_edits(self) -> bool {
+        if self.odbc() {
+            return self.verifies_applies();
+        }
         // ClickHouse reviews a query tab's edits (`reviews_query_edits`): its
         // one-row guard is not in the statement text, so a batch there is not
         // one the draft can be kept behind. Snowflake has no
@@ -396,15 +412,12 @@ impl Target {
             && !self.reviews_query_edits()
     }
 
-    /// Whether an edit of this target's rows is applied through
-    /// `Connection::apply_verified`: a built-in driver whose engine has an arm
-    /// of it ([`Engine::verifies_applies`]) and whose rows are written back at
-    /// all. Every other target applies through `Connection::generated` as it
-    /// did, so no apply is refused for want of an arm.
+    /// Verified applies re-read the original values and check each count
+    /// before commit. ODBC negotiates the required support when opening.
     pub fn verifies_applies(self) -> bool {
-        !matches!(self.driver, Driver::Plugin(_))
-            && self.engine.verifies_applies()
-            && self.edits_rows()
+        self.edits_rows()
+            && (self.odbc()
+                || (!matches!(self.driver, Driver::Plugin(_)) && self.engine.verifies_applies()))
     }
 
     /// What the review of a generated write says beyond its statements.
@@ -452,6 +465,11 @@ impl Target {
     /// write out.
     pub fn copies_ddl(self) -> bool {
         self.abilities().copies_ddl
+    }
+
+    pub fn copies_relation_ddl(self, kind: RelationKind) -> bool {
+        self.copies_ddl()
+            && (!self.odbc() || self.engine == Engine::Postgres || kind == RelationKind::Table)
     }
 
     /// Whether a routine's whole statement is read with
@@ -746,7 +764,7 @@ mod tests {
     }
 
     #[test]
-    fn bytes_are_written_back_only_through_a_built_in_driver_that_spells_them() {
+    fn binary_edits_need_a_proven_driver_and_literal() {
         let writes = [
             Engine::Postgres,
             Engine::MySql,
@@ -762,7 +780,11 @@ mod tests {
                 engine,
                 driver: Driver::Plugin(odbc()),
             };
-            assert!(!plugged.edits_bytes(), "{engine:?}");
+            assert_eq!(
+                plugged.edits_bytes(),
+                engine == Engine::Postgres,
+                "{engine:?}"
+            );
         }
     }
 
@@ -811,10 +833,7 @@ mod tests {
             engine: Engine::Postgres,
             driver: Driver::Plugin(odbc()),
         };
-        assert!(
-            !plugin.row_edits(),
-            "a plugin's batch runs behind its driver's own guard"
-        );
+        assert!(plugin.row_edits() && plugin.verifies_applies());
     }
 
     #[test]
@@ -831,7 +850,7 @@ mod tests {
             engine: Engine::Postgres,
             driver: Driver::Plugin(odbc()),
         };
-        assert!(plugin.edits_relations() && !plugin.row_edits());
+        assert!(plugin.edits_relations() && plugin.row_edits());
     }
 
     #[test]
@@ -872,7 +891,11 @@ mod tests {
                 driver: Driver::Plugin(odbc()),
             };
             assert!(!plugin.ordered_edits(), "{engine:?}");
-            assert!(!plugin.keeps_edits(), "{engine:?}");
+            assert_eq!(
+                plugin.keeps_edits(),
+                engine == Engine::Postgres,
+                "{engine:?}"
+            );
         }
     }
 
@@ -928,14 +951,11 @@ mod tests {
             engine: Engine::Postgres,
             driver: Driver::Plugin(odbc()),
         };
-        assert!(
-            !plugin.keeps_alive(),
-            "a plugin's process keeps its own session"
-        );
+        assert!(plugin.keeps_alive());
     }
 
     #[test]
-    fn plugin_targets_write_rows_only_in_a_proven_dialect_and_nothing_else() {
+    fn odbc_keeps_driver_capabilities_separate_from_dialect_spelling() {
         let plugin = odbc();
         // Every engine, not only the dialects a plugin is offered: the clamp
         // is the driver's, so no engine's own abilities may leak through it.
@@ -953,25 +973,25 @@ mod tests {
             assert_eq!(rows, [writes; 3], "{engine:?}");
             assert_eq!(target.unwritable().is_none(), writes, "{engine:?}");
             assert!(target.reviews_query_edits(), "{engine:?}");
+            let postgres = engine == Engine::Postgres;
+            assert_eq!(target.switches_database(), postgres);
+            assert_eq!(target.picks_schema(), postgres);
+            assert_eq!(target.catalog_is_per_database(), postgres);
+            assert_eq!(target.lists_roles(), postgres);
+            assert_eq!(target.manages_roles(), postgres);
+            assert_eq!(target.exports_schema().is_some(), postgres);
+            assert!(target.copies_ddl());
+            assert_eq!(target.copies_relation_ddl(RelationKind::View), postgres);
+            assert_eq!(target.takes_inserts(RelationKind::View), postgres);
+            assert_eq!(target.takes_imports(RelationKind::Table), writes);
+            assert_eq!(target.takes_imports(RelationKind::View), postgres);
+            assert_eq!(target.verifies_applies(), writes);
             let others = [
-                target.takes_inserts(RelationKind::View),
-                target.copies_ddl(),
-                target.switches_database(),
                 target.switches_database_in_session(),
-                target.picks_schema(),
-                target.catalog_is_per_database(),
                 target.exact_row_estimates(),
                 target.takes_service(),
                 target.draws_diagrams(),
-                target.manages_roles(),
-                target.lists_roles(),
-            ]
-            .into_iter()
-            .chain(
-                [RelationKind::Table, RelationKind::View]
-                    .iter()
-                    .map(|&kind| target.takes_imports(kind)),
-            );
+            ];
             assert!(others.into_iter().all(|on| !on), "{engine:?}");
             assert!(target.label().ends_with(" via ODBC"), "{engine:?}");
         }
@@ -1079,7 +1099,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_built_in_server_login_takes_a_password_command() {
+    fn password_commands_are_available_for_server_and_odbc_logins() {
         let taking: Vec<_> = Engine::ALL
             .into_iter()
             .filter(|&engine| Target::built_in(engine).takes_password_command())
@@ -1099,7 +1119,7 @@ mod tests {
             engine: Engine::Postgres,
             driver: Driver::Plugin(odbc()),
         };
-        assert!(!plugin.takes_password_command());
+        assert!(plugin.takes_password_command());
     }
 
     #[test]
@@ -1115,12 +1135,19 @@ mod tests {
                 Engine::Sqlite | Engine::Turso | Engine::Oracle | Engine::Generic => Levels::Flat,
             };
             assert_eq!(Target::built_in(engine).levels(), levels, "{engine:?}");
-            // A plugin has none of the abilities whatever dialect it speaks.
             let plugin = Target {
                 engine,
                 driver: Driver::Plugin(odbc()),
             };
-            assert_eq!(plugin.levels(), Levels::Flat, "{engine:?}");
+            assert_eq!(
+                plugin.levels(),
+                if engine == Engine::Postgres {
+                    Levels::DatabaseThenSchema
+                } else {
+                    Levels::Flat
+                },
+                "{engine:?}"
+            );
         }
     }
 }

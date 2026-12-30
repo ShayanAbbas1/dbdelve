@@ -525,7 +525,10 @@ pub(crate) fn node_actions(kind: NodeKind, name: &str, target: Target) -> Vec<No
         // A target with no definition to write out has none to show.
         NodeKind::Relation(_) | NodeKind::Sequence => {
             let mut actions = vec![copy];
-            if target.copies_ddl() {
+            if match kind {
+                NodeKind::Relation(relation) => target.copies_relation_ddl(relation),
+                _ => target.copies_ddl(),
+            } {
                 actions.push(NodeAction::ShowDdl);
             }
             if target.lists_roles() {
@@ -547,8 +550,8 @@ impl NodeAction {
             NodeAction::ShowDdl => "Show DDL",
             NodeAction::ShowGrants => "Show Grants",
             NodeAction::Refresh => "Refresh",
-            NodeAction::FilterDatabases => "Filter Databases",
-            NodeAction::FilterTables => "Filter Tables",
+            NodeAction::FilterDatabases => "Filter Databases…",
+            NodeAction::FilterTables => "Filter Tables…",
         }
     }
 }
@@ -3566,11 +3569,11 @@ mod tests {
         );
         assert_eq!(
             role_node_actions(&role(true), Some(&read(true, None)), true),
-            [Edit, ShowGrants, ResetPassword, CopyDropRole, Deactivate]
+            [Edit, ShowGrants, ChangePassword, CopyDropRole, BlockLogin]
         );
         assert_eq!(
             role_node_actions(&role(true), Some(&read(false, Some(true))), true),
-            [Edit, ShowGrants, ResetPassword, CopyDropRole, Reactivate]
+            [Edit, ShowGrants, ChangePassword, CopyDropRole, AllowLogin]
         );
         assert_eq!(
             role_node_actions(&role(false), Some(&read(false, None)), true),

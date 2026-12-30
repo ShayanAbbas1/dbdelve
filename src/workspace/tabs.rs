@@ -1014,6 +1014,7 @@ impl Workspace {
         self.active_pane = next.map_or(0, |p| p.id);
         match tree {
             Some(TabSplit::Pane(p)) => {
+                p.restore_grids(cx);
                 self.active_pane = 0;
                 for profile in &mut self.profiles {
                     let mut keys = profile.session.strip_order();
@@ -1205,7 +1206,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.split.take().is_some() {
+        if let Some(tree) = self.split.take() {
+            if let Some(pane) = tree.get(self.active_pane) {
+                pane.restore_grids(cx);
+            }
             self.active_pane = 0;
             self.refocus_front();
             cx.notify();
@@ -1292,6 +1296,7 @@ impl Workspace {
             tabs,
             selected,
             bounds: Default::default(),
+            viewports: Default::default(),
             focus,
             _subscription: subscription,
         })

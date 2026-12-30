@@ -43,6 +43,7 @@ fn target() -> Target {
 
 fn config() -> ExternalConfig {
     ExternalConfig {
+        options: Default::default(),
         plugin: bridge(),
         speaks: Engine::Postgres,
         // Pinned so the scenarios see the server's behaviour: a result is read
@@ -131,6 +132,8 @@ crate::db::conformance::suite!(
     read_only_session_refuses_a_write,
     generated_reads_run,
     generated_writes_round_trip,
+    verified_draft_round_trip,
+    verified_keyless_round_trip,
 );
 
 /// The same server spoken to as Generic SQL, so the dialect Db2 is edited in
@@ -481,4 +484,321 @@ fn live_psqlodbc_a_cancel_on_its_own_connection_ends_a_schema_graph_read() {
         error.message
     );
     assert!(took < CANCEL_DEADLINE + Duration::from_secs(2), "{took:?}");
+}
+
+#[test]
+#[ignore = "needs a Postgres and psqlODBC"]
+fn live_psqlodbc_catalog_and_session_features() {
+    let mut profile = config();
+    profile.options.time_zone = Some("Europe/Paris".into());
+    let db = open_as(profile)
+        .with_startup(vec!["SET application_name = 'odbc integration'".into()])
+        .unwrap();
+    assert_eq!(
+        db.spelled_database(),
+        run(&db, "SELECT current_database()").rows[0].get(0)
+    );
+    let edit = run(&db, "SELECT id, label FROM conformance").edit.unwrap();
+    assert_eq!(edit.schema, "public");
+    let all = crate::db::Shown::everything();
+    assert!(
+        db.databases(Engine::Postgres, &all)
+            .unwrap()
+            .current
+            .is_some()
+    );
+    assert!(!db.routines(&all).unwrap().schemas.is_empty());
+    assert!(!db.sizes(&all).unwrap().is_empty());
+    assert!(!db.roles().unwrap().roles.is_empty());
+    let ddl = db
+        .ddl("public", "orders", crate::db::RelationKind::Table)
+        .unwrap();
+    assert!(
+        ddl.contains("PRIMARY KEY") && ddl.contains("FOREIGN KEY"),
+        "{ddl}"
+    );
+    let own = db.apart_unpathed().unwrap();
+    let export = own.export_ddl("public", "orders").unwrap();
+    assert!(!export.foreign_keys.is_empty());
+    own.export_sequences("public", &["orders".into()]).unwrap();
+    run(&db, "SET standard_conforming_strings TO off");
+    db.set_schema(Some(r"odd\'name"));
+    db.apply_schema().unwrap();
+    assert!(
+        run(&db, "SHOW search_path").rows[0]
+            .get(0)
+            .unwrap()
+            .contains(r"odd\'name")
+    );
+    db.set_schema(Some("archive"));
+    db.apply_schema().unwrap();
+    for connection in [&db, &db.apart().unwrap()] {
+        let result = run(
+            connection,
+            "SELECT current_schema(), current_setting('TimeZone'), current_setting('application_name')",
+        );
+        assert_eq!(result.rows[0].get(0), Some("archive"));
+        assert_eq!(result.rows[0].get(1), Some("Europe/Paris"));
+        assert_eq!(result.rows[0].get(2), Some("odbc integration"));
+        connection.ping(&|| true).unwrap();
+    }
+    let other = db.on_database("postgres").unwrap();
+    assert_eq!(
+        run(&other, "SELECT current_database()").rows[0].get(0),
+        Some("postgres")
+    );
+}
+
+#[test]
+#[ignore = "needs psqlODBC and PostgreSQL"]
+fn live_psqlodbc_startup_runs_in_the_picked_schema_and_its_path_wins() {
+    let mut profile = config();
+    profile.options.schema = Some("archive".into());
+    let db = open_as(profile)
+        .with_startup(vec![
+            "SELECT set_config('application_name', current_schema(), false)".into(),
+            "SET search_path TO pg_catalog".into(),
+        ])
+        .unwrap();
+    for connection in [&db, &db.apart().unwrap()] {
+        let settings = run(
+            connection,
+            "SELECT current_setting('application_name'), current_setting('search_path')",
+        );
+        assert_eq!(settings.rows[0].get(0), Some("archive"));
+        assert_eq!(settings.rows[0].get(1), Some("pg_catalog"));
+        let bound = |schema| {
+            connection
+                .query_bound(
+                    schema,
+                    "SHOW search_path",
+                    &CancelToken::default(),
+                    Fetch::default(),
+                )
+                .unwrap()
+        };
+        let picked = bound(Some("public"));
+        let path = picked.rows[0].get(0).unwrap();
+        assert!(
+            path.starts_with(r#""public""#) && !path.contains("pg_catalog"),
+            "{path}"
+        );
+        assert_eq!(bound(None).rows[0].get(0), Some("pg_catalog"));
+    }
+}
+
+#[test]
+#[ignore = "needs psqlODBC and PostgreSQL"]
+fn live_psqlodbc_read_only_precedes_startup_and_export_dates_keep_their_spelling() {
+    let db = open();
+    run(
+        &db,
+        "CREATE TEMP TABLE moments (a date, b timestamp, c timestamptz)",
+    );
+    run(
+        &db,
+        "INSERT INTO moments VALUES ('infinity', '0001-01-01 BC', '2001-01-01 12:00:00+03')",
+    );
+    run(&db, "SET TIME ZONE 'Asia/Kolkata'");
+    let schema = run(
+        &db,
+        "SELECT nspname FROM pg_namespace WHERE oid = pg_my_temp_schema()",
+    );
+    let schema = schema.rows[0].get(0).unwrap();
+    let table = db.structure(schema, "moments").unwrap();
+    let sql = db
+        .schema_export_read(schema, "moments", &table, String::new())
+        .unwrap();
+    let result = db
+        .generated(&sql, &CancelToken::default(), None, None)
+        .unwrap();
+    assert_eq!(result.rows[0].get(0), Some("infinity"));
+    assert_eq!(result.rows[0].get(1), Some("0001-01-01 00:00:00 BC"));
+    assert_eq!(result.rows[0].get(2), Some("2001-01-01 14:30:00+05:30"));
+    db.set_read_only(true).unwrap();
+    let held = db.with_startup(vec!["SELECT set_config('application_name', current_setting('default_transaction_read_only'), false)".into()]).unwrap();
+    assert_eq!(
+        run(&held.apart().unwrap(), "SHOW application_name").rows[0].get(0),
+        Some("on")
+    );
+}
+
+#[test]
+#[ignore = "needs psqlODBC and PostgreSQL"]
+fn live_psqlodbc_verified_edits_detect_drift_roll_back_and_restore_isolation() {
+    use crate::db::{ApplyOutcome, FetchedCell, StepKind, VerifiedStep};
+    for engine in [Engine::Postgres, Engine::Generic] {
+        let db = open_as(ExternalConfig {
+            speaks: engine,
+            ..config()
+        });
+        run(
+            &db,
+            "CREATE TEMP TABLE edits (id int PRIMARY KEY, label varchar(40) UNIQUE)",
+        );
+        run(
+            &db,
+            "INSERT INTO edits VALUES (1, 'original'), (2, 'other')",
+        );
+        let statement = r#"UPDATE "pg_temp"."edits" SET "label" = 'new' WHERE "id" = '1'"#;
+        let step = VerifiedStep {
+            sql: statement.into(),
+            kind: StepKind::Update,
+            reread: crate::sql::row_reread(engine, statement),
+            before: vec![FetchedCell {
+                column: "label".into(),
+                text: Some("original".into()),
+                cell_type: None,
+                column_type: None,
+            }],
+            read_back: crate::sql::row_read(engine, statement),
+            by_key: true,
+        };
+        let apply = |steps: &[VerifiedStep]| db.apply_verified(steps, &CancelToken::default());
+        let mut duplicate = step.clone();
+        duplicate.sql = statement.replace("= '1'", "= '2'");
+        duplicate.before[0].text = Some("other".into());
+        duplicate.reread = crate::sql::row_reread(engine, &duplicate.sql);
+        duplicate.read_back = None;
+        let isolation = || {
+            run(&db, "SHOW transaction_isolation").rows[0]
+                .get(0)
+                .unwrap()
+                .to_string()
+        };
+        let original = isolation();
+        let outcome = apply(&[step.clone(), duplicate]);
+        assert!(
+            matches!(
+                outcome,
+                ApplyOutcome::Failed {
+                    stage: crate::db::ApplyStage::Write(1),
+                    ..
+                }
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            run(&db, "SELECT label FROM edits WHERE id = 1").rows[0].get(0),
+            Some("original")
+        );
+        let outcome = apply(std::slice::from_ref(&step));
+        assert!(
+            matches!(outcome, ApplyOutcome::Applied { affected: 1, .. }),
+            "{outcome:?}"
+        );
+        assert!(matches!(apply(&[step]), ApplyOutcome::Drifted(_)));
+        assert_eq!(isolation(), original);
+    }
+}
+
+#[test]
+#[ignore = "needs psqlODBC and the disposable PostgreSQL fixture"]
+fn live_psqlodbc_imports_commit_or_roll_back_complete_files() {
+    for engine in [Engine::Postgres, Engine::Generic] {
+        let db = open_as(ExternalConfig {
+            speaks: engine,
+            ..config()
+        });
+        crate::import_rows::live_round_trip(db, engine, "public");
+    }
+}
+
+#[test]
+#[ignore = "needs psqlODBC and PostgreSQL"]
+fn live_psqlodbc_each_result_set_has_its_own_grid_and_limit() {
+    let db = open();
+    let result = db.query(
+        "SELECT generate_series(1, 5) AS a; SELECT 'empty' AS b WHERE false; SELECT generate_series(6, 9) AS c",
+        &CancelToken::default(),
+        Fetch {limit: Some(2), ..Fetch::default()}
+    ).unwrap();
+    assert_eq!(result.rows.len(), 2);
+    assert_eq!(result.capped_from, Some(5));
+    assert_eq!(result.rest.len(), 2);
+    assert_eq!(result.rest[0].columns[0].name, "b");
+    assert!(result.rest[0].rows.is_empty());
+    assert_eq!(result.rest[1].rows[1].get(0), Some("7"));
+    assert_eq!(result.rest[1].capped_from, Some(4));
+    assert!(result.edit.is_none());
+    let limit = crate::db::RESULT_GRID_LIMIT;
+    let sql = (0..limit + 2)
+        .map(|n| format!("SELECT {n} AS n"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let results = run(&db, &sql);
+    assert_eq!(results.rest.len(), limit - 1);
+    assert!(
+        results
+            .notice
+            .unwrap()
+            .contains("Omitted 2 additional sets")
+    );
+}
+
+#[test]
+#[ignore = "needs psqlODBC and the disposable PostgreSQL fixture"]
+fn live_psqlodbc_edits_binary_values() {
+    crate::db::conformance::binary_edits_round_trip(&open(), target(), "public", "bytea");
+}
+
+#[test]
+#[ignore = "needs psqlODBC and PostgreSQL"]
+fn live_psqlodbc_parallel_queries_cancel_independently() {
+    use crate::db::at_once;
+    let db = open();
+    let slow = "SELECT pg_sleep(1), 1";
+    let runaway = "SELECT pg_sleep(30)";
+    at_once::reads_overlap(
+        &db,
+        Engine::Postgres,
+        slow,
+        "INSERT INTO accounts DEFAULT VALUES",
+    );
+    at_once::cancel_all_on(&db, target(), runaway);
+    // Both workers must remain in flight through the helper's two readiness checks.
+    at_once::cancel_one_on(&db, target(), runaway, "SELECT pg_sleep(6), 1");
+}
+
+#[test]
+#[ignore = "needs psqlODBC and the disposable PostgreSQL fixture with CREATEROLE"]
+fn live_psqlodbc_role_and_grant_changes_are_atomic_and_separate() {
+    use crate::db::ApartOutcome;
+    let db = open();
+    let name = format!(
+        "dbdelve_odbc_test_{}",
+        run(&db, "SELECT pg_backend_pid()").rows[0].get(0).unwrap()
+    );
+    let change = |sql: &str| db.generated_apart(sql, &CancelToken::alongside());
+    let grant = |sql: &str| db.generated_apart_settled(sql, &CancelToken::alongside());
+    let create = format!(r#"CREATE ROLE "{name}" NOLOGIN;"#);
+    assert!(change("SELECT 1").is_err());
+    assert!(change(&format!("{create}\n{create}")).is_err());
+    assert!(db.roles().unwrap().role(&name).is_none());
+    run(&db, "BEGIN");
+    change(&create).unwrap();
+    run(&db, "ROLLBACK");
+    assert!(db.roles().unwrap().role(&name).is_some());
+    let give = format!(r#"GRANT SELECT ON TABLE "public"."orders" TO "{name}";"#);
+    let take = format!(r#"REVOKE SELECT ON TABLE "public"."orders" FROM "{name}";"#);
+    let check = || {
+        run(
+            &db,
+            &format!("SELECT has_table_privilege('{name}', 'public.orders', 'SELECT')::int"),
+        )
+        .rows[0]
+            .get(0)
+            .unwrap()
+            .to_string()
+    };
+    let failed = format!(
+        r#"{give}
+GRANT SELECT ON TABLE "public"."{name}_missing" TO "{name}";"#
+    );
+    assert!(matches!(grant(&failed), ApartOutcome::Failed(_)));
+    assert_eq!(check(), "0");
+    assert!(matches!(grant(&give), ApartOutcome::Applied));
+    assert_eq!(check(), "1");
+    assert!(matches!(grant(&take), ApartOutcome::Applied));
+    run(&db, &format!(r#"DROP ROLE "{name}""#));
 }

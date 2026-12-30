@@ -400,7 +400,7 @@ fn draft_gate_corpus_per_engine() {
                 (format!("{case}, bracketed"), bracket(&body)),
             ] {
                 corpus_with(&mut out, engine, &case, &text, &draft_more(engine, &text));
-                if Target::built_in(engine).row_edits() {
+                if Target::built_in(engine).row_edits() || engine == Engine::Generic {
                     let verdict = sql::classify(engine, &text);
                     assert!(
                         sql::is_generated_write_on(engine, &text),
@@ -435,7 +435,7 @@ fn draft_gate_corpus_per_engine() {
         }
         for (case, text) in &key_level {
             corpus_with(&mut out, engine, case, text, &draft_more(engine, text));
-            if Target::built_in(engine).row_edits() {
+            if Target::built_in(engine).row_edits() || engine == Engine::Generic {
                 for keys in [&["id"][..], &["id", "Region"]] {
                     assert_eq!(
                         sql::draft_deletes_match(engine, text, keys, "public", "accounts"),

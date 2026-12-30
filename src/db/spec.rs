@@ -685,6 +685,126 @@ impl SqlSpec {
         builtins: &[],
     };
 
+    /// Snowflake only accepts the untagged form. On the other dialects a
+    /// dollar sign can be part of an ordinary name or a parameter instead.
+    pub fn dollar_quotes(&self, tagged: bool) -> bool {
+        match self.parser_dialect {
+            ParserDialect::PostgreSql | ParserDialect::DuckDb | ParserDialect::ClickHouse => true,
+            ParserDialect::Snowflake => !tagged,
+            _ => false,
+        }
+    }
+
+    /// Whether this word can introduce a query's output format or settings.
+    pub fn query_option(&self, word: &str) -> bool {
+        matches!(self.parser_dialect, ParserDialect::ClickHouse)
+            && (word.eq_ignore_ascii_case("format") || word.eq_ignore_ascii_case("settings"))
+    }
+
+    /// Remaining words required for a dialect-specific clause that can
+    /// follow an expression. A lone ON or LOCK is not enough.
+    pub fn following_clause(&self, first: &str) -> Option<&'static [&'static str]> {
+        if !matches!(self.parser_dialect, ParserDialect::MySql) {
+            return None;
+        }
+        if first.eq_ignore_ascii_case("straight_join") {
+            Some(&[])
+        } else if first.eq_ignore_ascii_case("on") {
+            Some(&["duplicate", "key", "update"])
+        } else if first.eq_ignore_ascii_case("lock") {
+            Some(&["in", "share", "mode"])
+        } else {
+            None
+        }
+    }
+
+    /// Whether PARTITION (...) selects partitions before a table alias.
+    pub fn partition_selection(&self) -> bool {
+        matches!(self.parser_dialect, ParserDialect::MySql)
+    }
+
+    /// Whether square brackets quote an identifier.
+    pub fn bracketed_names(&self) -> bool {
+        matches!(
+            self.parser_dialect,
+            ParserDialect::MsSql | ParserDialect::Sqlite
+        )
+    }
+
+    /// Whether an expression can be followed by a `::type` cast.
+    pub fn postfix_cast(&self) -> bool {
+        matches!(
+            self.parser_dialect,
+            ParserDialect::PostgreSql
+                | ParserDialect::DuckDb
+                | ParserDialect::Snowflake
+                | ParserDialect::ClickHouse
+                | ParserDialect::Databricks
+        )
+    }
+
+    /// SQL Server allows a single table hint without WITH. Read from
+    /// just after the opening parenthesis in comment-free SQL.
+    pub fn bare_table_hint(&self, rest: &str) -> bool {
+        if !matches!(self.parser_dialect, ParserDialect::MsSql) {
+            return false;
+        }
+        let rest = rest.trim_start();
+        let Some(end) = rest.find(|c: char| !c.is_ascii_alphabetic()) else {
+            return false;
+        };
+        let (word, tail) = rest.split_at(end);
+        if !tail.trim_start().starts_with(')') {
+            return false;
+        }
+        [
+            "nolock",
+            "readuncommitted",
+            "updlock",
+            "repeatableread",
+            "serializable",
+            "readcommitted",
+            "tablock",
+            "tablockx",
+            "paglock",
+            "rowlock",
+            "nowait",
+            "readpast",
+            "xlock",
+            "snapshot",
+            "noexpand",
+            "holdlock",
+        ]
+        .iter()
+        .any(|hint| word.eq_ignore_ascii_case(hint))
+    }
+
+    /// Whether QUALIFY can introduce a filter on the result of a window function.
+    pub fn qualify_clause(&self) -> bool {
+        matches!(
+            self.parser_dialect,
+            ParserDialect::DuckDb
+                | ParserDialect::Snowflake
+                | ParserDialect::Databricks
+                | ParserDialect::ClickHouse
+        )
+    }
+
+    /// MySQL and MariaDB read `--1` as two minus signs, even though
+    /// `-- 1` starts a comment.
+    pub fn opens_line_comment(&self, bytes: &[u8]) -> bool {
+        match bytes {
+            [b'-', b'-', rest @ ..] => {
+                !matches!(self.parser_dialect, ParserDialect::MySql)
+                    || rest
+                        .first()
+                        .is_none_or(|c| c.is_ascii_whitespace() || c.is_ascii_control())
+            }
+            [b'#', ..] => self.hash_comments,
+            _ => false,
+        }
+    }
+
     /// The word that opens a transaction around a generated multi-statement
     /// batch, or `None` where one submission is already atomic.
     pub fn transaction_opening(&self) -> Option<&'static str> {
@@ -2778,9 +2898,8 @@ pub(crate) const GENERIC: EngineSpec = EngineSpec {
         truncate: Truncate::DeleteFrom,
         // Db2, like the standard, has no default `LIKE` escape.
         substring: SubstringMatch::LikePlain,
-        // `literal_offsets` only feeds Import Rows' date values, which no
-        // plugin target admits yet; false is the answer that cannot send an
-        // offset to a server whose timestamp literal takes none (Db2).
+        drafts: true,
+        // Db2's timestamp literal does not take an offset.
         literal_offsets: false,
         // Generic reads the list the human path always held: calls outside it need Read-write there. Hand-kept, no pin.
         builtin_functions: include_str!("functions/generic.txt"),

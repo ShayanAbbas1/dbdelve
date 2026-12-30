@@ -532,7 +532,7 @@ impl ConnectionForm {
                 .default_value(value(external.map(|external| external.connection.as_str())))
         });
         let engine = config.map(ConnectionConfig::engine).unwrap_or_default();
-        let command = server.and_then(|server| server.password_command.as_ref());
+        let command = config.and_then(ConnectionConfig::password_command);
         let auto_host = config
             .is_none()
             .then(|| prefilled_host(Target::built_in(engine), false, false));
@@ -771,7 +771,11 @@ impl ConnectionForm {
         let time_zone = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("UTC")
-                .default_value(value(server.and_then(|server| server.time_zone.as_deref())))
+                .default_value(value(
+                    server
+                        .and_then(|server| server.time_zone.as_deref())
+                        .or_else(|| external.and_then(|c| c.options.time_zone.as_deref())),
+                ))
         });
         let properties = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -1404,12 +1408,22 @@ impl ConnectionForm {
 
     fn external(&self, plugin: &'static Plugin, cx: &App) -> Result<ExternalConfig, String> {
         let read = |input: &Entity<InputState>| input.read(cx).value().trim().to_string();
+        let (password, password_command) = login(
+            self.password.read(cx).unmask_value().to_string(),
+            self.typed_password_command(cx),
+            self.password_expires.read(cx).value().trim(),
+        )?;
         checked_external(ExternalConfig {
+            options: crate::db::OdbcOptions {
+                password_command,
+                time_zone: typed_time_zone(self.target(), &read(&self.time_zone))?,
+                ..Default::default()
+            },
             plugin,
             speaks: self.engine,
             connection: read(&self.connection),
             user: read(&self.user),
-            password: self.password.read(cx).unmask_value().to_string(),
+            password,
             statement_timeout: self.statement_timeout(cx)?,
             ssm: self.ssm_tunnel(cx)?,
             proxy: self.proxy_tunnel(cx)?,
@@ -2060,6 +2074,17 @@ pub(crate) fn keep_schema(config: &mut ConnectionConfig, current: &ConnectionCon
             return;
         }
         *database = picked.clone();
+    }
+    if let (ConnectionConfig::External(next), ConnectionConfig::External(previous)) =
+        (&mut *config, current)
+    {
+        if next.connection != previous.connection
+            || next.speaks != previous.speaks
+            || next.plugin != previous.plugin
+        {
+            return;
+        }
+        next.options.database = previous.options.database.clone();
     }
     if let Some(schema) = current.schema()
         && config.engine() == current.engine()
@@ -2791,10 +2816,7 @@ mod tests {
             engine: Engine::Postgres,
             driver: Driver::Plugin(crate::store::tests::odbc_plugin()),
         };
-        assert!(
-            !plugin.takes_startup_script(),
-            "a plugin owns its process, whatever dialect it speaks"
-        );
+        assert!(plugin.takes_startup_script());
     }
 
     #[test]
@@ -3324,7 +3346,10 @@ mod tests {
             engine: Engine::Postgres,
             driver: Driver::Plugin(odbc()),
         };
-        assert_eq!(typed_command(plugin, "printf %s token"), None);
+        assert_eq!(
+            typed_command(plugin, "printf %s token").as_deref(),
+            Some("printf %s token")
+        );
         assert_eq!(
             typed_command(Target::built_in(Engine::Postgres), "  "),
             None
@@ -3593,6 +3618,7 @@ mod tests {
         }));
         let external = |password: &str| {
             ConnectionConfig::External(crate::db::ExternalConfig {
+                options: Default::default(),
                 plugin,
                 speaks: crate::db::Engine::Generic,
                 connection: "DRIVER=Db2;HOSTNAME=h;PORT=50000".into(),
@@ -3624,6 +3650,7 @@ mod tests {
 
     fn odbc_config(connection: &str, ssh: Option<SshTunnel>) -> ExternalConfig {
         ExternalConfig {
+            options: Default::default(),
             plugin: odbc(),
             speaks: Engine::Generic,
             connection: connection.into(),

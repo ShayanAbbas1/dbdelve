@@ -34,6 +34,7 @@ EXTRA = {
         "live_an_import_round_trips_on_mongodb",
         "live_a_copy_pastes_into_another_collection_with_every_type_it_held",
         "live_empty_mongo_results_refresh_the_statement_that_produced_them",
+        "live_only_the_last_mongo_cursor_reaches_the_grid",
         "live_ssh_driver_mongodb",
     ],
     "redis": [

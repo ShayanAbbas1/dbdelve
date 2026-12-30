@@ -15,7 +15,7 @@ pub const MAX_PAYLOAD: usize = (MAX_FRAME - HEADER) as usize;
 pub enum Kind {
     /// A UTF-8 JSON object: a [`crate::Request`] or a [`crate::Response`].
     Control = 0,
-    /// One Arrow IPC encapsulated message (see [`crate::arrow`]).
+    /// One Arrow IPC encapsulated message or negotiated set boundary.
     Data = 1,
 }
 

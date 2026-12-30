@@ -69,6 +69,31 @@ super::driver_suite!(
     verified_draft_round_trip,
 );
 
+#[test]
+#[ignore = "requires the repository development database configured through dbdelve_MONGO_URL"]
+fn live_only_the_last_mongo_cursor_reaches_the_grid() {
+    use crate::db::{Feed, Fetch};
+
+    let subject = conformance_subject();
+    let feed = Feed::default();
+    let result = subject.run(
+        "last cursor",
+        "db.events.find().limit(700); db.events.find().sort({_id: 1}).limit(1025)",
+        Fetch {
+            feed: Some(&feed),
+            ..Fetch::default()
+        },
+    );
+    assert_eq!(result.rows.len(), 1025);
+    assert_eq!(result.cell_types.len(), 1025);
+    assert_eq!(result.rows_affected, Some(1025));
+    assert!(result.edit.is_some());
+    for (at, row) in result.rows.iter().enumerate() {
+        assert_eq!(row.get(0).unwrap(), (at + 1).to_string());
+        assert_eq!(result.cell_types[at][0], "long");
+    }
+}
+
 // A standalone Mongo server applies one document at a time. Unlike the
 // transactional SQL draft, the prefix before the first write error persists.
 pub(super) fn ordered_draft_round_trip(subject: &super::Subject) {

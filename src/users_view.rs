@@ -43,7 +43,7 @@ pub enum UsersEvent {
     Edit(String),
     /// Copy the statements that drop a role; nothing is run.
     CopyDropRole(String),
-    ResetPassword(String),
+    ChangePassword(String),
     ShowGrants(String),
     /// Turn a login off, or back on.
     SetLogin(String, bool),
@@ -60,10 +60,9 @@ pub enum RoleAction {
     NewUser,
     NewRole,
     Edit,
-    ResetPassword,
+    ChangePassword,
     ShowGrants,
-    Deactivate,
-    Reactivate,
+    BlockLogin,
     AllowLogin,
     /// Puts the statements that drop the role on the clipboard, and sends
     /// nothing.
@@ -80,10 +79,9 @@ impl RoleAction {
             RoleAction::NewUser => "New User…",
             RoleAction::NewRole => "New Role…",
             RoleAction::Edit => "Edit…",
-            RoleAction::ResetPassword => "Reset Password…",
+            RoleAction::ChangePassword => "Change Password…",
             RoleAction::ShowGrants => "Show Grants",
-            RoleAction::Deactivate => "Deactivate…",
-            RoleAction::Reactivate => "Reactivate…",
+            RoleAction::BlockLogin => "Block Login…",
             RoleAction::AllowLogin => "Allow Login…",
             RoleAction::CopyDropRole => "Copy DROP ROLE",
             RoleAction::CopyDropUser => "Copy DROP USER",
@@ -95,10 +93,10 @@ impl RoleAction {
             RoleAction::NewUser => icon::NEW_USER,
             RoleAction::NewRole => icon::USERS,
             RoleAction::Edit => icon::EDIT,
-            RoleAction::ResetPassword => icon::PASSWORD,
+            RoleAction::ChangePassword => icon::PASSWORD,
             RoleAction::ShowGrants => icon::SHIELD,
-            RoleAction::Deactivate => icon::DEACTIVATE,
-            RoleAction::Reactivate | RoleAction::AllowLogin => icon::ALLOW_LOGIN,
+            RoleAction::BlockLogin => icon::BLOCK_LOGIN,
+            RoleAction::AllowLogin => icon::ALLOW_LOGIN,
             // Not the trash: it copies the statement and drops nothing.
             RoleAction::CopyDropRole | RoleAction::CopyDropUser => icon::COPY,
         }
@@ -111,8 +109,7 @@ impl RoleAction {
             self,
             RoleAction::CopyDropRole
                 | RoleAction::CopyDropUser
-                | RoleAction::Deactivate
-                | RoleAction::Reactivate
+                | RoleAction::BlockLogin
                 | RoleAction::AllowLogin
         )
     }
@@ -124,11 +121,11 @@ impl RoleAction {
             RoleAction::NewUser => UsersEvent::NewRole { login: true },
             RoleAction::NewRole => UsersEvent::NewRole { login: false },
             RoleAction::Edit => UsersEvent::Edit(name),
-            RoleAction::ResetPassword => UsersEvent::ResetPassword(name),
+            RoleAction::ChangePassword => UsersEvent::ChangePassword(name),
             RoleAction::ShowGrants => UsersEvent::ShowGrants(name),
             RoleAction::CopyDropRole | RoleAction::CopyDropUser => UsersEvent::CopyDropRole(name),
-            RoleAction::Deactivate => UsersEvent::SetLogin(name, false),
-            RoleAction::Reactivate | RoleAction::AllowLogin => UsersEvent::SetLogin(name, true),
+            RoleAction::BlockLogin => UsersEvent::SetLogin(name, false),
+            RoleAction::AllowLogin => UsersEvent::SetLogin(name, true),
         }
     }
 }
@@ -150,7 +147,7 @@ pub fn action_items(
         // so the labels stay in line.
         let glyph = icon(action.icon())
             .mr_1()
-            .when(action == RoleAction::Deactivate, |glyph| {
+            .when(action == RoleAction::BlockLogin, |glyph| {
                 glyph.text_color(danger)
             });
         let run = run.clone();
@@ -176,7 +173,7 @@ pub fn new_actions(edits: bool) -> &'static [RoleAction] {
 /// What `role`'s row offers, in the order its buttons and menus list it.
 /// Where roles are only listed (`edits` false) that is Show Grants and the
 /// drop's text, which writes nothing: Copy DROP USER for a login, Copy DROP
-/// ROLE for a role. Deactivate is a login's alone: a NOLOGIN role has
+/// ROLE for a role. Block Login is a login's alone: a NOLOGIN role has
 /// nothing to switch off, it acts only through membership and grants. A
 /// login turned off reads as one only where passwords can be read;
 /// elsewhere a role that cannot log in may be one, so letting it log in
@@ -191,14 +188,13 @@ pub fn role_actions(role: &Role, edits: bool) -> Vec<RoleAction> {
     }
     let mut actions = vec![RoleAction::Edit, RoleAction::ShowGrants];
     if is_login(role) {
-        actions.push(RoleAction::ResetPassword);
+        actions.push(RoleAction::ChangePassword);
     }
     actions.push(RoleAction::CopyDropRole);
-    match (role.login, role.deactivated()) {
-        (true, _) => actions.push(RoleAction::Deactivate),
-        (false, true) => actions.push(RoleAction::Reactivate),
-        (false, false) => actions.push(RoleAction::AllowLogin),
-    }
+    actions.push(match role.login {
+        true => RoleAction::BlockLogin,
+        false => RoleAction::AllowLogin,
+    });
     actions
 }
 
@@ -238,7 +234,7 @@ impl EventEmitter<UsersEvent> for UsersView {}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
     Active,
-    Deactivated,
+    LoginBlocked,
     NeverLoggedIn,
     Role,
 }
@@ -246,7 +242,7 @@ pub enum Status {
 impl Status {
     pub fn of(role: &Role, roles: &Roles) -> Self {
         if role.deactivated() {
-            Status::Deactivated
+            Status::LoginBlocked
         } else if !role.login {
             Status::Role
         } else if roles.records_logins && role.last_login.is_none() {
@@ -259,7 +255,7 @@ impl Status {
     fn label(self) -> &'static str {
         match self {
             Status::Active => "Active",
-            Status::Deactivated => "Deactivated",
+            Status::LoginBlocked => "Login blocked",
             Status::NeverLoggedIn => "Never logged in",
             Status::Role => "Role",
         }
@@ -753,7 +749,7 @@ impl UsersView {
                         .font_family(mono.clone())
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(match status {
-                            Status::Deactivated => t.text_faint,
+                            Status::LoginBlocked => t.text_faint,
                             _ => t.text,
                         })
                         .child(role.name.clone())
@@ -999,11 +995,9 @@ impl UsersView {
                 actions.into_iter().map(|action| {
                     let name = name.clone();
                     let (id, ink) = match action {
-                        RoleAction::Deactivate => ("users-deactivate", t.danger),
-                        RoleAction::Reactivate | RoleAction::AllowLogin => {
-                            ("users-reactivate", t.text)
-                        }
-                        RoleAction::ResetPassword => ("users-password", t.text),
+                        RoleAction::BlockLogin => ("users-block-login", t.danger),
+                        RoleAction::AllowLogin => ("users-allow-login", t.text),
+                        RoleAction::ChangePassword => ("users-password", t.text),
                         RoleAction::ShowGrants => ("users-grants", t.text),
                         RoleAction::CopyDropRole | RoleAction::CopyDropUser => {
                             ("users-copy-drop", t.text)
@@ -1011,7 +1005,7 @@ impl UsersView {
                         _ => ("users-edit", t.text),
                     };
                     outline_button(id, action.label(), t, ink)
-                        .when(action == RoleAction::Deactivate, |button| {
+                        .when(action == RoleAction::BlockLogin, |button| {
                             button.border_color(t.danger.alpha(0.45))
                         })
                         .on_click(cx.listener(move |_, _, _, cx| cx.emit(action.event(&name))))
@@ -1256,7 +1250,7 @@ pub fn reports_csv(reports: &Reports) -> String {
 fn status_pill(status: Status, t: Theme) -> impl IntoElement {
     let (fill, ink) = match status {
         Status::Active => (ConnectionColor::Green.fill(), ConnectionColor::Green.ink(t)),
-        Status::Deactivated => (ConnectionColor::Gray.fill(), ConnectionColor::Gray.ink(t)),
+        Status::LoginBlocked => (ConnectionColor::Gray.fill(), ConnectionColor::Gray.ink(t)),
         Status::NeverLoggedIn => (
             ConnectionColor::Orange.fill(),
             ConnectionColor::Orange.ink(t),
@@ -1475,7 +1469,7 @@ mod tests {
             .map(|role| role.name.as_str())
             .collect();
         assert_eq!(names, ["ana", "intern", "reporting"]);
-        assert_eq!(Status::of(&roles.roles[1], &roles), Status::Deactivated);
+        assert_eq!(Status::of(&roles.roles[1], &roles), Status::LoginBlocked);
         assert_eq!(Status::of(&roles.roles[0], &roles), Status::Role);
         // Postgres records no logins, so no login is called never logged in.
         assert_eq!(Status::of(&roles.roles[2], &roles), Status::Active);
@@ -1490,12 +1484,12 @@ mod tests {
         };
         assert_eq!(
             role_actions(&role("ana", true), true),
-            [Edit, ShowGrants, ResetPassword, CopyDropRole, Deactivate]
+            [Edit, ShowGrants, ChangePassword, CopyDropRole, BlockLogin]
         );
         assert_eq!(
             role_actions(&off, true),
-            [Edit, ShowGrants, ResetPassword, CopyDropRole, Reactivate],
-            "a turned off login is brought back, not deactivated again"
+            [Edit, ShowGrants, ChangePassword, CopyDropRole, AllowLogin],
+            "a blocked login is allowed again, not blocked twice"
         );
         assert_eq!(
             role_actions(&role("reporting", false), true),
@@ -1549,7 +1543,7 @@ mod tests {
         ));
         assert!(matches!(RoleAction::Edit.event("ana"), UsersEvent::Edit(n) if n == "ana"));
         assert!(matches!(
-            RoleAction::Deactivate.event("ana"),
+            RoleAction::BlockLogin.event("ana"),
             UsersEvent::SetLogin(n, false) if n == "ana"
         ));
         assert!(matches!(

@@ -224,7 +224,11 @@ pub fn render_main_content(
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
     let session = &profile.session;
-    let mut surface = |profile: &Profile, tab: Tab, pane: usize, cx: &mut Context<Workspace>| {
+    let mut surface = |profile: &Profile,
+                       tab: Tab,
+                       group: Option<&crate::session::Pane>,
+                       cx: &mut Context<Workspace>| {
+        let pane = group.map_or(0, |p| p.id);
         // Only the focused tab owns the shared inspector inputs and
         // commands. Its neighbour can still paint its own buffer and rows.
         let session = &profile.session;
@@ -242,7 +246,7 @@ pub fn render_main_content(
         match object {
             Some(tab) => render_object(
                 tab,
-                pane,
+                group,
                 mirrored,
                 live_available && pane == active_pane,
                 custom_limit,
@@ -265,7 +269,7 @@ pub fn render_main_content(
             ),
             None => render_query_surface(
                 profile,
-                pane,
+                group,
                 mirrored,
                 split.is_some(),
                 match tab {
@@ -322,7 +326,7 @@ pub fn render_main_content(
                         cx,
                     ))
             });
-            let body = surface(profile, tab, id, cx);
+            let body = surface(profile, tab, Some(group), cx);
             let body = if !active && query.is_none() {
                 inactive_preview(body, id, cx)
             } else {
@@ -375,7 +379,7 @@ pub fn render_main_content(
         div()
             .relative()
             .size_full()
-            .child(surface(profile, session.active, 0, cx))
+            .child(surface(profile, session.active, None, cx))
             .children(pane_target(false, 0, session.active, strip, cx))
             .into_any_element()
     };
@@ -504,8 +508,8 @@ fn scratch_label(position: usize) -> String {
     }
 }
 
-/// Grids can have a live edit under the pointer. The first press
-/// selects the pane without changing a cell or firing a grid command.
+/// Scrolling follows the pointer without taking focus. Grids can have a live
+/// edit under the pointer, so the first press only selects the pane.
 fn inactive_preview(body: AnyElement, pane: usize, cx: &mut Context<Workspace>) -> AnyElement {
     div()
         .relative()
@@ -517,10 +521,10 @@ fn inactive_preview(body: AnyElement, pane: usize, cx: &mut Context<Workspace>) 
                 .top_0()
                 .left_0()
                 .size_full()
-                .occlude()
+                .block_mouse_except_scroll()
                 .debug_selector(|| "split-preview".into())
                 .cursor_pointer()
-                // Occlusion hides the parent hitbox from capture too.
+                // The overlay hides the parent hitbox from press capture too.
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |workspace, _, window, cx| {
@@ -777,7 +781,7 @@ fn render_editor_surface(
 #[allow(clippy::too_many_arguments)]
 fn render_query_surface(
     profile: &Profile,
-    pane: usize,
+    group: Option<&crate::session::Pane>,
     mirrored: bool,
     in_split: bool,
     tab: Option<&QueryTab>,
@@ -830,7 +834,7 @@ fn render_query_surface(
             }
         }
         None => render_results(
-            pane,
+            group,
             mirrored,
             profile.config.engine(),
             matches!(profile.state, ProfileState::Failed(_)),
@@ -856,6 +860,7 @@ fn render_query_surface(
             cx,
         ),
     });
+    let pane = group.map_or(0, |p| p.id);
     // GPUI stores the caret, focus handle and last measured bounds on the editor.
     // Mounting it twice sends clicks to the wrong coordinates. Only the focused
     // view edits the document. Other visible views mirror its text.
@@ -1590,7 +1595,7 @@ fn round_count(value: f64) -> String {
 #[allow(clippy::too_many_arguments)]
 fn render_object(
     tab: &ObjectTab,
-    pane: usize,
+    group: Option<&crate::session::Pane>,
     mirrored: bool,
     live_available: bool,
     custom_limit: Option<&(LimitTarget, Entity<InputState>)>,
@@ -1730,7 +1735,7 @@ fn render_object(
             filters, results, engine, *next_join, controls, t,
         ))
         .child(div().flex_1().min_h_0().child(render_results(
-            pane,
+            group,
             mirrored,
             engine,
             disconnected,
@@ -2427,7 +2432,7 @@ fn ring_to_library_first<A: gpui::Action>(
 /// which has no buffer.
 #[allow(clippy::too_many_arguments)]
 fn render_results(
-    pane: usize,
+    group: Option<&crate::session::Pane>,
     mirrored: bool,
     engine: Engine,
     // A failure on a connection that is gone is answered by reconnecting,
@@ -2453,10 +2458,11 @@ fn render_results(
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
     let t = *theme(cx);
+    let live = results;
     let preview;
     let preview_scope;
-    let (results, scope) = if row_panel.is_none() && mirrored {
-        preview_scope = format!("{scope}-preview-{pane}");
+    let (results, scope) = if let Some(group) = group.filter(|_| row_panel.is_none() && mirrored) {
+        preview_scope = format!("{scope}-preview-{}", group.id);
         preview = window.use_keyed_state(preview_scope.clone(), cx, |window, cx| {
             TableState::new(ResultGrid::empty(), window, cx)
         });
@@ -2481,6 +2487,9 @@ fn render_results(
     } else {
         (results, scope)
     };
+    if let Some(group) = group {
+        group.show_grid(live, results, mirrored, cx);
+    }
     let grid = results.read(cx).delegate();
     let shown = if row_panel.is_some() {
         session.shown_view(cx)

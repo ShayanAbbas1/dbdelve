@@ -489,14 +489,17 @@ jobs:
           done < "dist/$SLUG-$VERSION-drivers-v1.txt"
           FLAGS=()
           [[ "$PRERELEASE" == true ]] && FLAGS+=(--prerelease)
-          # A nightly's notes cover what changed since the last nightly, not
-          # since the last stable release.
-          [[ "$CHANNEL" == nightly && -n "$PREVIOUS" ]] && FLAGS+=(--notes-start-tag "$PREVIOUS")
+          if [[ "$CHANNEL" == stable && -s "docs/releases/v$VERSION.md" ]]; then
+            FLAGS+=(--notes-file "docs/releases/v$VERSION.md")
+          else
+            FLAGS+=(--generate-notes --notes "Missing something? [Request it or upvote others' ideas](https://github.com/ShayanAbbas1/dbdelve/discussions/42).")
+            # Nightly notes start at the previous nightly, even across stable releases.
+            [[ "$CHANNEL" == nightly && -n "$PREVIOUS" ]] && FLAGS+=(--notes-start-tag "$PREVIOUS")
+          fi
           # --target creates the tag on the commit that was built. A tag made
           # with github.token starts no other workflow run.
           gh release create "v$VERSION" dist/* --target "$GITHUB_SHA" \
-            --title "$TITLE" --generate-notes "${FLAGS[@]}" \
-            --notes "Missing something? [Request it or upvote others' ideas](https://github.com/ShayanAbbas1/dbdelve/discussions/42)."
+            --title "$TITLE" "${FLAGS[@]}"
         env:
           GH_TOKEN: ${{ github.token }}
           CHANNEL: ${{ needs.version.outputs.channel }}

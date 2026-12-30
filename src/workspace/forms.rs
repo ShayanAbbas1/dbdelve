@@ -552,33 +552,6 @@ impl Workspace {
                         .map(IntoElement::into_any_element),
                     );
                 }
-                // Shown for every engine that takes one rather than only once
-                // typed, so no row leaves the screen with the focus in it.
-                if form.target().takes_password_command() {
-                    connection.push(
-                        field_row(
-                            "password-command",
-                            "Password command",
-                            &form.password_command,
-                            mono_field(&form.password_command),
-                            t,
-                        )
-                        .into_any_element(),
-                    );
-                    connection.push(
-                        ui::option_row(
-                            "Expires after",
-                            Some(
-                                "How long the command's password is reused for. 0 runs it \
-                                 at every login."
-                                    .into(),
-                            ),
-                            seconds_field(&form.password_expires, t),
-                            t,
-                        )
-                        .into_any_element(),
-                    );
-                }
                 if form.engine.takes_service() {
                     connection.push(
                         field_row("service", "Service", &form.service, bare(&form.service), t)
@@ -635,7 +608,11 @@ impl Workspace {
                             "password",
                             "Password",
                             &form.password,
-                            secret_field(form, SecretField::Password, t, cx),
+                            if form.typed_password_command(cx).is_some() {
+                                bare(&form.password).disabled(true)
+                            } else {
+                                secret_field(form, SecretField::Password, t, cx)
+                            },
                             t,
                         ),
                     ]
@@ -656,6 +633,34 @@ impl Workspace {
                 );
                 connection.extend(self.dialect_suggestion(t, cx));
             }
+        }
+
+        // Shown for every engine that takes one rather than only once
+        // typed, so no row leaves the screen with the focus in it.
+        if form.target().takes_password_command() {
+            connection.push(
+                field_row(
+                    "password-command",
+                    "Password command",
+                    &form.password_command,
+                    mono_field(&form.password_command),
+                    t,
+                )
+                .into_any_element(),
+            );
+            connection.push(
+                ui::option_row(
+                    "Expires after",
+                    Some(
+                        "How long the command's password is reused for. 0 runs it \
+                                 at every login."
+                            .into(),
+                    ),
+                    seconds_field(&form.password_expires, t),
+                    t,
+                )
+                .into_any_element(),
+            );
         }
 
         let mut security = Vec::new();
@@ -1927,8 +1932,8 @@ impl Workspace {
         };
         let built_in = engine.has_built_in_driver().then(|| {
             let more = match through_plugin.edits_rows() {
-                true => "imports rows and copies DDL",
-                false => "can edit rows",
+                true => "offers native TLS settings and PostgreSQL service files",
+                false => "offers engine-specific connection settings",
             };
             format!(
                 "DBDelve also has a built-in {} driver, which {more}.",

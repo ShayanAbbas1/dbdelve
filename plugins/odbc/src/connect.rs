@@ -149,17 +149,24 @@ impl Session {
     /// time a statement out still runs it, and the user's Cancel still reaches
     /// it, so the timeout's refusal is not a reason to fail.
     pub fn statement(&self) -> Result<Statement<'_>, Response> {
+        let statement = self.catalog_statement()?;
+        if !raw::set_noscan(&statement) {
+            return Err(failure::plain(
+                "The ODBC driver would not turn escape scanning off (SQL_ATTR_NOSCAN), so a statement could reach the server rewritten.",
+            ));
+        }
+        Ok(statement)
+    }
+
+    /// SQLTables, SQLColumns and the other catalog calls receive no SQL
+    /// text. A driver's escape scanner cannot rewrite those requests.
+    pub fn catalog_statement(&self) -> Result<Statement<'_>, Response> {
         let statement = match self.handle.allocate_statement() {
             SqlResult::Success(statement) | SqlResult::SuccessWithInfo(statement) => {
                 Statement(ManuallyDrop::new(statement))
             }
             _ => return Err(failure::from(&*self.handle, "SQLAllocHandle")),
         };
-        if !raw::set_noscan(&statement) {
-            return Err(failure::plain(
-                "The ODBC driver would not turn escape scanning off (SQL_ATTR_NOSCAN), so a statement could reach the server rewritten.",
-            ));
-        }
         if self.statement_timeout > 0 {
             let _ = raw::set_query_timeout(&statement, self.statement_timeout);
         }
@@ -171,9 +178,14 @@ impl Session {
             raw::info_string(&self.handle, kind)
                 .ok_or_else(|| failure::from(self.handle(), "SQLGetInfo"))
         };
-        let mut optional = vec![REFERENCES.to_string(), GRAPH.to_string()];
+        let mut optional = vec![
+            REFERENCES.to_string(),
+            GRAPH.to_string(),
+            dbdelve_plugin_protocol::RESULT_SETS.into(),
+        ];
         if raw::transactions(&self.handle) {
             optional.push(WRITE.to_string());
+            optional.push(dbdelve_plugin_protocol::TRANSACTIONS.into());
         }
         Ok(Response::Opened {
             dbms_name: info(InfoType::DbmsName)?,

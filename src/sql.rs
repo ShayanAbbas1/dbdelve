@@ -66,6 +66,29 @@ impl Buffer {
         }
     }
 
+    /// Completion needs each query's aliases, even inside a block or
+    /// procedure that must run as one unit. Keep GO boundaries and mask
+    /// bracketed names just as the execution parser does.
+    pub(crate) fn for_completion(engine: Engine, sql: &str) -> Self {
+        if !batches_on(engine) {
+            return Self::parse(sql);
+        }
+        let mut statements = Vec::new();
+        for batch in batches(sql) {
+            let (_, masked) = tsql_masked(&sql[batch.clone()]);
+            // Keep boundaries the grammar finds without a semicolon. It
+            // can also group a whole BEGIN ... END block, so look inside
+            // each range for separators outside names, strings and comments.
+            for range in statements_in(&masked) {
+                let (queries, _) = unread_pieces(&masked, range);
+                for query in queries {
+                    statements.push(batch.start + query.start..batch.start + query.end);
+                }
+            }
+        }
+        Self { statements }
+    }
+
     /// T-SQL is read a batch at a time, the way the server reads it: `GO`
     /// lines are hard boundaries that are never part of a statement, `[names]`
     /// are quoted, a routine's body runs to the end of its batch, and a
@@ -205,7 +228,7 @@ pub(crate) fn split_reads(
 ) -> Vec<Range<usize>> {
     let reads_alone = |batch: &str| {
         plain_read(engine, batch)
-            && !tsql_scan(batch).0.iter().any(|word| {
+            && !tsql_scan(batch).words.iter().any(|word| {
                 let word = &batch[word.clone()];
                 word.starts_with('#') || word.starts_with('@') && !word.starts_with("@@")
             })
@@ -3078,15 +3101,39 @@ fn statements_in(sql: &str) -> Vec<Range<usize>> {
         .unwrap_or_default()
 }
 
-/// The bare words of T-SQL text, and where its `[bracketed]` names are: what is
-/// left once strings, quoted names and comments are stepped over, so a `GO`, a
-/// `BEGIN` or an `END` inside one of those is not read as a keyword.
-///
-/// ponytail: block comments are read flat. T-SQL nests them, so an `END`
-/// after the inner `*/` of `/* /* */ END */` counts; nobody has written one.
-fn tsql_scan(text: &str) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
+/// Past the closing delimiter of the block comment at `open`, if complete.
+pub(crate) fn block_comment_end(sql: &str, open: usize, nests: bool) -> Option<usize> {
+    let bytes = sql.as_bytes();
+    let (mut index, mut depth) = (open + 2, 1);
+    while depth > 0 {
+        index += match bytes.get(index..index + 2)? {
+            b"*/" => {
+                depth -= 1;
+                2
+            }
+            b"/*" if nests => {
+                depth += 1;
+                2
+            }
+            _ => 1,
+        };
+    }
+    Some(index)
+}
+
+#[derive(Default)]
+struct TsqlScan {
+    words: Vec<Range<usize>>,
+    brackets: Vec<Range<usize>>,
+    nested_comments: Vec<Range<usize>>,
+    unfinished_nested: Option<Range<usize>>,
+}
+
+/// Only bare words can be GO, BEGIN or END. Keep the spans the grammar
+/// needs help with so that punctuation inside them stays out of the SQL.
+fn tsql_scan(text: &str) -> TsqlScan {
     let is_word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '@' | '#' | '$');
-    let (mut words, mut brackets) = (Vec::new(), Vec::new());
+    let mut scan = TsqlScan::default();
     let mut index = 0;
     while let Some(c) = text[index..].chars().next() {
         let rest = &text[index..];
@@ -3103,28 +3150,39 @@ fn tsql_scan(text: &str) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
                         None => break end = rest.len(),
                     }
                 }
-                brackets.push(index..index + end);
+                scan.brackets.push(index..index + end);
                 end
             }
             '-' if rest.starts_with("--") => rest.find('\n').unwrap_or(rest.len()),
-            '/' if rest.starts_with("/*") => rest[2..].find("*/").map_or(rest.len(), |end| end + 4),
+            '/' if rest.starts_with("/*") => {
+                let close = block_comment_end(text, index, true);
+                let end = close.unwrap_or(text.len());
+                if text[index + 2..end].contains("/*") {
+                    if close.is_some() {
+                        scan.nested_comments.push(index..end);
+                    } else {
+                        scan.unfinished_nested = Some(index + 2..end);
+                    }
+                }
+                end - index
+            }
             c if is_word(c) => {
                 let len = rest.find(|c| !is_word(c)).unwrap_or(rest.len());
-                words.push(index..index + len);
+                scan.words.push(index..index + len);
                 len
             }
             c => c.len_utf8(),
         };
     }
-    (words, brackets)
+    scan
 }
 
 /// SQL Server's `GO` lines: the word alone on its line, give or take a repeat
 /// count and a trailing comment. `GO` is sqlcmd's and SSMS's batch separator,
 /// never T-SQL, and the server reads one sent to it as a column alias.
 fn go_lines(sql: &str) -> Vec<(Range<usize>, Option<u64>)> {
-    let (words, _) = tsql_scan(sql);
-    words
+    tsql_scan(sql)
+        .words
         .into_iter()
         .filter(|word| sql[word.clone()].eq_ignore_ascii_case("go"))
         .filter_map(|word| {
@@ -3165,17 +3223,23 @@ fn batches(sql: &str) -> Vec<Range<usize>> {
     batches
 }
 
-/// One batch's statements. The grammar finds the boundaries, reading each
-/// `[name]` as a `"name"` of the same length so a `;` or a `'` inside one
-/// separates nothing and every offset still points into `sql`. Then what T-SQL
-/// holds together is put back together: a routine's body to the end of the
-/// batch, and a `BEGIN … END` block (`CASE … END` counted too, as it closes on
-/// the same word) whole.
-fn tsql_statements(sql: &str, batch: Range<usize>) -> Vec<Range<usize>> {
-    let text = &sql[batch.clone()];
-    let (words, brackets) = tsql_scan(text);
+/// One batch's words and text with bracketed names masked. The grammar reads
+/// each `[name]` as a `"name"` of the same length so a `;` or a `'` inside one
+/// separates nothing and every offset still points into `text`.
+fn tsql_masked(text: &str) -> (Vec<Range<usize>>, String) {
+    let scan = tsql_scan(text);
     let mut masked = text.as_bytes().to_vec();
-    for bracket in brackets {
+    // The grammar stops at the first */. Hide the entire nested comment
+    // so a semicolon after an inner close cannot expose a statement in it.
+    for comment in scan.nested_comments {
+        masked[comment].fill(b' ');
+    }
+    // Keep the opening /* and a nonblank tail on an unfinished comment.
+    // With whitespace alone the grammar can drop the surrounding BEGIN.
+    if let Some(body) = scan.unfinished_nested {
+        masked[body].fill(b'x');
+    }
+    for bracket in scan.brackets {
         masked[bracket.clone()].fill(b'_');
         masked[bracket.start] = b'"';
         if text[bracket.clone()].ends_with(']') {
@@ -3185,7 +3249,15 @@ fn tsql_statements(sql: &str, batch: Range<usize>) -> Vec<Range<usize>> {
     // Every byte of a bracket is overwritten, continuation bytes included, so
     // what is left is still UTF-8.
     let masked = String::from_utf8(masked).unwrap_or_else(|_| text.to_string());
+    (scan.words, masked)
+}
 
+/// For execution, put back together what T-SQL holds together: a routine's
+/// body to the end of the batch, and a `BEGIN … END` block (`CASE … END`
+/// counted too, as it closes on the same word) whole.
+fn tsql_statements(sql: &str, batch: Range<usize>) -> Vec<Range<usize>> {
+    let text = &sql[batch.clone()];
+    let (words, masked) = tsql_masked(text);
     let word = |index: usize| {
         words
             .get(index)
@@ -4417,6 +4489,11 @@ fn unreadable_verdict(engine: Engine) -> Verdict {
 /// the two dialects that nest (`*/` lexes as operators) stay refused: rare, and
 /// the conservative side. A range the lexer cannot read counts as divergent.
 fn grammar_finds_more_than_comments(engine: Engine, dialect: &dyn Dialect, sql: &str) -> bool {
+    // The batch parser masks nested comments to find safe cursor ranges.
+    // Keep refusing comment-only input the unmasked grammar cannot read.
+    if batches_on(engine) && !tsql_scan(sql).nested_comments.is_empty() {
+        return true;
+    }
     Buffer::for_engine(engine, sql)
         .statements()
         .iter()
@@ -9119,6 +9196,50 @@ mod tests {
             tsql("SELECT [x]]y;z], [ünï;code] FROM t; SELECT 2"),
             ["SELECT [x]]y;z], [ünï;code] FROM t", "SELECT 2"]
         );
+    }
+
+    #[test]
+    fn an_unfinished_nested_comment_does_not_drop_its_batch() {
+        for sql in [
+            "BEGIN SELECT 1 /* a /* b */; SELECT 2; END",
+            "BEGIN SELECT 1 /* a /* b */; SELECT 2; END\nGO",
+            "BEGIN SELECT 1; SELECT 2 /* a /* b */; SELECT 3; END",
+        ] {
+            assert_eq!(one_batch(Engine::SqlServer, sql).unwrap(), sql);
+            assert_eq!(tsql(sql), [sql]);
+            assert_eq!(
+                queued_batches(sql).as_slice(),
+                std::slice::from_ref(&(0..sql.len()))
+            );
+        }
+        assert!(tsql("/* a /* b */; SELECT 2; END */").is_empty());
+    }
+
+    #[test]
+    fn the_cursor_cannot_run_text_inside_a_nested_comment() {
+        let comment = "/* outer /* inner */\nBEGIN SELECT 90; SELECT 91; END\n*/";
+        assert!(tsql(comment).is_empty());
+        let sql = format!("{comment} SELECT 2");
+        assert_eq!(tsql(&sql), ["SELECT 2"]);
+        let sql = format!("SELECT 1 {comment} AS x; SELECT 2");
+        let first = format!("SELECT 1 {comment} AS x");
+        assert_eq!(tsql(&sql), [first.as_str(), "SELECT 2"]);
+        let sql = "SELECT 1 /* outer /* inner */\nGO\n; SELECT 90;\n*/ AS x";
+        assert_eq!(tsql(sql), [sql]);
+    }
+
+    #[test]
+    fn a_nested_comment_ends_only_at_its_outer_close_in_a_batch() {
+        for sql in [
+            "SELECT 1 /* a /* b */\nGO\n*/ AS x",
+            "SELECT 1 /* a /* b */\nGO 2\n*/ AS x",
+        ] {
+            assert_eq!(tsql(sql), [sql]);
+            assert_eq!(one_batch(Engine::SqlServer, sql).unwrap(), sql);
+            let followed = format!("{sql}\nGO\nSELECT 2");
+            assert_eq!(tsql(&followed), [sql, "SELECT 2"]);
+            assert!(one_batch(Engine::SqlServer, &followed).is_err());
+        }
     }
 
     #[test]

@@ -1921,6 +1921,118 @@ fn split_screen_keeps_both_buffers_and_runs_only_the_focused_one(cx: &mut TestAp
 }
 
 #[gpui::test]
+fn split_screen_scrolls_inactive_results_without_moving_focus(cx: &mut TestAppContext) {
+    use gpui_component::scroll::ScrollbarHandle as _;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_input(
+            "with recursive s(i) as (select 1 union all select i + 1 from s where i < 60) \
+             select i from s",
+        );
+        cx.simulate_keystrokes("secondary-enter");
+        settle(cx);
+        let scroll = query_tab(&workspace, cx, |tab, _, cx| {
+            tab.results.read(cx).vertical_scroll_handle.clone()
+        });
+        cx.simulate_keystrokes("secondary-k right");
+        settle(cx);
+        let active = workspace.read_with(cx, |w, _| w.active_pane);
+        let position = cx.debug_bounds("row-number-3").unwrap().center();
+        assert!(
+            cx.debug_bounds("split-preview")
+                .unwrap()
+                .contains(&position)
+        );
+        cx.simulate_mouse_move(position, None, gpui::Modifiers::default());
+        for delta in [
+            gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(-120.))),
+            gpui::ScrollDelta::Lines(gpui::point(0., -3.)),
+        ] {
+            let before = scroll.offset().y;
+            cx.simulate_event(gpui::ScrollWheelEvent {
+                position,
+                delta,
+                modifiers: gpui::Modifiers::default(),
+                touch_phase: gpui::TouchPhase::Moved,
+            });
+            settle(cx);
+            assert!(
+                scroll.offset().y < before,
+                "inactive results did not scroll"
+            );
+            assert_eq!(workspace.read_with(cx, |w, _| w.active_pane), active);
+            assert!(editor_has_keyboard(&workspace, cx));
+        }
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn split_screen_keeps_each_shared_table_view_scrolled_on_focus(cx: &mut TestAppContext) {
+    use gpui::{Modifiers, point, px};
+    use gpui_component::scroll::ScrollbarHandle as _;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(
+            cx,
+            "create table numbers as with recursive s(i) as \
+             (select 1 union all select i + 1 from s where i < 100) \
+             select i,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20 from s",
+        );
+        let id = open_own_table(&workspace, cx, "numbers");
+        let grid = relation_grid(&workspace, cx, id);
+        let offset = |cx: &mut VisualTestContext| {
+            grid.read_with(cx, |table, _| {
+                point(
+                    table.horizontal_scroll_handle.offset().x,
+                    table.vertical_scroll_handle.offset().y,
+                )
+            })
+        };
+        cx.simulate_keystrokes("secondary-k right");
+        settle(cx);
+        let start = offset(cx);
+        let position = cx.debug_bounds("split-preview").unwrap().center();
+        cx.simulate_mouse_move(position, None, Modifiers::default());
+        for modifiers in [Modifiers::default(), Modifiers::secondary_key()] {
+            cx.simulate_event(gpui::ScrollWheelEvent {
+                position,
+                delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-120.))),
+                modifiers,
+                ..Default::default()
+            });
+            settle(cx);
+        }
+        assert_eq!(offset(cx), start);
+        click_selector(cx, "split-preview");
+        let scrolled = offset(cx);
+        assert!(scrolled.y < start.y && scrolled.x < start.x, "{scrolled:?}");
+        cx.simulate_keystrokes("secondary-k shift-right");
+        settle(cx);
+        assert_eq!(offset(cx), start);
+        // While the right tab is hidden, only the scrolled left view is visible.
+        new_query_tab(&workspace, cx);
+        assert_eq!(offset(cx), scrolled);
+        cx.simulate_keystrokes("secondary-w");
+        settle(cx);
+        assert_eq!(offset(cx), start);
+        click_selector(cx, "split-preview");
+        assert_eq!(offset(cx), scrolled);
+        // Hiding the left pane keeps the right pane's original position.
+        cx.dispatch_action(crate::actions::HidePane);
+        settle(cx);
+        assert!(cx.debug_bounds("split-preview").is_none());
+        assert_eq!(offset(cx), start);
+        cx.simulate_keystrokes("secondary-k right");
+        settle(cx);
+        assert!(cx.debug_bounds("split-preview").is_some());
+        assert_eq!(offset(cx), start);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn split_screen_run_buttons_target_their_own_buffer_on_the_first_click(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite(cx);
@@ -5293,6 +5405,56 @@ fn the_editor_offers_an_enum_columns_values_and_tab_writes_one(cx: &mut TestAppC
 }
 
 #[gpui::test]
+fn enum_completion_leaves_existing_values_and_dollar_quoted_text_alone(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_duckdb_seeded(cx, "", "mode = \"full\"", ENUM_SEED, "");
+        new_query_here(&workspace, cx, None, None);
+        let editor = query_tab(&workspace, cx, |tab, _, _| tab.editor.clone());
+        cx.simulate_input("UPDATE tickets SET status");
+        settle(cx);
+        cx.simulate_input(" = ");
+        settle(cx);
+        assert_eq!(open_menu(&editor, cx)[..2], ["'draft'", "'it''s live'"]);
+
+        cx.simulate_input("DEFAULT");
+        settle(cx);
+        // Move past DEFAULT and its preceding space, then type before both.
+        cx.simulate_keystrokes("escape left left left left left left left left");
+        cx.simulate_input(" ");
+        settle(cx);
+        assert!(open_menu(&editor, cx).is_empty());
+        assert_eq!(
+            buffer(&workspace, cx),
+            "UPDATE tickets SET status =  DEFAULT"
+        );
+
+        cx.simulate_keystrokes("secondary-a");
+        cx.simulate_input("SELECT * FROM tickets WHERE $$old status = ");
+        settle(cx);
+        assert!(open_menu(&editor, cx).is_empty());
+        cx.simulate_input("here$$ IS NOT NULL AND status = ");
+        settle(cx);
+        assert_eq!(open_menu(&editor, cx)[..2], ["'draft'", "'it''s live'"]);
+
+        // A later join still leaves room for the earlier one's condition.
+        cx.simulate_keystrokes("escape secondary-a");
+        cx.simulate_input(" ANTI JOIN other b ON true");
+        settle(cx);
+        cx.simulate_keystrokes("escape secondary-a left");
+        cx.simulate_input("SELECT * FROM tickets t JOIN other o ON t.status = ");
+        settle(cx);
+        assert_eq!(open_menu(&editor, cx)[..2], ["'draft'", "'it''s live'"]);
+        cx.simulate_keystrokes("tab");
+        settle(cx);
+        assert_eq!(
+            buffer(&workspace, cx),
+            "SELECT * FROM tickets t JOIN other o ON t.status = 'draft' ANTI JOIN other b ON true"
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn enter_behind_an_enum_lists_parenthesis_or_comma_breaks_the_line(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_duckdb_seeded(cx, "", "mode = \"full\"", ENUM_SEED, "");
@@ -7141,7 +7303,7 @@ fn filter_tables_on_a_schema_menu_saves_a_ticked_list_and_rereads_without_reconn
         assert!(cx.debug_bounds("filter-picker-list-tables").is_some());
         workspace.read_with(cx, |workspace, _| {
             let picker = workspace.filter_picker.as_ref().expect("the picker is up");
-            assert_eq!(picker.heading(), "Filter Tables");
+            assert_eq!(picker.heading(), "Filter tables");
             assert_eq!(
                 picker.databases.listing,
                 Listing::Loaded(vec![
@@ -7350,7 +7512,7 @@ fn filter_tables_in_the_palette_opens_the_picker_and_carries_the_count(cx: &mut 
         assert_eq!(front_dialog(&workspace, cx), Some("filter-picker"));
         workspace.read_with(cx, |workspace, _| {
             let picker = workspace.filter_picker.as_ref().expect("the picker is up");
-            assert_eq!(picker.heading(), "Filter Tables");
+            assert_eq!(picker.heading(), "Filter tables");
             assert_eq!(picker.databases.ticked, ["orders", "users"]);
             assert!(matches!(
                 &picker.databases.listing,
@@ -7594,7 +7756,7 @@ fn a_connection_that_is_not_open_offers_no_filter_until_it_connects(cx: &mut Tes
             let has = |wanted: &str| labels.iter().any(|label| label == wanted);
             (
                 has("Refresh"),
-                has("Filter Databases"),
+                has("Filter Databases…"),
                 has("Filter databases…"),
             )
         };
@@ -14245,8 +14407,8 @@ fn a_right_click_on_a_users_row_offers_the_detail_panels_actions_for_that_row(
             }
             press(cx, "enter");
         };
-        // bo: Edit…, Show Grants, Reset Password…, Copy DROP ROLE,
-        // Deactivate…. The right click picks the row first, as a left one
+        // bo: Edit…, Show Grants, Change Password…, Copy DROP ROLE,
+        // Block Login…. The right click picks the row first, as a left one
         // does.
         menu_item(cx, "users-row-bo", 0);
         assert_eq!(*events.borrow(), ["select bo", "edit bo"]);
@@ -14566,7 +14728,7 @@ fn a_second_role_change_is_refused_while_one_runs_and_the_first_keeps_its_slot(
             };
             let refused = workspace.review_role_change(
                 &id,
-                "Deactivate login",
+                "Block login",
                 crate::db::roles::set_login("ana", false),
                 window,
                 cx,
@@ -16141,8 +16303,16 @@ fn an_odbc_profile_saves_and_restores_as_it_was(cx: &mut TestAppContext) {
                 .collect::<Vec<_>>()
         };
         let restored = cx.update(|_, cx| external(workspace.read(cx)));
+        let mut unpicked = restored[2].clone();
+        assert_eq!(unpicked.database(), Some(""));
+        unpicked.set_database("other".into());
+        assert_eq!(unpicked.database(), Some("other"));
+        let pg = restored[2].target();
+        assert!(pg.picks_schema() && pg.switches_database() && pg.copies_ddl());
+        assert!(pg.takes_startup_script() && pg.keeps_alive() && pg.takes_password_command());
         let expected = |connection: &str, speaks, user: &str, timeout, ssh| {
             ConnectionConfig::External(ExternalConfig {
+                options: Default::default(),
                 plugin: odbc,
                 speaks,
                 connection: connection.into(),
@@ -16178,10 +16348,28 @@ fn an_odbc_profile_saves_and_restores_as_it_was(cx: &mut TestAppContext) {
             ]
         );
 
+        let options = crate::db::OdbcOptions {
+            database: Some("warehouse".into()),
+            schema: Some("reporting".into()),
+            time_zone: Some("Europe/Paris".into()),
+            password_command: Some(crate::db::PasswordCommand {
+                command: "printf token".into(),
+                expires: 30,
+            }),
+        };
+        let mut restored = restored;
+        let ConnectionConfig::External(pg) = &mut restored[2] else {
+            unreachable!()
+        };
+        pg.options = options.clone();
         workspace.update(cx, |workspace, cx| {
             for profile in &mut workspace.profiles {
                 if let ConnectionConfig::External(config) = &mut profile.config {
-                    config.password = "hunter2".into();
+                    if config.speaks == Engine::Postgres {
+                        config.options = options.clone();
+                    } else {
+                        config.password = "hunter2".into();
+                    }
                 }
             }
             workspace.remember_profiles(cx);
@@ -20607,7 +20795,7 @@ fn file_exports_from_the_menu_ask_for_the_selected_formats_file(cx: &mut TestApp
                 .expect("Export button is drawn");
             cx.simulate_click(bounds.center(), gpui::Modifiers::default());
             settle(cx);
-            // "Copy to clipboard", then "Export to file".
+            // "Copy to clipboard", then "Export to file…".
             cx.simulate_keystrokes("down down");
             press(cx, "enter");
             let path = directory.join(format!("{format:?}-{name}"));
@@ -21256,7 +21444,7 @@ fn ctrl_c_in_csv_ignores_the_csv_options(cx: &mut TestAppContext) {
             .expect("Export button is drawn");
         cx.simulate_click(bounds.center(), gpui::Modifiers::default());
         settle(cx);
-        // "Copy to clipboard", then "Export to file".
+        // "Copy to clipboard", then "Export to file…".
         cx.simulate_keystrokes("down down");
         press(cx, "enter");
         let chosen = path.clone();
@@ -44913,6 +45101,56 @@ fn the_staged_edit_buttons_are_drawn_whole_in_a_narrow_window(cx: &mut TestAppCo
                 assert!(
                     drawn_whole(cx, item, wide),
                     "{item} is cut off at 700px, sidebar hidden {hidden}"
+                );
+            }
+        }
+        quit(workspace, cx);
+    });
+}
+
+/// The buttons at the right end of the bar do not reach over the paging
+/// controls when the window is narrow or the connection's path is long: Next
+/// page still answers a click, and the path gives way before a button is cut.
+/// With nothing else on the bar the path keeps its width.
+#[gpui::test]
+fn the_export_buttons_leave_the_paging_controls_clear_in_a_narrow_window(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(
+            cx,
+            "create table birds (id integer primary key, name text not null); \
+             with recursive ids(id) as (select 1 union all select id + 1 from ids where id < 5000) \
+             insert into birds select id, 'wren' from ids;",
+        );
+        let path = [1920., 1000.].map(|width| {
+            resize_to(&workspace, cx, width, true);
+            let path = cx.debug_bounds("status-connection");
+            path.expect("the path is drawn").size.width
+        });
+        assert_eq!(path[0], path[1], "the path is cut beside an empty bar");
+
+        let id = open_own_table(&workspace, cx, "birds");
+        for (page, (width, hidden, whole)) in [
+            (700., true, &["export-results"][..]),
+            (860., false, &["export-results"]),
+            (1000., true, &["import-rows", "export-results"]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            resize_to(&workspace, cx, width, hidden);
+            click_selector(cx, "next-page");
+            assert_eq!(
+                relation_view(&workspace, cx, id).3,
+                (page + 1) * 1_000,
+                "Next page is covered at {width}px, sidebar hidden {hidden}"
+            );
+            let side = cx.debug_bounds("status-right").expect("the side is drawn");
+            for item in whole {
+                let bounds = cx.debug_bounds(item).expect("the button is drawn");
+                assert_eq!(
+                    bounds.intersect(&side),
+                    bounds,
+                    "{item} is cut off at {width}px, sidebar hidden {hidden}"
                 );
             }
         }

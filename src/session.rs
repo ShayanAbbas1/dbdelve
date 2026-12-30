@@ -1278,7 +1278,7 @@ impl Profile {
         // path, rather than either writing a blank the loader would have to
         // decide the meaning of.
         let server = self.config.server();
-        let password_command = server.and_then(|server| server.password_command.as_ref());
+        let password_command = self.config.password_command();
         let warehouse = match &self.config {
             ConnectionConfig::Databricks(config) => Some(config),
             _ => None,
@@ -1383,7 +1383,9 @@ impl Profile {
                 .filter(|script| !script.trim().is_empty()),
             keep_alive_seconds: self.behaviour.keep_alive,
             idle_timeout_minutes: self.behaviour.idle_timeout,
-            time_zone: server.and_then(|server| server.time_zone.clone()),
+            time_zone: server
+                .and_then(|server| server.time_zone.clone())
+                .or_else(|| external.and_then(|c| c.options.time_zone.clone())),
             driver_properties: server
                 .map(|server| server.properties.stored())
                 .unwrap_or_default(),
@@ -3803,13 +3805,75 @@ impl PaneTab {
     }
 }
 
+/// Only the scroll handles belong to a view. The tab still owns the rows,
+/// selection and edits, and replacing a result must let the old grid go.
+pub(crate) struct GridViewport {
+    tab: PaneTab,
+    rows: gpui::UniformListScrollHandle,
+    columns: gpui_base::VirtualListScrollHandle,
+}
+
+impl GridViewport {
+    fn apply(&self, grid: &Entity<TableState<ResultGrid>>, cx: &mut App) {
+        grid.update(cx, |grid, _| {
+            grid.vertical_scroll_handle = self.rows.clone();
+            grid.horizontal_scroll_handle = self.columns.clone();
+        });
+    }
+}
+
 pub(crate) struct Pane {
     pub id: usize,
     pub tabs: Vec<PaneTab>,
     pub selected: PaneTab,
+    pub viewports:
+        std::cell::RefCell<HashMap<gpui::WeakEntity<TableState<ResultGrid>>, GridViewport>>,
     pub bounds: Rc<std::cell::Cell<gpui::Bounds<gpui::Pixels>>>,
     pub focus: gpui::FocusHandle,
     pub _subscription: gpui::Subscription,
+}
+
+impl Pane {
+    /// The same tab can be a preview, editable, or temporarily hidden. Seed
+    /// each pane from the live grid only when it first shares that result.
+    pub fn show_grid(
+        &self,
+        live: &Entity<TableState<ResultGrid>>,
+        shown: &Entity<TableState<ResultGrid>>,
+        mirrored: bool,
+        cx: &mut App,
+    ) {
+        use gpui_component::scroll::ScrollbarHandle as _;
+
+        let mut views = self.viewports.borrow_mut();
+        let key = live.downgrade();
+        if let Some(view) = views.get(&key) {
+            view.apply(shown, cx);
+        } else if mirrored {
+            views.retain(|grid, _| grid.is_upgradable());
+            let grid = live.read(cx);
+            let rows = gpui::UniformListScrollHandle::new();
+            let columns = gpui_base::VirtualListScrollHandle::new();
+            rows.set_offset(grid.vertical_scroll_handle.offset());
+            columns.set_offset(grid.horizontal_scroll_handle.offset());
+            let view = GridViewport {
+                tab: self.selected.clone(),
+                rows,
+                columns,
+            };
+            view.apply(shown, cx);
+            views.insert(key, view);
+        }
+    }
+
+    /// On collapse the surviving pane may still be displaying a preview.
+    pub fn restore_grids(&self, cx: &mut App) {
+        for (grid, view) in self.viewports.borrow().iter() {
+            if let Some(grid) = grid.upgrade() {
+                view.apply(&grid, cx);
+            }
+        }
+    }
 }
 
 pub(crate) enum TabSplit {
@@ -3907,6 +3971,7 @@ impl TabSplit {
                 if from.is_none_or(|id| id == p.id) {
                     let pos = p.tabs.iter().position(|t| t == &p.selected).unwrap_or(0);
                     p.tabs.retain(|t| !remove(t));
+                    p.viewports.get_mut().retain(|_, view| !remove(&view.tab));
                     if remove(&p.selected) && !p.tabs.is_empty() {
                         // Batch closes and save prompts are scoped to the owner.
                         // Stay on it until its last local view has gone.
@@ -7089,7 +7154,7 @@ mod tests {
             engine: Engine::Postgres,
             driver: crate::db::Driver::Plugin(odbc),
         };
-        assert_eq!(EditMode::Row.on(plugin), EditMode::Draft);
+        assert_eq!(EditMode::Row.on(plugin), EditMode::Row);
         for engine in Engine::ALL
             .into_iter()
             .filter(|engine| Target::built_in(*engine).row_edits())

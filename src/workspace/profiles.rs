@@ -5092,6 +5092,32 @@ fn restored_config(
             store::through_plugin(id, stored.speaks.as_deref(), connection, plugins)?;
         return Ok((
             ConnectionConfig::External(ExternalConfig {
+                options: if plugin.id == "odbc" {
+                    let postgres = speaks == Engine::Postgres;
+                    crate::db::OdbcOptions {
+                        database: (postgres && !stored.database.is_empty())
+                            .then(|| stored.database.clone()),
+                        schema: stored.schema.clone().filter(|_| postgres),
+                        password_command: stored
+                            .password_command
+                            .as_ref()
+                            .filter(|command| !command.trim().is_empty())
+                            .map(|command| PasswordCommand {
+                                command: command.clone(),
+                                expires: stored.password_expires.unwrap_or_default(),
+                            }),
+                        time_zone: stored.time_zone.clone().filter(|zone| {
+                            (Target {
+                                engine: speaks,
+                                driver: crate::db::Driver::Plugin(plugin),
+                            })
+                            .takes_time_zone()
+                                && crate::db::check_time_zone(zone).is_ok()
+                        }),
+                    }
+                } else {
+                    Default::default()
+                },
                 plugin,
                 speaks,
                 connection: connection.unwrap_or_default().to_string(),
