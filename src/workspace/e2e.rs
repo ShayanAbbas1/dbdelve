@@ -7282,7 +7282,7 @@ fn filter_tables_on_a_schema_menu_saves_a_ticked_list_and_rereads_without_reconn
         assert!(cx.debug_bounds("filter-picker-list-tables").is_some());
         workspace.read_with(cx, |workspace, _| {
             let picker = workspace.filter_picker.as_ref().expect("the picker is up");
-            assert_eq!(picker.heading(), "Filter Tables");
+            assert_eq!(picker.heading(), "Filter tables");
             assert_eq!(
                 picker.databases.listing,
                 Listing::Loaded(vec![
@@ -7491,7 +7491,7 @@ fn filter_tables_in_the_palette_opens_the_picker_and_carries_the_count(cx: &mut 
         assert_eq!(front_dialog(&workspace, cx), Some("filter-picker"));
         workspace.read_with(cx, |workspace, _| {
             let picker = workspace.filter_picker.as_ref().expect("the picker is up");
-            assert_eq!(picker.heading(), "Filter Tables");
+            assert_eq!(picker.heading(), "Filter tables");
             assert_eq!(picker.databases.ticked, ["orders", "users"]);
             assert!(matches!(
                 &picker.databases.listing,
@@ -7735,7 +7735,7 @@ fn a_connection_that_is_not_open_offers_no_filter_until_it_connects(cx: &mut Tes
             let has = |wanted: &str| labels.iter().any(|label| label == wanted);
             (
                 has("Refresh"),
-                has("Filter Databases"),
+                has("Filter Databases…"),
                 has("Filter databases…"),
             )
         };
@@ -14386,8 +14386,8 @@ fn a_right_click_on_a_users_row_offers_the_detail_panels_actions_for_that_row(
             }
             press(cx, "enter");
         };
-        // bo: Edit…, Show Grants, Reset Password…, Copy DROP ROLE,
-        // Deactivate…. The right click picks the row first, as a left one
+        // bo: Edit…, Show Grants, Change Password…, Copy DROP ROLE,
+        // Block Login…. The right click picks the row first, as a left one
         // does.
         menu_item(cx, "users-row-bo", 0);
         assert_eq!(*events.borrow(), ["select bo", "edit bo"]);
@@ -14707,7 +14707,7 @@ fn a_second_role_change_is_refused_while_one_runs_and_the_first_keeps_its_slot(
             };
             let refused = workspace.review_role_change(
                 &id,
-                "Deactivate login",
+                "Block login",
                 crate::db::roles::set_login("ana", false),
                 window,
                 cx,
@@ -20583,7 +20583,7 @@ fn file_exports_from_the_menu_ask_for_the_selected_formats_file(cx: &mut TestApp
                 .expect("Export button is drawn");
             cx.simulate_click(bounds.center(), gpui::Modifiers::default());
             settle(cx);
-            // "Copy to clipboard", then "Export to file".
+            // "Copy to clipboard", then "Export to file…".
             cx.simulate_keystrokes("down down");
             press(cx, "enter");
             let path = directory.join(format!("{format:?}-{name}"));
@@ -21232,7 +21232,7 @@ fn ctrl_c_in_csv_ignores_the_csv_options(cx: &mut TestAppContext) {
             .expect("Export button is drawn");
         cx.simulate_click(bounds.center(), gpui::Modifiers::default());
         settle(cx);
-        // "Copy to clipboard", then "Export to file".
+        // "Copy to clipboard", then "Export to file…".
         cx.simulate_keystrokes("down down");
         press(cx, "enter");
         let chosen = path.clone();
@@ -43589,6 +43589,56 @@ fn the_staged_edit_buttons_are_drawn_whole_in_a_narrow_window(cx: &mut TestAppCo
                 assert!(
                     drawn_whole(cx, item, wide),
                     "{item} is cut off at 700px, sidebar hidden {hidden}"
+                );
+            }
+        }
+        quit(workspace, cx);
+    });
+}
+
+/// The buttons at the right end of the bar do not reach over the paging
+/// controls when the window is narrow or the connection's path is long: Next
+/// page still answers a click, and the path gives way before a button is cut.
+/// With nothing else on the bar the path keeps its width.
+#[gpui::test]
+fn the_export_buttons_leave_the_paging_controls_clear_in_a_narrow_window(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(
+            cx,
+            "create table birds (id integer primary key, name text not null); \
+             with recursive ids(id) as (select 1 union all select id + 1 from ids where id < 5000) \
+             insert into birds select id, 'wren' from ids;",
+        );
+        let path = [1920., 1000.].map(|width| {
+            resize_to(&workspace, cx, width, true);
+            let path = cx.debug_bounds("status-connection");
+            path.expect("the path is drawn").size.width
+        });
+        assert_eq!(path[0], path[1], "the path is cut beside an empty bar");
+
+        let id = open_own_table(&workspace, cx, "birds");
+        for (page, (width, hidden, whole)) in [
+            (700., true, &["export-results"][..]),
+            (860., false, &["export-results"]),
+            (1000., true, &["import-rows", "export-results"]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            resize_to(&workspace, cx, width, hidden);
+            click_selector(cx, "next-page");
+            assert_eq!(
+                relation_view(&workspace, cx, id).3,
+                (page + 1) * 1_000,
+                "Next page is covered at {width}px, sidebar hidden {hidden}"
+            );
+            let side = cx.debug_bounds("status-right").expect("the side is drawn");
+            for item in whole {
+                let bounds = cx.debug_bounds(item).expect("the button is drawn");
+                assert_eq!(
+                    bounds.intersect(&side),
+                    bounds,
+                    "{item} is cut off at {width}px, sidebar hidden {hidden}"
                 );
             }
         }
