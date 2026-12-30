@@ -1608,6 +1608,20 @@ carries, engine by engine:
   and a catalog call only their columns. A statement that names none gets every
   file whole: it may build a name (`query_table`), and an empty table there
   would read as an answer.
+- **The rows of the last file read are held for the next statement**
+  (`Lane::files`, `Snapshot`), up to 256 MB of source for `FILES_KEPT`: a
+  dashboard is several statements over the same files. The copy serves only a
+  statement that names files it holds, while each is unchanged on disk and
+  all of them are still shared, since a function can reach a table no text
+  names. Never a DuckDB database, whose attachment locks its owner out of
+  writing. A call that failed drops the copy.
+- **A board drawn from shared files refreshes from them**
+  (`Workspace::refresh_board`): one read-only instance for all its datasets,
+  with the files its saved SQL names, and only while they are shared. A board
+  from the user's own in-memory grid does not, since nothing else can see
+  those tables.
+- **A shared file missing at launch keeps its grant.** It is looked for again
+  when the window is activated, and `open_files` on its path asks nothing.
 - **A shared DuckDB database is attached read-only, not copied.** Each of its
   tables is a view in `main` named `<file>__<table>` (`<file>__<schema>__<table>`
   outside its `main`), so every tool lists them and one statement joins
@@ -1628,8 +1642,8 @@ carries, engine by engine:
   Pass on only DuckDB's errors about the statement (`file_error_text`), which
   an agent needs to correct it; file system errors can name a directory.
   Suppress editor SQL and object previews on this profile.
-  Query receipts can back dashboard snapshots. The snapshot itself stores
-  neither refresh SQL nor file grants. On this locked instance only, allow DuckDB's
+  Query receipts can back dashboard snapshots. The snapshot stores no file
+  grants. On this locked instance only, allow DuckDB's
   projection `unnest(list)` for snapshots. DuckDB catalogs it as a table
   function. Keep checking its arguments and all other calls.
 - **A SQLite file not in WAL mode makes a commit wait for an agent's read.** A

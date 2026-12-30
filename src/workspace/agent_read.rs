@@ -266,9 +266,26 @@ pub(crate) struct Lane {
     /// its password included). It lives exactly as long as the connection,
     /// which holds the same strings.
     pub(crate) hidden: Vec<String>,
+    /// The shared files the last statement read, for the next one: a dashboard
+    /// is several statements over the same files. Dropped after
+    /// [`FILES_KEPT`], since it holds their rows in memory.
+    files: Option<(KeptFiles, gpui::Task<()>)>,
     pub(crate) running: Option<Running>,
     pub(crate) waiting: VecDeque<Waiting>,
 }
+
+type KeptFiles = (Connection, crate::db::data_file::Snapshot);
+
+/// What opening the shared files for a call came to.
+#[derive(Default)]
+struct FilesRead {
+    /// What is wrong with the ones that could not be read, for the answer.
+    problems: Vec<String>,
+    kept: Option<KeptFiles>,
+}
+
+/// How long rows read from shared files are held for the next statement.
+const FILES_KEPT: Duration = Duration::from_secs(120);
 
 /// The call a lane is working on. Dropping it drops the work, which is what
 /// keeps a result that comes back late from landing.
@@ -857,6 +874,7 @@ impl Workspace {
                 opened_from: config,
                 connection: None,
                 hidden: Vec::new(),
+                files: None,
                 running: None,
                 waiting: VecDeque::new(),
             })
@@ -885,7 +903,7 @@ impl Workspace {
             return;
         }
         if lane.waiting.is_empty() {
-            if lane.connection.is_none() {
+            if lane.connection.is_none() && lane.files.is_none() {
                 self.agent.lanes.remove(profile_id);
             }
             return;
@@ -955,7 +973,7 @@ impl Workspace {
             return;
         };
         if lane.waiting.is_empty() {
-            if lane.connection.is_none() {
+            if lane.connection.is_none() && lane.files.is_none() {
                 self.agent.lanes.remove(profile_id);
             }
             cx.notify();
@@ -965,6 +983,7 @@ impl Workspace {
             // ponytail: a changed connection is reopened on the next read
             // rather than on the change, since nothing is read until then.
             lane.connection = None;
+            lane.files = None;
             lane.hidden.clear();
             lane.opened_from = config.clone();
         }
@@ -984,6 +1003,7 @@ impl Workspace {
             .connection
             .clone()
             .map(|connection| (connection, lane.hidden.clone()));
+        let kept = lane.files.take().map(|(kept, _)| kept);
         let engine = config.engine();
         let cancel = CancelToken::default();
         let capture = self.agent.chat_reads.get(&id.0).map(|tag| {
@@ -1024,13 +1044,12 @@ impl Workspace {
                 }
             };
         let mut reused = cached.is_some();
-        // What is wrong with the shared files that could not be read, for the
-        // answer to say. Filled by the open, read by the work after it.
+        // Filled by the open, read by the work after it.
         let files = config
             .lives_with_its_connection()
-            .then(|| Arc::new(std::sync::OnceLock::<Vec<String>>::new()));
+            .then(|| Arc::new(std::sync::OnceLock::<FilesRead>::new()));
         let mut opening = match cached {
-            _ if let Some(problems) = files.clone() => {
+            _ if let Some(read) = files.clone() => {
                 let sql = work.sql();
                 let mut inputs = Vec::new();
                 let mut absent = Vec::new();
@@ -1039,7 +1058,7 @@ impl Workspace {
                     // not need it.
                     if sql.is_none() {
                         absent.extend(profile.absent_files().map(|name| {
-                            format!("Shared file {name} was missing when DBDelve started. Open it again with open_files.")
+                            format!("Shared file {name} was missing when DBDelve started. If it is back, call open_files with its path. No approval is needed.")
                         }));
                     }
                     let mut seen = std::collections::HashSet::new();
@@ -1052,10 +1071,30 @@ impl Workspace {
                 }
                 let timeout = agent_timeout(config.statement_timeout());
                 spawn_blocking(cx.background_executor(), move || {
-                    let (db, mut found) =
+                    if let (Some(sql), Some((db, snapshot))) = (&sql, &kept)
+                        && snapshot.serves(&inputs, sql)
+                    {
+                        let db = db.clone();
+                        _ = read.set(FilesRead {
+                            kept,
+                            ..FilesRead::default()
+                        });
+                        return Ok((db, Vec::new()));
+                    }
+                    let snapshot = sql
+                        .as_deref()
+                        .and_then(|sql| crate::db::data_file::Snapshot::before(&inputs, sql));
+                    let (db, mut problems) =
                         Connection::open_agent_files(&inputs, sql.as_deref(), timeout)?;
-                    found.extend(absent);
-                    _ = problems.set(found);
+                    problems.extend(absent);
+                    _ = read.set(FilesRead {
+                        problems,
+                        // A catalog call reads no rows, so it replaces none.
+                        kept: match sql {
+                            Some(_) => snapshot.map(|snapshot| (db.clone(), snapshot)),
+                            None => kept,
+                        },
+                    });
                     Ok((db, Vec::new()))
                 })
             }
@@ -1098,8 +1137,10 @@ impl Workspace {
                                 preview,
                             });
                         move || {
-                            let problems = files.as_ref().map(|problems| {
-                                problems.get().map(Vec::as_slice).unwrap_or_default()
+                            let problems = files.as_ref().map(|read| {
+                                read.get()
+                                    .map(|read| read.problems.as_slice())
+                                    .unwrap_or_default()
                             });
                             let ran = run_work(
                                 work, connection, hidden, &cancel, engine, origin, problems,
@@ -1126,6 +1167,8 @@ impl Workspace {
                 // The window may have closed meanwhile, and then nobody is
                 // left to answer.
                 let _ = workspace.update(cx, |workspace, cx| {
+                    let kept = files.and_then(|read| read.get()?.kept.clone());
+                    workspace.keep_files(id, &profile_id, &ran, kept, cx);
                     workspace.land_agent_read(id, &profile_id, ran, cx);
                 });
             }
@@ -1183,6 +1226,48 @@ impl Workspace {
             }
             None => false,
         }
+    }
+
+    /// Hold the files a call read for the next one, unless the call failed: an
+    /// error can end the read-only transaction the rows are held in.
+    fn keep_files(
+        &mut self,
+        id: CallId,
+        profile_id: &str,
+        ran: &Ran,
+        kept: Option<KeptFiles>,
+        cx: &mut Context<Self>,
+    ) {
+        let ended_well = matches!(
+            ran,
+            Ran::Done { result: Ok(_), .. } | Ran::Listed { listed: Ok(_), .. }
+        );
+        let (true, Some(kept)) = (ended_well, kept) else {
+            return;
+        };
+        let Some(lane) = self
+            .agent
+            .lanes
+            .get_mut(profile_id)
+            .filter(|lane| lane.running.as_ref().is_some_and(|call| call.id == id))
+        else {
+            return;
+        };
+        let profile_id = profile_id.to_string();
+        let expiry = cx.spawn(async move |workspace, cx| {
+            cx.background_executor().timer(FILES_KEPT).await;
+            _ = workspace.update(cx, |workspace, cx| {
+                if let Some(lane) = workspace.agent.lanes.get_mut(&profile_id) {
+                    // Freeing many rows takes a while, so not on this thread.
+                    if let Some((kept, expiry)) = lane.files.take() {
+                        expiry.detach();
+                        spawn_blocking(cx.background_executor(), move || drop(kept)).detach();
+                    }
+                    workspace.start_next(&profile_id, cx);
+                }
+            });
+        });
+        lane.files = Some((kept, expiry));
     }
 
     /// Take what a read came back with: keep its connection and answer. A read

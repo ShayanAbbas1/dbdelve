@@ -724,9 +724,10 @@ datasets to review each statement. Reopen saved data through **Dashboard** →
 **Interactive boards**. Opening the layout does not contact the database.
 If a startup script ran when you connected, boards created from your grid
 save snapshots only. A separate refresh connection would omit that script
-and could resolve the same SQL differently. Open DuckDB files and database
-files over SSH also produce snapshots only. Their sharing permissions
-belong to the current session.
+and could resolve the same SQL differently. Boards created from a grid on a
+temporary DuckDB connection, and database files over SSH, also save snapshots
+only. A board an agent draws from shared data files can be refreshed while
+those files stay shared.
 
 After switching databases or schemas, wait for the switch to finish and
 rerun the query before creating a refreshable board. If the switch failed,

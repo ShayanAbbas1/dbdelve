@@ -125,9 +125,7 @@ impl Workspace {
         let ready = self.attachment_profile().is_some_and(|index| {
             let profile = &self.profiles[index];
             self.in_chat_scope(&call.args, &profile.id)
-                && files
-                    .iter()
-                    .all(|path| profile.agent_files().any(|file| file.path() == path))
+                && files.iter().all(|path| profile.shares_file(path))
                 && (self.active == Some(index)
                     || self.settings.agent_policy.get(PolicyRow::OpenTabs) == PolicyLevel::Auto)
         });
@@ -233,7 +231,14 @@ impl Workspace {
             Some(index) => index,
             // Nobody approved anything on the way here without a decision, so
             // a file unshared meanwhile is asked about again, not shared.
-            None if decision.is_none() => {
+            // One shared before and back at its path is still shared.
+            None if decision.is_none()
+                && !self.attachment_profile().is_some_and(|index| {
+                    files
+                        .iter()
+                        .all(|file| self.profiles[index].shares_file(file.path()))
+                }) =>
+            {
                 let text = "File access changed. Send the request again.".into();
                 return self.answer_files(call, decision, Status::Rejected, text);
             }

@@ -194,11 +194,57 @@ fn same_snapshot(before: &Metadata, after: &Metadata) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if (after.ctime(), after.ctime_nsec()) != (before.ctime(), before.ctime_nsec()) {
+        let identity = |m: &Metadata| (m.dev(), m.ino(), m.ctime(), m.ctime_nsec());
+        if identity(after) != identity(before) {
             return false;
         }
     }
     after.len() == before.len() && after.modified().ok() == before.modified().ok()
+}
+
+/// What a connection holding shared files read them as, so a later statement
+/// can use the copy while it is still what the paths hold.
+#[cfg(feature = "desktop")]
+#[derive(Clone)]
+pub(crate) struct Snapshot(Vec<(DataFile, Metadata)>);
+
+#[cfg(feature = "desktop")]
+impl Snapshot {
+    /// The most source bytes whose rows are worth holding on to.
+    const MOST_BYTES: u64 = 256 * 1024 * 1024;
+
+    /// Of the files `sql` names, looked at before they are read. `None` where
+    /// the copy is not to be kept: too large, or a DuckDB database, whose
+    /// attachment would lock its owner out of writing to it.
+    pub(crate) fn before(files: &[DataFile], sql: &str) -> Option<Self> {
+        let named = files
+            .iter()
+            .filter(|file| file.named_in(sql))
+            .map(|file| Some((file.clone(), file.path.metadata().ok()?)))
+            .collect::<Option<Vec<_>>>()?;
+        (!named.is_empty()
+            && named.iter().all(|(file, _)| file.reader != DATABASE)
+            && named.iter().map(|(_, seen)| seen.len()).sum::<u64>() <= Self::MOST_BYTES)
+            .then_some(Self(named))
+    }
+
+    /// Whether the copy answers `sql` as a fresh read of `granted` would. Every
+    /// file in it must still be granted, named by `sql` or not: a function can
+    /// reach a table no text names.
+    pub(crate) fn serves(&self, granted: &[DataFile], sql: &str) -> bool {
+        let holds = |file: &DataFile| self.0.iter().any(|(held, _)| held.path == file.path);
+        let mut named = granted.iter().filter(|file| file.named_in(sql)).peekable();
+        named.peek().is_some()
+            && named.all(holds)
+            && self.0.iter().all(|(held, seen)| {
+                granted.iter().any(|file| file.path == held.path)
+                    && held.current()
+                    && held
+                        .path
+                        .metadata()
+                        .is_ok_and(|now| same_snapshot(seen, &now))
+            })
+    }
 }
 
 impl PickedFile {

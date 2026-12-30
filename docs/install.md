@@ -691,12 +691,17 @@ DuckDB file.
   what agents read there. Remove a file under **AI Features → Connections
   agents can reach**.
 - If a file is missing or damaged, the others keep working and the agent is
-  told which one failed.
+  told which one failed. A missing file comes back once it is at its path
+  again, without a new approval.
 - DBDelve reads a file only when a query names it. Very large CSV or JSON
   files can hit the 30-second limit. Convert them to Parquet or a DuckDB
   database.
-- Dashboards from files are snapshots. Ask the agent to run the queries again
-  for updated rows.
+- **Refresh** on the dashboard reads the files again, so tonight's export
+  updates yesterday's dashboard. Choose **Save with refresh** to keep that
+  after you close it. It works while the files are shared.
+- To make follow-up questions faster, DBDelve keeps the rows it just read in
+  memory for up to two minutes, for up to 256 MB of files. If a file changes,
+  the next query reads it again.
 
 ### Share files you already have open
 
@@ -714,7 +719,7 @@ access. The picker disables an unavailable shared connection and
 `main`, then use the returned names in ordinary SELECTs or joins. Each
 name starts with `file_` and includes a suffix that distinguishes files
 with the same name. The agent can build a dashboard from a query preview.
-These dashboards are snapshots. Run a new query for updated rows.
+**Refresh** on the dashboard reads the files again.
 
 - Each call reads a fresh copy of the shared files. In-memory tables, views,
   attached databases and query buffers stay private. The normal policies

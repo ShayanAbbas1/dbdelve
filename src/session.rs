@@ -398,6 +398,12 @@ impl Profile {
             .map(|grant| crate::sql_file::file_name(&grant.path))
     }
 
+    /// Whether the user has shared the file at `path`, there now or not.
+    pub(crate) fn shares_file(&self, path: &std::path::Path) -> bool {
+        self.agent_files().any(|file| file.path() == path)
+            || self.file_grants.iter().any(|grant| grant.path == path)
+    }
+
     pub(crate) fn clear_file_grants(&mut self) {
         self.attached_files.clear();
         self.file_grants.clear();

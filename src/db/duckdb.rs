@@ -2558,6 +2558,43 @@ mod tests {
     }
 
     #[test]
+    fn a_kept_copy_of_agent_files_serves_only_what_a_fresh_read_would_answer() {
+        use crate::db::data_file::{DataFile, Snapshot};
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        for name in ["a.csv", "b.csv"] {
+            std::fs::write(path(name), "n\n1\n2\n3\n").unwrap();
+        }
+        duckdb::Connection::open(path("shop.duckdb")).unwrap();
+        let files = ["a.csv", "b.csv", "shop.duckdb"].map(|n| DataFile::picked(&path(n)).unwrap());
+        let [a, b, shop] = files
+            .each_ref()
+            .map(|f| format!("SELECT n FROM {}", f.relation));
+        let both = format!("{a} UNION ALL {b}");
+        let kept = Snapshot::before(&files, &both).unwrap();
+        let (db, _) = Connection::open_agent_files(&files, Some(&both), 30).unwrap();
+        assert!(kept.serves(&files, &a) && kept.serves(&files, &both));
+        // A read stopped at its limit leaves the copy fit for the next one.
+        let capped = Fetch {
+            limit: Some(1),
+            reads_only: true,
+            ..Default::default()
+        };
+        assert_eq!(db.query(&both, capped).unwrap().rows.len(), 1);
+        assert_eq!(db.query(&a, Fetch::default()).unwrap().rows.len(), 3);
+
+        assert!(!kept.serves(&files, &shop), "a file it does not hold");
+        assert!(!kept.serves(&files, "SELECT 1"), "may reach any file");
+        // One no longer shared must not stay readable through a function.
+        assert!(!kept.serves(&files[..1], &a));
+        std::fs::write(path("b.csv"), "n\n4\n").unwrap();
+        assert!(!kept.serves(&files, &a));
+        // Keeping an attached database would lock its owner out.
+        assert!(Snapshot::before(&files, &shop).is_none());
+        assert!(Snapshot::before(&files, "SELECT 1").is_none());
+    }
+
+    #[test]
     fn agent_files_attach_duckdb_databases_read_only_beside_data_files() {
         use crate::db::data_file::DataFile;
         let dir = tempfile::tempdir().unwrap();

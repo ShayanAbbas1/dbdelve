@@ -26698,6 +26698,17 @@ fn chat_data_files_missing_source_does_not_block_an_unrelated_grant(cx: &mut Tes
         workspace.read_with(cx, |w, _| {
             assert!(w.profiles[2].checked_agent_refusal().is_none())
         });
+        // Missing at a launch, it is found again when the window comes back.
+        let (workspace, cx) = relaunch_closing(workspace, cx);
+        cx.executor().allow_parking();
+        settle(cx);
+        let absent = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |w, _| w.profiles[2].absent_files().count())
+        };
+        assert_eq!(absent(cx), 1);
+        std::fs::write(&first, "n\n1234\n").unwrap();
+        workspace.update(cx, |w, cx| w.look_for_missing_shared_files(cx));
+        drive_until(cx, |cx| absent(cx) == 0);
         quit(workspace, cx);
     });
 }
@@ -27667,7 +27678,15 @@ fn agent_files_require_consent_and_feed_a_dashboard_through_mcp(cx: &mut TestApp
             joined.contains("Robin") && joined.contains("12"),
             "{joined}"
         );
-        workspace.read_with(cx, |w, _| assert!(!w.agent.lanes.contains_key("files")));
+        // The rows are held for the next statement, and not for long.
+        let held = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |w, _| w.agent.lanes.contains_key("files"))
+        };
+        assert!(held(cx));
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(121));
+        settle(cx);
+        assert!(!held(cx));
         std::fs::remove_file(&second).unwrap();
         assert!(list(cx).contains("1 shared file is moved"));
         let listed = tables(cx);
@@ -27786,6 +27805,17 @@ fn agent_files_opened_by_path_reach_a_dashboard_and_stay_shared(cx: &mut TestApp
         std::fs::remove_file(root.join("month_1.csv")).unwrap();
         std::fs::write(root.join("month_1.csv"), "id,amount\n1,101\n").unwrap();
         assert!(read(cx).contains(r#"["Robin",136]"#));
+        // Refresh draws the same dashboard from the new file.
+        click_selector(cx, "board-refresh");
+        click_selector(cx, "board-refresh-confirm");
+        drive_until(cx, |cx| {
+            workspace.read_with(cx, |w, _| !w.board().unwrap().refresh_pending())
+        });
+        workspace.read_with(cx, |w, _| {
+            let board = w.board().unwrap();
+            assert_eq!(board.refresh_error(), None);
+            assert_eq!(board.first_cells(), [Some("Robin"), Some("136")]);
+        });
         std::fs::write(root.join("month_2.csv"), "id,amount\n1,202\n").unwrap();
         std::fs::remove_file(root.join("broken.parquet")).unwrap();
         let (workspace, cx) = relaunch_closing(workspace, cx);
@@ -27804,6 +27834,17 @@ fn agent_files_opened_by_path_reach_a_dashboard_and_stay_shared(cx: &mut TestApp
             listed.contains("Shared file broken.parquet was missing"),
             "{listed}"
         );
+        // Back at its path, it is still shared, and nobody is asked again.
+        std::fs::write(root.join("broken.parquet"), "malformed").unwrap();
+        let back = standalone_session(crate::agent::socket_path().unwrap())(
+            "open_files",
+            json!({"paths": [root.join("broken.parquet"), root.join("month_1.csv")]}),
+        );
+        let back = dashboard_mcp_reply(&workspace, cx, back);
+        assert!(back.starts_with("status: executed"), "{back}");
+        workspace.read_with(cx, |w, _| {
+            assert_eq!(w.profile().unwrap().absent_files().count(), 0)
+        });
         quit(workspace, cx);
     });
 }

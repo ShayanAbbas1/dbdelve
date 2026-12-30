@@ -1169,7 +1169,21 @@ impl Workspace {
 
     /// Verify saved identities on a worker, without replaying editor SQL.
     /// An editor is an opening of a tab. Its numeric id can be reused.
+    /// Look again for shared files that were missing: a drive plugged in while
+    /// the user was away needs no restart. Says nothing if they still are.
+    pub(super) fn look_for_missing_shared_files(&mut self, cx: &mut Context<Self>) {
+        for index in 0..self.profiles.len() {
+            if self.profiles[index].absent_files().next().is_some() {
+                self.find_data_files(index, true, cx);
+            }
+        }
+    }
+
     pub(super) fn restore_data_files(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.find_data_files(index, false, cx);
+    }
+
+    fn find_data_files(&mut self, index: usize, again: bool, cx: &mut Context<Self>) {
         let profile = &self.profiles[index];
         if !profile.config.lives_with_its_connection() {
             return;
@@ -1193,6 +1207,7 @@ impl Workspace {
                 .file_grants
                 .iter()
                 .filter(|grant| grant.tab.is_none())
+                .filter(|grant| !profile.agent_files().any(|file| file.path() == grant.path))
                 .cloned()
                 .map(|g| (None, g)),
         );
@@ -1248,8 +1263,8 @@ impl Workspace {
                 if changed {
                     w.reject_calls_for(&id, cx);
                 }
-                if failed {
-                    w.note("Some shared files are missing. They come back once they are where they were and DBDelve restarts, or attach them again.".into(), cx);
+                if failed && !again {
+                    w.note("Some shared files are missing. They come back once they are where they were.".into(), cx);
                 }
                 cx.notify();
             });

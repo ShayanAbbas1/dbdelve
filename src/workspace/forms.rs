@@ -6625,9 +6625,28 @@ impl Workspace {
                 rename.error.clone(),
             )
         });
+        let shared_files = profile.agent_files().count() + profile.absent_files().count();
         let message = match &profile.catalog {
             CatalogState::Loading => Some(("Loading database objects…".to_string(), t.text_muted)),
             CatalogState::Failed(message) => Some((message.clone(), t.danger)),
+            // Their tables are on the agents' own connection, so without this
+            // a connection made to share files looks like it holds nothing.
+            CatalogState::Loaded(catalog, _)
+                if catalog.schemas.is_empty() && profile.chat_files && shared_files > 0 =>
+            {
+                Some((
+                    format!(
+                        "{} shared with agents. Manage {} in AI Features.",
+                        if shared_files == 1 {
+                            "1 file".to_owned()
+                        } else {
+                            format!("{shared_files} files")
+                        },
+                        if shared_files == 1 { "it" } else { "them" }
+                    ),
+                    t.text_muted,
+                ))
+            }
             CatalogState::Loaded(catalog, _) if catalog.schemas.is_empty() => Some((
                 crate::sidebar::empty_catalog_line(
                     profile.config.target().levels(),

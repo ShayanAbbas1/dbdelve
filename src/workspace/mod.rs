@@ -1303,6 +1303,7 @@ impl Workspace {
             if window.is_window_active() {
                 workspace.check_front_file(window, cx);
                 workspace.look_at_recent_files(cx);
+                workspace.look_for_missing_shared_files(cx);
                 workspace.refresh_installed_drivers(cx);
             } else if let Some(capture) = &mut workspace.rebinding {
                 // A release in another window never reaches this one.

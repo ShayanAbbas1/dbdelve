@@ -36,6 +36,7 @@ const INVALID: &str = "The saved boards could not be read. The file was left unc
 const LARGE: &str = "Use up to 100,000 approved rows per dataset and 512 columns and 4 MiB across the board. Aggregate larger results in SQL.";
 const CHANGED: &str =
     "The connection, database or schema changed. Reopen the original connection to refresh.";
+const NOT_SHARED: &str = "This board's files are no longer shared, or are missing. Share them again in AI Features to refresh.";
 const NO_OWNER: &str =
     "The saved connection is missing, ambiguous or changed. Reopen it before saving or refreshing.";
 const REFUSED: &str =
@@ -463,22 +464,12 @@ pub(super) struct Source {
 }
 
 fn allowed(config: &ConnectionConfig, statement: &str, version: Option<u32>) -> bool {
-    let engine = config.engine();
     statement.len() <= MAX_SQL_BYTES
         && !statement.contains('\0')
-        // Open file grants are session-only. A saved query cannot
-        // reproduce them, so these boards keep their snapshot only.
-        && !config.lives_with_its_connection()
         && !config.session_only_visibility()
-        && sql::snapshot_read(engine, statement)
+        && sql::agent_snapshot_read(config, statement).is_ok()
         && matches!(
-            sql::agent_gate_on(
-                engine,
-                config.agent_reads_are_held(),
-                version,
-                statement,
-                Mode::ReadOnly
-            ),
+            sql::agent_gate_for(config, version, statement, Mode::ReadOnly),
             sql::AgentVerdict::Run
         )
 }
@@ -514,6 +505,11 @@ impl Source {
     pub(super) fn capture(profile: &Profile, cx: &App) -> Option<Self> {
         let connection = profile.connection()?;
         let session = &profile.session;
+        // A grid here reads the user's own in-memory tables, which a refresh,
+        // on a connection of shared files, would not find.
+        if profile.config.lives_with_its_connection() {
+            return None;
+        }
         // The separate read connection never runs the user's startup
         // script, which may have changed roles or name resolution.
         if !matches!(session.active_query()?, QueryState::Complete { .. })
@@ -823,8 +819,24 @@ impl Workspace {
         // A schema switch can return to the original name without opening
         // another connection. Results from before that switch are stale.
         let scope = profile.confirmed_scope();
-        let opening =
-            agent_read::open_agent(cx.background_executor(), config.clone(), profile.id.clone());
+        let files = config.lives_with_its_connection();
+        let opening = if files {
+            let files: Vec<_> = profile.agent_files().cloned().collect();
+            if files.is_empty() {
+                self.board_refreshed(revision, Err(NOT_SHARED.into()), cx);
+                return;
+            }
+            // Together, so every dataset is drawn from one reading of a file.
+            let named = sources.iter().map(|s| s.sql.as_str()).collect::<Vec<_>>();
+            let named = named.join("\n");
+            let timeout = agent_read::agent_timeout(config.statement_timeout());
+            spawn_blocking(cx.background_executor(), move || {
+                let (db, _) = Connection::open_agent_files(&files, Some(&named), timeout)?;
+                Ok((db, Vec::new()))
+            })
+        } else {
+            agent_read::open_agent(cx.background_executor(), config.clone(), profile.id.clone())
+        };
         cx.spawn(async move |workspace, cx| {
             let current = |w: &Workspace| {
                 w.profile().is_some_and(|p| {
@@ -840,9 +852,14 @@ impl Workspace {
             // Recheck between reads in case the board closed or the user
             // switched connections. Never publish an intermediate result.
             let data = async {
-                let (connection, _) = opening
-                    .await
-                    .map_err(|_| "Could not open a separate read connection for this board.")?;
+                let (connection, _) = opening.await.map_err(|error| {
+                    // Of a shared file this names the file and nothing private.
+                    if files {
+                        error.message
+                    } else {
+                        "Could not open a separate read connection for this board.".into()
+                    }
+                })?;
                 let mut lane = Some((connection, config));
                 let mut results = Vec::with_capacity(sources.len());
                 for (index, source) in sources.iter().enumerate() {

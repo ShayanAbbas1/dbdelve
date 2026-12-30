@@ -2211,6 +2211,14 @@ impl Studio {
     }
 
     #[cfg(test)]
+    pub(super) fn first_cells(&self) -> Vec<Option<&str>> {
+        let data = &self.canvas.as_ref().unwrap().board.data;
+        (0..data.columns.len())
+            .map(|at| data.rows[0].get(at))
+            .collect()
+    }
+
+    #[cfg(test)]
     pub(super) fn refresh_error(&self) -> Option<&str> {
         self.feedback.as_ref()?.as_ref().err().map(String::as_str)
     }

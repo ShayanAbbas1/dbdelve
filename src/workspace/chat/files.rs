@@ -647,7 +647,7 @@ impl Workspace {
     /// them for it, by name, while it waited.
     pub(in crate::workspace) fn add_files_to_chat(&mut self, index: usize) {
         let profile = &self.profiles[index];
-        let granted = profile.agent_files().map(|f| f.stamp.clone()).collect();
+        let granted = shared_stamps(profile);
         let id = profile.id.clone();
         if let Some(chat) = &mut self.chat {
             chat.connections.insert(id.clone());
@@ -715,18 +715,21 @@ impl Workspace {
     }
 }
 
+/// Every file shared on `profile`, those missing for now included: one that
+/// comes back must not read as access that changed.
+fn shared_stamps(profile: &Profile) -> HashSet<String> {
+    let missing = profile.file_grants.iter().map(|grant| &grant.stamp);
+    let present = profile.agent_files().map(|file| &file.stamp);
+    present.chain(missing).cloned().collect()
+}
+
 impl Chat {
     pub(super) fn capture_file_scope(&mut self, profiles: &[Profile]) {
         self.selected_files.clear();
         self.file_scope = profiles
             .iter()
             .filter(|p| self.connections.contains(&p.id) && p.config.lives_with_its_connection())
-            .map(|p| {
-                (
-                    p.id.clone(),
-                    p.agent_files().map(|f| f.stamp.clone()).collect(),
-                )
-            })
+            .map(|p| (p.id.clone(), shared_stamps(p)))
             .collect();
     }
 
