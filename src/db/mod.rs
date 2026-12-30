@@ -87,7 +87,7 @@ pub use graph::{GraphColumn, KeyTarget, SchemaGraph};
 #[cfg(test)]
 pub use graph::{GraphKey, GraphTable};
 pub use include::{Include, Shown, TableFilter};
-pub(crate) use include::{is_pattern, same_name};
+pub(crate) use include::{is_pattern, lists_only_itself, same_name};
 pub use password_command::{PasswordCommand, loggable_error};
 pub use plugin::Plugin;
 pub use properties::{Properties, Property};

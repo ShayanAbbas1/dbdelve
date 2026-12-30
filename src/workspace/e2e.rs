@@ -6805,6 +6805,45 @@ fn a_database_whose_name_reads_as_a_pattern_cannot_be_listed_alone(cx: &mut Test
 }
 
 #[gpui::test]
+fn a_database_whose_name_has_edge_spaces_cannot_be_listed_alone(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        crate::IGNORE_ENVIRONMENT.set(true);
+        let (workspace, cx) = launch(cx);
+        cx.executor().allow_parking();
+        cx.simulate_resize(gpui::size(gpui::px(1024.), gpui::px(1600.)));
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.new_connection_in(None, window, cx);
+            let form = workspace.form.as_mut().expect("the form is open");
+            form.set_target(crate::db::Target::built_in(Engine::Snowflake));
+        });
+        settle(cx);
+        // Only a quoted name keeps its spaces: the form trims the field.
+        set_form_value(&workspace, cx, |form| &form.database, "\" app \"");
+        click_selector(cx, "only-database");
+        workspace.read_with(cx, |workspace, _| {
+            let form = workspace.form.as_ref().expect("the form is open");
+            assert!(!form.only_database, "a saved entry is read back trimmed");
+        });
+        set_form_value(&workspace, cx, |form| &form.database, "app");
+        click_selector(cx, "only-database");
+        workspace.read_with(cx, |workspace, _| {
+            let form = workspace.form.as_ref().expect("the form is open");
+            let listed = |database: &str| {
+                form.only_database(&crate::db::ConnectionConfig::Snowflake(
+                    crate::db::SnowflakeConfig {
+                        database: database.into(),
+                        ..Default::default()
+                    },
+                ))
+            };
+            assert_eq!(listed("app").as_deref(), Some("APP"));
+            assert_eq!(listed("\" app \""), None);
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn a_filter_on_only_the_own_database_follows_it_to_another(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         crate::IGNORE_ENVIRONMENT.set(true);
@@ -6819,6 +6858,7 @@ fn a_filter_on_only_the_own_database_follows_it_to_another(cx: &mut TestAppConte
             profile("only", "[\"old\"]"),
             profile("more", "[\"old\", \"app*\"]"),
             profile("none", "[]"),
+            profile("spelled", "[\"OLD\"]"),
             profile("glob", "[\"app?\"]").replace("\"old\"", "\"app?\""),
         ]
         .concat();
@@ -6844,6 +6884,11 @@ fn a_filter_on_only_the_own_database_follows_it_to_another(cx: &mut TestAppConte
         assert_eq!(move_to("only", "new"), ["new"]);
         assert_eq!(move_to("more", "new"), ["old", "app*"]);
         assert!(move_to("none", "new").is_empty());
+        assert_eq!(
+            move_to("spelled", "new"),
+            ["new"],
+            "the filter ignores case, so its entry is still the own database"
+        );
         assert_eq!(
             move_to("only", "app*"),
             ["new"],

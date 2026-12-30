@@ -562,6 +562,13 @@ pub(crate) fn is_pattern(entry: &str) -> bool {
     entry.contains(['*', '?'])
 }
 
+/// Whether an entry spelled `name` lists that name alone, and still does once
+/// saved: a pattern lists others too, and edge whitespace is trimmed when the
+/// file is read back, leaving another name.
+pub(crate) fn lists_only_itself(name: &str) -> bool {
+    !name.is_empty() && name.trim() == name && !is_pattern(name)
+}
+
 /// Whether `name` is `pattern`: exact, or with `*` for any run of characters
 /// (none included) and `?` for any one. Case is ignored by Unicode simple
 /// lowercase of each character, and nothing else is normalized: a name is

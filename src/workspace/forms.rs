@@ -1702,8 +1702,8 @@ impl Workspace {
     /// The switch under the Database field that starts the profile with a
     /// filter on that database alone, where the form offers it. Drawn disabled
     /// while the field is blank rather than left out, or nobody who has yet to
-    /// fill the field in would learn that it exists; and while the name reads
-    /// as a pattern, which would list other databases too.
+    /// fill the field in would learn that it exists; and while no filter
+    /// entry could list the name alone.
     fn only_database_row(
         &self,
         form: &ConnectionForm,
@@ -1712,8 +1712,9 @@ impl Workspace {
     ) -> Option<AnyElement> {
         form.offers_only_database().then(|| {
             let database = form.database.read(cx).value();
-            let pattern = crate::db::is_pattern(&database);
-            let named = !database.trim().is_empty() && !pattern;
+            let database = database.trim();
+            // Unquoted, since spaces survive the trim only inside quotes.
+            let named = crate::db::lists_only_itself(&form.engine.unquote_identifier(database));
             ui::option_row(
                 "List only this database",
                 // No description: the row is always here while creating, and a
@@ -1727,10 +1728,10 @@ impl Workspace {
                     // The switch paints its own track, which the button's
                     // disabled style does not reach.
                     .when(!named, |switch| switch.opacity(0.5))
-                    .when(pattern, |switch| {
+                    .when(!named && !database.is_empty(), |switch| {
                         switch.tooltip(
-                            "Not available for a name containing * or ?: the database filter \
-                             reads them as wildcards, so other databases could be listed too",
+                            "Not available for a name that contains * or ?, or that starts or \
+                             ends with a space: the database filter could list other databases too",
                         )
                     })
                     .debug_selector(|| "only-database".into())
