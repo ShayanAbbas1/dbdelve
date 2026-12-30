@@ -1411,24 +1411,17 @@ impl Workspace {
             let inner = model::unscoped(id).map(|scoped| scoped.inner.to_string());
             match node.kind {
                 NodeKind::Connection | NodeKind::Database => {
-                    let Some((target, filterable, connected)) = state
-                        .profiles
-                        .iter()
-                        .find(|found| found.id == node.profile)
-                        .map(|found| {
-                            (
-                                found.config.target(),
-                                found.offers_filter(),
-                                found.connection().is_some(),
-                            )
-                        })
+                    let Some(profile) =
+                        state.profiles.iter().find(|found| found.id == node.profile)
                     else {
                         return menu;
                     };
+                    let target = profile.config.target();
+                    let filterable = profile.offers_filter();
                     let mut actions = node_actions(node.kind, &node.name, target);
                     actions.retain(|action| match action {
                         NodeAction::FilterDatabases => filterable,
-                        NodeAction::ServerReport(_) => connected,
+                        NodeAction::ServerReport(_) => profile.connection().is_some(),
                         NodeAction::FilterTables => state.table_scope_of(&node).is_some(),
                         _ => true,
                     });
