@@ -51,23 +51,10 @@ impl Workspace {
     pub(crate) fn toggle_sidebar(
         &mut self,
         _: &ToggleSidebar,
-        window: &mut Window,
+        _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.sidebar_hidden = !self.sidebar_hidden;
-        // Put away with the keyboard inside it, the sidebar would take the
-        // window's only dispatch path with it.
-        let held = self.explorer_focus.contains_focused(window, cx)
-            || self.profile().is_some_and(|profile| {
-                profile
-                    .session
-                    .explorer_filter
-                    .focus_handle(cx)
-                    .contains_focused(window, cx)
-            });
-        if self.sidebar_hidden && held {
-            self.refocus_front();
-        }
+        self.set_sidebar_hidden(!self.sidebar_hidden, cx);
         cx.notify();
     }
 
@@ -85,7 +72,7 @@ impl Workspace {
         if self.palette.is_some() || self.dialog_in_front.get().is_some() || self.form.is_some() {
             return;
         }
-        self.sidebar_hidden = false;
+        self.set_sidebar_hidden(false, cx);
         cx.notify();
         let Some(profile) = self.profile() else {
             return;

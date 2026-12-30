@@ -3282,6 +3282,78 @@ fn the_keyboard_moves_between_the_buffer_and_its_rows(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn hiding_the_sidebar_from_its_filter_keeps_shortcuts_live_without_motion(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        crate::IGNORE_ENVIRONMENT.set(true);
+        let (workspace, cx) = launch_with_settings(
+            cx,
+            "view_mode = \"complex\"\nsidebar_animation = false",
+            &sqlite_profile("e2e", "E2E", ""),
+        );
+        settle(cx);
+        workspace.update_in(cx, |workspace, window, cx| {
+            assert!(!workspace.settings.sidebar_animation);
+            workspace
+                .connections
+                .filter
+                .update(cx, |input, cx| input.focus(window, cx));
+        });
+        settle(cx);
+        cx.update(|window, cx| {
+            assert!(
+                workspace
+                    .read(cx)
+                    .connections
+                    .filter
+                    .focus_handle(cx)
+                    .is_focused(window)
+            );
+        });
+        cx.simulate_keystrokes("secondary-shift-s");
+        settle(cx);
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.sidebar_hidden);
+            assert!(workspace.sidebar_slide.is_none());
+        });
+
+        cx.simulate_keystrokes("secondary-k e");
+        settle(cx);
+        assert!(sidebar_has_keyboard(&workspace, cx));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn the_sidebar_releases_focus_that_returns_during_exit(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        crate::IGNORE_ENVIRONMENT.set(true);
+        let (workspace, cx) = launch_with_settings(
+            cx,
+            "view_mode = \"complex\"",
+            &sqlite_profile("e2e", "E2E", ""),
+        );
+        settle(cx);
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.toggle_sidebar(&crate::actions::ToggleSidebar, window, cx);
+            assert!(workspace.sidebar_slide.is_some());
+            let filter = workspace.connections.filter.clone();
+            filter.update(cx, |input, cx| input.focus(window, cx));
+            assert!(filter.focus_handle(cx).is_focused(window));
+            cx.set_reduce_motion(true);
+        });
+        settle(cx);
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.sidebar_hidden);
+            assert!(workspace.sidebar_slide.is_none());
+        });
+        cx.simulate_keystrokes("secondary-k e");
+        settle(cx);
+        assert!(sidebar_has_keyboard(&workspace, cx));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn the_sidebar_takes_the_keyboard_and_escape_hands_it_back(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite_holding(cx, "create table birds (name text);");

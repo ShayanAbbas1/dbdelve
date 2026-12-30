@@ -136,6 +136,7 @@ enum SettingId {
     SidebarShowHost,
     SidebarShowSizes,
     SidebarShowCounts,
+    SidebarAnimation,
     Font(FontSlot),
     /// A [`KeybindingSpec::id`].
     Keybinding(&'static str),
@@ -341,6 +342,14 @@ fn build_rows() -> Vec<SettingRow> {
              parentheses after the name, as (3 of 10) where a filter hides \
              some.",
             &["sidebar", "tree", "number", "total", "filter"],
+        ),
+        row(
+            SettingId::SidebarAnimation,
+            SettingsTab::General,
+            "Sidebar",
+            "Animate sidebar",
+            "Gradually reveal or hide the sidebar. Turn off for instant changes.",
+            &["motion", "animation", "transition", "toggle"],
         ),
         row(
             SettingId::CheckForUpdates,
@@ -1480,6 +1489,13 @@ fn render_control(
                 workspace.set_show_sizes(show, cx);
             }))
             .into_any_element(),
+        SettingId::SidebarAnimation => switch("sidebar-animation", settings.sidebar_animation, t)
+            .on_click(cx.listener(|workspace, _: &ClickEvent, _, cx| {
+                workspace.settings.sidebar_animation = !workspace.settings.sidebar_animation;
+                workspace.remember_profiles(cx);
+                cx.notify();
+            }))
+            .into_any_element(),
         SettingId::SidebarShowCounts => switch("sidebar-show-counts", settings.show_counts, t)
             .on_click(cx.listener(|workspace, _: &ClickEvent, _, cx| {
                 let show = !workspace.settings.show_counts;
@@ -2114,6 +2130,7 @@ mod tests {
         assert!(found("density").contains(&SettingId::SidebarDensity));
         assert!(found("host").contains(&SettingId::SidebarShowHost));
         assert!(found("sizes").contains(&SettingId::SidebarShowSizes));
+        assert!(found("motion").contains(&SettingId::SidebarAnimation));
         assert!(found("counts").contains(&SettingId::SidebarShowCounts));
     }
 

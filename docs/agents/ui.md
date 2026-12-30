@@ -125,7 +125,7 @@ counts the listed connections that have not loaded, which it could not search.
 
 Every row of the connections tree that counts what it holds (connection, database, schema, category, folder, project group, the Pinned group, Users and roles and its groups) draws the count right after its name, in parentheses, faint and small, as a note on the name (`sidebar::count_label`): `(286)`, or `(3 of 10)` only when the profile's filter left something out and the sidebar search box is empty. The right-hand column is the sizes' alone (and the connection's dot), so a header's total lines up with its rows' sizes. The count comes before the host because it describes the name, and the host gives way first; the count never shortens, so on a narrow sidebar the name ellipsizes with its count still after it. The palette's Filter databases… and Filter tables… hints read the same count bare (`sidebar::count_text`), and only while the tree draws it. `a_tinted_sidebar_row_reads_in_every_theme` is run over a row carrying a total.
 
-Settings > General > Sidebar carries four display settings, stored in
+Settings > General > Sidebar carries four tree display settings and the transition switch described under Animation. The tree settings are stored in
 `[settings]` (`sidebar_density`, `sidebar_show_host`, `sidebar_show_sizes`,
 `sidebar_show_counts`, each absent when never set, which reads as on). Density (Compact, Standard, Comfortable: row height and
 indent step 22/12, 26/14 and 30/16 px) is the connections tree's alone: the
@@ -496,8 +496,15 @@ The redraw hazard, the one that costs CPU, is in `AGENTS.md`, "GPUI hazards". Th
 
 ## Animation
 
-There is no motion system of DBDelve's own: no transitions, no shared easing
-curves, and hover states are instant. These things move:
+Hover states are instant. These things move:
+
+- **Show and hide sidebar** in both modes use a 180 ms ease-out. Settings >
+  General > Sidebar > Animate sidebar (`sidebar_animation`, on when absent)
+  and GPUI's `reduce_motion` can each skip it. The workspace samples
+  `SidebarSlide` by elapsed time and requests frames only while moving.
+  A reversal starts from the visible fraction. A clip reveals the tree at its
+  last measured width outside the resizable split so the split cannot mistake
+  a frame for a drag. Focus leaves on hide, before the tree unmounts.
 
 - **Query progress** in the results pane and status bar uses the same elapsed
   clock and Cancel button (`views::render_running`). The clock updates once a
