@@ -4147,6 +4147,16 @@ impl Workspace {
                             profile.session.drop_apply_review_of(tab);
                         }
                     }
+                    // Tab numbers are local to a profile. The user can
+                    // switch connections while the first page is in flight.
+                    if !lost
+                        && let Tab::Object(object) = tab
+                        && let Some(index) = workspace.profiles.iter().position(|p| {
+                            p.id == id && p.generation == generation && p.structure_after_preview(object)
+                        })
+                    {
+                        workspace.load_structure_on(index, object, cx);
+                    }
                     // The other side of the pair in `load_structure`: a run
                     // replaces the whole delegate, so a fresh grid has to be
                     // marked again from the structure the tab already holds.

@@ -1411,28 +1411,22 @@ impl Workspace {
             let inner = model::unscoped(id).map(|scoped| scoped.inner.to_string());
             match node.kind {
                 NodeKind::Connection | NodeKind::Database => {
-                    let Some((target, filterable, connected)) = state
-                        .profiles
-                        .iter()
-                        .find(|found| found.id == node.profile)
-                        .map(|found| {
-                            (
-                                found.config.target(),
-                                found.offers_filter(),
-                                found.connection().is_some(),
-                            )
-                        })
+                    let Some(profile) =
+                        state.profiles.iter().find(|found| found.id == node.profile)
                     else {
                         return menu;
                     };
+                    let target = profile.config.target();
+                    let filterable = profile.offers_filter();
                     let mut actions = node_actions(node.kind, &node.name, target);
                     actions.retain(|action| match action {
                         NodeAction::FilterDatabases => filterable,
-                        NodeAction::ServerReport(_) => connected,
+                        NodeAction::ServerReport(_) => profile.connection().is_some(),
                         NodeAction::FilterTables => state.table_scope_of(&node).is_some(),
                         _ => true,
                     });
-                    node_items(menu, &node, actions, &menu_workspace)
+                    let menu = node_items(menu, &node, actions, &menu_workspace);
+                    super::database_tools::tools_menu(menu, &node, &menu_workspace, window, cx)
                 }
                 // A row of one connection's own rows: the menu simple mode
                 // draws for it.

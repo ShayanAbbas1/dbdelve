@@ -378,6 +378,9 @@ impl Workspace {
                             })
                             .into_any_element(),
                     );
+                    if id == "database" {
+                        connection.extend(self.only_database_row(form, t, cx));
+                    }
                 }
             }
             Fields::Warehouse => {
@@ -398,15 +401,19 @@ impl Workspace {
                             bare(&form.database),
                             t,
                         ),
-                        field_row(
-                            "password",
-                            "Access token",
-                            &form.password,
-                            secret_field(form, SecretField::Password, t, cx),
-                            t,
-                        ),
                     ]
                     .map(IntoElement::into_any_element),
+                );
+                connection.extend(self.only_database_row(form, t, cx));
+                connection.push(
+                    field_row(
+                        "password",
+                        "Access token",
+                        &form.password,
+                        secret_field(form, SecretField::Password, t, cx),
+                        t,
+                    )
+                    .into_any_element(),
                 );
             }
             Fields::Server => {
@@ -458,6 +465,7 @@ impl Workspace {
                     )
                     .into_any_element(),
                 );
+                connection.extend(self.only_database_row(form, t, cx));
                 let aws_iam = form.uses_aws_iam(cx);
                 if form.target().takes_aws_iam() {
                     connection.push(
@@ -1689,6 +1697,54 @@ impl Workspace {
             },
             cx,
         )
+    }
+
+    /// The switch under the Database field that starts the profile with a
+    /// filter on that database alone, where the form offers it. Drawn disabled
+    /// while the field is blank rather than left out, or nobody who has yet to
+    /// fill the field in would learn that it exists; and while no filter
+    /// entry could list the name alone.
+    fn only_database_row(
+        &self,
+        form: &ConnectionForm,
+        t: Theme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        form.offers_only_database().then(|| {
+            let database = form.database.read(cx).value();
+            let database = database.trim();
+            // Unquoted, since spaces survive the trim only inside quotes.
+            let named = crate::db::lists_only_itself(&form.engine.unquote_identifier(database));
+            ui::option_row(
+                "List only this database",
+                // No description: the row is always here while creating, and a
+                // taller one pushes the tunnel choice below a small window.
+                None,
+                ui::switch("only-database", form.only_database && named, t)
+                    // The title is beside the button, not in it.
+                    .accessibility_label("List only this database")
+                    .toggled(form.only_database && named)
+                    .disabled(!named)
+                    // The switch paints its own track, which the button's
+                    // disabled style does not reach.
+                    .when(!named, |switch| switch.opacity(0.5))
+                    .when(!named && !database.is_empty(), |switch| {
+                        switch.tooltip(
+                            "Not available for a name that contains * or ?, or that starts or \
+                             ends with a space: the database filter could list other databases too",
+                        )
+                    })
+                    .debug_selector(|| "only-database".into())
+                    .on_click(cx.listener(|workspace, _, _, cx| {
+                        if let Some(form) = &mut workspace.form {
+                            form.only_database = !form.only_database;
+                            cx.notify();
+                        }
+                    })),
+                t,
+            )
+            .into_any_element()
+        })
     }
 
     /// How the login proves who it is. The choice is the mechanism in the
@@ -6846,6 +6902,13 @@ pub(super) fn explorer_menu(
             *action != NodeAction::FilterTables || state.table_scope_of(&node).is_some()
         });
         let menu = node_items(menu, &node, actions, workspace);
+        let menu = if target.levels() == crate::db::Levels::DatabaseIsSchema
+            || (elsewhere.is_none() && state.view_mode() == crate::sidebar::ViewMode::Simple)
+        {
+            super::database_tools::tools_menu(menu, &node, workspace, window, cx)
+        } else {
+            menu
+        };
         // Last, below the node's own actions. The export reads the
         // connection's own database, so another one's schemas offer none.
         if !is_schema_row(&row.id) || elsewhere.is_some() || target.exports_schema().is_none() {
@@ -7035,7 +7098,17 @@ pub(super) fn explorer_menu(
                     }
                 })
         });
-    with_shortcuts(menu, window, cx)
+    let menu = with_shortcuts(menu, window, cx);
+    if elsewhere.is_none() && kind == crate::db::RelationKind::Table && target.copies_table() {
+        node_items(
+            menu.separator(),
+            &node,
+            vec![NodeAction::DuplicateTable, NodeAction::CopyTableTo],
+            workspace,
+        )
+    } else {
+        menu
+    }
 }
 
 /// Whether `id` is a row [`shortcut_row_menu`] draws the menu of: a saved

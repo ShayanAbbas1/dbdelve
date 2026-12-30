@@ -478,6 +478,8 @@ impl NodeKind {
 /// One thing a node offers, from its menu and the palette alike.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum NodeAction {
+    DuplicateTable,
+    CopyTableTo,
     NewQueryHere,
     /// The name as the catalog lists it, so what is copied is what is read.
     CopyName(String),
@@ -535,6 +537,9 @@ pub(crate) fn node_actions(kind: NodeKind, name: &str, target: Target) -> Vec<No
             if target.lists_roles() {
                 actions.push(NodeAction::ShowGrants);
             }
+            if kind == NodeKind::Relation(RelationKind::Table) && target.copies_table() {
+                actions.extend([NodeAction::DuplicateTable, NodeAction::CopyTableTo]);
+            }
             actions
         }
         NodeKind::Routine => vec![copy, NodeAction::CopyDdl, NodeAction::ShowDdl],
@@ -545,14 +550,16 @@ impl NodeAction {
     /// What a menu and the palette call it.
     pub(crate) fn label(&self) -> &'static str {
         match self {
+            NodeAction::DuplicateTable => "Duplicate Table…",
+            NodeAction::CopyTableTo => "Copy Table To…",
             NodeAction::NewQueryHere => "New Query Here",
             NodeAction::CopyName(_) => "Copy Name",
             NodeAction::CopyDdl => "Copy DDL",
             NodeAction::ShowDdl => "Show DDL",
             NodeAction::ShowGrants => "Show Grants",
             NodeAction::Refresh => "Refresh",
-            NodeAction::FilterDatabases => "Filter Databases",
-            NodeAction::FilterTables => "Filter Tables",
+            NodeAction::FilterDatabases => "Filter Databases…",
+            NodeAction::FilterTables => "Filter Tables…",
             NodeAction::ServerReport(report) => report.label,
         }
     }
@@ -3468,16 +3475,33 @@ mod tests {
         let copy = || NodeAction::CopyName("birds".into());
         assert_eq!(
             on(table, Engine::Postgres),
-            [copy(), NodeAction::ShowDdl, NodeAction::ShowGrants]
+            [
+                copy(),
+                NodeAction::ShowDdl,
+                NodeAction::ShowGrants,
+                NodeAction::DuplicateTable,
+                NodeAction::CopyTableTo
+            ]
         );
         assert_eq!(
             on(table, Engine::MySql),
-            [copy(), NodeAction::ShowDdl, NodeAction::ShowGrants],
+            [
+                copy(),
+                NodeAction::ShowDdl,
+                NodeAction::ShowGrants,
+                NodeAction::DuplicateTable,
+                NodeAction::CopyTableTo
+            ],
             "a target that lists roles shows grants, whether or not it edits them"
         );
         assert_eq!(
             on(table, Engine::Sqlite),
-            [copy(), NodeAction::ShowDdl],
+            [
+                copy(),
+                NodeAction::ShowDdl,
+                NodeAction::DuplicateTable,
+                NodeAction::CopyTableTo
+            ],
             "a target that lists no roles shows no grants"
         );
         assert_eq!(
@@ -3568,11 +3592,11 @@ mod tests {
         );
         assert_eq!(
             role_node_actions(&role(true), Some(&read(true, None)), true),
-            [Edit, ShowGrants, ResetPassword, CopyDropRole, Deactivate]
+            [Edit, ShowGrants, ChangePassword, CopyDropRole, BlockLogin]
         );
         assert_eq!(
             role_node_actions(&role(true), Some(&read(false, Some(true))), true),
-            [Edit, ShowGrants, ResetPassword, CopyDropRole, Reactivate]
+            [Edit, ShowGrants, ChangePassword, CopyDropRole, AllowLogin]
         );
         assert_eq!(
             role_node_actions(&role(false), Some(&read(false, None)), true),

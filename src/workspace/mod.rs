@@ -11,8 +11,11 @@ mod agent_workspace;
 mod agent_write;
 mod cleanup;
 mod commands;
+mod database_tools;
 mod diagrams;
 mod driver_manager;
+pub(crate) use database_tools::{DatabaseTool, database_tools};
+mod duplicate_database;
 #[cfg(test)]
 mod e2e;
 mod editing;
@@ -533,7 +536,7 @@ pub(crate) struct Workspace {
     /// Numbers each picker open, so a listing that lands after the dialog
     /// closed, or after another went up, is not applied.
     pub(crate) last_filter_request: u64,
-    /// The New User, New Role, Edit or Reset Password dialog.
+    /// The New User, New Role, Edit or Change Password dialog.
     pub(crate) role_form: Option<RoleForm>,
     /// The CSV Options dialog. The workspace's, not a connection's: the
     /// options are app-wide.
@@ -2716,6 +2719,23 @@ impl Render for Workspace {
                         }),
                 )
         });
+        let native_status = profile.session.native_job.as_ref().map(|job| {
+            let cancelling = job.cancel.load(std::sync::atomic::Ordering::Relaxed);
+            let label = if cancelling {
+                "Cancelling…"
+            } else if job.tool == db::NativeTool::Restore {
+                "Restoring · Cancel"
+            } else {
+                "Backing up · Cancel"
+            };
+            let cancel = job.cancel.clone();
+            button("cancel-native", label, Tone::Primary, Control::Compact, t)
+                .disabled(cancelling)
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                    cx.notify();
+                }))
+        });
         let query_status = match profile.session.active_query() {
             Some(QueryState::Complete {
                 rows,
@@ -2778,13 +2798,22 @@ impl Render for Workspace {
         // status line in green shouts about being connected, which is the
         // least interesting thing dbdelve can tell you.
         let status_group = div()
+            .id("status-connection")
             .flex()
             .items_center()
             .gap(px(layout::SPACE_SM))
             .min_w_0()
+            // On the dot too, which is all that is left of it in a narrow bar.
+            .tooltip({
+                let full = status.clone();
+                move |window, cx| {
+                    gpui_component::tooltip::Tooltip::new(full.clone()).build(window, cx)
+                }
+            })
             .child(ui::status_dot(t, &profile.state))
             .child(
                 div()
+                    .debug_selector(|| "status-connection".into())
                     .min_w_0()
                     .overflow_hidden()
                     .text_ellipsis()
@@ -2801,7 +2830,20 @@ impl Render for Workspace {
                 )
             });
         let (sidebar_status, inline_status) = if self.sidebar_hidden {
-            (None, Some(status_group))
+            // Connected, it only says where the connection points, so it gives
+            // way before the controls do, down to its dot: the ratio is large
+            // because flex shrinks everything at once, by weight. Any other
+            // state is news, and has Reconnect to keep in reach.
+            let connected = matches!(profile.state, ProfileState::Connected(_));
+            (
+                None,
+                Some(
+                    status_group
+                        .min_w(px(layout::SPACE_SM))
+                        .overflow_hidden()
+                        .when(connected, |group| group.flex_shrink(1000.)),
+                ),
+            )
         } else {
             (Some(status_group), None)
         };
@@ -2887,7 +2929,7 @@ impl Render for Workspace {
         // The status bar owns the content's bottom edge when it is there; a
         // notice line below the body does too. Only when nothing sits below
         // the body do its corners meet the frame.
-        let has_strip = export_status.is_some() || notice.is_some();
+        let has_strip = native_status.is_some() || export_status.is_some() || notice.is_some();
         let content_corners = if bar_has_content || has_strip {
             gpui::Corners::default()
         } else {
@@ -2933,9 +2975,20 @@ impl Render for Workspace {
                         .min_w_0()
                         .children(notice.as_deref().map(one_line)),
                 )
+                .children(native_status)
                 .children(export_status)
         });
 
+        // What each side of the paging controls keeps while the connection's
+        // path has width left to give: room for Tx and Sort on the left, and for
+        // Import, the format and Export on the right. The same for both, so the
+        // paging stays centred between them, and nothing while neither side has
+        // more than Tx to show.
+        let side = if has_results || paging.is_some() || structure_copies.is_some() {
+            px(layout::chrome(300.))
+        } else {
+            px(0.)
+        };
         let status_bar = bar_has_content.then(|| {
             div()
                 .debug_selector(|| "status-bar".into())
@@ -2962,6 +3015,7 @@ impl Render for Workspace {
                     div()
                         .debug_selector(|| "status-left".into())
                         .flex_1()
+                        .flex_basis(side)
                         .min_w_0()
                         .overflow_hidden()
                         .flex()
@@ -2985,15 +3039,19 @@ impl Render for Workspace {
                 // it sits at the middle of the bar whatever either holds.
                 .children(paging)
                 // One right-hand cluster taking the other half of that
-                // space, so the readout stays against the edge.
+                // space, so the readout stays against the edge. It clips from
+                // its left, so Export is the last to go.
                 //
                 // Each control appears only when it does something. A pair
                 // of buttons that do nothing is a pair to read past --
                 // see `apply_edits` for its `cmd+s` binding.
                 .child(
                     div()
+                        .debug_selector(|| "status-right".into())
                         .flex_1()
+                        .flex_basis(side)
                         .min_w_0()
+                        .overflow_hidden()
                         .justify_end()
                         .flex()
                         .items_center()

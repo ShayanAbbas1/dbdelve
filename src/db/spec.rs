@@ -1635,6 +1635,8 @@ pub(crate) const MYSQL: EngineSpec = EngineSpec {
         skip_duplicates: SkipDuplicates::OnDuplicateKey,
         generated_defaults: &[
             DefaultMarker::Exact("AUTO_INCREMENT"),
+            DefaultMarker::Exact("VIRTUAL GENERATED"),
+            DefaultMarker::Exact("STORED GENERATED"),
             DefaultMarker::Prefix("GENERATED ALWAYS AS ("),
         ],
         identity_defaults: &[DefaultMarker::Exact("AUTO_INCREMENT")],
@@ -1754,6 +1756,8 @@ pub(crate) const MARIADB: EngineSpec = EngineSpec {
         skip_duplicates: SkipDuplicates::OnDuplicateKey,
         generated_defaults: &[
             DefaultMarker::Exact("AUTO_INCREMENT"),
+            DefaultMarker::Exact("VIRTUAL GENERATED"),
+            DefaultMarker::Exact("STORED GENERATED"),
             DefaultMarker::Prefix("GENERATED ALWAYS AS ("),
         ],
         identity_defaults: &[DefaultMarker::Exact("AUTO_INCREMENT")],
