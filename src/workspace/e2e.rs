@@ -51159,6 +51159,31 @@ fn saving_a_new_connection_leaves_the_one_in_front_alone(cx: &mut TestAppContext
     });
 }
 
+#[gpui::test]
+fn saving_a_new_connection_preserves_a_notice_that_arrived_in_the_meantime(
+    cx: &mut TestAppContext,
+) {
+    store::tests::with_home(|| {
+        crate::IGNORE_ENVIRONMENT.set(true);
+        let (workspace, cx) = launch_on_sqlite(cx);
+        fill_sqlite_form(&workspace, cx, crate::sql::Mode::ReadOnly, "");
+        settle(cx);
+        workspace.update(cx, |workspace, cx| {
+            workspace.note("Export failed.".into(), cx)
+        });
+        click_selector(cx, "save-connection");
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.form.is_none());
+            assert_eq!(workspace.profiles.len(), 2);
+            assert_eq!(
+                workspace.profile().unwrap().session.notice.as_deref(),
+                Some("Export failed.")
+            );
+        });
+        quit(workspace, cx);
+    });
+}
+
 /// With nothing in front, the welcome surface stays and lists it to open.
 #[gpui::test]
 fn saving_the_first_connection_lists_it_on_the_welcome_surface(cx: &mut TestAppContext) {

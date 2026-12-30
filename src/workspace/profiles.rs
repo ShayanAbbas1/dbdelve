@@ -1360,10 +1360,14 @@ impl Workspace {
                 }
             }
             None => {
-                // The welcome surface lists the new connection; over another one
-                // nothing else says it was saved. Ahead of the write, whose own
-                // failure has to replace it.
-                if !connect && self.profile().is_some() {
+                // The welcome surface lists the new connection. In a session,
+                // leave room for an error that arrived while the form was open.
+                // A failure of the write itself must still replace the confirmation.
+                if !connect
+                    && self
+                        .profile()
+                        .is_some_and(|profile| profile.session.notice.is_none())
+                {
                     self.confirm(format!("Saved {name} without connecting."), cx);
                 }
                 let index =
