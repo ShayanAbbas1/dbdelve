@@ -65,6 +65,52 @@ pub(crate) struct NodeAnalysis {
     pub(crate) misestimate: Option<Misestimate>,
     /// Set on a `Gather` and every node beneath it.
     pub(crate) parallel: Option<Parallel>,
+    pub(crate) advice: Option<&'static Advice>,
+}
+
+/// Structural clues only. SQLite gives neither timings nor row counts, so
+/// a scan is never scored as slow or treated as proof of a missing index.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Advice {
+    pub(crate) label: &'static str,
+    pub(crate) tip: &'static str,
+    pub(crate) detail: &'static str,
+}
+
+fn sqlite_advice(engine: Engine, label: &str) -> Option<&'static Advice> {
+    if !engine.uses_sqlite_plan() {
+        return None;
+    }
+    match label {
+        "USE TEMP B-TREE FOR ORDER BY" => Some(&Advice {
+            label: "Temporary sort",
+            tip: "Check for an index that follows the ORDER BY columns and sort directions.",
+            detail: "SQLite plans to sort the result. For equality filters, try their columns first in a composite index, followed by the sort keys.",
+        }),
+        "USE TEMP B-TREE FOR GROUP BY" => Some(&Advice {
+            label: "Temporary grouping",
+            tip: "Check whether an index can bring rows with the same GROUP BY keys together.",
+            detail: "SQLite plans to build a temporary B-tree to group rows. Compare the plan with an index ordered by the grouping keys.",
+        }),
+        "USE TEMP B-TREE FOR DISTINCT" => Some(&Advice {
+            label: "Duplicate removal",
+            tip: "Check whether an index on the DISTINCT columns could avoid temporary storage.",
+            detail: "SQLite plans to track distinct values in a temporary B-tree. An ordered index may let it skip adjacent duplicates.",
+        }),
+        // Index scans, virtual tables and generated rows need different
+        // explanations. Avoid interpreting arbitrary text inside names.
+        _ => {
+            let name = label.strip_prefix("SCAN ")?;
+            if name.is_empty() || name.contains(char::is_whitespace) || name.starts_with('(') {
+                return None;
+            }
+            Some(&Advice {
+                label: "Scan",
+                tip: "If the query needs few rows, check indexes on filter and join columns.",
+                detail: "SQLite plans to scan this source. Scanning can be efficient for small tables or when most rows are needed.",
+            })
+        }
+    }
 }
 
 /// A row estimate that missed.
@@ -197,6 +243,7 @@ impl Analysis {
                     tier: share.map(Tier::of_share),
                     misestimate: misestimate(&plan.nodes, index, engine),
                     parallel: parallel[index],
+                    advice: sqlite_advice(engine, &plan.nodes[index].label),
                 }
             })
             .collect();
@@ -464,6 +511,31 @@ mod tests {
         db::{Row, rows},
         explain,
     };
+
+    #[test]
+    fn sqlite_advice_distinguishes_scan_and_sort_from_index_access() {
+        for label in [
+            "SEARCH sales USING INDEX by_region (region=?)",
+            "SCAN sales USING COVERING INDEX by_region",
+            "SCAN orders VIRTUAL TABLE INDEX 1:",
+            "SCAN CONSTANT ROW",
+            "SCAN 2 CONSTANT ROWS",
+            "SCAN (subquery-2)",
+            "SCAN ",
+            "USE TEMP B-TREE FOR ORDER BY extra",
+        ] {
+            assert!(sqlite_advice(Engine::Sqlite, label).is_none(), "{label}");
+        }
+        for (step, clue) in [
+            ("SCAN sales", "Scan"),
+            ("USE TEMP B-TREE FOR ORDER BY", "Temporary sort"),
+            ("USE TEMP B-TREE FOR GROUP BY", "Temporary grouping"),
+            ("USE TEMP B-TREE FOR DISTINCT", "Duplicate removal"),
+        ] {
+            assert_eq!(sqlite_advice(Engine::Sqlite, step).unwrap().label, clue);
+            assert!(sqlite_advice(Engine::Postgres, step).is_none());
+        }
+    }
 
     fn one_column(text: &str) -> Plan {
         explain::parse(

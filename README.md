@@ -141,7 +141,9 @@ engines above. Driver availability and features vary by platform.
   only when you run it.
 
 - **See the query plan** highlighted in its own pane, with bad row estimates
-  called out.
+  called out. On SQLite, Explain highlights simple scans and temporary
+  B-trees used for sorting, grouping or removing duplicates. Hover over a
+  label for indexing tips. SQLite reports the planned steps without timings.
 
   ![An Explain Analyze plan for a join: each node with its actual and estimated rows and time, and a ×76 misestimate flagged](assets/screenshots/query-plan.png)
 

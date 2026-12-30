@@ -1020,6 +1020,7 @@ fn render_plan(
 ) -> AnyElement {
     let t = *theme(cx);
     let code = fonts(cx).editor.clone();
+    let chrome = fonts(cx).chrome.clone();
     let syntax = cx.theme().highlight_theme.clone();
     let Explained {
         plan,
@@ -1115,6 +1116,32 @@ fn render_plan(
                             .text_color(t.text)
                             .child(plan_label(&node.label, &t)),
                     )
+                    .children(drawn.advice.map(|advice| {
+                        div()
+                            .debug_selector(move || format!("plan-advice-{index}"))
+                            .font_family(chrome.clone())
+                            .flex()
+                            .items_start()
+                            .gap(px(layout::SPACE_SM))
+                            .py(px(layout::SPACE_XS))
+                            .child(
+                                plan_chip(
+                                    plan_id("plan-advice", scope, index),
+                                    advice.label.into(),
+                                    t.accent.into(),
+                                    advice.detail.into(),
+                                )
+                                .flex_shrink_0(),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .whitespace_normal()
+                                    .text_color(t.text_muted)
+                                    .child(advice.tip),
+                            )
+                    }))
                     .children(node.detail.iter().map(|line| {
                         div()
                             .text_size(px(layout::chrome(layout::TEXT_XS)))

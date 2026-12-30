@@ -790,6 +790,15 @@ impl Engine {
         }
     }
 
+    /// The linked steps printed by SQLite's EXPLAIN QUERY PLAN have no
+    /// measured costs, but their operation names identify temporary work.
+    pub(crate) fn uses_sqlite_plan(self) -> bool {
+        matches!(
+            self.spec().sql.explain_plan,
+            Some(ExplainPrefix::ExplainQueryPlan)
+        )
+    }
+
     /// What the numbers in this engine's plans are, as the words the plan
     /// header says them in. A plan view names its engine and its basis from
     /// here and never asks which engine it is drawing (hard rule 4).
