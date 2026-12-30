@@ -6065,6 +6065,7 @@ impl Workspace {
                         Some(row_icon(t, icon::PROJECT).into_any_element()),
                         name,
                         false,
+                        true,
                         layout::SIDEBAR_DEFAULT_WIDTH / 2.,
                     )
                     .map(|button| Crumb::Project.picker(button, self, cx)),
@@ -6077,6 +6078,7 @@ impl Workspace {
                     t,
                     Some(active_logo),
                     active_name,
+                    false,
                     false,
                     layout::SIDEBAR_DEFAULT_WIDTH,
                 )
@@ -6106,6 +6108,7 @@ impl Workspace {
                 None,
                 label,
                 placeholder,
+                false,
                 layout::SIDEBAR_DEFAULT_WIDTH / 2.,
             )
         };
@@ -6152,7 +6155,9 @@ impl Workspace {
     ) -> gpui::Div {
         let workspace = cx.entity().downgrade();
         let rename_workspace = workspace.clone();
+        let nest_workspace = workspace.clone();
         let rename_name = name.to_string();
+        let nest_name = format!("{name}/");
         let delete_name = name.to_string();
         let pending = self.pending_project_deletion.as_deref() == Some(name);
         let held = self.welcome_project_focus(index, cx);
@@ -6169,6 +6174,22 @@ impl Workspace {
             })
             .child(
                 icon_button(
+                    ("nest-project", index),
+                    icon::ADD_TO_PROJECT,
+                    Tone::Quiet,
+                    Control::Inline,
+                    t,
+                )
+                .tooltip("New project in this one")
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    _ = nest_workspace.update(cx, |workspace, cx| {
+                        workspace.start_naming_project(None, nest_name.clone(), window, cx);
+                    });
+                }),
+            )
+            .child(
+                icon_button(
                     ("rename-project", index),
                     icon::RENAME,
                     Tone::Quiet,
@@ -6179,7 +6200,8 @@ impl Workspace {
                 .on_click(move |_, window, cx| {
                     cx.stop_propagation();
                     _ = rename_workspace.update(cx, |workspace, cx| {
-                        workspace.start_naming_project(Some(rename_name.clone()), window, cx);
+                        let name = rename_name.clone();
+                        workspace.start_naming_project(Some(name.clone()), name, window, cx);
                     });
                 }),
             )
@@ -7652,12 +7674,15 @@ pub(super) fn name_field(input: &Entity<InputState>) -> AnyElement {
 
 /// One step of the titlebar's path. The project, the connection, its database
 /// and its schema all look and hover alike, so the path reads as one thing.
+/// `keep_end` cuts a label that does not fit at its start: a nested project's
+/// own name is the last part of it.
 fn crumb(
     id: &'static str,
     t: Theme,
     marker: Option<AnyElement>,
     label: impl Into<gpui::SharedString>,
     placeholder: bool,
+    keep_end: bool,
     max_width: f32,
 ) -> Button {
     let label = label.into();
@@ -7679,6 +7704,7 @@ fn crumb(
                 .max_w(px(max_width))
                 .overflow_hidden()
                 .text_ellipsis()
+                .when(keep_end, |label| label.text_ellipsis_start())
                 .whitespace_nowrap()
                 .when(placeholder, |label| label.italic())
                 .child(label),

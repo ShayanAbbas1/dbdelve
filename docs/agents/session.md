@@ -11,7 +11,19 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   front (`Workspace::current_group`), never stored: it is what the titlebar
   names and what All in the palette and next/previous connection keep to.
   Tabs, saved queries and history stay per profile, which is what keeps
-  projects from mixing state. A project may hold no connections. The connection form's Project control
+  projects from mixing state. A project may hold no connections.
+  A project nests by name alone (`projects::within`): `Clients/Acme` sits in
+  `Clients` while there is one, so names stay the only key, two clients can
+  each hold a `Dev`, a cycle cannot be written, and an older build lists the
+  same projects flat and saves them back whole. The list is kept with every
+  project followed by the ones nested in it (`projects::in_tree_order`), which
+  is what every surface draws from: the trees show the last part of a name
+  (`projects::short_name`), a flat list, the titlebar and the agent the whole
+  of it. Renaming one renames what is nested in it, which is also how one is
+  moved (`Mode::NestProject`); deleting one moves what it held up a level. All
+  in the palette, next/previous connection, `view_mode` and `listing_scope`
+  read the project that holds the connection directly, never one above it.
+  The connection form's Project control
   (`Workspace::project_dropdown`) picks the project, new and edit alike: a new
   connection starts in the project its form was opened for
   (`ConnectionForm::project`), an edited one in its own, and "New project…"
@@ -290,7 +302,8 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   there are no projects and another group stands beside them), then under
   Projects each project as a row of its own -- folder tile, name, connection
   count, chevron -- with its connections indented beneath it on a hairline
-  guide, then Manage (New connection…, New project…) at the bottom whatever
+  guide and the projects nested in it below those, one guide a level
+  (`Item::depth`), then Manage (New connection…, New project…) at the bottom whatever
   is typed. Connection rows carry their engine's logo (in their colour when
   they have one), a status dot read as the row is drawn, and the one in
   front is marked current; an empty project holds one "New connection in…"
@@ -310,9 +323,9 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   folded is `Workspace::collapsed_projects`, by name, kept for the session,
   starting unfolded, and the project in front is unfolded whenever a palette
   opens. With something typed nothing is folded: a connection that matches
-  brings its project's row above it as context (highlighted only where the
-  project's own name matched), a project that matches brings every
-  connection it holds, the project holding the best match comes first, and
+  brings the row of every project it is in above it as context (highlighted
+  only where the project's own name matched), a project that matches brings
+  everything it holds, the project holding the best match comes first, and
   the list opens on the best match rather than on the context row above it.
   Rows are told apart by what they are (`palette::Group`, and a project's row
   by its command), never by the header's text, so a project called "Manage"

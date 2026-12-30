@@ -476,6 +476,7 @@ impl Workspace {
             PaletteMode::MoveToProject(index) => self.profiles.get(index).and_then(|profile| {
                 crate::palette::current_project_row(index, &profile.id, &self.projects)
             }),
+            PaletteMode::NestProject(at) => crate::palette::current_parent_row(at, &self.projects),
             PaletteMode::Database => self.profile().and_then(|profile| {
                 let databases = &profile.databases;
                 databases
@@ -503,7 +504,8 @@ impl Workspace {
         // it would take the first key typed after it closes.
         self.cancel_rebind(cx);
         if let Some(current) = self.current_group().map(str::to_string) {
-            self.collapsed_projects.remove(&current);
+            self.collapsed_projects
+                .retain(|folded| *folded != current && !projects::within(&current, folded));
         }
         let handle = cx.weak_entity();
         let palette = cx.new(|cx| Palette::new(mode, self, handle, window, cx));
@@ -1119,6 +1121,9 @@ impl Workspace {
             Command::MoveToProject(index, project) => {
                 self.move_to_project(index, project.as_deref(), cx)
             }
+            Command::ChooseParentProject(at) => {
+                self.open_palette(PaletteMode::NestProject(at), window, cx)
+            }
             Command::Confirm(target) => self.open_palette(PaletteMode::Confirm(target), window, cx),
             Command::RemoveConnection(index) => self.remove_profile(index, window, cx),
             Command::RemoveUnavailable(at) => self.remove_unavailable(at, cx),
@@ -1127,6 +1132,9 @@ impl Workspace {
                 self.open_palette(PaletteMode::Projects(verb), window, cx)
             }
             Command::NameProject(at) => self.open_palette(PaletteMode::NameProject(at), window, cx),
+            Command::NameProjectIn(at) => {
+                self.open_palette(PaletteMode::NameProjectIn(at), window, cx)
+            }
             Command::CreateProject(name) => self.create_project(name, cx),
             Command::RenameProject(old, name) => self.rename_project(&old, name, cx),
             Command::DeleteProject(name) => self.remove_project(&name, cx),

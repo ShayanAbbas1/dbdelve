@@ -574,8 +574,9 @@ impl Workspace {
     }
 
     /// The connections, grouped as the palette groups them: those in no
-    /// project, then each project with its own beneath it. A project with
-    /// none is a way into the form with itself already picked.
+    /// project, then each project with its own beneath it, and the projects
+    /// nested in it below those. A project with none is a way into the form
+    /// with itself already picked.
     fn render_welcome_connections(
         &self,
         t: Theme,
@@ -624,19 +625,19 @@ impl Workspace {
         if self.projects.is_empty() {
             return sections;
         }
-        let mut rows = Vec::new();
-        for (index, (project, members)) in self.projects.iter().zip(grouped).enumerate() {
-            let members: Vec<AnyElement> = members
+        // What each project is given by the ones nested in it, last first, and
+        // the first for the top level: from the last project to the first, each
+        // is whole when it is reached, as in `sidebar::build`.
+        let mut nested: Vec<Vec<AnyElement>> = Vec::new();
+        nested.resize_with(self.projects.len() + 1, Vec::new);
+        for (index, (project, members)) in self.projects.iter().zip(grouped).enumerate().rev() {
+            let mut members: Vec<AnyElement> = members
                 .into_iter()
                 .map(|index| connection(index, cx))
                 .collect();
-            if self.renaming_project.as_deref() == Some(project.name.as_str())
-                && let Some(input) = &self.project_name
-            {
-                rows.push(name_field(input));
-            } else {
-                rows.push(self.welcome_project_row(index, &project.name, window, t, cx));
-            }
+            members.extend(nested[index + 1].drain(..).rev());
+            let rows = &mut nested
+                [projects::parent_of(&project.name, &self.projects).map_or(0, |at| at + 1)];
             if !members.is_empty() {
                 // Hung from the middle of the project's icon, as the palette
                 // hangs a project's connections from its tile.
@@ -653,8 +654,16 @@ impl Workspace {
                         .into_any_element(),
                 );
             }
+            if self.renaming_project.as_deref() == Some(project.name.as_str())
+                && let Some(input) = &self.project_name
+            {
+                rows.push(name_field(input));
+            } else {
+                rows.push(self.welcome_project_row(index, &project.name, window, t, cx));
+            }
         }
-        sections.push(section("Projects").children(rows));
+        let rows = nested.swap_remove(0);
+        sections.push(section("Projects").children(rows.into_iter().rev()));
         sections
     }
 
@@ -668,8 +677,10 @@ impl Workspace {
     ) -> AnyElement {
         let held = self
             .projects
-            .get(index)
-            .map_or(0, |project| project.connections.len());
+            .iter()
+            .filter(|project| project.name == name || projects::within(&project.name, name))
+            .map(|project| project.connections.len())
+            .sum::<usize>();
         let add = {
             let workspace = cx.entity().downgrade();
             let name = name.to_string();
@@ -689,7 +700,7 @@ impl Workspace {
                     .overflow_hidden()
                     .text_ellipsis()
                     .whitespace_nowrap()
-                    .child(name.to_string()),
+                    .child(projects::short_name(name, &self.projects).to_string()),
             )
             .child(
                 div()
