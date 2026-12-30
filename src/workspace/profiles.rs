@@ -1366,7 +1366,7 @@ impl Workspace {
                 if !connect
                     && self
                         .profile()
-                        .is_some_and(|profile| profile.session.notice.is_none())
+                        .is_some_and(|profile| profile.session.shown_notice().is_none())
                 {
                     self.confirm(format!("Saved {name} without connecting."), cx);
                 }
