@@ -16,6 +16,9 @@ FULL = HOST | {"vendor"}
 PORTABLE = {
     "src/completion.rs", "src/fuzzy.rs", "src/key_tree.rs", "src/map.rs",
     "src/diagram.rs", "src/db/builtins.rs",
+    "src/icons.rs", "src/map_view.rs", "src/scroller.rs",
+    "src/selectable.rs", "src/sidebar.rs", "src/tab_drag.rs",
+    "src/theme/color.rs", "src/theme/mod.rs", "src/theme/palette.rs",
 }
 # Db2 uses the Generic dialect on the ODBC plugin. Changing a native driver
 # alone does not exercise it. Shared specs, gates and driver dispatch still do.
@@ -26,9 +29,7 @@ NATIVE = {
     "src/db/snowflake.rs", "src/db/sqlite.rs", "src/db/turso.rs",
 }
 PRESENTATION = {
-    "src/diagram_view.rs", "src/icons.rs", "src/map_view.rs", "src/prompt.rs",
-    "src/scroller.rs", "src/selectable.rs", "src/sidebar.rs", "src/tab_drag.rs",
-    "src/ui.rs", "src/users_view.rs", "src/views.rs",
+    "src/diagram_view.rs", "src/prompt.rs", "src/ui.rs", "src/users_view.rs", "src/views.rs",
 }
 
 
@@ -36,15 +37,20 @@ PRESENTATION = {
 # as the only values sent to cargo, regardless of the paths in a PR.
 DRIVERS = {"clickhouse", "databricks", "mongodb", "oracle", "redis", "snowflake", "turso"}
 MODULES = {"mongo" if driver == "mongodb" else driver: driver for driver in DRIVERS}
+BUILD_INPUTS = {
+    "Cargo.toml", "Cargo.lock", "build.rs", "rust-toolchain.toml",
+    ".github/workflows/ci.yml", ".github/workflows/drivers.yml",
+}
 
 
 class Plan(NamedTuple):
     suites: set
     workers: set
     packaged: bool
+    native_host: bool
 
 
-EVERYTHING = Plan(FULL, DRIVERS, True)
+EVERYTHING = Plan(FULL, DRIVERS, True, True)
 
 
 def workers(path):
@@ -68,14 +74,16 @@ def workers(path):
         "src/db/mysql_roles.rs", "src/db/remote/release.rs", "src/db/xlsx.rs",
     }:
         return set()
-    if path.startswith(("src/db/", "src/sql/", ".cargo/", ".github/ci/")) or path in {
+    if path.startswith(("src/db/", "src/sql/", ".cargo/", ".github/ci/")) or path in BUILD_INPUTS or path in {
         "src/sql.rs", "src/tls.rs", "src/main.rs", "src/drivers.rs",
-        "Cargo.toml", "Cargo.lock", "build.rs", "rust-toolchain.toml",
-        ".github/workflows/ci.yml", ".github/workflows/drivers.yml",
         "dev/test-native-drivers.py", "dev/check-driver-parity.py", "dev/driver-benchmark.py",
     }:
         return DRIVERS
     return set()
+
+
+def native_driver(path):
+    return path in NATIVE or any(path.startswith(f"src/db/{module}/") for module in MODULES)
 
 
 def suites(path):
@@ -118,10 +126,14 @@ def suites(path):
         return {"linux", "macos"}
     if path in {"src/update/windows.rs", "assets/windows/dbdelve.iss"}:
         return {"windows", "macos"}
-    # SQL parsing and its snapshots also govern Generic statements on Db2.
-    if path in {"src/sql.rs", "src/sql_snapshots.rs"} or path.startswith((
-        "src/sql/", "src/sql_snapshots/",
-    )):
+    # Keep the plugin and Db2 suites when skipping extra desktop builds.
+    if path in {
+        "src/sql.rs", "src/sql_snapshots.rs", "src/filter.rs", "src/db/graph.rs",
+        "src/db/include.rs", "src/db/properties.rs", "src/db/rewrites.rs",
+        "src/db/spec.rs", "src/db/target.rs", "src/db/roles.rs", "src/grants.rs",
+        "src/import_rows/mapping.rs", "src/import_rows/plan.rs", "src/import_rows/read.rs",
+        "src/import_rows/run.rs", "src/import_rows/values.rs",
+    } or path.startswith(("src/sql/", "src/sql_snapshots/")):
         return LIVE | {"db2", "plugins"}
     # Live fixtures include compact plans, MQL and Redis commands.
     if path in {
@@ -131,16 +143,18 @@ def suites(path):
         return LIVE
     if path in PORTABLE or path.startswith((
         "src/db/builtins/", "src/diagram/", "dev/snowflake/fixtures/",
+        "assets/themes/", "assets/welcome/",
     )):
         return {"linux"}
-    if path in PRESENTATION or path.startswith((
-        "assets/icon/", "assets/themes/", "assets/welcome/", "src/theme/",
-    )):
+    if path in PRESENTATION or path.startswith(("assets/icon/", "src/theme/")):
         return DESKTOP
-    if path in NATIVE or path.startswith("src/db/postgres/") or any(
-        path.startswith(f"src/db/{module}/") for module in MODULES
+    # These drivers use OS-specific sockets, file handling or native bindings.
+    if path in {"src/db/mysql.rs", "src/db/postgres.rs", "src/db/duckdb.rs"} or path.startswith(
+        "src/db/postgres/"
     ):
         return APP
+    if native_driver(path):
+        return LIVE
     # The workspace includes live and OS-specific tests. Db2's bridge and
     # conformance subjects run below the workspace, without a window.
     if path.startswith(("src/workspace/", "src/palette/", "src/update/")) or path in {
@@ -150,15 +164,14 @@ def suites(path):
     }:
         return APP
     if path in {
-        "src/db/mod.rs", "src/db/spec.rs", "src/db/target.rs", "src/main.rs",
-        "src/store.rs", "src/explorer.rs", "src/filter.rs", "src/tls.rs",
+        "src/db/mod.rs", "src/main.rs", "src/store.rs", "src/explorer.rs", "src/tls.rs",
     }:
         return HOST
     # An unknown or build input must keep all four jobs even on drafts.
     return None
 
 
-def portable(path, live):
+def portable(path, live, drivers):
     # Paths alone cannot tell when a portable module grows platform code.
     # Check both sides, including code the patch deletes. A false positive
     # costs four jobs. A new or deleted path cannot pass this check.
@@ -169,10 +182,23 @@ def portable(path, live):
             )
         except subprocess.CalledProcessError:
             return False
-        source = source.replace(b"#[cfg(test)]", b"").replace(b"#[cfg(not(debug_assertions))]", b"")
+        # Only ignore complete predicates covered by the selected builds.
+        # Mixed OS gates must survive, even inside a driver module.
+        source = re.sub(
+            rb'#\[cfg\((?:test|not\(test\)|not\(debug_assertions\))\)\]|cfg!\(test\)'
+            rb'|#\[cfg_attr\(not\(test\), allow\(dead_code\)\)\]', b"", source,
+        )
+        if path == "src/db/sqlite.rs":
+            source = source.replace(b'#[cfg(feature = "native-turso")]', b"")
+        if drivers:
+            source = source.replace(b"#[cfg(driver_worker)]", b"").replace(b"#[cfg(remote_drivers)]", b"")
+            for driver in drivers:
+                feature = f'feature = "native-{driver}"'
+                for gate in (feature, f"not({feature})", f"all(test, {feature})", f"any(test, {feature})"):
+                    source = source.replace(f"#[cfg({gate})]".encode(), b"")
         if re.search(
             rb"\b(cfg|cfg_attr|libc|windows_sys|keybindings|KeyDownEvent)\b|std::os::|env::consts"
-            rb"|\bunsafe\s*(?:\{|fn|impl|extern|trait)|\.focus\w*\(",
+            rb"|\bunsafe\s*(?:\{|fn|impl|extern|trait)|\.(?:track_)?focus\w*\(",
             source,
         ):
             return False
@@ -200,15 +226,24 @@ def plan(event, base, force=False, draft=False):
         selected = set()
         drivers = set()
         packaged = False
+        native_host = False
         for name in names.rstrip(b"\0").split(b"\0"):
             path = os.fsdecode(name)
             jobs = suites(path)
-            drivers.update(workers(path))
+            affected = workers(path)
+            drivers.update(affected)
+            # Only the packaged host launches downloadable drivers. Exercise
+            # its OS-specific paths without a second build for every UI edit.
+            if path in BUILD_INPUTS or path.startswith(("src/db/remote/", ".github/ci/", ".cargo/")) or path in {
+                "src/db/remote.rs", "src/drivers.rs", "src/store/driver_migrations.rs",
+                "src/workspace/driver_manager.rs",
+            }:
+                native_host = True
             if path.startswith(("src/db/conformance/", "src/palette/")) or path in {
                 "src/db/conformance.rs", "src/db/driver_benchmark.rs", "src/db/driver_capabilities.rs",
-                "src/db/remote/release.rs", "src/palette.rs", "src/connection_form.rs",
+                "src/palette.rs", "src/connection_form.rs",
                 "src/settings_panel.rs", "src/session.rs", "src/store.rs", "src/update.rs",
-                "src/update/download.rs", "src/workspace/driver_manager.rs", "src/workspace/e2e.rs",
+                "src/update/download.rs", "src/workspace/e2e.rs",
                 "src/workspace/forms.rs", "src/workspace/mod.rs", "src/workspace/profiles.rs",
                 "src/workspace/sidebar.rs", "src/workspace/welcome.rs",
             }:
@@ -221,9 +256,14 @@ def plan(event, base, force=False, draft=False):
             if jobs and "linux" not in jobs:
                 draft = False
             if path.endswith(".rs") and "linux" in jobs and "macos" not in jobs:
-                if not portable(path, "live" in jobs):
-                    jobs = HOST
-                    draft = False
+                if not portable(path, "live" in jobs, affected):
+                    # A gate can require both an OS and the packaged host.
+                    native_host = True
+                    if native_driver(path):
+                        jobs = APP
+                    else:
+                        jobs = HOST
+                        draft = False
             selected.update(jobs)
         # Do not turn a Mac-only change into a green run with no tests.
         # Vendor tests and infrastructure changes need their real runners.
@@ -233,7 +273,7 @@ def plan(event, base, force=False, draft=False):
             # Keep main's platform caches warm. Only check workers affected
             # by this merge, unless the diff was missing or explicitly forced.
             selected = FULL
-        return Plan(selected, drivers, packaged or bool(drivers))
+        return Plan(selected, drivers, packaged or bool(drivers) or native_host, native_host)
     except (OSError, subprocess.CalledProcessError):
         print("Missing base diff, running all suites.")
         return EVERYTHING
@@ -248,6 +288,7 @@ if __name__ == "__main__":
     with open(os.environ["GITHUB_OUTPUT"], "a") as output:
         print("workers=" + " ".join(sorted(selected.workers)), file=output)
         print(f"packaged={str(selected.packaged).lower()}", file=output)
+        print(f"native_host={str(selected.native_host).lower()}", file=output)
         for suite in sorted(FULL):
             print(f"{suite}={str(suite in selected.suites).lower()}", file=output)
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
@@ -255,5 +296,8 @@ if __name__ == "__main__":
         print(", ".join(sorted(selected.suites)) or "No Rust suites needed", file=summary)
         if selected.workers:
             print("\nDriver workers: " + ", ".join(sorted(selected.workers)), file=summary)
+        if selected.packaged:
+            hosts = selected.suites & DESKTOP if selected.native_host else {"linux"}
+            print("\nPackaged driver tests on " + ", ".join(sorted(hosts)), file=summary)
         if draft:
             print("\nMarking this PR ready rechecks all affected suites.", file=summary)

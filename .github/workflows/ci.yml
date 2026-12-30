@@ -60,6 +60,7 @@ jobs:
       plugins: ${{ steps.select.outputs.plugins }}
       workers: ${{ steps.select.outputs.workers }}
       packaged: ${{ steps.select.outputs.packaged }}
+      native_host: ${{ steps.select.outputs.native_host }}
     steps:
       - &checkout
         name: checkout
@@ -109,6 +110,7 @@ jobs:
       # runs: the prebuilt download is quicker than carrying it in the cache.
       - &install-nextest
         name: install nextest
+        if: github.job != 'macos' || needs.plan.outputs.native_host == 'true'
         uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-nextest@0.9.150
@@ -149,12 +151,15 @@ jobs:
           cargo test -p dbdelve-plugin-protocol -p dbdelve-plugin-echo -p dbdelve-plugin-odbc
       - name: driver performance gate tests
         run: python3 -B dev/driver-benchmark-test.py
-      - name: packaged app driver tests
-        if: needs.plan.outputs.packaged == 'true'
+      - &packaged-tests
+        name: packaged app driver tests
+        if: needs.plan.outputs.packaged == 'true' && (github.job == 'linux' || needs.plan.outputs.native_host == 'true')
+        shell: bash
         run: >-
           cargo nextest run --locked --no-default-features --features desktop
           -E 'test(db::remote::) | test(drivers::) | test(driver_setup)
-          | test(a_missing_driver) | test(downloadable_drivers_cover_their_apply_models)'
+          | test(a_missing_driver) | test(downloadable_drivers_cover_their_apply_models)
+          | test(a_driver_login_preserves_the_warehouse_and_redacts_the_token)'
       - name: seed databases
         if: needs.plan.outputs.live == 'true'
         run: |
@@ -171,6 +176,8 @@ jobs:
       # test() matches any part of a name, as cargo test's filters do. CI has
       # no Snowflake or Databricks account or AWS SSM credentials; those live tests
       # are explicitly opt-in. Their offline tests still run here.
+      # The SQLite and DuckDB catalog generators touch include_str! inputs
+      # and force a rebuild before timing tests. Keep the read-only comparisons.
       - name: test
         if: needs.plan.outputs.live == 'true'
         env: &database-env
@@ -197,6 +204,7 @@ jobs:
           cargo nextest run --run-ignored all -E 'not (test(snowflake::native::tests::live_)
           | test(live_databricks_) | test(turso::native::tests::live_) | test(live_ssm_)
           | test(reads_run_at_once) | test(live_conformance) | test(driver_benchmark::)
+          | test(the_built_in_list_is_written_from_the_bundled_catalog)
           | test(external::db2::) | test(external::psqlodbc::))'
       # These time two reads run at once against the same two in turn. With
       # the rest of the suite sharing the runner's cores, a CPU-bound engine
@@ -337,23 +345,27 @@ jobs:
           cargo nextest run --bin dbdelve --run-ignored all \
             -E 'test(external::db2::) - test(live_db2_through_a_tunnel)'
 
+  # Match the default features cached by main. A desktop-only build here
+  # recompiles bundled DuckDB. Only host changes need both configurations.
   macos:
     needs: plan
     if: needs.plan.outputs.macos == 'true'
     runs-on: macos-latest
     env:
-      DRIVER_FLAGS: ${{ github.event_name == 'pull_request' && needs.plan.outputs.workers == '' && '--no-default-features --features desktop' || '' }}
+      NEXTEST_PROFILE: ci
     steps:
       - *checkout
+      - *install-nextest
       - *rust-cache
       - *duckdb-sources
       - *dependencies-unoptimized
       - name: clippy
-        shell: bash
-        run: cargo clippy $DRIVER_FLAGS --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
+      # On macOS, starting a process per test took longer than sharing the
+      # workspace HOME lock. Only the small packaged suite uses nextest here.
       - name: test
-        shell: bash
-        run: cargo test $DRIVER_FLAGS
+        run: cargo test --locked
+      - *packaged-tests
       - *plugins
       # The patched adapter has a main-thread AppKit test harness outside
       # the default workspace members.
@@ -366,19 +378,20 @@ jobs:
     if: needs.plan.outputs.windows == 'true'
     runs-on: windows-latest
     env:
-      DRIVER_FLAGS: ${{ github.event_name == 'pull_request' && needs.plan.outputs.workers == '' && '--no-default-features --features desktop' || '' }}
+      NEXTEST_PROFILE: ci
     steps:
       - *checkout
+      - *install-nextest
       - *rust-cache
       - *duckdb-sources
       - *dependencies-unoptimized
       - name: clippy
-        shell: bash
-        run: cargo clippy $DRIVER_FLAGS --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
       # The storage tests are what exercise the APPDATA paths.
+      # Separate processes let workspace tests take independent HOME locks.
       - name: test
-        shell: bash
-        run: cargo test $DRIVER_FLAGS
+        run: cargo nextest run --locked
+      - *packaged-tests
       - *plugins
       # The backdrop blur's Direct3D WARP pixel tests live in the vendored
       # DirectX renderer, which isn't a workspace member, so `cargo test` alone

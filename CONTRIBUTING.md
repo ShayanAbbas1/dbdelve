@@ -187,9 +187,21 @@ cargo clippy --all-targets -- -D warnings
 cargo test -- --include-ignored   # needs the databases up, see above
 ```
 
-The **ci** workflow lists selected suites in the run summary. Each PR runs
-the checks for its changed files (`.github/ci/plan.py`). Full CI includes
-Linux, macOS, Windows, Db2, plugins and the vendored renderer tests.
+The **ci** workflow lists selected suites in the run summary. On a PR,
+`.github/ci/plan.py` combines the checks for all changed files. Known portable
+changes can run on Linux alone, including live database, driver and Db2 checks
+where applicable. The planner checks both revisions of those Rust files for
+platform-specific code. Native UI, storage and build changes still run across
+platforms. Code pushes to main keep all three platform caches warm.
+
+CI runs the main app suite with nextest on Linux and Windows and with
+`cargo test` on macOS. Changes to driver installation, the remote
+driver host or its build configuration also run
+the packaged driver tests on each selected platform. The same applies
+when a normally portable file fails the platform check. Linux skips the
+SQLite and DuckDB catalog regeneration helpers and checks the committed
+catalogs against the bundled engines. Full CI also covers plugins and
+vendored renderers.
 
 For drafts, CI can defer macOS, Windows and Db2 until the PR is marked
 **Ready for review**. A platform-only change still runs on its own runner.
