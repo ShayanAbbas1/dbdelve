@@ -18382,9 +18382,34 @@ fn a_service_launch_does_not_reuse_a_profiles_explicit_port(cx: &mut TestAppCont
 }
 
 #[cfg(debug_assertions)]
+fn copy_last_cell_via_horizontal_track(grid: &Grid, cx: &mut VisualTestContext) {
+    use gpui_component::scroll::ScrollbarHandle as _;
+
+    let scroll = grid.read_with(cx, |grid, _| grid.horizontal_scroll_handle.clone());
+    assert_eq!(scroll.offset().x, gpui::px(0.));
+
+    // No keystroke or wheel event to wake the scrollbar first.
+    let track = cx.debug_bounds("table-scrollbar-horizontal").unwrap();
+    assert!(scroll.content_size().width > track.size.width);
+    let at = gpui::point(track.right() - gpui::px(5.), track.center().y);
+    cx.simulate_mouse_move(at, None, gpui::Modifiers::default());
+    settle(cx);
+    cx.simulate_click(at, gpui::Modifiers::default());
+    settle(cx);
+    assert!(scroll.offset().x < gpui::px(0.));
+
+    let x = cx.debug_bounds("column-header-23").unwrap().center().x;
+    let y = cx.debug_bounds("row-number-0").unwrap().center().y;
+    cx.simulate_click(gpui::point(x, y), gpui::Modifiers::default());
+    settle(cx);
+    cx.simulate_keystrokes("secondary-c");
+    assert_eq!(clipboard_text(cx), "24");
+}
+
+#[cfg(debug_assertions)]
 #[gpui::test]
 fn hovering_the_idle_horizontal_track_lets_a_mouse_reach_more_columns(cx: &mut TestAppContext) {
-    use gpui_component::scroll::{ScrollbarHandle as _, ScrollbarMode};
+    use gpui_component::scroll::ScrollbarMode;
 
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite_holding(
@@ -18396,18 +18421,26 @@ fn hovering_the_idle_horizontal_track_lets_a_mouse_reach_more_columns(cx: &mut T
         cx.update(|_, cx| gpui_component::Theme::set_scrollbar_mode(ScrollbarMode::Scrolling, cx));
         let id = open_own_table(&workspace, cx, "wide");
         let grid = relation_grid(&workspace, cx, id);
-        let scroll = grid.read_with(cx, |grid, _| grid.horizontal_scroll_handle.clone());
-        assert_eq!(scroll.offset().x, gpui::px(0.));
+        copy_last_cell_via_horizontal_track(&grid, cx);
+        quit(workspace, cx);
+    });
+}
 
-        // No keystroke or wheel event to wake the scrollbar first.
-        let track = cx.debug_bounds("table-scrollbar-horizontal").unwrap();
-        assert!(scroll.content_size().width > track.size.width);
-        let at = gpui::point(track.right() - gpui::px(5.), track.center().y);
-        cx.simulate_mouse_move(at, None, gpui::Modifiers::default());
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn the_horizontal_track_reaches_the_last_query_column_after_resize(cx: &mut TestAppContext) {
+    use gpui_component::scroll::ScrollbarMode;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.update(|_, cx| gpui_component::Theme::set_scrollbar_mode(ScrollbarMode::Scrolling, cx));
+        cx.simulate_input("select 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24");
+        cx.simulate_keystrokes("secondary-enter");
         settle(cx);
-        cx.simulate_click(at, gpui::Modifiers::default());
+        cx.simulate_resize(gpui::size(gpui::px(960.), gpui::px(720.)));
         settle(cx);
-        assert!(scroll.offset().x < gpui::px(0.));
+        let grid = query_tab(&workspace, cx, |tab, _, _| tab.results.clone());
+        copy_last_cell_via_horizontal_track(&grid, cx);
         quit(workspace, cx);
     });
 }
