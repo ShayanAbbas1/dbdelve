@@ -247,6 +247,16 @@ impl Target {
                 && self.engine.spec().takes_startup_script)
     }
 
+    /// Offer recovery where a failed statement can report a lost session.
+    pub fn can_auto_reconnect(self) -> bool {
+        self.odbc()
+            || (self.driver == Driver::BuiltIn
+                && matches!(
+                    self.engine,
+                    Engine::Postgres | Engine::MySql | Engine::MariaDb | Engine::Oracle
+                ))
+    }
+
     pub fn keeps_alive(self) -> bool {
         self.odbc() || (self.driver == Driver::BuiltIn && self.engine.spec().keeps_alive)
     }

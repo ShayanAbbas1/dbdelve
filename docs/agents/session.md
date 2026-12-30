@@ -639,7 +639,13 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   After a run fails, `Connection::is_lost` asks the driver whether the
   session survived (Postgres's closed flag, MySQL/MariaDB's `COM_PING`; the
   other engines redial on their own and answer `false`). A lost one sets
-  `ProfileState::Failed`. A failed profile offers `ui::reconnect_button`
+  `ProfileState::Failed`. With Auto-reconnect enabled, a lost primary session
+  gets one fresh connection after the failed run lands and its queue stops.
+  The startup script runs as on a manual connect. Never replay the failed
+  statement (its effects may have committed) or reload a preview into a retry
+  loop. A transaction, manual commit or unfinished work (`idle_blocked`) leaves
+  recovery to the user. A lost bound session still reopens on its next use.
+  A failed profile offers `ui::reconnect_button`
   (dispatching `RefreshConnection`) beside the status bar's message and under
   a query's error, where the failure is already being read. `ui::status_dot` draws a
   profile's state the same way in the status bar and on each connection row in

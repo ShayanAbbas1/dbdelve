@@ -3295,6 +3295,7 @@ impl Workspace {
                     {
                         profile.session.draft_out.retain(|out| *out != tab);
                     }
+                    let mut recover = false;
                     // Losing the granted desktop session also ends cached SSH
                     // readers, even if the worker process itself survived.
                     if lost && loss_database.is_none()
@@ -3402,6 +3403,15 @@ impl Workspace {
                                 // reaches them once it is gone, and one may
                                 // hold a transaction's locks.
                                 (None, _) => {
+                                    // Check before dropping bound sessions and
+                                    // settling any transaction end in flight.
+                                    recover = result.is_err()
+                                        && profile.behaviour.auto_reconnect
+                                        && matches!(profile.state, ProfileState::Connected(_))
+                                        && !profile.any_transaction_open()
+                                        && profile.auto_commit
+                                        && !profile.autocommit_off
+                                        && profile.transaction_in_flight.is_none();
                                     profile.drop_sessions();
                                     if alongside {
                                         // The lane fell back to this session. Any
@@ -4296,6 +4306,11 @@ impl Workspace {
                             workspace.advance_queue(&id, generation, tab, rest, cx)
                         }
                         None => {}
+                    }
+                    // Finish recording the failed statement and stopping its
+                    // queue before replacing the generation it ran on.
+                    if recover {
+                        workspace.recover_connection(&id, generation, cx);
                     }
                 })
                 .ok();

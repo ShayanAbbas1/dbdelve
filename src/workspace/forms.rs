@@ -1520,6 +1520,29 @@ impl Workspace {
                 .into_any_element(),
             );
         }
+        if form.target().can_auto_reconnect() {
+            behaviour.push(
+                ui::option_row(
+                    "Auto-reconnect",
+                    Some(
+                        "Try once after a lost connection outside a transaction. The startup script runs again. The failed query is never retried."
+                            .into(),
+                    ),
+                    ui::switch("auto-reconnect", form.auto_reconnect, t)
+                        .accessibility_label("Auto-reconnect")
+                        .toggled(form.auto_reconnect)
+                        .debug_selector(|| "auto-reconnect".into())
+                        .on_click(cx.listener(|workspace, _, _, cx| {
+                            if let Some(form) = &mut workspace.form {
+                                form.auto_reconnect = !form.auto_reconnect;
+                                cx.notify();
+                            }
+                        })),
+                    t,
+                )
+                .into_any_element(),
+            );
+        }
         // Every engine's connection can be left unused, so every target draws it.
         behaviour.push(
             ui::option_row(
