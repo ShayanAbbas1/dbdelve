@@ -122,6 +122,9 @@ pub(crate) struct AgentState {
     // per-session limits are enforced together in chat_result::remember.
     pub(super) mcp_results: VecDeque<(String, chat_result::ResultSet)>,
     pub(super) dashboard_jobs: HashSet<String>,
+    /// The sessions whose files the user approved, with the profile that
+    /// holds them: they may open dashboards from those without a second ask.
+    pub(super) file_dashboards: HashSet<(String, String)>,
     // Testing is cancellable like an approval but never appears in the queue.
     testing: Vec<PendingCall>,
     test_slots: std::sync::Arc<()>,
@@ -2109,11 +2112,15 @@ impl Workspace {
                 .and_then(|settings| settings.ai_features)
                 .unwrap_or(false)
         });
+        let open_tabs = self.settings.agent_policy.get(PolicyRow::OpenTabs);
         self.settings.agent_policy = crate::agent::policy::AgentPolicy::from_stored(
             settings.and_then(|settings| settings.agent_policy.as_ref()),
         );
         for (row, level) in &self.agent.policy_choices {
             self.settings.agent_policy.set(*row, *level);
+        }
+        if self.settings.agent_policy.get(PolicyRow::OpenTabs) != open_tabs {
+            self.agent.file_dashboards.clear();
         }
         if !self.live_policy_allows_editing() {
             self.revoke_dashboard_permissions();
@@ -2314,6 +2321,10 @@ impl Workspace {
             return;
         }
         self.choose_agent_policy(row, level);
+        if row == PolicyRow::OpenTabs {
+            // Set to Ask, it asks, whatever was approved with files before.
+            self.agent.file_dashboards.clear();
+        }
         if !self.live_policy_allows_editing() {
             self.revoke_dashboard_permissions();
         }
@@ -3393,7 +3404,11 @@ impl Workspace {
                         }
                     }
                 }
-                if policy == PolicyLevel::Ask {
+                // A script never gets here unasked: it was handed to
+                // `test_dashboard` above, whose approval nothing stands in for.
+                let approved_with_files =
+                    tool == Tool::RenderDashboard && self.approved_with_files(&args, &resolved.id);
+                if policy == PolicyLevel::Ask && !approved_with_files {
                     let expiry = self.expiry_of(id, cx);
                     self.agent.calls.push(PendingCall {
                         id,
@@ -3422,7 +3437,7 @@ impl Workspace {
                     args,
                     reply,
                     arrived,
-                    None,
+                    approved_with_files.then_some(Decision::Approved),
                     gone,
                     cx,
                 );

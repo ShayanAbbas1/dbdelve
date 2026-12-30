@@ -184,6 +184,9 @@ impl Workspace {
     }
 
     pub(super) fn revoke_grants(&mut self, profile_id: Option<&str>) {
+        self.agent
+            .file_dashboards
+            .retain(|(_, id)| profile_id.is_some_and(|revoked| revoked != id));
         for p in &mut self.profiles {
             if profile_id.is_some_and(|id| id != p.id) {
                 continue;

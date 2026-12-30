@@ -27730,9 +27730,6 @@ fn agent_files_opened_by_path_reach_a_dashboard_and_stay_shared(cx: &mut TestApp
             .execute_batch("CREATE TABLE clients AS SELECT 1 AS id, 'Robin' AS client")
             .unwrap();
         let (workspace, cx) = launch_agent_files(cx, false);
-        workspace.update(cx, |w, cx| {
-            w.set_agent_policy(PolicyRow::OpenTabs, PolicyLevel::Auto, cx)
-        });
         let call = standalone_session(crate::agent::socket_path().unwrap());
         let ask = json!({"paths": [root, root.join("missing.csv")]});
 
@@ -27787,9 +27784,41 @@ fn agent_files_opened_by_path_reach_a_dashboard_and_stay_shared(cx: &mut TestApp
             .unwrap_or_else(|| panic!("{preview}"));
         let board = json!({"connection": "Chat files", "result_ids": [result],
             "layout": r#"{"title":"Sales","cards":[{"kind":"table","title":"Total"}]}"#});
-        let board = dashboard_mcp_reply(&workspace, cx, call("render_dashboard", board));
-        assert!(board.starts_with("status: executed"), "{board}");
+        // The yes to the files covers it, though Open tabs says Ask...
+        let opened_board =
+            dashboard_mcp_reply(&workspace, cx, call("render_dashboard", board.clone()));
+        assert!(
+            opened_board.starts_with("status: executed"),
+            "{opened_board}"
+        );
         workspace.read_with(cx, |w, _| assert_eq!(w.board().unwrap().title(), "Sales"));
+        // ...but not a script, another agent, or one after a policy change.
+        let asks = |cx: &mut VisualTestContext, task: std::thread::JoinHandle<_>| {
+            drive_until(cx, |cx| {
+                task.is_finished() || !pending_calls(&workspace, cx).is_empty()
+            });
+            if pending_calls(&workspace, cx).is_empty() {
+                panic!("not asked: {}", dashboard_mcp_reply(&workspace, cx, task));
+            }
+            workspace.update(cx, |w, cx| w.deny_front_approval(cx));
+            let denied = dashboard_mcp_reply(&workspace, cx, task);
+            assert!(denied.starts_with("status: rejected"), "{denied}");
+        };
+        let mut script = board.clone();
+        script["layout"] =
+            json!(r#"return dashboard {title="S",cards={data_table {title="Total"}}}"#);
+        asks(cx, call("render_dashboard", script));
+        let other = standalone_session(crate::agent::socket_path().unwrap());
+        let args = json!({"connection": "Chat files", "sql": total, "preview": true});
+        let theirs = dashboard_mcp_reply(&workspace, cx, other("execute_sql", args));
+        let mut their_board = board.clone();
+        their_board["result_ids"] = json!([theirs.trim_end().rsplit(' ').next().unwrap()]);
+        asks(cx, other("render_dashboard", their_board));
+        workspace.update(cx, |w, cx| {
+            w.set_agent_policy(PolicyRow::OpenTabs, PolicyLevel::Auto, cx);
+            w.set_agent_policy(PolicyRow::OpenTabs, PolicyLevel::Ask, cx);
+        });
+        asks(cx, call("render_dashboard", board));
 
         // DuckDB's own words are what lets an agent correct its SQL.
         let typo =

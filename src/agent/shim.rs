@@ -314,7 +314,7 @@ impl ServerHandler for Shim {
             // each table in a batch, must still belong to that conversation.
             if let Some(session) = &self.chat_session {
                 args.chat_session = Some(session.clone());
-            } else if tool.is_dashboard() || args.preview == Some(true) {
+            } else if tool.is_dashboard() || tool == Tool::OpenFiles || args.preview == Some(true) {
                 args.mcp_session = Some(self.mcp_session.clone().ok_or_else(|| {
                     ErrorData::internal_error("Could not start a dashboard session.", None)
                 })?);

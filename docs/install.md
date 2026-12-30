@@ -675,7 +675,8 @@ The agent calls `open_files` with the paths. A path can be a file, a folder
 up to 200 files at a time. DBDelve resolves them and lists every file in one
 approval. Choose **Share files** and the agent gets each table with its
 columns, all on one read-only connection called **Chat files**, so it can join
-across files and open the dashboard. A folder's `.txt` files are left out;
+across files and open the dashboard without asking again. A dashboard written
+as a Luau script still asks first. A folder's `.txt` files are left out;
 name those you want. You can also paste paths into DBDelve's chat yourself. A
 folder there is attached if it directly holds a CSV, Parquet, spreadsheet or
 DuckDB file.

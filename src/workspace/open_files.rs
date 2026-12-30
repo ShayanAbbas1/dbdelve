@@ -65,6 +65,10 @@ fn resolve(paths: &[String]) -> (Vec<PathBuf>, Vec<String>) {
     (files, skipped)
 }
 
+fn session_of(args: &CallArgs) -> Option<&str> {
+    args.chat_session.as_deref().or(args.mcp_session.as_deref())
+}
+
 impl Workspace {
     pub(super) fn request_files(&mut self, call: FilesCall, cx: &mut Context<Self>) {
         if self.settings.agent_policy.get(PolicyRow::Schema) == PolicyLevel::Deny {
@@ -250,6 +254,14 @@ impl Workspace {
         if call.args.chat_session.is_some() {
             self.add_files_to_chat(index);
         }
+        // The approval said so. After the share, which ends what was granted
+        // before it.
+        if decision == Some(Decision::Approved)
+            && let Some(session) = session_of(&call.args)
+        {
+            let id = self.profiles[index].id.clone();
+            self.agent.file_dashboards.insert((session.to_owned(), id));
+        }
         let shown = self.show_files_connection(index, cx);
         let resolved = Resolved::of(&self.profiles[index]);
         let mut report = format!("connection: {}\n", resolved.name);
@@ -270,6 +282,16 @@ impl Workspace {
             call.arrived,
             cx,
         );
+    }
+
+    /// Whether the user's yes to this agent's files covers a dashboard on them.
+    pub(super) fn approved_with_files(&self, args: &CallArgs, profile_id: &str) -> bool {
+        session_of(args).is_some_and(|session| {
+            self.agent
+                .file_dashboards
+                .iter()
+                .any(|(held, id)| held == session && id == profile_id)
+        })
     }
 
     /// Why an agent may not move the window now: leaving the front tab sends a

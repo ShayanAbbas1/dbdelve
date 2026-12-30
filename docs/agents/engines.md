@@ -1584,6 +1584,11 @@ carries, engine by engine:
   unasked, and then only if that does not switch the window's connection, or
   Open tabs is Auto. The grant is remembered: having to share the same files
   again after each restart is what the tool exists to end.
+  That yes also lets the same agent session open dashboards on the files'
+  connection while Open tabs is Ask (`AgentState::file_dashboards`): the
+  dialog says so, and a second ask added nothing the first had not shown. It
+  covers no script, which always asks, and ends with the session, with any
+  change to Open tabs and with any change to what is shared.
 - **A file grant is for a path, not for the bytes it held.** It was bound to
   a content digest and inode once, and every regenerated export lost its
   grant, mid-session and at each restart. The trade is deliberate: whatever

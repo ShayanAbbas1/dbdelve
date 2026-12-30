@@ -161,6 +161,7 @@ pub(super) fn decode_hello(line: &str) -> Result<Hello, String> {
             || chat.or(mcp).is_some_and(|key| !session_key(key))
             || (mcp.is_some()
                 && !tool.is_dashboard()
+                && *tool != Tool::OpenFiles
                 && !(*tool == Tool::ExecuteSql && args.preview == Some(true)))
         {
             return Err("Invalid agent session.".into());

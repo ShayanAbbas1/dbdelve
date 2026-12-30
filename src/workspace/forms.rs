@@ -5344,6 +5344,14 @@ impl Workspace {
                         let files = approval.args.paths.as_ref().map_or(0, Vec::len);
                         col.child(format!("Files: {files}"))
                     })
+                    .when(
+                        opens_files
+                            && self.settings.agent_policy.get(crate::agent::policy::PolicyRow::OpenTabs)
+                                == crate::agent::policy::PolicyLevel::Ask,
+                        |col| {
+                            col.child("This agent can then open dashboards from shared files without asking again. A scripted dashboard still asks.")
+                        },
+                    )
                     .when_some(extra_fact, |col, fact| col.child(fact));
                 let arg_rows = agent::tool_approval_args(tool, &approval.args);
                 let block = div()

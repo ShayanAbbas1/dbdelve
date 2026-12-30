@@ -197,7 +197,8 @@ pub(crate) struct CallArgs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) chat_session: Option<String>,
     /// Private standalone MCP routing tag. A call has at most one origin.
-    /// Session tags separate snapshots and never authorize a read or edit.
+    /// Session tags separate snapshots and never authorize a read or edit. On
+    /// `open_files` it says whose dashboards the user's yes also covers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) mcp_session: Option<String>,
 }
