@@ -1186,6 +1186,10 @@ impl Workspace {
                                 };
                                 p.file_grants.retain(|g| g.tab != Some(tab_id));
                                 p.file_grants.push(grant);
+                            } else if !tab.file_shared {
+                                // A newly reconnected tab can still have an old
+                                // grant pending removal on the next profile save.
+                                p.file_grants.retain(|g| g.tab != Some(tab_id));
                             }
                             tab.file_shared = true;
                         }

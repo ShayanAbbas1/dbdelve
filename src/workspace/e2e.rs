@@ -27069,6 +27069,158 @@ fn agent_files_restart_reconnects_unchanged_tabs_but_session_shares_expire(
 
 #[cfg(unix)]
 #[gpui::test]
+fn agent_files_session_only_reshare_discards_a_stale_remembered_grant(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.json");
+        std::fs::write(&path, r#"[{"track":"Example"}]"#).unwrap();
+        let (workspace, cx) = launch_agent_files(cx, false);
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_data_files(vec![path], window, cx)
+        });
+        settle(cx);
+        workspace.update(cx, |w, cx| w.open_agent_visibility(0, cx));
+        settle(cx);
+        click_selector(cx, "remember-agent-files");
+        workspace.update(cx, |w, cx| w.confirm_agent_visibility(cx));
+        settle(cx);
+        // Reproduce the interval after re-verification, before the delayed
+        // profile save has removed the previous grant.
+        workspace.update(cx, |w, cx| {
+            let p = &mut w.profiles[0];
+            assert_eq!(p.file_grants.len(), 1);
+            let id = p.file_grants[0].tab.unwrap();
+            p.session.query_tab_mut(id).unwrap().file_shared = false;
+            w.open_agent_visibility(0, cx);
+        });
+        settle(cx);
+        workspace.update(cx, |w, cx| w.confirm_agent_visibility(cx));
+        settle(cx);
+        workspace.read_with(cx, |w, _| {
+            assert_eq!(w.profiles[0].agent_files().count(), 1);
+            assert!(w.profiles[0].file_grants.is_empty());
+        });
+        let (workspace, cx) = relaunch_closing(workspace, cx);
+        cx.executor().allow_parking();
+        settle(cx);
+        workspace.read_with(cx, |w, _| {
+            let p = &w.profiles[0];
+            assert!(
+                p.session
+                    .queries
+                    .iter()
+                    .any(|tab| tab.data_file().is_some())
+            );
+            assert_eq!(p.agent_files().count(), 0);
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn agent_files_reconnect_all_reviews_saved_paths_once_and_retries_missing_on_restart(
+    cx: &mut TestAppContext,
+) {
+    use crate::session::DataSource;
+    store::tests::with_home(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let paths = ["offline.json", "history_1.json", "history_2.json"].map(|p| root.join(p));
+        for path in &paths {
+            std::fs::write(path, r#"[{"track":"Example"}]"#).unwrap();
+        }
+        let (workspace, cx) = launch_agent_files(cx, false);
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_data_files(vec![paths[0].clone()], window, cx)
+        });
+        settle(cx);
+        workspace.update(cx, |w, cx| w.open_agent_visibility(0, cx));
+        settle(cx);
+        click_selector(cx, "remember-agent-files");
+        workspace.update(cx, |w, cx| w.confirm_agent_visibility(cx));
+        settle(cx);
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_data_files(paths[1..].to_vec(), window, cx)
+        });
+        settle(cx);
+        let sql = buffer(&workspace, cx);
+        // Simulate two tabs saved by the version that stored only paths.
+        workspace.update(cx, |w, cx| {
+            for tab in &mut w.profiles[0].session.queries {
+                if let Some(file) = tab.data_file()
+                    && file.path() != paths[0]
+                {
+                    tab.source = DataSource::Reconnect(Some(file.path().to_owned()));
+                }
+            }
+            w.remember_profiles_soon(cx);
+        });
+        let offline = root.join("temporarily-unmounted");
+        std::fs::rename(&paths[0], &offline).unwrap();
+        let (workspace, cx) = relaunch_closing(workspace, cx);
+        cx.executor().allow_parking();
+        resize_to(&workspace, cx, 1450., true);
+        workspace.update(cx, |w, cx| w.activate(0, cx));
+        settle(cx);
+        click_selector(cx, "reconnect-all");
+        let prompt = platform_prompt(cx).unwrap();
+        assert!(
+            prompt.contains("Reconnect 2 files?") && prompt.contains("Skipped 1"),
+            "{prompt}"
+        );
+        for path in &paths[1..] {
+            assert!(prompt.contains(path.to_str().unwrap()), "{prompt}");
+        }
+        answer_platform_prompt(cx, "Cancel");
+        workspace.read_with(cx, |w, _| {
+            assert_eq!(w.profiles[0].reconnectable_files().count(), 3);
+        });
+        workspace.update_in(cx, |w, window, cx| w.open_ai_settings(window, cx));
+        settle(cx);
+        click_setting(cx, "settings-reconnect-all-0");
+        assert_eq!(platform_prompt(cx).unwrap(), prompt);
+        answer_platform_prompt(cx, "Reconnect");
+        workspace.read_with(cx, |w, _| {
+            let profile = &w.profiles[0];
+            assert_eq!(profile.reconnectable_files().count(), 1);
+            assert_eq!(
+                profile
+                    .session
+                    .queries
+                    .iter()
+                    .filter_map(QueryTab::data_file)
+                    .count(),
+                2
+            );
+            assert_eq!(profile.agent_files().count(), 0);
+        });
+        assert!(cx.debug_bounds("settings-reconnect-all-0").is_none());
+        assert_eq!(buffer(&workspace, cx), sql);
+        std::fs::rename(&offline, &paths[0]).unwrap();
+        let (workspace, cx) = relaunch_closing(workspace, cx);
+        cx.executor().allow_parking();
+        settle(cx);
+        workspace.read_with(cx, |w, _| {
+            let profile = &w.profiles[0];
+            assert_eq!(profile.reconnectable_files().count(), 0);
+            assert_eq!(
+                profile
+                    .session
+                    .queries
+                    .iter()
+                    .filter_map(QueryTab::data_file)
+                    .count(),
+                3
+            );
+            assert_eq!(profile.agent_files().count(), 0);
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
 fn agent_files_missing_source_uses_picker_without_trusting_restored_sql(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let dir = tempfile::tempdir().unwrap();

@@ -372,6 +372,13 @@ fn explorer_opens_on(
 }
 
 impl Profile {
+    pub(crate) fn reconnectable_files(&self) -> impl Iterator<Item = (&QueryTab, &Path)> {
+        self.session.queries.iter().filter_map(|tab| {
+            let path = tab.data_file_hint()?;
+            (tab.can_reconnect() && path.is_absolute()).then_some((tab, path))
+        })
+    }
+
     pub(crate) fn agent_files(&self) -> impl Iterator<Item = &crate::db::data_file::DataFile> {
         self.session
             .queries
@@ -416,7 +423,7 @@ impl Profile {
             .session
             .queries
             .iter()
-            .any(|tab| matches!(tab.source, DataSource::Unavailable(_)))
+            .any(|tab| matches!(tab.source, DataSource::Unavailable(..)))
         {
             Some("A data file could not be opened. Reconnect the file and share it in AI Features.")
         } else if self.session.queries.iter().any(QueryTab::can_reconnect) {
@@ -4242,7 +4249,9 @@ impl EditMode {
 pub(crate) enum DataSource {
     None,
     Reconnect(Option<PathBuf>),
-    Unavailable(PathBuf),
+    // A temporarily missing drive must not erase the identity we can retry
+    // on the next launch. This is never an agent grant.
+    Unavailable(PathBuf, Option<String>),
     Checking(PathBuf, Option<String>),
     Ready(crate::db::data_file::DataFile),
 }
@@ -4798,7 +4807,7 @@ impl QueryTab {
     pub(crate) fn can_reconnect(&self) -> bool {
         matches!(
             self.source,
-            DataSource::Reconnect(_) | DataSource::Unavailable(_)
+            DataSource::Reconnect(_) | DataSource::Unavailable(..)
         )
     }
 
@@ -4806,7 +4815,7 @@ impl QueryTab {
         match &self.source {
             DataSource::Ready(file) => Some(file.path()),
             DataSource::Reconnect(hint) => hint.as_deref(),
-            DataSource::Checking(path, _) | DataSource::Unavailable(path) => Some(path),
+            DataSource::Checking(path, _) | DataSource::Unavailable(path, _) => Some(path),
             DataSource::None => None,
         }
     }
@@ -5129,7 +5138,7 @@ impl QueryTab {
             path: self.file.as_ref().map(|file| file.path.clone()),
             data_file_stamp: match &self.source {
                 DataSource::Ready(file) => Some(file.stamp.clone()),
-                DataSource::Checking(_, stamp) => stamp.clone(),
+                DataSource::Checking(_, stamp) | DataSource::Unavailable(_, stamp) => stamp.clone(),
                 _ => None,
             },
             data_file_hint: self

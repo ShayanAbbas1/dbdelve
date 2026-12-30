@@ -1578,8 +1578,11 @@ carries, engine by engine:
   remember grants by explicit choice. Bind each to the canonical path,
   reader and content digest, plus device and inode on Unix. Recheck on a
   worker before restoring access. A legacy path hint still needs confirmation.
-  A missing or changed source requires a new selection. Never run the
-  restored buffer as part of reconnecting.
+  A batch reconnect reviews the resolved paths together. Bind each choice
+  to the same editor and hint through confirmation. Skip missing or
+  redirected paths and leave individual replacement available. A failed
+  startup check can keep the expected identity for a later retry without
+  granting access. Never run the restored buffer as part of reconnecting.
   Verify the descriptor identity, size and mtime at import. If only ctime
   changed, rehash on the worker and accept the new ctime only on a digest
   match. Rewind the descriptor before import and reject racing changes.

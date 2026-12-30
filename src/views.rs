@@ -901,7 +901,7 @@ fn render_query_surface(
                 profile
                     .config
                     .lives_with_its_connection()
-                    .then(|| data_file_banner(tab, cx))
+                    .then(|| data_file_banner(profile, tab, cx))
                     .flatten()
             }),
         if row_panel.is_some() {
@@ -949,10 +949,14 @@ fn render_query_surface(
     )
 }
 
-fn data_file_banner(tab: &QueryTab, cx: &mut Context<Workspace>) -> Option<AnyElement> {
+fn data_file_banner(
+    profile: &Profile,
+    tab: &QueryTab,
+    cx: &mut Context<Workspace>,
+) -> Option<AnyElement> {
     use crate::session::DataSource;
     let label = match &tab.source {
-        DataSource::Reconnect(Some(path)) | DataSource::Unavailable(path) => format!(
+        DataSource::Reconnect(Some(path)) | DataSource::Unavailable(path, _) => format!(
             "Disconnected · {}",
             crate::ui::visible(&crate::sql_file::file_name(path)).display
         ),
@@ -972,6 +976,27 @@ fn data_file_banner(tab: &QueryTab, cx: &mut Context<Workspace>) -> Option<AnyEl
             .text_size(px(layout::chrome(layout::TEXT_SM)))
             .text_color(t.text_muted)
             .child(div().flex_1().min_w_0().truncate().child(label))
+            .when(
+                tab.can_reconnect()
+                    && tab.data_file_hint().is_some_and(|path| path.is_absolute())
+                    && profile.reconnectable_files().nth(1).is_some(),
+                |row| {
+                    let owner = profile.session.explorer_filter.entity_id();
+                    row.child(
+                        button(
+                            "reconnect-all",
+                            "Reconnect all…",
+                            Tone::Quiet,
+                            Control::Compact,
+                            t,
+                        )
+                        .debug_selector(|| "reconnect-all".into())
+                        .on_click(cx.listener(move |w, _, window, cx| {
+                            w.reconnect_data_files(owner, window, cx)
+                        })),
+                    )
+                },
+            )
             .when(tab.can_reconnect(), |row| {
                 row.child(
                     div().debug_selector(|| "reconnect-file".into()).child(

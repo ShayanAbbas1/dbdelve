@@ -688,15 +688,22 @@ These dashboards are snapshots. Run a new query for updated rows.
   Close the affected tab and reopen and share the file to use the new
   version. Reopening the same path gives the same name. Changing only
   extended attributes, such as Finder's last-used date, keeps access.
-- Closing the last shared tab for a file removes it from future calls.
-  Hiding the connection or restarting clears file grants. Already delivered
-  rows and saved dashboard snapshots can still contain file data.
-- After restarting, choose **Reconnect file…** on the restored tab or in
-  **AI Features**. Check the full path and click **Reconnect**. If the file
-  is missing, choose its replacement. For older tabs without a saved path,
-  the picker opens first. Reconnecting keeps your SQL and displayed rows
-  intact. Confirm **Share open files…** separately to grant access again.
-  Restoring or editing SQL never grants access.
+- DBDelve automatically verifies and reconnects unchanged files on startup.
+  If a drive is temporarily unavailable, DBDelve can retry the saved file
+  identity on a later launch. Reconnecting preserves your SQL and displayed
+  rows without running any queries.
+- If several tabs still need verification, choose **Reconnect all…** on a
+  disconnected tab or under the Files connection in **AI Features**.
+  Review the full paths and click **Reconnect** once. Missing or redirected
+  paths stay disconnected. Use **Reconnect file…** to choose a replacement
+  or locate an older file with no saved path. Wait for verification to
+  finish before quitting.
+- Reconnecting files does not give agents access. Choose **Share open files…**
+  separately. Select **Keep sharing unchanged files after restart** if you
+  want DBDelve to restore access after it verifies those files. Otherwise
+  new grants expire when you quit. Closing a shared tab removes its grant.
+  Hiding the connection clears its grants. Already delivered rows and saved
+  dashboard snapshots can still contain file data.
 
 Agent integration is available on macOS and Linux.
 

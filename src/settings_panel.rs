@@ -1614,7 +1614,18 @@ fn render_ai_connections(
                 .queries
                 .iter()
                 .any(crate::session::QueryTab::can_reconnect);
+        let checking = if files {
+            profile
+                .session
+                .queries
+                .iter()
+                .filter(|tab| matches!(tab.source, crate::session::DataSource::Checking(..)))
+                .count()
+        } else {
+            0
+        };
         if !reconnect
+            && checking == 0
             && !profile.agent_visible
             && !workspace.ai_listed_profiles.contains(&profile.id)
         {
@@ -1796,7 +1807,60 @@ fn render_ai_connections(
                 );
             }
         }
+        if checking > 0 {
+            rows.push(
+                div()
+                    .debug_selector(move || format!("settings-verifying-files-{index}"))
+                    .px(px(layout::SPACE_MD))
+                    .py(px(layout::SPACE_XS))
+                    .text_size(px(layout::chrome(layout::TEXT_SM)))
+                    .text_color(t.text_muted)
+                    .child(if checking == 1 {
+                        "Verifying 1 file…".to_string()
+                    } else {
+                        format!("Verifying {checking} files…")
+                    })
+                    .into_any_element(),
+            );
+        }
         if reconnect {
+            let count = profile.reconnectable_files().count();
+            if count > 1 {
+                let owner = profile.session.explorer_filter.entity_id();
+                let id = profile.id.clone();
+                rows.push(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(layout::SPACE_SM))
+                        .px(px(layout::SPACE_MD))
+                        .py(px(layout::SPACE_XS))
+                        .text_size(px(layout::chrome(layout::TEXT_SM)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(format!("{count} disconnected file tabs")),
+                        )
+                        .child(
+                            button(
+                                ("reconnect-all", index),
+                                "Reconnect all…",
+                                Tone::Quiet,
+                                Control::Compact,
+                                t,
+                            )
+                            .debug_selector(move || format!("settings-reconnect-all-{index}"))
+                            .on_click(cx.listener(
+                                move |w, _: &ClickEvent, window, cx| {
+                                    w.ai_listed_profiles.insert(id.clone());
+                                    w.reconnect_data_files(owner, window, cx);
+                                },
+                            )),
+                        )
+                        .into_any_element(),
+                );
+            }
             for tab in profile
                 .session
                 .queries

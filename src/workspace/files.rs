@@ -1097,7 +1097,7 @@ impl Workspace {
                 if let Some(picked) = PickedFile::resolve(path) {
                     self.record_data_file(editor, picked, cx);
                 } else {
-                    tab.source = DataSource::Unavailable(path.clone());
+                    tab.source = DataSource::Unavailable(path.clone(), None);
                 }
             }
             self.runs_on_connect.push((profile_id.clone(), id, sql));
@@ -1152,7 +1152,7 @@ impl Workspace {
                 match file {
                     Some(file) => tab.source = DataSource::Ready(file),
                     None => {
-                        tab.source = DataSource::Unavailable(path);
+                        tab.source = DataSource::Unavailable(path, None);
                         w.note(
                             "Could not verify the data file. Reconnect it to try again.".into(),
                             cx,
@@ -1233,7 +1233,7 @@ impl Workspace {
                             Some(file) => DataSource::Ready(file),
                             None => {
                                 failed = true;
-                                DataSource::Unavailable(grant.path.clone())
+                                DataSource::Unavailable(grant.path.clone(), Some(grant.stamp.clone()))
                             }
                         };
                     } else if shared && !profile.attached_files.iter().any(|f| f.path() == grant.path) {
@@ -1252,6 +1252,84 @@ impl Workspace {
                     w.note("A saved file changed or is unavailable. Attach it again in chat or reconnect its tab.".into(), cx);
                 }
                 cx.notify();
+            });
+        }).detach();
+    }
+
+    /// Review only paths saved on this opening of the Files connection.
+    /// Capture the file metadata before asking, just like a single reconnect.
+    pub(crate) fn reconnect_data_files(
+        &mut self,
+        owner: gpui::EntityId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(profile) = self.profiles.iter().find(|p| {
+            p.session.explorer_filter.entity_id() == owner && p.config.lives_with_its_connection()
+        }) else {
+            return;
+        };
+        let candidates = profile
+            .reconnectable_files()
+            .map(|(tab, path)| (tab.editor.entity_id(), tab.id + 1, path.to_owned()))
+            .collect::<Vec<_>>();
+        let resolved = spawn_blocking(cx.background_executor(), move || {
+            candidates
+                .into_iter()
+                .map(|(editor, number, path)| {
+                    // Leave redirected paths for an explicit individual selection.
+                    let file = PickedFile::resolve(&path).filter(|f| f.path() == path);
+                    (editor, number, path, file)
+                })
+                .collect::<Vec<_>>()
+        });
+        cx.spawn_in(window, async move |workspace, cx| {
+            let files = resolved.await;
+            _ = workspace.update_in(cx, |w, window, cx| {
+                let mut ready = Vec::new();
+                let mut paths = Vec::new();
+                let mut skipped = 0;
+                for (editor, number, path, file) in files {
+                    if !w.data_tab(editor).is_some_and(|tab| {
+                        tab.can_reconnect() && tab.data_file_hint() == Some(path.as_path())
+                    }) {
+                        continue;
+                    }
+                    if let Some(file) = file {
+                        paths.push(format!("Query {number} · {}", crate::ui::display_path(&path)));
+                        ready.push((editor, file));
+                    } else {
+                        skipped += 1;
+                    }
+                }
+                if ready.is_empty() {
+                    if skipped > 0 {
+                        w.ask("No saved files are available. Use Reconnect file… to choose replacements.",
+                            &[PromptButton::new("OK")], window, cx, |_, _, _, _| {});
+                    }
+                    return;
+                }
+                let mut message = format!(
+                    "Reconnect {}?\n\n{}\n\nDBDelve will verify these files again on future launches. SQL and displayed rows stay unchanged. Files stay private until you share them.",
+                    if ready.len() == 1 { "this file".to_string() } else { format!("{} files", ready.len()) },
+                    paths.join("\n")
+                );
+                if skipped > 0 {
+                    message.push_str(&format!("\n\nSkipped {skipped} unavailable. Use Reconnect file… to choose replacements."));
+                }
+                w.ask(&message, &[PromptButton::new("Reconnect"), PromptButton::cancel("Cancel")],
+                    window, cx, move |w, answer, _, cx| {
+                        if answer != 0 {
+                            return;
+                        }
+                        for (editor, file) in ready {
+                            if w.data_tab(editor).is_some_and(|tab| {
+                                tab.can_reconnect() && tab.data_file_hint() == Some(file.path())
+                            }) {
+                                w.record_data_file(editor, file, cx);
+                            }
+                        }
+                    });
             });
         }).detach();
     }
