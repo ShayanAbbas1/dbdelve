@@ -16,6 +16,11 @@ folder. DBDelve checks these permissions before streaming data. If the file
 system cannot enforce them, choose a folder on a volume that supports Windows
 access control lists, such as NTFS.
 
+On Unix, choose a directory that only trusted accounts can write to. DBDelve
+checks the file identity before and after publication. If another writer
+substitutes a file between those checks, DBDelve reports failure, but the
+substitute may remain at the chosen path. Do not use it as a backup.
+
 Install matching native utilities on the PATH seen by DBDelve. On macOS a
 GUI launch can have a different PATH from a terminal.
 
@@ -35,6 +40,8 @@ the confirmation. **Only use backups you trust.** Utilities execute the
 file's commands directly. A script can change other databases. For a full
 backup, start with an empty database. For separate files, restore the schema
 before the data. Database constraints may prevent a data-only restore.
+A failed or cancelled restore may already have committed changes. DBDelve
+refreshes the connected database after these attempts too.
 
 The status bar lets you cancel. PostgreSQL restores run in one transaction
 and skip ownership and grants. MySQL and MariaDB can commit changes before

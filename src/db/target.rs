@@ -73,6 +73,12 @@ impl Target {
         }
     }
 
+    /// Incoming foreign keys can scan the whole server's KEY_COLUMN_USAGE
+    /// on the same session the preview needs, even for a one-row table.
+    pub fn previews_before_structure(self) -> bool {
+        self.driver == Driver::BuiltIn && matches!(self.engine, Engine::MySql | Engine::MariaDb)
+    }
+
     /// Whether `self`, a tile, is the one `current` was picked under: a built-in
     /// tile is its engine alone, a plugin's tile is the plugin whatever dialect
     /// the form picked under it.
