@@ -273,6 +273,10 @@ Third-party font and theme licenses are in [NOTICES.md](NOTICES.md).
 
 ## Sponsors
 
+![Exa logo](https://exa.imgix.net/site/brand/exa-mark-email.png)
+
+Sponsored by **Exa**, the search engine for AI. [Try Exa Search →](<https://exa.ai/?utm_source=github&utm_medium=readme&utm_campaign=oss_builder_grant&utm_content=oss_829e0d1e5589441eca5d0cb3033c0a28>)
+
 Support DBDelve on [Patreon](https://www.patreon.com/membership/30003257).
 
 <a href="https://dbdelve.github.io/#sponsors"><img src="https://dbdelve.github.io/sponsors/sponsors.svg" alt="DBDelve's sponsors"></a>
