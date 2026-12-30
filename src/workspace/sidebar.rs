@@ -244,6 +244,14 @@ impl Workspace {
         let current = self.current_group().map(str::to_string);
         if self.connections.group.as_ref() != Some(&current) {
             folds.remove(&model::group_row(current.as_deref()));
+            for project in &self.projects {
+                if current
+                    .as_deref()
+                    .is_some_and(|front| projects::within(front, &project.name))
+                {
+                    folds.remove(&model::project_row(&project.name));
+                }
+            }
         }
         let selected = state.selected_item().map(|item| item.id.clone());
 
