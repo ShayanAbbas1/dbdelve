@@ -960,7 +960,10 @@ pub(crate) fn build(
     for (at, project) in projects.iter().enumerate().rev() {
         let id = project_row(&project.name);
         let label = project_short_name(&project.name, projects);
-        let named = search.builder.name_matches(&id, label);
+        // The whole name too, though only the last part is drawn: it is what
+        // every flat list of projects calls it.
+        let named =
+            search.builder.name_matches(&id, label) || search.builder.matches(&project.name);
         let mut children = std::mem::take(&mut buckets[at + 1]);
         let held = children.len()
             + nested[at + 1]
@@ -3499,10 +3502,12 @@ mod tests {
         assert_eq!(found, ["a", "b", "c", "d"].map(connection_row));
 
         // A project is kept by what it holds however deep, and by its name.
-        let kept = tree_for(None, "Fish");
-        assert_eq!(row_ids(&kept.items), [project_row("Zoo")]);
-        let zoo = find(&kept.items, &project_row("Zoo"));
-        assert_eq!(row_ids(&zoo.children), [project_row("Zoo/Fish")]);
+        for typed in ["Fish", "Zoo/Fish"] {
+            let kept = tree_for(None, typed);
+            assert_eq!(row_ids(&kept.items), [project_row("Zoo")], "{typed}");
+            let zoo = find(&kept.items, &project_row("Zoo"));
+            assert_eq!(row_ids(&zoo.children), [project_row("Zoo/Fish")]);
+        }
     }
 
     #[test]

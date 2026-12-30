@@ -71,7 +71,8 @@ pub(crate) fn placed(own: &str, above: Option<&str>, projects: &[store::StoredPr
 
 /// What each project nested in the one called `name` is called once that one
 /// is gone, by what it was: moved up to where that was, and numbered where the
-/// name is taken there, as a loaded one is, rather than merged.
+/// name is taken there or already holds others, as a loaded one is, rather
+/// than merged.
 fn lifted(name: &str, projects: &[store::StoredProject]) -> HashMap<String, String> {
     let above = parent_of(name, projects).map(|at| projects[at].name.as_str());
     let (nested, mut settled): (Vec<_>, Vec<_>) = projects
@@ -95,10 +96,11 @@ fn lifted(name: &str, projects: &[store::StoredProject]) -> HashMap<String, Stri
         };
         let mut group = moved(&base);
         let mut suffix = 2;
-        while group
-            .iter()
-            .any(|(_, to)| settled.iter().any(|project| project.name == *to))
-        {
+        while group.iter().any(|(_, to)| {
+            settled
+                .iter()
+                .any(|project| project.name == *to || within(&project.name, to))
+        }) {
             group = moved(&format!("{base} {suffix}"));
             suffix += 1;
         }
@@ -726,6 +728,11 @@ mod tests {
         assert_eq!(
             lifted(&["A", "A/B", "A/B/C", "B"]),
             [pair("A/B", "B 2"), pair("A/B/C", "B 2/C")]
+        );
+        // `B/C` stays out of it, and what it holds out of `B/C`.
+        assert_eq!(
+            lifted(&["A", "A/B", "A/B/C/D", "B/C"]),
+            [pair("A/B", "B 2"), pair("A/B/C/D", "B 2/C/D")]
         );
         // The first is called what the second was on the way.
         assert_eq!(
