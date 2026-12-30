@@ -20,7 +20,9 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   is what every surface draws from: the trees show the last part of a name
   (`projects::short_name`), a flat list, the titlebar and the agent the whole
   of it. Renaming one renames what is nested in it, which is also how one is
-  moved (`Mode::NestProject`); deleting one moves what it held up a level. All
+  moved (`Mode::NestProject`), and is refused where a project already there
+  would take in part of what moves (`projects::project_name_refusal`);
+  deleting one moves what it held up a level. All
   in the palette, next/previous connection, `view_mode` and `listing_scope`
   read the project that holds the connection directly, never one above it.
   The connection form's Project control

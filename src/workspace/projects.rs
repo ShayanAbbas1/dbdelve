@@ -513,7 +513,8 @@ impl Workspace {
 /// names only the project it would sit in, or another project in `taken` has
 /// it. `keeping` is the project's current name on a rename, which it may keep;
 /// the projects nested in it take its new name with it, so none of theirs may
-/// be another's either.
+/// be another's either, nor put one of them in a project that is not moving:
+/// the names alone say what holds it, and it would leave the one it was in.
 pub(crate) fn project_name_refusal<'a>(
     name: &str,
     keeping: Option<&str>,
@@ -522,16 +523,28 @@ pub(crate) fn project_name_refusal<'a>(
     if name.is_empty() || name.ends_with('/') {
         return Some("A project needs a name.".to_string());
     }
-    let (moving, staying): (Vec<_>, Vec<_>) = taken
-        .map(|other| {
-            let to = keeping.and_then(|old| renamed(other, old, name));
-            (other, to)
+    let (mut moving, mut staying) = (Vec::new(), Vec::new());
+    for other in taken {
+        match keeping.and_then(|old| renamed(other, old, name)) {
+            Some(to) => moving.push((other, to)),
+            None => staying.push(other),
+        }
+    }
+    if let Some(name) = std::iter::once(name)
+        .chain(moving.iter().map(|(_, to)| to.as_str()))
+        .find(|name| staying.contains(name))
+    {
+        return Some(format!("A project named {name} already exists."));
+    }
+    staying
+        .iter()
+        .filter(|other| within(other, name))
+        .find_map(|other| {
+            let (from, _) = moving.iter().find(|(_, to)| within(to, other))?;
+            Some(format!(
+                "A project named {other} already exists and would take in {from}."
+            ))
         })
-        .partition(|(_, to)| to.is_some());
-    std::iter::once(name.to_string())
-        .chain(moving.into_iter().filter_map(|(_, to)| to))
-        .find(|name| staying.iter().any(|(other, _)| other == name))
-        .map(|name| format!("A project named {name} already exists."))
 }
 
 /// Projects as read from disk, held to what the palette assumes: names are
@@ -711,6 +724,25 @@ mod tests {
         assert_eq!(placed("Acme/Dev", Some("Ops"), &projects), "Ops/Acme/Dev");
         assert_eq!(placed("Acme/Dev", None, &projects), "Acme-Dev");
         assert_eq!(placed("Dev", None, &projects), "Dev");
+    }
+
+    #[test]
+    fn a_move_that_would_give_a_nested_project_to_another_is_refused() {
+        let refusal = |name: &str, names: &[&str]| {
+            project_name_refusal(name, Some("A"), names.iter().copied())
+        };
+        let names = ["A", "A/C/D", "X", "X/A/C"];
+        let to = placed("A", Some("X"), &names.map(|name| project(name, &[])));
+        assert_eq!(to, "X/A");
+        assert_eq!(
+            refusal(&to, &names).as_deref(),
+            Some("A project named X/A/C already exists and would take in A/C/D.")
+        );
+        // A rename in place splits it the same way.
+        assert!(refusal("B", &["A", "A/C/D", "B/C"]).is_some());
+        // `X/A/C` holds nothing of its, so all of it stays together.
+        assert_eq!(refusal("X/A", &["A", "A/D", "X", "X/A/C"]), None);
+        assert_eq!(refusal("X/A", &["A", "A/C/D", "X"]), None);
     }
 
     #[test]
