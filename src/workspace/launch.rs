@@ -18,7 +18,7 @@ use gpui::{AnyWindowHandle, AsyncApp, WeakEntity};
 
 use super::*;
 use crate::connection_form::{default_profile_name, starting_mode};
-use crate::sql_file::canonical;
+use crate::sql_file::{canonical, file_name};
 
 /// What one path handed over at launch comes to.
 // One per path, decided and spent at once: boxing saves nothing.
@@ -42,9 +42,8 @@ const DUCKDB_MAGIC: &[u8; 4] = b"DUCK";
 /// A path handed over, with what the file system says about it.
 pub(crate) struct Handed {
     path: PathBuf,
-    /// The file it names once links and spellings are resolved, when it names
-    /// one.
-    file: Option<PathBuf>,
+    /// Keep the reason for refusal so the window need not check the path again.
+    file: Result<PathBuf, &'static str>,
     engine: Option<Engine>,
 }
 
@@ -72,8 +71,13 @@ pub(crate) fn resolve(paths: Vec<PathBuf>, saved: Vec<String>) -> Resolved {
         .into_iter()
         .map(|path| {
             // Only a file's header is read: a pipe would never answer.
-            let file = path.is_file().then(|| canonical(&path));
-            let engine = file.as_ref().and_then(|_| engine_of(&path));
+            let file = match path.metadata() {
+                Ok(metadata) if metadata.is_file() => Ok(canonical(&path)),
+                Ok(_) => Err("is not a regular file."),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err("was not found."),
+                Err(_) => Err("could not be accessed."),
+            };
+            let engine = file.as_ref().ok().and_then(|_| engine_of(&path));
             Handed { path, file, engine }
         })
         .collect();
@@ -97,15 +101,13 @@ pub(crate) fn opening<'a>(
     saved: &HashMap<String, PathBuf>,
 ) -> Opening {
     let path = &handed.path;
-    let refused = || {
-        let name = path.file_name().map_or_else(
-            || path.display().to_string(),
-            |name| name.display().to_string(),
-        );
-        Opening::Refuse(format!("{name} is not a database file DBDelve can open."))
+    let refused = |reason: &str| Opening::Refuse(format!("{} {reason}", file_name(path)));
+    let wanted = match &handed.file {
+        Ok(file) => file,
+        Err(reason) => return refused(reason),
     };
-    let (Some(spelled), Some(wanted)) = (path.to_str(), &handed.file) else {
-        return refused();
+    let Some(spelled) = path.to_str() else {
+        return refused("has a path that is not valid Unicode.");
     };
     let found = profiles.into_iter().position(|config| {
         config.file().is_some_and(|file| match saved.get(file) {
@@ -129,7 +131,7 @@ pub(crate) fn opening<'a>(
         // Only regular files, after saved profiles and database signatures:
         // a database can have any suffix, and a pipe would stall the reader.
         None if files::reader(path).is_some() => Opening::Data,
-        _ => refused(),
+        _ => refused("is not a supported database or data file."),
     }
 }
 
@@ -335,7 +337,7 @@ impl Workspace {
                 Opening::Reuse(index) => front = Some(index),
                 Opening::Create(config) => {
                     // For a later path to the same file to find this profile.
-                    if let (Some(file), Some(resolved)) = (config.file(), handed.file) {
+                    if let (Some(file), Ok(resolved)) = (config.file(), handed.file) {
                         saved.insert(file.to_string(), resolved);
                     }
                     front = Some(self.create_profile(
@@ -439,7 +441,7 @@ mod tests {
         );
         assert_eq!(
             opening_of(&thumbs, &[]),
-            Opening::Refuse("Thumbs.db is not a database file DBDelve can open.".to_string())
+            Opening::Refuse("Thumbs.db is not a supported database or data file.".to_string())
         );
     }
 
@@ -454,7 +456,7 @@ mod tests {
         assert_eq!(opening_of(&headed, &[]), Opening::Create(sqlite(&headed)));
         assert_eq!(
             opening_of(&other, &[]),
-            Opening::Refuse("notes.unknown is not a database file DBDelve can open.".to_string())
+            Opening::Refuse("notes.unknown is not a supported database or data file.".to_string())
         );
     }
 
@@ -462,10 +464,16 @@ mod tests {
     fn desktop_data_files_must_exist_and_databases_keep_their_profiles() {
         let dir = scratch("data");
         let csv = dir.join("people.CSV");
-        assert!(matches!(opening_of(&csv, &[]), Opening::Refuse(_)));
+        assert_eq!(
+            opening_of(&csv, &[]),
+            Opening::Refuse("people.CSV was not found.".to_string())
+        );
         let folder = dir.join("folder.json");
         std::fs::create_dir(&folder).unwrap();
-        assert!(matches!(opening_of(&folder, &[]), Opening::Refuse(_)));
+        assert_eq!(
+            opening_of(&folder, &[]),
+            Opening::Refuse("folder.json is not a regular file.".to_string())
+        );
         std::fs::write(&csv, "name\nAda\n").unwrap();
         assert_eq!(opening_of(&csv, &[]), Opening::Data);
         assert_eq!(opening_of(&csv, &[sqlite(&csv)]), Opening::Reuse(0));
@@ -539,7 +547,7 @@ mod tests {
         let dir = scratch("refuse");
         assert_eq!(
             opening_of(&dir.join("gone.db"), &[]),
-            Opening::Refuse("gone.db is not a database file DBDelve can open.".to_string())
+            Opening::Refuse("gone.db was not found.".to_string())
         );
         assert!(matches!(opening_of(&dir, &[]), Opening::Refuse(_)));
     }

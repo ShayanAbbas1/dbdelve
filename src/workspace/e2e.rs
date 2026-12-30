@@ -36687,7 +36687,7 @@ fn a_dropped_database_file_connects_in_its_own_profile_and_a_second_drop_finds_i
                     .profile()
                     .and_then(|profile| profile.session.notice.clone())
             }),
-            Some("archive.db is not a database file DBDelve can open.".to_string()),
+            Some("archive.db is not a regular file.".to_string()),
             "a database refused stays said after the SQL file dropped with it opens"
         );
         quit(workspace, cx);
@@ -36864,10 +36864,9 @@ fn desktop_data_files_run_in_the_same_duckdb_at_launch_and_while_running(cx: &mu
         });
         assert_eq!(front_profile(&workspace, cx), files);
         assert!(buffer(&workspace, cx).contains("read_parquet("));
-        assert!(
-            shown_notice(&workspace, cx)
-                .unwrap()
-                .contains("missing.csv")
+        assert_eq!(
+            shown_notice(&workspace, cx).as_deref(),
+            Some("missing.csv was not found.")
         );
         workspace.read_with(cx, |w, _| {
             assert_eq!(w.profiles.len(), 2);

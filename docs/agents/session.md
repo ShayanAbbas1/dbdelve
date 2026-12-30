@@ -1964,10 +1964,10 @@ window) connects at once (`workspace::launch`). Each path is decided by
   to `open_data_tabs` just like a drop. This happens after registering the
   databases but before connecting the restored profile at launch, so the
   file opens in front and an unrelated connection stays idle.
-- **Anything else is refused** with "`name` is not a database file DBDelve
-  can open." and makes no profile: a missing file, a directory, or a file of
-  any other kind. A file that is a database and then fails to open is a
-  connection failure, shown as any other is.
+- **Anything else is refused** without making a profile. Keep the reason from
+  the metadata check so a missing file, a directory and an inaccessible path
+  are distinguished from an unsupported format without another disk read.
+  A database that fails to open shows the usual connection failure.
 
 A drop is sorted by extension alone (`launch::named_as_database`), since it is
 sorted on the window's thread: a dropped database without one of the
