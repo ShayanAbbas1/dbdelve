@@ -10,6 +10,8 @@ from up to 2,000 fetched rows in result order. You can select ID columns manuall
 
 Choose **New board** to open a dashboard tab alongside queries and grids.
 Switching tabs keeps each dashboard’s filters, history and fetched rows.
+The command palette has **New dashboard from these rows** and
+**Saved dashboards…** too.
 Save a board before closing its tab if you want to keep it. The starter
 skips `id` and `*_id` when choosing measures. Open **Edit** to see the column numbers, change
 the layout and choose **Apply changes**. Pick Europe and Asia to see both regions. Use **More**
@@ -194,6 +196,12 @@ and whether DBDelve follows system appearance.
 Chat examples, dashboard previews and the source editor use the active
 theme’s syntax colors. The editor switches between JSON and Luau as you
 paste or edit a layout. Highlighting never runs the script.
+
+You can write a layout by hand. Open **Edit**, type or paste JSON or Luau
+and choose **Apply changes**. **Open script…** loads a `.luau` or `.json`
+file of up to 64 KB into the editor. It replaces the text there, nothing
+runs until you apply it and Undo brings the old text back. DBDelve keeps no
+link to the file, so open it again after editing it elsewhere.
 
 Choose **Copy Luau example** in the editor or paste this equivalent layout.
 Luau is useful for generating repeated cards. The constructor `data_table`
@@ -695,8 +703,13 @@ in use gets a numbered suffix. Cancel and choose **Save with refresh** on
 the board to preserve the query instead. Apply unfinished source edits
 before saving. Removing the connection also removes its library.
 
+Saved boards left open come back as tabs when you restart. DBDelve reads a
+board's rows only when you first show its tab, and runs no SQL to do it. A
+board reopens as you last saved it, with its filters and controls at their
+defaults. Disconnecting closes a connection's boards, so those stay closed.
+
 DBDelve does not write unsaved dashboard rows to disk for automatic
-recovery. Save a board before restarting to reopen it from **Saved boards**.
+recovery. Save a board before restarting to get it back.
 
 Choose **Save** to keep the layout and **all** board rows, including rows
 hidden by the selection, in a local file for this connection. Treat

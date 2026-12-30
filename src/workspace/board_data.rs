@@ -979,7 +979,7 @@ impl Library {
         Self::open(&profile.id, &profile.config)
     }
 
-    fn open(id: &str, config: &ConnectionConfig) -> Result<Self, String> {
+    pub(super) fn open(id: &str, config: &ConnectionConfig) -> Result<Self, String> {
         let owner = Owner::new(id, config);
         let directory = store::query_directory(id)?;
         let path = directory.join(format!(".boards-v2-{}.json", owner.target));
@@ -1110,6 +1110,14 @@ impl Library {
                 .cloned()
                 .ok_or_else(|| STALE.to_string())
         }
+    }
+
+    pub(super) fn load_named(&self, name: &str) -> Result<Board, String> {
+        let i = self
+            .entries()
+            .position(|board| board.name == name)
+            .ok_or("It is no longer among this connection’s saved boards.")?;
+        self.load_at(i)
     }
 
     fn valid(&self, board: &Board) -> bool {

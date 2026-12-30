@@ -832,7 +832,7 @@ pub(crate) fn render_chart(
                 t,
             )
             .debug_selector(|| "new-board".into())
-            .tooltip("Build an interactive board from these rows")
+            .tooltip("Build a dashboard from these rows. Edit it in JSON or Luau")
             .on_click(cx.listener(move |w, _, window, cx| {
                 if w.profile()
                     .and_then(|p| p.session.active_results())

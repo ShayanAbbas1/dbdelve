@@ -2253,6 +2253,7 @@ impl Render for Workspace {
         // the filter bars back.
         self.leave_database_left_behind(window, cx);
         self.restore_objects(window, cx);
+        self.reopen_front_board(cx);
         self.resume_released(window, cx);
         self.settle_put_back_bars(window, cx);
         self.drain_agent_ui_actions(window, cx);

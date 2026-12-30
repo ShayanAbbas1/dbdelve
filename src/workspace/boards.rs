@@ -568,7 +568,17 @@ enum Page {
     Remove(usize),
 }
 
+/// A dashboard left open at the last quit, known only by name until its tab
+/// is shown.
+struct Reopen {
+    name: String,
+    // One read per launch. A file that will not open must not be read again
+    // on every frame.
+    tried: bool,
+}
+
 pub(crate) struct Studio {
+    reopen: Option<Reopen>,
     pub(super) origin_chat: std::rc::Weak<()>,
     saved: Option<departure::Checkpoint>,
     edits: edits::Edits,
@@ -591,9 +601,18 @@ pub(crate) struct Studio {
 
 impl Studio {
     pub(crate) fn title(&self) -> &str {
-        self.canvas
-            .as_ref()
-            .map_or("Saved boards", |c| c.spec.title.as_str())
+        match (&self.canvas, &self.reopen) {
+            (Some(canvas), _) => &canvas.spec.title,
+            (None, Some(reopen)) => &reopen.name,
+            (None, None) => "Saved boards",
+        }
+    }
+
+    pub(super) fn reopening(name: String) -> Self {
+        Self {
+            reopen: Some(Reopen { name, tried: false }),
+            ..Self::new(None, None)
+        }
     }
 
     pub(super) fn repair_draft(&self) -> Option<String> {
@@ -643,6 +662,7 @@ impl Studio {
             Page::Library
         };
         Self {
+            reopen: None,
             origin_chat: Default::default(),
             saved: None,
             edits: Default::default(),
@@ -1168,9 +1188,24 @@ impl Workspace {
     // Keep serialization and decoding off the GPUI thread. A delayed
     // result belongs only to the tab and review which requested it.
     fn board_storage(&mut self, action: Action, cx: &mut Context<Self>) {
-        let Some(studio) = self.board_mut() else {
+        let owner = self.profile().map(|p| (p.id.clone(), p.config.clone()));
+        let Some((studio, (owner, config))) = self.board_mut().zip(owner) else {
             return;
         };
+        if matches!(action, Action::Reopen) {
+            let Some(reopen) = &mut studio.reopen else {
+                return;
+            };
+            reopen.tried = true;
+            let (id, name) = (owner.clone(), reopen.name.clone());
+            let work = spawn_blocking(cx.background_executor(), move || {
+                Library::open(&id, &config)
+                    .and_then(|library| library.load_named(&name))
+                    .map_err(|error| format!("Couldn’t reopen this dashboard. {error}"))
+            });
+            self.land_board(owner, action, work, cx);
+            return;
+        }
         let Some(mut library) = studio.library.clone() else {
             return;
         };
@@ -1192,6 +1227,19 @@ impl Workspace {
                 })
             }
             _ => return,
+        };
+        self.land_board(owner, action, work, cx);
+    }
+
+    fn land_board(
+        &mut self,
+        owner: String,
+        action: Action,
+        work: gpui::Task<Result<Board, String>>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(studio) = self.board_mut() else {
+            return;
         };
         let page = studio.page_id.clone();
         studio.storage = Some(page.clone());
@@ -1223,6 +1271,7 @@ impl Workspace {
                 // storage token and the unchanged snapshot under review.
                 if !Rc::ptr_eq(&studio.page_id, &page)
                     && !(matches!(action, Action::Save(_)) && studio.page == Page::Save)
+                    && !matches!(action, Action::Reopen)
                 {
                     return;
                 }
@@ -1235,17 +1284,94 @@ impl Workspace {
                         studio.edits = Default::default();
                         studio.invalidate_review();
                         studio.library = None;
+                        studio.reopen = None;
                         studio.page = Page::View;
                     }
                     Ok(())
                 });
+                let named = result.is_ok() && !matches!(action, Action::Reopen);
                 if let Err(error) = result {
                     studio.feedback = Some(Err(error));
                 }
                 studio.mount_range(cx);
+                if named {
+                    w.remember_boards(&owner, cx);
+                }
                 if front {
                     w.refocus_front();
                 }
+            });
+        })
+        .detach();
+    }
+
+    /// Reads the dashboard in front if it is one a restart left as a name.
+    /// Asked on every frame, so it is a lookup and nothing more once read.
+    pub(super) fn reopen_front_board(&mut self, cx: &mut Context<Self>) {
+        if self
+            .board()
+            .and_then(|studio| studio.reopen.as_ref())
+            .is_some_and(|reopen| !reopen.tried)
+        {
+            self.board_storage(Action::Reopen, cx);
+        }
+    }
+
+    /// Keep which saved dashboards are open on the connection `id`. One
+    /// removed in another window is left removed, and its own actions say so.
+    pub(super) fn remember_boards(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(profile) = self.profiles.iter().find(|p| p.id == id) else {
+            return;
+        };
+        let owner = board_data::Owner::new(&profile.id, &profile.config);
+        if owner.check_saved().is_ok() {
+            self.remember_profiles(cx);
+        }
+    }
+
+    /// Put a script file's text in the source editor. Nothing runs until
+    /// Apply changes, and Undo brings back what was there.
+    fn pick_board_script(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.board().and_then(|studio| studio.editor.clone()) else {
+            return;
+        };
+        let picked = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Open script".into()),
+        });
+        cx.spawn_in(window, async move |workspace, cx| {
+            let path = match picked.await {
+                Ok(Ok(Some(paths))) => paths.into_iter().next(),
+                Ok(Err(error)) => {
+                    _ = workspace.update(cx, |w, cx| w.note(error.to_string(), cx));
+                    None
+                }
+                Ok(Ok(None)) | Err(_) => None,
+            };
+            let Some(path) = path else {
+                return;
+            };
+            let read = spawn_blocking(cx.background_executor(), move || read_script(&path)).await;
+            _ = workspace.update_in(cx, |w, window, cx| {
+                // The picker outlives a click elsewhere: only the editor it
+                // was opened from takes the text.
+                let Some(studio) = w
+                    .board_mut()
+                    .filter(|studio| studio.editor.as_ref() == Some(&editor))
+                else {
+                    return;
+                };
+                studio.feedback = Some(read.map(|(name, text)| {
+                    editor.update(cx, |editor, cx| {
+                        let whole = 0..editor.text().len();
+                        super::queries::replace_range(editor, whole, &text, window, cx);
+                        editor.focus_handle(cx).focus(window, cx);
+                    });
+                    format!("Opened {name}. Choose Apply changes to run it.")
+                }));
+                cx.notify();
             });
         })
         .detach();
@@ -1338,7 +1464,7 @@ impl Workspace {
                     studio.page = page;
                     studio.invalidate_review();
                 }
-                Action::Load(_) | Action::Save(_) => unreachable!(),
+                Action::Load(_) | Action::Save(_) | Action::Reopen => unreachable!(),
                 Action::Remove(i) => {
                     if studio.page == Page::Remove(i)
                         && let Some(library) = &mut studio.library
@@ -1401,6 +1527,7 @@ impl Workspace {
 enum Action {
     Page(Page),
     Load(usize),
+    Reopen,
     Remove(usize),
     Save(bool),
     Apply,
@@ -1440,6 +1567,21 @@ impl Studio {
                 }
             }))
     }
+}
+
+/// A layout file's name and text, refused where Apply would refuse it.
+fn read_script(path: &std::path::Path) -> Result<(String, String), String> {
+    let name = crate::sql_file::file_name(path);
+    let text = crate::sql_file::read(path)?
+        .ok_or_else(|| format!("{name} is no longer there."))?
+        .text;
+    if text.len() > visual::MAX_SOURCE {
+        return Err(format!(
+            "{name} is more than the {} KB a dashboard script can hold.",
+            visual::MAX_SOURCE >> 10
+        ));
+    }
+    Ok((name, text))
 }
 
 fn line(text: impl Into<SharedString>) -> gpui::Div {
@@ -2381,6 +2523,14 @@ impl Studio {
                     .flex_wrap()
                     .child(title("JSON or Luau").flex_1())
                     .child(self.action(
+                        "board-open-script",
+                        "Open script…",
+                        Tone::Quiet,
+                        |w, window, cx| w.pick_board_script(window, cx),
+                        t,
+                        cx,
+                    ))
+                    .child(self.action(
                         "board-apply",
                         "Apply changes",
                         Tone::Primary,
@@ -2466,7 +2616,7 @@ impl Studio {
             .filter(|_| self.page == Page::View)
             .map_or(app, |c| c.spec.tone.apply(app));
         let name = match self.page {
-            Page::Library => "Saved boards",
+            Page::Library => self.title(),
             Page::Remove(_) => "Remove board",
             Page::Edit => "Edit board",
             Page::Refresh(_) => "Review refresh",
@@ -2746,6 +2896,18 @@ impl Studio {
                 canvas.grid(&self.page_id, &self.viewport, busy, app, window, cx)
             }
             Page::Edit => self.editor(current?, t, cx),
+            Page::Library if self.reopen.is_some() => div()
+                .when(self.storage.is_none(), |el| {
+                    el.child(self.action(
+                        "board-reopen-library",
+                        "Saved boards",
+                        Tone::Quiet,
+                        |w, window, cx| w.open_board_library(window, cx),
+                        t,
+                        cx,
+                    ))
+                })
+                .into_any_element(),
             Page::Library => self.library(self.library.as_ref()?, t, cx),
             Page::Remove(i) => panel(t)
                 .child(title(self.library.as_ref()?.entries().nth(i)?.name))

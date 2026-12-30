@@ -1279,7 +1279,8 @@ impl Profile {
             .session
             .objects
             .iter()
-            // Boards are saved explicitly, and Users and roles is read afresh.
+            // Boards go in a list of their own, below, and Users and roles is
+            // read afresh.
             .filter(|tab| !matches!(tab.body, ObjectBody::Users { .. } | ObjectBody::Board(_)))
             .map(|tab| store::StoredObject {
                 active: active == Tab::Object(tab.id),
@@ -1290,6 +1291,18 @@ impl Profile {
         // leaves the routines pending: writing either one alone would drop the
         // other half of the session.
         open_objects.extend(self.session.pending_objects.iter().cloned());
+        let open_boards = self
+            .session
+            .objects
+            .iter()
+            .filter_map(|tab| match &tab.body {
+                ObjectBody::Board(board) => Some(store::StoredBoard {
+                    name: board.saved_name()?.to_owned(),
+                    active: active == Tab::Object(tab.id),
+                }),
+                _ => None,
+            })
+            .collect();
 
         // A local file writes no server fields and a server engine writes no
         // path, rather than either writing a blank the loader would have to
@@ -1463,6 +1476,7 @@ impl Profile {
                 .iter()
                 .map(|tab| tab.stored(self.session.active == Tab::Query(tab.id)))
                 .collect(),
+            open_boards,
             open_objects,
             folders: self
                 .shortcuts

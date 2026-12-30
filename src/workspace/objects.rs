@@ -3414,9 +3414,12 @@ impl Workspace {
             self.load_relation(id, cx);
         }
         self.select_front_row(cx);
-        // Boards themselves are transient. A new query opened from a board
-        // still needs to be restored when this connection is saved.
-        if self.board().is_none() {
+        // A board never saved is transient. A new query opened from one still
+        // needs to be restored when this connection is saved.
+        if self
+            .board()
+            .is_none_or(|board| board.saved_name().is_some())
+        {
             self.remember_after_switch(board_owner.as_ref(), cx);
         }
         cx.notify();
@@ -3452,6 +3455,7 @@ impl Workspace {
         self.cancel_diagram(id, cx);
         let mut in_front = None;
         let mut dashboard = false;
+        let mut saved_board = None;
         if let Some(profile) = self.profile_mut() {
             if profile.session.active == Tab::Object(id) {
                 in_front = Some(profile.session.fallback(Tab::Object(id)));
@@ -3463,6 +3467,9 @@ impl Workspace {
             // are not this tab's to throw away.
             let closing = profile.session.objects.iter().find(|tab| tab.id == id);
             dashboard = closing.is_some_and(|tab| matches!(tab.body, ObjectBody::Board(_)));
+            saved_board = closing
+                .filter(|tab| matches!(&tab.body, ObjectBody::Board(b) if b.saved_name().is_some()))
+                .map(|_| profile.id.clone());
             let snapshot = closing
                 .filter(|tab| matches!(tab.body, ObjectBody::Relation { .. }))
                 .map(|tab| {
@@ -3484,6 +3491,8 @@ impl Workspace {
         self.retire_tab(Tab::Object(id), in_front, window, cx);
         if !dashboard {
             self.remember_profiles(cx);
+        } else if let Some(owner) = saved_board {
+            self.remember_boards(&owner, cx);
         }
         cx.notify();
     }

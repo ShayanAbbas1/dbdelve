@@ -290,6 +290,14 @@ pub struct StoredProfile {
     pub open_queries: Vec<StoredQueryTab>,
     #[serde(default)]
     pub open_objects: Vec<StoredObject>,
+    /// The saved dashboards left open. A list of their own, since a build
+    /// that does not know it would open one among the objects as a table.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "readable_entries"
+    )]
+    pub open_boards: Vec<StoredBoard>,
     /// The explorer's folders and pins, both after the tables above. Left out
     /// when empty, so a profile without any is written as it always was.
     #[serde(
@@ -689,6 +697,15 @@ pub struct StoredObject {
     /// cannot read costs only itself, and the diagram opens fitted.
     #[serde(default, deserialize_with = "readable_or_none")]
     pub diagram_view: Option<StoredDiagram>,
+}
+
+/// An open dashboard, by the name it was saved under. Its rows stay in the
+/// connection's saved boards and are read when the tab is first shown.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct StoredBoard {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub active: bool,
 }
 
 /// How a diagram tab was being looked at. Where its cards were moved and
@@ -4730,6 +4747,7 @@ user = "shayan"
                 driver_properties: Vec::new(),
                 ssh: None,
                 open_queries: Vec::new(),
+                open_boards: Vec::new(),
                 open_objects: Vec::new(),
                 folders: Vec::new(),
                 pins: Vec::new(),
@@ -4812,6 +4830,7 @@ user = "shayan"
             driver_properties: Vec::new(),
             ssh: None,
             open_queries: Vec::new(),
+            open_boards: Vec::new(),
             open_objects: vec![
                 StoredObject {
                     database: None,
@@ -5075,6 +5094,7 @@ open_objects = []
             driver_properties: Vec::new(),
             ssh: None,
             open_queries: Vec::new(),
+            open_boards: Vec::new(),
             open_objects: Vec::new(),
             folders: Vec::new(),
             pins: Vec::new(),
@@ -5530,6 +5550,7 @@ open_objects = []
             ..StoredShortcut::default()
         };
         let profile = StoredProfile {
+            open_boards: Vec::new(),
             open_objects: vec![StoredObject {
                 database: None,
                 schema: "public".into(),
@@ -5992,6 +6013,7 @@ folder = "Hot"
                 passphrase: String::new(),
                 password: String::new(),
             }),
+            open_boards: Vec::new(),
             open_objects: vec![StoredObject {
                 schema: "public".into(),
                 name: "accounts".into(),
@@ -6446,6 +6468,7 @@ folder = "Hot"
             driver_properties: Vec::new(),
             ssh: None,
             open_queries: Vec::new(),
+            open_boards: Vec::new(),
             open_objects: vec![StoredObject {
                 database: None,
                 schema: "public".into(),
@@ -6555,6 +6578,7 @@ folder = "Hot"
             driver_properties: Vec::new(),
             ssh: None,
             open_queries: Vec::new(),
+            open_boards: Vec::new(),
             open_objects: vec![StoredObject {
                 database: None,
                 schema: "main".into(),
@@ -6650,6 +6674,7 @@ folder = "Hot"
             driver_properties: Vec::new(),
             ssh: None,
             open_queries: Vec::new(),
+            open_boards: Vec::new(),
             open_objects: Vec::new(),
             folders: Vec::new(),
             pins: Vec::new(),
@@ -6791,6 +6816,7 @@ open_objects = []
             driver_properties: Vec::new(),
             ssh: None,
             open_queries: Vec::new(),
+            open_boards: Vec::new(),
             open_objects: vec![StoredObject {
                 database: None,
                 schema: "main".into(),
@@ -6981,6 +7007,7 @@ open_objects = []
                     driver_properties: Vec::new(),
                     ssh: None,
                     open_queries: Vec::new(),
+                    open_boards: Vec::new(),
                     open_objects: Vec::new(),
                     folders: Vec::new(),
                     pins: Vec::new(),
@@ -7043,6 +7070,7 @@ open_objects = []
                     driver_properties: Vec::new(),
                     ssh: None,
                     open_queries: Vec::new(),
+                    open_boards: Vec::new(),
                     open_objects: Vec::new(),
                     folders: Vec::new(),
                     pins: Vec::new(),
@@ -8090,6 +8118,7 @@ active = true
                     asking: false,
                 },
             ],
+            open_boards: Vec::new(),
             open_objects: vec![StoredObject {
                 database: None,
                 schema: "public".into(),
@@ -8732,6 +8761,7 @@ name = \"accounts\"
             driver_properties: Vec::new(),
             ssh: None,
             open_queries: Vec::new(),
+            open_boards: Vec::new(),
             open_objects: vec![
                 StoredObject {
                     database: None,
@@ -8883,6 +8913,7 @@ name = \"accounts\"
             driver_properties: Vec::new(),
             ssh: None,
             open_queries: Vec::new(),
+            open_boards: Vec::new(),
             open_objects: vec![object],
             folders: Vec::new(),
             pins: Vec::new(),

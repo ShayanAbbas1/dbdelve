@@ -60745,6 +60745,198 @@ fn dashboard_tabs_keep_their_own_filters_and_return_focus_to_the_query(cx: &mut 
     });
 }
 
+fn board_loaded(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> bool {
+    workspace.read_with(cx, |w, _| w.board().is_some_and(|b| b.script_ready()))
+}
+
+fn save_front_board(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) {
+    click_selector(cx, "board-save");
+    click_selector(cx, "board-save-confirm");
+    drive_until(cx, |cx| {
+        workspace.read_with(cx, |w, _| w.board().unwrap().saved_name().is_some())
+    });
+    settle(cx);
+}
+
+#[gpui::test]
+fn saved_dashboards_reopen_after_a_restart_and_read_their_rows_only_when_shown(
+    cx: &mut TestAppContext,
+) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        resize_to(&workspace, cx, 1350., false);
+        run_in_front(&workspace, cx, "select name, id from birds order by id");
+        for name in ["Nests", "Eggs", "Never saved"] {
+            cx.dispatch_action(crate::actions::PreviousTab);
+            let query = workspace.read_with(cx, |w, _| w.profile().unwrap().session.queries[0].id);
+            workspace.update_in(cx, |w, window, cx| {
+                w.activate_tab(Tab::Query(query), window, cx);
+                let source = super::visual::LUA_EXAMPLE.replace("Overview", name);
+                w.open_board(source, window, cx);
+            });
+            settle(cx);
+            if name != "Never saved" {
+                save_front_board(&workspace, cx);
+            }
+        }
+        // The one never saved is not written, and the one behind it is
+        // brought to the front the way a click on its chip does.
+        let eggs = workspace.read_with(cx, |w, _| w.profile().unwrap().session.objects[1].id);
+        workspace.update_in(cx, |w, window, cx| {
+            w.activate_tab(Tab::Object(eggs), window, cx)
+        });
+        settle(cx);
+        let stored = store::peek_profiles(&[]).unwrap().profiles[0].clone();
+        assert!(stored.open_objects.is_empty());
+        let board = |name: &str, active| store::StoredBoard {
+            name: name.into(),
+            active,
+        };
+        assert_eq!(
+            stored.open_boards,
+            [board("Nests", false), board("Eggs", true)]
+        );
+        let history = history_sql(&workspace, cx);
+
+        let (workspace, cx) = relaunch_closing(workspace, cx);
+        drive_until(cx, |cx| board_loaded(&workspace, cx));
+        settle(cx);
+        assert!(cx.debug_bounds("board-card-0").is_some());
+        workspace.read_with(cx, |w, cx| {
+            let session = &w.profile().unwrap().session;
+            let labels: Vec<_> = session.objects.iter().map(|tab| tab.label()).collect();
+            assert_eq!(labels, ["Nests", "Eggs"]);
+            assert_eq!(session.active_object().unwrap().label(), "Eggs");
+            assert!(!w.board().unwrap().unsaved(cx));
+            let ObjectBody::Board(nests) = &session.objects[0].body else {
+                panic!("a dashboard comes back as one");
+            };
+            assert_eq!(nests.row_count(), 0, "not read until it is shown");
+        });
+        assert_eq!(history_sql(&workspace, cx), history, "nothing ran");
+
+        // Quitting again without looking at the other one still keeps it.
+        let (workspace, cx) = relaunch_closing(workspace, cx);
+        drive_until(cx, |cx| board_loaded(&workspace, cx));
+        let nests = workspace.read_with(cx, |w, _| w.profile().unwrap().session.objects[0].id);
+        workspace.update_in(cx, |w, window, cx| {
+            w.activate_tab(Tab::Object(nests), window, cx)
+        });
+        drive_until(cx, |cx| board_loaded(&workspace, cx));
+        workspace.read_with(cx, |w, _| {
+            assert_eq!(w.board().unwrap().title(), "Nests");
+            assert!(w.board().unwrap().row_count() > 0);
+        });
+
+        // A closed one stays closed.
+        cx.simulate_keystrokes("secondary-w");
+        settle(cx);
+        assert_eq!(
+            store::peek_profiles(&[]).unwrap().profiles[0].open_boards,
+            [board("Eggs", false)]
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn an_open_dashboard_whose_save_is_gone_says_so_and_offers_the_others(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        resize_to(&workspace, cx, 1350., false);
+        run_in_front(&workspace, cx, "select name, id from birds order by id");
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_board(super::visual::LUA_EXAMPLE.into(), window, cx)
+        });
+        settle(cx);
+        save_front_board(&workspace, cx);
+        let id = workspace.read_with(cx, |w, _| w.profile().unwrap().id.clone());
+        close_window(workspace, cx);
+        for file in std::fs::read_dir(store::query_directory(&id).unwrap()).unwrap() {
+            let file = file.unwrap().path();
+            if file
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .contains("boards")
+            {
+                std::fs::remove_file(file).unwrap();
+            }
+        }
+        let (workspace, cx) = launch_again(cx);
+        drive_until(cx, |cx| cx.debug_bounds("board-reopen-library").is_some());
+        workspace.read_with(cx, |w, _| {
+            assert_eq!(w.board().unwrap().title(), "Overview");
+            let error = w.board().unwrap().refresh_error().unwrap();
+            assert!(error.contains("no longer among"), "{error}");
+        });
+        click_selector(cx, "board-reopen-library");
+        assert_eq!(
+            workspace.read_with(cx, |w, _| w.board().unwrap().title().to_owned()),
+            "Saved boards"
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_script_file_fills_the_dashboard_editor_and_runs_only_on_apply(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        resize_to(&workspace, cx, 1350., false);
+        run_in_front(&workspace, cx, "select name, id from birds order by id");
+        workspace.update_in(cx, |w, window, cx| {
+            w.run_command(crate::palette::Command::NewDashboard, window, cx)
+        });
+        settle(cx);
+        let title = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |w, _| w.board().unwrap().title().to_owned())
+        };
+        let source = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |w, cx| {
+                w.board()
+                    .unwrap()
+                    .source_input()
+                    .read(cx)
+                    .value()
+                    .to_string()
+            })
+        };
+        let before = title(cx);
+        click_selector(cx, "board-edit");
+        let starter = source(cx);
+        let directory = store::dbdelve_directory().unwrap();
+        let script = directory.join("nests.luau");
+        let text = super::visual::LUA_EXAMPLE.replace("Overview", "From a file");
+        std::fs::write(&script, &text).unwrap();
+        let big = directory.join("big.luau");
+        std::fs::write(&big, "-".repeat(super::visual::MAX_SOURCE + 1)).unwrap();
+
+        click_selector(cx, "board-open-script");
+        cx.simulate_path_prompt_response(|_| Some(vec![big.clone()]));
+        drive_until(cx, |cx| {
+            workspace.read_with(cx, |w, _| w.board().unwrap().refresh_error().is_some())
+        });
+        assert_eq!(source(cx), starter, "a refused file changes nothing");
+
+        click_selector(cx, "board-open-script");
+        cx.simulate_path_prompt_response(|_| Some(vec![script.clone()]));
+        drive_until(cx, |cx| source(cx) == text);
+        settle(cx);
+        assert_eq!(title(cx), before, "nothing runs before Apply");
+        cx.simulate_keystrokes("secondary-z");
+        settle(cx);
+        assert_eq!(source(cx), starter, "one Undo brings the old text back");
+        click_selector(cx, "board-open-script");
+        cx.simulate_path_prompt_response(|_| Some(vec![script.clone()]));
+        drive_until(cx, |cx| source(cx) == text);
+        settle(cx);
+        click_selector(cx, "board-apply");
+        drive_until(cx, |cx| title(cx) == "From a file");
+        quit(workspace, cx);
+    });
+}
+
 #[gpui::test]
 fn save_and_refresh_let_you_review_all_eight_dashboard_queries(cx: &mut TestAppContext) {
     use super::board_data::{self, Board, Dataset, Source};

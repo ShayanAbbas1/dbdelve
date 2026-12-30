@@ -528,6 +528,7 @@ impl Workspace {
             window,
             cx,
         );
+        reopen_boards(&mut session, stored.open_boards);
         // An unreadable sslmode only means anything to an engine that has one.
         let notice = unreadable_engine
             .map(|message| format!("{message} Reading it as Postgres."))
@@ -5029,6 +5030,27 @@ fn run_startup(
 /// when a restore could not read it at all, or read its engine only as the
 /// Postgres stand-in it opens with a notice: that stand-in is not what the
 /// file names, so no grant is matched against it.
+/// Tabs for the dashboards left open, each holding only its name. Its rows
+/// can run to many megabytes, so none is read until its tab is shown.
+fn reopen_boards(session: &mut Session, boards: Vec<store::StoredBoard>) {
+    for board in boards {
+        let id = session.next_object_id;
+        session.next_object_id += 1;
+        if board.active {
+            session.active = Tab::Object(id);
+        }
+        session.objects.push(ObjectTab {
+            id,
+            database: None,
+            schema: String::new(),
+            name: String::new(),
+            kind: None,
+            export_format: Default::default(),
+            body: ObjectBody::Board(Box::new(boards::Studio::reopening(board.name))),
+        });
+    }
+}
+
 pub(super) fn stored_target(
     stored: &store::StoredProfile,
     plugins: &[&'static Plugin],

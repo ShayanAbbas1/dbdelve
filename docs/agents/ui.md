@@ -617,7 +617,17 @@ success, skip hidden tabs, and send each round through the same refresh
 path. Dropping the schedule cancels the wait. An in-flight round can finish
 but cannot restart it. No schedule is persisted or granted to an agent.
 
-A dashboard stays out of the profile’s restored catalog objects. Only Save
+A dashboard stays out of the profile’s restored catalog objects. A saved one
+left open is kept by name in `open_boards`, its own list because an older
+build would open it among `open_objects` as a table and query it. The name is
+the one it was saved under (`Studio::saved_name`), never the title. It comes
+back as a tab holding only that name. `Workspace::reopen_front_board` reads
+the rows off the UI thread the first time the tab is in front, once per
+launch, so a restart pays for one dashboard however many are open. A read
+that fails keeps the name, since the file may be back at the next launch.
+
+**Open script…** replaces the editor's text through `queries::replace_range`,
+so one Undo takes it back, and never applies it. Only Save
 writes snapshots. Load the library when entering Save or Saved boards so a
 confirmation can account for changes made from other tabs, then compare
 the revision again under the profile lock before replacing anything.

@@ -357,6 +357,9 @@ pub enum Command {
     /// row: which one is which is the whole decision, and a palette that made
     /// the user guess would be hiding the one that writes.
     ExplainQuery(ExplainMode),
+    /// Open a dashboard on the rows in front, to lay out by hand or by script.
+    NewDashboard,
+    SavedDashboards,
     /// Rewrite the buffer as formatted SQL.
     FormatQuery,
     /// Flip the results pane between the rows and the plan.
@@ -4843,6 +4846,24 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
             "save_query_as",
         ));
     }
+
+    if session
+        .active_results()
+        .is_some_and(|results| !results.read(cx).delegate().columns().is_empty())
+    {
+        items.push(command(
+            "New dashboard from these rows",
+            icon::CHART,
+            Command::NewDashboard,
+            RESULTS,
+        ));
+    }
+    items.push(command(
+        "Saved dashboards…",
+        icon::CHART,
+        Command::SavedDashboards,
+        CONNECTION,
+    ));
 
     // Where the status bar offers its Cancel: a run in flight, or a count.
     let counting = session.active_object().is_some_and(|tab| {

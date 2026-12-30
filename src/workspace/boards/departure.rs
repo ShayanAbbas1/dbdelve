@@ -4,6 +4,7 @@ use super::*;
 use std::sync::Weak;
 
 pub(super) struct Checkpoint {
+    name: String,
     source: String,
     row_limit: Option<usize>,
     datasets: Vec<Weak<db::QueryResult>>,
@@ -12,10 +13,20 @@ pub(super) struct Checkpoint {
 impl Studio {
     pub(super) fn checkpoint(&mut self) {
         self.saved = self.canvas.as_ref().map(|c| Checkpoint {
+            name: c.board.name.clone(),
             source: c.board.source.clone(),
             row_limit: c.board.row_limit,
             datasets: c.board.datasets().map(Arc::downgrade).collect(),
         });
+    }
+
+    /// The name this dashboard was saved under, which a restart reopens it
+    /// by. Not the title, which an unsaved edit or a filter can change.
+    pub(crate) fn saved_name(&self) -> Option<&str> {
+        self.saved
+            .as_ref()
+            .map(|saved| saved.name.as_str())
+            .or(self.reopen.as_ref().map(|reopen| reopen.name.as_str()))
     }
 
     pub(super) fn draft(&self, cx: &App) -> bool {
@@ -271,6 +282,8 @@ impl Workspace {
                                     && s.canvas.as_ref().is_some_and(|c| c.revision == revision)
                                 {
                                     s.finish_save(board);
+                                    let id = w.profiles[p].id.clone();
+                                    w.remember_boards(&id, cx);
                                 }
                                 w.resume_board_leave(leave, window, cx);
                             }
