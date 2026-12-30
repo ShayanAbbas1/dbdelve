@@ -478,6 +478,7 @@ impl NodeKind {
 /// One thing a node offers, from its menu and the palette alike.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum NodeAction {
+    DuplicateTable,
     NewQueryHere,
     /// The name as the catalog lists it, so what is copied is what is read.
     CopyName(String),
@@ -534,6 +535,9 @@ pub(crate) fn node_actions(kind: NodeKind, name: &str, target: Target) -> Vec<No
             if target.lists_roles() {
                 actions.push(NodeAction::ShowGrants);
             }
+            if kind == NodeKind::Relation(RelationKind::Table) && target.copies_table() {
+                actions.push(NodeAction::DuplicateTable);
+            }
             actions
         }
         NodeKind::Routine => vec![copy, NodeAction::CopyDdl, NodeAction::ShowDdl],
@@ -544,6 +548,7 @@ impl NodeAction {
     /// What a menu and the palette call it.
     pub(crate) fn label(&self) -> &'static str {
         match self {
+            NodeAction::DuplicateTable => "Duplicate Table…",
             NodeAction::NewQueryHere => "New Query Here",
             NodeAction::CopyName(_) => "Copy Name",
             NodeAction::CopyDdl => "Copy DDL",
@@ -3466,16 +3471,26 @@ mod tests {
         let copy = || NodeAction::CopyName("birds".into());
         assert_eq!(
             on(table, Engine::Postgres),
-            [copy(), NodeAction::ShowDdl, NodeAction::ShowGrants]
+            [
+                copy(),
+                NodeAction::ShowDdl,
+                NodeAction::ShowGrants,
+                NodeAction::DuplicateTable,
+            ]
         );
         assert_eq!(
             on(table, Engine::MySql),
-            [copy(), NodeAction::ShowDdl, NodeAction::ShowGrants],
+            [
+                copy(),
+                NodeAction::ShowDdl,
+                NodeAction::ShowGrants,
+                NodeAction::DuplicateTable,
+            ],
             "a target that lists roles shows grants, whether or not it edits them"
         );
         assert_eq!(
             on(table, Engine::Sqlite),
-            [copy(), NodeAction::ShowDdl],
+            [copy(), NodeAction::ShowDdl, NodeAction::DuplicateTable,],
             "a target that lists no roles shows no grants"
         );
         assert_eq!(

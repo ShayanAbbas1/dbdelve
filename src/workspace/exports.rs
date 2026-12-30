@@ -1563,6 +1563,7 @@ fn rendered(engine: Engine, columns: &[Column], rows: Vec<Row>) -> Vec<Row> {
 mod csv_options;
 mod schema;
 mod schema_dialog;
+mod table_copy;
 
 pub(crate) use csv_options::CsvOptionsDialog;
 #[cfg(test)]

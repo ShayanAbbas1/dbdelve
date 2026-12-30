@@ -363,6 +363,54 @@ impl Connection {
         self.schema().structure(schema, relation)
     }
 
+    /// Read just the table. The normal DDL includes triggers and indexes,
+    /// which have their own names and can refer to the original table.
+    pub(super) fn copy_create(
+        &self,
+        schema: &str,
+        table: &str,
+        name: &str,
+    ) -> Result<String, DbError> {
+        let refused = || {
+            plain_error(
+                "Only ordinary tables in main with a readable CREATE TABLE can be copied.".into(),
+            )
+        };
+        if schema != "main" {
+            return Err(refused());
+        }
+        let sql = format!(
+            "SELECT sql FROM main.sqlite_master AS m WHERE m.type = 'table' AND m.name = {}
+             AND EXISTS (SELECT 1 FROM pragma_table_list AS p
+                         WHERE p.schema = 'main' AND p.name = m.name AND p.type = 'table')",
+            Engine::Sqlite.quote_literal(table)
+        );
+        let listed = self.internal_query(&sql)?;
+        let source = column_of(&listed, "sql")?.pop().ok_or_else(refused)?;
+        let parsed = Parser::parse_sql(&SQLiteDialect {}, &source).map_err(|_| refused())?;
+        let [Statement::CreateTable(created)] = parsed.as_slice() else {
+            return Err(refused());
+        };
+        let [part] = created.name.0.as_slice() else {
+            return Err(refused());
+        };
+        let original = part
+            .as_ident()
+            .filter(|part| part.value == table)
+            .ok_or_else(refused)?;
+        // sqlite_master normalizes this prefix. Keep everything after the
+        // parsed identifier byte for byte, including comments and expressions.
+        let prefix = format!("CREATE TABLE {original}");
+        let body = source
+            .strip_prefix(&prefix)
+            .filter(|body| past_comments(body).starts_with('('))
+            .ok_or_else(refused)?;
+        Ok(format!(
+            "CREATE TABLE {}{body}\n;",
+            Engine::Sqlite.qualified(schema, name)
+        ))
+    }
+
     pub fn ddl(&self, schema: &str, relation: &str) -> Result<String, DbError> {
         self.schema().ddl(schema, relation)
     }
@@ -4129,6 +4177,20 @@ CREATE TRIGGER accounts_touch AFTER INSERT ON Accounts BEGIN SELECT 1; END;"
                 .as_deref(),
             Some("INSERT INTO \"main\".\"test\" (\"id\", \"body\") VALUES (?, ?);")
         );
+    }
+
+    #[test]
+    fn copying_a_table_keeps_comments_before_the_body_and_checks_names_by_target() {
+        let db = memory("CREATE TABLE Foo /* note */ -- line\n (id INTEGER);");
+        let ddl = db.copy_create("main", "Foo", "birds").unwrap();
+        assert!(ddl.contains("/* note */ -- line\n (id INTEGER)"), "{ddl}");
+        db.query(&ddl, Fetch::default()).unwrap();
+        let catalog = db.catalog().unwrap();
+        let sqlite = crate::db::Target::built_in(Engine::Sqlite);
+        let postgres = crate::db::Target::built_in(Engine::Postgres);
+        assert!(sqlite.copy_name_taken(&catalog, "main", "foo"));
+        assert!(!postgres.copy_name_taken(&catalog, "main", "foo"));
+        assert!(postgres.copy_name_taken(&catalog, "main", "Foo"));
     }
 
     #[test]
