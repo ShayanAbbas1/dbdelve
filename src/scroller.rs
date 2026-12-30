@@ -81,7 +81,7 @@ pub fn scroll_to(id: &'static str, scope: impl Into<String>, ix: usize, cx: &mut
         .scroll_to_item(ix + OVERLAY_CHILDREN);
 }
 
-/// Whether the item [`scroll_to`] would bring into view was wholly on screen in
+/// Whether any of the item [`scroll_to`] would bring into view was on screen in
 /// the last frame drawn. `false` for a pane not drawn yet.
 pub fn in_view(id: &'static str, scope: impl Into<String>, ix: usize, cx: &mut App) -> bool {
     let key: Key = (id, scope.into());
@@ -92,7 +92,7 @@ pub fn in_view(id: &'static str, scope: impl Into<String>, ix: usize, cx: &mut A
     handle
         .bounds_for_item(ix + OVERLAY_CHILDREN)
         .is_some_and(|item| {
-            item.top() + scrolled >= view.top() && item.bottom() + scrolled <= view.bottom()
+            item.bottom() + scrolled > view.top() && item.top() + scrolled < view.bottom()
         })
 }
 

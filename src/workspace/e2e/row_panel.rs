@@ -50,3 +50,50 @@ fn the_row_panel_stays_where_it_was_scrolled_when_the_row_changes(cx: &mut TestA
         quit(workspace, cx);
     });
 }
+
+/// The filter matches values too, so the same column can be in another place
+/// in the next row. Where it was drawn is what says whether it was in view.
+#[gpui::test]
+fn the_row_panel_follows_a_field_the_filter_puts_elsewhere_in_the_next_row(
+    cx: &mut TestAppContext,
+) {
+    use gpui::px;
+
+    store::tests::with_home(|| {
+        let row = |rest: &str| {
+            let values: Vec<String> = (0..59).map(|at| format!("'{rest}' as c{at}")).collect();
+            format!("select {}, 'match' as c59", values.join(", "))
+        };
+        let (workspace, cx) = launch_on_sqlite_holding(
+            cx,
+            &format!(
+                "create table wide as {} union all {};",
+                row("other"),
+                row("match")
+            ),
+        );
+        cx.simulate_resize(gpui::size(px(1200.), px(800.)));
+        let id = open_own_table(&workspace, cx, "wide");
+        let grid = relation_grid(&workspace, cx, id);
+        focus_grid(&grid, cx);
+        ring_on(&grid, cx, 0, 59);
+        cx.update(|window, cx| {
+            let search = workspace.read(cx).row_panel.search.focus_handle(cx);
+            search.focus(window, cx);
+        });
+        cx.simulate_input("match");
+        settle(cx);
+        assert!(cx.debug_bounds("row-field-0").is_none(), "filtered out");
+        focus_grid(&grid, cx);
+
+        press(cx, "down");
+        assert_eq!(ring_of(&grid, cx), Some((1, 59)));
+        assert!(
+            cx.debug_bounds("row-field-0").is_some(),
+            "every field matches"
+        );
+        let field = cx.debug_bounds("row-field-59").unwrap();
+        assert!(field.bottom() <= px(800.), "its field is followed");
+        quit(workspace, cx);
+    });
+}

@@ -129,6 +129,10 @@ pub struct RowPanel {
     /// cell's field away. Cleared whenever the panel is folded or off screen,
     /// so reopening it scrolls again.
     pub revealed: std::cell::RefCell<Option<(String, usize, usize)>>,
+    /// Where the last frame drew that cell's field among the panel's, `None`
+    /// if the filter left it out. The filter matches values, so the next row
+    /// may have it elsewhere.
+    pub revealed_at: std::cell::Cell<Option<usize>>,
     /// The maps of the selected row's spatial fields, built before the frame
     /// by `sync_row_panel_maps`.
     pub maps: Option<RowMaps>,
@@ -3809,19 +3813,20 @@ fn render_row_inspector(
         .collect();
 
     let reveal = active.map(|(row, col)| (scope.to_owned(), row, col));
+    let at = active.and_then(|(_, col)| fields.iter().position(|(c, _)| *c == col));
     let last = row_panel.revealed.replace(reveal.clone());
+    let last_at = row_panel.revealed_at.replace(at);
     if last != reveal {
-        let field = |col: usize| fields.iter().position(|(c, _)| *c == col);
-        // Another row, with the last cell's field scrolled out of view: the
-        // user is reading other fields, and going from row to row to compare
-        // them.
+        // Another row, whichever column, with the last cell's field scrolled
+        // out of view: the user is reading other fields, and going from row
+        // to row to compare them.
         let reading = match (&last, active) {
-            (Some((tab, from, col)), Some((to, _))) if tab == scope && *from != to => {
-                field(*col).is_some_and(|ix| !in_view("row-inspector", scope, ix, cx))
+            (Some((tab, from, _)), Some((to, _))) if tab == scope && *from != to => {
+                last_at.is_some_and(|ix| !in_view("row-inspector", scope, ix, cx))
             }
             _ => false,
         };
-        if !reading && let Some(ix) = active.and_then(|(_, col)| field(col)) {
+        if !reading && let Some(ix) = at {
             scroll_to("row-inspector", scope, ix, cx);
         }
     }
