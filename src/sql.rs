@@ -3061,17 +3061,21 @@ fn delimiters_on(engine: Engine) -> bool {
 fn is_mysql_line_comment(rest: &str) -> bool {
     rest.starts_with('#')
         || rest.starts_with("--")
-            && matches!(
-                rest.as_bytes().get(2),
-                None | Some(b' ' | b'\t' | b'\r' | b'\n' | b'\x0c')
-            )
+            && rest
+                .as_bytes()
+                .get(2)
+                .is_none_or(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
 }
 
-/// If the line starting at `line_start` is a MySQL/MariaDB client `DELIMITER`
-/// directive (leading horizontal whitespace, case-insensitive `DELIMITER`,
-/// horizontal whitespace, non-empty delimiter token, then optional whitespace
-/// or line comment), returns `(new_delimiter, line_end_including_newline)`.
-fn parse_delimiter_directive(sql: &str, line_start: usize) -> Option<(&str, usize)> {
+struct DelimiterDirective<'a> {
+    token: Cow<'a, str>,
+    // A selection may end after the argument but before a comment or CRLF.
+    argument_end: usize,
+    line_end: usize,
+}
+
+/// Read the whole line even for a selection, so a partial token cannot look complete.
+fn parse_delimiter_directive(sql: &str, line_start: usize) -> Option<DelimiterDirective<'_>> {
     let line_end = sql[line_start..]
         .find('\n')
         .map_or(sql.len(), |at| line_start + at + 1);
@@ -3086,18 +3090,33 @@ fn parse_delimiter_directive(sql: &str, line_start: usize) -> Option<(&str, usiz
         return None;
     }
     let token_start = after_kw.trim_start_matches([' ', '\t']);
-    let token_len = token_start
-        .find(|c: char| matches!(c, ' ' | '\t'))
-        .unwrap_or(token_start.len());
-    if token_len == 0 {
+    let (token, tail) = match token_start.chars().next()? {
+        quote @ ('\'' | '"' | '`') => {
+            let mut chars = token_start[1..].chars();
+            let mut decoded = String::new();
+            loop {
+                match chars.next()? {
+                    c if c == quote => break,
+                    '\\' => decoded.push(chars.next()?),
+                    c => decoded.push(c),
+                }
+            }
+            (Cow::Owned(decoded), chars.as_str())
+        }
+        _ => {
+            let end = token_start.find([' ', '\t']).unwrap_or(token_start.len());
+            (Cow::Borrowed(&token_start[..end]), &token_start[end..])
+        }
+    };
+    let rest = tail.trim_start_matches([' ', '\t']);
+    if token.is_empty() || !(rest.is_empty() || is_mysql_line_comment(rest)) {
         return None;
     }
-    let token = &token_start[..token_len];
-    let rest = token_start[token_len..].trim_start_matches([' ', '\t']);
-    if !(rest.is_empty() || is_mysql_line_comment(rest)) {
-        return None;
-    }
-    Some((token, line_end))
+    Some(DelimiterDirective {
+        token,
+        argument_end: line_start + line.len() - tail.len(),
+        line_end,
+    })
 }
 
 /// Trim surrounding whitespace and leading plain comments from a statement
@@ -3127,13 +3146,15 @@ fn trim_statement(sql: &str, range: Range<usize>) -> Option<Range<usize>> {
     (start < end).then_some(start..end)
 }
 
+type DelimitedStatement<'a> = (Range<usize>, Cow<'a, str>);
+
 /// Split a MySQL/MariaDB script honoring client-side `DELIMITER <token>`
 /// directives. Returns `None` when no directive appears outside strings and
 /// comments, so callers fall back to normal semicolon splitting.
-fn delimiter_scan(sql: &str) -> Option<Vec<(Range<usize>, &str)>> {
+fn delimiter_scan(sql: &str) -> Option<Vec<DelimitedStatement<'_>>> {
     let bytes = sql.as_bytes();
     let mut statements = Vec::new();
-    let mut active = ";";
+    let mut active = Cow::Borrowed(";");
     let mut stmt_start = 0;
     let mut index = 0;
     let mut line_start = true;
@@ -3144,14 +3165,24 @@ fn delimiter_scan(sql: &str) -> Option<Vec<(Range<usize>, &str)>> {
 
         if line_start
             && matches!(bytes[index], b'd' | b'D')
-            && let Some((next_delimiter, line_end)) = parse_delimiter_directive(sql, index)
+            && let Some(directive) = parse_delimiter_directive(sql, index)
             && trim_statement(sql, stmt_start..index).is_none()
         {
-            active = next_delimiter;
+            active = directive.token;
             seen_directive = true;
-            index = line_end;
+            index = directive.line_end;
             stmt_start = index;
             line_start = true;
+            continue;
+        }
+
+        if rest.starts_with(active.as_ref()) {
+            if let Some(range) = trim_statement(sql, stmt_start..index) {
+                statements.push((range, active.clone()));
+            }
+            index += active.len();
+            stmt_start = index;
+            line_start = false;
             continue;
         }
 
@@ -3196,18 +3227,8 @@ fn delimiter_scan(sql: &str) -> Option<Vec<(Range<usize>, &str)>> {
             continue;
         }
 
-        if rest.starts_with(active) {
-            if let Some(range) = trim_statement(sql, stmt_start..index) {
-                statements.push((range, active));
-            }
-            index += active.len();
-            stmt_start = index;
-            line_start = false;
-            continue;
-        }
-
-        if rest.starts_with("/*") {
-            let skip = rest[2..].find("*/").map_or(rest.len(), |at| at + 4);
+        if let Some(comment) = rest.strip_prefix("/*") {
+            let skip = comment.find("*/").map_or(rest.len(), |at| at + 4);
             index += skip;
             line_start = false;
             continue;
@@ -3281,11 +3302,10 @@ fn only_trivia_or_directives(sql: &str, range: Range<usize>) -> bool {
                     continue;
                 }
                 b'd' | b'D' if line_start => {
-                    if let Some((_, line_end)) = parse_delimiter_directive(sql, start)
-                        && (line_end <= end
-                            || (line_end == end + 1 && sql.as_bytes().get(end) == Some(&b'\n')))
+                    if let Some(directive) = parse_delimiter_directive(sql, start)
+                        && directive.argument_end <= end
                     {
-                        start = line_end;
+                        start = directive.line_end;
                         line_start = true;
                         continue;
                     }
@@ -3322,7 +3342,7 @@ fn only_trivia_or_directives(sql: &str, range: Range<usize>) -> bool {
 /// `/*` is not treated as starting a comment).
 fn in_delimited_comment(sql: &str, offset: usize) -> bool {
     let bytes = sql.as_bytes();
-    let mut active = ";";
+    let mut active = Cow::Borrowed(";");
     let mut stmt_start = 0;
     let mut index = 0;
     let mut line_start = true;
@@ -3330,13 +3350,19 @@ fn in_delimited_comment(sql: &str, offset: usize) -> bool {
         let rest = &sql[index..];
         if line_start
             && matches!(bytes[index], b'd' | b'D')
-            && let Some((next_delimiter, line_end)) = parse_delimiter_directive(sql, index)
+            && let Some(directive) = parse_delimiter_directive(sql, index)
             && trim_statement(sql, stmt_start..index).is_none()
         {
-            active = next_delimiter;
-            index = line_end;
+            active = directive.token;
+            index = directive.line_end;
             stmt_start = index;
             line_start = true;
+            continue;
+        }
+        if rest.starts_with(active.as_ref()) {
+            index += active.len();
+            stmt_start = index;
+            line_start = false;
             continue;
         }
         if let quote @ (b'\'' | b'"') = bytes[index] {
@@ -3378,14 +3404,8 @@ fn in_delimited_comment(sql: &str, offset: usize) -> bool {
             line_start = false;
             continue;
         }
-        if rest.starts_with(active) {
-            index += active.len();
-            stmt_start = index;
-            line_start = false;
-            continue;
-        }
-        if rest.starts_with("/*") {
-            let end = index + rest[2..].find("*/").map_or(rest.len(), |at| at + 4);
+        if let Some(comment) = rest.strip_prefix("/*") {
+            let end = index + comment.find("*/").map_or(rest.len(), |at| at + 4);
             if index < offset && offset < end {
                 return true;
             }
@@ -3417,6 +3437,12 @@ fn in_delimited_comment(sql: &str, offset: usize) -> bool {
     false
 }
 
+/// A quoted delimiter can itself start with whitespace.
+fn after_delimiter<'a>(text: &'a str, delimiter: &str) -> Option<&'a str> {
+    let (before, after) = text.split_once(delimiter)?;
+    before.trim().is_empty().then_some(after)
+}
+
 /// When `selection` covers a single statement under a custom `DELIMITER`
 /// declared earlier in `sql` and includes its trailing custom delimiter (and
 /// optionally the preceding statement's delimiter or trailing `DELIMITER`
@@ -3439,17 +3465,17 @@ pub(crate) fn selection_without_delimiter(
     let mut first: Option<(Range<usize>, &str, Option<&str>)> = None;
     let mut count = 0usize;
     let mut any_custom = false;
-    for (range, delimiter) in scanned {
+    for (range, delimiter) in &scanned {
         if range.start < selection.end && selection.start < range.end {
             if delimiter != ";" {
                 any_custom = true;
             }
             if first.is_none() {
-                first = Some((range, delimiter, prev_delimiter));
+                first = Some((range.clone(), delimiter.as_ref(), prev_delimiter));
             }
             count += 1;
         }
-        prev_delimiter = Some(delimiter);
+        prev_delimiter = Some(delimiter.as_ref());
     }
     if count > 1 && any_custom {
         return Err(MULTIPLE_DELIMITED.into());
@@ -3463,14 +3489,14 @@ pub(crate) fn selection_without_delimiter(
     let lead = sql.get(selection.start..range.start).unwrap_or("");
     let lead_ok = trim_statement(sql, selection.start..range.start).is_none()
         || prev_delimiter.is_some_and(|prev| {
-            lead.trim_start().strip_prefix(prev).is_some_and(|rest| {
+            after_delimiter(lead, prev).is_some_and(|rest| {
                 let offset = range.start - rest.len();
                 trim_statement(sql, offset..range.start).is_none()
             })
         });
     let tail_ok = sql
         .get(range.end..selection.end)
-        .and_then(|tail| tail.trim_start().strip_prefix(delimiter))
+        .and_then(|tail| after_delimiter(tail, delimiter))
         .is_some_and(|rest| {
             let offset = selection.end - rest.len();
             only_trivia_or_directives(sql, offset..selection.end)
@@ -8041,9 +8067,9 @@ pub(crate) fn format(engine: Engine, sql: &str) -> Result<String, &'static str> 
 fn same_delimited_statements(
     reader: &dyn Dialect,
     before_sql: &str,
-    before: &[(Range<usize>, &str)],
+    before: &[DelimitedStatement<'_>],
     after_sql: &str,
-    after: &[(Range<usize>, &str)],
+    after: &[DelimitedStatement<'_>],
 ) -> bool {
     before.len() == after.len()
         && before
@@ -9619,6 +9645,40 @@ DELIMITER ;";
             one_batch(Engine::Sqlite, "DELIMITER $$\nSELECT 1 $$\nDELIMITER ;"),
             Ok("DELIMITER $$\nSELECT 1 $$\nDELIMITER ;")
         );
+    }
+
+    #[test]
+    fn mysql_delimiter_arguments_and_selection_boundaries() {
+        for engine in [Engine::MySql, Engine::MariaDb] {
+            for argument in ["'//'", "\"//\"", "`//`", r"'\/\/'"] {
+                let sql = format!("DELIMITER {argument}\nSELECT 1//\nDELIMITER ;");
+                assert_eq!(one_batch(engine, &sql), Ok("SELECT 1"));
+            }
+            for (argument, token) in [("' // '", " // "), ("\"'x\"", "'x")] {
+                let sql =
+                    format!("DELIMITER {argument}\nSELECT 1{token}\nSELECT 2{token}\nDELIMITER ;");
+                let start = sql.find("SELECT 1").unwrap() + "SELECT 1".len();
+                let range = selection_without_delimiter(engine, &sql, start..sql.len())
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(&sql[range], "SELECT 2");
+                let single = format!("DELIMITER {argument}\nSELECT 1{token}\nDELIMITER ;");
+                assert_eq!(one_batch(engine, &single), Ok("SELECT 1"));
+            }
+            for suffix in ["   \n", " -- reset\n", "\r\n", " # reset\n"] {
+                let sql = format!("DELIMITER //\nSELECT 1//\nDELIMITER ;{suffix}");
+                let selection = sql.find("SELECT").unwrap()..sql.find(';').unwrap() + 1;
+                let range = selection_without_delimiter(engine, &sql, selection)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(&sql[range], "SELECT 1");
+            }
+            let sql = "DELIMITER //\nSELECT 1 --\x0b note // SELECT 2 //\n//";
+            assert_eq!(
+                one_batch(engine, sql),
+                Ok("SELECT 1 --\x0b note // SELECT 2 //")
+            );
+        }
     }
 
     #[test]
