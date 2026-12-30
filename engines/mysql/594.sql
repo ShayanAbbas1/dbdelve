@@ -1,0 +1,2 @@
+CREATE TABLE `shop_demo`.`orders_copy` LIKE `shop_demo`.`orders`;
+INSERT INTO `shop_demo`.`orders_copy` (`order_id`, `placed_on`, `customer`, `item`, `quantity`, `total_usd`, `status`) SELECT `order_id`, `placed_on`, `customer`, `item`, `quantity`, `total_usd`, `status` FROM `shop_demo`.`orders`;

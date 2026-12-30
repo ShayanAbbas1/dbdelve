@@ -1,0 +1,238 @@
+Initial rows via client -NB, ordered by primary key. SHA-256 of tab-separated results.
+9.7.4-3
+orders
+6 mysql-orders.tsv
+de1b74f42a36e529af52f13d82d3a03107ffd33e80a1c19a0da511c65133fff7  mysql-orders.tsv
+customers
+5 mysql-customers.tsv
+d026bff045647ece1bd5e3f5528f4a67f4aac4afa6058e3f4682105af882971f  mysql-customers.tsv
+products
+5 mysql-products.tsv
+d6b0c972083615c1b27c98b08005b07dccec670b890e22ea3c5f32114cf6ae2e  mysql-products.tsv
+11.8.9-MariaDB-0+deb13u1 from Debian
+orders
+6 maria-orders.tsv
+de1b74f42a36e529af52f13d82d3a03107ffd33e80a1c19a0da511c65133fff7  maria-orders.tsv
+customers
+5 maria-customers.tsv
+d026bff045647ece1bd5e3f5528f4a67f4aac4afa6058e3f4682105af882971f  maria-customers.tsv
+products
+5 maria-products.tsv
+d6b0c972083615c1b27c98b08005b07dccec670b890e22ea3c5f32114cf6ae2e  maria-products.tsv
+
+#592 - Full, schema and data backups
+mysql shop_demo-backup.sql 4245 bytes 09255d2819857cc2bc4c76af7ddc8657a9ca7b01d3e1d200e0b59e08444475d3
+CREATE TABLE `customers`
+INSERT INTO `customers`
+CREATE TABLE `orders`
+INSERT INTO `orders`
+CREATE TABLE `products`
+INSERT INTO `products`
+mysql shop_demo-data.sql 2253 bytes 132709ca487ee33281c00d27e796a1786208b2c1c8ac209724a4254b703ab562
+INSERT INTO `customers`
+INSERT INTO `orders`
+INSERT INTO `products`
+mysql shop_demo-schema.sql 2956 bytes 25c81f000639c3e2ae5fcffe2b80b02b156490612fdc5dffa8d95924732bdd2e
+CREATE TABLE `customers`
+CREATE TABLE `orders`
+CREATE TABLE `products`
+maria shop_demo-backup.sql 4634 bytes 85fe8fa7dc354e11cda7fd3478ab57f7c90e53850f5f27adc2e84b08d2703de6
+CREATE TABLE `customers`
+INSERT INTO `customers`
+CREATE TABLE `orders`
+INSERT INTO `orders`
+CREATE TABLE `products`
+INSERT INTO `products`
+maria shop_demo-data.sql 2598 bytes a5e0db6a9ac50e2db8e6c4a55e6946ee54876cf5059bdb98c4fa7c6ea9903f0f
+INSERT INTO `customers`
+INSERT INTO `orders`
+INSERT INTO `products`
+maria shop_demo-schema.sql 3062 bytes 23c28c0333a320f7fb75578e80b0caa250b0c396bb97a7235c5e92515a7958f3
+CREATE TABLE `customers`
+CREATE TABLE `orders`
+CREATE TABLE `products`
+Full restore - SHOW CREATE TABLE comparison with original
+mysql restore_lab.customers DDL MATCH
+mysql restore_lab.orders DDL MATCH
+mysql restore_lab.products DDL MATCH
+maria restore_lab.customers DDL MATCH
+maria restore_lab.orders DDL MATCH
+maria restore_lab.products DDL MATCH
+mysql
+restore_lab.customers 5 rows MATCH d026bff045647ece1bd5e3f5528f4a67f4aac4afa6058e3f4682105af882971f
+restore_lab.orders 6 rows MATCH de1b74f42a36e529af52f13d82d3a03107ffd33e80a1c19a0da511c65133fff7
+restore_lab.products 5 rows MATCH d6b0c972083615c1b27c98b08005b07dccec670b890e22ea3c5f32114cf6ae2e
+maria
+restore_lab.customers 5 rows MATCH d026bff045647ece1bd5e3f5528f4a67f4aac4afa6058e3f4682105af882971f
+restore_lab.orders 6 rows MATCH de1b74f42a36e529af52f13d82d3a03107ffd33e80a1c19a0da511c65133fff7
+restore_lab.products 5 rows MATCH d6b0c972083615c1b27c98b08005b07dccec670b890e22ea3c5f32114cf6ae2e
+mysql split_lab customer order product counts after schema 0	0	0
+maria split_lab customer order product counts after schema 0	0	0
+After additional data restore
+mysql split_lab.customers DDL MATCH
+mysql split_lab.orders DDL MATCH
+mysql split_lab.products DDL MATCH
+maria split_lab.customers DDL MATCH
+maria split_lab.orders DDL MATCH
+maria split_lab.products DDL MATCH
+mysql
+split_lab.customers 5 rows MATCH d026bff045647ece1bd5e3f5528f4a67f4aac4afa6058e3f4682105af882971f
+split_lab.orders 6 rows MATCH de1b74f42a36e529af52f13d82d3a03107ffd33e80a1c19a0da511c65133fff7
+split_lab.products 5 rows MATCH d6b0c972083615c1b27c98b08005b07dccec670b890e22ea3c5f32114cf6ae2e
+maria
+split_lab.customers 5 rows MATCH d026bff045647ece1bd5e3f5528f4a67f4aac4afa6058e3f4682105af882971f
+split_lab.orders 6 rows MATCH de1b74f42a36e529af52f13d82d3a03107ffd33e80a1c19a0da511c65133fff7
+split_lab.products 5 rows MATCH d6b0c972083615c1b27c98b08005b07dccec670b890e22ea3c5f32114cf6ae2e
+
+#593 - Duplicate database
+mysql shop_demo_copy.customers DDL MATCH
+mysql shop_demo_copy.orders DDL MATCH
+mysql shop_demo_copy.products DDL MATCH
+maria shop_demo_copy.customers DDL MATCH
+maria shop_demo_copy.orders DDL MATCH
+maria shop_demo_copy.products DDL MATCH
+mysql
+shop_demo_copy.customers 5 rows MATCH d026bff045647ece1bd5e3f5528f4a67f4aac4afa6058e3f4682105af882971f
+shop_demo_copy.orders 6 rows MATCH de1b74f42a36e529af52f13d82d3a03107ffd33e80a1c19a0da511c65133fff7
+shop_demo_copy.products 5 rows MATCH d6b0c972083615c1b27c98b08005b07dccec670b890e22ea3c5f32114cf6ae2e
+maria
+shop_demo_copy.customers 5 rows MATCH d026bff045647ece1bd5e3f5528f4a67f4aac4afa6058e3f4682105af882971f
+shop_demo_copy.orders 6 rows MATCH de1b74f42a36e529af52f13d82d3a03107ffd33e80a1c19a0da511c65133fff7
+shop_demo_copy.products 5 rows MATCH d6b0c972083615c1b27c98b08005b07dccec670b890e22ea3c5f32114cf6ae2e
+
+#594 - Duplicate table. Normalized table and generated CHECK names for DDL comparison.
+maria shop_demo.orders_copy rows MATCH
+de1b74f42a36e529af52f13d82d3a03107ffd33e80a1c19a0da511c65133fff7  maria-shop_demo.orders_copy.tsv
+maria shop_demo.orders_copy DDL MATCH
+mysql shop_demo.orders_copy rows MATCH
+de1b74f42a36e529af52f13d82d3a03107ffd33e80a1c19a0da511c65133fff7  mysql-shop_demo.orders_copy.tsv
+mysql shop_demo.orders_copy DDL MATCH
+
+#595 - Cross-connection table copy
+maria shop_archive.orders rows MATCH
+de1b74f42a36e529af52f13d82d3a03107ffd33e80a1c19a0da511c65133fff7  maria-shop_archive.orders.tsv
+maria shop_archive.orders DDL MATCH
+mysql shop_archive.orders rows MATCH
+de1b74f42a36e529af52f13d82d3a03107ffd33e80a1c19a0da511c65133fff7  mysql-shop_archive.orders.tsv
+mysql shop_archive.orders DDL MATCH
+
+#598 - Paired transactions. Waiting ID, blocking ID, start, seconds, table, index, queries.
+9.7.4-3
+151	150	2026-12-30 16:41:00	0	`shop_demo`.`orders`	PRIMARY	UPDATE orders SET quantity=quantity+2 WHERE order_id=1001	NULL
+150	Sleep		NULL
+151	Query	updating	UPDATE orders SET quantity=quantity+2 WHERE order_id=1001
+After rollback - waits, then order count, total and quantity
+0
+6	262.00	10
+11.8.9-MariaDB-0+deb13u1 from Debian
+166	165	2026-12-30 16:41:00	0	`shop_demo`.`orders`	PRIMARY	UPDATE orders SET quantity=quantity+2 WHERE order_id=1001	NULL
+165	Sleep		NULL
+166	Query	Updating	UPDATE orders SET quantity=quantity+2 WHERE order_id=1001
+After rollback - waits, then order count, total and quantity
+0
+6	262.00	10
+
+#599 - Independent client snapshots. Counters change between observations.
+mysql status
+Aborted_connects	0
+Bytes_received	104569
+Bytes_sent	150635
+Com_commit	1
+Com_rollback	0
+Connections	141
+Created_tmp_disk_tables	12
+Created_tmp_tables	91
+Innodb_buffer_pool_read_requests	49505
+Innodb_buffer_pool_reads	874
+Innodb_row_lock_waits	0
+Max_used_connections	6
+Queries	893
+Questions	889
+Slow_queries	0
+Threads_connected	6
+Threads_running	2
+Uptime	336
+mysql settings
+character_set_server	utf8mb4
+collation_server	utf8mb4_0900_ai_ci
+innodb_buffer_pool_size	134217728
+innodb_flush_log_at_trx_commit	1
+innodb_lock_wait_timeout	50
+interactive_timeout	28800
+lock_wait_timeout	31536000
+log_bin	ON
+long_query_time	10.000000
+max_allowed_packet	67108864
+max_connections	151
+read_only	OFF
+slow_query_log	OFF
+sql_mode	ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION
+super_read_only	OFF
+time_zone	SYSTEM
+transaction_isolation	REPEATABLE-READ
+version	9.7.4-3
+wait_timeout	28800
+maria status
+Aborted_connects	20
+Bytes_received	100582
+Bytes_sent	151667
+Com_commit	7
+Com_rollback	0
+Connections	156
+Created_tmp_disk_tables	155
+Created_tmp_tables	793
+Innodb_buffer_pool_read_requests	2450
+Innodb_buffer_pool_reads	173
+Innodb_row_lock_waits	0
+Max_used_connections	6
+Queries	633
+Questions	633
+Slow_queries	0
+Threads_connected	6
+Threads_running	1
+Uptime	330
+maria settings
+character_set_server	utf8mb4
+collation_server	utf8mb4_uca1400_ai_ci
+innodb_buffer_pool_size	134217728
+innodb_flush_log_at_trx_commit	1
+innodb_lock_wait_timeout	50
+interactive_timeout	28800
+lock_wait_timeout	86400
+log_bin	OFF
+long_query_time	10.000000
+max_allowed_packet	16777216
+max_connections	151
+read_only	OFF
+slow_query_log	OFF
+sql_mode	STRICT_TRANS_TABLES,ERROR_FOR_DIVISION_BY_ZERO,NO_AUTO_CREATE_USER,NO_ENGINE_SUBSTITUTION
+time_zone	SYSTEM
+transaction_isolation	REPEATABLE-READ
+tx_isolation	REPEATABLE-READ
+version	11.8.9-MariaDB-0+deb13u1 from Debian
+wait_timeout	28800
+
+#600 - Digest text, executions, errors from performance_schema.events_statements_summary_by_digest
+InnoDB table statistics from mysql.innodb_table_stats. Final order checksums.
+Before
+mysql
+ANALYZE TABLE `orders`	1	0
+shop_demo	orders	2026-12-30 16:34:25	6
+maria
+ANALYZE TABLE `orders` 	1	0
+shop_demo	orders	2026-12-30 16:34:26	6
+After
+mysql
+ANALYZE TABLE `orders`	1	0
+ANALYZE TABLE `shop_demo` . `orders`	2	0
+OPTIMIZE TABLE `shop_demo` . `orders`	1	0
+CHECK TABLE `shop_demo` . `orders`	1	0
+shop_demo	orders	2026-12-30 16:40:17	6
+de1b74f42a36e529af52f13d82d3a03107ffd33e80a1c19a0da511c65133fff7  -
+maria
+ANALYZE TABLE `orders` 	1	0
+ANALYZE TABLE `shop_demo` . `orders` 	2	0
+OPTIMIZE TABLE `shop_demo` . `orders` 	1	0
+CHECK TABLE `shop_demo` . `orders` 	1	0
+shop_demo	orders	2026-12-30 16:40:16	6
+de1b74f42a36e529af52f13d82d3a03107ffd33e80a1c19a0da511c65133fff7  -

@@ -1,5 +1,7 @@
 # DBDelve · PostgreSQL walkthroughs
 
+[MySQL and MariaDB walkthroughs, screenshots and server checks](engines/README.md)
+
 Screenshots come from the running Linux app with all seven PRs combined against PostgreSQL 17.12. The local build used shared DuckDB for linking. These captures cover PostgreSQL only. An independent reviewer combined the branches and confirmed the same source tree before the local linker adjustment.
 
 - [Back up and restore a database · #592](https://github.com/ShayanAbbas1/dbdelve/pull/592) at `a058aa70`

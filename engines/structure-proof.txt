@@ -1,0 +1,27 @@
+Performance Schema columns are normalized digest, executions, errors, first seen and last seen.
+The server renders some type names as VARCHARACTER (?) in digests. These are not executable SQL.
+A premature automation shortcut repeated MySQL orders_structure. A retry repeated MariaDB products.
+Each repeated CREATE failed because the table already existed. Both customer transfers then passed on the first attempt.
+
+mysql
+CREATE TABLE `shop_demo` . `orders_structure` LIKE `shop_demo` . `orders`	2	1	2026-12-30 16:42:06.416318	2026-12-30 16:42:22.908402
+CREATE TABLE `shop_archive` . `products` ( `sku` VARCHARACTER (?) NOT NULL , `product_name` TEXT NOT NULL , `unit_price` DECIMAL (...) NOT NULL , `in_stock` INTEGER NOT NULL , PRIMARY KEY ( `sku` ) ) ENGINE = `InnoDB` DEFAULT CHARSET = `utf8mb4` COLLATE = `utf8mb4_0900_ai_ci`	1	0	2026-12-30 16:42:32.857929	2026-12-30 16:42:32.857929
+shop_demo.orders_structure	0
+shop_archive.products	0
+orders_structure DDL MATCH after rename
+shop_archive.products DDL MATCH
+maria
+CREATE TABLE `shop_demo` . `orders_structure` LIKE `shop_demo` . `orders` 	1	0	2026-12-30 16:42:06	2026-12-30 16:42:06
+CREATE TABLE `shop_archive` . `products` ( `sku` VARCHARACTER (?) NOT NULL , `product_name` TEXT NOT NULL , `unit_price` DECIMAL (...) NOT NULL , `in_stock` INTEGER (?) NOT NULL , PRIMARY KEY ( `sku` ) ) ENGINE = `InnoDB` DEFAULT CHARSET = `utf8mb4` COLLATE = `utf8mb4_uca1400_ai_ci` 	2	1	2026-12-30 16:42:22	2026-12-30 16:42:33
+shop_demo.orders_structure	0
+shop_archive.products	0
+orders_structure DDL MATCH after rename
+shop_archive.products DDL MATCH
+mysql
+CREATE TABLE `shop_archive` . `customers` ( `customer_id` INTEGER NOT NULL , `customer_name` TEXT NOT NULL , `city` TEXT NOT NULL , `joined_on` DATE NOT NULL , PRIMARY KEY ( `customer_id` ) ) ENGINE = `InnoDB` DEFAULT CHARSET = `utf8mb4` COLLATE = `utf8mb4_0900_ai_ci`	1	0	2026-12-30 16:43:52.760797	2026-12-30 16:43:52.760797
+shop_archive.customers	0
+shop_archive.customers DDL MATCH
+maria
+CREATE TABLE `shop_archive` . `customers` ( `customer_id` INTEGER (?) NOT NULL , `customer_name` TEXT NOT NULL , `city` TEXT NOT NULL , `joined_on` DATE NOT NULL , PRIMARY KEY ( `customer_id` ) ) ENGINE = `InnoDB` DEFAULT CHARSET = `utf8mb4` COLLATE = `utf8mb4_uca1400_ai_ci` 	1	0	2026-12-30 16:43:52	2026-12-30 16:43:52
+shop_archive.customers	0
+shop_archive.customers DDL MATCH

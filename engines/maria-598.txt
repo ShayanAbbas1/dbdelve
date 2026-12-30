@@ -1,0 +1,28 @@
+Blocking Sessions and Process List · independent CLI verification
+
+SELECT VERSION();
+11.8.9-MariaDB-0+deb13u1 from Debian
+
+Session A ran START TRANSACTION, then UPDATE orders SET quantity=quantity+1 WHERE order_id=1001.
+Session B ran START TRANSACTION, then UPDATE orders SET quantity=quantity+2 WHERE order_id=1001.
+The IDs from CONNECTION_ID() in A and B matched the blocker and waiter respectively.
+Session A (blocker)   165
+Session B (waiter)    166
+
+SELECT waiting_pid, blocking_pid, wait_started, wait_age_secs, locked_table, locked_index,
+       waiting_query, blocking_query FROM sys.innodb_lock_waits;
+166	165	2026-12-30 16:41:00	0	`shop_demo`.`orders`	PRIMARY	UPDATE orders SET quantity=quantity+2 WHERE order_id=1001	NULL
+
+SELECT id, command, state, info FROM information_schema.processlist WHERE id IN (165, 166) ORDER BY id;
+165	Sleep		NULL
+166	Query	Updating	UPDATE orders SET quantity=quantity+2 WHERE order_id=1001
+
+After ROLLBACK in A followed by ROLLBACK in B
+SELECT COUNT(*) FROM sys.innodb_lock_waits;
+0
+SELECT COUNT(*), SUM(total_usd), SUM(quantity) FROM orders;
+6	262.00	10
+
+Before and after SHA-256 for SELECT * FROM orders ORDER BY order_id
+Batch mode, raw tab-separated fields, no column names
+de1b74f42a36e529af52f13d82d3a03107ffd33e80a1c19a0da511c65133fff7
