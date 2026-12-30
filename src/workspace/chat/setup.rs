@@ -189,6 +189,7 @@ impl Chat {
                 if chat.adapter != found.adapter || chat.login != found.login {
                     chat.connections.clear();
                     chat.attachment = None;
+                    chat.objects.clear();
                     chat.model = Model::Default;
                 }
                 chat.adapter = found.adapter;

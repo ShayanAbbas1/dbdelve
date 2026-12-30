@@ -652,6 +652,7 @@ impl Workspace {
                 turn.results.clear();
             }
         }
+        chat.objects.clear();
         chat.connections = HashSet::from([id]);
         chat.capture_file_scope(&self.profiles);
         chat.attachment = None;

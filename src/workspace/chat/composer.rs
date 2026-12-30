@@ -207,6 +207,7 @@ impl Chat {
                                             w.use_chat_files(i, None, window, cx);
                                             return;
                                         }
+                                        chat.objects.retain(|item| ids.contains(&item.id));
                                         chat.connections.clone_from(&ids);
                                         chat.capture_file_scope(&w.profiles);
                                         chat.mcp_session = None;
@@ -785,8 +786,12 @@ impl Chat {
                             .px(px(6.))
                             .py(px(layout::SPACE_XS))
                             .aria_label("Message to agent"),
-                    ),
+                    )
+                    .when(focused && access && !self.pending_files, |field| {
+                        self.object_input(field, workspace, profiles, cx)
+                    }),
             )
+            .children(self.object_chips(t, cx))
             .children(self.file_context(workspace, t, cx))
             .children(context)
             .when(approval, |card| {

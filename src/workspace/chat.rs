@@ -5,6 +5,7 @@ mod answer;
 mod composer;
 mod files;
 mod history;
+mod mentions;
 mod setup;
 
 use self::setup::{Availability, Probe};
@@ -36,6 +37,7 @@ struct Turn {
     text: String,
     tools: Vec<String>,
     source: Option<(u64, u64)>,
+    object_labels: Vec<String>,
     chart: Option<(Spec, Snapshot)>,
     dashboard: Option<String>,
     // A finished proposal keeps the exact original dataset order.
@@ -73,6 +75,8 @@ pub(super) struct Chat {
     conversation: Rc<()>,
     pending_script: Option<(String, Vec<ResultSet>)>,
     attachment: Option<(u64, u64)>,
+    objects: Vec<mentions::Attachment>,
+    picker: mentions::Picker,
     session: Option<Live>,
     turns: Vec<Turn>,
     recent: std::collections::VecDeque<ResultSet>,
@@ -310,15 +314,21 @@ impl Workspace {
                     TextareaState::new(window, cx)
                         .auto_grow(2, 6)
                         .submit_on_enter(true)
-                        .placeholder("Ask about your data…")
+                        .placeholder("Ask about your data or type @ to attach an object…")
                 });
                 // Programmatic edits (suggestions and send) skip Change events.
-                // Refresh buttons only when the draft's readiness changes.
-                let mut previous = (true, false);
-                cx.observe(&input, move |_, input, cx| {
+                let mut previous = (true, false, None);
+                cx.observe(&input, move |w, input, cx| {
                     let input = input.read(cx);
-                    let state = (input.text().len() == 0, has_message(input));
+                    let state = (
+                        input.text().len() == 0,
+                        has_message(input),
+                        mentions::Search::at(input),
+                    );
                     if previous != state {
+                        if let Some(chat) = &mut w.chat {
+                            chat.picker = mentions::Picker::open(state.2.clone());
+                        }
                         previous = state;
                         cx.notify();
                     }
@@ -350,6 +360,8 @@ impl Workspace {
                     conversation: Rc::new(()),
                     pending_script: None,
                     attachment: None,
+                    objects: vec![],
+                    picker: Default::default(),
                     session: None,
                     turns: vec![],
                     recent: Default::default(),
@@ -493,7 +505,12 @@ impl Workspace {
         }
         let mut prompt = question.clone();
         chat.history.add_context(&mut prompt);
-        if chat.connections.len() == 1
+        if let Err(message) = chat.add_objects(self, &mut prompt) {
+            self.note(message.into(), cx);
+            return;
+        }
+        if chat.objects.is_empty()
+            && chat.connections.len() == 1
             && chat.attachment.is_none()
             && self.settings.agent_policy.get(PolicyRow::Schema) != PolicyLevel::Deny
             && let Some(profile) = self
@@ -617,6 +634,7 @@ Use bar, line, area or scatter. Use distinct exact names or zero-based indexes f
                 question,
                 text: String::new(),
                 tools: vec![],
+                object_labels: chat.objects.drain(..).map(|item| item.summary()).collect(),
                 source,
                 chart: None,
                 dashboard: None,
@@ -1227,6 +1245,8 @@ impl Chat {
         self.recent.clear();
         self.error = None;
         self.attachment = None;
+        self.objects.clear();
+        self.picker = Default::default();
         // A grant belongs to the conversation, including its provider.
         self.connections.clear();
         self.file_scope.clear();
@@ -1765,6 +1785,14 @@ impl Turn {
                                     ))
                             }
                         })
+                        .children(self.object_labels.iter().map(|label| {
+                            div()
+                                .mt(px(layout::SPACE_XS))
+                                .text_size(px(layout::chrome(layout::TEXT_SM)))
+                                .text_color(t.text_muted)
+                                .truncate()
+                                .child(label.clone())
+                        }))
                         .when(self.source.is_some(), |bubble| {
                             bubble.child(
                                 div()
@@ -2235,6 +2263,7 @@ mod tests {
             text: answer.clone(),
             tools: vec![],
             source: None,
+            object_labels: vec![],
             chart: None,
             dashboard: None,
             results: vec![],
@@ -2336,6 +2365,7 @@ mod tests {
                 text: format!("{DASHBOARD}\nresult_id: {ids}\n{layout}\n```"),
                 tools: vec![],
                 source: None,
+                object_labels: vec![],
                 chart: None,
                 dashboard: None,
                 results: vec![],

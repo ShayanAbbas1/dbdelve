@@ -438,6 +438,7 @@ struct SendChoices {
     model: Option<String>,
     connections: HashSet<String>,
     attachment: Option<(u64, u64)>,
+    objects: Vec<mentions::Attachment>,
     dashboard: Option<String>,
     auto_dbdelve: bool,
 }
@@ -449,6 +450,7 @@ impl Workspace {
             model: chat.model.id(cx).ok()?,
             connections: chat.connections.clone(),
             attachment: chat.attachment,
+            objects: chat.objects.clone(),
             dashboard: self.active_dashboard_context(),
             auto_dbdelve: chat.auto_dbdelve,
         })
@@ -620,6 +622,7 @@ impl Workspace {
                                             text: m.answer,
                                             tools: vec![],
                                             source: None,
+                                            object_labels: vec![],
                                             chart: None,
                                             dashboard: None,
                                             results: vec![],

@@ -62901,6 +62901,222 @@ fn ending_chat_withdraws_its_queued_read_and_pending_write(cx: &mut TestAppConte
 
 #[cfg(unix)]
 #[gpui::test]
+fn chat_mentions_attach_only_selected_objects_for_one_turn(cx: &mut TestAppContext) {
+    use super::acp::{Connection, Event};
+    use crate::agent::policy::{PolicyLevel, PolicyRow};
+    use tokio::sync::mpsc;
+
+    store::tests::with_home(|| {
+        let profiles = sqlite_profile("birds", "Birds", "agent_visible = true")
+            + &sqlite_profile("other", "Other", "agent_visible = true");
+        let schema = format!(
+            "{BIRDS} create view flocks as select * from birds; create table unrelated (secret text);"
+        );
+        let (workspace, cx) = launch_connections(cx, &schema, "ai_features = true", &profiles);
+        cx.executor().allow_parking();
+        front_saved_sqlite(&workspace, cx);
+        resize_to(&workspace, cx, 1400., false);
+        run_command(&workspace, cx, Command::TurnOnAgentAccess);
+        click_selector(cx, "agent-chat");
+        cx.simulate_input("Compare @");
+        settle(cx);
+        assert!(cx.debug_bounds("chat-object-0").is_none());
+        press(cx, "backspace");
+        click_selector(cx, "chat-mcp");
+        click_selector(cx, "chat-connection-0");
+        cx.simulate_input("a@b");
+        settle(cx);
+        assert!(cx.debug_bounds("chat-object-picker").is_none());
+        cx.simulate_input(" @");
+        settle(cx);
+        assert!(cx.debug_bounds("chat-object-1").is_some());
+        press(cx, "down");
+        press(cx, "escape");
+        assert!(cx.debug_bounds("chat-object-picker").is_none());
+        cx.simulate_input("main.bir");
+        settle(cx);
+        press(cx, "enter");
+        assert!(cx.debug_bounds("chat-detach-0").is_some());
+        cx.simulate_input("@flock");
+        settle(cx);
+        click_selector(cx, "chat-object-0");
+        assert!(cx.debug_bounds("chat-detach-1").is_some());
+        click_selector(cx, "chat-detach-0");
+        cx.simulate_input("@birds");
+        settle(cx);
+        press(cx, "tab");
+        assert!(cx.debug_bounds("chat-detach-1").is_some());
+        let (prompts, mut sent) = mpsc::channel(1);
+        let (adapter, events) = mpsc::channel(4);
+        workspace.update(cx, |w, cx| {
+            w.chat
+                .as_mut()
+                .unwrap()
+                .listen(Connection { prompts, events }, cx);
+            w.set_agent_policy(PolicyRow::Schema, PolicyLevel::Deny, cx);
+        });
+        settle(cx);
+        press(cx, "enter");
+        assert!(sent.try_recv().is_err());
+        workspace.update(cx, |w, cx| {
+            w.set_agent_policy(PolicyRow::Schema, PolicyLevel::Ask, cx)
+        });
+        settle(cx);
+        press(cx, "enter");
+        let prompt = sent.try_recv().unwrap();
+        assert!(prompt.starts_with("Compare a@b\n\n"), "{prompt}");
+        for expected in [
+            r#""connection":"Birds""#,
+            r#""schema":"main""#,
+            r#""kind":"view""#,
+            r#""name":"flocks""#,
+            r#""kind":"table""#,
+            r#""name":"birds""#,
+        ] {
+            assert!(prompt.contains(expected), "{prompt}");
+        }
+        for private in ["Other", "unrelated", "secret", "wren", "select *"] {
+            assert!(!prompt.contains(private), "{prompt}");
+        }
+        assert!(cx.debug_bounds("chat-detach-0").is_none());
+        adapter.try_send(Event::Done(true)).unwrap();
+        settle(cx);
+        cx.simulate_input("Next");
+        press(cx, "enter");
+        assert_eq!(sent.try_recv().unwrap(), "Next");
+        adapter.try_send(Event::Done(true)).unwrap();
+        settle(cx);
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn chat_mentions_page_through_overloads_and_refuse_a_moved_catalog(cx: &mut TestAppContext) {
+    use super::acp::Connection;
+    use tokio::sync::mpsc;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_duckdb_with(cx, "ai_features = true", "agent_visible = true");
+        workspace.update(cx, |w, cx| w.activate(0, cx));
+        settle(cx);
+        resize_to(&workspace, cx, 1400., false);
+        run_command(&workspace, cx, Command::TurnOnAgentAccess);
+        workspace.update(cx, |w, cx| {
+            let CatalogState::Loaded(catalog, _) = &mut w.profiles[0].catalog else {
+                panic!("expected the loaded catalog");
+            };
+            catalog.schemas[0].routines = (0..7)
+                .map(|n| crate::db::Routine {
+                    name: "revenue".into(),
+                    kind: crate::db::RoutineKind::Function,
+                    identity_arguments: format!("amount{n} INTEGER"),
+                    result_type: "INTEGER".into(),
+                    language: "sql".into(),
+                    definition: "private body".into(),
+                })
+                .collect();
+            cx.notify();
+        });
+        settle(cx);
+        click_selector(cx, "agent-chat");
+        click_selector(cx, "chat-mcp");
+        click_selector(cx, "chat-connection-0");
+        cx.simulate_input("Explain @rev");
+        settle(cx);
+        click_selector(cx, "chat-objects-next");
+        assert!(cx.debug_bounds("chat-object-5").is_some());
+        press(cx, "down");
+        press(cx, "enter");
+        assert!(cx.debug_bounds("chat-detach-0").is_some());
+        cx.simulate_input("@revamount5");
+        settle(cx);
+        press(cx, "enter");
+        assert!(cx.debug_bounds("chat-detach-1").is_some());
+        let (prompts, mut sent) = mpsc::channel(1);
+        let (_adapter, events) = mpsc::channel(4);
+        let original = workspace.update(cx, |w, cx| {
+            w.chat
+                .as_mut()
+                .unwrap()
+                .listen(Connection { prompts, events }, cx);
+            let CatalogState::Loaded(catalog, _) = &mut w.profiles[0].catalog else {
+                unreachable!()
+            };
+            catalog.database.replace("another".into())
+        });
+        press(cx, "enter");
+        assert!(sent.try_recv().is_err());
+        workspace.update(cx, |w, _| {
+            let CatalogState::Loaded(catalog, _) = &mut w.profiles[0].catalog else {
+                unreachable!()
+            };
+            catalog.database = original;
+        });
+        press(cx, "enter");
+        let prompt = sent.try_recv().unwrap();
+        assert!(
+            prompt.contains("amount6 INTEGER") && prompt.contains("amount5 INTEGER"),
+            "{prompt}"
+        );
+        assert!(!prompt.contains("private body") && !prompt.contains("amount4"));
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn chat_mentions_recheck_catalog_and_clear_when_access_changes(cx: &mut TestAppContext) {
+    use super::acp::Connection;
+    use tokio::sync::mpsc;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_connections(
+            cx,
+            BIRDS,
+            "ai_features = true",
+            &sqlite_profile("birds", "Birds", "agent_visible = true"),
+        );
+        cx.executor().allow_parking();
+        front_saved_sqlite(&workspace, cx);
+        resize_to(&workspace, cx, 1400., false);
+        run_command(&workspace, cx, Command::TurnOnAgentAccess);
+        click_selector(cx, "agent-chat");
+        for reset in [true, false] {
+            click_selector(cx, "chat-mcp");
+            click_selector(cx, "chat-connection-0");
+            cx.simulate_input("@birds");
+            settle(cx);
+            press(cx, "enter");
+            assert!(cx.debug_bounds("chat-detach-0").is_some());
+            if reset {
+                click_selector(cx, "reset-chat");
+                assert!(cx.debug_bounds("chat-detach-0").is_none());
+            }
+        }
+        let (prompts, mut sent) = mpsc::channel(1);
+        let (_adapter, events) = mpsc::channel(4);
+        workspace.update(cx, |w, cx| {
+            w.chat
+                .as_mut()
+                .unwrap()
+                .listen(Connection { prompts, events }, cx);
+            w.profiles[0].catalog = CatalogState::Loading;
+            cx.notify();
+        });
+        settle(cx);
+        cx.simulate_input("What columns?");
+        press(cx, "enter");
+        assert!(sent.try_recv().is_err());
+        click_selector(cx, "chat-detach-0");
+        press(cx, "enter");
+        assert_eq!(sent.try_recv().unwrap(), "What columns?");
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
 fn chat_database_picker_limits_discovery_and_calls_to_the_chosen_connections(
     cx: &mut TestAppContext,
 ) {

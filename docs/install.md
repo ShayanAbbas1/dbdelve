@@ -449,6 +449,20 @@ Prompts, attachments and tool results can reach its provider.
   [Connecting an agent](#connecting-an-agent). Skip external registration.
   Starting a chat never turns on the server or shares a profile. Choose
   **New chat** to change access after sending a message.
+- With a database selected, type `@` in the message field. Narrow the
+  list with a name like `@orders` or `@sales.orders`. You can also search
+  by connection name or routine signature. Use the page arrows to browse
+  more matches. Click an object or
+  use the arrow keys and **Enter** or **Tab** to attach it. **Escape**
+  dismisses the list. Click a chip to remove it. You can attach up to
+  ten objects per message.
+  The picker searches the selected connections’ loaded schemas, tables,
+  views, routines and sequences. Open the connection in the explorer if
+  its catalog hasn't loaded. For shared files, only the granted tables
+  appear. Attachments identify the connection and object, including the
+  signature for a routine. They contain no rows or definitions. The agent
+  can inspect the objects through its usual tools. Attaching an object
+  leaves the chat’s database permissions unchanged.
 - The table icon (**Attach columns**) shares column names and types for one message on a
   visible connection when schema access is allowed. The agent can retain
   these names and types in its conversation context. Try “Plot revenue by
