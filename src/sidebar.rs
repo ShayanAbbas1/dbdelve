@@ -493,6 +493,7 @@ pub(crate) enum NodeAction {
     FilterDatabases,
     /// Choose which relations of a schema the tree lists.
     FilterTables,
+    ServerReport(crate::db::ServerReport),
 }
 
 /// What a node of `kind` named `name` offers, in the order its menu lists
@@ -501,12 +502,14 @@ pub(crate) enum NodeAction {
 pub(crate) fn node_actions(kind: NodeKind, name: &str, target: Target) -> Vec<NodeAction> {
     let copy = NodeAction::CopyName(name.to_string());
     match kind {
-        NodeKind::Connection if target.levels() != Levels::Flat => vec![
-            NodeAction::NewQueryHere,
-            copy,
-            NodeAction::Refresh,
-            NodeAction::FilterDatabases,
-        ],
+        NodeKind::Connection => {
+            let mut actions = vec![NodeAction::NewQueryHere, copy, NodeAction::Refresh];
+            if target.levels() != Levels::Flat {
+                actions.push(NodeAction::FilterDatabases);
+            }
+            actions.extend(target.server_reports().map(NodeAction::ServerReport));
+            actions
+        }
         // The row that directly holds the relation categories: a schema, and
         // where a database's one schema is the database itself, that row.
         NodeKind::Schema => vec![
@@ -521,9 +524,7 @@ pub(crate) fn node_actions(kind: NodeKind, name: &str, target: Target) -> Vec<No
             NodeAction::Refresh,
             NodeAction::FilterTables,
         ],
-        NodeKind::Connection | NodeKind::Database => {
-            vec![NodeAction::NewQueryHere, copy, NodeAction::Refresh]
-        }
+        NodeKind::Database => vec![NodeAction::NewQueryHere, copy, NodeAction::Refresh],
         // A target with no definition to write out has none to show.
         NodeKind::Relation(_) | NodeKind::Sequence => {
             let mut actions = vec![copy];
@@ -559,6 +560,7 @@ impl NodeAction {
             NodeAction::Refresh => "Refresh",
             NodeAction::FilterDatabases => "Filter Databases…",
             NodeAction::FilterTables => "Filter Tables…",
+            NodeAction::ServerReport(report) => report.label,
         }
     }
 }
@@ -3542,21 +3544,18 @@ mod tests {
             ],
             "where the database is the schema, its row holds the relations"
         );
-        assert_eq!(
-            on(NodeKind::Connection, Engine::Postgres),
-            [
-                NodeAction::NewQueryHere,
-                copy(),
-                NodeAction::Refresh,
-                NodeAction::FilterDatabases
-            ],
-            "a connection is the one node whose databases a filter lists"
-        );
-        assert_eq!(
-            on(NodeKind::Connection, Engine::Sqlite),
-            [NodeAction::NewQueryHere, copy(), NodeAction::Refresh],
-            "a target with no databases to choose between has nothing to filter"
-        );
+        for engine in [Engine::Postgres, Engine::Sqlite] {
+            let mut expected = vec![NodeAction::NewQueryHere, copy(), NodeAction::Refresh];
+            if engine == Engine::Postgres {
+                expected.push(NodeAction::FilterDatabases);
+            }
+            expected.extend(
+                Target::built_in(engine)
+                    .server_reports()
+                    .map(NodeAction::ServerReport),
+            );
+            assert_eq!(on(NodeKind::Connection, engine), expected);
+        }
     }
 
     #[test]

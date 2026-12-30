@@ -1421,6 +1421,7 @@ impl Workspace {
                     let mut actions = node_actions(node.kind, &node.name, target);
                     actions.retain(|action| match action {
                         NodeAction::FilterDatabases => filterable,
+                        NodeAction::ServerReport(_) => profile.connection().is_some(),
                         NodeAction::FilterTables => state.table_scope_of(&node).is_some(),
                         _ => true,
                     });

@@ -1456,6 +1456,42 @@ impl Workspace {
         }
     }
 
+    /// A menu can outlive a change of driver. Check the live target again
+    /// before opening the report, leaving execution to the normal Run path.
+    pub(super) fn open_server_report(
+        &mut self,
+        id: &str,
+        report: crate::db::ServerReport,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Validate before focusing. Activating a disconnected profile
+        // would reconnect it and could run its connection script.
+        if !self
+            .profiles
+            .iter()
+            .find(|profile| profile.id == id)
+            .is_some_and(|profile| {
+                profile
+                    .config
+                    .target()
+                    .server_reports()
+                    .any(|item| item == report)
+            })
+        {
+            self.note(
+                "This report is unavailable on the current connection.".into(),
+                cx,
+            );
+            return;
+        }
+        if self.focus_for_draft(id, cx)
+            && let Some(tab) = self.create_query_tab(None, report.sql.into(), window, cx)
+        {
+            self.activate_tab(tab, window, cx);
+        }
+    }
+
     /// A split must know both tabs before activation, which can wait for a Row save.
     pub(super) fn create_query_tab(
         &mut self,

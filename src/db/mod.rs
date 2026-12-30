@@ -57,6 +57,7 @@ mod redis;
 pub(crate) mod remote;
 mod rewrites;
 pub mod roles;
+mod server_activity;
 mod snowflake;
 mod spec;
 #[cfg(test)]
@@ -94,6 +95,7 @@ pub(crate) use native_tools::NativeTool;
 pub use password_command::{PasswordCommand, loggable_error};
 pub use plugin::Plugin;
 pub use properties::{Properties, Property};
+pub(crate) use server_activity::ServerReport;
 #[cfg(all(test, feature = "native-snowflake"))]
 pub(crate) use snowflake::mock as snowflake_mock;
 #[cfg(test)]

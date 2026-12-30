@@ -143,6 +143,10 @@ engines above. Driver availability and features vary by platform.
   `.sql` file opens in a new query tab on the connection you're on, and runs
   only when you run it.
 
+- **Inspect server activity.** Search for [Server Reports](docs/server-reports.md)
+  to see active sessions or find which sessions are blocking others. Each
+  report opens as SQL in a fresh tab for you to review and run.
+
 - **See the query plan** highlighted in its own pane, with bad row estimates
   called out.
 

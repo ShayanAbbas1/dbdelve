@@ -4467,6 +4467,34 @@ impl Workspace {
     }
 
     pub(crate) fn activate(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.activate_connection(index, true, cx);
+    }
+
+    /// Opening a SQL draft must not resume a parked batch or run a restored tab.
+    pub(super) fn focus_for_draft(&mut self, id: &str, cx: &mut Context<Self>) -> bool {
+        let Some(index) = self.profiles.iter().position(|profile| profile.id == id) else {
+            return false;
+        };
+        // Manually edited profiles can share an ID. A menu identifies
+        // its target by ID alone, so it cannot disambiguate those entries.
+        if self.profiles[index + 1..]
+            .iter()
+            .any(|profile| profile.id == id)
+        {
+            self.note("Multiple connections share this ID. Give each connection a unique ID before opening a draft.".into(), cx);
+            return false;
+        }
+        if self.profiles[index].connection().is_none() {
+            self.note("Connect before opening a draft.".into(), cx);
+            return false;
+        }
+        if self.active != Some(index) {
+            self.activate_connection(index, false, cx);
+        }
+        self.active == Some(index)
+    }
+
+    fn activate_connection(&mut self, index: usize, explicit: bool, cx: &mut Context<Self>) {
         if index >= self.profiles.len() {
             return;
         }
@@ -4476,7 +4504,7 @@ impl Workspace {
             }
             self.show_connection(index);
         }
-        self.activate_profile(index, true, cx);
+        self.activate_profile(index, explicit, cx);
         if self.split.is_some() {
             self.select_front_row(cx);
         }
