@@ -22551,6 +22551,56 @@ fn save_the_filter_during_the_first_read(
 
 #[cfg(feature = "native-clickhouse")]
 #[gpui::test]
+fn a_depth_saved_during_a_failed_initial_catalog_read_is_applied_once(cx: &mut TestAppContext) {
+    use crate::db::clickhouse_mock::Response;
+    use crate::session::{Behaviour, Depth, Routines};
+
+    store::tests::with_home(|| {
+        let (mock, workspace, cx) = launch_beside_a_clickhouse_mock(cx);
+        cx.executor().allow_parking();
+        connect_clicks(&workspace, cx);
+        mock.on_statement(
+            "relation_kind",
+            [
+                Response::error(500, 241, "MEMORY_LIMIT_EXCEEDED", "Memory limit exceeded"),
+                Response::rows(
+                    &RELATION_COLUMNS,
+                    &[&["dbdelve_dev", "orders", "table", "\\N", "\\N"]],
+                ),
+            ],
+        );
+        let before = mock.hits("relation_kind");
+        workspace.update(cx, |workspace, cx| {
+            let profile = workspace.profile_mut().unwrap();
+            profile.catalog = CatalogState::Loading;
+            let generation = profile.generation;
+            workspace.load_catalog("clicks", generation, cx);
+            workspace.set_behaviour(
+                "clicks",
+                Behaviour {
+                    depth: Depth::Relations,
+                    ..Behaviour::default()
+                },
+                cx,
+            );
+            assert!(workspace.profile().unwrap().reread_after_load);
+        });
+        settle(cx);
+        workspace.read_with(cx, |workspace, _| {
+            let profile = workspace.profile().unwrap();
+            assert!(matches!(
+                profile.catalog,
+                CatalogState::Loaded(_, Routines::Skipped)
+            ));
+            assert!(!profile.reread_after_load);
+        });
+        assert_eq!(mock.hits("relation_kind"), before + 2);
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(feature = "native-clickhouse")]
+#[gpui::test]
 fn a_filter_saved_while_the_first_catalog_read_runs_is_not_left_waiting_when_that_read_fails(
     cx: &mut TestAppContext,
 ) {
@@ -22562,19 +22612,22 @@ fn a_filter_saved_while_the_first_catalog_read_runs_is_not_left_waiting_when_tha
             "relation_kind",
             [
                 Response::error(500, 241, "MEMORY_LIMIT_EXCEEDED", "Memory limit exceeded"),
+                Response::error(500, 241, "MEMORY_LIMIT_EXCEEDED", "Still over the limit"),
                 Response::rows(
                     &RELATION_COLUMNS,
                     &[&["dbdelve_dev", "orders", "table", "\\N", "\\N"]],
                 ),
             ],
         );
+        let before = mock.hits("relation_kind");
         save_the_filter_during_the_first_read(&workspace, cx, |_, _, _| {});
         settle(cx);
+        assert_eq!(mock.hits("relation_kind"), before + 2, "one queued refresh");
         workspace.read_with(cx, |workspace, _| {
             let profile = workspace.profile().expect("clicks is in front");
             assert!(
                 matches!(profile.catalog, CatalogState::Failed(_)),
-                "the first read failed"
+                "the initial read and the queued refresh both failed"
             );
             assert!(
                 !profile.reread_after_load,
@@ -56517,6 +56570,272 @@ fn each_key_tree_tab_keeps_its_own_scroll(cx: &mut TestAppContext) {
         assert_eq!(first_scroll.offset().y, gpui::px(-200.0));
         assert_eq!(second_scroll.offset().y, gpui::px(-50.0));
 
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn native_restore_is_bound_to_the_connection_and_requires_confirmation(cx: &mut TestAppContext) {
+    use crate::{db::NativeTool, sql::Mode, workspace::DatabaseTool};
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        let restore = |cx: &mut VisualTestContext| {
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.run_command(
+                    Command::DatabaseTool(DatabaseTool::Native(NativeTool::Restore)),
+                    window,
+                    cx,
+                );
+            });
+            settle(cx);
+        };
+        workspace.read_with(cx, |workspace, _| {
+            assert!(super::database_tools(workspace.profile().unwrap()).is_empty());
+        });
+        as_postgres(&workspace, cx);
+        workspace.update(cx, |workspace, _| {
+            let profile = workspace.profile_mut().unwrap();
+            profile.mode = Mode::ReadWrite;
+            profile.config.server_mut().unwrap().host = "db.example".into();
+            assert_eq!(super::database_tools(profile).len(), 4);
+        });
+        cx.simulate_keystrokes("secondary-shift-p");
+        settle(cx);
+        cx.simulate_input("Database Tools");
+        settle(cx);
+        workspace.read_with(cx, |workspace, cx| {
+            let palette = workspace.palette.as_ref().unwrap().read(cx);
+            assert!(palette.matched_labels().contains(&"Restore Database…"));
+        });
+        press(cx, "escape");
+        restore(cx);
+        assert!(!cx.did_prompt_for_paths());
+        workspace.update(cx, |workspace, _| {
+            let profile = workspace.profile_mut().unwrap();
+            assert!(profile.session.notice.as_deref().unwrap().contains("Full"));
+            profile.mode = Mode::Full;
+        });
+        restore(cx);
+        assert!(cx.did_prompt_for_paths());
+        let path = store::dbdelve_directory().unwrap().join("archive.backup");
+        cx.simulate_path_prompt_response(|_| Some(vec![path.clone()]));
+        settle(cx);
+        let prompt = platform_prompt(cx).unwrap();
+        assert!(prompt.contains("archive.backup") && prompt.contains("db.example"));
+        answer_platform_prompt(cx, "Cancel");
+        restore(cx);
+        cx.simulate_path_prompt_response(|_| Some(vec![path.clone()]));
+        settle(cx);
+        workspace.update(cx, |workspace, _| {
+            workspace.profile_mut().unwrap().mode = Mode::ReadWrite;
+        });
+        answer_platform_prompt(cx, "Restore");
+        workspace.update(cx, |workspace, _| {
+            let profile = workspace.profile_mut().unwrap();
+            assert!(profile.session.native_job.is_none());
+            // Distinguish the workspace refusal from the utility's own check.
+            assert_eq!(
+                profile.session.notice.as_deref(),
+                Some("Switch to Full access before restoring a database.")
+            );
+            profile.mode = Mode::Full;
+        });
+        restore(cx);
+        cx.simulate_path_prompt_response(|_| Some(vec![path]));
+        settle(cx);
+        workspace.update(cx, |workspace, _| {
+            workspace.profile_mut().unwrap().generation += 1;
+        });
+        answer_platform_prompt(cx, "Restore");
+        workspace.read_with(cx, |workspace, _| {
+            let session = &workspace.profile().unwrap().session;
+            assert!(session.native_job.is_none());
+            assert!(
+                session
+                    .notice
+                    .as_deref()
+                    .unwrap()
+                    .contains("connection changed")
+            );
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(feature = "native-clickhouse")]
+#[gpui::test]
+fn native_restore_notice_survives_refresh_errors_until_dismissed(cx: &mut TestAppContext) {
+    use crate::db::clickhouse_mock::Response;
+    store::tests::with_home(|| {
+        let (mock, workspace, cx) = launch_beside_a_clickhouse_mock(cx);
+        cx.executor().allow_parking();
+        connect_clicks(&workspace, cx);
+        mock.on_statement(
+            "relation_kind",
+            [Response::error(
+                500,
+                241,
+                "MEMORY_LIMIT_EXCEEDED",
+                "Memory limit exceeded",
+            )],
+        );
+        workspace.update(cx, |workspace, cx| {
+            let index = workspace.active.unwrap();
+            workspace.profiles[index]
+                .session
+                .report_restore("Restore cancelled.".into());
+            workspace.queue_schema_refresh(index, false, cx);
+        });
+        settle(cx);
+        workspace.update(cx, |workspace, _| {
+            let session = &mut workspace.profile_mut().unwrap().session;
+            let notice = session.notice.as_deref().unwrap();
+            assert!(
+                notice.starts_with("Restore cancelled. Metadata refresh failed."),
+                "{notice}"
+            );
+            session.metadata_error("Routines unavailable.".into());
+            assert_eq!(
+                session.notice.as_deref(),
+                Some("Restore cancelled. Metadata refresh failed. Routines unavailable.")
+            );
+            session.notice = None;
+            session.metadata_error("Catalog unavailable.".into());
+            assert_eq!(session.notice.as_deref(), Some("Catalog unavailable."));
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn native_restore_notice_survives_immediate_and_queued_refreshes(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        for already_reading in [false, true] {
+            workspace.update(cx, |workspace, cx| {
+                let index = workspace.active.unwrap();
+                if already_reading {
+                    workspace.refresh_schema_of(index, cx);
+                }
+                workspace.profiles[index]
+                    .session
+                    .report_restore("Restore cancelled. Changes may have been applied.".into());
+                workspace.queue_schema_refresh(index, false, cx);
+                assert!(workspace.profiles[index].refreshing_schema());
+            });
+            settle(cx);
+            workspace.read_with(cx, |workspace, _| {
+                let profile = workspace.profile().unwrap();
+                assert!(!profile.refreshing_schema() && !profile.reread_after_load);
+                assert_eq!(
+                    profile.session.notice.as_deref(),
+                    Some("Restore cancelled. Changes may have been applied.")
+                );
+            });
+        }
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn native_restore_rereads_the_front_bound_preview(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = two_databases_each_holding_t(cx);
+        click_t_under(&workspace, cx, "other");
+        workspace.update(cx, |workspace, cx| {
+            let index = workspace.active.unwrap();
+            let connection = workspace.profile().unwrap().connection().unwrap();
+            connection
+                .query(
+                    "UPDATE other.main.t SET name = 'restored'",
+                    &CancelToken::default(),
+                    Fetch::default(),
+                )
+                .unwrap();
+            workspace.refresh_restored_database(index, "other".into(), cx);
+        });
+        settle(cx);
+        assert_eq!(
+            front_object_database_and_cell(&workspace, cx),
+            Some((Some("other".into()), Some("restored".into())))
+        );
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.open_relation_view(
+                Some("other".into()),
+                "main".into(),
+                "t".into(),
+                RelationKind::Table,
+                true,
+                window,
+                cx,
+            );
+        });
+        settle(cx);
+        workspace.update(cx, |workspace, cx| {
+            let index = workspace.active.unwrap();
+            let connection = workspace.profile().unwrap().connection().unwrap();
+            connection
+                .query(
+                    "ALTER TABLE other.main.t ADD COLUMN restored_id INTEGER",
+                    &CancelToken::default(),
+                    Fetch::default(),
+                )
+                .unwrap();
+            workspace.refresh_restored_database(index, "other".into(), cx);
+        });
+        settle(cx);
+        workspace.read_with(cx, |workspace, _| {
+            let tab = workspace
+                .profile()
+                .unwrap()
+                .session
+                .active_object()
+                .unwrap();
+            let ObjectBody::Structure {
+                structure: crate::StructureState::Loaded(structure),
+                ..
+            } = &tab.body
+            else {
+                panic!("the bound table's structure should have loaded");
+            };
+            assert!(
+                structure
+                    .columns
+                    .iter()
+                    .any(|column| column.name == "restored_id")
+            );
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn native_job_holds_profile_removal_and_quit_confirmation(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        workspace.update_in(cx, |workspace, window, cx| {
+            let index = workspace.active.unwrap();
+            workspace.profile_mut().unwrap().session.native_job = Some(crate::session::NativeJob {
+                tool: crate::db::NativeTool::Full,
+                cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            });
+            workspace.quit_prompt = true;
+            workspace.leaving = super::Leaving::Restart(None);
+            workspace.confirm_quit(cx);
+            assert!(workspace.quit_prompt);
+            assert!(matches!(workspace.leaving, super::Leaving::Restart(None)));
+            workspace.remove_profile(index, window, cx);
+            assert!(
+                workspace
+                    .profile_mut()
+                    .unwrap()
+                    .session
+                    .native_job
+                    .take()
+                    .is_some()
+            );
+            workspace.cancel_quit(cx);
+        });
         quit(workspace, cx);
     });
 }

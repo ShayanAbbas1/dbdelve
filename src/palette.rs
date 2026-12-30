@@ -507,6 +507,7 @@ pub enum Command {
     SetSchema(String),
     /// Put the palette back up over the catalog's schemas, to export one.
     PickSchemaToExport,
+    DatabaseTool(crate::workspace::DatabaseTool),
     /// The schema, and the database the list was of where the connections
     /// tree names one, so a switch that landed meanwhile is refused.
     ExportSchema(Option<String>, String),
@@ -5814,6 +5815,17 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
             Command::SelectSchema,
             CONNECTION,
         ));
+    }
+    for tool in crate::workspace::database_tools(profile) {
+        items.push(
+            command(
+                tool.label(),
+                icon::DATABASE,
+                Command::DatabaseTool(tool),
+                "Database Tools",
+            )
+            .also(vec!["Database Tools".into()]),
+        );
     }
     if profile.config.target().exports_schema().is_some() {
         items.push(command(

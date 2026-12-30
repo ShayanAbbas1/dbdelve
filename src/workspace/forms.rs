@@ -6902,6 +6902,13 @@ pub(super) fn explorer_menu(
             *action != NodeAction::FilterTables || state.table_scope_of(&node).is_some()
         });
         let menu = node_items(menu, &node, actions, workspace);
+        let menu = if target.levels() == crate::db::Levels::DatabaseIsSchema
+            || (elsewhere.is_none() && state.view_mode() == crate::sidebar::ViewMode::Simple)
+        {
+            super::database_tools::tools_menu(menu, &node, workspace, window, cx)
+        } else {
+            menu
+        };
         // Last, below the node's own actions. The export reads the
         // connection's own database, so another one's schemas offer none.
         if !is_schema_row(&row.id) || elsewhere.is_some() || target.exports_schema().is_none() {

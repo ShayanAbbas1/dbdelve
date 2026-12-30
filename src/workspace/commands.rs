@@ -1176,6 +1176,7 @@ impl Workspace {
             },
             Command::SelectSchema => self.select_schema(window, cx),
             Command::SetSchema(name) => _ = self.set_schema(name, cx),
+            Command::DatabaseTool(tool) => self.run_database_tool(tool, None, window, cx),
             Command::PickSchemaToExport => self.pick_schema_to_export(window, cx),
             Command::ExportSchema(database, name) => self.open_schema_export(database, name, cx),
             Command::MatchSystemColors => self.match_system_colors(window, cx),
