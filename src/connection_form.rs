@@ -19,7 +19,7 @@ use crate::{
         CloudSqlIp, CloudSqlTunnel, ConnectionConfig, Driver, Engine, ExternalConfig, Fields,
         K8sResourceKind, K8sTunnel, Levels, MongoConfig, PasswordCommand, Plugin, PostgresConfig,
         Properties, ServerConfig, SnowflakeConfig, SshTunnel, SslMode, SsmTunnel, Target,
-        check_time_zone, cloudsql, k8s, odbc_string,
+        check_time_zone, cloudsql, is_pattern, k8s, odbc_string,
         proxy::{self, Proxy, ProxyKind},
     },
     explorer::Shortcuts,
@@ -1276,9 +1276,12 @@ impl ConnectionForm {
 
     /// The one database the new profile lists, spelled as the server lists it.
     /// Asked of `config` rather than the field, which can hold text left from
-    /// an engine that had one.
+    /// an engine that had one. None for a name the filter would read as a
+    /// pattern, which would list other databases too.
     pub(crate) fn only_database(&self, config: &ConnectionConfig) -> Option<String> {
-        let named = config.database().is_some_and(|name| !name.is_empty())
+        let named = config
+            .database()
+            .is_some_and(|name| !name.is_empty() && !is_pattern(name))
             && config.target().levels() != Levels::Flat;
         (self.only_database && named)
             .then(|| config.database_name())

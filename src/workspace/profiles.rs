@@ -1669,7 +1669,10 @@ impl Workspace {
         }
         // A filter on nothing but the own database means "only this one", so
         // it follows the profile to another; any other list is left as written.
+        // A name that reads as a pattern is never taken for one database.
         if let (Some(old), Some(new)) = (profile.config.database_name(), config.database_name())
+            && !crate::db::is_pattern(&old)
+            && !crate::db::is_pattern(&new)
             && profile.include.databases == [old]
         {
             profile.include.databases = vec![new];

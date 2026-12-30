@@ -86,8 +86,8 @@ pub use external::{ExternalConfig, SessionOptions as OdbcOptions};
 pub use graph::{GraphColumn, KeyTarget, SchemaGraph};
 #[cfg(test)]
 pub use graph::{GraphKey, GraphTable};
-pub(crate) use include::same_name;
 pub use include::{Include, Shown, TableFilter};
+pub(crate) use include::{is_pattern, same_name};
 pub use password_command::{PasswordCommand, loggable_error};
 pub use plugin::Plugin;
 pub use properties::{Properties, Property};

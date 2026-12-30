@@ -535,7 +535,7 @@ fn list_matcher(entries: &[String]) -> impl Fn(&str) -> bool + '_ {
     let mut exact = HashSet::new();
     let mut globs = Vec::new();
     for entry in entries {
-        if entry.contains(['*', '?']) {
+        if is_pattern(entry) {
             globs.push(entry);
         } else if !entry.is_empty() {
             exact.insert(lowered(entry).collect::<String>());
@@ -555,6 +555,11 @@ fn lowered(text: &str) -> impl Iterator<Item = char> {
 /// Unicode simple lowercase of each character.
 pub(crate) fn same_name(a: &str, b: &str) -> bool {
     lowered(a).eq(lowered(b))
+}
+
+/// Whether a list reads `entry` as a glob rather than as one exact name.
+pub(crate) fn is_pattern(entry: &str) -> bool {
+    entry.contains(['*', '?'])
 }
 
 /// Whether `name` is `pattern`: exact, or with `*` for any run of characters

@@ -26,7 +26,7 @@ use gpui_component::{
 };
 
 use super::*;
-use crate::db::{Include, Levels, RelationKind, Shown, same_name};
+use crate::db::{Include, Levels, RelationKind, Shown, is_pattern, same_name};
 use crate::fuzzy::{Fuzzy, Query};
 use crate::sidebar::{NodeKind, SelectedNode};
 use crate::theme::Theme;
@@ -684,7 +684,7 @@ fn split(saved: &[String], names: &[String]) -> (Vec<String>, Vec<String>) {
     let literals = saved
         .iter()
         .enumerate()
-        .filter(|(_, entry)| !entry.contains(['*', '?']));
+        .filter(|(_, entry)| !is_pattern(entry));
     let mut matches = HashMap::new();
     if literals.clone().nth(8).is_some() {
         // Only the first saved spelling emits a tick. Unmatched entries
@@ -705,7 +705,7 @@ fn split(saved: &[String], names: &[String]) -> (Vec<String>, Vec<String>) {
     }
     let (mut ticked, mut patterns) = (Vec::new(), Vec::new());
     for (at, entry) in saved.iter().enumerate() {
-        let listed = if entry.contains(['*', '?']) {
+        let listed = if is_pattern(entry) {
             None
         } else if matches.is_empty() {
             names.iter().find(|name| same_name(name, entry))

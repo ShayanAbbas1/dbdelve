@@ -1702,7 +1702,8 @@ impl Workspace {
     /// The switch under the Database field that starts the profile with a
     /// filter on that database alone, where the form offers it. Drawn disabled
     /// while the field is blank rather than left out, or nobody who has yet to
-    /// fill the field in would learn that it exists.
+    /// fill the field in would learn that it exists; and while the name reads
+    /// as a pattern, which would list other databases too.
     fn only_database_row(
         &self,
         form: &ConnectionForm,
@@ -1710,7 +1711,9 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         form.offers_only_database().then(|| {
-            let named = !form.database.read(cx).value().trim().is_empty();
+            let database = form.database.read(cx).value();
+            let pattern = crate::db::is_pattern(&database);
+            let named = !database.trim().is_empty() && !pattern;
             ui::option_row(
                 "List only this database",
                 // No description: the row is always here while creating, and a
@@ -1724,6 +1727,12 @@ impl Workspace {
                     // The switch paints its own track, which the button's
                     // disabled style does not reach.
                     .when(!named, |switch| switch.opacity(0.5))
+                    .when(pattern, |switch| {
+                        switch.tooltip(
+                            "Not available for a name containing * or ?: the database filter \
+                             reads them as wildcards, so other databases could be listed too",
+                        )
+                    })
                     .debug_selector(|| "only-database".into())
                     .on_click(cx.listener(|workspace, _, _, cx| {
                         if let Some(form) = &mut workspace.form {
