@@ -2047,7 +2047,8 @@ and throws it away, so a profile can be checked before it is saved.
 **Save**, on a new connection, checks the form and writes the profile as
 **Connect** does and leaves it idle: what was in front stays there, the
 welcome surface included, which lists the new profile to open later. It needs
-no driver, and it is refused while `profiles.toml` cannot be written
+no driver, and it is refused when a load or restore failure disables profile writes
+for the session
 (`Workspace::store_unreadable`), where Connect opens the profile for the
 session alone.
 **Tunnel** picks one way in, `Transport`: None, SSH, AWS SSM

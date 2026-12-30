@@ -1236,8 +1236,9 @@ impl Workspace {
         // either, a save would only look like one.
         if !connect && self.store_unreadable {
             if let Some(form) = &mut self.form {
+                form.notice = None;
                 form.error = Some(
-                    "Could not save the connection because profiles.toml could not be read.".into(),
+                    "Could not save the connection because writes to profiles.toml are disabled for this session.".into(),
                 );
             }
             cx.notify();

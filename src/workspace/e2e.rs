@@ -51117,11 +51117,23 @@ fn saving_a_new_connection_leaves_the_one_in_front_alone(cx: &mut TestAppContext
         fill_sqlite_form(&workspace, cx, crate::sql::Mode::Full, script);
         settle(cx);
         // A session that writes no profiles says so instead of seeming to save.
-        workspace.update(cx, |workspace, _| workspace.store_unreadable = true);
+        workspace.update(cx, |workspace, _| {
+            workspace.store_unreadable = true;
+            let form = workspace.form.as_mut().expect("the form is open");
+            form.notice = Some((crate::ui::Status::Idle, "Diagnostics copied.".into()));
+        });
         click_selector(cx, "save-connection");
         workspace.update(cx, |workspace, _| {
             let form = workspace.form.as_ref().expect("the form stays open");
-            assert!(form.error.is_some(), "the refusal is shown");
+            assert!(
+                form.notice.is_none(),
+                "the Help notice would hide the refusal"
+            );
+            assert!(
+                form.error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("profiles.toml"))
+            );
             assert_eq!(workspace.profiles.len(), 1);
             workspace.store_unreadable = false;
         });
