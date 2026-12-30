@@ -55,3 +55,20 @@ The utility must support the configured TLS checks. MariaDB clients that
 can fall back to plaintext cannot guarantee require or verify-ca, so those
 modes are refused. Configure an explicit CA for MySQL or MariaDB certificate
 verification.
+
+## Duplicate a database
+
+**Duplicate Database** opens a new tab with SQL to review. Edit the proposed
+destination and run the whole script when ready.
+
+- PostgreSQL uses a template. Run from another database, close sessions connected to the source
+  and run outside a transaction.
+- Snowflake uses a database clone.
+- SQLite asks for a new file and prepares a VACUUM INTO statement.
+- MySQL and MariaDB copy visible base tables and columns on the server.
+  DBDelve refuses databases containing system-versioned tables to avoid dropping history.
+  Metadata scripts over 2 MiB are refused. Each table is copied separately. Foreign keys, views, routines, triggers
+  and grants are excluded. An error can leave a partial database.
+  If a row has a zero in an AUTO_INCREMENT column, enable
+  `NO_AUTO_VALUE_ON_ZERO` on the session before running the script. Otherwise
+  the insert fails with error 1242 to prevent the server from changing the key.

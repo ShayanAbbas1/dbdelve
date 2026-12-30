@@ -56575,6 +56575,64 @@ fn each_key_tree_tab_keeps_its_own_scroll(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn duplicate_database_stages_a_copy_without_overwriting_the_editor(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_input("select 42");
+        let before = query_tab(&workspace, cx, |tab, _, _| tab.id);
+        let duplicate = |cx: &mut VisualTestContext| {
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.run_command(
+                    Command::DatabaseTool(super::DatabaseTool::Duplicate),
+                    window,
+                    cx,
+                );
+            });
+            settle(cx);
+        };
+        duplicate(cx);
+        cx.simulate_new_path_selection(|_| None);
+        settle(cx);
+        assert_eq!(buffer(&workspace, cx), "select 42");
+        duplicate(cx);
+        let existing = store::dbdelve_directory().unwrap().join("e2e.db");
+        cx.simulate_new_path_selection(|_| Some(existing));
+        settle(cx);
+        assert_eq!(query_tab(&workspace, cx, |tab, _, _| tab.id), before);
+        assert!(
+            shown_notice(&workspace, cx)
+                .unwrap()
+                .contains("already exists")
+        );
+        duplicate(cx);
+        let path = store::dbdelve_directory().unwrap().join("copy.sqlite");
+        workspace.update(cx, |workspace, _| {
+            workspace.profile_mut().unwrap().generation += 1;
+        });
+        cx.simulate_new_path_selection(|_| Some(path.clone()));
+        settle(cx);
+        assert_eq!(query_tab(&workspace, cx, |tab, _, _| tab.id), before);
+        assert!(
+            shown_notice(&workspace, cx)
+                .unwrap()
+                .contains("connection changed")
+        );
+        duplicate(cx);
+        cx.simulate_new_path_selection(|_| Some(path.clone()));
+        settle(cx);
+        assert!(buffer(&workspace, cx).starts_with("VACUUM main INTO "));
+        assert!(editor_has_keyboard(&workspace, cx));
+        assert!(!path.exists());
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.activate_tab(Tab::Query(before), window, cx);
+        });
+        settle(cx);
+        assert_eq!(buffer(&workspace, cx), "select 42");
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn native_restore_is_bound_to_the_connection_and_requires_confirmation(cx: &mut TestAppContext) {
     use crate::{db::NativeTool, sql::Mode, workspace::DatabaseTool};
     store::tests::with_home(|| {
@@ -56590,14 +56648,17 @@ fn native_restore_is_bound_to_the_connection_and_requires_confirmation(cx: &mut 
             settle(cx);
         };
         workspace.read_with(cx, |workspace, _| {
-            assert!(super::database_tools(workspace.profile().unwrap()).is_empty());
+            assert_eq!(
+                super::database_tools(workspace.profile().unwrap()),
+                [DatabaseTool::Duplicate]
+            );
         });
         as_postgres(&workspace, cx);
         workspace.update(cx, |workspace, _| {
             let profile = workspace.profile_mut().unwrap();
             profile.mode = Mode::ReadWrite;
             profile.config.server_mut().unwrap().host = "db.example".into();
-            assert_eq!(super::database_tools(profile).len(), 4);
+            assert_eq!(super::database_tools(profile).len(), 5);
         });
         cx.simulate_keystrokes("secondary-shift-p");
         settle(cx);

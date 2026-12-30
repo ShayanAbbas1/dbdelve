@@ -34,6 +34,7 @@ mod driver_capabilities;
 #[cfg(feature = "desktop")]
 mod duckdb;
 mod duckdb_info;
+mod duplicate_database;
 mod external;
 mod graph;
 use graph::{assemble_schema_graph, schema_literals};

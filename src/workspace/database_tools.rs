@@ -15,6 +15,7 @@ use crate::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DatabaseTool {
     Native(NativeTool),
+    Duplicate,
     Cancel,
 }
 
@@ -26,6 +27,7 @@ impl DatabaseTool {
             Self::Native(NativeTool::Data) => "Back Up Data Only…",
             Self::Native(NativeTool::Restore) => "Restore Database…",
             Self::Cancel => "Cancel Backup or Restore",
+            Self::Duplicate => "Duplicate Database…",
         }
     }
 }
@@ -45,6 +47,9 @@ pub(crate) fn database_tools(profile: &Profile) -> Vec<DatabaseTool> {
             ]
             .map(DatabaseTool::Native),
         );
+    }
+    if profile.config.target().duplicates_database() {
+        tools.push(DatabaseTool::Duplicate);
     }
     tools
 }
@@ -148,6 +153,7 @@ impl Workspace {
     ) {
         let tool = match tool {
             DatabaseTool::Native(tool) => tool,
+            DatabaseTool::Duplicate => return self.duplicate_database(database, window, cx),
             DatabaseTool::Cancel => {
                 if let Some(job) = self.profile().and_then(|p| p.session.native_job.as_ref()) {
                     job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
