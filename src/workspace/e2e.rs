@@ -57729,7 +57729,7 @@ fn chat_prefers_signed_in_codex_and_reports_all_local_agents(cx: &mut TestAppCon
                     email: None,
                     method: None,
                 }),
-                acp: [true, false, true, false, true],
+                acp: [true, false, true, false, true, true],
             });
             w.set_ai_features(true, cx);
         });
@@ -57746,6 +57746,7 @@ fn chat_prefers_signed_in_codex_and_reports_all_local_agents(cx: &mut TestAppCon
             "chat-status-2-CLI installed",
             "chat-status-3-Not installed",
             "chat-status-4-CLI installed",
+            "chat-status-5-CLI installed",
         ] {
             assert!(cx.debug_bounds(selector).is_some(), "{selector}");
         }
@@ -57784,6 +57785,7 @@ fn chat_prefers_native_acp_over_connectors_and_api_billing(cx: &mut TestAppConte
             (2, "chat-current-OpenCode"),
             (3, "chat-current-Antigravity"),
             (4, "chat-current-Cursor"),
+            (5, "chat-current-GitHub Copilot"),
         ] {
             workspace.update(cx, |w, cx| {
                 let mut agents = InstalledAgents {
@@ -58711,7 +58713,7 @@ fn chat_recovers_only_an_explicit_draft_after_a_hidden_request_disconnects(
         workspace.update(cx, |w, cx| {
             // Exercise recovery for a separately installed ACP connector.
             cx.set_global(InstalledAgents {
-                acp: [true, false, false, false, false],
+                acp: [true, false, false, false, false, false],
                 ..Default::default()
             });
             w.set_ai_features(true, cx);

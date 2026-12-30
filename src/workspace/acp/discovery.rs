@@ -116,6 +116,7 @@ fn windows_launcher(program: &str, dir: &Path, dirs: &[&PathBuf]) -> Option<Comm
                 .find(|path| executable(path))
                 .map(Command::new);
         }
+        "copilot" => "@github/copilot/npm-loader.js",
         "codex-acp" => "@agentclientprotocol/codex-acp/dist/index.js",
         "claude-agent-acp" => "@agentclientprotocol/claude-agent-acp/dist/index.js",
         _ => return None,
@@ -489,6 +490,7 @@ exec /bin/sleep 30
         for (program, entry) in [
             ("claude", "@anthropic-ai/claude-code/bin/claude.exe"),
             ("opencode", "opencode-ai/bin/opencode.exe"),
+            ("copilot", "@github/copilot/npm-loader.js"),
             ("codex-acp", "@agentclientprotocol/codex-acp/dist/index.js"),
             (
                 "claude-agent-acp",

@@ -41,7 +41,7 @@ impl Default for Adapter {
 impl Adapter {
     // Only fixed, reviewed launch arguments enter the process. The first
     // entry is the default. No shell or fallback to a different provider.
-    pub(super) const ALL: [Self; 5] = [
+    pub(super) const ALL: [Self; 6] = [
         Self {
             label: "Codex",
             program: "codex-acp",
@@ -86,6 +86,15 @@ impl Adapter {
             missing: "DBDelve couldn’t find the Cursor CLI. Follow the setup steps and check again.",
             sign_in_command: "cursor-agent login",
             sign_in: "Sign in to Cursor with “cursor-agent login” in a terminal, then start a new chat.",
+        },
+        Self {
+            label: "GitHub Copilot",
+            program: "copilot",
+            guide: "https://docs.github.com/en/copilot/how-tos/copilot-cli/install-copilot-cli",
+            args: &["--acp"],
+            missing: "DBDelve couldn’t find GitHub Copilot CLI. Follow the setup steps and check again.",
+            sign_in_command: "copilot login",
+            sign_in: "Sign in to GitHub Copilot with “copilot login” in a terminal, then start a new chat.",
         },
     ];
 
@@ -627,11 +636,18 @@ impl<'a, W: AsyncWrite + Unpin, R: AsyncBufRead + Unpin> Peer<'a, W, R> {
         mut requests: mpsc::Receiver<String>,
     ) -> Reply<()> {
         let setup = timeout(Duration::from_secs(60), async {
+            // Copilot classifies third-party clients as automation unless
+            // they identify user-driven chats. Keep permission prompts on.
+            let capabilities = if self.adapter.program == "copilot" {
+                json!({"_meta":{"github.com/copilot":{"interactive":true}}})
+            } else {
+                json!({})
+            };
             let init = self
                 .call(
                     1,
                     "initialize",
-                    json!({"protocolVersion":1,"clientCapabilities":{}}),
+                    json!({"protocolVersion":1,"clientCapabilities":capabilities}),
                 )
                 .await?;
             if init["protocolVersion"] != 1 {
@@ -909,7 +925,23 @@ impl<'a, W: AsyncWrite + Unpin, R: AsyncBufRead + Unpin> Peer<'a, W, R> {
             }))
             .await
             .map_err(|_| ENDED)?;
-        Ok(rx.await.unwrap_or(false).then_some(option))
+        // Copilot can end the turn silently on cancellation. Distinguish a
+        // user's Deny from a closed review, never choosing a persistent rule.
+        Ok(match rx.await {
+            Ok(true) => Some(option),
+            Ok(false) if self.adapter.program == "copilot" => {
+                let mut rejects = options.iter().filter(|o| o["kind"] == "reject_once");
+                rejects
+                    .next()
+                    .and_then(|o| o["optionId"].as_str())
+                    .filter(|id| {
+                        rejects.next().is_none()
+                            && !id.trim().is_empty()
+                            && options.iter().filter(|o| o["optionId"] == *id).count() == 1
+                    })
+            }
+            _ => None,
+        })
     }
 }
 
@@ -1105,12 +1137,13 @@ mod tests {
 
     #[test]
     fn picker_launches_the_installed_acp_commands_with_separate_arguments() {
-        let expected: [(&str, &str, &[&str]); 5] = [
+        let expected: [(&str, &str, &[&str]); 6] = [
             ("Codex", "codex-acp", &[]),
             ("Claude Code", "claude-agent-acp", &[]),
             ("OpenCode", "opencode", &["acp"]),
             ("Antigravity", "agy", &["acp", "--process-per-session"]),
             ("Cursor", "cursor-agent", &["--trust", "acp"]),
+            ("GitHub Copilot", "copilot", &["--acp"]),
         ];
         assert_eq!(Adapter::ALL.len(), expected.len());
         for (adapter, (label, program, args)) in Adapter::ALL.into_iter().zip(expected) {
@@ -1168,6 +1201,66 @@ mod tests {
         )));
         assert_eq!(shared["mcpServers"][0]["args"], json!(["mcp"]));
         assert_eq!(shared["mcpServers"][0]["name"], "dbdelve");
+    }
+
+    #[tokio::test]
+    async fn copilot_declares_interactive_chat_without_auto_approvals() {
+        let adapter = Adapter::ALL
+            .into_iter()
+            .find(|a| a.program == "copilot")
+            .unwrap();
+        let wire = concat!(
+            r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32000}}"#,
+            "\n"
+        );
+        let mut written = Vec::new();
+        let (events, _) = mpsc::channel(1);
+        let mut peer = Peer::new(adapter, &mut written, wire.as_bytes(), &events);
+        let cwd = working_directory().unwrap();
+        let (_, rx) = mpsc::channel(1);
+        assert_eq!(
+            peer.converse(cwd.path(), None, rx).await,
+            Err(adapter.sign_in)
+        );
+        let lines = String::from_utf8(written).unwrap();
+        let init: Value = serde_json::from_str(lines.lines().next().unwrap()).unwrap();
+        assert_eq!(
+            init["params"]["clientCapabilities"],
+            json!({"_meta":{"github.com/copilot":{"interactive":true}}})
+        );
+    }
+
+    #[tokio::test]
+    async fn copilot_denial_only_selects_an_unambiguous_one_time_rejection() {
+        let adapter = Adapter::ALL
+            .into_iter()
+            .find(|a| a.program == "copilot")
+            .unwrap();
+        let (events, mut updates) = mpsc::channel(1);
+        let peer = Peer::new(adapter, Vec::new(), tokio::io::empty(), &events);
+        for (other, expected) in [
+            (
+                json!({"kind":"reject_always","optionId":"never"}),
+                Some("deny"),
+            ),
+            (json!({"kind":"allow_always","optionId":"deny"}), None),
+            (json!({"kind":"reject_once","optionId":"other"}), None),
+        ] {
+            let params = json!({"toolCall":{"title":"Show tables"},"options":[
+                {"kind":"allow_once","optionId":"yes"},
+                {"kind":"reject_once","optionId":"deny"},other
+            ]});
+            let deny = async {
+                let Some(Event::Permission(request)) = updates.recv().await else {
+                    panic!("missing permission request")
+                };
+                request.answer.send(false).unwrap();
+            };
+            let (selected, ()) = tokio::join!(peer.permission(&params, None), deny);
+            assert_eq!(selected.unwrap(), expected);
+        }
     }
 
     #[tokio::test]

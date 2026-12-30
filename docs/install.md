@@ -356,18 +356,18 @@ edge of the panel to resize it. Choose an agent at the top of the panel.
 
 ### Use an installed agent
 
-Open the panel to find Codex, Claude Code, OpenCode, Antigravity and Cursor.
+Open the panel to find Codex, Claude Code, OpenCode, Antigravity, Cursor and GitHub Copilot.
 The picker shows which tools are installed. If you're signed in to Codex
 or Claude Code, DBDelve selects your tool and shows the account email when
 available. When both are signed in, Codex is the default. Otherwise DBDelve
-looks for OpenCode, Antigravity and Cursor before considering a separate
+looks for OpenCode, Antigravity, Cursor and GitHub Copilot before considering a separate
 connector. You can choose a different agent before sending. The panel
 remembers your choice in this workspace, including when you start a new
 chat.
 
 DBDelve asks the installed Codex CLI for its account status with
 `account/read` over its local app server. For Claude Code it runs
-`claude auth status --json`. OpenCode, Antigravity and Cursor support the
+`claude auth status --json`. OpenCode, Antigravity, Cursor and GitHub Copilot support the
 Agent Client Protocol (ACP) directly. The picker checks whether those
 commands are installed and leaves account selection to the CLI.
 Checking for agents never sends your draft, downloads software or grants
@@ -406,6 +406,7 @@ runs a shell to load aliases or execute a `.cmd` file.
 | OpenCode | [OpenCode CLI](https://opencode.ai/docs/) | `opencode acp` | `opencode auth login` |
 | Antigravity | [Antigravity CLI](https://antigravity.google/docs/cli/overview) | `agy acp --process-per-session` | `agy acp --login` |
 | Cursor | [Cursor CLI](https://cursor.com/docs/cli/installation) | `cursor-agent --trust acp` | `cursor-agent login` |
+| GitHub Copilot | [GitHub Copilot CLI](https://docs.github.com/en/copilot/how-tos/copilot-cli/install-copilot-cli) | `copilot --acp` | `copilot login` |
 
 If the Codex or Claude Code CLI is absent, DBDelve can also use an
 existing `codex-acp` or `claude-agent-acp` connector. The picker shows

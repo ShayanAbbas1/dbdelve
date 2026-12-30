@@ -172,7 +172,7 @@ InterSystems IRIS, Microsoft Access and more. See
   press **Cmd+I** on macOS or **Ctrl+I** elsewhere to open the
   [agent panel](docs/install.md#agent-conversations). Drag its left edge to
   resize it. DBDelve detects installed Codex, Claude Code, OpenCode,
-  Antigravity and Cursor CLIs. It can show your Codex or Claude Code
+  Antigravity, Cursor and GitHub Copilot CLIs. It can show your Codex or Claude Code
   account before you send a message.
   Attach a result’s column names and types, describe the charts you want and
   review the proposed layout. DBDelve draws it locally from the fetched rows.

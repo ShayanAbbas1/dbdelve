@@ -513,7 +513,7 @@ from operating on the query beside it.
 The first opening checks installed agents concurrently. Prefer a signed-in
 Codex or Claude Code account, then native ACP commands, then separately
 installed connectors. Break ties in catalog order. The picker indicates
-installation alone for OpenCode, Cursor and Antigravity.
+installation alone for OpenCode, Cursor, Antigravity and GitHub Copilot.
 Use the standard agent icon and the provider name. Subsequent checks are
 for the selected provider alone. Replacing a probe cancels its delivery
 so a slow reply cannot overwrite a provider choice. Account checks keep
