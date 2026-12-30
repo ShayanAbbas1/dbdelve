@@ -1208,7 +1208,7 @@ impl Workspace {
     }
 
     pub(crate) fn connect(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
-        self.save_form(window, cx);
+        self.save_form(true, window, cx);
     }
 
     /// The form's Connect, or its Save when editing, from the keyboard.
@@ -1223,14 +1223,28 @@ impl Workspace {
         if self.palette.is_some() {
             return;
         }
-        self.save_form(window, cx);
+        self.save_form(true, window, cx);
     }
 
-    fn save_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// `connect` is for a new profile: whether it comes to the front and
+    /// opens, or is only added. An edit reconnects as `save_profile` decides.
+    pub(crate) fn save_form(&mut self, connect: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(form) = &self.form else {
             return;
         };
-        if form.editing.is_none() && self.missing_driver(form.target()).is_some() {
+        if connect && form.editing.is_none() && self.missing_driver(form.target()).is_some() {
+            return;
+        }
+        // Nothing is written in this session, so with no connection opened
+        // either, a save would only look like one.
+        if !connect && self.store_unreadable {
+            if let Some(form) = &mut self.form {
+                form.notice = None;
+                form.error = Some(
+                    "Could not save the connection because writes to profiles.toml are disabled for this session.".into(),
+                );
+            }
+            cx.notify();
             return;
         }
         let color = form.color;
@@ -1350,6 +1364,16 @@ impl Workspace {
                 }
             }
             None => {
+                // The welcome surface lists the new connection. In a session,
+                // leave room for an error that arrived while the form was open.
+                // A failure of the write itself must still replace the confirmation.
+                if !connect
+                    && self
+                        .profile()
+                        .is_some_and(|profile| profile.session.shown_notice().is_none())
+                {
+                    self.confirm(format!("Saved {name} without connecting."), cx);
+                }
                 let index =
                     self.create_profile(name, config, color, mode, Origin::Form, window, cx);
                 // Before `activate`, which starts the first connect: that
@@ -1370,7 +1394,11 @@ impl Workspace {
                 if project.is_some() {
                     self.move_to_project(index, project.as_deref(), cx);
                 }
-                self.activate(index, cx);
+                if connect {
+                    self.activate(index, cx);
+                } else {
+                    self.refocus_front();
+                }
             }
         }
     }

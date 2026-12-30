@@ -1615,7 +1615,7 @@ impl Workspace {
             .child(section("Behaviour", behaviour))
     }
 
-    /// Test and what it last said, then the way out and the way in.
+    /// Test and what it last said, then the way out and the ways to save.
     fn render_form_footer(
         &self,
         compact: bool,
@@ -1656,6 +1656,19 @@ impl Workspace {
                     .debug_selector(|| "cancel-connection".into())
                     .on_click(cx.listener(|workspace, _, _, cx| workspace.close_form(cx))),
             )
+            .when(form.editing.is_none(), |actions| {
+                actions.child(
+                    button("save", "Save", Tone::Quiet, Control::Standard, t)
+                        .debug_selector(|| "save-connection".into())
+                        .accessibility_label("Save without connecting")
+                        .tooltip("Save the connection without connecting")
+                        .border_1()
+                        .border_color(t.border)
+                        .on_click(cx.listener(|workspace, _, window, cx| {
+                            workspace.save_form(false, window, cx)
+                        })),
+                )
+            })
             .child(
                 ui::accent_button("connect", commit, can_commit, Control::Standard, t, cx)
                     .accessibility_label(commit)
