@@ -2064,6 +2064,27 @@ fn ran(
                     data_type: column.decl_type().map(str::to_lowercase),
                 })
                 .collect();
+            // The exporter selects literal syntax from the declared type,
+            // but SQLite can store a different class in every row. Check
+            // before rendering loses the distinction between 42 and '42'.
+            let copy_types = fetch
+                .feed
+                .and_then(|feed| feed.0.copy_computed.as_ref())
+                .map(|computed| {
+                    columns
+                        .iter()
+                        .map(|column| {
+                            if computed.contains(&column.name) {
+                                return None;
+                            }
+                            let ty = column.data_type.as_deref().unwrap_or_default();
+                            Some((
+                                Engine::Sqlite.is_binary_type(ty),
+                                Engine::Sqlite.is_numeric_type(ty),
+                            ))
+                        })
+                        .collect::<Vec<_>>()
+                });
             let mut described: Vec<ProbedColumn> = statement
                 .columns_with_metadata()
                 .iter()
@@ -2127,6 +2148,27 @@ fn ran(
                     let value = row
                         .get_ref(index)
                         .map_err(|error| query_error(&error, sql))?;
+                    if let Some((binary, numeric)) =
+                        copy_types.as_ref().and_then(|types| types[index])
+                    {
+                        let safe = match value {
+                            ValueRef::Null => true,
+                            ValueRef::Blob(_) => binary,
+                            ValueRef::Integer(_) => numeric && !binary,
+                            ValueRef::Real(real) => numeric && !binary && real.is_finite(),
+                            ValueRef::Text(text) => {
+                                !(binary
+                                    || numeric
+                                        && std::str::from_utf8(text)
+                                            .ok()
+                                            .and_then(|s| s.parse::<f64>().ok())
+                                            .is_some_and(f64::is_finite))
+                            }
+                        };
+                        if !safe {
+                            return Err(plain_error("A value's storage class cannot be preserved by the column's SQL literal. Copy just the structure or duplicate the database.".into()));
+                        }
+                    }
                     if let Some(column) = described.get_mut(index) {
                         match value {
                             ValueRef::Blob(_) => column.blob = true,

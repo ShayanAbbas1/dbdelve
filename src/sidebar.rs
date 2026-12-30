@@ -479,6 +479,7 @@ impl NodeKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum NodeAction {
     DuplicateTable,
+    CopyTableTo,
     NewQueryHere,
     /// The name as the catalog lists it, so what is copied is what is read.
     CopyName(String),
@@ -536,7 +537,7 @@ pub(crate) fn node_actions(kind: NodeKind, name: &str, target: Target) -> Vec<No
                 actions.push(NodeAction::ShowGrants);
             }
             if kind == NodeKind::Relation(RelationKind::Table) && target.copies_table() {
-                actions.push(NodeAction::DuplicateTable);
+                actions.extend([NodeAction::DuplicateTable, NodeAction::CopyTableTo]);
             }
             actions
         }
@@ -549,6 +550,7 @@ impl NodeAction {
     pub(crate) fn label(&self) -> &'static str {
         match self {
             NodeAction::DuplicateTable => "Duplicate Table…",
+            NodeAction::CopyTableTo => "Copy Table To…",
             NodeAction::NewQueryHere => "New Query Here",
             NodeAction::CopyName(_) => "Copy Name",
             NodeAction::CopyDdl => "Copy DDL",
@@ -3476,6 +3478,7 @@ mod tests {
                 NodeAction::ShowDdl,
                 NodeAction::ShowGrants,
                 NodeAction::DuplicateTable,
+                NodeAction::CopyTableTo
             ]
         );
         assert_eq!(
@@ -3485,12 +3488,18 @@ mod tests {
                 NodeAction::ShowDdl,
                 NodeAction::ShowGrants,
                 NodeAction::DuplicateTable,
+                NodeAction::CopyTableTo
             ],
             "a target that lists roles shows grants, whether or not it edits them"
         );
         assert_eq!(
             on(table, Engine::Sqlite),
-            [copy(), NodeAction::ShowDdl, NodeAction::DuplicateTable,],
+            [
+                copy(),
+                NodeAction::ShowDdl,
+                NodeAction::DuplicateTable,
+                NodeAction::CopyTableTo
+            ],
             "a target that lists no roles shows no grants"
         );
         assert_eq!(
