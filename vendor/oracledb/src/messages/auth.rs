@@ -407,9 +407,14 @@ impl AuthMessage {
                 .and_then(|s| s.parse::<std::num::NonZeroU32>().ok())
                 .ok_or_else(Error::unexpected_result)
         };
-        // dbdelve patch: 10G has no salt, so its verifier data is empty.
+        // dbdelve patch: 10G has no salt, so its verifier data may be empty.
+        // Anything else is still decoded, so it must still be hex.
         let is_10g = self.verifier_type == constants::VERIFIER_TYPE_10G;
-        if !is_10g {
+        let no_salt = self
+            .session_data
+            .get("AUTH_VFR_DATA")
+            .is_some_and(String::is_empty);
+        if !(is_10g && no_salt) {
             hex_len("AUTH_VFR_DATA")?;
         }
         let length = hex_len("AUTH_SESSKEY")?;
@@ -738,6 +743,11 @@ fn first_reply_admits_a_10g_challenge() {
     reply.session_data.insert("AUTH_VFR_DATA".into(), String::new());
     reply.session_data.insert("AUTH_SESSKEY".into(), "00".repeat(32));
     assert!(reply.validate_challenge().is_ok());
+    for bad in ["GG", "0"] {
+        reply.session_data.insert("AUTH_VFR_DATA".into(), bad.into());
+        assert!(reply.validate_challenge().is_err());
+    }
+    reply.session_data.insert("AUTH_VFR_DATA".into(), String::new());
     reply.session_data.insert("AUTH_PBKDF2_CSK_SALT".into(), "00".repeat(16));
     assert!(reply.validate_challenge().is_err());
     reply.session_data.insert("AUTH_PBKDF2_SDER_COUNT".into(), "1".into());
