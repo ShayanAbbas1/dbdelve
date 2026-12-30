@@ -222,14 +222,8 @@ struct Report {
 
 impl From<&Canvas> for Report {
     fn from(c: &Canvas) -> Self {
-        let mut summary = Vec::new();
-        for (i, set) in c.sets.iter().enumerate() {
-            let count = c.dataset_coverage(i);
-            summary.push(if c.sets.len() == 1 {
-                count
-            } else {
-                format!("D{i}  {count}")
-            });
+        let mut summary = vec![c.board_coverage()];
+        for set in &c.sets {
             if let Some(range) = set.range.as_ref().filter(|r| r.active()) {
                 let (start, end) = range.endpoints();
                 summary.push(format!("{start} – {end}"));
@@ -248,13 +242,8 @@ impl From<&Canvas> for Report {
                 .push(value);
         }
         for ((dataset, column), values) in filters {
-            let name = short(&c.sets[dataset].data.columns[column].name);
-            let prefix = if c.sets.len() > 1 {
-                format!("D{dataset} ")
-            } else {
-                String::new()
-            };
-            summary.push(format!("{prefix}{name} = {}", values.join(" or ")));
+            let name = c.filter_label(dataset, column);
+            summary.push(format!("{name} = {}", values.join(" or ")));
         }
         if c.selections.len() > 12 {
             summary.push(format!("+{} selections", c.selections.len() - 12));
@@ -284,7 +273,7 @@ impl From<&Canvas> for Report {
                 .cards
                 .iter()
                 .zip(&c.views)
-                .map(|(card, v)| c.row_label(card, v))
+                .map(|(card, v)| c.shown_row_label(card, v))
                 .collect(),
             warnings: c
                 .spec
@@ -1091,10 +1080,12 @@ mod tests {
         assert!(svg.contains("&lt;Coast&gt;"));
         assert!(svg.contains("$350.00") && svg.contains("2025-02"));
         assert_eq!(svg.matches("Partial data").count(), 5);
-        assert!(svg.contains("calculated rows") && html.contains("calculated rows"));
-        assert!(svg.contains("First 2 rows") && html.contains("First 2 rows"));
+        // Every card here is a total, so none counts the rows behind it.
+        for count in ["calculated rows", "First 2 rows"] {
+            assert!(!svg.contains(count) && !html.contains(count), "{count}");
+        }
         // The shorter ranking shares a baseline with the time series.
-        assert_eq!(svg.matches("height='348' fill='white'").count(), 2);
+        assert_eq!(svg.matches("height='330' fill='white'").count(), 2);
         assert!(!svg.contains("local monthly") && !svg.contains("2025-01-15"));
         resvg::usvg::Tree::from_str(&svg, &Default::default()).unwrap();
     }

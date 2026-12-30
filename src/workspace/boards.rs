@@ -1527,10 +1527,14 @@ fn control_id(id: &str, dataset: usize) -> String {
 impl Canvas {
     fn filter_label(&self, dataset: usize, column: usize) -> String {
         let name = short(&self.sets[dataset].data.columns[column].name);
-        if self.sets.len() == 1 {
-            name
+        let column = &self.sets[dataset].data.columns[column].name;
+        let shared = self.sets.iter().enumerate().any(|(i, set)| {
+            i != dataset && set.data.columns.iter().any(|other| other.name == *column)
+        });
+        if shared {
+            format!("Dataset {dataset} · {name}")
         } else {
-            format!("D{dataset} · {name}")
+            name
         }
     }
 
@@ -1669,20 +1673,11 @@ impl Canvas {
         row = row
             .children(self.control_elements(busy, t, cx))
             .child(div().flex_1());
-        for i in 0..self.sets.len() {
-            let counts = self.dataset_coverage(i);
-            let text = if self.sets.len() == 1 {
-                counts
-            } else {
-                format!("D{i}  {counts}")
-            };
-            row = row.child(
-                line(text)
-                    .debug_selector(move || format!("board-count-{i}"))
-                    .text_color(t.text_muted),
-            );
-        }
-        row
+        row.child(
+            line(self.board_coverage())
+                .debug_selector(|| "board-count".into())
+                .text_color(t.text_muted),
+        )
     }
 
     fn grid(
@@ -1879,6 +1874,36 @@ impl Canvas {
         }
     }
 
+    fn board_coverage(&self) -> String {
+        if self.sets.len() == 1 {
+            return self.dataset_coverage(0);
+        }
+        let visible = self.sets.iter().map(|s| s.rows.len()).sum::<usize>();
+        let total = self.sets.iter().map(|s| s.data.rows.len()).sum();
+        let partial = self
+            .sets
+            .iter()
+            .any(|s| s.data.capped_from.is_some() || s.data.stopped.is_some());
+        format!(
+            "{} across {} datasets{}",
+            row_readout(visible, total),
+            self.sets.len(),
+            if partial { " · Partial result" } else { "" }
+        )
+    }
+
+    /// The count a card shows: only where each row is a mark of its own. On a
+    /// total it reads as what was added up, which a grouped query has already
+    /// hidden. A table's pager carries its own.
+    fn shown_row_label(&self, card: &Card, view: &View) -> Option<String> {
+        let plots_rows = card.aggregate == Aggregate::None
+            && matches!(
+                card.kind,
+                Kind::Bar | Kind::Line | Kind::Area | Kind::Scatter | Kind::Map
+            );
+        plots_rows.then(|| self.row_label(card, view)).flatten()
+    }
+
     fn row_label(&self, card: &Card, view: &View) -> Option<String> {
         let points = match &view.content {
             Content::Prose | Content::Error(_) => return None,
@@ -1990,21 +2015,15 @@ impl Canvas {
                     .text_size(px(layout::chrome(14.))),
             );
         let mut head = strip().flex_wrap().child(heading);
-        if self.sets.len() > 1 || card.dataset >= self.sets.len() {
-            let dataset = card.dataset;
+        if card.dataset >= self.sets.len() {
             head = head.child(
-                line(if dataset >= self.sets.len() {
-                    "Calculated".to_owned()
-                } else {
-                    format!("D{dataset}")
-                })
-                .debug_selector(move || format!("board-card-{i}-dataset-{dataset}"))
-                .px(px(6.))
-                .py(px(2.))
-                .rounded(px(4.))
-                .text_color(t.text_muted)
-                .bg(t.panel_glass())
-                .font_weight(FontWeight::MEDIUM),
+                line("Calculated")
+                    .px(px(6.))
+                    .py(px(2.))
+                    .rounded(px(4.))
+                    .text_color(t.text_muted)
+                    .bg(t.panel_glass())
+                    .font_weight(FontWeight::MEDIUM),
             );
         }
         if let Some(message) = self.warning(card, view) {
@@ -2026,7 +2045,7 @@ impl Canvas {
         let coverage = self
             .program
             .ready()
-            .then(|| self.row_label(card, view))
+            .then(|| self.shown_row_label(card, view))
             .flatten()
             .map(|label| {
                 div()
@@ -2964,6 +2983,17 @@ mod tests {
         assert_eq!(
             c.row_label(card, &v).unwrap(),
             "2 of first 4 rows · 1 point"
+        );
+        assert_eq!(c.shown_row_label(card, &v), None, "a sum is not a row");
+        let spec = visual::parse_columns(
+            r#"{"title":"Sales","cards":[{"kind":"bar","title":"Each","x":"month","y":"sales"}]}"#,
+            &[data.columns.as_slice()],
+        )
+        .unwrap();
+        let v = project(data, &spec.cards[0], &[0, 1]);
+        assert_eq!(
+            c.shown_row_label(&spec.cards[0], &v).unwrap(),
+            "2 of first 4 rows"
         );
     }
 

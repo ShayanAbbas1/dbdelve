@@ -483,8 +483,8 @@ mod tests {
         }"#
         .into();
         let mut c = Canvas::new(b.clone()).unwrap();
-        assert_eq!(c.filter_label(0, 1), "D0 · month");
-        assert_eq!(c.filter_label(1, 1), "D1 · month");
+        assert_eq!(c.filter_label(0, 1), "Dataset 0 · month");
+        assert_eq!(c.filter_label(1, 1), "Dataset 1 · month");
         assert_ne!(
             control_id("board-filter-0", 0),
             control_id("board-filter-0", 1)

@@ -121,9 +121,11 @@ impl Board {
             ));
         }
         let mut budget = Budget::default();
-        self.datasets()
-            .enumerate()
-            .try_for_each(|(i, data)| budget.include(data).map_err(|e| format!("D{i} · {e}")))
+        self.datasets().enumerate().try_for_each(|(i, data)| {
+            budget
+                .include(data)
+                .map_err(|e| format!("Dataset {i} · {e}"))
+        })
     }
 }
 
@@ -165,7 +167,7 @@ pub(super) fn check_combined(
         .try_for_each(|(i, (rows, columns, bytes))| {
             budget
                 .charge(rows, columns, bytes)
-                .map_err(|e| format!("D{i} · {e}"))
+                .map_err(|e| format!("Dataset {i} · {e}"))
         })
 }
 
@@ -876,7 +878,7 @@ impl Workspace {
                         }
                         let result = request
                             .read(&config, &connection, limit, &token)
-                            .map_err(|e| format!("D{index} · {e}"))?;
+                            .map_err(|e| format!("Dataset {index} · {e}"))?;
                         Ok((more.then_some((connection, config)), result))
                     })
                     .await?;
@@ -2085,7 +2087,7 @@ mod tests {
             sizes[7] = excess;
             assert_eq!(
                 check_combined(sizes.into_iter()).unwrap_err(),
-                format!("D7 · {LARGE}")
+                format!("Dataset 7 · {LARGE}")
             );
         }
     }
@@ -2098,7 +2100,7 @@ mod tests {
         let message =
             check_combined([(1, 1, 1), (MAX_PREVIEW_ROWS + 1, 1, 1000)].into_iter()).unwrap_err();
         assert!(
-            message.contains("D1") && message.contains("100,000"),
+            message.contains("Dataset 1") && message.contains("100,000"),
             "{message}"
         );
     }
@@ -2119,11 +2121,17 @@ mod tests {
         b.extra[0].data = bounded(&db::result(&["n"], &vec![&[Some("0")][..]; LIMIT])).unwrap();
         assert!(b.validate_size().is_ok());
         b.extra[0].data = bounded(&db::result(&["n"; MAX_COLUMNS], &[])).unwrap();
-        assert_eq!(b.validate_size().unwrap_err(), format!("D1 · {LARGE}"));
+        assert_eq!(
+            b.validate_size().unwrap_err(),
+            format!("Dataset 1 · {LARGE}")
+        );
         let large = "x".repeat(MAX_DATA / 2);
         b.data = bounded(&db::result(&["n"], &[&[Some(&large)]])).unwrap();
         b.extra[0].data = b.data.clone();
-        assert_eq!(b.validate_size().unwrap_err(), format!("D1 · {LARGE}"));
+        assert_eq!(
+            b.validate_size().unwrap_err(),
+            format!("Dataset 1 · {LARGE}")
+        );
     }
 
     #[test]

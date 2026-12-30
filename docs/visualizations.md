@@ -504,10 +504,12 @@ budget, DBDelve keeps as many complete rows as fit, in order, and tells the
 agent how many it kept. If even one row is too large, aggregate in SQL.
 Manual refresh settings never change an agent's permission.
 
-Read each chart’s row label alongside the plotted point count and any
-partial or skipped warnings. “First 2,000 rows · 12 points” means 12 points
-derived from a partial query result. A query can itself group or limit the
-data. Its row count cannot establish the size of the underlying table.
+A chart that draws a mark for each row says how many, such as “First 2,000
+rows · 1,990 points” when ten had no usable value. Totals, averages, rankings
+and heatmaps show no count, since the query may already have grouped the
+data and its row count says nothing of the size of the underlying table. The
+count above the cards covers the rows the board holds. Partial and skipped
+warnings appear on every card they affect.
 
 The agent can call `render_dashboard` with `connection`, `result_ids`
 in dataset order and `layout` containing a JSON or Luau string. DBDelve

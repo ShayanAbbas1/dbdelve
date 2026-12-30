@@ -59802,15 +59802,14 @@ fn dashboard_warns_on_each_partial_card(cx: &mut TestAppContext) {
             w.board_refreshed(42, Ok(vec![std::sync::Arc::new(data)]), cx);
         });
         settle(cx);
-        for id in [
-            "board-warning-0",
-            "board-warning-1",
-            "board-warning-2",
-            "board-coverage-0",
-            "board-coverage-1",
-            "board-coverage-2",
-        ] {
+        for id in ["board-warning-0", "board-warning-1", "board-warning-2"] {
             assert!(cx.debug_bounds(id).is_some(), "{id}");
+        }
+        for id in ["board-coverage-0", "board-coverage-1", "board-coverage-2"] {
+            assert!(
+                cx.debug_bounds(id).is_none(),
+                "a total shows no count: {id}"
+            );
         }
         quit(workspace, cx);
     });
@@ -61985,7 +61984,7 @@ fn dashboard_preview_expansion_requires_a_fresh_choice_and_never_sends_extra_row
                     workspace.read_with(cx, |w, _| w.board().unwrap().row_count()),
                     expected
                 );
-                assert!(cx.debug_bounds("board-coverage-0").is_some());
+                assert!(cx.debug_bounds("board-count").is_some());
                 if expected > 2000 {
                     assert!(cx.debug_bounds("board-refresh-limits").is_some());
                 }
@@ -62837,10 +62836,6 @@ fn exercise_mcp_board(cx: &mut TestAppContext, multi: bool) {
             })
         };
         assert_eq!(rows(cx), 2);
-        if multi {
-            assert!(cx.debug_bounds("board-card-0-dataset-1").is_some());
-            assert!(cx.debug_bounds("board-card-1-dataset-0").is_some());
-        }
         click_selector(cx, "board-rank-0-0");
         assert_eq!(rows(cx), 1);
         click_selector(cx, "board-back");

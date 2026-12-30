@@ -17,7 +17,7 @@ fn test_layout(source: &str, inputs: &[Input]) -> Report {
     let mut text = format!("Tested on {rows} sample rows. Full data may behave differently.");
     if inputs.len() > 1 {
         for (i, input) in inputs.iter().enumerate() {
-            text.push_str(&format!(" D{i}: {}.", input.rows.len()));
+            text.push_str(&format!(" Dataset {i}: {}.", input.rows.len()));
         }
     }
     let result = visual::evaluate(source, inputs);
