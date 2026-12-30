@@ -130,9 +130,9 @@ Hold a row lock in one disposable session and update that row in a second sessio
 
 
 
-The connection menu over Process List shows where to open Blocking Sessions
+The connection menu shows where to open Blocking Sessions
 
-![The connection menu over Process List shows where to open Blocking Sessions](process-menu.png)
+![The connection menu shows where to open Blocking Sessions](process-menu.png)
 
 One transaction ID wait pairs session 4257 with 4252
 
