@@ -61711,6 +61711,7 @@ fn saved_dashboards_reopen_after_a_restart_and_read_their_rows_only_when_shown(
     cx: &mut TestAppContext,
 ) {
     store::tests::with_home(|| {
+        crate::IGNORE_ENVIRONMENT.set(true);
         let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
         resize_to(&workspace, cx, 1350., false);
         run_in_front(&workspace, cx, "select name, id from birds order by id");
@@ -61790,6 +61791,7 @@ fn saved_dashboards_reopen_after_a_restart_and_read_their_rows_only_when_shown(
 #[gpui::test]
 fn an_open_dashboard_whose_save_is_gone_says_so_and_offers_the_others(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
+        crate::IGNORE_ENVIRONMENT.set(true);
         let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
         resize_to(&workspace, cx, 1350., false);
         run_in_front(&workspace, cx, "select name, id from birds order by id");
