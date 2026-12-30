@@ -456,6 +456,11 @@ mod tests {
             canvas.views[1].content,
             Content::Kpi(_, Some(12.))
         ));
+        // Rows a script computed are counted in the words any others are.
+        assert_eq!(
+            canvas.row_label(&canvas.spec.cards[1], &canvas.views[1]),
+            Some("3 rows".into())
+        );
         let choice = canvas
             .source_key(Selection {
                 dataset: 1,

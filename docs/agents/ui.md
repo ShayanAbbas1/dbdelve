@@ -596,7 +596,8 @@ A card shows a row count only where each row is a mark of its own
 (`Canvas::shown_row_label`). An agent usually groups in SQL, so "1 row" on a
 total reads as the data behind it. Agents still get every count through
 inspection. Name a dataset to the user as "Dataset 1", by its layout index,
-and only where a column name alone is ambiguous.
+and only where a column name alone is ambiguous. A card on rows a script computed
+looks like any other: how a number was made is for the layout, not a badge.
 
 Interactive dashboards live in ordinary object tabs. Each tab owns its
 snapshot, editor and selections. Switching tabs, opening a saved board and

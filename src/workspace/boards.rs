@@ -1927,7 +1927,7 @@ impl Canvas {
         let n = group_thousands(loaded as u64);
         let unit = if loaded == 1 { "row" } else { "rows" };
         let mut label = if card.dataset >= self.sets.len() {
-            format!("{n} calculated {unit}")
+            format!("{n} {unit}")
         } else if let Some(page) = self.page_label(card.dataset) {
             if visible == loaded {
                 page
@@ -2015,17 +2015,6 @@ impl Canvas {
                     .text_size(px(layout::chrome(14.))),
             );
         let mut head = strip().flex_wrap().child(heading);
-        if card.dataset >= self.sets.len() {
-            head = head.child(
-                line("Calculated")
-                    .px(px(6.))
-                    .py(px(2.))
-                    .rounded(px(4.))
-                    .text_color(t.text_muted)
-                    .bg(t.panel_glass())
-                    .font_weight(FontWeight::MEDIUM),
-            );
-        }
         if let Some(message) = self.warning(card, view) {
             let ink = visual::Tone::Warning.apply(t).accent;
             head = head.child(
