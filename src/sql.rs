@@ -7817,10 +7817,10 @@ pub(crate) fn format(engine: Engine, sql: &str) -> Result<String, &'static str> 
         dialect: layout,
         ..sqlformat::FormatOptions::default()
     };
-    if let Some(statements) = delimiter_statements(engine, sql) {
+    if let Some(before_scan) = delimiters_on(engine).then(|| delimiter_scan(sql)).flatten() {
         let mut formatted = String::with_capacity(sql.len());
         let mut written = 0;
-        for (index, statement) in statements.iter().enumerate() {
+        for (index, (statement, _)) in before_scan.iter().enumerate() {
             let slice = &sql[statement.clone()];
             let Some(tokens) = located_tokens(reader.as_ref(), slice) else {
                 return Err(UNENDED);
@@ -7839,7 +7839,13 @@ pub(crate) fn format(engine: Engine, sql: &str) -> Result<String, &'static str> 
             written = statement.end;
         }
         formatted += &sql[written..];
-        return Ok(formatted);
+        let unchanged = delimiter_scan(&formatted).is_some_and(|after_scan| {
+            same_delimited_statements(reader.as_ref(), sql, &before_scan, &formatted, &after_scan)
+        });
+        return match unchanged {
+            true => Ok(formatted),
+            false => Err(FORMAT_CHANGED),
+        };
     }
     if has_dollar_quote(sql) {
         return Err(DOLLAR_QUOTED);
@@ -7874,6 +7880,28 @@ pub(crate) fn format(engine: Engine, sql: &str) -> Result<String, &'static str> 
         true => Ok(formatted),
         false => Err(FORMAT_CHANGED),
     }
+}
+
+fn same_delimited_statements(
+    reader: &dyn Dialect,
+    before_sql: &str,
+    before: &[(Range<usize>, &str)],
+    after_sql: &str,
+    after: &[(Range<usize>, &str)],
+) -> bool {
+    before.len() == after.len()
+        && before
+            .iter()
+            .zip(after)
+            .all(|((b_range, b_delim), (a_range, a_delim))| {
+                b_delim == a_delim
+                    && located_tokens(reader, &before_sql[b_range.clone()])
+                        .zip(located_tokens(reader, &after_sql[a_range.clone()]))
+                        .is_some_and(|(b_tok, a_tok)| {
+                            layout_free(b_tok.into_iter().map(|(token, _)| token))
+                                == layout_free(a_tok.into_iter().map(|(token, _)| token))
+                        })
+            })
 }
 
 fn append_gap(formatted: &mut String, gap: &str, index: usize) {
@@ -7913,11 +7941,58 @@ pub(crate) fn format_selection(
         && let Ok(Some(range)) = selection_without_delimiter(engine, sql, selection.clone())
     {
         let body = format(engine, &sql[range.clone()])?;
-        return Ok(format!(
+        let replaced = format!(
             "{}{body}{}",
             &sql[selection.start..range.start],
             &sql[range.end..selection.end]
-        ));
+        );
+        let assembled = format!(
+            "{}{replaced}{}",
+            &sql[..selection.start],
+            &sql[selection.end..]
+        );
+        let reader = parser(engine.spec().sql.parser_dialect);
+        let unchanged = delimiter_scan(sql)
+            .zip(delimiter_scan(&assembled))
+            .is_some_and(|(before_scan, after_scan)| {
+                same_delimited_statements(
+                    reader.as_ref(),
+                    sql,
+                    &before_scan,
+                    &assembled,
+                    &after_scan,
+                )
+            });
+        return match unchanged {
+            true => Ok(replaced),
+            false => Err(FORMAT_CHANGED),
+        };
+    }
+    if delimiters_on(engine)
+        && delimiter_scan(&sql[selection.clone()]).is_some()
+        && let Some(full_scan) = delimiter_scan(sql)
+    {
+        let reader = parser(engine.spec().sql.parser_dialect);
+        let splits = [selection.start, selection.end].iter().any(|&at| {
+            full_scan
+                .iter()
+                .find(|(range, _)| range.start < at && at < range.end)
+                .is_some_and(|(range, _)| {
+                    let local = at - range.start;
+                    located_tokens(reader.as_ref(), &sql[range.clone()]).is_none_or(|tokens| {
+                        tokens.iter().any(|(token, span)| {
+                            !is_layout(token) && span.start < local && local < span.end
+                        })
+                    })
+                })
+        });
+        if splits {
+            return Err(
+                "Not formatting: the selection starts or ends partway through a word, string or \
+                 comment.",
+            );
+        }
+        return format(engine, &sql[selection]);
     }
     let splits = match dialect(engine) {
         Some(reader) => {
@@ -9461,6 +9536,18 @@ DELIMITER ;";
         let selected = format_selection(Engine::MySql, script, selection).unwrap();
         assert!(selected.ends_with(" $$"), "{selected}");
         assert!(selected.contains("from\n"), "{selected}");
+
+        // Select-all on a `DELIMITER /*` script formats via the directive scanner.
+        let selected_all =
+            format_selection(Engine::MySql, slash_star, 0..slash_star.len()).unwrap();
+        assert!(selected_all.starts_with("DELIMITER /*\n"), "{selected_all}");
+        assert!(selected_all.contains("/*\nDELIMITER ;"), "{selected_all}");
+
+        // Formatting must not turn a delimiter-free span into the active delimiter.
+        let parens = "DELIMITER ()\nCREATE PROCEDURE p ( ) BEGIN SELECT 1; END ()\nDELIMITER ;";
+        assert!(format(Engine::MySql, parens).is_err());
+        let parens_sel = parens.find("CREATE").unwrap()..parens.find("\nDELIMITER ;").unwrap();
+        assert!(format_selection(Engine::MySql, parens, parens_sel).is_err());
     }
 
     #[test]
