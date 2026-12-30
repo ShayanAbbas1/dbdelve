@@ -81,11 +81,15 @@ a region and a range of months to recalculate the whole board.
   Spans fill the row below 560 pixels of available width. Set `height`
   to request a minimum of 96–800 pixels. A `section` is a full-row heading.
   A `text` card takes a `body` of 1–2,000 characters, including line breaks.
-- Set `"animate": true` in JSON or `animate = true` in Luau to animate KPI
-  values and ranking bar widths when filtering. They settle in about a
-  quarter of a second. Rankings show the new order and exact values
-  immediately. The app draws each frame locally without rerunning SQL or
-  Luau. Omit `animate` or use reduced motion for instant changes.
+- Charts fade and rise into place when you open a dashboard. Changing
+  a filter moves the charts together for about a quarter of a second.
+  KPI values and ranking bars also ease toward their new values. Rankings
+  show the new order and exact labels immediately. Animation frames never
+  rerun SQL or Luau. For instant changes, set `"animate": false` in JSON
+  or `animate = false` in Luau. The app reads the system reduced-motion
+  preference at launch on macOS and Windows. On Linux it follows changes
+  when the desktop portal reports them. Reduced motion also skips the
+  chat composer's entrance and focus transitions.
 - Set the optional board field `range` to the column for an inclusive
   interval. The control follows the order in which distinct values first
   appear. Use `ORDER BY` in your query for ISO dates, month labels or fiscal

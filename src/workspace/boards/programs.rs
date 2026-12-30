@@ -61,7 +61,7 @@ impl Canvas {
             filter: None,
             range: None,
             filters: vec![],
-            animate: false,
+            animate: true,
             tone: Default::default(),
             cards: vec![],
         };
@@ -145,7 +145,7 @@ impl Canvas {
             .iter()
             .map(|s| Input {
                 data: s.data.clone(),
-                rows: Arc::from(s.rows.as_slice()),
+                rows: s.rows.clone(),
             })
             .collect()
     }
@@ -466,14 +466,14 @@ mod tests {
         canvas.select(Some(choice));
         assert!(canvas.program.dirty);
         canvas.program.dirty = false;
-        raw.rows = Arc::from(canvas.sets[0].rows.as_slice());
+        raw.rows = canvas.sets[0].rows.clone();
         canvas
             .accept(visual::evaluate(source, &[raw]).unwrap())
             .unwrap();
         assert_eq!(canvas.spec.title, "Rows 1");
         assert_eq!(canvas.board.name, "Rows 3");
         assert!(matches!(canvas.views[1].content, Content::Kpi(_, Some(1.))));
-        assert_eq!(canvas.projection(1).rows, [0]);
+        assert_eq!(canvas.projection(1).rows.as_ref(), [0]);
         assert!(matches!(canvas.views[3].content, Content::Error(_)));
     }
 }

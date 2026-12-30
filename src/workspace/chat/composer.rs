@@ -3,6 +3,8 @@
 
 use super::*;
 use gpui::Anchor;
+use gpui_base::{Presence, Transition, transition};
+use std::time::Duration;
 
 fn picker_menu(menu: PopupMenu, scrollable: bool) -> PopupMenu {
     let width = px(layout::AGENT_PANEL_WIDTH - 2. * layout::SPACE_LG);
@@ -772,29 +774,7 @@ impl Chat {
             .flex_col()
             .gap(px(layout::SPACE_SM))
             .border_1()
-            .border_color(if stale || !access {
-                t.danger.alpha(0.7)
-            } else if focused {
-                t.accent.alpha(0.42)
-            } else {
-                t.border_strong
-            })
             .rounded(px(20.))
-            .when_else(
-                t.is_glass,
-                |card| card.bg(t.data_glass()),
-                |card| {
-                    let top = t
-                        .accent
-                        .over(t.overlay, if focused { 0.055 } else { 0.018 });
-                    let bottom = t.bg.over(t.overlay, 0.38);
-                    card.shadow_lg().bg(gpui::linear_gradient(
-                        155.,
-                        gpui::linear_color_stop(top, 0.),
-                        gpui::linear_color_stop(bottom, 1.),
-                    ))
-                },
-            )
             .child(
                 div()
                     .debug_selector(|| "agent-chat-input".into())
@@ -832,22 +812,80 @@ impl Chat {
             .pb(px(layout::SPACE_LG))
             .min_w_0()
             .flex_shrink_0()
-            .child(
-                pane.when_some(warning, |pane, hint| {
-                    pane.child(
-                        div()
-                            .px(px(layout::SPACE_XS))
-                            .whitespace_normal()
-                            .text_size(px(layout::chrome(layout::TEXT_SM)))
-                            .text_color(if stale || !access {
-                                t.danger
-                            } else {
-                                t.text_muted
-                            })
-                            .child(hint),
-                    )
-                })
-                .child(controls),
+            .child(Surface {
+                focused,
+                warning: stale || !access,
+                theme: t,
+                pane: pane
+                    .when_some(warning, |pane, hint| {
+                        pane.child(
+                            div()
+                                .px(px(layout::SPACE_XS))
+                                .whitespace_normal()
+                                .text_size(px(layout::chrome(layout::TEXT_SM)))
+                                .text_color(if stale || !access {
+                                    t.danger
+                                } else {
+                                    t.text_muted
+                                })
+                                .child(hint),
+                        )
+                    })
+                    .child(controls),
+            })
+    }
+}
+
+// Keep the input mounted and focused. Only the outer surface moves on
+// entry. Typing never resets it or starts an animation per keystroke.
+#[derive(gpui::IntoElement)]
+struct Surface {
+    pane: gpui::Div,
+    theme: Theme,
+    focused: bool,
+    warning: bool,
+}
+
+impl gpui::RenderOnce for Surface {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let t = self.theme;
+        let enter = Presence::new("composer-enter", true)
+            .transition(Transition::new(Duration::from_millis(200)))
+            .sample(window, cx)
+            .progress;
+        let focus = transition(
+            "composer-focus",
+            if self.focused { 1_f32 } else { 0. },
+            Transition::new(Duration::from_millis(140)),
+            window,
+            cx,
+        );
+        self.pane
+            .when(enter < 1., |pane| {
+                pane.relative()
+                    .top(px(8. * (1. - enter)))
+                    .opacity(0.55 + 0.45 * enter)
+            })
+            .border_color(if self.warning {
+                t.danger.alpha(0.7)
+            } else {
+                let edge = t.border_strong;
+                t.accent
+                    .over(theme::color::Srgb::new(edge.r, edge.g, edge.b), focus)
+                    .alpha(edge.a + (0.42 - edge.a) * focus)
+            })
+            .when_else(
+                t.is_glass,
+                |card| card.bg(t.data_glass()),
+                |card| {
+                    let top = t.accent.over(t.overlay, 0.018 + 0.037 * focus);
+                    let bottom = t.bg.over(t.overlay, 0.38);
+                    card.shadow_lg().bg(gpui::linear_gradient(
+                        155.,
+                        gpui::linear_color_stop(top, 0.),
+                        gpui::linear_color_stop(bottom, 1.),
+                    ))
+                },
             )
     }
 }

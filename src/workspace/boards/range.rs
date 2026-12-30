@@ -310,6 +310,7 @@ impl Workspace {
         if last >= range.labels.len() || first > last {
             return;
         }
+        let released = snap && range.dragging;
         range.dragging = !snap;
         let changed = (first, last) != (range.first, range.last);
         if !changed && !snap {
@@ -325,6 +326,9 @@ impl Workspace {
         if changed {
             canvas.recompute();
             studio.schedule_script(cx);
+        } else if released && canvas.program.ready() {
+            // The last drag event already projected this value.
+            canvas.start_entrance(false);
         }
         studio.feedback = None;
         cx.notify();
@@ -364,21 +368,21 @@ mod tests {
         ]);
         c.sets[0].range.as_mut().unwrap().last = 1;
         c.recompute();
-        assert_eq!(c.sets[0].rows, [0, 1, 3]);
+        assert_eq!(c.sets[0].rows.as_ref(), [0, 1, 3]);
         assert_eq!(rate(&c), "40%");
         c.select(Some(c.sets[0].filters[0].key));
-        assert_eq!(c.sets[0].rows, [0, 1]);
+        assert_eq!(c.sets[0].rows.as_ref(), [0, 1]);
         assert_eq!(rate(&c), "20%");
         c.select(Some(Selection {
             dataset: 0,
             column: 0,
             row: 1,
         }));
-        assert_eq!(c.sets[0].rows, [1]);
+        assert_eq!(c.sets[0].rows.as_ref(), [1]);
         c.clear_column(0, 0);
-        assert_eq!(c.sets[0].rows, [0, 1]);
+        assert_eq!(c.sets[0].rows.as_ref(), [0, 1]);
         c.select(None);
-        assert_eq!(c.sets[0].rows, [0, 1, 2, 3]);
+        assert_eq!(c.sets[0].rows.as_ref(), [0, 1, 2, 3]);
         assert!(!c.sets[0].range.as_ref().unwrap().active());
     }
 

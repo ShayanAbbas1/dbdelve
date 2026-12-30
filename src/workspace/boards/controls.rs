@@ -306,6 +306,8 @@ impl Workspace {
         }
         if changed {
             canvas.recompute();
+        } else if canvas.program.ready() {
+            canvas.start_entrance(false);
         }
         studio.feedback = None;
         studio.mount_range(cx);

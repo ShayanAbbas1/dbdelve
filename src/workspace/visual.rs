@@ -84,7 +84,7 @@ pub(super) struct Board {
     pub filter: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub range: Option<usize>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default = "animate_by_default", skip_serializing_if = "is_enabled")]
     pub animate: bool,
     pub cards: Vec<Card>,
 }
@@ -224,6 +224,14 @@ impl Format {
             }
         }
     }
+}
+
+fn animate_by_default() -> bool {
+    true
+}
+
+fn is_enabled(enabled: &bool) -> bool {
+    *enabled
 }
 
 fn is_primary(dataset: &usize) -> bool {
@@ -753,17 +761,28 @@ mod tests {
     }
 
     #[test]
-    fn animation_is_an_opt_in_boolean_in_both_languages() {
+    fn animation_defaults_on_and_preserves_explicit_opt_out_in_both_languages() {
         let default = parse(LUA_EXAMPLE, 1).unwrap();
-        assert!(!default.animate);
-        assert!(!serde_json::to_string(&default).unwrap().contains("animate"));
+        assert!(default.animate);
+        let json = serde_json::to_string(&default).unwrap();
+        assert!(parse(&json, 1).unwrap().animate);
+        let disabled = parse(
+            &LUA_EXAMPLE.replace("filter = 0", "filter = 0, animate = false"),
+            1,
+        )
+        .unwrap();
+        assert!(!disabled.animate);
+        let json = serde_json::to_string(&disabled).unwrap();
+        assert!(!parse(&json, 1).unwrap().animate);
         let lua = LUA_EXAMPLE.replace("filter = 0", "filter = 0, animate = true");
         let enabled = parse(&lua, 1).unwrap();
         assert!(enabled.animate);
         let json = serde_json::to_string(&enabled).unwrap();
         assert_eq!(parse(&json, 1).unwrap(), enabled);
         assert!(parse(&lua.replace("animate = true", "animate = 1"), 1).is_err());
-        assert!(parse(&json.replace("true", r#""yes""#), 1).is_err());
+        let mut invalid = serde_json::to_value(&enabled).unwrap();
+        invalid["animate"] = Json::from("yes");
+        assert!(parse(&invalid.to_string(), 1).is_err());
     }
 
     #[test]

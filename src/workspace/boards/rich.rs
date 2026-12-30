@@ -735,7 +735,7 @@ mod tests {
             ]
         );
         canvas.select(Some(negative));
-        assert_eq!(canvas.sets[0].rows, [7]);
+        assert_eq!(canvas.sets[0].rows.as_ref(), [7]);
         assert!(!canvas.views[0].caption.contains("undefined"));
     }
 
@@ -769,9 +769,9 @@ mod tests {
         assert_eq!(ranks.entries[1].2, "-150%");
         assert_eq!(ranks.zero, 1.);
         canvas.select_keys(&keys);
-        assert_eq!(canvas.sets[0].rows, [0, 2]);
+        assert_eq!(canvas.sets[0].rows.as_ref(), [0, 2]);
         canvas.clear_column(0, 1);
-        assert_eq!(canvas.sets[0].rows, [0, 2, 3]);
+        assert_eq!(canvas.sets[0].rows.as_ref(), [0, 2, 3]);
     }
 
     #[test]

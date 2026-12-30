@@ -151,7 +151,7 @@ fn starter(data: &db::QueryResult) -> String {
         filters: vec![],
         title: format!("{} overview", y.map(name).unwrap_or_else(|| name(x))),
         filter: Some(x),
-        animate: false,
+        animate: true,
         range: None,
         cards,
     })
@@ -337,6 +337,12 @@ enum Content {
     Heatmap(rich::Heatmap),
     Table,
 }
+impl Content {
+    fn is_chart(&self) -> bool {
+        !matches!(self, Self::Prose | Self::Error(_) | Self::Table)
+    }
+}
+
 struct View {
     skipped: usize,
     content: Content,
@@ -544,6 +550,7 @@ struct Canvas {
     generation: Rc<()>,
     history: history::FilterHistory,
     motion: motion::Motion,
+    entrance: chart_motion::Entrance,
     board: Board,
     spec: visual::Board,
     selections: Vec<Selection>,
@@ -1684,6 +1691,7 @@ impl Canvas {
         viewport: &edits::Viewport,
         busy: bool,
         t: Theme,
+        window: &Window,
         cx: &Context<Workspace>,
     ) -> AnyElement {
         // Refresh preserves the bindings for Luau before the new projections
@@ -1691,6 +1699,7 @@ impl Canvas {
         if self.views.is_empty() || (self.program.running() && !self.program.controls.is_empty()) {
             return div().into_any_element();
         }
+        let frame = self.entrance.sample(window, cx);
         // Small boards usually fit in one viewport.
         let eager = self.views.len() <= 8
             && !self
@@ -1703,7 +1712,7 @@ impl Canvas {
             .try_global::<super::e2e::BoardProbe>()
             .map_or(eager, |probe| probe.eager);
         if eager {
-            return self.eager_grid(viewport, busy, t, cx);
+            return self.eager_grid(viewport, busy, t, frame, cx);
         }
 
         let cards: Vec<_> = self
@@ -1758,7 +1767,7 @@ impl Canvas {
                         .gap(px(GAP))
                         .when(!last, |d| d.pb(px(GAP)))
                         .children(range.map(|i| {
-                            let item = canvas.draw_card(i, busy, t, cx);
+                            let item = canvas.draw_card(i, busy, t, frame, cx);
                             if let Some(span) = canvas.spec.cards[i].span {
                                 let units = if width < 560. { 12 } else { span };
                                 let width = ((width + GAP) * units as f32 / 12. - GAP).max(0.);
@@ -1806,6 +1815,7 @@ impl Canvas {
         viewport: &edits::Viewport,
         busy: bool,
         t: Theme,
+        frame: chart_motion::Frame,
         cx: &Context<Workspace>,
     ) -> AnyElement {
         let mut body = div()
@@ -1830,7 +1840,7 @@ impl Canvas {
                 row = div().flex().flex_wrap().gap(px(GAP));
             }
             last = Some(kpi);
-            row = row.child(self.draw_card(i, busy, t, cx));
+            row = row.child(self.draw_card(i, busy, t, frame, cx));
         }
         body.child(row).into_any_element()
     }
@@ -1942,7 +1952,14 @@ impl Canvas {
         (!warnings.is_empty()).then(|| warnings.join(" · "))
     }
 
-    fn draw_card(&self, i: usize, busy: bool, t: Theme, cx: &Context<Workspace>) -> gpui::Div {
+    fn draw_card(
+        &self,
+        i: usize,
+        busy: bool,
+        t: Theme,
+        frame: chart_motion::Frame,
+        cx: &Context<Workspace>,
+    ) -> gpui::Div {
         #[cfg(test)]
         if let Some(probe) = cx.try_global::<super::e2e::BoardProbe>() {
             probe.built.set(probe.built.get() + 1);
@@ -2136,7 +2153,11 @@ impl Canvas {
             }
         }
 
-        item
+        if view.content.is_chart() {
+            frame.apply(i, item)
+        } else {
+            item
+        }
     }
 }
 
@@ -2402,6 +2423,7 @@ impl Studio {
         mirrored: bool,
         live_available: bool,
         custom_limit: Option<&(LimitTarget, Entity<InputState>)>,
+        window: &Window,
         cx: &Context<Workspace>,
     ) -> Option<AnyElement> {
         let current = self.canvas.as_ref();
@@ -2420,7 +2442,7 @@ impl Studio {
                     .gap(px(14.))
                     .p(px(16.))
                     .child(title(self.title().to_owned()))
-                    .child(canvas.grid(&self.page_id, &self.mirror, true, app, cx))
+                    .child(canvas.grid(&self.page_id, &self.mirror, true, app, window, cx))
                     .into_any_element(),
             );
         }
@@ -2705,7 +2727,7 @@ impl Studio {
                             .child(text),
                     );
                 }
-                canvas.grid(&self.page_id, &self.viewport, busy, app, cx)
+                canvas.grid(&self.page_id, &self.viewport, busy, app, window, cx)
             }
             Page::Edit => self.editor(current?, t, cx),
             Page::Library => self.library(self.library.as_ref()?, t, cx),
@@ -2924,7 +2946,7 @@ mod tests {
         assert_eq!(label(&c), "4 query rows");
         Arc::make_mut(&mut c.sets[0].data).stopped = Some(db::Stopped::AtLimit);
         assert_eq!(label(&c), "First 4 rows");
-        c.sets[0].rows.truncate(2);
+        c.sets[0].rows = Arc::from([0, 1]);
         c.project_cards();
         assert_eq!(label(&c), "2 of first 4 rows");
         let data = &c.sets[0].data;
@@ -2994,6 +3016,7 @@ mod tests {
             ],
         );
         let board = visual::parse(&starter(&data), 4).unwrap();
+        assert!(board.animate);
         assert_eq!(board.filter, Some(2));
         for (card, expected) in board.cards[1..3].iter().zip([3., 1.]) {
             assert_eq!(card.y, Some(3));
@@ -3069,7 +3092,7 @@ mod tests {
             vec![("Jan".into(), 1500.), ("Feb".into(), 900.)]
         );
         canvas.select(Some(choices[0].key));
-        assert_eq!(canvas.sets[0].rows, [0, 2, 3]);
+        assert_eq!(canvas.sets[0].rows.as_ref(), [0, 2, 3]);
         for (view, expected) in canvas.views.iter().zip(["3", "1,500", "750"]) {
             let Content::Kpi(value, _) = &view.content else {
                 panic!()
@@ -3082,7 +3105,7 @@ mod tests {
         };
         assert_eq!(orders.points, [("Jan".into(), 13.)]);
         canvas.select(None);
-        assert_eq!(canvas.sets[0].rows, [0, 1, 2, 3]);
+        assert_eq!(canvas.sets[0].rows.as_ref(), [0, 1, 2, 3]);
     }
     #[test]
     fn drill_down_keeps_other_filters_and_each_can_be_removed() {
@@ -3111,7 +3134,7 @@ mod tests {
             panic!()
         };
         canvas.select(Some(choices[1].key));
-        assert_eq!(canvas.sets[0].rows, [2]);
+        assert_eq!(canvas.sets[0].rows.as_ref(), [2]);
         assert!(canvas.selected(Selection {
             dataset: 0,
             column: 0,
@@ -3122,11 +3145,11 @@ mod tests {
         };
         assert_eq!(total, "90");
         canvas.select(Some(canvas.sets[0].filters[0].key));
-        assert_eq!(canvas.sets[0].rows, [0]);
+        assert_eq!(canvas.sets[0].rows.as_ref(), [0]);
         canvas.clear_column(0, 2);
-        assert_eq!(canvas.sets[0].rows, [0, 2]);
+        assert_eq!(canvas.sets[0].rows.as_ref(), [0, 2]);
         canvas.select(None);
-        assert_eq!(canvas.sets[0].rows, [0, 1, 2]);
+        assert_eq!(canvas.sets[0].rows.as_ref(), [0, 1, 2]);
     }
 
     #[test]
@@ -3197,9 +3220,9 @@ mod tests {
             4
         );
         canvas.select(Some(canvas.sets[0].filters[0].key));
-        assert_eq!(canvas.sets[0].rows, [0, 2]);
+        assert_eq!(canvas.sets[0].rows.as_ref(), [0, 2]);
         canvas.select(Some(canvas.sets[0].filters[3].key));
-        assert_eq!(canvas.sets[0].rows, [4]);
+        assert_eq!(canvas.sets[0].rows.as_ref(), [4]);
     }
     #[test]
     fn individual_values_do_not_collapse_or_include_invalid_cells() {

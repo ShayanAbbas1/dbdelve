@@ -6,7 +6,9 @@ use super::*;
 
 pub(super) struct Projection {
     pub(super) data: Arc<db::QueryResult>,
-    pub(super) rows: Vec<usize>,
+    // A map, an export and a Luau worker can all outlive this filter.
+    // Give them the same immutable index instead of copying it per frame.
+    pub(super) rows: Arc<[usize]>,
     pub(super) page: usize,
     pub(super) column_page: usize,
     // Unlinked datasets ignore the range. An unmatched row in a linked
@@ -23,7 +25,7 @@ impl Projection {
     pub(super) fn new(data: &Arc<db::QueryResult>) -> Self {
         Self {
             data: data.clone(),
-            rows: vec![],
+            rows: Arc::default(),
             page: 0,
             column_page: 0,
             range_rows: vec![],
@@ -123,6 +125,7 @@ impl Canvas {
             generation: Rc::new(()),
             history: Default::default(),
             motion: Default::default(),
+            entrance: Default::default(),
             sets,
             board,
             spec,
@@ -253,7 +256,7 @@ impl Canvas {
         self.recompute();
     }
 
-    fn filtered(&self, dataset: usize) -> Vec<usize> {
+    fn filtered(&self, dataset: usize) -> Arc<[usize]> {
         let rows = &self.sets[dataset].data.rows;
         // Union exact values within a column, then intersect columns and ranges.
         // SQL NULL remains distinct from both an empty cell and the text "NULL".
@@ -343,9 +346,27 @@ impl Canvas {
         }
     }
 
+    pub(super) fn start_entrance(&mut self, opening: bool) {
+        // Start only after the projection is ready, never while Luau is
+        // pending, on a viewport change or at every step of a slider drag.
+        let animate = self.spec.animate
+            && !self.program.dragging
+            && !self
+                .sets
+                .iter()
+                .any(|set| set.range.as_ref().is_some_and(|r| r.dragging));
+        let charts = self
+            .views
+            .iter()
+            .rposition(|v| v.content.is_chart())
+            .map_or(0, |i| i + 1);
+        self.entrance = chart_motion::Entrance::new(if animate { charts } else { 0 }, opening);
+    }
+
     pub(super) fn project_cards(&mut self) {
         self.revision = edits::next_id();
         self.generation = Rc::new(());
+        let opening = self.views.is_empty();
         self.views = self
             .spec
             .cards
@@ -375,6 +396,7 @@ impl Canvas {
                 view
             })
             .collect();
+        self.start_entrance(opening);
         if self.spec.animate {
             self.motion.update(&self.views);
         } else {
@@ -435,6 +457,19 @@ mod tests {
     }
 
     #[test]
+    fn visible_indices_are_shared_until_a_new_filter_is_projected() {
+        let mut c = example();
+        let before = c.inputs();
+        assert!(Arc::ptr_eq(&before[0].rows, &c.sets[0].rows));
+        let all = before[0].rows.len();
+        c.select(Some(c.sets[0].filters[0].key));
+        assert!(c.sets[0].rows.len() < all);
+        assert_eq!(before[0].rows.len(), all);
+        assert!(!Arc::ptr_eq(&before[0].rows, &c.sets[0].rows));
+        assert!(Arc::ptr_eq(&c.inputs()[0].rows, &c.sets[0].rows));
+    }
+
+    #[test]
     fn names_and_filters_resolve_locally_and_history_restores_both_ranges() {
         let mut b = example().board;
         b.source = r#"return dashboard {
@@ -460,14 +495,14 @@ mod tests {
         c.sets[1].range.as_mut().unwrap().last = 0;
         c.remember_filters();
         c.recompute();
-        assert_eq!(c.sets[0].rows, [1]);
-        assert_eq!(c.sets[1].rows, [0]);
+        assert_eq!(c.sets[0].rows.as_ref(), [1]);
+        assert_eq!(c.sets[1].rows.as_ref(), [0]);
         c.sets[0].range.as_mut().unwrap().last = 0;
         c.select(Some(c.sets[1].filters[0].key));
         assert!(c.sets[0].rows.is_empty() && c.sets[1].rows.is_empty());
         assert!(c.navigate(false));
-        assert_eq!(c.sets[0].rows, [1]);
-        assert_eq!(c.sets[1].rows, [0]);
+        assert_eq!(c.sets[0].rows.as_ref(), [1]);
+        assert_eq!(c.sets[1].rows.as_ref(), [0]);
         c.select(None);
         assert_eq!(c.sets[0].rows.len(), 3);
         assert_eq!(c.sets[1].rows.len(), 5);
@@ -499,22 +534,22 @@ mod tests {
         };
         c.toggle(east);
         c.toggle(null);
-        assert_eq!(c.sets[0].rows, [1, 2]);
-        assert_eq!(c.sets[1].rows, [0, 1, 3]);
-        assert_eq!(c.sets[2].rows, [0]);
+        assert_eq!(c.sets[0].rows.as_ref(), [1, 2]);
+        assert_eq!(c.sets[1].rows.as_ref(), [0, 1, 3]);
+        assert_eq!(c.sets[2].rows.as_ref(), [0]);
         c.toggle(linked);
-        assert_eq!(c.sets[1].rows, [3]);
+        assert_eq!(c.sets[1].rows.as_ref(), [3]);
         c.toggle(linked);
         c.toggle(Selection {
             dataset: 0,
             column: 1,
             row: 1,
         });
-        assert_eq!(c.sets[1].rows, [0]);
+        assert_eq!(c.sets[1].rows.as_ref(), [0]);
         assert!(c.navigate(false));
-        assert_eq!(c.sets[1].rows, [0, 1, 3]);
+        assert_eq!(c.sets[1].rows.as_ref(), [0, 1, 3]);
         c.select(Some(east));
-        assert_eq!(c.sets[1].rows, [0, 1]);
+        assert_eq!(c.sets[1].rows.as_ref(), [0, 1]);
     }
 
     #[test]
@@ -526,13 +561,13 @@ mod tests {
             row: 1,
         }));
         assert!(c.selected(c.sets[0].filters[1].key));
-        assert_eq!(c.sets[0].rows, [1]);
-        assert_eq!(c.sets[1].rows, [0, 1]);
-        assert_eq!(c.sets[2].rows, [0]);
+        assert_eq!(c.sets[0].rows.as_ref(), [1]);
+        assert_eq!(c.sets[1].rows.as_ref(), [0, 1]);
+        assert_eq!(c.sets[2].rows.as_ref(), [0]);
         assert!(matches!(c.views[1].content, Content::Kpi(_, Some(12.))));
         c.select(Some(c.sets[0].filters[2].key));
         assert_eq!(c.selections.len(), 1);
-        assert_eq!(c.sets[1].rows, [3]);
+        assert_eq!(c.sets[1].rows.as_ref(), [3]);
         c.clear_column(1, 2);
         assert!(c.selections.is_empty());
         c.select(Some(Selection {
@@ -559,13 +594,13 @@ mod tests {
             row: 0,
         };
         c.select_keys(&[linked_east, feb]);
-        assert_eq!(c.sets[1].rows, [0]);
+        assert_eq!(c.sets[1].rows.as_ref(), [0]);
         c.clear_column(1, 1);
-        assert_eq!(c.sets[1].rows, [0, 1]);
+        assert_eq!(c.sets[1].rows.as_ref(), [0, 1]);
         assert!(c.navigate(false));
         c.select(Some(east));
         assert!(c.navigate(true));
-        assert_eq!(c.sets[1].rows, [0, 1]);
+        assert_eq!(c.sets[1].rows.as_ref(), [0, 1]);
         assert!(c.navigate(false));
         assert!(c.navigate(false));
         assert!(!c.navigate(false));
@@ -574,7 +609,7 @@ mod tests {
         assert!(c.can_navigate(true));
         c.select(Some(c.sets[0].filters[2].key));
         assert!(!c.navigate(true));
-        assert_eq!(c.sets[1].rows, [3]);
+        assert_eq!(c.sets[1].rows.as_ref(), [3]);
         let fresh = Canvas::new(c.board.clone()).unwrap();
         assert!(!fresh.can_navigate(false) && !fresh.can_navigate(true));
     }
@@ -598,9 +633,9 @@ mod tests {
         c.select(None);
         assert_eq!(c.sets[1].rows.len(), 5);
         assert!(c.navigate(false));
-        assert_eq!(c.sets[1].rows, [0]);
+        assert_eq!(c.sets[1].rows.as_ref(), [0]);
         assert!(c.navigate(false));
-        assert_eq!(c.sets[1].rows, [0, 1]);
+        assert_eq!(c.sets[1].rows.as_ref(), [0, 1]);
     }
 
     #[test]
@@ -608,17 +643,17 @@ mod tests {
         let mut c = example();
         c.sets[0].range.as_mut().unwrap().last = 1;
         c.recompute();
-        assert_eq!(c.sets[0].rows, [0, 1]);
-        assert_eq!(c.sets[1].rows, [0, 2, 3, 4]);
-        assert_eq!(c.sets[2].rows, [0]);
+        assert_eq!(c.sets[0].rows.as_ref(), [0, 1]);
+        assert_eq!(c.sets[1].rows.as_ref(), [0, 2, 3, 4]);
+        assert_eq!(c.sets[2].rows.as_ref(), [0]);
         c.select(Some(c.sets[0].filters[1].key));
-        assert_eq!(c.sets[1].rows, [0]);
+        assert_eq!(c.sets[1].rows.as_ref(), [0]);
         c.select(None);
         assert_eq!(c.sets[1].rows.len(), 5);
     }
 
     // The original secondary range filter, independent of cached row links.
-    fn by_value(c: &Canvas, dataset: usize) -> Vec<usize> {
+    fn by_value(c: &Canvas, dataset: usize) -> Arc<[usize]> {
         let rows = &c.sets[dataset].data.rows;
         let Some(r) = c.sets[0].range.as_ref().filter(|r| r.active()) else {
             return (0..rows.len()).collect();
@@ -671,11 +706,11 @@ mod tests {
                 r.first = first;
                 r.last = last;
                 assert_eq!(c.filtered(1), by_value(&c, 1));
-                assert_eq!(c.filtered(2), [0]);
+                assert_eq!(c.filtered(2).as_ref(), [0]);
             }
         }
         c.select(None);
-        assert_eq!(c.sets[1].rows, [0, 1, 2, 3, 4]);
+        assert_eq!(c.sets[1].rows.as_ref(), [0, 1, 2, 3, 4]);
         let mut next: Vec<_> = c.board.datasets().cloned().collect();
         next[0] = Arc::new(db::result(
             &["region", "month"],
@@ -683,7 +718,7 @@ mod tests {
         ));
         let mut refreshed = Canvas::new(c.updated(next).unwrap()).unwrap();
         refreshed.sets[0].range.as_mut().unwrap().last = 0;
-        assert_eq!(refreshed.filtered(1), [3]);
+        assert_eq!(refreshed.filtered(1).as_ref(), [3]);
     }
 
     #[test]
@@ -704,7 +739,7 @@ mod tests {
         let mut c = Canvas::new(b).unwrap();
         c.sets[0].range.as_mut().unwrap().last = 499;
         assert_eq!(c.filtered(1), by_value(&c, 1));
-        let mut time = |filter: fn(&Canvas, usize) -> Vec<usize>| {
+        let mut time = |filter: fn(&Canvas, usize) -> Arc<[usize]>| {
             let start = Instant::now();
             for i in 0..1000 {
                 let r = c.sets[0].range.as_mut().unwrap();

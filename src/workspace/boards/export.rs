@@ -11,7 +11,7 @@ mod html;
 
 struct Rows {
     data: Arc<db::QueryResult>,
-    visible: Vec<usize>,
+    visible: Arc<[usize]>,
     page: usize,
     columns: std::ops::Range<usize>,
 }

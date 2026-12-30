@@ -671,10 +671,18 @@ DBDelve has no shared throttled clock for repeating animations.
   an arriving tile notifies it.
 - **The row panel's "copied" check** fades in once over 150ms. It does not
   repeat, so it is not the redraw hazard in `AGENTS.md`.
+- **Dashboard charts and pinned snapshots** (`workspace/chart_motion.rs`)
+  share one clock per dashboard. Chart cards fade and rise on open in
+  up to 340 ms. Reprojected charts move together for 240 ms after a
+  filter change. A slider drag waits for release. Virtual rows sample
+  the current frame, so scrolling does not restart the clock. Explicit
+  `"animate": false` in JSON or `animate = false` in Luau skips board motion.
+- **The chat composer** rises into place over 200 ms and eases the focus
+  border and tint over 140 ms. Typing does not replay the entrance.
+  Reduced motion skips both the composer and dashboard transitions.
 - **Dashboard KPIs and rankings** (`workspace/boards/motion.rs` and
-  `rich.rs`) change instantly by default. With `"animate": true` in JSON
-  or `animate = true` in Luau, changing a filter can start a GPUI
-  transition of up to 250 ms. A drag retargets from the visible value.
+  `rich.rs`) also interpolate for up to 250 ms when animation is enabled.
+  A drag retargets from the visible value.
   Numeric KPIs keep their key across redraws and counts stay integral.
   Ratio cards divide paired sums for the current selection, category or
   heatmap cell before rendering. An undefined ratio removes a ranking

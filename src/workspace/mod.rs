@@ -29,6 +29,7 @@ pub(crate) use folders::DragLabel;
 mod acp;
 mod board_data;
 mod boards;
+mod chart_motion;
 mod preview;
 pub(crate) use boards::Studio;
 mod chat;
@@ -3460,7 +3461,7 @@ impl Render for Workspace {
         // while hidden so a user's drag survives switching or reopening either.
         let right = self
             .render_chat(window, cx)
-            .or_else(|| self.render_dashboard(cx));
+            .or_else(|| self.render_dashboard(window, cx));
         let main_pane = self.with_side_panel(main_pane, right, window);
         let tab_exposed = profile.session.import_rows.is_none() && !self.settings_open;
         div()

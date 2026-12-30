@@ -912,6 +912,7 @@ pub(super) struct Dashboard {
     owner: Owner,
     path: PathBuf,
     cards: Vec<Snapshot>,
+    entrance: chart_motion::Entrance,
     removing: Option<usize>,
 }
 
@@ -933,6 +934,7 @@ impl Dashboard {
         Ok(Self {
             owner,
             path,
+            entrance: chart_motion::Entrance::new(cards.len(), true),
             cards,
             removing: None,
         })
@@ -982,7 +984,11 @@ impl Workspace {
         }
     }
 
-    pub(super) fn render_dashboard(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn render_dashboard(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let board = self.dashboard.as_ref()?;
         let profile = self.profile()?;
         if board.owner.id != profile.id
@@ -1004,6 +1010,7 @@ impl Workspace {
                     .child("Open Chart on a table or query and choose Save snapshot."),
             );
         }
+        let frame = board.entrance.sample(window, cx);
         for (i, card) in board.cards.iter().enumerate() {
             let removing = board.removing == Some(i);
             let header = div()
@@ -1060,29 +1067,28 @@ impl Workspace {
                         }
                     })),
                 );
-            list = list.child(
-                div()
-                    .debug_selector(move || format!("dashboard-card-{i}"))
-                    .p(px(layout::SPACE_MD))
-                    .mb(px(layout::SPACE_SM))
-                    .rounded(px(layout::RADIUS_PANEL))
-                    .border_1()
-                    .border_color(t.border)
-                    .bg(t.data_glass())
-                    .child(header)
-                    .child(
-                        div()
-                            .text_size(px(layout::chrome(layout::TEXT_SM)))
-                            .text_color(t.text_muted)
-                            .child(card.coverage.clone()),
-                    )
-                    .child(
-                        div()
-                            .mt(px(layout::SPACE_MD))
-                            .h(px(188.))
-                            .child(card.plot(i + 1, t)),
-                    ),
-            );
+            let panel = div()
+                .debug_selector(move || format!("dashboard-card-{i}"))
+                .p(px(layout::SPACE_MD))
+                .mb(px(layout::SPACE_SM))
+                .rounded(px(layout::RADIUS_PANEL))
+                .border_1()
+                .border_color(t.border)
+                .bg(t.data_glass())
+                .child(header)
+                .child(
+                    div()
+                        .text_size(px(layout::chrome(layout::TEXT_SM)))
+                        .text_color(t.text_muted)
+                        .child(card.coverage.clone()),
+                )
+                .child(
+                    div()
+                        .mt(px(layout::SPACE_MD))
+                        .h(px(188.))
+                        .child(card.plot(i + 1, t)),
+                );
+            list = list.child(frame.apply(i, panel));
         }
         Some(
             div()

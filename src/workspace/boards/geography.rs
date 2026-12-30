@@ -67,7 +67,7 @@ impl Map {
 struct MapCard {
     map: Map,
     data: Arc<db::QueryResult>,
-    rows: Vec<usize>,
+    rows: Arc<[usize]>,
     theme: Theme,
 }
 

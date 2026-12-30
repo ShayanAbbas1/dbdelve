@@ -1172,7 +1172,7 @@ mod tests {
         edit(&mut s, source, vec![extra.clone()]).unwrap();
         assert_ne!(s.live_revision(), Some(revision));
         assert_eq!(s.title(), "Rows 11 and 1");
-        assert_eq!(s.canvas.as_ref().unwrap().sets[1].rows, [1]);
+        assert_eq!(s.canvas.as_ref().unwrap().sets[1].rows.as_ref(), [1]);
         restore(&mut s, Change::Undo);
         assert_eq!(s.title(), "Readings");
         assert_eq!(s.canvas.as_ref().unwrap().sets.len(), 1);
@@ -1188,11 +1188,11 @@ mod tests {
         );
         assert!(canvas.navigate(false));
         assert_eq!(canvas.sets[0].rows.len(), 22);
-        assert_eq!(canvas.sets[1].rows, [0, 1]);
+        assert_eq!(canvas.sets[1].rows.as_ref(), [0, 1]);
         assert!(canvas.navigate(false));
-        assert_eq!(canvas.sets[1].rows, [0, 1, 2]);
+        assert_eq!(canvas.sets[1].rows.as_ref(), [0, 1, 2]);
         assert!(canvas.navigate(true));
-        assert_eq!(canvas.sets[1].rows, [0, 1]);
+        assert_eq!(canvas.sets[1].rows.as_ref(), [0, 1]);
     }
 
     #[test]
@@ -1230,24 +1230,24 @@ mod tests {
         // Only the appended dataset is filtered by an ambiguous name.
         c.select(key(0, 0));
         c.select(key(1, 1));
-        assert_eq!(c.sets[0].rows, [1]);
+        assert_eq!(c.sets[0].rows.as_ref(), [1]);
         assert!(c.navigate(false));
-        assert_eq!(c.sets[0].rows, [2]);
+        assert_eq!(c.sets[0].rows.as_ref(), [2]);
 
         restore(&mut s, Change::Undo);
         let c = s.canvas.as_mut().unwrap();
-        assert_eq!(c.sets[0].rows, [2]);
+        assert_eq!(c.sets[0].rows.as_ref(), [2]);
         assert!(c.navigate(false));
-        assert_eq!(c.sets[0].rows, [0, 1, 2]);
+        assert_eq!(c.sets[0].rows.as_ref(), [0, 1, 2]);
         assert!(!c.can_navigate(false));
         assert!(c.navigate(true));
-        assert_eq!(c.sets[0].rows, [2]);
+        assert_eq!(c.sets[0].rows.as_ref(), [2]);
         restore(&mut s, Change::Redo);
         let c = s.canvas.as_mut().unwrap();
-        assert_eq!(c.sets[1].rows, [0]);
+        assert_eq!(c.sets[1].rows.as_ref(), [0]);
         assert!(c.navigate(true));
-        assert_eq!(c.sets[0].rows, [1]);
-        assert_eq!(c.sets[1].rows, [1]);
+        assert_eq!(c.sets[0].rows.as_ref(), [1]);
+        assert_eq!(c.sets[1].rows.as_ref(), [1]);
         assert!(!c.can_navigate(true));
     }
 

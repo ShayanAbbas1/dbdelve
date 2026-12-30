@@ -57287,8 +57287,12 @@ fn a_chart_and_its_dashboard_never_rerun_the_query(cx: &mut TestAppContext) {
         let history = history_sql(&workspace, cx);
         click_selector(cx, "chart-results");
         click_selector(cx, "chart-line");
+        cx.update(|_, cx| cx.set_reduce_motion(false));
         click_selector(cx, "pin-chart");
-        assert!(cx.debug_bounds("dashboard-card-0").is_some());
+        let top = |cx: &mut VisualTestContext| cx.debug_bounds("dashboard-card-0").unwrap().top();
+        let start = top(cx);
+        advance_motion(cx, 400);
+        assert!(start > top(cx));
         click_selector(cx, "dashboard-close");
         click_selector(cx, "dashboard");
         assert!(cx.debug_bounds("dashboard-card-0").is_some());
@@ -62318,6 +62322,89 @@ fn grouped_ratios_rank_weighted_totals_and_filter_local_rows(cx: &mut TestAppCon
     });
 }
 
+fn advance_motion(cx: &mut VisualTestContext, ms: u64) {
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(ms));
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+}
+
+#[gpui::test]
+fn dashboard_charts_enter_and_respond_to_filters_without_querying_again(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.update(|_, cx| cx.set_reduce_motion(false));
+        run_in_front(
+            &workspace,
+            cx,
+            "SELECT 'A' AS team, 8 AS n UNION ALL SELECT 'B', 3",
+        );
+        let history = history_sql(&workspace, cx);
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_board(
+                r#"{"title":"Orders","filter":0,"cards":[
+                    {"kind":"bar","title":"Totals","x":0,"y":1},
+                    {"kind":"line","title":"Trend","x":0,"y":1}]}"#
+                    .into(),
+                window,
+                cx,
+            )
+        });
+        settle(cx);
+        let top = |cx: &mut VisualTestContext| cx.debug_bounds("board-card-0").unwrap().top();
+        let start = top(cx);
+        advance_motion(cx, 110);
+        let middle = top(cx);
+        advance_motion(cx, 400);
+        let end = top(cx);
+        assert!(
+            start > middle && middle > end,
+            "{start:?} {middle:?} {end:?}"
+        );
+        click_selector(cx, "board-filter-0");
+        assert!(top(cx) > end);
+        advance_motion(cx, 400);
+        assert_eq!(top(cx), end);
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        click_selector(cx, "board-clear");
+        assert_eq!(top(cx), end);
+        cx.update(|_, cx| cx.set_reduce_motion(false));
+        advance_motion(cx, 16);
+        assert_eq!(top(cx), end);
+        assert_eq!(history_sql(&workspace, cx), history);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn chat_composer_enters_once_without_moving_on_input(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        resize_to(&workspace, cx, 1400., false);
+        cx.update(|_, cx| cx.set_reduce_motion(false));
+        workspace.update(cx, |w, cx| w.set_ai_features(true, cx));
+        settle(cx);
+        click_selector(cx, "agent-chat");
+        let top = |cx: &mut VisualTestContext| cx.debug_bounds("chat-composer").unwrap().top();
+        let start = top(cx);
+        advance_motion(cx, 75);
+        let middle = top(cx);
+        advance_motion(cx, 200);
+        let end = top(cx);
+        assert!(
+            start > middle && middle > end,
+            "{start:?} {middle:?} {end:?}"
+        );
+        cx.simulate_input("Hi");
+        settle(cx);
+        assert_eq!(top(cx), end);
+        click_selector(cx, "hide-chat");
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        click_selector(cx, "agent-chat");
+        assert_eq!(top(cx), end);
+        quit(workspace, cx);
+    });
+}
+
 #[gpui::test]
 fn ranking_widths_interpolate_only_while_the_same_categories_hold_rank(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
@@ -62426,7 +62513,7 @@ fn dashboard_controls_keep_keyboard_focus_and_coalesce_a_drag_without_sql(cx: &m
             local m=select_control{id="m",label="Metric",options={"A","B"},default="A"}
             local b=toggle_control{id="b",label="Smooth",default=true}
             if n==9 then local missing=nil return missing.value end
-            return dashboard{title=m .. n .. (b and " on" or " off"),cards={data_table{title="Data"}}}"#;
+            return dashboard{title=m .. n .. (b and " on" or " off"),cards={kpi{title="Rows", aggregate="count"}}}"#;
         workspace.update_in(cx, |w, window, cx| w.open_board(source.into(), window, cx));
         let check = |cx: &mut VisualTestContext, expected: &str| {
             wait_for_board_script(&workspace, cx);
@@ -62465,6 +62552,11 @@ fn dashboard_controls_keep_keyboard_focus_and_coalesce_a_drag_without_sql(cx: &m
         });
         check(cx, "A87 on");
         assert!(current(cx).2 - before <= 2);
+        let projected = current(cx).2;
+        for _ in 0..5 {
+            advance_motion(cx, 60);
+        }
+        assert_eq!(current(cx).2, projected, "motion must not rerun Luau");
         assert!(focused(cx));
         click_selector(cx, "board-back");
         check(cx, "A8 on");
@@ -63425,6 +63517,10 @@ fn benchmark_full_board(cx: &mut TestAppContext) {
                     w.open_benchmark_board(board.clone(), window, cx)
                 });
                 settle(cx);
+                // This platform has no display clock. Finish the entrance
+                // before scrolling or every wheel tick includes a second draw.
+                advance_motion(cx, 400);
+                settle(cx);
                 let list = probe.list.borrow().clone();
                 assert_eq!(list.is_none(), eager);
                 let scroll = &probe.scroll;
@@ -63457,18 +63553,30 @@ fn benchmark_full_board(cx: &mut TestAppContext) {
                     let at = probe.filter.get().center();
                     cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::default());
                     settle(cx);
-                    // Start at release, excluding the initial pressed-state frame.
+                    // Mouse-up dispatches the event and draws the new result.
+                    // Time the next requested frame separately so we see the
+                    // cost of painting motion as well as time to first result.
+                    let frames = probe.frames.get();
                     let start = Instant::now();
                     cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::default());
-                    settle(cx);
                     let elapsed = start.elapsed().as_secs_f64() * 1000.;
+                    assert!(probe.frames.get() > frames);
+                    cx.executor()
+                        .advance_clock(std::time::Duration::from_millis(100));
+                    let frames = probe.frames.get();
+                    let start = Instant::now();
+                    settle(cx);
+                    let paint = start.elapsed().as_secs_f64() * 1000.;
+                    assert!(probe.frames.get() > frames);
+                    advance_motion(cx, 300);
+                    settle(cx);
                     workspace.read_with(cx, |w, _| {
                         let board = w.board().unwrap();
                         for id in 0..8 {
                             assert_eq!(board.visible_in(id), expected);
                         }
                     });
-                    elapsed
+                    (elapsed, paint)
                 };
                 // Visit all rows once to resolve the full content height. Both
                 // paths then traverse that same extent in 48 ticks each way.
@@ -63505,6 +63613,7 @@ fn benchmark_full_board(cx: &mut TestAppContext) {
                 }
                 let mut ticks = Vec::new();
                 let mut mounted = 0;
+                let mut motion = Vec::new();
                 let mut filter = Vec::new();
                 let mut clear = Vec::new();
                 for direction in [-1., 1.] {
@@ -63528,8 +63637,12 @@ fn benchmark_full_board(cx: &mut TestAppContext) {
                     let target = if direction < 0. { -distance } else { 0. };
                     assert!((f32::from(top()) - target).abs() < 2.);
                     for _ in 0..12 {
-                        filter.push(click(cx, 125));
-                        clear.push(click(cx, 250));
+                        let (elapsed, paint) = click(cx, 125);
+                        filter.push(elapsed);
+                        motion.push(paint);
+                        let (elapsed, paint) = click(cx, 250);
+                        clear.push(elapsed);
+                        motion.push(paint);
                     }
                 }
                 println!(
@@ -63539,6 +63652,7 @@ fn benchmark_full_board(cx: &mut TestAppContext) {
                 report(&label, "scroll", ticks);
                 report(&label, "filter", filter);
                 report(&label, "clear", clear);
+                report(&label, "animation frame", motion);
                 cx.simulate_keystrokes("secondary-w");
                 settle(cx);
                 click_selector(cx, "board-leave-discard");

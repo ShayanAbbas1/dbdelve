@@ -1595,6 +1595,7 @@ fn render_object(
                 mirrored && row_panel.is_none(),
                 live_available,
                 custom_limit,
+                window,
                 cx,
             ))
             .into_any_element();
