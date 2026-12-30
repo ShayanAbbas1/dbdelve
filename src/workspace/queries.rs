@@ -3272,6 +3272,7 @@ impl Workspace {
                     })
                     .unwrap_or_default()
             };
+            let mut recover = false;
             workspace
                 .update(cx, |workspace, cx| {
                     // A landing for a profile since reconnected is not use of
@@ -3402,6 +3403,15 @@ impl Workspace {
                                 // reaches them once it is gone, and one may
                                 // hold a transaction's locks.
                                 (None, _) => {
+                                    // Check before dropping bound sessions and
+                                    // settling any transaction end in flight.
+                                    recover = result.is_err()
+                                        && profile.behaviour.auto_reconnect
+                                        && matches!(profile.state, ProfileState::Connected(_))
+                                        && !profile.any_transaction_open()
+                                        && profile.auto_commit
+                                        && !profile.autocommit_off
+                                        && profile.transaction_in_flight.is_none();
                                     profile.drop_sessions();
                                     if alongside {
                                         // The lane fell back to this session. Any
@@ -4303,6 +4313,13 @@ impl Workspace {
                 let _ = store::append_history(&id, &entry);
                 workspace
                     .update(cx, |workspace, _| workspace.remember_run(&id, entry))
+                    .ok();
+            }
+            // A closed tab also gets here. Finish its history or stop the
+            // surviving tab's queue before replacing the generation it ran on.
+            if recover {
+                workspace
+                    .update(cx, |workspace, cx| workspace.recover_connection(&id, generation, cx))
                     .ok();
             }
         })
