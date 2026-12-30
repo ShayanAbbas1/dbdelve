@@ -741,17 +741,25 @@ pub(crate) fn connection_rows<'a>(roots: &[&'a TreeItem]) -> HashMap<&'a str, Ve
         if profile_of_row(&root.id).is_some() {
             rows.entry(root.id.as_str()).or_default().push(root);
         } else {
-            // Even a hand-edited file with duplicate ids gets the first
-            // matching connection in each project, in project order.
-            let mut seen = HashSet::new();
-            for child in &root.children {
-                if seen.insert(child.id.as_str()) {
-                    rows.entry(child.id.as_str()).or_default().push(child);
-                }
-            }
+            connection_rows_in(root, &mut rows);
         }
     }
     rows
+}
+
+/// The connections of the project `group` is, then those of the projects
+/// nested in it.
+fn connection_rows_in<'a>(group: &'a TreeItem, rows: &mut HashMap<&'a str, Vec<&'a TreeItem>>) {
+    // Even a hand-edited file with duplicate ids gets the first matching
+    // connection in each project, in project order.
+    let mut seen = HashSet::new();
+    for child in &group.children {
+        if profile_of_row(&child.id).is_none() {
+            connection_rows_in(child, rows);
+        } else if seen.insert(child.id.as_str()) {
+            rows.entry(child.id.as_str()).or_default().push(child);
+        }
+    }
 }
 
 /// The ids of the open folders under `profile`'s connection row, the row
@@ -3484,6 +3492,11 @@ mod tests {
         // The one in front, and the one it is in, start open.
         assert!(zoo.is_expanded() && zoo.children[1].is_expanded());
         assert!(!zoo.children[2].is_expanded());
+        // Its connections' rows are found, for their folds to be saved.
+        let roots: Vec<&TreeItem> = tree.items.iter().collect();
+        let mut found: Vec<&str> = connection_rows(&roots).into_keys().collect();
+        found.sort();
+        assert_eq!(found, ["a", "b", "c", "d"].map(connection_row));
 
         // A project is kept by what it holds however deep, and by its name.
         let kept = tree_for(None, "Fish");

@@ -75,7 +75,8 @@ use crate::{
     },
     update,
     workspace::{
-        ReferenceSource, depth_of, opacity_for, parent_of, project_short_name, project_within,
+        ReferenceSource, depth_of, opacity_for, parent_of, project_placed, project_short_name,
+        project_within,
     },
 };
 
@@ -3627,35 +3628,30 @@ fn nest_items(at: usize, projects: &[StoredProject]) -> Vec<Item> {
     };
     let own = project_short_name(name, projects);
     let current = parent_of(name, projects);
-    let row = |label: &str, icon, to: String, here: bool| {
+    let row = |label: &str, icon, above: Option<&str>, here: bool| {
         Item::new(
             label.to_string(),
             icon,
-            Command::RenameProject(name.to_string(), to),
+            Command::RenameProject(name.to_string(), project_placed(own, above, projects)),
         )
         .hint(if here { "current" } else { "" })
     };
-    std::iter::once(row(
-        TOP_LEVEL,
-        icon::LEAVE_PROJECT,
-        own.to_string(),
-        current.is_none(),
-    ))
-    .chain(
-        projects
-            .iter()
-            .enumerate()
-            .filter(|(other, project)| *other != at && !project_within(&project.name, name))
-            .map(|(other, project)| {
-                row(
-                    &project.name,
-                    icon::PROJECT,
-                    format!("{}/{own}", project.name),
-                    current == Some(other),
-                )
-            }),
-    )
-    .collect()
+    std::iter::once(row(TOP_LEVEL, icon::LEAVE_PROJECT, None, current.is_none()))
+        .chain(
+            projects
+                .iter()
+                .enumerate()
+                .filter(|(other, project)| *other != at && !project_within(&project.name, name))
+                .map(|(other, project)| {
+                    row(
+                        &project.name,
+                        icon::PROJECT,
+                        Some(&project.name),
+                        current == Some(other),
+                    )
+                }),
+        )
+        .collect()
 }
 
 /// Where [`nest_items`] lists the project's own place, for the palette to open

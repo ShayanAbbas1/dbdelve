@@ -67,8 +67,8 @@ pub(crate) use launch::{Opener, paths_from_args, paths_from_urls};
 pub(crate) use profiles::restored;
 pub(crate) use profiles::unavailable_reason;
 pub(crate) use projects::{
-    depth_of, parent_of, project_name_refusal, short_name as project_short_name,
-    within as project_within,
+    depth_of, parent_of, placed as project_placed, project_name_refusal,
+    short_name as project_short_name, within as project_within,
 };
 pub(crate) use queries::error_in_buffer;
 pub(crate) use result_map::{ResultMap, render_result_map};
