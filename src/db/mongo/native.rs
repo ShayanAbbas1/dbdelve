@@ -27,7 +27,7 @@ use crate::db::tunnel::{Tunnel, tunnelled};
 use crate::db::{
     ApplyOutcome, ApplyStage, CancelToken, Catalog, Cell, Column, ColumnDefinition, DbError, Drift,
     EditTarget, Fetch, FetchedCell, Index, IndexKind, MISSING, NamedDefinition, QueryResult,
-    Relation, RelationKind, Row, Schema, ServerConfig, Sizes, SslMode, Statistics, StepKind,
+    Relation, RelationKind, RowBuilder, Schema, ServerConfig, Sizes, SslMode, Statistics, StepKind,
     Stopped, Structure, VerifiedStep, aws, plain_error,
 };
 use crate::mql::{self, Arg, Call, CursorMethod, DbMethod, Method, Show, Target, Value};
@@ -463,6 +463,12 @@ impl Connection {
         let started = Instant::now();
         let mut result = QueryResult::default();
         for (at, statement) in statements.iter().enumerate() {
+            // Only the final statement owns the reply, including any rows
+            // the worker sends in batches while packing it.
+            let mut fetch = fetch;
+            if at + 1 != statements.len() {
+                fetch.feed = None;
+            }
             // Nothing brackets several statements, so a failure past the
             // first leaves the ones before it applied.
             result = Run::start(self, cancel)
@@ -881,7 +887,8 @@ impl Connection {
                     Some(verbosity) => explained(run, &database, sent, verbosity),
                     None => {
                         let whole = !elsewhere && returns_whole_documents(&sent);
-                        let mut result = read_cursor(run, &database, sent, fetch)?.rows()?;
+                        let mut result =
+                            read_cursor(run, &database, sent, fetch)?.rows(fetch.feed)?;
                         if whole && result.read_only_reason.is_none() {
                             result.edit = self.edit_target(collection, &result);
                         }
@@ -922,7 +929,8 @@ impl Connection {
                 match chained(&mut sent, cursor, false)? {
                     Some(verbosity) => explained(run, &database, sent, verbosity),
                     None => {
-                        let mut result = read_cursor(run, &database, sent, fetch)?.rows()?;
+                        let mut result =
+                            read_cursor(run, &database, sent, fetch)?.rows(fetch.feed)?;
                         if writes {
                             result.empty_document_rows = false;
                         }
@@ -994,7 +1002,7 @@ impl Connection {
                 doc! { "listIndexes": collection },
                 Fetch::default(),
             )?
-            .rows(),
+            .rows(None),
             Method::InsertOne | Method::InsertMany => {
                 let given = match call.method {
                     Method::InsertOne => vec![args.required_document(0)?],
@@ -2027,6 +2035,9 @@ fn command(mut run: Run, database: &Database, sent: Document) -> Result<Document
     run.execute(|session| database.run_command(sent).session(session))
 }
 
+/// Bound the number of documents in flight alongside those already kept.
+const CURSOR_BATCH: u32 = 10_000;
+
 /// A cursor command's documents, through as many `getMore`s as it takes, kept
 /// to `fetch`'s limit and counted past it. The statement's own `limit` is the
 /// only one sent (hard rule 1). A read is stopped at the first document past
@@ -2040,6 +2051,10 @@ fn read_cursor(
 ) -> Result<Fetched, DbError> {
     let mut sent = run.tagged(sent);
     let comment = sent.get("comment").cloned();
+    let default_batch = !sent.contains_key("batchSize")
+        && !sent
+            .get_document("cursor")
+            .is_ok_and(|cursor| cursor.contains_key("batchSize"));
     let Fetch {
         limit, reads_only, ..
     } = fetch;
@@ -2048,6 +2063,11 @@ fn read_cursor(
     }
     run.execute(|session| async move {
         let mut action = database.run_cursor_command(sent).session(&mut *session);
+        // This option sizes subsequent getMore replies only. Otherwise a
+        // 16 MiB reply can sit alongside the copies kept for field discovery.
+        if default_batch {
+            action = action.batch_size(CURSOR_BATCH);
+        }
         if let Some(comment) = comment {
             action = action.comment(comment);
         }
@@ -2079,8 +2099,8 @@ fn read_cursor(
 /// server answers with a second batch of up to 16 MiB for the one document.
 /// A batch size the statement set is its own.
 fn sized_to(sent: &mut Document, limit: usize) {
-    const LARGEST_BATCH: usize = 10_000;
-    let size = i64::try_from(limit.saturating_add(1).min(LARGEST_BATCH)).unwrap_or_default();
+    let size =
+        i64::try_from(limit.saturating_add(1).min(CURSOR_BATCH as usize)).unwrap_or_default();
     if sent.contains_key("find") {
         if !sent.contains_key("batchSize") {
             sent.insert("batchSize", size);
@@ -2109,9 +2129,9 @@ struct Fetched {
 impl Fetched {
     /// The kept documents as rows. `elapsed` is how long the run went on past
     /// the last kept one, for [`Connection::query`] to take off its clock.
-    fn rows(self) -> Result<QueryResult, DbError> {
+    fn rows(self, feed: Option<&crate::db::Feed>) -> Result<QueryResult, DbError> {
         let past = self.returned > self.documents.len();
-        let mut result = raw_documents(self.documents)?;
+        let mut result = raw_documents(self.documents, feed)?;
         result.empty_document_rows = result.columns.is_empty();
         result.rows_affected = Some(self.returned as u64);
         result.capped_from = (past && !self.stopped).then_some(self.returned);
@@ -2679,12 +2699,15 @@ fn documents(documents: Vec<Document>) -> Result<QueryResult, DbError> {
             .flat_map(Document::keys)
             .map(|name| Ok(name.as_str())),
     )?;
-    packed(&names, documents.into_iter().map(Ok))
+    packed(&names, documents.into_iter().map(Ok), None)
 }
 
 /// A cursor's documents as rows, as [`documents`] makes them, each decoded
 /// only as it is packed and its bytes freed once it is.
-fn raw_documents(documents: Vec<RawDocumentBuf>) -> Result<QueryResult, DbError> {
+fn raw_documents(
+    documents: Vec<RawDocumentBuf>,
+    _feed: Option<&crate::db::Feed>,
+) -> Result<QueryResult, DbError> {
     let names = field_names(
         documents
             .iter()
@@ -2695,10 +2718,22 @@ fn raw_documents(documents: Vec<RawDocumentBuf>) -> Result<QueryResult, DbError>
                     .map_err(|error| plain_error(error.to_string()))
             }),
     )?;
-    packed(
-        &names,
-        documents.into_iter().map(|document| decoded(&document)),
-    )
+    let documents = documents.into_iter().map(|document| decoded(&document));
+    // Now that even the last document's fields are known, the worker can
+    // hand off each row without ever owning a second grid.
+    #[cfg(driver_worker)]
+    if documents.len() > 512
+        && let Some(stream) = _feed.and_then(|feed| feed.0.stream.as_ref())
+    {
+        return packed(
+            &names,
+            documents,
+            Some(&mut |text, ends, types| {
+                stream.push_document(text, ends, types);
+            }),
+        );
+    }
+    packed(&names, documents, None)
 }
 
 fn decoded(document: &RawDocument) -> Result<Document, DbError> {
@@ -2722,17 +2757,24 @@ fn field_names<'a>(
     Ok(names)
 }
 
+type SendDocument<'a> = &'a mut dyn FnMut(&str, &[u32], Vec<&'static str>);
+
 fn packed(
     names: &[String],
     documents: impl ExactSizeIterator<Item = Result<Document, DbError>>,
+    mut send: Option<SendDocument<'_>>,
 ) -> Result<QueryResult, DbError> {
     let positions: HashMap<&str, usize> = names
         .iter()
         .enumerate()
         .map(|(at, name)| (name.as_str(), at))
         .collect();
-    let mut rows = Vec::with_capacity(documents.len());
-    let mut cell_types = Vec::with_capacity(documents.len());
+    let count = documents.len();
+    let capacity = if send.is_some() { 0 } else { count };
+    let mut rows = Vec::with_capacity(capacity);
+    let mut cell_types = Vec::with_capacity(capacity);
+    let mut column_types = vec!["null"; names.len()];
+    let mut builder = RowBuilder::default();
     let mut bytes = 0;
     let mut ambiguous = false;
     for document in documents {
@@ -2743,24 +2785,42 @@ fn packed(
             let at = positions[name.as_str()];
             row[at] = cell(value);
             types[at] = type_alias(value);
+            // Missing fields never visit this loop. Null agrees with any
+            // other type, and a column of only missing or null stays null.
+            if types[at] != "null" {
+                let current = &mut column_types[at];
+                if *current == "null" {
+                    *current = types[at];
+                } else if *current != types[at] {
+                    *current = "mixed";
+                }
+            }
             ambiguous = ambiguous || !reads_back(value);
         }
-        let row = Row::try_from(row)?;
-        bytes += row.text_len();
-        rows.push(row);
-        cell_types.push(types);
+        for value in &row {
+            builder.push(value.as_deref());
+        }
+        builder.finish_with(|text, ends| {
+            bytes += text.len();
+            if let Some(send) = &mut send {
+                send(text, ends, types);
+            } else {
+                rows.push(RowBuilder::owned(text, ends));
+                cell_types.push(types);
+            }
+        })?;
     }
     let columns = names
         .iter()
         .enumerate()
         .map(|(at, name)| Column {
             name: name.clone(),
-            data_type: Some(shared_type(cell_types.iter().map(|types| types[at])).into()),
+            data_type: Some(column_types[at].into()),
         })
         .collect();
     Ok(QueryResult {
         columns,
-        rows_affected: Some(rows.len() as u64),
+        rows_affected: Some(count as u64),
         rows,
         cell_types,
         bytes,
@@ -2804,17 +2864,6 @@ fn reads_back(value: &Bson) -> bool {
         .ok()
         .and_then(bytes)
         .is_some_and(|read| Some(read) == bytes(value.clone()))
-}
-
-/// A column's one type when its values agree, else `mixed`. A null or a
-/// missing field agrees with anything; a column of nothing else is `null`.
-fn shared_type<'a>(types: impl Iterator<Item = &'a str>) -> &'a str {
-    let mut present = types.filter(|alias| ![MISSING, "null"].contains(alias));
-    match present.next() {
-        None => "null",
-        Some(first) if present.all(|alias| alias == first) => first,
-        Some(_) => "mixed",
-    }
 }
 
 /// A value as its cell shows it: a scalar in the shell's own spelling, which a
@@ -3844,7 +3893,7 @@ mod tests {
             .iter()
             .map(|document| RawDocumentBuf::from_document(document).unwrap())
             .collect();
-        let result = raw_documents(raw).unwrap();
+        let result = raw_documents(raw, None).unwrap();
         let names = result
             .columns
             .iter()
@@ -3856,6 +3905,25 @@ mod tests {
             [MISSING, "string", "null", MISSING, MISSING]
         );
         assert!(result.read_only_reason.is_some());
+        let mut rows = Vec::new();
+        let mut types = Vec::new();
+        let mut sent = packed(
+            &result
+                .columns
+                .iter()
+                .map(|c| c.name.clone())
+                .collect::<Vec<_>>(),
+            sparse.iter().cloned().map(Ok),
+            Some(&mut |text, ends, tags| {
+                rows.push(RowBuilder::owned(text, ends));
+                types.push(tags);
+            }),
+        )
+        .unwrap();
+        assert!(sent.rows.is_empty() && sent.cell_types.is_empty());
+        sent.rows = rows;
+        sent.cell_types = types;
+        assert_eq!(sent, result);
         assert_eq!(result, documents(sparse).unwrap());
     }
 
@@ -3958,7 +4026,7 @@ mod tests {
                     data_type: None,
                 })
                 .collect(),
-            rows: vec![Row::new(fields.iter().map(|(_, text, _)| *text)).unwrap()],
+            rows: vec![crate::db::Row::new(fields.iter().map(|(_, text, _)| *text)).unwrap()],
             cell_types: vec![fields.iter().map(|(_, _, tag)| *tag).collect()],
             ..QueryResult::default()
         }

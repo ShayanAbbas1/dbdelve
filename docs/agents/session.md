@@ -1748,7 +1748,9 @@ included, and in an `IN` list. They are offered before a quote is typed, and
 there alone nothing typed is a question, because the list is short and the user
 would otherwise have to know the column is an enum to ask for it. They lead the
 columns and keywords, which stay. Before a quote the edit ends at the caret, so
-they are offered only where nothing follows it directly. Straight behind a
+the next token must leave room for the value. Skip comments and check for
+a boundary or a following clause, since even a space can precede a value
+already there (`SET status =  DEFAULT`). Straight behind a
 list's parenthesis or comma typing opens nothing until the next keystroke:
 Enter breaks the line there, and an open menu would take it. Show Completions
 (`ctrl-space`) asks outright and is offered them there too. The decisions behind
@@ -1764,7 +1766,9 @@ them:
   relation. A relation not in the catalog, one written with a database that is
   not the columns' own, a CTE or one whose columns have not landed may be the
   one that has it, and two that have it may not hold the same values; each of
-  those offers nothing. So does a source whose alias renames its columns, and a
+  those offers nothing. A table function can return different columns from a
+  table of the same name, so it too offers nothing, as does a source whose
+  alias renames its columns. The same holds for a
   name an outer query has too where the two differ in case or quotes: the
   engines fold differently. So does a name without its schema where the table
   meant may not be shown: the table filter hides one so called, or the bar is on
@@ -1777,8 +1781,9 @@ them:
   (`E'…'`, `r'…'`, `q'[…]'`), `"…"` where that is a string, `#` where that opens
   a comment, and nested block comments, with a quoted name read whole. Or on
   MySQL a `'it\'s'` or a `"it's"` earlier in the statement turns the rest of it
-  inside out. A quote inside a `$$…$$` body still does: the text in one is
-  completed as SQL.
+  inside out. Dollar-quoted strings end at the identical delimiter. A body
+  introduced by `DO` or `AS` retains name completion, but its contents cannot
+  supply an enum value site or a table to the surrounding statement.
 - **What is typed inside a literal is matched as it stands** (`Query::literal`).
   The palette's `$`, `!`, `^` and `'` are characters of a value there, and read
   as operators they hide the value being typed.
