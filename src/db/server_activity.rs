@@ -15,6 +15,7 @@ impl Target {
         reports(self)
             .iter()
             .copied()
+            .chain(super::server_status::reports(self).iter().copied())
             .filter(move |_| self.driver == Driver::BuiltIn)
     }
 }
@@ -139,7 +140,7 @@ mod tests {
         let target = config.target();
         let connection = Connection::open(config).unwrap();
         connection.set_read_only(true).unwrap();
-        for report in reports(target) {
+        for report in target.server_reports() {
             let result = connection.query(report.sql, &CancelToken::default(), Fetch::default());
             // The compose account owns the development databases only. With
             // a monitoring account, exercise the lock view as well.
@@ -154,8 +155,8 @@ mod tests {
             }
             let result = result.unwrap_or_else(|error| panic!("{}: {error}", report.label));
             assert!(!result.columns.is_empty());
-            if report.label == "Process List" {
-                assert!(!result.rows.is_empty(), "our own session should be visible");
+            if report.label != "Blocking Sessions" {
+                assert!(!result.rows.is_empty(), "expected report rows");
             }
         }
     }

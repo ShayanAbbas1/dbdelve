@@ -58,6 +58,7 @@ pub(crate) mod remote;
 mod rewrites;
 pub mod roles;
 mod server_activity;
+mod server_status;
 mod snowflake;
 mod spec;
 #[cfg(test)]
