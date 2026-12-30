@@ -467,6 +467,23 @@ impl Profile {
         })
     }
 
+    /// A refresh can forget the request while retaining the previous
+    /// structure. Only defer a first read, never a replacement for old keys.
+    pub(crate) fn structure_after_preview(&self, id: u64) -> bool {
+        self.config.target().previews_before_structure()
+            && !self.session.structure_requests.contains_key(&id)
+            && self.session.objects.iter().any(|tab| {
+                tab.id == id
+                    && matches!(
+                        tab.body,
+                        ObjectBody::Relation {
+                            structure: StructureState::Loading,
+                            ..
+                        }
+                    )
+            })
+    }
+
     /// Directional navigation must not dismiss an unanswered question
     /// or replace an action waiting for an edit to finish.
     pub(crate) fn has_pending_prompt(&self) -> bool {

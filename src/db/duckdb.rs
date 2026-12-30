@@ -2625,6 +2625,9 @@ mod tests {
         users
             .execute_batch("SET checkpoint_threshold='1GB'; UPDATE orders SET amount = 43")
             .unwrap();
+        // Windows refuses a second open of a database that is being written.
+        #[cfg(windows)]
+        drop(users);
         let query = |sql: &str| {
             let (db, _) = Connection::open_agent_files(&files, Some(sql), 30)?;
             db.query(sql, Fetch::default())
