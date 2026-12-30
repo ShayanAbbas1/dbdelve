@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-duckdb">
+    <comment>DuckDB database</comment>
+    <glob pattern="*.duckdb"/>
+    <glob pattern="*.ddb"/>
+  </mime-type>
+  <mime-type type="application/vnd.apache.parquet">
+    <comment>Apache Parquet data</comment>
+    <glob pattern="*.parquet"/>
+    <glob pattern="*.parq"/>
+    <glob pattern="*.pq"/>
+  </mime-type>
+  <mime-type type="application/x-ndjson">
+    <comment>Newline-delimited JSON</comment>
+    <sub-class-of type="text/plain"/>
+    <glob pattern="*.ndjson"/>
+    <glob pattern="*.jsonl"/>
+    <glob pattern="*.geojsonl"/>
+  </mime-type>
+</mime-info>

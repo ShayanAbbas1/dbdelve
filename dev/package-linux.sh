@@ -40,6 +40,7 @@ install -m 755 "$TARGET_DIR/release/dbdelve" "$STAGE/$SLUG"
 mkdir -p "$STAGE/plugins"
 cp -R "$TARGET_DIR/release/plugins/odbc" "$STAGE/plugins/odbc"
 install -m 755 assets/linux/install.sh "$STAGE/install.sh"
+install -m 644 assets/linux/dbdelve.xml "$STAGE/$SLUG.xml"
 desktop_entry > "$STAGE/$SLUG.desktop"
 chmod 644 "$STAGE/$SLUG.desktop"
 for SIZE in "${ICON_SIZES[@]}"; do

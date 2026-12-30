@@ -644,8 +644,7 @@ pub(crate) struct Workspace {
 }
 
 impl Workspace {
-    /// `opened` is the database files DBDelve was launched with, the last of
-    /// which is the profile it starts in front.
+    /// Files from the desktop take precedence over the restored session.
     pub(crate) fn new(
         plugins: Vec<&'static crate::db::Plugin>,
         opened: Vec<std::path::PathBuf>,
@@ -1112,12 +1111,15 @@ impl Workspace {
         // here rather than off the window's thread, since nothing is on
         // screen yet for a stalled mount to hold.
         let opened = launch::resolve(opened, workspace.saved_files());
-        let (front, refused) = workspace.take_database_files(opened, window, cx);
+        let (front, data, mut refused) = workspace.take_files(opened, window, cx);
         if let Some(index) = front {
             workspace.active = Some(index);
             // It replaces the environment's profile, and its form too.
             workspace.form = None;
             workspace.remember_profiles(cx);
+        }
+        if !data.is_empty() {
+            refused.extend(workspace.open_data_tabs(data, window, cx));
         }
         workspace.note_refused(refused, cx);
 

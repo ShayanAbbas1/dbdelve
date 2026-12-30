@@ -438,25 +438,29 @@ entry's basename without `.desktop`, so Wayland associates the window with
 the entry and its icon. For `dbdelve_dbdelve.desktop`, set
 `DBDELVE_APP_ID=dbdelve_dbdelve`. Unset or empty keeps the default `dbdelve`.
 
-## Database files from the desktop
+## Files from the desktop
 
-Each platform offers DBDelve for the files `Engine::from_extension` knows, and
-none takes the double-click from whatever already has it:
+Offer DBDelve for databases and the data formats `workspace::files::reader`
+can read, without writing defaults. Only register `.txt` by extension on
+Windows, since plain text on other platforms includes source files.
+Archive suffixes alone cannot distinguish compressed data from unrelated files.
 
-- **Linux**: `assets/linux/dbdelve.desktop` declares SQLite's MIME types and
+- **Linux**: `assets/linux/dbdelve.desktop` declares the MIME types and
   `Exec=dbdelve %F`, so one launch gets every selected file; `%f` would start a
-  process per file, each handing its one over (`crate::instance`). DuckDB is not declared, since it has no registered MIME
-  type, though a `.duckdb` path on the command line opens. A unit test checks
-  the `%F`, and `dev/linux-channel.sh` checks Nightly's copy keeps it.
-- **Windows**: the installer writes a ProgID per channel and lists it in each
+  process per file, each handing its one over (`crate::instance`). Ship
+  `dbdelve.xml` under the channel's name for desktops that lack globs for
+  DuckDB, Parquet and newline-delimited JSON. Never claim all binary files.
+- **Windows**: the installer writes separate database and data file ProgIDs
+  per channel and lists the matching one in each
   extension's `OpenWithProgids` under `HKA`, the user's classes or the
   machine's as the install mode picked. Its `"%1"` starts a process per
   selected file, and each hands its file to the first (`crate::instance`). The extension's default is never
   written. Open With lists the app by the name `build.rs` gives the exe
   per channel, never by anything the installer writes.
 - **macOS**: `assets/macos/document-types.plist`, spliced into the Info.plist by
-  both `dev/bundle.sh` and `nix/package.nix`, imports a type for each format
-  and lists DBDelve at `Alternate` rank.
+  both `dev/bundle.sh` and `nix/package.nix`, supplements system types with
+  imported ones and lists DBDelve at `Alternate` rank. Data files are
+  viewed, databases edited.
 
 Dev and Nightly builds that are installed this way are offered too.
 

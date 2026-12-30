@@ -1,5 +1,5 @@
 //! Opening a data file: a CSV, a Parquet or JSON file, or a spreadsheet,
-//! picked from the palette or dropped on the window.
+//! picked from the palette, dropped on the window or opened by the desktop.
 //!
 //! There is no connection to think about. The files open in a DuckDB profile
 //! held in memory -- one that is found if it exists and made if it does not --
@@ -103,8 +103,9 @@ impl Workspace {
         self.open_sorted(databases, sql, data, window, cx);
     }
 
-    /// `databases` and `sql` read on the background executor, since a file
-    /// on a stalled mount or a link to a pipe would hold the window for as
+    /// `handed` (desktop paths or dropped databases) and `sql` are read
+    /// on the background executor, since a file on a stalled mount or a
+    /// link to a pipe would hold the window for as
     /// long as it waits, and apart, so a SQL file that stalls holds no
     /// database back. Each database connects, the last in front, so each SQL
     /// file opens in a file tab on it rather than behind it, and only after
@@ -112,16 +113,16 @@ impl Workspace {
     /// the front. What was refused is said once all have opened.
     pub(super) fn open_sorted(
         &mut self,
-        databases: Vec<PathBuf>,
+        handed: Vec<PathBuf>,
         sql: Vec<PathBuf>,
-        data: Vec<PathBuf>,
+        mut data: Vec<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let front = self.profile().map(|profile| profile.id.clone());
         let saved = self.saved_files();
         let resolved = spawn_blocking(cx.background_executor(), move || {
-            launch::resolve(databases, saved)
+            launch::resolve(handed, saved)
         });
         let read = spawn_blocking(cx.background_executor(), move || {
             sql.iter()
@@ -139,7 +140,8 @@ impl Workspace {
                 {
                     return None;
                 }
-                let (database, refused) = workspace.take_database_files(resolved, window, cx);
+                let (database, files, refused) = workspace.take_files(resolved, window, cx);
+                data.extend(files);
                 let front = match database {
                     Some(index) => {
                         if workspace.active == Some(index) && workspace.form.is_none() {
@@ -1036,7 +1038,7 @@ impl Workspace {
 
     /// Each file in a query tab on the DuckDB profile, and what was refused,
     /// as [`Workspace::open_sql_tabs`] hands it back.
-    fn open_data_tabs(
+    pub(super) fn open_data_tabs(
         &mut self,
         paths: Vec<PathBuf>,
         window: &mut Window,
@@ -1048,7 +1050,7 @@ impl Workspace {
             match reading(path) {
                 Some(sql) => statements.push(sql),
                 None => refused.push(format!(
-                    "{} is not a CSV, TSV, Parquet, JSON or Excel file.",
+                    "{} is not a CSV, TSV, Parquet, JSON, GeoJSON or spreadsheet file.",
                     file_name(path)
                 )),
             }
@@ -1075,10 +1077,9 @@ impl Workspace {
                 cx,
             ),
         };
-        // Even when it is in front already: a profile made here for the first
-        // file ever opened is index 0, in front behind the New connection
-        // form, which would cover the tabs this opens.
-        self.activate(index, cx);
+        // Show the tabs even behind a connection form, but never resume an
+        // unrelated batch parked on this profile just to read a file.
+        self.bring_profile_forward(index, false, cx);
         if self.active != Some(index) {
             refused.push("Could not switch to the Files connection.".into());
             return refused;
@@ -1166,21 +1167,31 @@ fn read_sql_file(path: &Path) -> Result<SqlText, String> {
     sql_file::read(path)?.ok_or_else(|| format!("{name} is not there any more."))
 }
 
-/// The statement that reads a file, by its extension, or `None` for a file
-/// this does not know how to read.
-fn reading(path: &Path) -> Option<String> {
-    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
-    let function = match extension.as_str() {
-        "csv" | "tsv" | "txt" => "read_csv",
-        "parquet" => "read_parquet",
-        "json" | "jsonl" | "ndjson" => "read_json",
-        "xlsx" | "xlsm" | "xls" | "ods" => "read_xlsx",
-        _ => return None,
+/// DuckDB detects compression on delimited text and JSON. A bare archive
+/// suffix says nothing about the data inside it.
+pub(super) fn reader(path: &Path) -> Option<&'static str> {
+    let suffix = path.extension()?;
+    let compressed = suffix.eq_ignore_ascii_case("gz") || suffix.eq_ignore_ascii_case("zst");
+    let name = if compressed {
+        Path::new(path.file_stem()?)
+    } else {
+        path
     };
-    let path = path.to_string_lossy();
+    match name.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "csv" | "tsv" | "txt" => Some("read_csv"),
+        "json" | "jsonl" | "ndjson" | "geojson" | "geojsonl" => Some("read_json"),
+        "parquet" | "parq" | "pq" if !compressed => Some("read_parquet"),
+        "xlsx" | "xlsm" | "xlsb" | "xls" | "ods" if !compressed => Some("read_xlsx"),
+        _ => None,
+    }
+}
+
+fn reading(path: &Path) -> Option<String> {
+    let function = reader(path)?;
+    let path = path.to_str()?;
     let path = match function {
-        "read_xlsx" => path.into_owned(),
-        _ => unglobbed(&path),
+        "read_xlsx" => path.to_owned(),
+        _ => unglobbed(path),
     };
     let path = Engine::DuckDb.quote_literal(&path);
     Some(format!("SELECT * FROM {function}({path});"))
@@ -1220,7 +1231,78 @@ mod tests {
             Some("SELECT * FROM read_xlsx('/data/facturas.xlsx');")
         );
         assert_eq!(reading(Path::new("/data/notes.md")), None);
+        assert_eq!(reader(Path::new("data.csv.gz")), Some("read_csv"));
+        assert_eq!(reader(Path::new("events.JSONL.zst")), Some("read_json"));
+        assert_eq!(reader(Path::new("backup.gz")), None);
+        assert_eq!(reader(Path::new("sheet.xlsx.gz")), None);
         assert_eq!(reading(Path::new("/data/no-extension")), None);
+    }
+
+    #[test]
+    fn desktop_associations_have_a_reader_on_every_platform() {
+        let mac = include_str!("../../assets/macos/document-types.plist");
+        let windows = include_str!("../../assets/windows/dbdelve.iss");
+        let linux = include_str!("../../assets/linux/dbdelve.desktop");
+        let advertised = mac.split_once("UTImportedTypeDeclarations").unwrap().0;
+        // The generic text types also match source code and SQL scripts.
+        assert!(!advertised.contains("public.plain-text"));
+        assert!(!linux.contains("text/plain;"));
+        assert!(windows.contains(r"\.txt\OpenWithProgids"));
+        assert_eq!(reader(Path::new("file.txt")), Some("read_csv"));
+        for (extensions, uti, mime) in [
+            ("csv", "public.comma-separated-values-text", "text/csv"),
+            (
+                "tsv",
+                "public.tab-separated-values-text",
+                "text/tab-separated-values",
+            ),
+            (
+                "parquet parq pq",
+                "org.apache.parquet",
+                "application/vnd.apache.parquet",
+            ),
+            ("json", "public.json", "application/json"),
+            (
+                "jsonl ndjson geojsonl",
+                "org.ndjson.ndjson",
+                "application/x-ndjson",
+            ),
+            ("geojson", "org.geojson.geojson", "application/geo+json"),
+            ("xls", "com.microsoft.excel.xls", "application/vnd.ms-excel"),
+            (
+                "xlsx",
+                "org.openxmlformats.spreadsheetml.sheet",
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            ),
+            (
+                "xlsm",
+                "com.microsoft.excel.xlsm",
+                "application/vnd.ms-excel.sheet.macroEnabled.12",
+            ),
+            (
+                "xlsb",
+                "com.microsoft.excel.xlsb",
+                "application/vnd.ms-excel.sheet.binary.macroEnabled.12",
+            ),
+            (
+                "ods",
+                "org.oasis-open.opendocument.spreadsheet",
+                "application/vnd.oasis.opendocument.spreadsheet",
+            ),
+        ] {
+            assert!(
+                advertised.contains(&format!("<string>{uti}</string>")),
+                "{uti}"
+            );
+            assert!(linux.contains(&format!("{mime};")), "{mime}");
+            for ext in extensions.split_whitespace() {
+                assert!(reader(Path::new(&format!("file.{ext}"))).is_some(), "{ext}");
+                assert!(
+                    windows.contains(&format!(r"\.{ext}\OpenWithProgids")),
+                    "{ext}"
+                );
+            }
+        }
     }
 
     #[test]

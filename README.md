@@ -135,10 +135,12 @@ engines above. Driver availability and features vary by platform.
 
   ![Importing events.csv: format options on the left, each file column mapped to a table column, and a preview of the rows](assets/screenshots/import.png)
 
-- **Open a data file** by dropping it on the window: a CSV, Excel, Parquet or
-  JSON file opens in DuckDB, held in memory, as a query you can change. A
-  `.sql` file opens in a new query tab on the connection you're on, and runs
-  only when you run it.
+- **Open a data file** with **Open With → DBDelve** in your file manager or
+  drop it on the window. CSV, TSV, Parquet, JSON, JSON Lines, GeoJSON, Excel
+  and OpenDocument spreadsheets open in an in-memory DuckDB connection,
+  each as a query you can change. You can [make DBDelve the default](docs/install.md#opening-data-files)
+  for each file type. Dropping a `.sql` file opens a new query tab on the
+  current connection and runs only when you ask.
 
 - **See the query plan** highlighted in its own pane, with bad row estimates
   called out.

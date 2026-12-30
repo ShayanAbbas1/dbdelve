@@ -1,7 +1,7 @@
-//! Database files handed to DBDelve by the desktop: a file manager's
+//! Files handed to DBDelve by the desktop: a file manager's
 //! double-click or Open With, a path on the command line, Finder sending one
-//! to the app on macOS, or one dropped on the window. Each connects at once,
-//! in a profile of its own that the next time on the same file finds again.
+//! to the app on macOS, or one dropped on the window. Databases get their
+//! own profiles. Data files open in query tabs on the in-memory DuckDB.
 //!
 //! A launch while DBDelve is running hands its paths over and exits
 //! (`crate::instance` on Linux and Windows, AppKit on macOS), and they come
@@ -29,6 +29,7 @@ pub(crate) enum Opening {
     Reuse(usize),
     /// A profile to make for it.
     Create(ConnectionConfig),
+    Data,
     Refuse(String),
 }
 
@@ -125,6 +126,9 @@ pub(crate) fn opening<'a>(
         Some(Engine::DuckDb) if spelled.trim() == spelled => {
             Opening::Create(ConnectionConfig::duckdb(spelled.to_string(), 0))
         }
+        // Only regular files, after saved profiles and database signatures:
+        // a database can have any suffix, and a pipe would stall the reader.
+        None if files::reader(path).is_some() => Opening::Data,
         _ => refused(),
     }
 }
@@ -159,7 +163,12 @@ fn engine_of(path: &Path) -> Option<Engine> {
         engine_by_extension(path).filter(|engine| *engine == Engine::Sqlite)
     } else if header == SQLITE_HEADER {
         Some(Engine::Sqlite)
-    } else if header.get(8..12) == Some(DUCKDB_MAGIC) {
+    } else if header.get(8..12) == Some(DUCKDB_MAGIC)
+        // In a data file even {"key":"DUCK"} matches the magic. DuckDB
+        // follows it with a little-endian storage version (999 since 2.0)
+        // whose third and fourth bytes are both zero.
+        && (files::reader(path).is_none() || header.get(14..16) == Some(&[0, 0]))
+    {
         Some(Engine::DuckDb)
     } else {
         None
@@ -273,7 +282,7 @@ fn open_in(
             if !paths.is_empty() {
                 workspace
                     .update(cx, |workspace, cx| {
-                        workspace.open_database_files(paths, window, cx);
+                        workspace.open_sorted(paths, Vec::new(), Vec::new(), window, cx);
                     })
                     .ok();
             }
@@ -302,22 +311,23 @@ impl Workspace {
                 match opening(handed, configs, &resolved.saved) {
                     Opening::Reuse(index) => Some(self.active != Some(index)),
                     Opening::Create(_) => Some(true),
-                    Opening::Refuse(_) => None,
+                    Opening::Data | Opening::Refuse(_) => None,
                 }
             })
             .unwrap_or(false)
     }
 
-    /// Finds or makes each path's profile. Returns the last one found or made,
-    /// for the caller to bring to the front, and what was refused.
-    pub(super) fn take_database_files(
+    /// Register databases first so opening the data tabs can bring their
+    /// shared profile to the front without losing any refusals.
+    pub(super) fn take_files(
         &mut self,
         resolved: Resolved,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> (Option<usize>, Vec<String>) {
+    ) -> (Option<usize>, Vec<PathBuf>, Vec<String>) {
         let Resolved { handed, mut saved } = resolved;
         let mut front = None;
+        let mut data = Vec::new();
         let mut refused = Vec::new();
         for handed in handed {
             let configs = self.profiles.iter().map(|profile| &profile.config);
@@ -338,21 +348,11 @@ impl Workspace {
                         cx,
                     ));
                 }
+                Opening::Data => data.push(handed.path),
                 Opening::Refuse(message) => refused.push(message),
             }
         }
-        (front, refused)
-    }
-
-    /// The files a running app is handed: the last one comes to the front
-    /// and connects.
-    pub(crate) fn open_database_files(
-        &mut self,
-        paths: Vec<PathBuf>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.open_sorted(paths, Vec::new(), Vec::new(), window, cx);
+        (front, data, refused)
     }
 }
 
@@ -447,15 +447,42 @@ mod tests {
     fn a_file_with_no_known_extension_is_sqlite_only_by_its_header() {
         let dir = scratch("header");
         let headed = dir.join("places");
-        let other = dir.join("notes.txt");
+        let other = dir.join("notes.unknown");
         std::fs::write(&headed, b"SQLite format 3\0and pages after").unwrap();
         std::fs::write(&other, b"SQLite format 2\0").unwrap();
 
         assert_eq!(opening_of(&headed, &[]), Opening::Create(sqlite(&headed)));
         assert_eq!(
             opening_of(&other, &[]),
-            Opening::Refuse("notes.txt is not a database file DBDelve can open.".to_string())
+            Opening::Refuse("notes.unknown is not a database file DBDelve can open.".to_string())
         );
+    }
+
+    #[test]
+    fn desktop_data_files_must_exist_and_databases_keep_their_profiles() {
+        let dir = scratch("data");
+        let csv = dir.join("people.CSV");
+        assert!(matches!(opening_of(&csv, &[]), Opening::Refuse(_)));
+        let folder = dir.join("folder.json");
+        std::fs::create_dir(&folder).unwrap();
+        assert!(matches!(opening_of(&folder, &[]), Opening::Refuse(_)));
+        std::fs::write(&csv, "name\nAda\n").unwrap();
+        assert_eq!(opening_of(&csv, &[]), Opening::Data);
+        assert_eq!(opening_of(&csv, &[sqlite(&csv)]), Opening::Reuse(0));
+        std::fs::write(&csv, SQLITE_HEADER).unwrap();
+        assert_eq!(opening_of(&csv, &[]), Opening::Create(sqlite(&csv)));
+        let json = dir.join("birds.json");
+        std::fs::write(&json, r#"{"key":"DUCK"}"#).unwrap();
+        assert_eq!(opening_of(&json, &[]), Opening::Data);
+        std::fs::write(&csv, "colname,DUCK\n1,2\n").unwrap();
+        assert_eq!(opening_of(&csv, &[]), Opening::Data);
+        let db = dir.join("birds.duckdb");
+        duckdb::Connection::open(&db).unwrap();
+        std::fs::copy(db, &json).unwrap();
+        assert!(matches!(
+            opening_of(&json, &[]),
+            Opening::Create(ConnectionConfig::DuckDb { .. })
+        ));
     }
 
     #[test]

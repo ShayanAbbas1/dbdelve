@@ -4412,6 +4412,15 @@ impl Workspace {
     }
 
     pub(crate) fn activate(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.bring_profile_forward(index, true, cx);
+    }
+
+    pub(super) fn bring_profile_forward(
+        &mut self,
+        index: usize,
+        explicit: bool,
+        cx: &mut Context<Self>,
+    ) {
         if index >= self.profiles.len() {
             return;
         }
@@ -4421,7 +4430,7 @@ impl Workspace {
             }
             self.show_connection(index);
         }
-        self.activate_profile(index, true, cx);
+        self.activate_profile(index, explicit, cx);
         if self.split.is_some() {
             self.select_front_row(cx);
         }

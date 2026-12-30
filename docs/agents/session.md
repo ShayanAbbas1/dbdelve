@@ -1942,7 +1942,7 @@ bar restored, put back or waiting on the tab's edits opens nothing.
   As has no default chord, since `secondary-shift-s` is Toggle Sidebar's;
   Open SQL File is `secondary-o`.
 
-## Opening a database file from the desktop
+## Opening files from the desktop
 
 A SQLite or DuckDB file handed over by the desktop (a double-click, Open With,
 a path on the command line, Finder sending one on macOS, or one dropped on the
@@ -1960,6 +1960,10 @@ window) connects at once (`workspace::launch`). Each path is decided by
   is SQLite's only when named as one, since SQLite makes a database in it and
   DuckDB refuses it. A DuckDB path with spaces at either end is refused too,
   since DuckDB trims what it opens and would open another file.
+- **A regular data file** with no database signature or saved profile goes
+  to `open_data_tabs` just like a drop. This happens after registering the
+  databases but before connecting the restored profile at launch, so the
+  file opens in front and an unrelated connection stays idle.
 - **Anything else is refused** with "`name` is not a database file DBDelve
   can open." and makes no profile: a missing file, a directory, or a file of
   any other kind. A file that is a database and then fails to open is a

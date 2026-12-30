@@ -45,6 +45,14 @@ fn launch_with<'a>(
     cx: &'a mut TestAppContext,
     plugins: Vec<&'static crate::db::Plugin>,
 ) -> (Entity<Workspace>, &'a mut VisualTestContext) {
+    launch_opening(cx, plugins, Vec::new())
+}
+
+fn launch_opening<'a>(
+    cx: &'a mut TestAppContext,
+    plugins: Vec<&'static crate::db::Plugin>,
+    paths: Vec<std::path::PathBuf>,
+) -> (Entity<Workspace>, &'a mut VisualTestContext) {
     cx.update(|cx| {
         cx.text_system()
             .add_fonts(
@@ -68,7 +76,7 @@ fn launch_with<'a>(
     });
     let mut workspace = None;
     let (_, cx) = cx.add_window_view(|window, cx| {
-        let entity = cx.new(|cx| Workspace::new(plugins, Vec::new(), window, cx));
+        let entity = cx.new(|cx| Workspace::new(plugins, paths, window, cx));
         workspace = Some(entity.clone());
         Root::new(entity, window, cx)
     });
@@ -36784,6 +36792,88 @@ fn a_database_file_sent_before_the_window_opens_once_it_is_ready(cx: &mut TestAp
         // The app borrowed and no window updating, as in `run`'s closure.
         cx.cx.update(|cx| opener.ready(window, weak, cx));
         wait_for(&workspace, cx, &shop, front_database);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn desktop_data_files_run_in_the_same_duckdb_at_launch_and_while_running(cx: &mut TestAppContext) {
+    crate::IGNORE_ENVIRONMENT.set(true);
+    store::tests::with_home(|| {
+        let home = store::home().unwrap();
+        let csv = home.join("Ada's [birds].CSV");
+        std::fs::write(&csv, "name\nwren\n").unwrap();
+        let opener = super::Opener::default();
+        opener.open(super::paths_from_urls(vec![
+            url::Url::from_file_path(&csv).unwrap().to_string(),
+        ]));
+        let (workspace, cx) = launch_opening(cx, Vec::new(), opener.take_waiting());
+        cx.executor().allow_parking();
+        drive_until(cx, |cx| {
+            first_cell(&workspace, cx).as_deref() == Some("wren")
+        });
+        assert!(buffer(&workspace, cx).contains("read_csv("));
+        let files = front_profile(&workspace, cx);
+        let parked = workspace.update(cx, |w, _| {
+            let profile = w.profile_mut().unwrap();
+            let parked = (profile.session.active, profile.generation);
+            profile.session.parked.push(parked);
+            parked
+        });
+        let window = cx.update(|window, _| window.window_handle());
+        cx.cx
+            .update(|cx| opener.ready(window, workspace.downgrade(), cx));
+
+        let sqlite = home.join("shop.sqlite");
+        std::fs::write(&sqlite, "").unwrap();
+        let json = home.join("more birds.jsonl");
+        std::fs::write(&json, "{\"name\":\"robin\"}\n").unwrap();
+        let parquet = home.join("birds.parquet");
+        duckdb::Connection::open_in_memory()
+            .unwrap()
+            .execute_batch(&format!(
+                "COPY (SELECT 'finch' AS name) TO {} (FORMAT PARQUET)",
+                Engine::DuckDb.quote_literal(parquet.to_str().unwrap())
+            ))
+            .unwrap();
+        opener.open(vec![
+            sqlite.clone(),
+            json,
+            parquet,
+            home.join("missing.csv"),
+        ]);
+        drive_until(cx, |cx| {
+            workspace.read_with(cx, |w, cx| {
+                let Some(profile) = w.profile() else {
+                    return false;
+                };
+                let rows = profile
+                    .session
+                    .queries
+                    .iter()
+                    .filter_map(|tab| {
+                        tab.results
+                            .read(cx)
+                            .delegate()
+                            .cell(0, 0)
+                            .map(str::to_owned)
+                    })
+                    .collect::<Vec<_>>();
+                rows == ["wren", "robin", "finch"]
+            })
+        });
+        assert_eq!(front_profile(&workspace, cx), files);
+        assert!(buffer(&workspace, cx).contains("read_parquet("));
+        assert!(
+            shown_notice(&workspace, cx)
+                .unwrap()
+                .contains("missing.csv")
+        );
+        workspace.read_with(cx, |w, _| {
+            assert_eq!(w.profiles.len(), 2);
+            assert_eq!(w.profiles[1].config.file(), sqlite.to_str());
+            assert_eq!(w.profiles[0].session.parked, [parked]);
+        });
         quit(workspace, cx);
     });
 }

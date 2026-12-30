@@ -1,5 +1,29 @@
 # Installing DBDelve
 
+## Opening data files
+
+Right-click a file and choose **Open With → DBDelve**. To open that file
+type in DBDelve on every double-click, choose it as the default once per type.
+
+- **macOS** — Install the updated app in Applications. In Finder select a
+  file, press **⌘I**, choose **DBDelve** under **Open with**, then click
+  **Change All…**.
+- **Windows** — After running Setup, right-click the file, select **Open
+  with → Choose another app**, pick **DBDelve**, then **Always**. For a
+  portable copy, browse to `dbdelve.exe`.
+- **Linux** — Run the tarball's `install.sh` or install the desktop package.
+  Pick DBDelve under the file's **Properties → Open With** and set it as
+  default. The exact menu depends on the desktop. A standalone AppImage
+  needs desktop integration to appear in the menu.
+
+DBDelve opens delimited text (`.csv`, `.tsv`, `.txt`), Parquet (`.parquet`,
+`.parq`, `.pq`), JSON (`.json`, `.jsonl`, `.ndjson`, `.geojson`, `.geojsonl`)
+and spreadsheets (`.xlsx`, `.xlsm`, `.xlsb`, `.xls`, `.ods`) in DuckDB.
+Each file opens in its own query tab. Only Windows registers `.txt`
+specifically. On macOS and Linux, drop delimited `.txt` files on the window
+to avoid assigning all plain text to DBDelve. You can also drop gzip or
+Zstandard compressed text and JSON files such as `events.csv.gz`.
+
 ## macOS
 
 Apple Silicon, macOS 12 or later — that's what it's built and tested on. Intel
