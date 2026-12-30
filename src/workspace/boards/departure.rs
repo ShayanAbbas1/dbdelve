@@ -332,7 +332,7 @@ impl Workspace {
                     .as_ref()
                     .is_some_and(|f| f.editing.as_ref() == Some(&id)) =>
             {
-                self.save_form(window, cx)
+                self.save_form(true, window, cx)
             }
             Exit::Remove(id) => {
                 if let Some(index) = self.profiles.iter().position(|p| p.id == id) {
