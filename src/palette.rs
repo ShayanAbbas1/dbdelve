@@ -5192,6 +5192,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
         items.extend(
             node_actions(node.kind, &node.name, target)
                 .into_iter()
+                .chain(workspace.table_maintenance(&node))
                 // The profile's own `Filter databases…` runs the same
                 // command where the node is the profile in front: listed
                 // once, as that one, which carries the count.
@@ -5203,6 +5204,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
                 })
                 .map(|action| {
                     let icon = match action {
+                        NodeAction::Maintenance { .. } => icon::SETTINGS,
                         NodeAction::NewQueryHere => icon::PLUS,
                         NodeAction::CopyName(_) | NodeAction::CopyDdl => icon::COPY,
                         NodeAction::DuplicateTable | NodeAction::CopyTableTo => icon::COPY,
@@ -5213,13 +5215,18 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
                         NodeAction::FilterTables => icon::TABLE,
                         NodeAction::ServerReport(_) => icon::SCRATCH_QUERY,
                     };
+                    let detail = if matches!(action, NodeAction::Maintenance { .. }) {
+                        format!("Table Maintenance · {}", node.name)
+                    } else {
+                        node.name.clone()
+                    };
                     command(
                         action.label(),
                         icon,
                         Command::NodeAction(node.clone(), action),
                         SIDEBAR,
                     )
-                    .detail(node.name.clone())
+                    .detail(detail)
                 }),
         );
     }

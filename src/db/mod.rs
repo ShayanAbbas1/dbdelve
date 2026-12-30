@@ -41,6 +41,7 @@ use graph::{assemble_schema_graph, schema_literals};
 pub(crate) mod cloudsql;
 mod include;
 pub(crate) mod k8s;
+pub(crate) mod maintenance;
 mod mongo;
 mod mssql;
 mod mysql;
