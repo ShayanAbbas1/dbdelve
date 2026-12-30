@@ -205,9 +205,20 @@ fn sqlite_profile(id: &str, name: &str, extra: &str) -> String {
 /// Opens `main.<table>` of the profile in front as a relation tab, brings it
 /// forward and settles; the tab's id.
 fn open_own_table(workspace: &Entity<Workspace>, cx: &mut VisualTestContext, table: &str) -> u64 {
-    let id = workspace.update_in(cx, |workspace, window, cx| {
+    let id = begin_table_preview(workspace, cx, "main", table);
+    settle(cx);
+    id
+}
+
+fn begin_table_preview(
+    workspace: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+    schema: &str,
+    table: &str,
+) -> u64 {
+    workspace.update_in(cx, |workspace, window, cx| {
         let opened = crate::session::OpenedObject::Relation {
-            schema: "main".into(),
+            schema: schema.into(),
             name: table.into(),
             kind: Default::default(),
             filter: String::new(),
@@ -218,9 +229,7 @@ fn open_own_table(workspace: &Entity<Workspace>, cx: &mut VisualTestContext, tab
             .expect("the relation opens");
         workspace.activate_tab(Tab::Object(id), window, cx);
         id
-    });
-    settle(cx);
-    id
+    })
 }
 
 /// The grid of relation tab `id` of the profile in front.
@@ -4434,9 +4443,7 @@ fn a_routines_definition_copies_from_its_menu_and_from_its_tab(cx: &mut TestAppC
     });
 }
 
-/// Opens the seed's `dbdelve_dev.account_label` from the catalog read over the
-/// connection `variable` names, and hands `check` its tab in front.
-fn on_the_seeds_routine_tab(
+fn on_the_seed(
     cx: &mut TestAppContext,
     engine: &str,
     variable: &str,
@@ -4477,6 +4484,20 @@ fn on_the_seeds_routine_tab(
             workspace.load_catalog("live", generation, cx);
         });
         settle(cx);
+        check(&workspace, cx);
+        quit(workspace, cx);
+    });
+}
+
+/// Opens the seed's `dbdelve_dev.account_label` from the catalog read over the
+/// connection `variable` names, and hands `check` its tab in front.
+fn on_the_seeds_routine_tab(
+    cx: &mut TestAppContext,
+    engine: &str,
+    variable: &str,
+    check: impl FnOnce(&Entity<Workspace>, &mut VisualTestContext),
+) {
+    on_the_seed(cx, engine, variable, |workspace, cx| {
         let target = workspace.read_with(cx, |workspace, _| {
             let CatalogState::Loaded(catalog, _) = &workspace.profile().unwrap().catalog else {
                 panic!("the catalog is read");
@@ -4500,8 +4521,53 @@ fn on_the_seeds_routine_tab(
             })
         });
         settle(cx);
-        check(&workspace, cx);
-        quit(workspace, cx);
+        check(workspace, cx);
+    });
+}
+
+#[gpui::test]
+#[ignore = "requires the repository development database configured through dbdelve_MARIADB_URL"]
+fn live_a_mariadb_preview_loads_rows_then_both_directions_of_keys(cx: &mut TestAppContext) {
+    on_the_seed(cx, "mariadb", "dbdelve_MARIADB_URL", |workspace, cx| {
+        let id = begin_table_preview(workspace, cx, "dbdelve_dev", "orders");
+        workspace.read_with(cx, |workspace, _| {
+            let session = &workspace.profile().unwrap().session;
+            assert!(session.running(Tab::Object(id)));
+            assert!(!session.structure_requests.contains_key(&id));
+        });
+        settle(cx);
+        let grid = relation_grid(workspace, cx, id);
+        let mut accounts = first_column(&grid, cx);
+        accounts.sort();
+        assert_eq!(accounts, ["1", "1", "2"]);
+        let parent = begin_table_preview(workspace, cx, "dbdelve_dev", "accounts");
+        settle(cx);
+        workspace.read_with(cx, |workspace, _| {
+            let session = &workspace.profile().unwrap().session;
+            let loaded = |id| {
+                let tab = session.objects.iter().find(|tab| tab.id == id).unwrap();
+                let ObjectBody::Relation {
+                    structure: crate::StructureState::Loaded(structure),
+                    ..
+                } = &tab.body
+                else {
+                    panic!("the structure should follow the preview");
+                };
+                structure
+            };
+            assert!(
+                loaded(id)
+                    .foreign_keys
+                    .iter()
+                    .any(|key| key.referenced_table == "accounts" && key.column == "account_id")
+            );
+            assert!(
+                loaded(parent)
+                    .referenced_by
+                    .iter()
+                    .any(|key| key.table == "orders" && key.column == "account_id")
+            );
+        });
     });
 }
 
@@ -5643,7 +5709,7 @@ fn a_raw_filter_offers_its_own_databases_enum_values(cx: &mut TestAppContext) {
             let Tab::Object(id) = workspace.profile().unwrap().session.active else {
                 panic!("the table's tab is in front");
             };
-            workspace.load_structure(id, "main".into(), "tickets".into(), cx);
+            workspace.load_structure(id, cx);
             let session = &workspace.profile().unwrap().session;
             session.completion_columns.forget("other");
         });
@@ -14490,6 +14556,30 @@ fn as_mysql(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> String
         workspace.rebuild_connections(cx);
         id
     })
+}
+
+#[gpui::test]
+fn a_mysql_preview_gets_the_session_before_the_catalog_scan(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, FIVE_BIRDS);
+        as_mysql(&workspace, cx);
+        let id = begin_table_preview(&workspace, cx, "main", "birds");
+        workspace.read_with(cx, |workspace, _| {
+            let session = &workspace.profile().unwrap().session;
+            assert!(session.running(Tab::Object(id)));
+            assert!(!session.structure_requests.contains_key(&id));
+        });
+        settle(cx);
+        let grid = relation_grid(&workspace, cx, id);
+        assert_eq!(first_column(&grid, cx), ["1", "2", "3", "4", "5"]);
+        workspace.update(cx, |workspace, _| {
+            let profile = workspace.profile_mut().unwrap();
+            assert!(profile.session.structure_requests.remove(&id).is_some());
+            // Forgetting the catalog on refresh must not defer an update to old keys.
+            assert!(!profile.structure_after_preview(id));
+        });
+        quit(workspace, cx);
+    });
 }
 
 #[gpui::test]
