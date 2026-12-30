@@ -26542,7 +26542,7 @@ agent_visible = {visible}
 
 #[cfg(unix)]
 #[gpui::test]
-fn agent_files_remembered_tab_rechecks_content_on_restart(cx: &mut TestAppContext) {
+fn agent_files_remembered_tab_reads_a_file_rewritten_before_a_restart(cx: &mut TestAppContext) {
     use crate::agent::Status;
     store::tests::with_home(|| {
         let dir = tempfile::tempdir().unwrap();
@@ -26574,8 +26574,9 @@ fn agent_files_remembered_tab_rechecks_content_on_restart(cx: &mut TestAppContex
         cx.executor().allow_parking();
         settle(cx);
         let answer = inject_sql(&workspace, cx, "Files", &sql);
-        let refused = answer_of(cx, &answer);
-        assert_eq!(refused.status, Status::RefusedByGate, "{}", refused.text);
+        let fresh = answer_of(cx, &answer);
+        assert_eq!(fresh.status, Status::Executed, "{}", fresh.text);
+        assert!(fresh.text.contains("84"));
         quit(workspace, cx);
     });
 }
@@ -26671,7 +26672,7 @@ fn chat_data_files_unavailable_id_collision_leaves_access_off(cx: &mut TestAppCo
 
 #[cfg(unix)]
 #[gpui::test]
-fn chat_data_files_stale_source_blocks_an_unrelated_grant(cx: &mut TestAppContext) {
+fn chat_data_files_missing_source_does_not_block_an_unrelated_grant(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_agent_files(cx, false);
         let dir = tempfile::tempdir().unwrap();
@@ -26688,19 +26689,15 @@ fn chat_data_files_stale_source_blocks_an_unrelated_grant(cx: &mut TestAppContex
             settle(cx);
         };
         attach(cx, &first);
-        std::fs::write(&first, "n\n1234\n").unwrap();
-        attach(cx, &second);
-        let disk = store::peek_profiles(&[]).unwrap();
-        assert_eq!(disk.profiles[2].file_grants.len(), 1);
-        assert_eq!(
-            disk.profiles[2].file_grants[0].path,
-            first.canonicalize().unwrap()
-        );
-        attach(cx, &first);
+        std::fs::remove_file(&first).unwrap();
         attach(cx, &second);
         let disk = store::peek_profiles(&[]).unwrap();
         assert_eq!(disk.profiles.len(), 3);
+        // The missing file keeps its grant, for when its drive is back.
         assert_eq!(disk.profiles[2].file_grants.len(), 2);
+        workspace.read_with(cx, |w, _| {
+            assert!(w.profiles[2].checked_agent_refusal().is_none())
+        });
         quit(workspace, cx);
     });
 }
@@ -27561,6 +27558,7 @@ fn agent_files_require_consent_and_feed_a_dashboard_through_mcp(cx: &mut TestApp
         settle(cx);
         let (tab, a) = active_file(cx);
         assert!(list(cx).contains("Share open files"));
+        assert!(list(cx).contains("1 more file is open but not shared"));
         assert!(tables(cx).starts_with("status: refused_by_gate"));
         click_selector(cx, "agent-chat");
         click_selector(cx, "chat-mcp");
@@ -27671,14 +27669,211 @@ fn agent_files_require_consent_and_feed_a_dashboard_through_mcp(cx: &mut TestApp
         );
         workspace.read_with(cx, |w, _| assert!(!w.agent.lanes.contains_key("files")));
         std::fs::remove_file(&second).unwrap();
-        assert!(list(cx).contains("moved"));
-        assert!(tables(cx).contains("moved"));
+        assert!(list(cx).contains("1 shared file is moved"));
+        let listed = tables(cx);
+        assert!(
+            listed.contains("moved") && listed.contains(&a),
+            "one missing file must not hide the others: {listed}"
+        );
+        assert!(query(cx, &format!("SELECT sum(amount) FROM {a}")).contains("42"));
         workspace.update_in(cx, |w, window, cx| w.close_buffer(tab2, window, cx));
         settle(cx);
         assert!(tables(cx).contains(&a));
         workspace.update_in(cx, |w, window, cx| w.close_buffer(tab, window, cx));
         settle(cx);
         assert!(list(cx).contains("unavailable"));
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn agent_files_opened_by_path_reach_a_dashboard_and_stay_shared(cx: &mut TestAppContext) {
+    use crate::agent::{
+        policy::{PolicyLevel, PolicyRow},
+        shim::testing::standalone_session,
+    };
+    use serde_json::json;
+    store::tests::with_home(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for n in 1..=8 {
+            std::fs::write(
+                root.join(format!("month_{n}.csv")),
+                format!("id,amount\n1,{n}\n"),
+            )
+            .unwrap();
+        }
+        std::fs::write(root.join("broken.parquet"), "malformed").unwrap();
+        let shop = root.join("shop.duckdb");
+        duckdb::Connection::open(&shop)
+            .unwrap()
+            .execute_batch("CREATE TABLE clients AS SELECT 1 AS id, 'Robin' AS client")
+            .unwrap();
+        let (workspace, cx) = launch_agent_files(cx, false);
+        workspace.update(cx, |w, cx| {
+            w.set_agent_policy(PolicyRow::OpenTabs, PolicyLevel::Auto, cx)
+        });
+        let call = standalone_session(crate::agent::socket_path().unwrap());
+        let ask = json!({"paths": [root, root.join("missing.csv")]});
+
+        // Nothing is shared by asking, nor by a no.
+        let task = call("open_files", ask.clone());
+        drive_until(cx, |cx| !pending_calls(&workspace, cx).is_empty());
+        workspace.read_with(cx, |w, _| assert_eq!(w.profiles.len(), 2));
+        assert!(cx.debug_bounds("dashboard-sample-report").is_some());
+        workspace.update(cx, |w, cx| w.deny_front_approval(cx));
+        let denied = dashboard_mcp_reply(&workspace, cx, task);
+        assert!(denied.starts_with("status: rejected"), "{denied}");
+        workspace.read_with(cx, |w, _| assert_eq!(w.profiles.len(), 2));
+
+        let task = call("open_files", ask.clone());
+        drive_until(cx, |cx| !pending_calls(&workspace, cx).is_empty());
+        approve_front(cx);
+        let opened = dashboard_mcp_reply(&workspace, cx, task);
+        assert!(opened.starts_with("status: executed"), "{opened}");
+        assert!(opened.contains("Chat files") && opened.contains("missing.csv"));
+        assert!(
+            opened.contains("Could not read shared file file_broken_"),
+            "{opened}"
+        );
+        let table = |stem: &str| {
+            let start = opened
+                .find(&format!("file_{stem}_"))
+                .unwrap_or_else(|| panic!("{stem}: {opened}"));
+            opened[start..].split('"').next().unwrap().to_owned()
+        };
+        let months: Vec<_> = (1..=8).map(|n| table(&format!("month_{n}"))).collect();
+        let clients = table("shop");
+        assert!(clients.ends_with("__clients"), "{opened}");
+        let union = months
+            .iter()
+            .map(|name| format!("SELECT * FROM {name}"))
+            .collect::<Vec<_>>()
+            .join(" UNION ALL ");
+        let total = format!(
+            "SELECT client, sum(amount) AS total FROM ({union}) JOIN {clients} USING (id) GROUP BY client"
+        );
+        let read = |cx: &mut VisualTestContext| {
+            let args = json!({"connection": "Chat files", "sql": total, "preview": true});
+            dashboard_mcp_reply(&workspace, cx, call("execute_sql", args))
+        };
+        let preview = read(cx);
+        assert!(preview.contains(r#"["Robin",36]"#), "{preview}");
+        let result = preview
+            .lines()
+            .last()
+            .unwrap()
+            .strip_prefix("DBDelve result_id: ")
+            .unwrap_or_else(|| panic!("{preview}"));
+        let board = json!({"connection": "Chat files", "result_ids": [result],
+            "layout": r#"{"title":"Sales","cards":[{"kind":"table","title":"Total"}]}"#});
+        let board = dashboard_mcp_reply(&workspace, cx, call("render_dashboard", board));
+        assert!(board.starts_with("status: executed"), "{board}");
+        workspace.read_with(cx, |w, _| assert_eq!(w.board().unwrap().title(), "Sales"));
+
+        // DuckDB's own words are what lets an agent correct its SQL.
+        let typo =
+            json!({"connection": "Chat files", "sql": format!("SELECT amont FROM {}", months[0])});
+        let typo = dashboard_mcp_reply(&workspace, cx, call("execute_sql", typo));
+        assert!(typo.contains("amont") && typo.contains("amount"), "{typo}");
+
+        // What was approved is not asked about again.
+        let again = dashboard_mcp_reply(&workspace, cx, call("open_files", ask.clone()));
+        assert!(again.starts_with("status: executed"), "{again}");
+
+        // Tonight's export replaces a file, mid-session and across a restart.
+        std::fs::remove_file(root.join("month_1.csv")).unwrap();
+        std::fs::write(root.join("month_1.csv"), "id,amount\n1,101\n").unwrap();
+        assert!(read(cx).contains(r#"["Robin",136]"#));
+        std::fs::write(root.join("month_2.csv"), "id,amount\n1,202\n").unwrap();
+        std::fs::remove_file(root.join("broken.parquet")).unwrap();
+        let (workspace, cx) = relaunch_closing(workspace, cx);
+        cx.executor().allow_parking();
+        settle(cx);
+        let answer = inject_sql(&workspace, cx, "Chat files", &total);
+        let answer = answer_of(cx, &answer);
+        assert!(answer.text.contains(r#"["Robin",336]"#), "{}", answer.text);
+        // One that was not there at launch is said to be missing, not left out.
+        let listed = standalone_session(crate::agent::socket_path().unwrap())(
+            "list_tables",
+            json!({"connection": "Chat files", "schema": "main"}),
+        );
+        let listed = dashboard_mcp_reply(&workspace, cx, listed);
+        assert!(
+            listed.contains("Shared file broken.parquet was missing"),
+            "{listed}"
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn agent_files_a_chat_agent_opens_join_that_chat_only_once_approved(cx: &mut TestAppContext) {
+    use super::acp::Connection;
+    use crate::agent::shim::testing::call_through_chat_shim;
+    use serde_json::json;
+    use tokio::sync::mpsc;
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_agent_files(cx, false);
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().canonicalize().unwrap().join("exports");
+        std::fs::create_dir(&folder).unwrap();
+        for name in ["a.csv", "b.csv"] {
+            std::fs::write(folder.join(name), "n\n21\n").unwrap();
+        }
+        let later = dir.path().join("later.csv");
+        std::fs::write(&later, "n\n7\n").unwrap();
+        click_selector(cx, "agent-chat");
+        click_selector(cx, "agent-chat-input");
+        cx.simulate_input(&format!("Dashboard from {}, please", folder.display()));
+        click_selector(cx, "send-chat");
+        settle(cx);
+        let prompt = platform_prompt(cx).unwrap();
+        assert!(
+            prompt.contains("a.csv") && prompt.contains("b.csv"),
+            "{prompt}"
+        );
+        answer_platform_prompt(cx, "Share this session");
+        settle(cx);
+        let (prompts, mut sent) = mpsc::channel(1);
+        let (_peer, events) = mpsc::channel(4);
+        workspace.update(cx, |w, cx| {
+            w.chat
+                .as_mut()
+                .unwrap()
+                .listen(Connection { prompts, events }, cx)
+        });
+        click_selector(cx, "send-chat");
+        let prompt = sent.try_recv().unwrap();
+        assert!(
+            prompt.starts_with("Dashboard from 2 attached files, please")
+                && prompt.contains("file_a_")
+                && prompt.contains("file_b_"),
+            "{prompt}"
+        );
+        let key = workspace.read_with(cx, |w, _| w.chat_read_session().unwrap().to_owned());
+        let task = call_through_chat_shim(
+            crate::agent::socket_path().unwrap(),
+            "open_files",
+            json!({"paths": [later]}),
+            key.clone(),
+        );
+        drive_until(cx, |cx| !pending_calls(&workspace, cx).is_empty());
+        approve_front(cx);
+        let opened = dashboard_mcp_reply(&workspace, cx, task);
+        assert!(opened.starts_with("status: executed"), "{opened}");
+        let start = opened.find("file_later_").unwrap();
+        let name = opened[start..].split('"').next().unwrap();
+        let read = call_through_chat_shim(
+            crate::agent::socket_path().unwrap(),
+            "execute_sql",
+            json!({"connection": "Chat files", "sql": format!("SELECT n FROM {name}")}),
+            key,
+        );
+        let read = dashboard_mcp_reply(&workspace, cx, read);
+        assert!(read.contains("[7]"), "{read}");
         quit(workspace, cx);
     });
 }

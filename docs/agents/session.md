@@ -341,7 +341,8 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   `Profile::agent_visible` is false for every profile, including each one
   written before the flag existed. The dedicated Chat files connection
   becomes visible only after the user confirms the selected files and
-  whether to remember them. Apply that change under the profile save lock,
+  whether to remember them, or approves an agent's `open_files`, which
+  remembers them. Apply that change under the profile save lock,
   invalidate old agent calls and capture the exact file identities in chat.
   File grants never imply consent to save or replay past messages.
   For existing profiles, `Command::ShowToAgents` opens the

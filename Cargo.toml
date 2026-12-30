@@ -160,6 +160,9 @@ mysql = { version = "28.0.3", default-features = false, features = [
 # but receives readable WKT rather than binary rendered as hexadecimal.
 geozero = { version = "=0.15.1", default-features = false, features = ["with-wkb"] }
 hex = "=0.4.3"
+# Matching only, for a pattern an agent is given in place of file names: the
+# walk is DBDelve's own, so it is bounded. Pinned to the version already locked.
+glob = "=0.3.4"
 # The row panel's map reads the WKT the boundary renders. The version geozero
 # already compiles, with the features it already turns on.
 wkt = "=0.14.0"

@@ -173,13 +173,28 @@ impl Connection {
 
     /// Build plain tables before accepting any agent SQL. A view would
     /// preserve its source SQL and need external access on every SELECT.
+    ///
+    /// `sql` is the statement about to run: only the files it names are read,
+    /// so forty shared exports cost a query on one of them nothing. One that
+    /// names none may still reach any through a function, and gets them all
+    /// rather than a table that looks empty. `None` reads names and types only.
+    ///
+    /// Also what is wrong with each file that could not be read. Only a
+    /// statement that names such a file fails for it.
     pub(super) fn open_agent_files(
         files: &[super::data_file::DataFile],
+        sql: Option<&str>,
         timeout: u32,
-    ) -> Result<Self, DbError> {
+    ) -> Result<(Self, Vec<String>), DbError> {
         if files.is_empty() {
             return Err(plain_error("No files shared.".into()));
         }
+        let named: Vec<_> = files
+            .iter()
+            .map(|file| sql.is_some_and(|sql| file.named_in(sql)))
+            .collect();
+        let selective = named.contains(&true);
+        let mut problems = Vec::new();
         let failed = |_| plain_error("Could not isolate the shared files in DuckDB.".into());
         // Deliberately skip open_with: read_xlsx uses Rust I/O outside
         // DuckDB's filesystem restrictions. Never register it here.
@@ -202,19 +217,34 @@ impl Connection {
         {
             let _deadline = instance.deadline();
             let db = lock(&instance.connection)?;
-            for file in files {
-                file.import(&db)?;
+            let mut opened = Vec::new();
+            for (file, named) in files.iter().zip(named) {
+                if selective && !named {
+                    continue;
+                }
+                match file.import(&db, sql.is_some()) {
+                    Ok(()) => opened.push(file),
+                    Err(error) if selective => return Err(error),
+                    Err(error) => problems.push(error.message),
+                }
+            }
+            if opened.is_empty() {
+                return Err(plain_error(problems.join(" ")));
             }
             // Fail the entire open if even one setting is unavailable.
-            // READ ONLY protects ordinary tables, unlike TEMP tables.
             db.execute_batch(
                 "SET enable_external_access=false;
-                 SET lock_configuration=true;
-                 BEGIN TRANSACTION READ ONLY",
+                 SET lock_configuration=true",
             )
             .map_err(failed)?;
+            for file in opened {
+                file.expose(&db)?;
+            }
+            // READ ONLY protects ordinary tables, unlike TEMP tables.
+            db.execute_batch("BEGIN TRANSACTION READ ONLY")
+                .map_err(failed)?;
         }
-        Ok(instance)
+        Ok((instance, problems))
     }
 
     fn from_connection(
@@ -2419,7 +2449,11 @@ mod tests {
         std::fs::write(&other, "id,score\n2,999\n").unwrap();
         let file = DataFile::picked(&picked).unwrap();
         let name = &file.relation;
-        let open = || Connection::open_agent_files(std::slice::from_ref(&file), 30).unwrap();
+        let open = || {
+            Connection::open_agent_files(std::slice::from_ref(&file), Some(""), 30)
+                .unwrap()
+                .0
+        };
         let user = memory(
             "CREATE TABLE private AS SELECT 7 AS n; CREATE VIEW personal AS SELECT * FROM private",
         );
@@ -2471,84 +2505,127 @@ mod tests {
             [[Some("999")]]
         );
         std::fs::write(&picked, "id,score\n1,100\n").unwrap();
-        assert!(!file.current());
         assert_eq!(DataFile::picked(&picked).unwrap().relation, *name);
-        assert!(Connection::open_agent_files(std::slice::from_ref(&file), 30).is_err());
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    #[test]
-    fn agent_files_xattr_change_preserves_access_but_restoring_mtime_cannot_hide_an_edit() {
-        use std::os::fd::AsRawFd;
-        use std::os::unix::fs::MetadataExt;
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("amounts.csv");
-        std::fs::write(&path, "amount\n42\n").unwrap();
-        let file = crate::db::data_file::DataFile::picked(&path).unwrap();
-        let open = || Connection::open_agent_files(std::slice::from_ref(&file), 30);
-        let stamp = || {
-            let m = path.metadata().unwrap();
-            (m.ctime(), m.ctime_nsec())
-        };
-        let before = stamp();
-        let mtime = path.metadata().unwrap().modified().unwrap();
-        let handle = std::fs::File::open(&path).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        let name = c"user.dbdelve.lastused";
-        let value = b"1";
-        // SAFETY: handle and both buffers live through fsetxattr, and
-        // the supplied byte count is exactly the value's length.
-        let result = unsafe {
-            #[cfg(target_os = "linux")]
-            {
-                libc::fsetxattr(
-                    handle.as_raw_fd(),
-                    name.as_ptr(),
-                    value.as_ptr().cast(),
-                    value.len(),
-                    0,
-                )
-            }
-            #[cfg(target_os = "macos")]
-            {
-                libc::fsetxattr(
-                    handle.as_raw_fd(),
-                    name.as_ptr(),
-                    value.as_ptr().cast(),
-                    value.len(),
-                    0,
-                    0,
-                )
-            }
-        };
-        assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
-        let changed = stamp();
-        assert_ne!(before, changed);
-        assert_eq!(path.metadata().unwrap().modified().unwrap(), mtime);
-        assert!(file.current());
-        let sql = format!("SELECT amount FROM {}", file.relation);
         assert_eq!(
-            cells(&open().unwrap().query(&sql, Fetch::default()).unwrap()),
-            [[Some("42")]]
+            cells(&open().query(&sql, Fetch::default()).unwrap()),
+            [[Some("100")]]
         );
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        std::fs::write(&path, "amount\n99\n").unwrap();
-        handle.set_modified(mtime).unwrap();
-        assert_eq!(path.metadata().unwrap().modified().unwrap(), mtime);
-        assert_ne!(stamp(), changed);
-        assert!(open().is_err());
-        assert!(!file.current());
     }
 
     #[test]
-    fn agent_files_remember_failed_imports_until_reopened() {
+    fn agent_files_read_what_the_path_holds_now_and_only_the_files_named() {
+        use crate::db::data_file::DataFile;
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("invalid.parquet");
-        std::fs::write(&path, "malformed").unwrap();
-        let file = crate::db::data_file::DataFile::picked(&path).unwrap();
-        assert!(file.current());
-        assert!(Connection::open_agent_files(std::slice::from_ref(&file), 30).is_err());
-        assert!(!file.current());
+        let path = |name: &str| dir.path().join(name);
+        for (name, text) in [
+            ("a.csv", "n\n1\n"),
+            ("b.csv", "n\n2\n"),
+            ("broken.parquet", "malformed"),
+        ] {
+            std::fs::write(path(name), text).unwrap();
+        }
+        let files =
+            ["a.csv", "b.csv", "broken.parquet"].map(|n| DataFile::picked(&path(n)).unwrap());
+        let read = |sql: &str| {
+            let (db, problems) = Connection::open_agent_files(&files, Some(sql), 30)?;
+            Ok::<_, DbError>((db.query(sql, Fetch::default())?, problems))
+        };
+        let a = format!("SELECT n FROM {}", files[0].relation);
+        let (rows, problems) = read(&a).unwrap();
+        assert_eq!(cells(&rows), [[Some("1")]]);
+        assert!(problems.is_empty(), "a broken file nobody asked for");
+        // Case folds in an identifier, so it folds in the search for one.
+        assert_eq!(cells(&read(&a.to_uppercase()).unwrap().0), [[Some("1")]]);
+        std::fs::write(path("a.csv"), "n\n100\n200\n").unwrap();
+        assert_eq!(cells(&read(&a).unwrap().0), [[Some("100")], [Some("200")]]);
+        let error = read(&format!("SELECT * FROM {}", files[2].relation)).unwrap_err();
+        assert!(
+            error.message.contains(&files[2].relation),
+            "{}",
+            error.message
+        );
+        assert!(!error.message.contains(dir.path().to_str().unwrap()));
+        // A name put together by a function finds rows, not an empty table.
+        let (head, tail) = files[1].relation.split_at(9);
+        let built = format!("SELECT n FROM query_table('{head}' || '{tail}')");
+        let (rows, problems) = read(&built).unwrap();
+        assert_eq!(cells(&rows), [[Some("2")]]);
+        assert_eq!(problems.len(), 1);
+        let (db, problems) = Connection::open_agent_files(&files, None, 30).unwrap();
+        assert_eq!(db.catalog().unwrap().schemas[0].relations.len(), 2);
+        assert!(problems[0].contains(&files[2].relation), "{problems:?}");
+        assert!(Connection::open_agent_files(&files[2..], None, 30).is_err());
+    }
+
+    #[test]
+    fn agent_files_attach_duckdb_databases_read_only_beside_data_files() {
+        use crate::db::data_file::DataFile;
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        let outside = path("outside.csv");
+        std::fs::write(&outside, "n\n7\n").unwrap();
+        for (name, sql) in [
+            (
+                "shop.duckdb",
+                format!(
+                    "CREATE TABLE orders AS SELECT 1 AS id, 42 AS amount;
+                     CREATE SCHEMA crm; CREATE TABLE crm.\"Big Clients\" AS SELECT 1 AS id, 'Robin' AS who;
+                     CREATE VIEW doubled AS SELECT amount * 2 AS amount FROM orders;
+                     CREATE VIEW leak AS SELECT * FROM read_csv('{}')",
+                    outside.display()
+                ),
+            ),
+            ("old.db", "CREATE TABLE orders AS SELECT 9 AS amount".to_owned()),
+        ] {
+            duckdb::Connection::open(path(name)).unwrap().execute_batch(&sql).unwrap();
+        }
+        std::fs::write(path("rates.csv"), "id,rate\n1,2\n").unwrap();
+        let files =
+            ["shop.duckdb", "old.db", "rates.csv"].map(|n| DataFile::picked(&path(n)).unwrap());
+        let [shop, old, rates] = files.each_ref().map(|f| f.relation.as_str());
+        // Open in the user's own window as well, with a commit still in the WAL.
+        let users = duckdb::Connection::open(path("shop.duckdb")).unwrap();
+        users
+            .execute_batch("SET checkpoint_threshold='1GB'; UPDATE orders SET amount = 43")
+            .unwrap();
+        let query = |sql: &str| {
+            let (db, _) = Connection::open_agent_files(&files, Some(sql), 30)?;
+            db.query(sql, Fetch::default())
+        };
+        let joined = format!(
+            "SELECT o.amount * r.rate + p.amount, c.who, d.amount
+             FROM {shop}__orders o JOIN {rates} r USING (id)
+             JOIN \"{shop}__crm__Big Clients\" c USING (id), {old}__orders p, {shop}__doubled d"
+        );
+        assert_eq!(
+            cells(&query(&joined).unwrap()),
+            [[Some("95"), Some("Robin"), Some("86")]]
+        );
+        for sql in [
+            format!("INSERT INTO {shop}.main.orders VALUES (2, 1)"),
+            format!("SELECT * FROM {shop}__leak"),
+            format!("SELECT * FROM {shop}.main.leak"),
+            format!("DROP TABLE {shop}.main.orders"),
+        ] {
+            assert!(query(&sql).is_err(), "{sql}");
+        }
+        let (db, problems) = Connection::open_agent_files(&files, None, 30).unwrap();
+        assert!(problems.is_empty(), "{problems:?}");
+        let catalog = db.catalog().unwrap();
+        let names: Vec<_> = catalog.schemas[0]
+            .relations
+            .iter()
+            .map(|r| r.name.as_str())
+            .collect();
+        assert!(
+            names.contains(&format!("{shop}__orders").as_str()),
+            "{names:?}"
+        );
+        assert!(
+            names.contains(&format!("{old}__orders").as_str()),
+            "{names:?}"
+        );
+        assert!(names.contains(&rates), "{names:?}");
     }
 
     #[test]
@@ -2556,7 +2633,8 @@ mod tests {
         let file =
             crate::db::data_file::DataFile::picked(std::path::Path::new(&fixture("facturas.xlsx")))
                 .unwrap();
-        let db = Connection::open_agent_files(std::slice::from_ref(&file), 30).unwrap();
+        let (db, _) =
+            Connection::open_agent_files(std::slice::from_ref(&file), Some(""), 30).unwrap();
         let result = db
             .query(
                 &format!(

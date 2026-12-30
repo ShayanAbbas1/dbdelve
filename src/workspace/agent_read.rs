@@ -355,6 +355,13 @@ pub(crate) enum AgentWork {
     /// The engine's EXPLAIN of the agent's statement, already composed and
     /// already judged by the gate as this exact text.
     Explain { statement: String },
+    /// What `open_files` opened: each file's table, by the name a person gives
+    /// the file, for the tables and columns to be read back.
+    /// `report` is what the user or the agent should also know, a line each.
+    Files {
+        opened: Vec<(String, String)>,
+        report: String,
+    },
 }
 
 impl AgentWork {
@@ -368,6 +375,7 @@ impl AgentWork {
             AgentWork::Search { .. } => Tool::SearchSchema,
             AgentWork::Routine { .. } => Tool::DescribeRoutine,
             AgentWork::Explain { .. } => Tool::ExplainQuery,
+            AgentWork::Files { .. } => Tool::OpenFiles,
         }
     }
 
@@ -387,6 +395,7 @@ impl AgentWork {
             AgentWork::Databases
             | AgentWork::Catalog { .. }
             | AgentWork::Structure { .. }
+            | AgentWork::Files { .. }
             | AgentWork::Search { .. }
             | AgentWork::Routine { .. } => None,
         }
@@ -440,6 +449,7 @@ fn no_longer_admitted(
         | AgentWork::Catalog { .. }
         | AgentWork::Structure { .. }
         | AgentWork::Search { .. }
+        | AgentWork::Files { .. }
         | AgentWork::Routine { .. } => return schema_denied(),
     };
     let version = waiting
@@ -673,7 +683,7 @@ fn shaped(
     mut result: QueryResult,
     outcome: Option<Result<Box<chat_result::ResultSet>, String>>,
     preview: bool,
-    files: bool,
+    files: Option<&str>,
     fallback: Option<&str>,
 ) -> Shaped {
     // Keep the audit and coverage based on the original read. Only convert
@@ -722,17 +732,12 @@ fn shaped(
         note
     };
     let combined;
-    let note = if files || fallback.is_some() || prefix.is_some() {
-        combined = [
-            files.then_some(crate::db::data_file::FILES_NOTE),
-            note,
-            prefix.as_deref(),
-            fallback,
-        ]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let note = if files.is_some() || fallback.is_some() || prefix.is_some() {
+        combined = [files, note, prefix.as_deref(), fallback]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" ");
         Some(combined.as_str())
     } else {
         note
@@ -1019,11 +1024,24 @@ impl Workspace {
                 }
             };
         let mut reused = cached.is_some();
-        let files = config.lives_with_its_connection();
+        // What is wrong with the shared files that could not be read, for the
+        // answer to say. Filled by the open, read by the work after it.
+        let files = config
+            .lives_with_its_connection()
+            .then(|| Arc::new(std::sync::OnceLock::<Vec<String>>::new()));
         let mut opening = match cached {
-            _ if files => {
+            _ if let Some(problems) = files.clone() => {
+                let sql = work.sql();
                 let mut inputs = Vec::new();
+                let mut absent = Vec::new();
                 if let Some(profile) = self.sole_profile(profile_id) {
+                    // A list has to say what it lacks; a query that ran did
+                    // not need it.
+                    if sql.is_none() {
+                        absent.extend(profile.absent_files().map(|name| {
+                            format!("Shared file {name} was missing when DBDelve started. Open it again with open_files.")
+                        }));
+                    }
                     let mut seen = std::collections::HashSet::new();
                     inputs.extend(
                         profile
@@ -1034,7 +1052,11 @@ impl Workspace {
                 }
                 let timeout = agent_timeout(config.statement_timeout());
                 spawn_blocking(cx.background_executor(), move || {
-                    Connection::open_agent_files(&inputs, timeout).map(|db| (db, Vec::new()))
+                    let (db, mut found) =
+                        Connection::open_agent_files(&inputs, sql.as_deref(), timeout)?;
+                    found.extend(absent);
+                    _ = problems.set(found);
+                    Ok((db, Vec::new()))
                 })
             }
             Some(cached) => gpui::Task::ready(Ok(cached)),
@@ -1065,6 +1087,7 @@ impl Workspace {
                     }
                     let (ran, lost) = spawn_blocking(cx.background_executor(), {
                         let (work, cancel) = (work.clone(), cancel.clone());
+                        let files = files.clone();
                         let origin =
                             capture.map(|(unavailable, preview, limit, kept_default)| ChatRead {
                                 kept_default,
@@ -1075,8 +1098,12 @@ impl Workspace {
                                 preview,
                             });
                         move || {
-                            let ran =
-                                run_work(work, connection, hidden, &cancel, engine, origin, files);
+                            let problems = files.as_ref().map(|problems| {
+                                problems.get().map(Vec::as_slice).unwrap_or_default()
+                            });
+                            let ran = run_work(
+                                work, connection, hidden, &cancel, engine, origin, problems,
+                            );
                             // Asked only of a connection that sat idle between
                             // calls and then failed: the driver learns the
                             // server dropped it from the statement that finds
@@ -1247,10 +1274,7 @@ impl Workspace {
                 // Even an error from an extension catalog can name the
                 // user's home directory when external access is disabled.
                 let text = if lane.opened_from.lives_with_its_connection() {
-                    format!(
-                        "Could not run this read. {} Use list_tables for available names. External access is disabled.",
-                        crate::db::data_file::FILES_NOTE
-                    )
+                    file_error_text(&error.message)
                 } else {
                     scrubbed(&error.message, &hidden)
                 };
@@ -1540,7 +1564,94 @@ struct ChatRead {
     kept_default: bool,
 }
 
-/// The blocking half of any call: what `work` asks, on `connection`.
+/// What an agent is told of a failed read of shared files. What DuckDB says of
+/// the statement is what lets it correct the statement; anything about the
+/// file system can name a directory of the user's, so none of that is passed on.
+fn file_error_text(message: &str) -> String {
+    let about_the_statement = [
+        "Binder Error",
+        "Catalog Error",
+        "Parser Error",
+        "Conversion Error",
+        "Out of Range Error",
+        "Invalid Input Error",
+    ]
+    .iter()
+    .any(|class| message.starts_with(class));
+    let names_a_place = message.contains("/dev/fd/")
+        || store::home().is_ok_and(|home| message.contains(&*home.to_string_lossy()));
+    if about_the_statement && !names_a_place {
+        return message.to_owned();
+    }
+    format!(
+        "Could not run this read. {} Use list_tables for available names. External access is disabled.",
+        crate::db::data_file::FILES_NOTE
+    )
+}
+
+/// The tables and columns of the files just opened, so an agent can write its
+/// first query without another call. Columns are left out where they would
+/// not fit, and described as such, rather than files.
+fn opened_files(
+    connection: &Connection,
+    opened: &[(String, String)],
+    cancel: &CancelToken,
+) -> Result<Listing, DbError> {
+    let columns = connection.query(
+        "SELECT table_name, column_name, data_type FROM duckdb_columns()
+         WHERE NOT internal AND database_name = current_database() AND schema_name = 'main'
+         ORDER BY table_name, column_index",
+        cancel,
+        Fetch::default(),
+    )?;
+    let mut tables: Vec<(&str, Vec<[&str; 2]>)> = Vec::new();
+    for row in &columns.rows {
+        let cell = |at| row.get(at).unwrap_or_default();
+        if tables.last().is_none_or(|(name, _)| *name != cell(0)) {
+            tables.push((cell(0), Vec::new()));
+        }
+        if let Some((_, columns)) = tables.last_mut() {
+            columns.push([cell(1), cell(2)]);
+        }
+    }
+    let mut lines = Vec::new();
+    let mut spent = 0;
+    let mut left_out = 0;
+    for (relation, label) in opened {
+        // A database's tables are the file's own name and theirs after it.
+        for (table, columns) in tables.iter().filter(|(table, _)| {
+            table
+                .strip_prefix(relation.as_str())
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with("__"))
+        }) {
+            let whole =
+                serde_json::json!({"table": table, "file": label, "columns": columns}).to_string();
+            let short = serde_json::json!({"table": table, "file": label}).to_string();
+            let line = if spent + whole.len() < result::RESULT_BUDGET / 2 {
+                whole
+            } else if spent + short.len() < result::RESULT_BUDGET * 3 / 4 {
+                short
+            } else {
+                left_out += 1;
+                continue;
+            };
+            spent += line.len() + 1;
+            lines.push(line);
+        }
+    }
+    let shown = lines.len();
+    let mut text = lines.join("\n");
+    text.push('\n');
+    if left_out > 0 {
+        text.push_str(&format!(
+            "{left_out} more tables: use list_tables with schema main.\n"
+        ));
+    }
+    Ok(Listing::shown(text, shown, shown + left_out))
+}
+
+/// The blocking half of any call: what `work` asks, on `connection`. `files` is
+/// set for shared files, to what is wrong with the ones that could not be read.
 fn run_work(
     work: AgentWork,
     connection: Connection,
@@ -1548,17 +1659,27 @@ fn run_work(
     cancel: &CancelToken,
     engine: Engine,
     origin: Option<ChatRead>,
-    files: bool,
+    files: Option<&[String]>,
 ) -> Ran {
-    let note = if files {
-        Some(crate::db::data_file::FILES_NOTE)
-    } else {
-        engine.agent_catalog_note()
-    };
-    match work {
-        AgentWork::Query { sql, .. } => {
-            read_on(connection, hidden, &sql, cancel, engine, origin, files)
+    let files_note = files.map(|problems| {
+        let mut note = crate::db::data_file::FILES_NOTE.to_owned();
+        for problem in problems {
+            note.push(' ');
+            note.push_str(problem);
         }
+        note
+    });
+    let note = files_note.as_deref().or(engine.agent_catalog_note());
+    let ran = match work {
+        AgentWork::Query { sql, .. } => read_on(
+            connection,
+            hidden,
+            &sql,
+            cancel,
+            engine,
+            origin,
+            files_note.as_deref(),
+        ),
         AgentWork::Databases => {
             let listed = list_databases(&connection, engine, cancel);
             Ran::Listed {
@@ -1568,7 +1689,18 @@ fn run_work(
             }
         }
         AgentWork::Catalog { schema } => {
-            list_on(connection, hidden, schema.as_deref(), note, cancel)
+            let listed = list(
+                &connection,
+                schema.as_deref(),
+                note,
+                files.is_some(),
+                cancel,
+            );
+            Ran::Listed {
+                connection,
+                hidden,
+                listed,
+            }
         }
         AgentWork::Explain { statement } => {
             explain_on(connection, hidden, &statement, cancel, engine)
@@ -1584,6 +1716,19 @@ fn run_work(
                 listed,
             }
         }
+        AgentWork::Files { opened, report } => {
+            let listed = opened_files(&connection, &opened, cancel).map(|mut listed| {
+                listed.text.push_str(&report);
+                listed.text.push_str(note.unwrap_or_default());
+                listed.text.push('\n');
+                Some(listed)
+            });
+            Ran::Listed {
+                connection,
+                hidden,
+                listed,
+            }
+        }
         AgentWork::Routine { schema, routine } => {
             let listed = routine_definitions(&connection, &schema, &routine, cancel);
             Ran::Listed {
@@ -1592,6 +1737,16 @@ fn run_work(
                 listed,
             }
         }
+    };
+    match ran {
+        // The file behind a name that is missing says more than the miss.
+        Ran::Listed {
+            listed: Ok(None), ..
+        } if files.is_some_and(|problems| !problems.is_empty()) => Ran::NotOpened(DbError {
+            message: files.unwrap_or_default().join(" "),
+            position: None,
+        }),
+        ran => ran,
     }
 }
 
@@ -1604,7 +1759,7 @@ fn read_on(
     cancel: &CancelToken,
     engine: Engine,
     origin: Option<ChatRead>,
-    files: bool,
+    files: Option<&str>,
 ) -> Ran {
     let reads_only = crate::sql::stoppable(engine, sql);
     let preview = origin.as_ref().is_some_and(|o| o.preview);
@@ -1794,28 +1949,13 @@ fn explain_on(
     }
 }
 
-/// The blocking half of a catalog call: read the catalog on the agent's
-/// connection and write it as the agent reads it. `schema` is `None` for the
-/// schemas and a name for the relations of that one.
-fn list_on(
-    connection: Connection,
-    hidden: Vec<String>,
-    schema: Option<&str>,
-    note: Option<&str>,
-    cancel: &CancelToken,
-) -> Ran {
-    let listed = list(&connection, schema, note, cancel);
-    Ran::Listed {
-        connection,
-        hidden,
-        listed,
-    }
-}
-
+/// The reply for a catalog call: `schema` is `None` for the schemas and a name
+/// for the relations of that one. `on_files` is a catalog of shared files.
 fn list(
     connection: &Connection,
     schema: Option<&str>,
     note: Option<&str>,
+    on_files: bool,
     cancel: &CancelToken,
 ) -> Result<Option<Listing>, DbError> {
     let mut catalog = connection.catalog_cancellable(&crate::db::Shown::everything(), cancel)?;
@@ -1841,9 +1981,17 @@ fn list(
         // Nothing is asked of the server for a schema that is not there.
         return Ok(None);
     };
+    // Shared files are opened without their rows here, so a count is not one.
+    if on_files {
+        for schema in &mut catalog.schemas {
+            for relation in &mut schema.relations {
+                (relation.rows, relation.size) = (None, None);
+            }
+        }
+    }
     // The estimate is optional, and the query behind it can need privileges
     // the catalog does not, so a failure here leaves the rows `null`.
-    if let Ok(sizes) = connection.sizes_for_schema_cancellable(schema, cancel) {
+    if !on_files && let Ok(sizes) = connection.sizes_for_schema_cancellable(schema, cancel) {
         catalog.set_sizes(&sizes);
     }
     // So are the routines: a server that refuses them still has its tables to
@@ -2542,6 +2690,22 @@ fn kind_name(kind: RelationKind) -> &'static str {
 mod tests {
     use super::*;
     use crate::db::{ColumnDefinition, ForeignKey, Index, NamedDefinition};
+
+    #[test]
+    fn a_file_read_error_names_the_mistake_and_never_a_place() {
+        let typo = "Binder Error: Referenced column \"amont\" not found";
+        assert_eq!(file_error_text(typo), typo);
+        for private in [
+            "IO Error: Cannot open file \"/srv/private/a.csv\"",
+            "Invalid Input Error: CSV Error on /dev/fd/9",
+        ] {
+            let told = file_error_text(private);
+            assert!(
+                !told.contains("/srv") && !told.contains("/dev/fd"),
+                "{told}"
+            );
+        }
+    }
 
     #[test]
     fn an_approved_read_is_not_audited_as_a_plain_read() {
@@ -3430,7 +3594,7 @@ mod tests {
             result,
             Some(Ok(Box::new(read))),
             true,
-            false,
+            None,
             None,
         );
         assert!(
@@ -3456,7 +3620,7 @@ mod tests {
             (*data).clone(),
             Some(Ok(Box::new(read))),
             true,
-            false,
+            None,
             None,
         );
         let sample = reply.capture.unwrap().sample_input();
@@ -3485,7 +3649,7 @@ mod tests {
             result,
             Some(Err("unavailable".into())),
             true,
-            false,
+            None,
             None,
         );
         assert_eq!(preview.rows, Some((5, result::Total::Exact(6))));
@@ -3599,7 +3763,7 @@ mod tests {
             &CancelToken::default(),
             Engine::Sqlite,
             None,
-            false,
+            None,
         );
         let Ran::Done {
             result, connection, ..

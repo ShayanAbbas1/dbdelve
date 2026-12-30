@@ -4289,7 +4289,7 @@ impl Workspace {
                                             "remember-agent-files",
                                         )
                                         .debug_selector(|| "remember-agent-files".into())
-                                        .label("Keep sharing unchanged files after restart")
+                                        .label("Keep sharing these files after restart")
                                         .checked(self.agent.remember_files)
                                         .on_click(
                                             cx.listener(|w, on: &bool, _, cx| {
@@ -5295,9 +5295,17 @@ impl Workspace {
                     None => fixed()
                         .text_size(px(layout::chrome(layout::TEXT_SM)))
                         .text_color(t.text)
-                        .child("Visible connections"),
+                        .child(if tool == crate::agent::tools::Tool::OpenFiles {
+                            "Share data files with agents"
+                        } else {
+                            "Visible connections"
+                        }),
                 };
+                let opens_files = tool == crate::agent::tools::Tool::OpenFiles;
                 let extra_fact = match tool {
+                    crate::agent::tools::Tool::OpenFiles => Some(
+                        "All connected agents can then read them, and rows they read leave this machine. Nothing is changed in them. They stay shared after a restart until you remove them in AI Features.",
+                    ),
                     crate::agent::tools::Tool::OpenQueryTab => Some(
                         "Opens a new untitled query tab without modifying existing buffers or \
                          running the SQL.",
@@ -5328,7 +5336,14 @@ impl Workspace {
                     .child(format!("Tool: {}", tool.name()))
                     .child(if luau {
                         "Review the Luau source. Opening runs it in a local sandbox on the listed results."
+                    } else if opens_files {
+                        "An agent asks to open the files below, and no others."
                     } else { "Held because this tool's AI Features policy is set to Ask." })
+                    // The list scrolls, so what is out of view is counted.
+                    .when(opens_files, |col| {
+                        let files = approval.args.paths.as_ref().map_or(0, Vec::len);
+                        col.child(format!("Files: {files}"))
+                    })
                     .when_some(extra_fact, |col, fact| col.child(fact));
                 let arg_rows = agent::tool_approval_args(tool, &approval.args);
                 let block = div()
@@ -5381,7 +5396,11 @@ impl Workspace {
                 (
                     header,
                     facts_div,
-                    "Tool arguments from the agent",
+                    if opens_files {
+                        "Files to share"
+                    } else {
+                        "Tool arguments from the agent"
+                    },
                     block.into_any_element(),
                     None,
                 )
@@ -5526,7 +5545,7 @@ impl Workspace {
                                         .child(
                                             button_inked(
                                                 format!("approve-write-{}", id.0),
-                                                if larger_preview.is_some() { "Allow once" } else if luau { "Open dashboard" } else { "Approve" },
+                                                if larger_preview.is_some() { "Allow once" } else if luau { "Open dashboard" } else if tool == crate::agent::tools::Tool::OpenFiles { "Share files" } else { "Approve" },
                                                 Tone::Quiet,
                                                 Control::Standard,
                                                 approve_ink(t, armed),

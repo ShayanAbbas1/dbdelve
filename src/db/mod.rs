@@ -2975,15 +2975,17 @@ impl Connection {
 
     pub(crate) fn open_agent_files(
         files: &[data_file::DataFile],
+        sql: Option<&str>,
         timeout: u32,
-    ) -> Result<Self, DbError> {
+    ) -> Result<(Self, Vec<String>), DbError> {
         #[cfg(feature = "desktop")]
         {
-            duckdb::Connection::open_agent_files(files, timeout).map(Self::DuckDb)
+            duckdb::Connection::open_agent_files(files, sql, timeout)
+                .map(|(connection, problems)| (Self::DuckDb(connection), problems))
         }
         #[cfg(not(feature = "desktop"))]
         {
-            let _ = (files, timeout);
+            let _ = (files, sql, timeout);
             Err(plain_error(
                 "DuckDB requires the desktop application.".into(),
             ))

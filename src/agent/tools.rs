@@ -35,6 +35,7 @@ pub(crate) enum Tool {
     ListDashboards,
     InspectDashboard,
     UpdateDashboard,
+    OpenFiles,
 }
 
 /// Which view `open_table` opens.
@@ -72,6 +73,8 @@ enum Kind {
 /// The most tables one `describe_table` call takes: each is its own call to
 /// the app, and ten answers stay inside what an agent reads at once.
 pub(crate) const MOST_NAMES: usize = 10;
+/// The most paths one `open_files` call takes; a folder or a pattern is one.
+pub(crate) const MOST_PATHS: usize = 100;
 
 pub(crate) const DEFAULT_PREVIEW_ROWS: usize = 2_000;
 pub(crate) const MAX_PREVIEW_ROWS: usize = 100_000;
@@ -115,8 +118,9 @@ pub(crate) fn dashboard_payload(layout: Option<&str>) -> usize {
 impl Tool {
     /// MCP tools, in the order the agent is shown them: the order it would
     /// reach for them in.
-    pub(crate) const ALL: [Tool; 18] = [
+    pub(crate) const ALL: [Tool; 19] = [
         Tool::ListConnections,
+        Tool::OpenFiles,
         Tool::ListDatabases,
         Tool::ListSchemas,
         Tool::ListTables,
@@ -160,6 +164,7 @@ impl Tool {
             Tool::InspectDashboard => "inspect_dashboard",
             Tool::UpdateDashboard => "update_dashboard",
             Tool::ListConnections => "list_connections",
+            Tool::OpenFiles => "open_files",
             Tool::ListDatabases => "list_databases",
             Tool::ListSchemas => "list_schemas",
             Tool::ListTables => "list_tables",
@@ -188,6 +193,7 @@ impl Tool {
             Tool::InspectDashboard => "Inspect dashboard",
             Tool::UpdateDashboard => "Update dashboard",
             Tool::ListConnections => "List connections",
+            Tool::OpenFiles => "Open data files",
             Tool::ListDatabases => "List databases",
             Tool::ListSchemas => "List schemas",
             Tool::ListTables => "List tables and routines",
@@ -208,6 +214,7 @@ impl Tool {
         !matches!(
             self,
             Tool::ExecuteSql
+                | Tool::OpenFiles
                 | Tool::OpenQueryTab
                 | Tool::OpenTable
                 | Tool::RenderDashboard
@@ -250,7 +257,10 @@ impl Tool {
                 "Replace the complete layout in one open dashboard with Live editing enabled. Use its latest revision from inspect_dashboard and the layout syntax from render_dashboard. Validated edits, including Luau, take effect immediately in that tab. Saving stays with the user. Existing datasets keep their indexes. Optionally append recent execute_sql preview result IDs from this session and connection, up to eight datasets total. On a revision conflict inspect again before changing the user's work. Review changes.added, changes.removed and changes.changed for unintended edits. After an edit, inspect drawing.status. Only measured drawings have last-painted overlapping_text, clipped_text and tiny_marks (zero-based shape indexes)."
             }
             Tool::ListConnections => {
-                "Lists connections the user has shared with agents. Each has its name (the `connection` for other tools), engine, access mode, state and whether it is active. Unavailable connections include a reason. Check the note for limits on what you can read. Database, schema, project and tab count are included when available. Call it first unless you already know the connection's name and will only read."
+                "Lists connections the user has shared with agents. For local data files the user names, use open_files instead. Each has its name (the `connection` for other tools), engine, access mode, state and whether it is active. Unavailable connections include a reason. Check the note for limits on what you can read. Database, schema, project and tab count are included when available. Call it first unless you already know the connection's name and will only read."
+            }
+            Tool::OpenFiles => {
+                "Opens local data files for you to query with DuckDB, given their paths: CSV, TSV, JSON, Parquet, spreadsheets and .duckdb databases. Use it whenever the user names files or a folder, or a table you expect is missing. Send every path in one call; the user approves the list once in the DBDelve window, and approved files stay available after a restart, read again whenever they change. The answer gives the `connection` to use and one line per table with its file and [column, type] pairs, so go straight to execute_sql, joining across files as needed. A DuckDB database gives one table per table in it. Files are read-only and never modified."
             }
             Tool::ListDatabases => {
                 "Lists the databases on a connection's server and marks the one the connection is on. The catalog tools and execute_sql read only that current database; pass another one's name as `database` to open_query_tab or open_table to show it to the user."
@@ -319,6 +329,12 @@ impl Tool {
         );
         match self {
             Tool::ListConnections | Tool::GetTheme => &[],
+            Tool::OpenFiles => &[(
+                "paths",
+                true,
+                Kind::Names(MOST_PATHS),
+                "Absolute paths, or ones starting with ~/. Each is a file, a folder (the data files directly in it) or a pattern such as /data/sales/**/*.parquet.",
+            )],
             Tool::RenderDashboard => &[
                 CONNECTION,
                 (
@@ -578,6 +594,7 @@ impl Tool {
                 }),
             };
             if !fits {
+                let names;
                 let wanted = match kind {
                     Kind::String => "a string",
                     Kind::Id => "a nonempty identifier of up to 128 bytes",
@@ -587,7 +604,10 @@ impl Tool {
                     }
                     Kind::Boolean => "a boolean",
                     Kind::View => "one of data, structure or diagram",
-                    Kind::Names(_) => "a list of 1 to 10 names",
+                    Kind::Names(limit) => {
+                        names = format!("a list of 1 to {limit} strings");
+                        &names
+                    }
                 };
                 return Err(format!("`{}`'s `{name}` must be {wanted}.", self.name()));
             }
@@ -723,7 +743,10 @@ mod tests {
                 let described = property["description"].as_str().unwrap_or_default();
                 assert!(!described.is_empty(), "{}.{name}", tool.name());
             }
-            if !matches!(tool, Tool::ListConnections | Tool::GetTheme) {
+            if !matches!(
+                tool,
+                Tool::ListConnections | Tool::GetTheme | Tool::OpenFiles
+            ) {
                 assert_eq!(schema["required"][0], "connection", "{}", tool.name());
             }
         }

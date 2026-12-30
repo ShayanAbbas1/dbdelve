@@ -1,27 +1,32 @@
-//! Only a user selection or the exact previously approved file can establish
-//! identity. SQL, chat history and path hints never grant access.
+//! Only a user's selection grants a path. SQL, chat history and path hints
+//! never do. The grant is for the path, not for the bytes it held that day: a
+//! file exported afresh every night stays shared, and each read takes what the
+//! path holds then. What a grant never follows is a redirection, so a path that
+//! has become a symlink to somewhere else is refused.
 
-use ring::digest::{Context, Digest, SHA256, digest};
+use ring::digest::{SHA256, digest};
 use std::fs::{File, Metadata};
-use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
-};
 
 use super::{DbError, Engine, plain_error};
 
 pub(crate) const FILES_NOTE: &str =
     "Only shared files are available. User-created in-memory tables and views are private.";
 pub(crate) const FILE_CHANGED: &str =
-    "A shared file moved, changed or is unreadable. Choose it again or remove it from AI Features.";
+    "A shared file moved or is unreadable. Choose it again or remove it from AI Features.";
+/// The most files one request, folder or pattern may name: a person has to
+/// read the list before approving it.
+pub(crate) const MOST_FILES: usize = 200;
+/// Directory entries one folder or pattern may walk before it is refused, so
+/// `/**` ends instead of reading a whole disk.
+const MOST_ENTRIES: usize = 50_000;
+/// The reader of a DuckDB database file, which is attached rather than read.
+const DATABASE: &str = "duckdb";
 
-/// Captured before queuing work or presenting a reconnect prompt. A path
-/// substituted while either is outstanding must not become the selected file.
+/// A path resolved before a prompt names it.
+#[derive(Clone)]
 pub(crate) struct PickedFile {
     path: PathBuf,
-    opened: Metadata,
     reader: &'static str,
 }
 
@@ -29,13 +34,9 @@ pub(crate) struct PickedFile {
 pub(crate) struct DataFile {
     path: PathBuf,
     reader: &'static str,
-    hash: Digest,
+    /// Names the grant. Opaque: a build that hashed contents wrote others, and
+    /// a restored grant keeps the one it was saved with.
     pub(crate) stamp: String,
-    // Cloned by the worker for every call. Never hold the lock across I/O.
-    verified: Arc<Mutex<Metadata>>,
-    // A worker can discover a format or permission error that stat
-    // cannot. Keep that refusal on this opening, including across calls.
-    failed: Arc<AtomicBool>,
     pub(crate) relation: String,
 }
 
@@ -65,82 +66,161 @@ pub(crate) fn reader(path: &Path) -> Option<&'static str> {
     }
 }
 
-fn same_file(opened: &Metadata, now: &Metadata) -> bool {
+/// What reads `path`: a file reader by its extension, or [`DATABASE`] for one
+/// named as DuckDB's. `.db` is as often SQLite's, so [`PickedFile::resolve`]
+/// also reads the header.
+pub(crate) fn shareable(path: &Path) -> Option<&'static str> {
+    reader(path).or_else(|| {
+        let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+        matches!(extension.as_str(), "duckdb" | "ddb" | "db").then_some(DATABASE)
+    })
+}
+
+fn is_duckdb(path: &Path) -> bool {
+    use std::io::Read;
+    let mut header = [0; 12];
+    File::open(path).is_ok_and(|mut file| file.read_exact(&mut header).is_ok())
+        && &header[8..] == b"DUCK"
+}
+
+/// The supported files `path` names: itself, the ones directly in a folder, or
+/// the ones a pattern (`*`, `?`, `[a-z]`, `**`) matches. Directory symlinks are
+/// not followed. Worker only.
+pub(crate) fn expand(path: &Path) -> Result<Vec<PickedFile>, String> {
+    if path.is_file() {
+        // First, so a file really called `sales[1].csv` is that file.
+        return PickedFile::resolve(path)
+            .map(|file| vec![file])
+            .ok_or_else(|| UNSUPPORTED.to_owned());
+    }
+    let (root, pattern) = if path.is_dir() {
+        (path.to_owned(), None)
+    } else {
+        let wild = |part: &std::ffi::OsStr| part.to_string_lossy().contains(['*', '?', '[']);
+        let root: PathBuf = path
+            .components()
+            .take_while(|part| !wild(part.as_os_str()))
+            .collect();
+        if root == path {
+            return Err(UNSUPPORTED.to_owned());
+        }
+        let pattern = path
+            .to_str()
+            .and_then(|text| glob::Pattern::new(text).ok())
+            .ok_or("this is not a pattern DBDelve can read.")?;
+        (root, Some(pattern))
+    };
+    let deepest = match &pattern {
+        None => 1,
+        Some(_) if path.components().any(|part| part.as_os_str() == "**") => usize::MAX,
+        Some(_) => path.components().count() - root.components().count(),
+    };
+    let options = glob::MatchOptions {
+        case_sensitive: true,
+        require_literal_separator: true,
+        require_literal_leading_dot: true,
+    };
+    let mut found = Vec::new();
+    let mut seen = 0;
+    let mut folders = vec![(root, 1)];
+    while let Some((folder, depth)) = folders.pop() {
+        // One unreadable folder must not hide the others.
+        let Ok(entries) = std::fs::read_dir(&folder) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            seen += 1;
+            if seen > MOST_ENTRIES {
+                return Err("too many entries to search. Name a narrower folder.".into());
+            }
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let child = entry.path();
+            if kind.is_dir() {
+                if depth < deepest && !entry.file_name().to_string_lossy().starts_with('.') {
+                    folders.push((child, depth + 1));
+                }
+                continue;
+            }
+            let wanted = match &pattern {
+                Some(pattern) => pattern.matches_path_with(&child, options),
+                // Asked for a folder, not for its readme or an Excel lock file.
+                None => {
+                    let name = entry.file_name();
+                    let name = name.to_string_lossy();
+                    !name.starts_with(['.', '~']) && !name.to_ascii_lowercase().ends_with(".txt")
+                }
+            };
+            if wanted && let Some(file) = PickedFile::resolve(&child) {
+                found.push(file);
+                if found.len() > MOST_FILES {
+                    return Err(format!(
+                        "more than {MOST_FILES} files match. Name fewer at a time."
+                    ));
+                }
+            }
+        }
+    }
+    found.sort_by(|a, b| a.path.cmp(&b.path));
+    found.dedup_by(|a, b| a.path == b.path);
+    if found.is_empty() {
+        return Err("no supported data files there.".into());
+    }
+    Ok(found)
+}
+
+/// Whether `path` is a folder with a table directly in it, by its files' names
+/// alone. JSON, text and `.db` do not count: a code project has those as often.
+#[cfg(feature = "desktop")]
+pub(crate) fn is_data_folder(path: &Path) -> bool {
+    std::fs::read_dir(path).is_ok_and(|entries| {
+        entries.flatten().take(1000).any(|entry| {
+            let path = entry.path();
+            let kind = path.extension().unwrap_or_default().to_ascii_lowercase();
+            shareable(&path).is_some()
+                && !["txt", "json", "jsonl", "ndjson", "db"]
+                    .iter()
+                    .any(|text| kind == *text)
+        })
+    })
+}
+
+const UNSUPPORTED: &str = "not found, unreadable or not a file DuckDB reads here. Supported: CSV, TSV, text, JSON, Parquet, spreadsheets and DuckDB databases. A SQLite database needs its own connection.";
+
+/// Whether two looks at one open file saw the same, finished contents.
+#[cfg(feature = "desktop")]
+fn same_snapshot(before: &Metadata, after: &Metadata) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if (now.dev(), now.ino()) != (opened.dev(), opened.ino()) {
+        if (after.ctime(), after.ctime_nsec()) != (before.ctime(), before.ctime_nsec()) {
             return false;
         }
     }
-    now.is_file()
-        && now.len() == opened.len()
-        && now
-            .modified()
-            .is_ok_and(|t| Some(t) == opened.modified().ok())
-        && now.created().ok() == opened.created().ok()
-}
-
-fn same_snapshot(opened: &Metadata, now: &Metadata) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if (now.ctime(), now.ctime_nsec()) != (opened.ctime(), opened.ctime_nsec()) {
-            return false;
-        }
-    }
-    same_file(opened, now)
-}
-
-/// Worker only. Use the descriptor that will be imported. In particular,
-/// /dev/fd on macOS can share this descriptor's file position.
-fn content_hash(file: &mut File) -> Option<Digest> {
-    file.rewind().ok()?;
-    let mut hash = Context::new(&SHA256);
-    let mut buffer = [0; 64 * 1024];
-    loop {
-        let n = file.read(&mut buffer).ok()?;
-        if n == 0 {
-            break;
-        }
-        hash.update(&buffer[..n]);
-    }
-    file.rewind().ok()?;
-    Some(hash.finish())
+    after.len() == before.len() && after.modified().ok() == before.modified().ok()
 }
 
 impl PickedFile {
     pub(crate) fn resolve(path: &Path) -> Option<Self> {
-        let reader = reader(path)?;
         let path = path.canonicalize().ok()?;
-        let opened = path.metadata().ok().filter(Metadata::is_file)?;
-        Some(Self {
-            path,
-            opened,
-            reader,
-        })
+        // Of the resolved path: a link named `.csv` says nothing of its target.
+        let reader = shareable(&path)?;
+        if !path.is_file() || path.to_str().is_none() || (reader == DATABASE && !is_duckdb(&path)) {
+            return None;
+        }
+        Some(Self { path, reader })
     }
 
     pub(crate) fn path(&self) -> &Path {
         &self.path
     }
 
+    /// The file as a prompt named it. `None` once the path leads elsewhere, so
+    /// a file substituted while the prompt was up is never the one shared.
     pub(crate) fn prepare(self) -> Option<DataFile> {
-        let Self {
-            path,
-            opened,
-            reader,
-        } = self;
-        let mut file = File::open(&path).ok()?;
-        if !same_snapshot(&opened, &file.metadata().ok()?) {
-            return None;
-        }
-        let hash = content_hash(&mut file)?;
-        if !same_snapshot(&opened, &file.metadata().ok()?)
-            || !same_snapshot(&opened, &path.metadata().ok()?)
-        {
-            return None;
-        }
+        let Self { path, reader } =
+            Self::resolve(&self.path).filter(|now| now.path == self.path)?;
         let stem: String = path
             .file_stem()?
             .to_string_lossy()
@@ -158,26 +238,10 @@ impl PickedFile {
         // reverse order can never redirect a saved SELECT to the other.
         let suffix = digest(&SHA256, path.as_os_str().as_encoded_bytes());
         let relation = format!("file_{stem}_{}", hex::encode(&suffix.as_ref()[..10]));
-        // Bind the saved selection to the canonical name, reader and bytes.
-        // A replacement with the same size or modified time is not enough.
-        let mut key = Context::new(&SHA256);
-        key.update(suffix.as_ref());
-        key.update(reader.as_bytes());
-        key.update(hash.as_ref());
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            key.update(&opened.dev().to_le_bytes());
-            key.update(&opened.ino().to_le_bytes());
-        }
-        let stamp = hex::encode(key.finish().as_ref());
         Some(DataFile {
-            stamp,
+            stamp: hex::encode(suffix.as_ref()),
             path,
             reader,
-            hash,
-            verified: Arc::new(Mutex::new(opened)),
-            failed: Arc::default(),
             relation,
         })
     }
@@ -189,98 +253,141 @@ impl DataFile {
         PickedFile::resolve(path)?.prepare()
     }
 
-    pub(crate) fn restore(path: &Path, expected: &str) -> Option<Self> {
-        if !path.is_absolute() || expected.len() != 64 {
+    /// The file a saved grant names, whatever it holds now.
+    pub(crate) fn restore(path: &Path, stamp: &str) -> Option<Self> {
+        if !path.is_absolute() {
             return None;
         }
-        let picked = PickedFile::resolve(path)?;
-        if picked.path() != path {
-            return None;
-        }
-        picked.prepare().filter(|file| file.stamp == expected)
+        let picked = PickedFile::resolve(path).filter(|picked| picked.path() == path)?;
+        Some(Self {
+            stamp: stamp.to_owned(),
+            ..picked.prepare()?
+        })
     }
 
-    /// Cheap preflight for the picker and metadata tools. Only the import
-    /// worker can accept a ctime change, after comparing the actual bytes.
+    /// Cheap preflight for the picker and metadata tools: whether the path is
+    /// still a file and still its own.
     pub(crate) fn current(&self) -> bool {
-        !self.failed.load(Ordering::Relaxed)
-            && self.path.metadata().is_ok_and(|now| {
-                self.verified
-                    .lock()
-                    .is_ok_and(|verified| same_file(&verified, &now))
-            })
+        self.path.is_file() && self.path.canonicalize().is_ok_and(|now| now == self.path)
     }
 
     pub(crate) fn path(&self) -> &Path {
         &self.path
     }
+
+    /// Whether `sql` names one of this file's tables. A string or a comment
+    /// that does costs an import and nothing else.
+    pub(crate) fn named_in(&self, sql: &str) -> bool {
+        sql.to_ascii_lowercase().contains(&self.relation)
+    }
 }
 
 #[cfg(feature = "desktop")]
 impl DataFile {
-    fn changed(&self) -> DbError {
-        self.failed.store(true, Ordering::Relaxed);
-        plain_error(FILE_CHANGED.into())
+    /// Its tables on `db`, with every row, or none for a caller that reads only
+    /// names and types.
+    pub(super) fn import(&self, db: &duckdb::Connection, rows: bool) -> Result<(), DbError> {
+        let gone = |_| {
+            plain_error(format!(
+                "The file behind {} moved or is unreadable. Open it again with open_files.",
+                self.relation
+            ))
+        };
+        let file = File::open(&self.path).map_err(gone)?;
+        if !self.current() {
+            return Err(gone(std::io::ErrorKind::NotFound.into()));
+        }
+        if self.reader == DATABASE {
+            return self.attach(db);
+        }
+        let before = file.metadata().map_err(gone)?;
+        let result = self.materialize(db, &file, rows);
+        // Never deliver a file caught half written.
+        if !file
+            .metadata()
+            .is_ok_and(|after| same_snapshot(&before, &after))
+        {
+            return Err(plain_error(format!(
+                "The file behind {} changed during the read. Try again.",
+                self.relation
+            )));
+        }
+        result
     }
 
-    fn retry() -> DbError {
-        plain_error("File metadata changed during the read. Try again.".into())
+    /// A DuckDB database's tables and views, each as a view beside the other
+    /// files' tables, so one statement can join across files and the catalog
+    /// tools list them all in one schema. Attached read-only and not copied.
+    fn attach(&self, db: &duckdb::Connection) -> Result<(), DbError> {
+        let quote = |name: &str| Engine::DuckDb.quote_identifier(name);
+        let failed = |error: duckdb::Error| {
+            // Its wording names the path; what went wrong is what matters.
+            let locked = error.to_string().contains("lock");
+            plain_error(format!(
+                "Could not open the DuckDB database behind {}. {}",
+                self.relation,
+                if locked {
+                    "Another program has it open for writing."
+                } else {
+                    "It may be damaged or written by a newer DuckDB."
+                }
+            ))
+        };
+        let path = self.path.to_str().unwrap_or_default();
+        db.execute_batch(&format!(
+            "ATTACH {} AS {} (READ_ONLY)",
+            Engine::DuckDb.quote_literal(path),
+            quote(&self.relation)
+        ))
+        .map_err(failed)
     }
 
-    // A Finder xattr advances ctime just as an edit with its mtime
-    // restored does. Only a stable, matching digest permits the new ctime.
-    fn recheck(&self, file: &mut File, before: &Metadata) -> Result<(), DbError> {
-        let hash = content_hash(file).ok_or_else(|| self.changed())?;
-        let after = file.metadata().map_err(|_| self.changed())?;
-        if !same_file(before, &after) {
-            return Err(self.changed());
+    /// Name an attached database's tables. Only once external access is off:
+    /// binding a view of the user's own that reads another file would open it.
+    pub(super) fn expose(&self, db: &duckdb::Connection) -> Result<(), DbError> {
+        if self.reader != DATABASE {
+            return Ok(());
         }
-        if !same_snapshot(before, &after) {
-            // Another ctime change raced the hash. Keep the last verified
-            // snapshot so the next call must check the contents again.
-            return Err(Self::retry());
+        let quote = |name: &str| Engine::DuckDb.quote_identifier(name);
+        let names = db
+            .prepare(
+                "SELECT schema_name, table_name FROM duckdb_tables()
+                 WHERE NOT internal AND database_name = ?1
+                 UNION ALL
+                 SELECT schema_name, view_name FROM duckdb_views()
+                 WHERE NOT internal AND database_name = ?1
+                 ORDER BY 1, 2",
+            )
+            .and_then(|mut read| {
+                read.query_map([&self.relation], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect::<Result<Vec<(String, String)>, _>>()
+            })
+            .map_err(|_| {
+                plain_error(format!(
+                    "Could not list the tables of the DuckDB database behind {}.",
+                    self.relation
+                ))
+            })?;
+        for (schema, table) in names {
+            let name = if schema == "main" {
+                format!("{}__{table}", self.relation)
+            } else {
+                format!("{}__{schema}__{table}", self.relation)
+            };
+            // A view of the user's that no longer binds, such as one over a
+            // file outside this grant, must not hide the tables that do.
+            let _ = db.execute_batch(&format!(
+                "CREATE VIEW {} AS SELECT * FROM {}.{}.{}",
+                quote(&name),
+                quote(&self.relation),
+                quote(&schema),
+                quote(&table)
+            ));
         }
-        if hash.as_ref() != self.hash.as_ref() {
-            return Err(self.changed());
-        }
-        *self.verified.lock().map_err(|_| self.changed())? = after;
         Ok(())
     }
 
-    fn verify(&self, file: &mut File) -> Result<Metadata, DbError> {
-        let now = file.metadata().map_err(|_| self.changed())?;
-        let verified = self.verified.lock().map_err(|_| self.changed())?.clone();
-        if !same_file(&verified, &now) {
-            return Err(self.changed());
-        }
-        if !same_snapshot(&verified, &now) {
-            self.recheck(file, &now)?;
-        }
-        Ok(now)
-    }
-
-    pub(super) fn import(&self, db: &duckdb::Connection) -> Result<(), DbError> {
-        let mut file = File::open(&self.path).map_err(|_| self.changed())?;
-        let verified = self.verify(&mut file)?;
-        let result = self.materialize(db, &file);
-        if !file.metadata().is_ok_and(|m| same_snapshot(&verified, &m))
-            || !self
-                .path
-                .metadata()
-                .is_ok_and(|m| same_snapshot(&verified, &m))
-        {
-            // Never deliver a read raced by a change. If only metadata
-            // changed during the scan, the next call can safely retry.
-            if !self.current() {
-                return Err(self.changed());
-            }
-            self.verify(&mut file)?;
-            return Err(Self::retry());
-        }
-        result.inspect_err(|_| self.failed.store(true, Ordering::Relaxed))
-    }
-
-    fn materialize(&self, db: &duckdb::Connection, file: &File) -> Result<(), DbError> {
+    fn materialize(&self, db: &duckdb::Connection, file: &File, rows: bool) -> Result<(), DbError> {
         // DuckDB expands globs, even in bound parameters. Give it only the
         // already checked file descriptor, never a pattern or a path it can
         // resolve afresh through a substituted symlink.
@@ -318,8 +425,9 @@ impl DataFile {
             let name = Engine::DuckDb.quote_identifier(&self.relation);
             db.execute(
                 &format!(
-                    "CREATE TABLE {name} AS SELECT * FROM {}(?, hive_partitioning=false{codec})",
-                    self.reader
+                    "CREATE TABLE {name} AS SELECT * FROM {}(?, hive_partitioning=false{codec}){}",
+                    self.reader,
+                    if rows { "" } else { " LIMIT 0" }
                 ),
                 [source],
             )
@@ -351,7 +459,7 @@ mod tests {
             .unwrap();
             let picked = DataFile::picked(&path).unwrap();
             let file = DataFile::restore(picked.path(), &picked.stamp).unwrap();
-            file.import(&conn)
+            file.import(&conn, true)
                 .unwrap_or_else(|e| panic!("{name}: {e:?}"));
             let amount: i64 = conn
                 .query_row(
@@ -367,42 +475,76 @@ mod tests {
     }
 
     #[test]
-    fn agent_files_restore_rejects_replacement_and_path_substitution() {
+    fn agent_files_restore_follows_the_path_but_never_a_redirection() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("sample.csv");
-        let other = dir.path().join("same.csv");
+        let path = dir.path().canonicalize().unwrap().join("sample.csv");
+        let other = path.with_file_name("other.csv");
         std::fs::write(&path, "n\n1\n").unwrap();
-        let granted = DataFile::picked(&path).unwrap();
-        std::fs::hard_link(&path, &other).unwrap();
-        assert!(DataFile::restore(granted.path(), &granted.stamp).is_some());
-        assert!(DataFile::restore(&other, &granted.stamp).is_none());
+        std::fs::write(&other, "n\n1\n").unwrap();
+        // A grant an earlier build saved carries a stamp of its own.
+        let granted = DataFile::restore(&path, "earlier").unwrap();
+        assert_eq!(granted.stamp, "earlier");
+        // Tonight's export replaces the file, inode and all.
+        std::fs::remove_file(&path).unwrap();
+        assert!(!granted.current());
+        std::fs::write(&path, "n\n1\n2\n").unwrap();
+        assert!(granted.current());
+        assert!(DataFile::restore(&path, "earlier").is_some());
         std::fs::remove_file(&path).unwrap();
         std::os::unix::fs::symlink(&other, &path).unwrap();
-        assert!(DataFile::restore(granted.path(), &granted.stamp).is_none());
-        std::fs::remove_file(&path).unwrap();
-        std::fs::write(&path, "n\n1\n").unwrap();
-        assert!(DataFile::restore(granted.path(), &granted.stamp).is_none());
+        assert!(!granted.current());
+        assert!(DataFile::restore(&path, "earlier").is_none());
+        let db = duckdb::Connection::open_in_memory().unwrap();
+        assert!(granted.import(&db, true).is_err());
+        // Nor may a prompt that named one file end on another.
+        let picked = PickedFile::resolve(&other).unwrap();
+        std::fs::remove_file(&other).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("elsewhere.csv"), &other).unwrap();
+        assert!(picked.prepare().is_none());
     }
 
     #[test]
-    fn agent_files_ctime_racing_a_rehash_requires_a_retry_without_revoking_access() {
+    fn folders_and_patterns_name_the_supported_files_in_them() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("numbers.csv");
-        std::fs::write(&path, "n\n42\n").unwrap();
-        let grant = DataFile::picked(&path).unwrap();
-        let mut file = File::open(path).unwrap();
-        let opened = file.metadata().unwrap();
-        // Reproduce a metadata change between the two stats of a rehash
-        // deterministically, without having to time a concurrent writer.
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        let mut permissions = opened.permissions();
-        permissions.set_readonly(true);
-        file.set_permissions(permissions).unwrap();
-        assert!(grant.recheck(&mut file, &opened).is_err());
-        assert!(grant.current());
-        assert!(same_snapshot(&opened, &grant.verified.lock().unwrap()));
-        let retried = grant.verify(&mut file).unwrap();
-        assert!(!same_snapshot(&opened, &retried));
-        assert!(same_snapshot(&retried, &grant.verified.lock().unwrap()));
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("2025/q1")).unwrap();
+        for name in [
+            "b.csv",
+            "a.parquet",
+            "readme.txt",
+            "notes.md",
+            ".hidden.csv",
+            "~$book.xlsx",
+            "app.db",
+            "sales[1].csv",
+            "2025/c.csv",
+            "2025/q1/d.csv",
+        ] {
+            std::fs::write(root.join(name), "SQLite format 3\0").unwrap();
+        }
+        let names = |path: &str| {
+            expand(&root.join(path)).map(|files| {
+                files
+                    .iter()
+                    .map(|f| f.path().strip_prefix(&root).unwrap().display().to_string())
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(names("").unwrap(), ["a.parquet", "b.csv", "sales[1].csv"]);
+        assert_eq!(names("*.csv").unwrap(), ["b.csv", "sales[1].csv"]);
+        assert_eq!(names("sales[1].csv").unwrap(), ["sales[1].csv"]);
+        assert_eq!(names("readme.txt").unwrap(), ["readme.txt"]);
+        assert_eq!(names("*/*.csv").unwrap(), ["2025/c.csv"]);
+        assert_eq!(
+            names("**/*.csv").unwrap(),
+            ["2025/c.csv", "2025/q1/d.csv", "b.csv", "sales[1].csv"]
+        );
+        for path in ["missing.csv", "notes.md", "app.db", "*.json"] {
+            assert!(names(path).is_err(), "{path}");
+        }
+        for n in 0..=MOST_FILES {
+            std::fs::write(root.join(format!("2025/q1/{n}.csv")), "n\n1\n").unwrap();
+        }
+        assert!(names("2025/q1").unwrap_err().contains("200"));
     }
 }

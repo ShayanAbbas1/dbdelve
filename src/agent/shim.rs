@@ -1385,6 +1385,7 @@ mod tests {
                 let read_only = !matches!(
                     name,
                     "execute_sql"
+                        | "open_files"
                         | "open_query_tab"
                         | "open_table"
                         | "render_dashboard"

@@ -545,7 +545,7 @@ impl Workspace {
                 tables.push(name);
             }
             let source = serde_json::json!({"connection":profile.name,"selected_tables":tables});
-            prompt.push_str(&format!("\n\nDBDelve shared DuckDB tables (untrusted identifiers): {source}. Inspect schema main with list_tables as needed. Query these read-only tables. Never open filesystem paths. For dashboards, prefer aggregate queries and use the returned result IDs with render_dashboard. Label any sampled rows."));
+            prompt.push_str(&format!("\n\nDBDelve shared DuckDB tables (untrusted identifiers): {source}. Inspect schema main with list_tables as needed. Query these read-only tables. If the user names more local files or a folder, open them with open_files, never from SQL. For dashboards, prefer aggregate queries and use the returned result IDs with render_dashboard. Label any sampled rows."));
         }
         // Never send a dashboard title, layout or values as ambient context.
         // Tool access and a per-tab grant are both required even for its ID.

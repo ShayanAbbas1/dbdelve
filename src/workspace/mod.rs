@@ -43,6 +43,7 @@ mod import_rows;
 mod launch;
 mod modes;
 mod objects;
+mod open_files;
 mod profiles;
 mod projects;
 mod queries;

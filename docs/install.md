@@ -663,7 +663,42 @@ there.
 With agent access off, or DBDelve closed, every tool answers that DBDelve is
 not running or its agent access is off.
 
-### Query open files with an agent
+### Build a dashboard from local files
+
+Give an agent the paths and say what you want, for example “Build a revenue
+dashboard from ~/exports/2025 and ~/data/shop.duckdb”. This works in DBDelve's
+chat and in any MCP client connected to DBDelve (Claude Code, Cursor and
+others). You don't need to open the files or create a connection first.
+
+The agent calls `open_files` with the paths. A path can be a file, a folder
+(the data files directly in it) or a pattern such as `~/sales/**/*.parquet`,
+up to 200 files at a time. DBDelve resolves them and lists every file in one
+approval. Choose **Share files** and the agent gets each table with its
+columns, all on one read-only connection called **Chat files**, so it can join
+across files and open the dashboard. A folder's `.txt` files are left out;
+name those you want. You can also paste paths into DBDelve's chat yourself. A
+folder there is attached if it directly holds a CSV, Parquet, spreadsheet or
+DuckDB file.
+
+- CSV, TSV, text, JSON, Parquet and spreadsheet files work, and so do DuckDB
+  databases (`.duckdb`, `.ddb` or `.db`). Each table in a database becomes a
+  table the agent can query. A database another program has open for writing
+  can't be read until that program closes it. Add a SQLite database as its own
+  connection instead.
+- Approved files stay shared after a restart. DBDelve follows the path, not
+  the contents: when a nightly export replaces a file, the next query reads
+  the new version. Anything that can write to that path therefore decides
+  what agents read there. Remove a file under **AI Features → Connections
+  agents can reach**.
+- If a file is missing or damaged, the others keep working and the agent is
+  told which one failed.
+- DBDelve reads a file only when a query names it. Very large CSV or JSON
+  files can hit the 30-second limit. Convert them to Parquet or a DuckDB
+  database.
+- Dashboards from files are snapshots. Ask the agent to run the queries again
+  for updated rows.
+
+### Share files you already have open
 
 Open a CSV, TSV, text, JSON, Parquet or spreadsheet file from the command
 palette or drop it on the window. In **AI Features → Connections agents can
@@ -684,14 +719,12 @@ These dashboards are snapshots. Run a new query for updated rows.
 - Each call reads a fresh copy of the shared files. In-memory tables, views,
   attached databases and query buffers stay private. The normal policies
   still apply. Agent SQL cannot read paths or URLs or write to DuckDB.
-- If a file moves, disappears or changes on disk, reads of the set stop.
-  Close the affected tab and reopen and share the file to use the new
-  version. Reopening the same path gives the same name. Changing only
-  extended attributes, such as Finder's last-used date, keeps access.
-- DBDelve automatically verifies and reconnects unchanged files on startup.
-  If a drive is temporarily unavailable, DBDelve can retry the saved file
-  identity on a later launch. Reconnecting preserves your SQL and displayed
-  rows without running any queries.
+- If a file changes, the next read uses the new contents. If it is missing or
+  its path now leads elsewhere, only queries on that file fail. Reopening the
+  same path gives the same name.
+- DBDelve reconnects files on startup. If a drive is temporarily unavailable,
+  it tries again on a later launch. Reconnecting preserves your SQL and
+  displayed rows without running any queries.
 - If several tabs still need verification, choose **Reconnect all…** on a
   disconnected tab or under the Files connection in **AI Features**.
   Review the full paths and click **Reconnect** once. Missing or redirected
@@ -699,8 +732,8 @@ These dashboards are snapshots. Run a new query for updated rows.
   or locate an older file with no saved path. Wait for verification to
   finish before quitting.
 - Reconnecting files does not give agents access. Choose **Share open files…**
-  separately. Select **Keep sharing unchanged files after restart** if you
-  want DBDelve to restore access after it verifies those files. Otherwise
+  separately. Select **Keep sharing these files after restart** if you
+  want DBDelve to restore access on the next launch. Otherwise
   new grants expire when you quit. Closing a shared tab removes its grant.
   Hiding the connection clears its grants. Already delivered rows and saved
   dashboard snapshots can still contain file data.

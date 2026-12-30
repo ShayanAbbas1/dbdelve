@@ -388,6 +388,16 @@ impl Profile {
             .chain(&self.attached_files)
     }
 
+    /// The names of files still shared that were not there when the app
+    /// started. They are in no other list, so an agent that is not told takes
+    /// the rest for all of them.
+    pub(crate) fn absent_files(&self) -> impl Iterator<Item = String> {
+        self.file_grants
+            .iter()
+            .filter(|grant| !self.agent_files().any(|file| file.path() == grant.path))
+            .map(|grant| crate::sql_file::file_name(&grant.path))
+    }
+
     pub(crate) fn clear_file_grants(&mut self) {
         self.attached_files.clear();
         self.file_grants.clear();
@@ -443,8 +453,10 @@ impl Profile {
             return None;
         }
         self.agent_refusal().or_else(|| {
+            // One missing file is named in the answers about it. It must not
+            // take the others away.
             self.agent_files()
-                .any(|file| !file.current())
+                .all(|file| !file.current())
                 .then_some(crate::db::data_file::FILE_CHANGED)
         })
     }

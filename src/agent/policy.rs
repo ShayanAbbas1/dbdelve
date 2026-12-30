@@ -99,6 +99,9 @@ impl PolicyRow {
             | Tool::ListDashboards
             | Tool::InspectDashboard
             | Tool::ListConnections
+            // Denied with the catalog. Otherwise always asked, whatever the
+            // level: it adds to what an agent can read.
+            | Tool::OpenFiles
             | Tool::ListDatabases
             | Tool::ListSchemas
             | Tool::ListTables

@@ -562,19 +562,23 @@ pub(crate) struct PendingCall {
     pub(crate) profile_id: Option<String>,
     /// The profile's own name when the call resolved, kept so the log can name
     /// it after the profile is gone.
-    profile_name: Option<String>,
-    reply: std::sync::mpsc::SyncSender<Reply>,
+    pub(super) profile_name: Option<String>,
+    pub(super) reply: std::sync::mpsc::SyncSender<Reply>,
     /// When the call reached [`Workspace::on_agent_message`].
-    arrived: Instant,
+    pub(super) arrived: Instant,
     /// What the person is asked to approve: either a SQL statement or a schema
     /// tool call held by an `Ask` policy row.
     pub(crate) approval: Approval,
     /// Ends the call as `expired` when it fires. Dropped with the call, which
     /// is what cancels it.
-    _expiry: gpui::Task<()>,
+    pub(super) _expiry: gpui::Task<()>,
 }
 
 /// What a held call asks the human to approve.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "one per call waiting on the user, so a handful at most"
+)]
 pub(crate) enum Approval {
     Sql(SqlApproval),
     Tool(ToolApproval),
@@ -752,6 +756,12 @@ pub(crate) fn tool_approval_args(tool: Tool, args: &CallArgs) -> Vec<(&'static s
             rows.push(("layout", layout.clone()));
         }
     }
+    rows.extend(
+        args.paths
+            .iter()
+            .flatten()
+            .map(|path| ("file", path.clone())),
+    );
     if tool == Tool::OpenTable {
         rows.push(("view", args.view.unwrap_or_default().name().to_string()));
     }
@@ -1415,7 +1425,7 @@ impl Workspace {
 
     /// The timer that ends a call nobody answered as `expired`. Dropping it
     /// with the call is what cancels it.
-    fn expiry_of(&self, id: CallId, cx: &mut Context<Self>) -> gpui::Task<()> {
+    pub(super) fn expiry_of(&self, id: CallId, cx: &mut Context<Self>) -> gpui::Task<()> {
         cx.spawn(async move |workspace, cx| {
             cx.background_executor().timer(EXPIRY).await;
             _ = workspace.update(cx, |workspace, cx| {
@@ -1782,6 +1792,21 @@ impl Workspace {
                             decision: Some(Decision::Approved),
                             ..CallFacts::default()
                         },
+                    );
+                    self.finish_approval(was_in_front, cx);
+                    return;
+                }
+                if tool == Tool::OpenFiles {
+                    self.open_approved_files(
+                        super::open_files::FilesCall {
+                            id,
+                            args: approval.args,
+                            reply,
+                            arrived,
+                            gone: approval.gone,
+                        },
+                        Some(Decision::Approved),
+                        cx,
                     );
                     self.finish_approval(was_in_front, cx);
                     return;
@@ -2999,6 +3024,23 @@ impl Workspace {
                     },
                 );
             }
+            Inbound::Call {
+                tool: Tool::OpenFiles,
+                id,
+                args,
+                reply,
+                gone,
+                ..
+            } => self.request_files(
+                super::open_files::FilesCall {
+                    id,
+                    args,
+                    reply,
+                    arrived,
+                    gone,
+                },
+                cx,
+            ),
             Inbound::Call {
                 tool: Tool::ExplainQuery,
                 id,

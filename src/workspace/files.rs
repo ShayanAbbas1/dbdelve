@@ -1249,7 +1249,7 @@ impl Workspace {
                     w.reject_calls_for(&id, cx);
                 }
                 if failed {
-                    w.note("A saved file changed or is unavailable. Attach it again in chat or reconnect its tab.".into(), cx);
+                    w.note("Some shared files are missing. They come back once they are where they were and DBDelve restarts, or attach them again.".into(), cx);
                 }
                 cx.notify();
             });
@@ -1310,7 +1310,7 @@ impl Workspace {
                     return;
                 }
                 let mut message = format!(
-                    "Reconnect {}?\n\n{}\n\nDBDelve will verify these files again on future launches. SQL and displayed rows stay unchanged. Files stay private until you share them.",
+                    "Reconnect {}?\n\n{}\n\nDBDelve will reconnect them on future launches. SQL and displayed rows stay unchanged. Files stay private until you share them.",
                     if ready.len() == 1 { "this file".to_string() } else { format!("{} files", ready.len()) },
                     paths.join("\n")
                 );

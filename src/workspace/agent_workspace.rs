@@ -146,7 +146,7 @@ struct ConnectionSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    note: Option<&'static str>,
+    note: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     database: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -422,20 +422,7 @@ impl Workspace {
                 );
                 continue;
             }
-            // Leaving the front tab sends a Row view's edited row, and moving
-            // to another connection closes the form: both are the user's to do.
-            let busy = if self.form.is_some() {
-                Some(FORM_OPEN)
-            } else {
-                self.profile()
-                    .map(|profile| profile.session.active)
-                    .filter(|front| {
-                        self.profile().is_some_and(|profile| {
-                            profile.session.edit_mode(*front) == EditMode::Row
-                        }) && self.has_unapplied_edits(*front, cx)
-                    })
-                    .map(|_| ROW_EDITED)
-            };
+            let busy = self.busy_for_agent(cx);
             let answer = match tool {
                 _ if let Some(busy) = busy => Reply {
                     status: Status::Failed,
@@ -546,7 +533,33 @@ impl Workspace {
                         profile_state_str(&profile.state)
                     },
                     reason,
-                    note: files.then_some(crate::db::data_file::FILES_NOTE),
+                    note: files.then(|| {
+                        let mut note = crate::db::data_file::FILES_NOTE.to_owned();
+                        // Without a count, an agent takes the shared files for
+                        // all of them, and so does the user it reports to.
+                        let private = profile
+                            .session
+                            .queries
+                            .iter()
+                            .filter(|tab| tab.data_file().is_some() && !tab.file_shared)
+                            .count();
+                        if private > 0 {
+                            note.push_str(&format!(
+                                " {private} more {} open but not shared. Ask for the paths and use open_files, or ask the user to choose Share open files in AI Features.",
+                                if private == 1 { "file is" } else { "files are" }
+                            ));
+                        }
+                        let missing =
+                            profile.agent_files().filter(|file| !file.current()).count()
+                                + profile.absent_files().count();
+                        if missing > 0 && reason.is_none() {
+                            note.push_str(&format!(
+                                " {missing} shared {} moved or unreadable.",
+                                if missing == 1 { "file is" } else { "files are" }
+                            ));
+                        }
+                        note
+                    }),
                     database: if files {
                         None
                     } else {

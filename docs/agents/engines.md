@@ -1574,24 +1574,46 @@ carries, engine by engine:
   selections and paths from the user's unsent draft. It shows the resolved
   paths and the scope of access before creating read-only file grants.
   Never recover paths from SQL, tool output or archived messages.
-  Persist the identity of a data tab independently of agent access. Only
-  remember grants by explicit choice. Bind each to the canonical path,
-  reader and content digest, plus device and inode on Unix. Recheck on a
-  worker before restoring access. A legacy path hint still needs confirmation.
-  A batch reconnect reviews the resolved paths together. Bind each choice
-  to the same editor and hint through confirmation. Skip missing or
-  redirected paths and leave individual replacement available. A failed
-  startup check can keep the expected identity for a later retry without
-  granting access. Never run the restored buffer as part of reconnecting.
-  Verify the descriptor identity, size and mtime at import. If only ctime
-  changed, rehash on the worker and accept the new ctime only on a digest
-  match. Rewind the descriptor before import and reject racing changes.
-  The visibility dialog grants its captured tabs only. A subsequent open
-  needs another confirmation, including when profile visibility was saved.
-  Closing a shared tab or changing grants ends pending calls. Check the file
-  identity and timestamps on each read and refuse the set on a mismatch.
-  Reopen and grant again after a move or change. Relation names use a
-  sanitized stem plus a digest of the canonical path, independent of tab order.
+- **An agent proposes paths and only the user grants them** (`open_files`,
+  `workspace::open_files`). Files, folders and patterns are expanded on a
+  worker (`data_file::expand`, bounded in entries and files, following no
+  directory symlink) before anything is asked, so the one approval lists
+  files and never a pattern that could match more by the time it is answered.
+  It is held whatever the Schema level, short of Deny, because it adds to
+  what an agent can read. Only files this caller can already read go through
+  unasked, and then only if that does not switch the window's connection, or
+  Open tabs is Auto. The grant is remembered: having to share the same files
+  again after each restart is what the tool exists to end.
+- **A file grant is for a path, not for the bytes it held.** It was bound to
+  a content digest and inode once, and every regenerated export lost its
+  grant, mid-session and at each restart. The trade is deliberate: whatever
+  can write to an approved path decides what agents read there. What a grant
+  never follows is a redirection: a path that no longer canonicalizes to
+  itself is refused at each use (`DataFile::current`). A `stamp` is opaque, so
+  grants saved with a digest still restore. A read raced by a write
+  (size, mtime or ctime moved under the descriptor) is not delivered.
+  Persist the identity of a data tab independently of agent access. A legacy
+  path hint still needs confirmation. A batch reconnect reviews the resolved
+  paths together and binds each choice to the same editor and hint through
+  confirmation. Never run the restored buffer as part of reconnecting.
+  The visibility dialog grants its captured tabs only; a later open needs
+  another confirmation, and `list_connections` counts the open files that are
+  not shared, since an agent otherwise takes the shared ones for all of them.
+  Closing a shared tab or changing grants ends pending calls. Relation names
+  use a sanitized stem plus a digest of the canonical path, independent of
+  tab order.
+- **One bad file does not take the others away.** Only a statement that names
+  it fails; the catalog tools list the rest and name it in their note.
+- **A call reads only the files its statement names** (`DataFile::named_in`),
+  and a catalog call only their columns. A statement that names none gets every
+  file whole: it may build a name (`query_table`), and an empty table there
+  would read as an answer.
+- **A shared DuckDB database is attached read-only, not copied.** Each of its
+  tables is a view in `main` named `<file>__<table>` (`<file>__<schema>__<table>`
+  outside its `main`), so every tool lists them and one statement joins
+  databases and data files. The views are made after external access is off,
+  or binding a view of the user's own could open a file outside the grant.
+  `duckdb_databases()` gives its path.
 - **Materialize before running agent SQL.** On Unix the trusted reader
   receives an already verified file descriptor via `/dev/fd`, avoiding
   glob expansion and path substitution. Disable Hive partition inference.
@@ -1603,7 +1625,9 @@ carries, engine by engine:
   external access and lock the configuration before handing off to the
   agent. Fail the open if any step fails. These controls are instance-local
   and supplement the existing SQL gate and DuckDB write refusal.
-  Suppress raw driver errors, editor SQL and object previews on this profile.
+  Pass on only DuckDB's errors about the statement (`file_error_text`), which
+  an agent needs to correct it; file system errors can name a directory.
+  Suppress editor SQL and object previews on this profile.
   Query receipts can back dashboard snapshots. The snapshot itself stores
   neither refresh SQL nor file grants. On this locked instance only, allow DuckDB's
   projection `unnest(list)` for snapshots. DuckDB catalogs it as a table

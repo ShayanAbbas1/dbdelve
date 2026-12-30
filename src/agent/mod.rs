@@ -170,6 +170,10 @@ pub(crate) struct CallArgs {
     pub(crate) routine: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) database: Option<String>,
+    /// What `open_files` was asked to open, as sent; once resolved, the files
+    /// themselves, which is what the approval shows and opens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) paths: Option<Vec<String>>,
     /// A tab as `list_tabs` names it: `query:<id>` or `object:<id>`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) tab_id: Option<String>,

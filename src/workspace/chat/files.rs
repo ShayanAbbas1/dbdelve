@@ -1,5 +1,6 @@
 //! User-selected files enter the same read-only DuckDB lane as data tabs.
-//! Neither an agent response nor a restored transcript can select a path.
+//! Neither an agent response nor a restored transcript can select a path: an
+//! agent can only propose one (`workspace::open_files`), for the user to approve.
 use super::*;
 use crate::db::data_file::{self, DataFile, PickedFile};
 use gpui::{PathPromptOptions, PromptButton};
@@ -80,7 +81,7 @@ fn unquoted_end(text: &str) -> Option<usize> {
         let bare = word.trim_end_matches([
             ',', ';', '.', ')', ']', '!', '>', '?', ':', '"', '\'', '\u{60}',
         ]);
-        if data_file::reader(Path::new(bare)).is_some() {
+        if data_file::shareable(Path::new(bare)).is_some() {
             return Some(text.len() - rest.len() + bare.len());
         }
         rest = rest[n..].trim_start();
@@ -97,6 +98,18 @@ fn unquoted_end(text: &str) -> Option<usize> {
 fn mentions(text: &str) -> Vec<(std::ops::Range<usize>, PathBuf)> {
     let mut paths = Vec::new();
     let mut offset = 0;
+    // A folder has no extension to know it by, so the disk is asked, about a
+    // few: a long message must not become as many lookups. Most folders in a
+    // message are talked about, not attached, so one counts only for what it
+    // holds.
+    // ponytail: on the window's thread, so a stalled mount holds it; the pool
+    // is the upgrade.
+    let mut lookups = 8;
+    let mut is_folder = |path: &Path| {
+        let ask = lookups > 0 && path.components().count() > 2;
+        lookups -= i32::from(ask);
+        ask && data_file::is_data_folder(path)
+    };
     for line in text.split_inclusive('\n') {
         let mut tail = line.trim();
         let explicit = tail.strip_prefix("/file ").map(str::trim);
@@ -120,7 +133,13 @@ fn mentions(text: &str) -> Vec<(std::ops::Range<usize>, PathBuf)> {
                 let end = if let Some(q) = quoted {
                     Some(token.find(q).unwrap_or(token.len()))
                 } else {
-                    unquoted_end(token)
+                    unquoted_end(token).or_else(|| {
+                        let end = token.find(char::is_whitespace).unwrap_or(token.len());
+                        let end = token[..end]
+                            .trim_end_matches([',', ';', '.', ')', '?', '!'])
+                            .len();
+                        is_folder(&store::home_expanded(&token[..end])).then_some(end)
+                    })
                 };
                 if let Some(end) = end {
                     let raw = &token[..end];
@@ -132,7 +151,7 @@ fn mentions(text: &str) -> Vec<(std::ops::Range<usize>, PathBuf)> {
                     } else {
                         store::home_expanded(&raw.replace("\\ ", " "))
                     };
-                    if uri || data_file::reader(&path).is_some() {
+                    if uri || data_file::shareable(&path).is_some() || is_folder(&path) {
                         let close = quoted.is_some() && end < token.len();
                         skip = word.len() - token.len() + end + usize::from(close);
                         let begin = start + tail.len() - word.len();
@@ -148,19 +167,22 @@ fn mentions(text: &str) -> Vec<(std::ops::Range<usize>, PathBuf)> {
     paths
 }
 
-fn resolve_files(paths: Vec<PathBuf>) -> Result<Vec<PickedFile>, &'static str> {
+/// Every file `paths` name, each with the place of the path that named it.
+fn resolve_files(paths: Vec<PathBuf>) -> Result<Vec<(usize, PickedFile)>, String> {
     let mut selected = Vec::new();
-    for path in paths {
-        let reader = data_file::reader(&path);
-        if !path.is_absolute() || reader.is_none() {
-            return Err(
-                "Choose a local CSV, TSV, text, JSON, Parquet or spreadsheet file. Use an absolute path or ~/.",
-            );
+    for (at, path) in paths.iter().enumerate() {
+        if !path.is_absolute() {
+            return Err("Use an absolute path or ~/.".into());
         }
-        let picked = PickedFile::resolve(&path)
-            .filter(|p| p.path().to_str().is_some() && data_file::reader(p.path()) == reader)
-            .ok_or("Could not verify the file. Check its location, extension and permissions.")?;
-        selected.push(picked);
+        let files =
+            data_file::expand(path).map_err(|why| format!("{}: {why}", ui::display_path(path)))?;
+        selected.extend(files.into_iter().map(|file| (at, file)));
+    }
+    if selected.len() > data_file::MOST_FILES {
+        return Err(format!(
+            "Attach at most {} files at a time.",
+            data_file::MOST_FILES
+        ));
     }
     Ok(selected)
 }
@@ -168,7 +190,7 @@ fn resolve_files(paths: Vec<PathBuf>) -> Result<Vec<PickedFile>, &'static str> {
 impl Workspace {
     // Reuse a connection created for chat attachments. Never opt an
     // arbitrary existing temporary connection into agent visibility.
-    pub(super) fn attachment_profile(&self) -> Option<usize> {
+    pub(in crate::workspace) fn attachment_profile(&self) -> Option<usize> {
         self.profiles.iter().position(|p| {
             p.config.lives_with_its_connection()
                 && p.agent_visible
@@ -269,7 +291,7 @@ impl Workspace {
             let result = match picker {
                 Some(p) => match p.await {
                     Ok(Ok(Some(files))) => Ok(files),
-                    Ok(Err(_)) => Err("Could not open the file picker."),
+                    Ok(Err(_)) => Err("Could not open the file picker.".to_owned()),
                     _ => Ok(Vec::new()),
                 },
                 None => Ok(paths
@@ -286,7 +308,7 @@ impl Workspace {
                 }
                 match resolved {
                     Ok(files) if files.is_empty() => (),
-                    Err(e) => w.note(e.into(), cx),
+                    Err(e) => w.note(e, cx),
                     Ok(files) => {
                         let ranges = paths
                             .unwrap_or_default()
@@ -314,20 +336,20 @@ impl Workspace {
     fn review_chat_files(
         &mut self,
         request: Selection,
-        files: Vec<PickedFile>,
+        files: Vec<(usize, PickedFile)>,
         ranges: Vec<std::ops::Range<usize>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let mut message = String::from("Share these files with agents?\n\n");
-        for file in &files {
+        for (_, file) in &files {
             message.push_str(&ui::display_path(file.path()));
             message.push('\n');
         }
         if let Some(index) = self.attachment_profile() {
             for file in self.profiles[index]
                 .agent_files()
-                .filter(|f| !files.iter().any(|other| other.path() == f.path()))
+                .filter(|f| !files.iter().any(|(_, other)| other.path() == f.path()))
             {
                 message.push_str(&format!(
                     "Already shared · {}\n",
@@ -335,7 +357,7 @@ impl Workspace {
                 ));
             }
         }
-        message.push_str("\nAll connected agents can query these files read-only. File names and rows may leave this device. This chat will switch to Chat files.\n\nRemembered files reconnect after restart only if unchanged. Remove access in AI Features.");
+        message.push_str("\nAll connected agents can query these files read-only. File names and rows may leave this device. This chat will switch to Chat files.\n\nRemembered files stay shared after a restart, whatever they hold by then. Remove access in AI Features.");
         if !request.tools {
             message.push_str("\n\nThis also starts the MCP server for all connections already shared with agents.");
         }
@@ -358,21 +380,31 @@ impl Workspace {
                     let mut prepared = Vec::<DataFile>::new();
                     let mut positions = HashMap::new();
                     let mut labels = HashMap::new();
-                    let mut order = Vec::new();
-                    for picked in files {
+                    let mut order = vec![Vec::new(); ranges.len()];
+                    let mut place = |at: usize, index| {
+                        if let Some(named) = order.get_mut(at) {
+                            named.push(index);
+                        }
+                    };
+                    for (at, picked) in files {
                         let path = picked.path().to_owned();
                         if let Some(&index) = positions.get(&path) {
-                            order.push(index);
+                            place(at, index);
                             continue;
                         }
                         *labels.entry(crate::sql_file::file_name(&path)).or_insert(0) += 1;
-                        order.push(prepared.len());
+                        place(at, prepared.len());
                         positions.insert(path, prepared.len());
                         prepared.push(picked.prepare()?);
                     }
                     let replacements = order
                         .into_iter()
-                        .map(|index| {
+                        .map(|named| {
+                            let [index] = named[..] else {
+                                // The prompt lists the tables, so a folder
+                                // needs no list of its own.
+                                return format!("{} attached files", named.len());
+                            };
                             let f = &prepared[index];
                             let name = crate::sql_file::file_name(f.path());
                             let label = ui::display_path(Path::new(&name));
@@ -383,7 +415,7 @@ impl Workspace {
                             }
                         })
                         .collect::<Vec<_>>();
-                    Some((prepared, replacements))
+                    Some((prepared, ranges, replacements))
                 });
                 cx.spawn_in(window, async move |workspace, cx| {
                     let result = prepare.await;
@@ -391,7 +423,7 @@ impl Workspace {
                         if !w.file_selection_current(&request, cx) {
                             return;
                         }
-                        let Some((files, names)) = result else {
+                        let Some((files, ranges, names)) = result else {
                             w.note("Could not verify the files. Select them again.".into(), cx);
                             return;
                         };
@@ -415,36 +447,42 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let owner = self.active_file_board_owner();
-        if let Some(owner) = &owner
-            && let Err(message) = owner.check_saved()
-        {
-            self.note(message, cx);
-            return;
-        }
-        if let Some(stale) = self.attachment_profile().and_then(|i| {
-            self.profiles[i]
-                .agent_files()
-                .find(|old| !files.iter().any(|new| old.path() == new.path()) && !old.current())
-        }) {
-            self.note(
-                format!(
-                    "{} changed or is unavailable. Reattach it or remove it in AI Features first.",
-                    ui::display_path(stale.path())
-                ),
-                cx,
-            );
-            return;
-        }
-        if self.store_unreadable || files.iter().any(|f| !f.current()) {
-            self.note(
-                "File or settings changed. Check them and try again.".into(),
-                cx,
-            );
-            return;
-        }
         if self.split.is_some() && self.pane_switch_blocked(cx) {
             return;
+        }
+        let selected = files.iter().map(|file| file.stamp.clone()).collect();
+        let index = match self.share_files(files, remember, window, cx) {
+            Ok(index) => index,
+            Err(message) => {
+                self.note(message, cx);
+                return;
+            }
+        };
+        self.use_chat_files(index, Some(draft), window, cx);
+        let id = self.profiles[index].id.clone();
+        if let Some(chat) = &mut self.chat
+            && chat.connections.contains(&id)
+        {
+            chat.selected_files = selected;
+        }
+    }
+
+    /// Share `files` with agents on the connection kept for them, made if there
+    /// is none, and answer its place. The caller has the user's word for every
+    /// one of `files`. All of it is saved, or none of it happened.
+    pub(in crate::workspace) fn share_files(
+        &mut self,
+        files: Vec<DataFile>,
+        remember: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<usize, String> {
+        let owner = self.active_file_board_owner();
+        if let Some(owner) = &owner {
+            owner.check_saved()?;
+        }
+        if self.store_unreadable || files.iter().any(|f| !f.current()) {
+            return Err("File or settings changed. Check them and try again.".into());
         }
         // Stage everything until the locked save. An intermediate
         // write could restore a connection just removed by another window.
@@ -452,16 +490,9 @@ impl Workspace {
         let previous_access = self.agent.access_choice;
         if start {
             if self.agent.bridge.is_some() {
-                self.note(
-                    "Finish disconnecting agents before sharing files.".into(),
-                    cx,
-                );
-                return;
+                return Err("Finish disconnecting agents before sharing files.".into());
             }
-            if let Err(message) = self.listen_for_agents(cx) {
-                self.note(message, cx);
-                return;
-            }
+            self.listen_for_agents(cx)?;
             self.agent.access_choice = Some(true);
         }
         let existing = self.attachment_profile();
@@ -486,7 +517,6 @@ impl Workspace {
             }
         };
         let id = self.profiles[index].id.clone();
-        let selected = files.iter().map(|file| file.stamp.clone()).collect();
         let expected = self.attachment_target();
         let backup = (
             self.profiles[index].file_grants.clone(),
@@ -575,18 +605,54 @@ impl Workspace {
                 self.agent.bridge = None;
                 self.agent.access_choice = previous_access;
             }
-            self.note(message, cx);
-            return;
+            return Err(message);
         }
         self.reject_calls_for(&id, cx);
         if existing.is_none() {
             self.rebuild_connections(cx);
         }
-        self.use_chat_files(index, Some(draft), window, cx);
-        if let Some(chat) = &mut self.chat
-            && chat.connections.contains(&id)
-        {
-            chat.selected_files = selected;
+        Ok(index)
+    }
+
+    /// Bring the files connection to the front, as a dashboard drawn from it
+    /// needs. Answers whether it is there.
+    pub(in crate::workspace) fn show_files_connection(
+        &mut self,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.active != Some(index) {
+            if self.split.is_some() {
+                if self.pane_switch_blocked(cx) {
+                    return false;
+                }
+                self.show_connection(index);
+            }
+            // Mirror normal switching's ownership checks, without
+            // running parked editor work on the files connection.
+            let owner = self.active_file_board_owner();
+            self.activate_profile(index, false, owner.as_ref(), cx);
+            self.remember_after_switch(owner.as_ref(), cx);
+            if self.split.is_some() {
+                self.select_front_row(cx);
+            }
+        } else {
+            self.connect_active(cx);
+        }
+        self.profiles[index].session.editor_needs_focus = false;
+        self.active == Some(index)
+    }
+
+    /// Let the conversation that asked for files query them: the user approved
+    /// them for it, by name, while it waited.
+    pub(in crate::workspace) fn add_files_to_chat(&mut self, index: usize) {
+        let profile = &self.profiles[index];
+        let granted = profile.agent_files().map(|f| f.stamp.clone()).collect();
+        let id = profile.id.clone();
+        if let Some(chat) = &mut self.chat {
+            chat.connections.insert(id.clone());
+            chat.file_scope.insert(id, granted);
+            chat.selected_files.clear();
         }
     }
 
@@ -620,25 +686,9 @@ impl Workspace {
             return;
         };
         let id = profile.id.clone();
-        if self.active != Some(index) {
-            if self.split.is_some() {
-                if self.pane_switch_blocked(cx) {
-                    return;
-                }
-                self.show_connection(index);
-            }
-            // Mirror normal switching's ownership checks, without
-            // running parked editor work on the files connection.
-            let owner = self.active_file_board_owner();
-            self.activate_profile(index, false, owner.as_ref(), cx);
-            self.remember_after_switch(owner.as_ref(), cx);
-            if self.split.is_some() {
-                self.select_front_row(cx);
-            }
-        } else {
-            self.connect_active(cx);
+        if !self.show_files_connection(index, cx) {
+            return;
         }
-        self.profiles[index].session.editor_needs_focus = false;
         let Some(chat) = &mut self.chat else {
             return;
         };
@@ -747,6 +797,13 @@ mod tests {
             assert_eq!(found.len(), 1, "{text}");
             assert_eq!(found[0].1, one);
         }
+        // A project folder is talked about; a folder of exports is attached.
+        let dir = tempfile::tempdir().unwrap();
+        let ask = format!("why is {} slow?", dir.path().display());
+        std::fs::write(dir.path().join("package.json"), "{}").unwrap();
+        assert!(mentions(&ask).is_empty());
+        std::fs::write(dir.path().join("sales.csv"), "n\n1\n").unwrap();
+        assert_eq!(mentions(&ask)[0].1, dir.path());
         assert!(mentions("SELECT * FROM orders; https://example.test/a.json").is_empty());
     }
 }
