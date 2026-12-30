@@ -45,6 +45,8 @@ use crate::ora_version::OracleVersion;
 use crate::response::Response;
 use crate::write_buffer::WriteBuffer;
 
+type Aes128CbcDec = cbc::Decryptor<aes::Aes128>;
+type Aes128CbcEnc = cbc::Encryptor<aes::Aes128>;
 type Aes192CbcDec = cbc::Decryptor<aes::Aes192>;
 type Aes192CbcEnc = cbc::Encryptor<aes::Aes192>;
 type Aes256CbcDec = cbc::Decryptor<aes::Aes256>;
@@ -62,37 +64,66 @@ impl Pair {
     }
 }
 
+// dbdelve patch: AES-128 too, the key size of the 10G verifier.
 fn decrypt_cbc(key: &[u8], encrypted_text: &[u8], plain_text: &mut [u8]) {
     let iv = [0u8; 16];
-    if key.len() == 24 {
-        Aes192CbcDec::new_from_slices(key, &iv)
+    let plain_text = &mut plain_text[..encrypted_text.len()];
+    match key.len() {
+        16 => Aes128CbcDec::new_from_slices(key, &iv)
             .unwrap()
-            .decrypt_padded_b2b::<NoPadding>(
-                encrypted_text,
-                &mut plain_text[..encrypted_text.len()],
-            )
-            .unwrap();
-    } else {
-        Aes256CbcDec::new_from_slices(key, &iv)
+            .decrypt_padded_b2b::<NoPadding>(encrypted_text, plain_text),
+        24 => Aes192CbcDec::new_from_slices(key, &iv)
             .unwrap()
-            .decrypt_padded_b2b::<NoPadding>(encrypted_text, plain_text)
-            .unwrap();
+            .decrypt_padded_b2b::<NoPadding>(encrypted_text, plain_text),
+        _ => Aes256CbcDec::new_from_slices(key, &iv)
+            .unwrap()
+            .decrypt_padded_b2b::<NoPadding>(encrypted_text, plain_text),
     }
+    .unwrap();
 }
 
 fn encrypt_cbc(key: &[u8], plain_text: &[u8], encrypted_text: &mut [u8]) {
     let iv = [0u8; 16];
-    if key.len() == 24 {
-        Aes192CbcEnc::new_from_slices(key, &iv)
+    match key.len() {
+        16 => Aes128CbcEnc::new_from_slices(key, &iv)
             .unwrap()
-            .encrypt_padded_b2b::<NoPadding>(plain_text, encrypted_text)
-            .unwrap();
-    } else {
-        Aes256CbcEnc::new_from_slices(key, &iv)
+            .encrypt_padded_b2b::<NoPadding>(plain_text, encrypted_text),
+        24 => Aes192CbcEnc::new_from_slices(key, &iv)
             .unwrap()
-            .encrypt_padded_b2b::<NoPadding>(plain_text, encrypted_text)
-            .unwrap();
+            .encrypt_padded_b2b::<NoPadding>(plain_text, encrypted_text),
+        _ => Aes256CbcEnc::new_from_slices(key, &iv)
+            .unwrap()
+            .encrypt_padded_b2b::<NoPadding>(plain_text, encrypted_text),
     }
+    .unwrap();
+}
+
+// dbdelve patch: the 10G verifier. DES-CBC over the upper-cased user name and
+// password as UTF-16BE, first under a fixed key and then under that result. The
+// 8-byte hash, zero padded, is the AES-128 key of the session key exchange.
+// ponytail: Unicode upper-casing stands in for the database character set's, so
+// a non-ASCII password may be refused.
+fn verifier_10g(user: &str, password: &[u8]) -> [u8; 16] {
+    let user = user.trim_matches('"');
+    let text = format!("{user}{}", String::from_utf8_lossy(password));
+    let mut input: Vec<u8> = text
+        .to_uppercase()
+        .encode_utf16()
+        .flat_map(u16::to_be_bytes)
+        .collect();
+    input.resize(input.len().next_multiple_of(8), 0);
+    let mut output = vec![0u8; input.len()];
+    let mut key = [0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef];
+    for _ in 0..2 {
+        cbc::Encryptor::<des::Des>::new_from_slices(&key, &[0u8; 8])
+            .unwrap()
+            .encrypt_padded_b2b::<NoPadding>(&input, &mut output)
+            .unwrap();
+        key.copy_from_slice(&output[output.len() - 8..]);
+    }
+    let mut password_key = [0u8; 16];
+    password_key[..8].copy_from_slice(&key);
+    password_key
 }
 
 fn get_derived_key(
@@ -176,7 +207,12 @@ impl AuthMessage {
         )
         .unwrap();
         let is_12c = self.verifier_type == constants::VERIFIER_TYPE_12C;
-        let password_hash = if is_12c {
+        // dbdelve patch: 10G has no salt and hashes the user name too.
+        let is_10g = self.verifier_type == constants::VERIFIER_TYPE_10G;
+        let password_hash = if is_10g {
+            let user = client.config().user().unwrap();
+            verifier_10g(user, &password_bytes).to_vec()
+        } else if is_12c {
             let iterations: u32 = self
                 .session_data
                 .get("AUTH_PBKDF2_VGEN_COUNT")
@@ -225,7 +261,16 @@ impl AuthMessage {
         self.add_pair_binary("AUTH_SESSKEY", &session_key, 1);
 
         // generate combo key
-        let combo_key = if session_key_len == 48 {
+        // dbdelve patch: a server without PBKDF2 sends no salt, and 10G then
+        // hashes the 16 bytes on their own.
+        let combo_key = if is_10g
+            && !self.session_data.contains_key("AUTH_PBKDF2_CSK_SALT")
+        {
+            let mixed: Vec<u8> = (16..32)
+                .map(|i| session_key_part_a[i] ^ session_key_part_b[i])
+                .collect();
+            md5::Md5::digest(&mixed).to_vec()
+        } else if session_key_len == 48 {
             let mut buf = [0u8; 24];
             for i in 16..40 {
                 buf[i - 16] = session_key_part_a[i] ^ session_key_part_b[i];
@@ -235,7 +280,11 @@ impl AuthMessage {
             combo_key.truncate(24);
             combo_key
         } else {
-            let key_len = if is_12c { 32 } else { 24 };
+            let key_len = match self.verifier_type {
+                constants::VERIFIER_TYPE_10G => 16,
+                constants::VERIFIER_TYPE_12C => 32,
+                _ => 24,
+            };
             let mut raw_temp_key = session_key_part_b[..key_len].to_vec();
             raw_temp_key.extend_from_slice(&session_key_part_a[..key_len]);
             let temp_key_str = base16ct::upper::encode_string(&raw_temp_key);
@@ -358,7 +407,11 @@ impl AuthMessage {
                 .and_then(|s| s.parse::<std::num::NonZeroU32>().ok())
                 .ok_or_else(Error::unexpected_result)
         };
-        hex_len("AUTH_VFR_DATA")?;
+        // dbdelve patch: 10G has no salt, so its verifier data is empty.
+        let is_10g = self.verifier_type == constants::VERIFIER_TYPE_10G;
+        if !is_10g {
+            hex_len("AUTH_VFR_DATA")?;
+        }
         let length = hex_len("AUTH_SESSKEY")?;
         if length < 32 || !length.is_multiple_of(16) {
             return Err(Error::unexpected_result());
@@ -366,7 +419,8 @@ impl AuthMessage {
         if self.verifier_type == constants::VERIFIER_TYPE_12C {
             count("AUTH_PBKDF2_VGEN_COUNT")?;
         }
-        if length != 48 {
+        let has_salt = self.session_data.contains_key("AUTH_PBKDF2_CSK_SALT");
+        if length != 48 && (!is_10g || has_salt) {
             count("AUTH_PBKDF2_SDER_COUNT")?;
             hex_len("AUTH_PBKDF2_CSK_SALT")?;
         }
@@ -535,7 +589,8 @@ impl Message for AuthMessage {
             if key == "AUTH_VFR_DATA" {
                 if !matches!(
                     flags,
-                    constants::VERIFIER_TYPE_12C
+                    constants::VERIFIER_TYPE_10G
+                        | constants::VERIFIER_TYPE_12C
                         | constants::VERIFIER_TYPE_11G_1
                         | constants::VERIFIER_TYPE_11G_2
                 ) {
@@ -657,4 +712,34 @@ fn first_reply_requires_complete_fields_before_resend() {
         assert!(reply.validate_challenge().is_err());
         reply.session_data.insert(name.into(), value);
     }
+}
+
+// dbdelve patch: published 10G hashes.
+#[test]
+fn verifier_10g_matches_known_hashes() {
+    for (user, password, hash) in [
+        ("SCOTT", "TIGER", "F894844C34402B67"),
+        ("scott", "tiger", "F894844C34402B67"),
+        ("SYSTEM", "MANAGER", "D4DF7931AB130E37"),
+        ("SYS", "CHANGE_ON_INSTALL", "D4C5016086B2DC6A"),
+    ] {
+        let key = verifier_10g(user, password.as_bytes());
+        assert_eq!(base16ct::upper::encode_string(&key[..8]), hash);
+        assert_eq!(key[8..], [0u8; 8]);
+    }
+}
+
+// dbdelve patch: a 10G challenge has no verifier data, and no salt either on
+// a server without PBKDF2.
+#[test]
+fn first_reply_admits_a_10g_challenge() {
+    let mut reply = AuthMessage::new();
+    reply.verifier_type = constants::VERIFIER_TYPE_10G;
+    reply.session_data.insert("AUTH_VFR_DATA".into(), String::new());
+    reply.session_data.insert("AUTH_SESSKEY".into(), "00".repeat(32));
+    assert!(reply.validate_challenge().is_ok());
+    reply.session_data.insert("AUTH_PBKDF2_CSK_SALT".into(), "00".repeat(16));
+    assert!(reply.validate_challenge().is_err());
+    reply.session_data.insert("AUTH_PBKDF2_SDER_COUNT".into(), "1".into());
+    assert!(reply.validate_challenge().is_ok());
 }
