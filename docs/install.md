@@ -415,6 +415,35 @@ unverified** reminds you to check that connector’s credentials and charges.
 DBDelve never installs a connector. It only runs a login command when you
 choose **Sign in**.
 
+### Custom ACP provider
+
+Choose **Custom ACP** in the agent picker before the first message. Use a
+trusted local program that speaks Agent Client Protocol v1 over stdio.
+It runs with your operating system account’s permissions and may use its own
+tools and credentials. Complete any required sign-in outside DBDelve.
+
+1. Enter a display name and the full executable path. On Windows, choose
+   an `.exe`. For scripts, choose the interpreter and pass the script path
+   as an argument.
+2. Optionally enter one argument per line. A line with spaces stays one
+   argument. DBDelve skips empty lines and passes arguments literally.
+   Leave out shell quotes and variable substitutions.
+3. Optionally enter environment variables, one `NAME=value` per line.
+   DBDelve reserves `PATH` and names beginning with `DBDELVE_`. Arguments and
+   values are visible in the form. Keep secrets in the agent’s own settings.
+4. **Test connection** runs the program and gives it 15 seconds to initialize
+   and open an empty session. DBDelve sends no prompt, attachment or database
+   tools during the test.
+5. **Use agent** selects the configuration and clears prior attachments and
+   database access. Sending a message starts the agent. To attach objects with
+   `@`, choose a database again. Database tools require the agent to support
+   MCP servers over stdio through ACP.
+
+Each workspace remembers one custom configuration in memory. Return to
+**Custom ACP** to edit it, starting a new chat first if needed. Closing the
+workspace or turning off AI features clears the launch settings. Completed
+chat history can retain the provider name.
+
 ### Start a conversation
 
 The conversation starts with your first message and continues across
@@ -423,7 +452,8 @@ billing. Check which credentials and tools it uses before sending data.
 Prompts, attachments and tool results can reach its provider.
 
 - Open **Agent setup and privacy** with the info icon to review how the
-  selected agent connects and copy ACP launch commands.
+  selected agent connects. For built-in ACP providers, you can also copy
+  the launch command.
 - Choose a model at the bottom of the composer before you send. The
   default lets your CLI choose. Codex lists the model names and IDs it
   reports. Claude Code offers Sonnet, Opus and Haiku aliases. After the

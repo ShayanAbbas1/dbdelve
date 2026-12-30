@@ -3,6 +3,7 @@
 
 mod answer;
 mod composer;
+mod custom;
 mod files;
 mod history;
 mod mentions;
@@ -52,6 +53,8 @@ struct Live {
 pub(super) struct Chat {
     input: Entity<TextareaState>,
     adapter: Adapter,
+    custom: Option<acp::Custom>,
+    custom_editor: Option<custom::Editor>,
     models: Vec<acp::ModelInfo>,
     resolved_model: Option<String>,
     model: setup::Model,
@@ -343,6 +346,8 @@ impl Workspace {
                 Chat {
                     input,
                     adapter: Adapter::default(),
+                    custom: None,
+                    custom_editor: None,
                     models: vec![],
                     resolved_model: None,
                     model: setup::Model::Default,
@@ -378,7 +383,9 @@ impl Workspace {
             } else if chat.turns.is_empty() && chat.error.is_none() && chat.probe.is_none() {
                 chat.probe_agent(Probe::Selected, cx);
             }
-            if let Some(list) = &chat.history.list {
+            if let Some(editor) = &chat.custom_editor {
+                editor.focus(window, cx);
+            } else if let Some(list) = &chat.history.list {
                 list.focus(window, cx);
             } else {
                 chat.input.focus_handle(cx).focus(window, cx);
@@ -400,6 +407,10 @@ impl Workspace {
         self.chat_open
             && self.chat.as_ref().is_some_and(|chat| {
                 chat.input.focus_handle(cx).contains_focused(window, cx)
+                    || chat
+                        .custom_editor
+                        .as_ref()
+                        .is_some_and(|editor| editor.focus.contains_focused(window, cx))
                     || chat
                         .history
                         .list
@@ -592,13 +603,14 @@ Use bar, line, area or scatter. Use distinct exact names or zero-based indexes f
                 Some(Login::SignedIn { email, .. }) => email.clone(),
                 _ => None,
             };
-            let connection = match acp::connect(
-                chat.adapter,
+            let connection = match acp::connect(acp::Launch {
+                adapter: chat.adapter,
+                custom: chat.active_custom().cloned(),
                 source,
-                chat.mcp_session.clone(),
+                mcp: chat.mcp_session.clone(),
                 expected_email,
                 model,
-            ) {
+            }) {
                 Ok(connection) => connection,
                 Err(error) => {
                     chat.mcp_session = None;
@@ -630,7 +642,7 @@ Use bar, line, area or scatter. Use distinct exact names or zero-based indexes f
             chat.history.sent();
             chat.selected_files.clear();
             chat.turns.push(Turn {
-                agent: chat.adapter.label().into(),
+                agent: chat.provider_label(),
                 question,
                 text: String::new(),
                 tools: vec![],
@@ -944,7 +956,7 @@ Use bar, line, area or scatter. Use distinct exact names or zero-based indexes f
                     chat.permission = Some(Rc::new(request));
                 }
                 Event::Failed(reason) => {
-                    if chat.adapter.is_missing(reason) {
+                    if chat.adapter != Adapter::CUSTOM && chat.adapter.is_missing(reason) {
                         chat.availability = Availability::Missing;
                     }
                     chat.error = Some(reason);
@@ -1057,6 +1069,9 @@ Use bar, line, area or scatter. Use distinct exact names or zero-based indexes f
             .overflow_hidden()
             .text_size(px(layout::chrome(layout::TEXT_MD)))
             .text_color(t.text);
+        if let Some(editor) = &chat.custom_editor {
+            return Some(panel.child(editor.render(t, cx)).into_any_element());
+        }
         if let Some(list) = &chat.history.list {
             return Some(
                 panel
@@ -1181,7 +1196,8 @@ Use bar, line, area or scatter. Use distinct exact names or zero-based indexes f
                             .rounded_full()
                             .bg(t.accent),
                     )
-                    .child(format!("{} is working…", chat.adapter.label())),
+                    .child(div().min_w_0().truncate().child(chat.provider_label()))
+                    .child(div().flex_shrink_0().child("is working…")),
             );
         }
         if let Some(error) = chat.error {
@@ -1238,6 +1254,7 @@ impl Chat {
 
     fn reset_access(&mut self) {
         self.history.unshare();
+        self.custom_editor = None;
         self.session = None;
         self.setup = false;
         self.permission = None;
@@ -1269,6 +1286,11 @@ impl Chat {
     fn adapter_picker(&self, t: Theme, cx: &Context<Workspace>) -> AnyElement {
         let current = self.adapter;
         let status = self.provider_status;
+        let custom_status = self.custom.as_ref().map_or_else(
+            || "Configure a local agent".to_string(),
+            |a| format!("Edit {}", a.name),
+        );
+        let label = self.provider_label();
         let row = div()
             .flex()
             .min_w_0()
@@ -1285,7 +1307,7 @@ impl Chat {
                     .text_size(px(layout::chrome(layout::TEXT_MD)))
                     .font_weight(FontWeight::MEDIUM)
                     .truncate()
-                    .child(current.label()),
+                    .child(label.clone()),
             );
         if !self.configurable() || self.busy {
             return row.px(px(layout::SPACE_SM)).into_any_element();
@@ -1293,7 +1315,7 @@ impl Chat {
         let workspace = cx.weak_entity();
         ui::control("chat-adapter", Tone::Quiet, Control::Standard)
             .debug_selector(|| "chat-adapter".into())
-            .accessibility_label(format!("Choose agent, currently {}", current.label()))
+            .accessibility_label(format!("Choose agent, currently {label}"))
             .tooltip("Choose agent")
             .min_w_0()
             .px(px(layout::SPACE_SM))
@@ -1302,7 +1324,14 @@ impl Chat {
                 // Leave room for the installation status even for short names.
                 let width = px(layout::AGENT_PANEL_WIDTH - 2. * layout::SPACE_LG);
                 menu = menu.min_w(width).max_w(width);
-                for (index, adapter) in Adapter::ALL.into_iter().enumerate() {
+                for (index, adapter) in Adapter::ALL
+                    .into_iter()
+                    .chain([Adapter::CUSTOM])
+                    .enumerate()
+                {
+                    let detail = status
+                        .get(index)
+                        .map_or_else(|| custom_status.clone(), |s| (*s).to_owned());
                     let workspace = workspace.clone();
                     menu = menu.item(
                         PopupMenuItem::element(move |_, cx| {
@@ -1315,13 +1344,16 @@ impl Chat {
                                 .child(div().font_weight(FontWeight::MEDIUM).child(adapter.label()))
                                 .child(
                                     div()
-                                        .whitespace_normal()
+                                        .truncate()
                                         .text_color(t.text_muted)
                                         .text_size(px(layout::chrome(layout::TEXT_SM)))
                                         .debug_selector(move || {
-                                            format!("chat-status-{index}-{}", status[index])
+                                            format!(
+                                                "chat-status-{index}-{}",
+                                                status.get(index).unwrap_or(&"custom")
+                                            )
                                         })
-                                        .child(status[index]),
+                                        .child(detail.clone()),
                                 );
                             div()
                                 .debug_selector(move || format!("chat-option-{index}"))
@@ -1348,14 +1380,21 @@ impl Chat {
                                     && chat.configurable()
                                     && !chat.busy
                                 {
+                                    if adapter == Adapter::CUSTOM {
+                                        if !chat.pending_files {
+                                            let editor = custom::Editor::new(
+                                                chat.custom.as_ref(),
+                                                window,
+                                                cx,
+                                            );
+                                            editor.focus(window, cx);
+                                            chat.custom_editor = Some(editor);
+                                            cx.notify();
+                                        }
+                                        return;
+                                    }
                                     if adapter != chat.adapter {
-                                        chat.reset_access();
-                                        chat.model = setup::Model::Default;
-                                        chat.models.clear();
-                                        chat.adapter = adapter;
-                                        chat.login = None;
-                                        chat.availability = Availability::Unknown;
-                                        chat.probe_agent(Probe::Selected, cx);
+                                        chat.change_provider(adapter, cx);
                                     } else if chat.availability == Availability::Unknown
                                         && chat.probe.is_some()
                                     {
@@ -1454,7 +1493,9 @@ impl Chat {
                         .text_size(px(layout::chrome(layout::TEXT_SM)))
                         .whitespace_normal()
                         .when(self.installed(), |details| {
-                            if self.login.is_some() {
+                            if self.adapter == Adapter::CUSTOM {
+                                details.child("Custom ACP over stdio. Choose Custom ACP in the agent menu to edit it before sending. Manage sign-in and billing in the agent.")
+                            } else if self.login.is_some() {
                                 details.child(format!("Uses your installed {} CLI. Manage sign-in and billing in that tool.", self.adapter.label()))
                             } else {
                                 details.child(format!("Run “{}” in a terminal to sign in. DBDelve starts {} on your first message.",
@@ -1514,7 +1555,10 @@ impl Chat {
             .border_color(t.border)
             .child(div().text_color(t.danger).child(error))
             .when(
-                self.login.is_none() && !self.adapter.is_missing(error) && !self.setup,
+                self.adapter != Adapter::CUSTOM
+                    && self.login.is_none()
+                    && !self.adapter.is_missing(error)
+                    && !self.setup,
                 |d| d.child(self.command(t)),
             )
             .when(!self.turns.is_empty(), |panel| {
@@ -1815,6 +1859,8 @@ impl Turn {
                             .child(Chat::provider_mark(t, layout::ICON_SIZE))
                             .child(
                                 div()
+                                    .min_w_0()
+                                    .truncate()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(self.agent.clone()),
                             )

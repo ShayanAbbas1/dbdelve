@@ -457,7 +457,12 @@ impl Workspace {
     }
 
     pub(in crate::workspace) fn send_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.intercept_file_paths(window, cx) {
+        if self
+            .chat
+            .as_ref()
+            .is_some_and(|c| c.custom_editor.is_some())
+            || self.intercept_file_paths(window, cx)
+        {
             return;
         }
         let Some(chat) = self.chat.as_mut() else {

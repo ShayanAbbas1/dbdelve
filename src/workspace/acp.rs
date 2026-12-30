@@ -3,6 +3,8 @@
 
 mod claude;
 pub(super) mod codex;
+mod custom;
+pub(super) use custom::Custom;
 pub(super) mod discovery;
 
 use crate::agent::tools::{Tool, dashboard_payload};
@@ -39,8 +41,7 @@ impl Default for Adapter {
 }
 
 impl Adapter {
-    // Only fixed, reviewed launch arguments enter the process. The first
-    // entry is the default. No shell or fallback to a different provider.
+    // Only built-ins participate in discovery and automatic selection.
     pub(super) const ALL: [Self; 6] = [
         Self {
             label: "Codex",
@@ -272,14 +273,17 @@ pub(super) fn valid_model(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._-+:/[]".contains(&b))
 }
 
-pub(super) fn connect(
-    adapter: Adapter,
-    source: Source,
-    mcp: Option<String>,
-    expected_email: Option<String>,
-    model: Option<String>,
-) -> Result<Connection, &'static str> {
-    if model.as_deref().is_some_and(|id| !valid_model(id)) {
+pub(super) struct Launch {
+    pub adapter: Adapter,
+    pub custom: Option<Custom>,
+    pub source: Source,
+    pub mcp: Option<String>,
+    pub expected_email: Option<String>,
+    pub model: Option<String>,
+}
+
+pub(super) fn connect(launch: Launch) -> Reply<Connection> {
+    if launch.model.as_deref().is_some_and(|id| !valid_model(id)) {
         return Err("Invalid model ID. Choose another model.");
     }
     let (prompts, requests) = mpsc::channel(1);
@@ -295,14 +299,12 @@ pub(super) fn connect(
                 return;
             };
             runtime.block_on(async {
-                tokio::select! {
-                    biased;
-                    _ = events.closed() => {},
-                    result = run(adapter, source, mcp, expected_email, model, requests, &events) => {
-                        if let Err(reason) = result {
-                            _ = events.send(Event::Failed(reason)).await;
-                        }
-                    }
+                let stop = async {
+                    events.closed().await;
+                    Ok(())
+                };
+                if let Err(reason) = run(launch, requests, &events, stop).await {
+                    _ = events.send(Event::Failed(reason)).await;
                 }
             });
         })
@@ -363,14 +365,39 @@ fn working_directory() -> Reply<tempfile::TempDir> {
 }
 
 async fn run(
-    adapter: Adapter,
-    source: Source,
-    mcp: Option<String>,
-    expected_email: Option<String>,
-    model: Option<String>,
+    launch: Launch,
     requests: mpsc::Receiver<String>,
     events: &mpsc::Sender<Event>,
+    stop: impl Future<Output = Reply<()>>,
 ) -> Reply<()> {
+    // Keep ownership across cancellation. The process group or job guard
+    // drops first, then reap the leader before this worker's runtime exits.
+    let mut child = None;
+    let result = tokio::select! {
+        biased;
+        result = stop => result,
+        result = run_agent(launch, requests, events, &mut child) => result,
+    };
+    if let Some(mut child) = child {
+        _ = timeout(Duration::from_secs(1), child.kill()).await;
+    }
+    result
+}
+
+async fn run_agent(
+    launch: Launch,
+    requests: mpsc::Receiver<String>,
+    events: &mpsc::Sender<Event>,
+    leader: &mut Option<tokio::process::Child>,
+) -> Reply<()> {
+    let Launch {
+        adapter,
+        custom,
+        source,
+        mcp,
+        expected_email,
+        model,
+    } = launch;
     let dir = working_directory()?;
     let cwd = dir.path().canonicalize().map_err(|_| ENDED)?;
     let dirs = search_dirs();
@@ -381,20 +408,25 @@ async fn run(
             mcp.is_some(),
             model.as_deref(),
         ),
+        Source::External if adapter == Adapter::CUSTOM => {
+            custom.ok_or(adapter.missing)?.command(&dirs)?
+        }
         Source::External => adapter.command_in(&dirs)?,
     };
     #[cfg(unix)]
     command.process_group(0);
-    let mut child = command
-        .current_dir(&cwd)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|error| adapter.launch_error(error.kind()))?;
+    let child = leader.insert(
+        command
+            .current_dir(&cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|error| adapter.launch_error(error.kind()))?,
+    );
     #[cfg(windows)]
-    let _job = process_job(&child)?;
+    let _job = process_job(child)?;
     #[cfg(unix)]
     let _group = Group(
         child

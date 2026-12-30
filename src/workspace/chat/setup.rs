@@ -100,7 +100,9 @@ impl Detection {
 
 impl Chat {
     pub(super) fn installed(&self) -> bool {
-        matches!(self.availability, Availability::Ready(_)) && self.probe.is_none()
+        self.custom_editor.is_none()
+            && matches!(self.availability, Availability::Ready(_))
+            && self.probe.is_none()
     }
 
     pub(super) fn probe_agent(&mut self, probe: Probe, cx: &mut Context<Workspace>) {
@@ -108,6 +110,11 @@ impl Chat {
             return;
         }
         self.history.unshare();
+        if self.adapter == Adapter::CUSTOM {
+            // Restoring a chat or showing a panel never executes a custom command.
+            self.availability = Availability::Ready(acp::Source::External);
+            return;
+        }
         let retry = self.availability.missing();
         if !retry {
             self.availability = Availability::Unknown;

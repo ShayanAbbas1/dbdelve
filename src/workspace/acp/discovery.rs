@@ -29,19 +29,22 @@ impl Adapter {
         Ok(command)
     }
 
-    pub(super) fn native_command(self, program: &str, dirs: &[PathBuf]) -> Reply<Command> {
+    pub(super) fn trusted_dirs(dirs: &[PathBuf]) -> Vec<&PathBuf> {
         // A desktop launch can inherit a project directory on PATH. Never
         // run a project-local command or use one as a shebang interpreter.
         let cwd = env::current_dir().ok().and_then(|p| p.canonicalize().ok());
-        let dirs = dirs
-            .iter()
+        dirs.iter()
             .filter(|dir| {
                 dir.is_absolute()
                     && cwd.as_ref().is_none_or(|cwd| {
                         dir.as_path() != cwd && dir.canonicalize().as_ref().ok() != Some(cwd)
                     })
             })
-            .collect::<Vec<_>>();
+            .collect()
+    }
+
+    pub(super) fn native_command(self, program: &str, dirs: &[PathBuf]) -> Reply<Command> {
+        let dirs = Self::trusted_dirs(dirs);
         let name = format!("{program}{}", env::consts::EXE_SUFFIX);
         let mut command = dirs
             .iter()

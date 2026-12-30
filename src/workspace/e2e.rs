@@ -62901,6 +62901,141 @@ fn ending_chat_withdraws_its_queued_read_and_pending_write(cx: &mut TestAppConte
 
 #[cfg(unix)]
 #[gpui::test]
+fn chat_custom_acp_tests_an_empty_session_then_sends_only_on_request(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt;
+    store::tests::with_home(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = dir.path().join("local agent");
+        let log = dir.path().join("requests");
+        std::fs::write(&agent, r#"#!/bin/sh
+[ "$1" = "--stdio" ] && [ "$2" = "two words" ] && [ "$EXAMPLE" = "one=two" ] || exit 1
+echo $$ > "$LOG.pid"
+while IFS= read -r line; do
+    printf '%s\n' "$line" >> "$LOG"
+    case "$line" in
+      *initialize*) echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}' ;;
+      *session/new*) echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s"}}' ;;
+      *session/prompt*)
+        echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Hello!"}}}}'
+        echo '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}' ;;
+    esac
+done
+"#).unwrap();
+        std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (workspace, cx) = launch_connections(
+            cx,
+            BIRDS,
+            "ai_features = true",
+            &sqlite_profile("birds", "Birds", "agent_visible = true"),
+        );
+        cx.executor().allow_parking();
+        front_saved_sqlite(&workspace, cx);
+        resize_to(&workspace, cx, 1400., false);
+        run_command(&workspace, cx, Command::TurnOnAgentAccess);
+        click_selector(cx, "agent-chat");
+        cx.simulate_input("Draft kept private");
+        click_selector(cx, "chat-mcp");
+        click_selector(cx, "chat-connection-0");
+        let open = |cx: &mut VisualTestContext| {
+            click_selector(cx, "chat-adapter");
+            click_selector(cx, "chat-option-6");
+            assert!(cx.debug_bounds("custom-acp-editor").is_some());
+        };
+        let wait = |cx: &mut VisualTestContext, id: &'static str| {
+            for _ in 0..300 {
+                settle(cx);
+                if cx.debug_bounds(id).is_some() {
+                    return;
+                }
+                assert!(cx.debug_bounds("custom-acp-error").is_none());
+                assert!(cx.debug_bounds("chat-recovery").is_none());
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("did not see {id}");
+        };
+        open(cx);
+        click_selector(cx, "custom-acp-save");
+        assert!(cx.debug_bounds("custom-acp-error").is_some());
+        for (id, value) in [
+            ("custom-acp-name", "Example"),
+            ("custom-acp-path", agent.to_str().unwrap()),
+            ("custom-acp-args", "--stdio\ntwo words"),
+            (
+                "custom-acp-env",
+                &format!("EXAMPLE=one=two\nLOG={}", log.display()),
+            ),
+        ] {
+            click_selector(cx, id);
+            cx.simulate_input(value);
+            settle(cx);
+        }
+        assert!(!log.exists());
+        click_selector(cx, "custom-acp-test");
+        wait(cx, "custom-acp-ok");
+        let agent_exited = || {
+            let pid = std::fs::read_to_string(log.with_extension("pid")).unwrap();
+            let pid: libc::pid_t = pid.trim().parse().unwrap();
+            // SAFETY: signal zero only checks if the test process still exists.
+            unsafe { libc::kill(pid, 0) == -1 }
+        };
+        assert!(
+            agent_exited(),
+            "connection test left an agent process behind"
+        );
+        let wire = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(wire.lines().count(), 2);
+        assert!(wire.contains("initialize") && wire.contains("session/new"));
+        assert!(wire.contains(r#""mcpServers":[]"#));
+        assert!(!wire.contains("Draft") && !wire.contains("one=two"));
+        click_selector(cx, "custom-acp-save");
+        assert!(cx.debug_bounds("chat-current-Custom ACP").is_some());
+        assert!(cx.debug_bounds("chat-tools-off").is_some());
+        click_selector(cx, "chat-mcp");
+        click_selector(cx, "chat-connection-0");
+        cx.simulate_input(" @birds");
+        settle(cx);
+        press(cx, "enter");
+        assert!(cx.debug_bounds("chat-detach-0").is_some());
+        open(cx);
+        click_selector(cx, "custom-acp-name");
+        press(cx, "secondary-a");
+        cx.simulate_input("Renamed");
+        click_selector(cx, "custom-acp-save");
+        assert!(cx.debug_bounds("chat-tools-off").is_some());
+        assert!(cx.debug_bounds("chat-detach-0").is_none());
+        click_selector(cx, "hide-chat");
+        click_selector(cx, "agent-chat");
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), wire);
+        press(cx, "enter");
+        wait(cx, "copy-response-0");
+        wait(cx, "send-chat");
+        let wire = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(wire.lines().count(), 5);
+        assert_eq!(wire.matches(r#""mcpServers":[]"#).count(), 2);
+        assert!(wire.contains("Draft kept private"));
+        assert!(!wire.contains("birds"));
+        assert!(cx.debug_bounds("chat-adapter").is_none());
+        click_selector(cx, "reset-chat");
+        open(cx);
+        press(cx, "escape");
+        assert!(cx.debug_bounds("custom-acp-editor").is_none());
+        click_selector(cx, "chat-adapter");
+        click_selector(cx, "chat-option-0");
+        assert!(cx.debug_bounds("chat-current-Codex").is_some());
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), wire);
+        for _ in 0..100 {
+            if agent_exited() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(agent_exited(), "reset left an agent process behind");
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
 fn chat_mentions_attach_only_selected_objects_for_one_turn(cx: &mut TestAppContext) {
     use super::acp::{Connection, Event};
     use crate::agent::policy::{PolicyLevel, PolicyRow};

@@ -126,6 +126,7 @@ impl Chat {
         let selected = selected.clone();
         let owner = cx.weak_entity();
         let adapter = self.adapter;
+        let conversation = self.conversation.clone();
         let login = self.login.clone();
         ui::control("chat-mcp", Tone::Quiet, Control::Compact)
             .debug_selector(|| "chat-mcp".into())
@@ -182,6 +183,7 @@ impl Chat {
                     |selector: String, title: String, detail: String, ids: HashSet<String>| {
                         let owner = owner.clone();
                         let login = login.clone();
+                        let conversation = conversation.clone();
                         let checked = ids == selected || (locked && !ids.is_empty());
                         choice(selector, title, detail, checked)
                             .disabled(locked || !installed)
@@ -194,6 +196,7 @@ impl Chat {
                                     if valid
                                         && let Some(chat) = &mut w.chat
                                         && !chat.locked()
+                                        && Rc::ptr_eq(&chat.conversation, &conversation)
                                         && chat.adapter == adapter
                                         && chat.login == login
                                         && chat.installed()
@@ -305,6 +308,7 @@ impl Chat {
         let custom = matches!(self.model, setup::Model::Custom(_));
         let current = self.model.id(cx).unwrap_or_default();
         let adapter = self.adapter;
+        let conversation = self.conversation.clone();
         let default = "CLI default";
         let id = self.resolved_model.as_ref().or(current.as_ref());
         let label = if custom && !locked {
@@ -418,6 +422,7 @@ impl Chat {
                     };
                     let owner = owner.clone();
                     let login = login.clone();
+                    let conversation = conversation.clone();
                     menu = menu.item(
                         choice(format!("chat-model-option-{index}"), title, detail, checked)
                             .on_click(move |_, window, cx| {
@@ -425,6 +430,7 @@ impl Chat {
                                     if w.chat_open
                                         && w.chat_enabled(cx)
                                         && let Some(chat) = &mut w.chat
+                                        && Rc::ptr_eq(&chat.conversation, &conversation)
                                         && chat.adapter == adapter
                                         && chat.login == login
                                         && chat.installed()

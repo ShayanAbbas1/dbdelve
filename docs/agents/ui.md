@@ -523,6 +523,13 @@ Only a signed-out Codex or Claude Code CLI offers Sign in. Clicking it
 starts a cancellable CLI process. The CLI handles the browser callback.
 Always recheck status after completion, even on a successful exit.
 
+Keep Custom ACP out of automatic discovery and account checks. Store one
+launch configuration in memory per workspace. Only the display name belongs
+in history. Test connection may initialize an empty session without MCP,
+attachments or a prompt. Use agent clears provider-specific state and
+database grants even when replacing another custom command. Only an explicit
+Test or Send may launch the configured executable.
+
 Chat history keeps only completed question and answer text with the
 agent label. The default store belongs to the panel and lives in memory.
 Only an explicit retention confirmation may copy it to disk. Serialize

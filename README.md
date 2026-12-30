@@ -173,7 +173,8 @@ InterSystems IRIS, Microsoft Access and more. See
   [agent panel](docs/install.md#agent-conversations). Drag its left edge to
   resize it. DBDelve detects installed Codex, Claude Code, OpenCode,
   Antigravity, Cursor and GitHub Copilot CLIs. It can show your Codex or Claude Code
-  account before you send a message.
+  account before you send a message. Choose [Custom ACP](docs/install.md#custom-acp-provider)
+  to use another local agent that supports ACP over stdio.
   Choose a database and type `@` to attach tables, views or other objects.
   Attach a result’s column names and types, describe the charts you want and
   review the proposed layout. DBDelve draws it locally from the fetched rows.
