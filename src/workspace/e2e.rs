@@ -205,9 +205,20 @@ fn sqlite_profile(id: &str, name: &str, extra: &str) -> String {
 /// Opens `main.<table>` of the profile in front as a relation tab, brings it
 /// forward and settles; the tab's id.
 fn open_own_table(workspace: &Entity<Workspace>, cx: &mut VisualTestContext, table: &str) -> u64 {
-    let id = workspace.update_in(cx, |workspace, window, cx| {
+    let id = begin_table_preview(workspace, cx, "main", table);
+    settle(cx);
+    id
+}
+
+fn begin_table_preview(
+    workspace: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+    schema: &str,
+    table: &str,
+) -> u64 {
+    workspace.update_in(cx, |workspace, window, cx| {
         let opened = crate::session::OpenedObject::Relation {
-            schema: "main".into(),
+            schema: schema.into(),
             name: table.into(),
             kind: Default::default(),
             filter: String::new(),
@@ -218,9 +229,7 @@ fn open_own_table(workspace: &Entity<Workspace>, cx: &mut VisualTestContext, tab
             .expect("the relation opens");
         workspace.activate_tab(Tab::Object(id), window, cx);
         id
-    });
-    settle(cx);
-    id
+    })
 }
 
 /// The grid of relation tab `id` of the profile in front.
@@ -4434,9 +4443,7 @@ fn a_routines_definition_copies_from_its_menu_and_from_its_tab(cx: &mut TestAppC
     });
 }
 
-/// Opens the seed's `dbdelve_dev.account_label` from the catalog read over the
-/// connection `variable` names, and hands `check` its tab in front.
-fn on_the_seeds_routine_tab(
+fn on_the_seed(
     cx: &mut TestAppContext,
     engine: &str,
     variable: &str,
@@ -4477,6 +4484,20 @@ fn on_the_seeds_routine_tab(
             workspace.load_catalog("live", generation, cx);
         });
         settle(cx);
+        check(&workspace, cx);
+        quit(workspace, cx);
+    });
+}
+
+/// Opens the seed's `dbdelve_dev.account_label` from the catalog read over the
+/// connection `variable` names, and hands `check` its tab in front.
+fn on_the_seeds_routine_tab(
+    cx: &mut TestAppContext,
+    engine: &str,
+    variable: &str,
+    check: impl FnOnce(&Entity<Workspace>, &mut VisualTestContext),
+) {
+    on_the_seed(cx, engine, variable, |workspace, cx| {
         let target = workspace.read_with(cx, |workspace, _| {
             let CatalogState::Loaded(catalog, _) = &workspace.profile().unwrap().catalog else {
                 panic!("the catalog is read");
@@ -4500,8 +4521,53 @@ fn on_the_seeds_routine_tab(
             })
         });
         settle(cx);
-        check(&workspace, cx);
-        quit(workspace, cx);
+        check(workspace, cx);
+    });
+}
+
+#[gpui::test]
+#[ignore = "requires the repository development database configured through dbdelve_MARIADB_URL"]
+fn live_a_mariadb_preview_loads_rows_then_both_directions_of_keys(cx: &mut TestAppContext) {
+    on_the_seed(cx, "mariadb", "dbdelve_MARIADB_URL", |workspace, cx| {
+        let id = begin_table_preview(workspace, cx, "dbdelve_dev", "orders");
+        workspace.read_with(cx, |workspace, _| {
+            let session = &workspace.profile().unwrap().session;
+            assert!(session.running(Tab::Object(id)));
+            assert!(!session.structure_requests.contains_key(&id));
+        });
+        settle(cx);
+        let grid = relation_grid(workspace, cx, id);
+        let mut accounts = first_column(&grid, cx);
+        accounts.sort();
+        assert_eq!(accounts, ["1", "1", "2"]);
+        let parent = begin_table_preview(workspace, cx, "dbdelve_dev", "accounts");
+        settle(cx);
+        workspace.read_with(cx, |workspace, _| {
+            let session = &workspace.profile().unwrap().session;
+            let loaded = |id| {
+                let tab = session.objects.iter().find(|tab| tab.id == id).unwrap();
+                let ObjectBody::Relation {
+                    structure: crate::StructureState::Loaded(structure),
+                    ..
+                } = &tab.body
+                else {
+                    panic!("the structure should follow the preview");
+                };
+                structure
+            };
+            assert!(
+                loaded(id)
+                    .foreign_keys
+                    .iter()
+                    .any(|key| key.referenced_table == "accounts" && key.column == "account_id")
+            );
+            assert!(
+                loaded(parent)
+                    .referenced_by
+                    .iter()
+                    .any(|key| key.table == "orders" && key.column == "account_id")
+            );
+        });
     });
 }
 
@@ -5643,7 +5709,7 @@ fn a_raw_filter_offers_its_own_databases_enum_values(cx: &mut TestAppContext) {
             let Tab::Object(id) = workspace.profile().unwrap().session.active else {
                 panic!("the table's tab is in front");
             };
-            workspace.load_structure(id, "main".into(), "tickets".into(), cx);
+            workspace.load_structure(id, cx);
             let session = &workspace.profile().unwrap().session;
             session.completion_columns.forget("other");
         });
@@ -6705,6 +6771,206 @@ fn editing_a_filtered_profile_in_the_form_keeps_its_filter_and_a_duplicate_start
 }
 
 #[gpui::test]
+fn a_new_connection_can_be_saved_listing_only_its_own_database(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        crate::IGNORE_ENVIRONMENT.set(true);
+        let (workspace, cx) = launch(cx);
+        cx.executor().allow_parking();
+        cx.simulate_resize(gpui::size(gpui::px(1024.), gpui::px(1600.)));
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.new_connection_in(None, window, cx);
+            let form = workspace.form.as_mut().expect("the form is open");
+            form.set_target(crate::db::Target::built_in(Engine::Postgres));
+        });
+        settle(cx);
+        // Nothing listens there: what is saved does not wait for a connect.
+        set_form_value(&workspace, cx, |form| &form.host, "127.0.0.1");
+        set_form_value(&workspace, cx, |form| &form.port, "1");
+        click_selector(cx, "only-database");
+        workspace.read_with(cx, |workspace, _| {
+            let form = workspace.form.as_ref().expect("the form is open");
+            assert!(
+                !form.only_database,
+                "drawn, but a blank database names nothing to list"
+            );
+        });
+        set_form_value(&workspace, cx, |form| &form.database, "app");
+        click_selector(cx, "only-database");
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.submit_connection(&SubmitConnection, window, cx);
+        });
+        settle(cx);
+
+        let index = workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.form.is_none(), "the form saved");
+            let index = workspace.profiles.len() - 1;
+            assert_eq!(workspace.profiles[index].include.databases, ["app"]);
+            index
+        });
+        let saved = std::fs::read_to_string(
+            store::dbdelve_directory()
+                .expect("the test home has a data directory")
+                .join("profiles.toml"),
+        )
+        .expect("profiles.toml was written");
+        assert!(saved.contains("include_databases = [\"app\"]"), "{saved}");
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.edit_profile(index, window, cx);
+        });
+        settle(cx);
+        assert!(
+            cx.debug_bounds("only-database").is_none(),
+            "Filter Databases is where a saved profile's list changes"
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_database_whose_name_reads_as_a_pattern_cannot_be_listed_alone(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        crate::IGNORE_ENVIRONMENT.set(true);
+        let (workspace, cx) = launch(cx);
+        cx.executor().allow_parking();
+        cx.simulate_resize(gpui::size(gpui::px(1024.), gpui::px(1600.)));
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.new_connection_in(None, window, cx);
+            let form = workspace.form.as_mut().expect("the form is open");
+            form.set_target(crate::db::Target::built_in(Engine::Postgres));
+        });
+        settle(cx);
+        set_form_value(&workspace, cx, |form| &form.host, "127.0.0.1");
+        set_form_value(&workspace, cx, |form| &form.port, "1");
+        for name in ["app?", "app*"] {
+            set_form_value(&workspace, cx, |form| &form.database, name);
+            click_selector(cx, "only-database");
+            workspace.read_with(cx, |workspace, _| {
+                let form = workspace.form.as_ref().expect("the form is open");
+                assert!(!form.only_database, "{name} would list others too");
+            });
+        }
+        // Switched on for a plain name, which is then changed.
+        set_form_value(&workspace, cx, |form| &form.database, "app");
+        click_selector(cx, "only-database");
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.form.as_ref().expect("open").only_database);
+        });
+        set_form_value(&workspace, cx, |form| &form.database, "app*");
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.submit_connection(&SubmitConnection, window, cx);
+        });
+        settle(cx);
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.form.is_none(), "the form saved");
+            let profile = workspace.profiles.last().expect("the profile was saved");
+            assert!(profile.include.databases.is_empty());
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_database_whose_name_has_edge_spaces_cannot_be_listed_alone(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        crate::IGNORE_ENVIRONMENT.set(true);
+        let (workspace, cx) = launch(cx);
+        cx.executor().allow_parking();
+        cx.simulate_resize(gpui::size(gpui::px(1024.), gpui::px(1600.)));
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.new_connection_in(None, window, cx);
+            let form = workspace.form.as_mut().expect("the form is open");
+            form.set_target(crate::db::Target::built_in(Engine::Snowflake));
+        });
+        settle(cx);
+        // Only a quoted name keeps its spaces: the form trims the field.
+        set_form_value(&workspace, cx, |form| &form.database, "\" app \"");
+        click_selector(cx, "only-database");
+        workspace.read_with(cx, |workspace, _| {
+            let form = workspace.form.as_ref().expect("the form is open");
+            assert!(!form.only_database, "a saved entry is read back trimmed");
+        });
+        set_form_value(&workspace, cx, |form| &form.database, "app");
+        click_selector(cx, "only-database");
+        workspace.read_with(cx, |workspace, _| {
+            let form = workspace.form.as_ref().expect("the form is open");
+            let listed = |database: &str| {
+                form.only_database(&crate::db::ConnectionConfig::Snowflake(
+                    crate::db::SnowflakeConfig {
+                        database: database.into(),
+                        ..Default::default()
+                    },
+                ))
+            };
+            assert_eq!(listed("app").as_deref(), Some("APP"));
+            assert_eq!(listed("\" app \""), None);
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_filter_on_only_the_own_database_follows_it_to_another(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        crate::IGNORE_ENVIRONMENT.set(true);
+        let profile = |id: &str, include: &str| {
+            format!(
+                "[[profiles]]\nid = \"{id}\"\nname = \"{id}\"\nhost = \"127.0.0.1\"\n\
+                 port = 1\ndatabase = \"old\"\nuser = \"\"\nengine = \"postgres\"\n\
+                 include_databases = {include}\n"
+            )
+        };
+        let profiles = [
+            profile("only", "[\"old\"]"),
+            profile("more", "[\"old\", \"app*\"]"),
+            profile("none", "[]"),
+            profile("spelled", "[\"OLD\"]"),
+            profile("glob", "[\"app?\"]").replace("\"old\"", "\"app?\""),
+        ]
+        .concat();
+        let (workspace, cx) = launch_with_profiles(cx, &profiles);
+        cx.executor().allow_parking();
+        let mut move_to = |id: &str, database: &str| {
+            workspace.update_in(cx, |workspace, window, cx| {
+                let index = workspace
+                    .profiles
+                    .iter()
+                    .position(|profile| profile.id == id)
+                    .expect("the profile is listed");
+                workspace.edit_profile(index, window, cx);
+                let form = workspace.form.as_mut().expect("the edit form is open");
+                form.database.update(cx, |input, cx| {
+                    input.set_value(database.to_string(), window, cx)
+                });
+                workspace.submit_connection(&SubmitConnection, window, cx);
+                assert!(workspace.form.is_none(), "the form saved");
+                workspace.profiles[index].include.databases.clone()
+            })
+        };
+        assert_eq!(move_to("only", "new"), ["new"]);
+        assert_eq!(move_to("more", "new"), ["old", "app*"]);
+        assert!(move_to("none", "new").is_empty());
+        assert_eq!(
+            move_to("spelled", "new"),
+            ["new"],
+            "the filter ignores case, so its entry is still the own database"
+        );
+        assert_eq!(
+            move_to("only", "app*"),
+            ["new"],
+            "a name the filter would read as a pattern is not written into it"
+        );
+        assert_eq!(
+            move_to("glob", "new"),
+            ["app?"],
+            "a pattern is not the own database's name, even spelled alike"
+        );
+        settle(cx);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn escape_closes_the_filter_picker_without_saving_and_hands_the_keyboard_back(
     cx: &mut TestAppContext,
 ) {
@@ -7282,7 +7548,7 @@ fn filter_tables_on_a_schema_menu_saves_a_ticked_list_and_rereads_without_reconn
         assert!(cx.debug_bounds("filter-picker-list-tables").is_some());
         workspace.read_with(cx, |workspace, _| {
             let picker = workspace.filter_picker.as_ref().expect("the picker is up");
-            assert_eq!(picker.heading(), "Filter Tables");
+            assert_eq!(picker.heading(), "Filter tables");
             assert_eq!(
                 picker.databases.listing,
                 Listing::Loaded(vec![
@@ -7491,7 +7757,7 @@ fn filter_tables_in_the_palette_opens_the_picker_and_carries_the_count(cx: &mut 
         assert_eq!(front_dialog(&workspace, cx), Some("filter-picker"));
         workspace.read_with(cx, |workspace, _| {
             let picker = workspace.filter_picker.as_ref().expect("the picker is up");
-            assert_eq!(picker.heading(), "Filter Tables");
+            assert_eq!(picker.heading(), "Filter tables");
             assert_eq!(picker.databases.ticked, ["orders", "users"]);
             assert!(matches!(
                 &picker.databases.listing,
@@ -7735,7 +8001,7 @@ fn a_connection_that_is_not_open_offers_no_filter_until_it_connects(cx: &mut Tes
             let has = |wanted: &str| labels.iter().any(|label| label == wanted);
             (
                 has("Refresh"),
-                has("Filter Databases"),
+                has("Filter Databases…"),
                 has("Filter databases…"),
             )
         };
@@ -14386,8 +14652,8 @@ fn a_right_click_on_a_users_row_offers_the_detail_panels_actions_for_that_row(
             }
             press(cx, "enter");
         };
-        // bo: Edit…, Show Grants, Reset Password…, Copy DROP ROLE,
-        // Deactivate…. The right click picks the row first, as a left one
+        // bo: Edit…, Show Grants, Change Password…, Copy DROP ROLE,
+        // Block Login…. The right click picks the row first, as a left one
         // does.
         menu_item(cx, "users-row-bo", 0);
         assert_eq!(*events.borrow(), ["select bo", "edit bo"]);
@@ -14490,6 +14756,30 @@ fn as_mysql(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> String
         workspace.rebuild_connections(cx);
         id
     })
+}
+
+#[gpui::test]
+fn a_mysql_preview_gets_the_session_before_the_catalog_scan(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, FIVE_BIRDS);
+        as_mysql(&workspace, cx);
+        let id = begin_table_preview(&workspace, cx, "main", "birds");
+        workspace.read_with(cx, |workspace, _| {
+            let session = &workspace.profile().unwrap().session;
+            assert!(session.running(Tab::Object(id)));
+            assert!(!session.structure_requests.contains_key(&id));
+        });
+        settle(cx);
+        let grid = relation_grid(&workspace, cx, id);
+        assert_eq!(first_column(&grid, cx), ["1", "2", "3", "4", "5"]);
+        workspace.update(cx, |workspace, _| {
+            let profile = workspace.profile_mut().unwrap();
+            assert!(profile.session.structure_requests.remove(&id).is_some());
+            // Forgetting the catalog on refresh must not defer an update to old keys.
+            assert!(!profile.structure_after_preview(id));
+        });
+        quit(workspace, cx);
+    });
 }
 
 #[gpui::test]
@@ -14707,7 +14997,7 @@ fn a_second_role_change_is_refused_while_one_runs_and_the_first_keeps_its_slot(
             };
             let refused = workspace.review_role_change(
                 &id,
-                "Deactivate login",
+                "Block login",
                 crate::db::roles::set_login("ana", false),
                 window,
                 cx,
@@ -20583,7 +20873,7 @@ fn file_exports_from_the_menu_ask_for_the_selected_formats_file(cx: &mut TestApp
                 .expect("Export button is drawn");
             cx.simulate_click(bounds.center(), gpui::Modifiers::default());
             settle(cx);
-            // "Copy to clipboard", then "Export to file".
+            // "Copy to clipboard", then "Export to file…".
             cx.simulate_keystrokes("down down");
             press(cx, "enter");
             let path = directory.join(format!("{format:?}-{name}"));
@@ -21232,7 +21522,7 @@ fn ctrl_c_in_csv_ignores_the_csv_options(cx: &mut TestAppContext) {
             .expect("Export button is drawn");
         cx.simulate_click(bounds.center(), gpui::Modifiers::default());
         settle(cx);
-        // "Copy to clipboard", then "Export to file".
+        // "Copy to clipboard", then "Export to file…".
         cx.simulate_keystrokes("down down");
         press(cx, "enter");
         let chosen = path.clone();
@@ -43463,6 +43753,56 @@ fn the_staged_edit_buttons_are_drawn_whole_in_a_narrow_window(cx: &mut TestAppCo
     });
 }
 
+/// The buttons at the right end of the bar do not reach over the paging
+/// controls when the window is narrow or the connection's path is long: Next
+/// page still answers a click, and the path gives way before a button is cut.
+/// With nothing else on the bar the path keeps its width.
+#[gpui::test]
+fn the_export_buttons_leave_the_paging_controls_clear_in_a_narrow_window(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(
+            cx,
+            "create table birds (id integer primary key, name text not null); \
+             with recursive ids(id) as (select 1 union all select id + 1 from ids where id < 5000) \
+             insert into birds select id, 'wren' from ids;",
+        );
+        let path = [1920., 1000.].map(|width| {
+            resize_to(&workspace, cx, width, true);
+            let path = cx.debug_bounds("status-connection");
+            path.expect("the path is drawn").size.width
+        });
+        assert_eq!(path[0], path[1], "the path is cut beside an empty bar");
+
+        let id = open_own_table(&workspace, cx, "birds");
+        for (page, (width, hidden, whole)) in [
+            (700., true, &["export-results"][..]),
+            (860., false, &["export-results"]),
+            (1000., true, &["import-rows", "export-results"]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            resize_to(&workspace, cx, width, hidden);
+            click_selector(cx, "next-page");
+            assert_eq!(
+                relation_view(&workspace, cx, id).3,
+                (page + 1) * 1_000,
+                "Next page is covered at {width}px, sidebar hidden {hidden}"
+            );
+            let side = cx.debug_bounds("status-right").expect("the side is drawn");
+            for item in whole {
+                let bounds = cx.debug_bounds(item).expect("the button is drawn");
+                assert_eq!(
+                    bounds.intersect(&side),
+                    bounds,
+                    "{item} is cut off at {width}px, sidebar hidden {hidden}"
+                );
+            }
+        }
+        quit(workspace, cx);
+    });
+}
+
 #[gpui::test]
 fn a_cell_put_back_while_its_row_is_saving_stays_staged_after_the_save(cx: &mut TestAppContext) {
     use crate::result_grid::NewValue;
@@ -56474,6 +56814,81 @@ fn native_restore_is_bound_to_the_connection_and_requires_confirmation(cx: &mut 
                     .contains("connection changed")
             );
         });
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(feature = "native-clickhouse")]
+#[gpui::test]
+fn native_restore_notice_survives_refresh_errors_until_dismissed(cx: &mut TestAppContext) {
+    use crate::db::clickhouse_mock::Response;
+    store::tests::with_home(|| {
+        let (mock, workspace, cx) = launch_beside_a_clickhouse_mock(cx);
+        cx.executor().allow_parking();
+        connect_clicks(&workspace, cx);
+        mock.on_statement(
+            "relation_kind",
+            [Response::error(
+                500,
+                241,
+                "MEMORY_LIMIT_EXCEEDED",
+                "Memory limit exceeded",
+            )],
+        );
+        workspace.update(cx, |workspace, cx| {
+            let index = workspace.active.unwrap();
+            workspace.profiles[index]
+                .session
+                .report_restore("Restore cancelled.".into());
+            workspace.queue_schema_refresh(index, false, cx);
+        });
+        settle(cx);
+        workspace.update(cx, |workspace, _| {
+            let session = &mut workspace.profile_mut().unwrap().session;
+            let notice = session.notice.as_deref().unwrap();
+            assert!(
+                notice.starts_with("Restore cancelled. Metadata refresh failed."),
+                "{notice}"
+            );
+            session.metadata_error("Routines unavailable.".into());
+            assert_eq!(
+                session.notice.as_deref(),
+                Some("Restore cancelled. Metadata refresh failed. Routines unavailable.")
+            );
+            session.notice = None;
+            session.metadata_error("Catalog unavailable.".into());
+            assert_eq!(session.notice.as_deref(), Some("Catalog unavailable."));
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn native_restore_notice_survives_immediate_and_queued_refreshes(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        for already_reading in [false, true] {
+            workspace.update(cx, |workspace, cx| {
+                let index = workspace.active.unwrap();
+                if already_reading {
+                    workspace.refresh_schema_of(index, cx);
+                }
+                workspace.profiles[index]
+                    .session
+                    .report_restore("Restore cancelled. Changes may have been applied.".into());
+                workspace.queue_schema_refresh(index, false, cx);
+                assert!(workspace.profiles[index].refreshing_schema());
+            });
+            settle(cx);
+            workspace.read_with(cx, |workspace, _| {
+                let profile = workspace.profile().unwrap();
+                assert!(!profile.refreshing_schema() && !profile.reread_after_load);
+                assert_eq!(
+                    profile.session.notice.as_deref(),
+                    Some("Restore cancelled. Changes may have been applied.")
+                );
+            });
+        }
         quit(workspace, cx);
     });
 }

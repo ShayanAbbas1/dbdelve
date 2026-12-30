@@ -706,8 +706,9 @@ impl Workspace {
             mode,
             // Every way a profile is made starts unfiltered, for the same
             // reason it starts hidden: the lists are the owner's to write.
+            // `save_form` applies the form's "List only this database" and
+            // its behaviour once this returns.
             include: Include::default(),
-            // The form's value is applied by `save_form` once this returns.
             behaviour: Behaviour::default(),
             keep_alive_task: None,
             last_activity: cx.background_executor().now(),
@@ -1264,6 +1265,7 @@ impl Workspace {
                 return;
             }
         };
+        let only_database = form.only_database(&config);
         // As Test connection and every connect will judge it: under the mode
         // the profile has, which for a new one is the form's.
         let (script_mode, script_confirmed) = editing
@@ -1352,6 +1354,10 @@ impl Workspace {
                 // connect has to read with the form's settings.
                 let id = self.profiles[index].id.clone();
                 self.set_behaviour(&id, behaviour, cx);
+                if let Some(database) = only_database {
+                    self.profiles[index].include.databases = vec![database];
+                    self.remember_profiles(cx);
+                }
                 if shortcuts != Shortcuts::default() || !folds.is_empty() {
                     self.profiles[index].shortcuts = shortcuts;
                     self.profiles[index].folds = folds;
@@ -1430,11 +1436,16 @@ impl Workspace {
         if !depth_changed {
             return;
         }
-        self.queue_schema_refresh(index, cx);
+        self.queue_schema_refresh(index, true, cx);
     }
 
     // A read already in flight may predate a restore or a depth change.
-    pub(super) fn queue_schema_refresh(&mut self, index: usize, cx: &mut Context<Self>) {
+    pub(super) fn queue_schema_refresh(
+        &mut self,
+        index: usize,
+        announce: bool,
+        cx: &mut Context<Self>,
+    ) {
         let profile = &mut self.profiles[index];
         let under_way = profile.refreshing_schema()
             || matches!(
@@ -1443,7 +1454,7 @@ impl Workspace {
             );
         profile.reread_after_load = under_way;
         if !under_way {
-            self.refresh_schema_of(index, cx);
+            self.start_schema_refresh(index, announce, cx);
         }
     }
 
@@ -1665,6 +1676,19 @@ impl Workspace {
         if profile.config.engine().syntax() != syntax {
             profile.session.set_syntax(syntax, window, cx);
         }
+        // A filter on nothing but the own database means "only this one", so
+        // it follows the profile to another; any other list is left as written.
+        // Compared as the filter compares names, and only between names an entry
+        // can list alone.
+        if let (Some(old), Some(new)) = (profile.config.database_name(), config.database_name())
+            && crate::db::lists_only_itself(&old)
+            && crate::db::lists_only_itself(&new)
+            && !crate::db::same_name(&old, &new)
+            && let [entry] = profile.include.databases.as_slice()
+            && crate::db::same_name(entry, &old)
+        {
+            profile.include.databases = vec![new];
+        }
         profile.name = name.clone();
         profile.color = color;
         profile.config = config;
@@ -1833,6 +1857,10 @@ impl Workspace {
     /// saved comes
     /// back after the user moved on.
     pub(super) fn refresh_schema_of(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.start_schema_refresh(index, true, cx);
+    }
+
+    fn start_schema_refresh(&mut self, index: usize, announce: bool, cx: &mut Context<Self>) {
         let Some(id) = self.profiles.get(index).map(|profile| profile.id.clone()) else {
             return;
         };
@@ -1908,7 +1936,7 @@ impl Workspace {
                         // among them, leaves the session and the sidebar as
                         // they were rather than trading them for an error.
                         Err((error, false)) => {
-                            profile.session.notice = Some(error.message);
+                            profile.session.metadata_error(error.message);
                             workspace.reread_if_saved(&id, cx);
                             return;
                         }
@@ -1919,13 +1947,17 @@ impl Workspace {
                             Routines::Loaded
                         }
                         Some(Err(error)) => {
-                            profile.session.notice = Some(error.message);
+                            profile.session.metadata_error(error.message);
                             Routines::Failed
                         }
                         // The depth's choice, not a failure: no notice.
                         None => Routines::Skipped,
                     };
-                    let complete = matches!(routines, Routines::Loaded | Routines::Skipped);
+                    // A restore may have finished while this read was running.
+                    // Its notice takes precedence over both refresh confirmations.
+                    let complete = announce
+                        && !profile.reread_after_load
+                        && matches!(routines, Routines::Loaded | Routines::Skipped);
                     // Worn until `load_sizes` answers, which a lock can hold up
                     // for as long as the transaction holding it stays open.
                     // What the catalog itself carries stays on top: on some
@@ -1962,7 +1994,7 @@ impl Workspace {
             return;
         };
         if std::mem::take(&mut self.profiles[index].reread_after_load) {
-            self.refresh_schema_of(index, cx);
+            self.start_schema_refresh(index, false, cx);
         }
     }
 
@@ -3346,7 +3378,7 @@ impl Workspace {
                 }
                 match result {
                     Ok(databases) => profile.databases = databases,
-                    Err(error) => profile.session.notice = Some(error.message),
+                    Err(error) => profile.session.metadata_error(error.message),
                 }
                 workspace.rebuild_connections(cx);
                 cx.notify();
@@ -3710,7 +3742,7 @@ impl Workspace {
                     }
                     Err(error) => {
                         *routines = Routines::Failed;
-                        profile.session.notice = Some(error.message);
+                        profile.session.metadata_error(error.message);
                     }
                 }
                 workspace.rebuild_connections(cx);
@@ -3902,7 +3934,7 @@ impl Workspace {
                         // whichever one is active, and the user may have moved on.
                         Err(error) => {
                             *routines = Routines::Failed;
-                            profile.session.notice = Some(error.message);
+                            profile.session.metadata_error(error.message);
                         }
                     }
                     workspace.install_completions(&id, cx);
