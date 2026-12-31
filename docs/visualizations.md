@@ -1,12 +1,29 @@
 # Interactive dashboards
 
-Open **Chart** on a table or a query result. The chart suggests a label
-column for X and a different numeric column for Y. For a single column or
+## Chart a result
+
+Open **Chart** on a table preview or query result and choose **Bar**,
+**Line**, **Area** or **Scatter**. Scatter needs two numeric columns.
+For the other charts, DBDelve suggests a label column for X and a
+different numeric column for Y. For a single column or
 many repeated categories, it can suggest **Row count** instead. Counts use
 up to 2,000 fetched rows and show the first 256 distinct categories.
 Later occurrences of those categories still count. The chart reports
 skipped rows. Select a numeric Y to plot the first 256 valid points
 from up to 2,000 fetched rows in result order. You can select ID columns manually.
+
+The count beside the title shows how much of the result the chart used.
+Row counts skip category labels larger than 4 KiB. For totals across
+a whole table, group and order the data in SQL first.
+
+**Save snapshot** stores the plotted labels and values in a local JSON file
+under the connection's query directory. These files can contain sensitive
+data. Reopen the dashboard from the chart icon in the title bar. You can
+collect snapshots from different queries on the same connection, up to
+24 per target. Removing a connection also removes its snapshots. To
+update a chart snapshot, run the query again and save a new snapshot.
+
+## Build an interactive board
 
 Choose **New board** to open a dashboard tab alongside queries and grids.
 Switching tabs keeps each dashboard’s filters, history and fetched rows.
@@ -480,7 +497,7 @@ result and ask again.
 
 ### Let the agent query a shared connection
 
-On macOS or Linux, [set up database tools](install.md#agent-conversations)
+On macOS or Linux, [set up database tools](ai.md#connect-a-database)
 and select the shared connection you want to use. Start a new chat and
 choose that same connection from **No database** in the composer.
 Access starts off and resets when you change providers. Leave
@@ -605,7 +622,7 @@ to 128 bytes.
 
 ### Use an external MCP client
 
-[Connect the client](install.md#connecting-an-agent) to a running DBDelve
+[Connect the client](mcp.md#connect-an-external-client) to a running DBDelve
 on macOS or Linux. Restart an older MCP process after updating. The client
 can call `get_theme`, then `execute_sql` with `preview: true` to obtain
 result IDs for `render_dashboard` or `update_dashboard`. Ordinary external
