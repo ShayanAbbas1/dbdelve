@@ -5129,6 +5129,50 @@ fn a_tables_enum_column_reads_enum_with_its_values_and_a_querys_does_not(cx: &mu
     });
 }
 
+#[gpui::test]
+fn a_tables_header_says_its_columns_comment_and_a_rerun_keeps_it(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_duckdb_seeded(
+            cx,
+            "",
+            "",
+            &format!(
+                "CREATE TABLE feelings (id INTEGER PRIMARY KEY, mood ENUM('sad', 'ok')); \
+                 INSERT INTO feelings VALUES (1, 'ok'); \
+                 COMMENT ON COLUMN feelings.id IS '{}'; \
+                 COMMENT ON COLUMN feelings.mood IS 'How it felt';",
+                "a long story ".repeat(20)
+            ),
+            "",
+        );
+        let id = open_own_table(&workspace, cx, "feelings");
+        let mood = |cx: &mut VisualTestContext| {
+            relation_grid(&workspace, cx, id)
+                .read_with(cx, |table, _| table.delegate().header_tooltip(1))
+        };
+        let expected = [
+            gpui::SharedString::from("How it felt"),
+            gpui::SharedString::from("sad\nok"),
+        ];
+        assert_eq!(&*mood(cx).unwrap(), &expected);
+        cx.simulate_keystrokes("secondary-r");
+        settle(cx);
+        assert_eq!(&*mood(cx).unwrap(), &expected);
+
+        let header = cx.debug_bounds("column-header-0").unwrap().center();
+        cx.simulate_mouse_move(header, None, gpui::Modifiers::default());
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        settle(cx);
+        let tooltip = cx.debug_bounds("header-tooltip").expect("it shows");
+        assert!(
+            tooltip.size.height > gpui::px(50.),
+            "a long comment wraps: {tooltip:?}"
+        );
+        quit(workspace, cx);
+    });
+}
+
 /// Both answers mark the tab they were asked for, not one of the connection in
 /// front, and a finished tab does not run again on the way back.
 #[gpui::test]
