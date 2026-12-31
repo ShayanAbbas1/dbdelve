@@ -3062,6 +3062,12 @@ impl Workspace {
         if self.palette.is_none() && (raised || !self.dialogs_hold_keyboard(window, cx)) {
             if front == Some("settings") {
                 self.settings_search.focus_handle(cx).focus(window, cx);
+            } else if front == Some("text-editor")
+                && let Some(open) = self.text_editor_in_front()
+            {
+                // As it opens, and again as a prompt over it goes.
+                open.editor
+                    .update(cx, |editor, cx| editor.focus(window, cx));
             } else {
                 self.dialog_focus.focus(window, cx);
             }
@@ -3150,7 +3156,7 @@ impl Workspace {
             // The role form's Tab reaches its buttons (`step_role_form`).
             Some(
                 "board" | "import-rows" | "schema-export" | "csv-options" | "filter-picker"
-                | "role-form" | "settings",
+                | "role-form" | "settings" | "text-editor",
             )
             | None => 0,
             Some("show-grants") => 1,

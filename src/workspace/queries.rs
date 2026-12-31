@@ -2128,6 +2128,7 @@ impl Workspace {
                     verdict,
                     dont_ask: false,
                     commit_cell: false,
+                    save_text: false,
                     own_run,
                 });
             }
@@ -4095,7 +4096,7 @@ impl Workspace {
                         // user's act. Those rows are kept and the tab is owed
                         // the read, which its next refresh or visit does.
                         if reread && let Tab::Object(object) = tab {
-                            if in_front_now && !workspace.has_unapplied_edits(tab, cx) {
+                            if in_front_now && !workspace.keeps_rows(tab, cx) {
                                 workspace.refresh_relation(object, cx);
                             } else {
                                 if in_front_now {
@@ -4351,8 +4352,9 @@ impl Workspace {
                                    back. Read the rows again to see what the server holds.";
 
     /// Said after a Row send that left the relation owed a read, over a tab
-    /// that still holds another row's edits.
-    const NOT_READ_AGAIN: &str = "The rows were not read again: this tab has unapplied edits.";
+    /// that still holds another row's edits, or a text editor's text.
+    const NOT_READ_AGAIN: &str =
+        "The rows were not read again: this tab has unapplied edits or unsaved text.";
 
     /// Said after an edit send succeeded over a grid that still holds edits,
     /// which the re-read would have dropped unseen.

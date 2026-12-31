@@ -3,6 +3,8 @@
 //! These were methods on `Workspace` in main.rs. Rust lets one inherent
 //! impl live in as many modules as it has concerns; they moved out whole.
 
+use gpui_component::input::TextareaState;
+
 use super::*;
 use crate::actions::StepPastEdge;
 use crate::choices::{Choice, Choices};
@@ -180,11 +182,10 @@ impl Workspace {
         for (index, (column, data_type)) in columns.into_iter().enumerate() {
             let sends_empty = engine.new_row_sends_empty(&column);
             let input = cx.new(|cx| {
-                InputState::new(window, cx).placeholder(insert_placeholder(
-                    false,
-                    false,
-                    sends_empty,
-                ))
+                TextareaState::new(window, cx)
+                    .auto_grow(1, tabs::ROW_INPUT_MAX_LINES)
+                    .submit_on_enter(true)
+                    .placeholder(insert_placeholder(false, false, sends_empty))
             });
             // The first keystroke is what makes this field a value rather than
             // an omission, so the change event is where `touched` is set.
@@ -452,7 +453,7 @@ impl Workspace {
         &mut self,
         index: usize,
         cx: &App,
-    ) -> Option<(&mut Choices, Entity<InputState>)> {
+    ) -> Option<(&mut Choices, Entity<TextareaState>)> {
         let form = self.profile_mut()?.session.insert_form.as_mut()?;
         if form.typing != Some(index) {
             return None;
@@ -579,7 +580,7 @@ impl Workspace {
     }
 
     /// Put `text` in the field for the user, which also puts its list away.
-    fn set_insert_input(
+    pub(super) fn set_insert_input(
         &mut self,
         index: usize,
         text: gpui::SharedString,
@@ -1263,7 +1264,7 @@ impl Workspace {
     /// `Enter` on the active cell opens an input on it. Everything after this
     /// keystroke — the input, the commit, the cancel — belongs to the grid; the
     /// refusal belongs here, because the grid has nowhere to say anything.
-    pub(crate) fn edit_cell(&mut self, _: &EditCell, _: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn edit_cell(&mut self, _: &EditCell, window: &mut Window, cx: &mut Context<Self>) {
         let Some(profile) = self.profile() else {
             return;
         };
@@ -1286,10 +1287,15 @@ impl Workspace {
             return;
         };
         let tab = profile.session.active;
-        if results.read(cx).delegate().editable(row, col)
-            && !self.confirm_stale(StaleResume::Open, cx)
-        {
-            return;
+        if results.read(cx).delegate().editable(row, col) {
+            if !self.confirm_stale(StaleResume::Open, cx) {
+                return;
+            }
+            let grid = results.read(cx).delegate();
+            if result_grid::spans_lines(&grid.edit_seed(row, col)) {
+                self.edit_cell_text((row, col), false, window, cx);
+                return;
+            }
         }
         if results.update(cx, |table, cx| {
             let opened = table.delegate_mut().begin_edit(row, col);
@@ -1538,7 +1544,7 @@ impl Workspace {
     /// it; `true` when it was staged or there was nothing to stage.
     pub(crate) fn commit_row_input(
         &mut self,
-        input: &Entity<gpui_component::input::TextareaState>,
+        input: &Entity<TextareaState>,
         cx: &mut Context<Self>,
     ) -> bool {
         let Some(inputs) = &self.row_panel.inputs else {
@@ -1560,6 +1566,15 @@ impl Workspace {
         // and the text goes the way the grid's own open input does.
         if text == seed || grid.read(cx).delegate().rows_id() != rows {
             return true;
+        }
+        // The prompt that took the keyboard is the text editor's, which stages
+        // what the fields hold once it is answered.
+        if self.profile().is_some_and(|profile| {
+            let stale = profile.session.stale_edit.as_ref();
+            let resume = stale.and_then(|stale| stale.resume.as_ref());
+            matches!(resume, Some(StaleResume::Text { .. }))
+        }) {
+            return false;
         }
         let in_front = self
             .profile()
@@ -1625,7 +1640,7 @@ impl Workspace {
         &mut self,
         col: usize,
         cx: &App,
-    ) -> Option<(&mut Choices, Entity<gpui_component::input::TextareaState>)> {
+    ) -> Option<(&mut Choices, Entity<TextareaState>)> {
         if self.row_panel.typing != Some(col) {
             return None;
         }
@@ -1781,7 +1796,7 @@ impl Workspace {
     /// being refreshed, and on restored rows only once the stale-rows prompt
     /// has been answered. Callers ask only once the grid would otherwise
     /// take the edit, so the prompt never stands in front of a refusal.
-    fn confirm_stale(&mut self, resume: StaleResume, cx: &mut Context<Self>) -> bool {
+    pub(super) fn confirm_stale(&mut self, resume: StaleResume, cx: &mut Context<Self>) -> bool {
         let Some(profile) = self.profile_mut() else {
             return false;
         };
@@ -1977,6 +1992,12 @@ impl Workspace {
                 }
                 None => self.stage_and_refocus(cell, value, window, cx),
             },
+            StaleResume::Text { cell, panel } => {
+                self.edit_cell_text(cell, panel, window, cx);
+                // Text in another field than the editor's own: that field has
+                // lost the keyboard, so no later blur would stage it.
+                self.stage_row_inputs(cx);
+            }
             StaleResume::Delete => self.delete_row(&DeleteRow, window, cx),
             StaleResume::NewRow => self.new_row(&NewRow, window, cx),
         }

@@ -58,6 +58,7 @@ pub(crate) use result_chart::{Chart, render_chart};
 mod sidebar;
 mod stable_import;
 mod tabs;
+mod text_editor;
 mod timers;
 mod transactions;
 mod users;
@@ -89,6 +90,7 @@ pub(crate) use projects::{
 };
 pub(crate) use queries::error_in_buffer;
 pub(crate) use result_map::{ResultMap, render_result_map};
+pub(crate) use text_editor::TextEditor;
 pub(crate) use users::RolesSide;
 pub(crate) use users::{GrantsOf, GrantsView, RoleForm};
 
@@ -2252,6 +2254,21 @@ impl Render for Workspace {
         if self.form.is_some() {
             self.csv_options = None;
         }
+        // Before the focus handoff too. Here, as every read of the rows and
+        // every move of them ends in a render.
+        self.drop_outdated_text_editor(cx);
+        // Nor does the palette stay over that editor, however the two met: its
+        // commands would change the covered tab's rows under the text. The
+        // import question draws above the editor, and asks through a list.
+        if self.form.is_none()
+            && self.text_editor_in_front().is_some()
+            && self
+                .palette
+                .as_ref()
+                .is_some_and(|palette| palette.read(cx).mode() != PaletteMode::ImportProject)
+        {
+            self.close_palette(window, cx);
+        }
         // All four deferred to render for the `&mut Window` a background task
         // does not have: a connect finds the picked database gone, the
         // catalog that names these tabs resolves, off-thread, and neither a
@@ -3524,7 +3541,9 @@ impl Render for Workspace {
             .render_chat(window, cx)
             .or_else(|| self.render_dashboard(window, cx));
         let main_pane = self.with_side_panel(main_pane, right, window);
-        let tab_exposed = profile.session.import_rows.is_none() && !self.settings_open;
+        let tab_exposed = profile.session.import_rows.is_none()
+            && !self.settings_open
+            && self.text_editor_in_front().is_none();
         div()
             .id("workspace")
             .key_context("Workspace")
@@ -3540,13 +3559,27 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::reset_confirmations))
             .on_action(cx.listener(Self::set_default_row_limit_action))
             .on_action(cx.listener(Self::refresh_connection))
-            .on_action(cx.listener(Self::import_rows))
-            .on_action(cx.listener(Self::import_rows_from_clipboard))
-            .on_action(
-                cx.listener(|workspace, _: &MenuImportRowsFromClipboard, window, cx| {
-                    workspace.import_rows_from_clipboard(&ImportRowsFromClipboard, window, cx)
-                }),
+            .when(
+                !self.settings_open && self.text_editor_in_front().is_none(),
+                |root| {
+                    root.on_action(cx.listener(Self::toggle_auto_commit))
+                        .on_action(cx.listener(Self::commit_transaction))
+                        .on_action(cx.listener(Self::rollback_transaction))
+                },
             )
+            .when(self.text_editor_in_front().is_none(), |root| {
+                root.on_action(cx.listener(Self::import_rows))
+                    .on_action(cx.listener(Self::import_rows_from_clipboard))
+                    .on_action(cx.listener(
+                        |workspace, _: &MenuImportRowsFromClipboard, window, cx| {
+                            workspace.import_rows_from_clipboard(
+                                &ImportRowsFromClipboard,
+                                window,
+                                cx,
+                            )
+                        },
+                    ))
+            })
             .on_action(cx.listener(Self::show_editor))
             .on_action(cx.listener(Self::select_theme))
             .when(!self.settings_open, |root| {
@@ -3559,9 +3592,6 @@ impl Render for Workspace {
                     .on_action(cx.listener(Self::move_tab_left))
                     .on_action(cx.listener(Self::move_tab_right))
                     .on_action(cx.listener(Self::cycle_mode))
-                    .on_action(cx.listener(Self::toggle_auto_commit))
-                    .on_action(cx.listener(Self::commit_transaction))
-                    .on_action(cx.listener(Self::rollback_transaction))
                     .on_action(cx.listener(Self::switch_connection))
                     .on_action(cx.listener(Self::disconnect))
                     .on_action(cx.listener(Self::toggle_sidebar))
@@ -3600,6 +3630,7 @@ impl Render for Workspace {
                 root.on_action(cx.listener(Self::run_query))
                     .on_action(cx.listener(Self::explain_query))
                     .on_action(cx.listener(Self::format_query))
+                    .on_action(cx.listener(Self::edit_text))
                     .on_action(cx.listener(Self::toggle_comment))
                     .on_action(cx.listener(Self::cancel_query))
                     .on_action(cx.listener(Self::apply_edits))
@@ -3812,6 +3843,7 @@ impl Render for Workspace {
                             ("filter-picker", self.render_filter_picker(window, cx)),
                             ("show-grants", self.render_show_grants(window, cx)),
                             ("role-form", self.render_role_form(cx)),
+                            ("text-editor", self.render_text_editor(cx)),
                             ("apply-review", self.render_apply_review(cx)),
                             ("import-rows", self.render_import_rows(window, cx)),
                             ("delete", self.render_delete_confirmation(cx)),

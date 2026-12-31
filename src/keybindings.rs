@@ -30,10 +30,10 @@ use crate::{
         ConfirmDialog, CopyCell, CopyDiagnostics, CopyPlan, CopyResults, CopyRow, CopyRows,
         CopySelection, CycleMode, DeleteRow, DiagramFindNext, DiagramFindPick, DiagramFindPrevious,
         DiagramFocusDown, DiagramFocusLeft, DiagramFocusRight, DiagramFocusUp, DiscardEdits,
-        Disconnect, DisconnectAgents, EditCell, ExpandAllSchemas, ExplainQuery, FindInDiagram,
-        FocusPaneDown, FocusPaneLeft, FocusPaneRight, FocusPaneUp, FocusSidebar, FollowForeignKey,
-        FormatQuery, FuzzyOpen, GoToColumn, Hide, HideColumn, HideOthers, HidePane,
-        ImportConnections, ImportRows, ImportRowsFromClipboard, Minimize, MoveTabLeft,
+        Disconnect, DisconnectAgents, EditCell, EditText, ExpandAllSchemas, ExplainQuery,
+        FindInDiagram, FocusPaneDown, FocusPaneLeft, FocusPaneRight, FocusPaneUp, FocusSidebar,
+        FollowForeignKey, FormatQuery, FuzzyOpen, GoToColumn, Hide, HideColumn, HideOthers,
+        HidePane, ImportConnections, ImportRows, ImportRowsFromClipboard, Minimize, MoveTabLeft,
         MoveTabRight, NewConnection, NewProject, NewQuery, NewRow, NextDialogButton, NextEdit,
         NextPage, NextProfile, NextResult, NextTab, OpenDiagramStructure, OpenDiagramTable,
         OpenLogsFolder, OpenSettings, OpenSidebarItem, OpenSqlFiles, PaletteHistoryFilter,
@@ -261,6 +261,8 @@ registry! {
     ("zoom_editor_out", "Zoom Out", None, ["secondary--"], ZoomEditorOut),
     ("reset_editor_zoom", "Reset Zoom", None, ["secondary-0"], ResetEditorZoom),
     ("edit_cell", "Edit Cell", Some("DataTable"), ["enter"], EditCell),
+    // Unscoped: a cell, the row panel and the New row form share no context.
+    ("edit_text", "Edit Text in Editor", None, ["secondary-e"], EditText),
     ("copy", "Copy", Some("DataTable"), ["secondary-c"], CopySelection),
     // Copy's chord before Copy copied rows, kept so a chord put on it still
     // copies the active cell alone.
@@ -478,6 +480,7 @@ pub(crate) fn chords_for<'a>(
         // Preserve shortcuts assigned before this default was introduced.
         _ if (spec.macos_only
             || spec.id == "toggle_agent_panel"
+            || spec.id == "edit_text"
             || (cfg!(target_os = "linux") && spec.id == "previous_profile"))
             && available_registry().any(|other| {
                 other.id != spec.id
@@ -560,6 +563,14 @@ mod tests {
             .unwrap();
         let overrides = HashMap::from([("run_query".into(), "secondary-i x".into())]);
         assert!(chords_for(spec, &overrides).is_empty());
+    }
+
+    #[test]
+    fn the_text_editor_yields_to_an_existing_shortcut() {
+        let spec = available_registry().find(|s| s.id == "edit_text").unwrap();
+        let overrides = HashMap::from([("run_query".into(), "secondary-e".into())]);
+        assert!(chords_for(spec, &overrides).is_empty());
+        assert_eq!(chords_for(spec, &HashMap::new()), ["secondary-e"]);
     }
 
     #[test]

@@ -36,6 +36,7 @@ mod boolean;
 mod date_card;
 mod nested_projects;
 mod row_panel;
+mod text_editor;
 
 /// What `main` sets up before the window opens, minus the menu bar and the
 /// panic log, which the test platform has no use for.
@@ -48677,6 +48678,12 @@ fn an_enum_field_of_the_new_row_form_offers_its_values(cx: &mut TestAppContext) 
         assert_eq!(field(cx), (String::new(), None, true));
         click_choice(cx, "choice-happy");
         assert_eq!(field(cx), ("happy".into(), happy(), false));
+
+        // Shift-Enter breaks the line and takes no entry.
+        cx.simulate_keystrokes("secondary-a");
+        cx.simulate_input("ha");
+        press(cx, "shift-enter");
+        assert_eq!(field(cx).0, "ha\n");
 
         cx.simulate_keystrokes("secondary-a");
         cx.simulate_input("nul");

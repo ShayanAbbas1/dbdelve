@@ -119,7 +119,8 @@ pub use spec::{Abilities, Hints, Hooks};
 pub use spec::{
     BinaryLiteral, EngineSpec, ExplainPrefix, ForeignTable, FormatDialect, IdentifierQuote,
     MaterializedViewDrop, Paging, Params, ParserDialect, RegexMatch, SelectTop, SkipDuplicates,
-    SqlSpec, StatementSplit, StringPrefix, SubstringMatch, Temporal, Truncate, TypedExplain,
+    SqlSpec, StatementSplit, StringPrefix, SubstringMatch, Temporal, TextKind, Truncate,
+    TypedExplain,
 };
 pub use spec::{
     ForeignKeyReplay, IdentityInsert, ReadOnlySession, SchemaExport, SessionTimeZone,
@@ -1507,6 +1508,13 @@ impl Engine {
     /// array of them.
     pub fn temporal(self, data_type: &str) -> Option<spec::Temporal> {
         self.spec().temporal(data_type)
+    }
+
+    /// Whether a column of `data_type` holds text, and so what an editor for
+    /// one offers. `None` for anything else, for an array of it, and for a
+    /// type whose text is not what is written back (Snowflake's `variant`).
+    pub fn text_kind(self, data_type: &str) -> Option<spec::TextKind> {
+        self.spec().text_kind(data_type)
     }
 
     /// True and false as a column of `data_type` shows them and takes them
@@ -9437,6 +9445,62 @@ mod tests {
         ] {
             assert_eq!(
                 engine.temporal(data_type),
+                expected,
+                "{engine:?} {data_type}"
+            );
+        }
+    }
+
+    #[test]
+    fn text_and_json_are_told_by_type_on_every_sql_engine() {
+        use Engine::*;
+        const JSON: Option<TextKind> = Some(TextKind::Json);
+        const PLAIN: Option<TextKind> = Some(TextKind::Plain);
+        for (engine, data_type, expected) in [
+            (Postgres, "jsonb", JSON),
+            (Postgres, "json", JSON),
+            (Postgres, "text", PLAIN),
+            (Postgres, "character varying(20)", PLAIN),
+            (Postgres, "bpchar", PLAIN),
+            (Postgres, "name", PLAIN),
+            (Postgres, "text[]", None),
+            (Postgres, "_text", None),
+            (Postgres, "jsonpath", None),
+            (Postgres, "bytea", None),
+            (Postgres, "uuid", None),
+            (MySql, "json", JSON),
+            (MySql, "longtext", PLAIN),
+            (MySql, "longblob", None),
+            (MySql, "enum('text')", None),
+            // Its `JSON`, which only the value tells from any other text.
+            (MariaDb, "longtext", PLAIN),
+            (Sqlite, "TEXT", PLAIN),
+            (Sqlite, "VARCHAR(255)", PLAIN),
+            (Sqlite, "VARYING CHARACTER(255)", PLAIN),
+            (Sqlite, "NATIVE CHARACTER(70)", PLAIN),
+            (Sqlite, "JSON", JSON),
+            (Sqlite, "INTEGER", None),
+            (DuckDb, "VARCHAR", PLAIN),
+            (DuckDb, "json", JSON),
+            (DuckDb, "VARCHAR[]", None),
+            (DuckDb, "STRUCT(a VARCHAR)", None),
+            (Snowflake, "varchar", PLAIN),
+            (Snowflake, "variant", None),
+            (Databricks, "STRING", PLAIN),
+            (SqlServer, "nvarchar", PLAIN),
+            (SqlServer, "ntext", PLAIN),
+            (SqlServer, "varbinary", None),
+            (Oracle, "VARCHAR2", PLAIN),
+            (Oracle, "CLOB", PLAIN),
+            (Oracle, "BLOB", None),
+            (ClickHouse, "LowCardinality(Nullable(String))", PLAIN),
+            (ClickHouse, "JSON", JSON),
+            (ClickHouse, "Array(String)", None),
+            (MongoDb, "string", None),
+            (Redis, "string", None),
+        ] {
+            assert_eq!(
+                engine.text_kind(data_type),
                 expected,
                 "{engine:?} {data_type}"
             );

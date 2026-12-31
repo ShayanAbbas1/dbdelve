@@ -154,6 +154,9 @@ pub mod layout {
     /// block's scrollbar, always drawn, says there is more below the fold.
     pub const APPROVAL_DIALOG_WIDTH: f32 = 640.0;
     pub const APPROVAL_TEXT_MAX_HEIGHT: f32 = 360.0;
+    /// The editor for one text or JSON value.
+    pub const TEXT_EDITOR_WIDTH: f32 = 720.0;
+    pub const TEXT_EDITOR_HEIGHT: f32 = 480.0;
     /// Import Rows lays its options, mapping and preview side by side.
     pub const IMPORT_DIALOG_WIDTH: f32 = 960.0;
     pub const IMPORT_DIALOG_HEIGHT: f32 = 640.0;

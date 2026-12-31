@@ -28,7 +28,7 @@ impl CloseRelative {
 }
 
 /// How tall an Edit mode input grows before it scrolls instead.
-const ROW_INPUT_MAX_LINES: usize = 8;
+pub(super) const ROW_INPUT_MAX_LINES: usize = 8;
 
 /// Where the sidebar's selection goes for the tab in front, whose row is
 /// `front`. A selected shortcut to that row keeps it, so opening a pin from
@@ -2425,6 +2425,9 @@ impl Workspace {
         if self.close_apply_review(cx) {
             return;
         }
+        if self.close_text_editor(window, cx) {
+            return;
+        }
         // Ahead of the row and the form the list's field is part of, either of
         // which would go with everything typed into it.
         if self.close_field_choices(window, cx) {
@@ -3143,9 +3146,19 @@ impl Workspace {
         })
     }
 
+    /// Whether the rows of `tab` are not to be read again unasked: over staged
+    /// edits, or under a text editor, whose text could not be saved to the rows
+    /// that replace them.
+    pub(crate) fn keeps_rows(&self, tab: Tab, cx: &App) -> bool {
+        self.has_unapplied_edits(tab, cx)
+            || self
+                .profile()
+                .is_some_and(|profile| profile.session.has_unsaved_text(Some(tab), cx))
+    }
+
     /// Staged edits, and drafts that never became one: an open cell input,
-    /// or a row panel field whose staging was refused. A close would lose
-    /// either without a word.
+    /// a row panel field whose staging was refused, or the text editor. A
+    /// close would lose any of them without a word.
     pub(crate) fn would_lose_on_close(&self, tab: Tab, cx: &App) -> bool {
         let Some(profile) = self.profile() else {
             return false;
@@ -3164,7 +3177,7 @@ impl Workspace {
                     .flatten()
                     .any(|field| field.input.read(cx).value().as_str() != field.seed.as_str())
         });
-        self.has_unapplied_edits(tab, cx) || drafts || row_draft
+        self.keeps_rows(tab, cx) || drafts || row_draft
     }
 
     /// Carry out a close that has been decided on.
@@ -3272,6 +3285,12 @@ impl Workspace {
             profile.session.drop_apply_review_of(discard.tab);
             for tab in &discard.also {
                 profile.session.drop_apply_review_of(*tab);
+            }
+            // Asked about by a close alone; anything else leaves its text.
+            if discard.row.is_none() && matches!(discard.then, AfterEdits::Close { .. }) {
+                for tab in discard.tabs() {
+                    profile.session.close_text_editor(tab);
+                }
             }
         }
         // The row panel's text goes with the edits: left in its inputs, it

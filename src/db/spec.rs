@@ -247,6 +247,26 @@ impl EngineSpec {
         }
     }
 
+    /// [`Engine::text_kind`](super::Engine::text_kind). By the name's first
+    /// word, as [`Self::temporal`] reads one.
+    pub fn text_kind(&self, data_type: &str) -> Option<TextKind> {
+        if self.syntax != Syntax::Sql || self.is_binary_type(data_type) {
+            return None;
+        }
+        let name = self.unwrapped_type(data_type);
+        if name.contains('[') {
+            return None;
+        }
+        match name.split(['(', ' ']).next()? {
+            "json" | "jsonb" => Some(TextKind::Json),
+            "text" | "tinytext" | "mediumtext" | "longtext" | "ntext" | "citext" | "string"
+            | "fixedstring" | "char" | "character" | "bpchar" | "varchar" | "varchar2"
+            | "nchar" | "nvarchar" | "nvarchar2" | "national" | "native" | "varying" | "name"
+            | "clob" | "nclob" | "long" => Some(TextKind::Plain),
+            _ => None,
+        }
+    }
+
     /// [`Engine::boolean_values`](super::Engine::boolean_values).
     pub fn boolean_values(&self, data_type: &str) -> Option<[&'static str; 2]> {
         let name = self.unwrapped_type(data_type);
@@ -928,6 +948,13 @@ pub enum Temporal {
     Date,
     Time { zoned: bool },
     DateTime { zoned: bool },
+}
+
+/// What a column of characters holds, as far as its type says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextKind {
+    Json,
+    Plain,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
