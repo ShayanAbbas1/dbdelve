@@ -1196,8 +1196,15 @@ Use bar, line, area or scatter. Use distinct exact names or zero-based indexes f
                             .rounded_full()
                             .bg(t.accent),
                     )
-                    .child(div().min_w_0().truncate().child(chat.provider_label()))
-                    .child(div().flex_shrink_0().child("is working…")),
+                    // One sentence, in two parts so a long name is cut and the
+                    // status is not.
+                    .child(
+                        div()
+                            .flex()
+                            .min_w_0()
+                            .child(div().min_w_0().truncate().child(chat.provider_label()))
+                            .child(div().flex_shrink_0().child(" is working…")),
+                    ),
             );
         }
         if let Some(error) = chat.error {
