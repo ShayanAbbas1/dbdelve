@@ -23,7 +23,7 @@ use crate::explorer::{
 };
 use crate::store::StoredProject;
 use crate::users_view::{RoleAction, new_actions, role_actions};
-use crate::workspace::{parent_of, project_short_name, project_within};
+use crate::workspace::{ProjectIndex, project_within};
 
 /// Which sidebar the window draws: today's tree for the connection in front,
 /// or every connection under its project.
@@ -942,11 +942,14 @@ pub(crate) fn build(
     // does in the palette.
     let mut buckets: Vec<Vec<TreeItem>> = vec![Vec::new(); projects.len() + 1];
     let mut unsearched = vec![0; projects.len() + 1];
+    let mut membership = HashMap::new();
+    for (at, project) in projects.iter().enumerate() {
+        for id in &project.connections {
+            membership.entry(id.as_str()).or_insert(at + 1);
+        }
+    }
     for connection in listed {
-        let bucket = projects
-            .iter()
-            .position(|project| project.connections.iter().any(|id| id == connection.id))
-            .map_or(0, |at| at + 1);
+        let bucket = membership.get(connection.id).copied().unwrap_or(0);
         if search.filtering && !matches!(connection.content, Content::Loaded(_)) {
             unsearched[bucket] += 1;
         }
@@ -972,9 +975,10 @@ pub(crate) fn build(
     // the first for the top level. A project comes before what is nested in
     // it, so from the last to the first each is whole when it is reached.
     let mut nested: Vec<Vec<TreeItem>> = vec![Vec::new(); projects.len() + 1];
+    let index = ProjectIndex::new(projects);
     for (at, project) in projects.iter().enumerate().rev() {
         let id = project_row(&project.name);
-        let label = project_short_name(&project.name, projects);
+        let (parent, label) = index.parent_and_label(&project.name);
         // The whole name too, though only the last part is drawn: it is what
         // every flat list of projects calls it.
         let named =
@@ -997,7 +1001,7 @@ pub(crate) fn build(
                     front == project.name || project_within(front, &project.name)
                 }));
         let row = group(&mut tree, id, label, children, held, open);
-        nested[parent_of(&project.name, projects).map_or(0, |parent| parent + 1)].push(row);
+        nested[parent.map_or(0, |parent| parent + 1)].push(row);
     }
     // A group with nothing in it is a row that only says so, which is wanted
     // of a project the user made and not of the absence of one.
@@ -1762,7 +1766,8 @@ mod tests {
 
     #[test]
     fn connections_are_grouped_no_project_first_then_projects_in_their_order() {
-        let projects = [project("P2", &["c"]), project("P1", &["a"])];
+        // A duplicate membership still belongs to its first project.
+        let projects = [project("P2", &["c"]), project("P1", &["a", "c"])];
         let build_once = || {
             build(
                 &projects,
