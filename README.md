@@ -148,6 +148,15 @@ The [latest release][releases] also includes a tarball and an AppImage.
 Download the [installer or portable ZIP][releases]. For the portable build,
 extract the ZIP and run `dbdelve.exe`.
 
+Or install the portable build with [Scoop](https://scoop.sh/) and Git.
+
+```powershell
+scoop bucket add dbdelve https://github.com/ShayanAbbas1/scoop-dbdelve
+scoop install dbdelve/dbdelve
+```
+
+To update a Scoop installation, close DBDelve and run `scoop update dbdelve`.
+
 **Nix** · Linux or Apple Silicon macOS
 
 ```sh
