@@ -33,6 +33,7 @@ use crate::{
 };
 
 mod boolean;
+mod date_card;
 mod nested_projects;
 mod row_panel;
 

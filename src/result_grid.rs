@@ -20,6 +20,7 @@ use gpui_component::{
 use crate::{
     ShowReferences, Workspace,
     choices::{Choice, Choices},
+    date_card::{self, DateCard, DateCardEvent, holds_keyboard},
     db::{self, EditTarget, QueryResult},
     export::{self, ExportFormat, FixedCopy},
     icons::icon,
@@ -762,6 +763,16 @@ struct OpenInput {
     seed: SharedString,
     /// The values offered under the input, where the column has any.
     choices: Option<Choices>,
+    /// The calendar and time field under it, where the column holds dates or
+    /// times.
+    date_card: Option<Entity<DateCard>>,
+}
+
+impl OpenInput {
+    /// The text the edit takes from the input.
+    fn text(&self, cx: &App) -> SharedString {
+        date_card::taken(&self.date_card, self.input.read(cx).value(), cx)
+    }
 }
 
 /// One row's worth of pending edits, resolved to real column names and ready
@@ -2293,6 +2304,14 @@ impl ResultGrid {
         Choices::boolean(values, null, default, seed)
     }
 
+    /// What the card under an input on this cell picks: a date, a time or
+    /// both. `None` for a cell of any other type.
+    pub fn temporal(&self, row: usize, col: usize) -> Option<db::Temporal> {
+        self.cell_type(row, col)
+            .or_else(|| self.column_type(col))
+            .and_then(|data_type| self.engine.temporal(data_type))
+    }
+
     /// Record which columns are enums and what they hold, by name for the
     /// reason [`ResultGrid::mark_foreign_keys`] is.
     pub fn mark_enums(&mut self, columns: &[db::ColumnDefinition]) {
@@ -3411,7 +3430,7 @@ impl ResultGrid {
     /// row and the reason come back for the caller to say and to send nothing.
     pub(crate) fn commit_closed_input(&mut self, cx: &App) -> Option<(usize, &'static str)> {
         let (row, col, open) = self.closed_input.take()?;
-        let text = open.input.read(cx).value().clone();
+        let text = open.text(cx);
         if text != open.seed
             && let Some(reason) = self.staging_refusal(row, col, &NewValue::Value(text.clone()))
         {
@@ -3867,14 +3886,14 @@ impl ResultGrid {
             editing
                 .input
                 .as_ref()
-                .is_some_and(|open| open.input.read(cx).value().as_str() != open.seed.as_str())
+                .is_some_and(|open| open.text(cx) != open.seed)
         })
     }
 
     /// What the open input holds would be refused by [`Self::staging_refusal`].
     pub(crate) fn commit_refusal(&self, cx: &App) -> Option<&'static str> {
         let editing = self.editing.as_ref()?;
-        let text = editing.input.as_ref()?.input.read(cx).value().clone();
+        let text = editing.input.as_ref()?.text(cx);
         self.staging_refusal(editing.row, editing.col, &NewValue::Value(text))
     }
 
@@ -4933,7 +4952,9 @@ impl ResultGrid {
                 && let Some(choices) = self.choices_for(col, open.seed.clone())
             {
                 follow_choices(&input, cx);
-                self.editing.as_mut()?.input.as_mut()?.choices = Some(choices);
+                let open = self.editing.as_mut()?.input.as_mut()?;
+                open.choices = Some(choices);
+                open.date_card = None;
             }
             // And under a list the result's type opened, which then learns
             // the keywords the column takes.
@@ -4959,10 +4980,18 @@ impl ResultGrid {
         if choices.is_some() {
             follow_choices(&input, cx);
         }
+        let date_card = self
+            .temporal(row, col)
+            .filter(|_| choices.is_none())
+            .map(|kind| {
+                follow_choices(&input, cx);
+                open_date_card(kind, seed.clone(), window, cx)
+            });
         self.editing.as_mut()?.input = Some(OpenInput {
             input: input.clone(),
             seed,
             choices,
+            date_card,
         });
         Some(input)
     }
@@ -4979,7 +5008,7 @@ impl ResultGrid {
             self.editing = None;
             return true;
         };
-        if !self.commit_text(row, col, open.input.read(cx).value().clone(), &open.seed) {
+        if !self.commit_text(row, col, open.text(cx), &open.seed) {
             return false;
         }
         self.editing = None;
@@ -5014,9 +5043,18 @@ impl ResultGrid {
         choices.is_shown().then_some(choices)
     }
 
-    /// Put the open input's list away until its text changes. `false` where
-    /// none shows.
-    fn close_choices(&mut self, cx: &App) -> bool {
+    /// The open input's date card, where its column has one.
+    fn open_card(&self) -> Option<Entity<DateCard>> {
+        self.editing.as_ref()?.input.as_ref()?.date_card.clone()
+    }
+
+    /// Put the open input's list or date card away until its text changes.
+    /// `false` where none shows.
+    fn close_choices(&mut self, window: &Window, cx: &mut App) -> bool {
+        if let Some(card) = self.open_card().filter(|card| card.read(cx).is_shown()) {
+            card.update(cx, |card, cx| card.close(window, cx));
+            return true;
+        }
         let Some(open) = self.editing.as_mut().and_then(|edit| edit.input.as_mut()) else {
             return false;
         };
@@ -5105,6 +5143,46 @@ pub(crate) fn commit_from_input(
 fn follow_choices(input: &Entity<InputState>, cx: &mut Context<TableState<ResultGrid>>) {
     cx.subscribe(input, |_, _, _: &InputEvent, cx| cx.notify())
         .detach();
+}
+
+/// The card under an input just opened on a date or time, holding `seed`.
+fn open_date_card(
+    kind: db::Temporal,
+    seed: SharedString,
+    window: &mut Window,
+    cx: &mut Context<TableState<ResultGrid>>,
+) -> Entity<DateCard> {
+    let card = cx.new(|cx| DateCard::new(kind, seed, window, cx));
+    cx.observe(&card, |_, _, cx| cx.notify()).detach();
+    cx.subscribe_in(&card, window, |table, card, event, window, cx| {
+        // An event of a card whose edit has closed since is nobody's.
+        let Some(open) = table
+            .delegate()
+            .editing
+            .as_ref()
+            .and_then(|editing| editing.input.as_ref())
+            .filter(|open| open.date_card.as_ref() == Some(card))
+        else {
+            return;
+        };
+        let input = open.input.clone();
+        match event {
+            DateCardEvent::Picked(text) => {
+                input.update(cx, |input, cx| input.set_value(text.clone(), window, cx));
+                cx.notify();
+            }
+            // Refused, a prompt goes up. The card is not drawn under it, so
+            // the keyboard has to be the input's for the prompt to hand back.
+            DateCardEvent::Entered => {
+                if !commit_from_input(table, window, cx) {
+                    input.update(cx, |input, cx| input.focus(window, cx));
+                }
+            }
+            DateCardEvent::Left => input.update(cx, |input, cx| input.focus(window, cx)),
+        }
+    })
+    .detach();
+    card
 }
 
 /// Put the highlighted value of the open input's list into the input, where
@@ -5236,10 +5314,12 @@ fn commit_and_step(
 pub(crate) fn step_col(
     table: &mut TableState<ResultGrid>,
     by: isize,
+    window: &Window,
     cx: &mut Context<TableState<ResultGrid>>,
 ) {
     let grid = table.delegate();
-    if grid.active().is_none() {
+    // The time field under an open input steps its own segments by these.
+    if grid.active().is_none() || holds_keyboard(&grid.open_card(), window, cx) {
         return;
     }
     cx.stop_propagation();
@@ -6350,6 +6430,13 @@ impl ResultGrid {
             // palette, a dialog or the editor takes that, and the list is
             // painted over everything.
             let focused = input.focus_handle(cx).is_focused(window);
+            let card = self.open_card().filter(|card| {
+                let text = input.read(cx).value();
+                card.update(cx, |card, cx| {
+                    card.follow(&text, window, cx);
+                    card.is_shown() && (focused || card.has_focus(window, cx))
+                })
+            });
             let choices = focused.then(|| self.open_choices(cx)).flatten();
             let list = choices.map(|choices| {
                 let pick = cx.listener(|table, nth: &usize, window, cx| {
@@ -6362,6 +6449,7 @@ impl ResultGrid {
             });
             return base
                 .children(list)
+                .children(card.map(|card| crate::date_card::under_input(&card, &palette, cx)))
                 .bg(edited_bg)
                 .gap(px(layout::SPACE_SM))
                 .child(
@@ -6399,7 +6487,7 @@ impl ResultGrid {
                         cx.notify();
                         // The list goes first and alone, as in the row panel
                         // and the form; the edit goes with the next.
-                        if table.delegate_mut().close_choices(cx) {
+                        if table.delegate_mut().close_choices(window, cx) {
                             return;
                         }
                         table.delegate_mut().cancel_edit();

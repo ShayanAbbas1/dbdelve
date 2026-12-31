@@ -119,7 +119,7 @@ pub use spec::{Abilities, Hints, Hooks};
 pub use spec::{
     BinaryLiteral, EngineSpec, ExplainPrefix, ForeignTable, FormatDialect, IdentifierQuote,
     MaterializedViewDrop, Paging, Params, ParserDialect, RegexMatch, SelectTop, SkipDuplicates,
-    SqlSpec, StatementSplit, StringPrefix, SubstringMatch, Truncate, TypedExplain,
+    SqlSpec, StatementSplit, StringPrefix, SubstringMatch, Temporal, Truncate, TypedExplain,
 };
 pub use spec::{
     ForeignKeyReplay, IdentityInsert, ReadOnlySession, SchemaExport, SessionTimeZone,
@@ -1500,6 +1500,13 @@ impl Engine {
     /// the wrappers its spec peels.
     pub fn is_numeric_type(self, data_type: &str) -> bool {
         self.spec().is_numeric_type(data_type)
+    }
+
+    /// Whether a column of `data_type` holds dates, times of day or both, and
+    /// so what a picker for one offers. `None` for anything else, and for an
+    /// array of them.
+    pub fn temporal(self, data_type: &str) -> Option<spec::Temporal> {
+        self.spec().temporal(data_type)
     }
 
     /// True and false as a column of `data_type` shows them and takes them
@@ -9383,6 +9390,57 @@ mod tests {
         let spec = Engine::ClickHouse.spec();
         assert_eq!(spec.sql.transaction_opening(), None);
         assert!(spec.abilities.chunk_refusal.is_some());
+    }
+
+    #[test]
+    fn dates_and_times_are_told_by_type_on_every_sql_engine() {
+        const DATE: Option<Temporal> = Some(Temporal::Date);
+        const TIME: Option<Temporal> = Some(Temporal::Time { zoned: false });
+        const TIME_TZ: Option<Temporal> = Some(Temporal::Time { zoned: true });
+        const BOTH: Option<Temporal> = Some(Temporal::DateTime { zoned: false });
+        const BOTH_TZ: Option<Temporal> = Some(Temporal::DateTime { zoned: true });
+
+        for (engine, data_type, expected) in [
+            (Engine::Postgres, "date", DATE),
+            (Engine::Postgres, "timestamp(3) without time zone", BOTH),
+            (Engine::Postgres, "timestamp(3) with time zone", BOTH_TZ),
+            (Engine::Postgres, "timestamptz", BOTH_TZ),
+            (Engine::Postgres, "time without time zone", TIME),
+            (Engine::Postgres, "time with time zone", TIME_TZ),
+            (Engine::Postgres, "timestamptz[]", None),
+            (Engine::Postgres, "timestamp(3)[]", None),
+            (Engine::Postgres, "_date", None),
+            (Engine::Postgres, "interval", None),
+            (Engine::Postgres, "daterange", None),
+            (Engine::MySql, "datetime(6)", BOTH),
+            (Engine::MySql, "timestamp", BOTH_TZ),
+            // Which refuses an offset in a literal.
+            (Engine::MariaDb, "timestamp", BOTH),
+            (Engine::MySql, "year", None),
+            (Engine::MariaDb, "time", TIME),
+            (Engine::Sqlite, "DATETIME", BOTH),
+            (Engine::DuckDb, "TIMESTAMP WITH TIME ZONE", BOTH_TZ),
+            (Engine::DuckDb, "TIMESTAMP", BOTH),
+            (Engine::DuckDb, "TIMESTAMP_NS", BOTH),
+            (Engine::Snowflake, "TIMESTAMP_NTZ(9)", BOTH),
+            (Engine::Snowflake, "TIMESTAMP_TZ(9)", BOTH_TZ),
+            (Engine::Databricks, "TIMESTAMP", BOTH_TZ),
+            (Engine::Databricks, "TIMESTAMP_NTZ", BOTH),
+            (Engine::SqlServer, "datetimeoffset(7)", BOTH_TZ),
+            (Engine::SqlServer, "smalldatetime", BOTH),
+            // A row version, which is bytes.
+            (Engine::SqlServer, "timestamp", None),
+            (Engine::ClickHouse, "Nullable(DateTime64(3, 'UTC'))", BOTH),
+            (Engine::ClickHouse, "Date32", DATE),
+            (Engine::ClickHouse, "Array(DateTime)", None),
+            (Engine::MongoDb, "date", None),
+        ] {
+            assert_eq!(
+                engine.temporal(data_type),
+                expected,
+                "{engine:?} {data_type}"
+            );
+        }
     }
 
     #[test]

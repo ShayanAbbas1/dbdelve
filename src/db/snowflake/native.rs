@@ -189,8 +189,8 @@ fn data_type(row_type: &RowType) -> String {
 }
 
 /// Days since 1970-01-01 as a calendar date, by Howard Hinnant's
-/// `civil_from_days`. Written out because `time` and `chrono` are both only
-/// transitive here, and neither is worth naming for one conversion.
+/// `civil_from_days`. Written out rather than bring a date
+/// crate in here for one conversion.
 fn civil_date(days: i64) -> (i64, u32, u32) {
     let shifted = days + 719_468;
     let era = shifted.div_euclid(146_097);

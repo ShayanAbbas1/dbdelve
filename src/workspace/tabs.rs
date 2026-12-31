@@ -9,6 +9,7 @@ use crate::actions::{
     FocusSidebar, HidePane, OpenSidebarItem, SplitDown, SplitLeft, SplitRight, SplitUp,
     ToggleResults, ToggleResultsFocus, ToggleSplit,
 };
+use crate::date_card::{DateCard, holds_keyboard};
 use crate::explorer::Shortcut;
 use crate::map::{self, Crs, Layer};
 use crate::map_view::{MapView, Mount};
@@ -641,10 +642,10 @@ impl Workspace {
             };
             match (slot.as_mut(), seed) {
                 (_, None) => {
-                    if slot
-                        .as_ref()
-                        .is_some_and(|field| field.input.focus_handle(cx).is_focused(window))
-                    {
+                    if slot.as_ref().is_some_and(|field| {
+                        field.input.focus_handle(cx).is_focused(window)
+                            || holds_keyboard(&field.date_card, window, cx)
+                    }) {
                         refocus_front_later(window, cx);
                     }
                     *slot = None;
@@ -673,6 +674,9 @@ impl Workspace {
                             choices.open(seed.clone());
                         }
                     }
+                    if let Some(card) = &field.date_card {
+                        card.update(cx, |card, cx| card.forget_time(window, cx));
+                    }
                     field.seed = seed;
                     field.binary = binary;
                 }
@@ -698,14 +702,16 @@ impl Workspace {
                         seed,
                         binary,
                         choices: None,
+                        date_card: None,
                     });
                 }
             }
         }
         self.row_panel.typing = inputs.fields.iter().position(|field| {
-            field
-                .as_ref()
-                .is_some_and(|field| field.input.focus_handle(cx).is_focused(window))
+            field.as_ref().is_some_and(|field| {
+                field.input.focus_handle(cx).is_focused(window)
+                    || holds_keyboard(&field.date_card, window, cx)
+            })
         });
         // The list under the field being typed in opens as the field is
         // entered and follows its text from there. Asked again while there is
@@ -731,8 +737,27 @@ impl Workspace {
                     *choices = results.read(cx).delegate().choices_for(col, seed);
                     if let Some(choices) = choices {
                         choices.narrow(&text);
+                        field.date_card = None;
                     }
                 }
+            }
+            if field.choices.is_none()
+                && field.date_card.is_none()
+                && let Some(kind) = results.read(cx).delegate().temporal(row, col)
+            {
+                let card = cx.new(|cx| DateCard::new(kind, text.clone(), window, cx));
+                cx.observe(&card, |_, _, cx| cx.notify()).detach();
+                cx.subscribe_in(&card, window, Self::on_row_date_card)
+                    .detach();
+                field.date_card = Some(card);
+            }
+            if let Some(card) = &field.date_card {
+                card.update(cx, |card, cx| {
+                    card.follow(&text, window, cx);
+                    if was_typing != Some(col) {
+                        card.open(window, cx);
+                    }
+                });
             }
         }
         if std::mem::take(&mut self.row_panel.focus_input) {
@@ -744,6 +769,24 @@ impl Workspace {
                 .and_then(|(_, col)| inputs.fields.get(col)?.as_ref());
             if let Some(field) = active.or_else(|| inputs.fields.iter().flatten().next()) {
                 field.input.update(cx, |input, cx| input.focus(window, cx));
+            }
+        }
+        // A pick the mode refused is still in its field. Leaving the input
+        // stages it by the input's blur; leaving the time field raises none.
+        if self.row_panel.typing != was_typing
+            && let Some(left) = was_typing.and_then(|col| inputs.fields.get(col)?.as_ref())
+            && let Some(card) = &left.date_card
+        {
+            let input = left.input.clone();
+            if self.dialog_in_front.get().is_some() {
+                if self.focus_before_dialog.borrow().as_ref() == Some(&card.read(cx).time_focus(cx))
+                {
+                    self.focus_before_dialog
+                        .replace(Some(input.focus_handle(cx)));
+                    card.update(cx, |card, _| card.interrupt());
+                }
+            } else {
+                self.commit_row_input(&input, cx);
             }
         }
     }
@@ -775,9 +818,17 @@ impl Workspace {
     /// `searched` gives.
     fn drop_row_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (inputs, _) = self.stage_row_inputs(cx);
-        if inputs
-            .iter()
-            .any(|input| input.focus_handle(cx).is_focused(window))
+        let on_a_card = self.row_panel.inputs.as_ref().is_some_and(|inputs| {
+            inputs
+                .fields
+                .iter()
+                .flatten()
+                .any(|field| holds_keyboard(&field.date_card, window, cx))
+        });
+        if on_a_card
+            || inputs
+                .iter()
+                .any(|input| input.focus_handle(cx).is_focused(window))
         {
             refocus_front_later(window, cx);
         }
@@ -827,11 +878,10 @@ impl Workspace {
     /// Whether one of Edit mode's inputs has the keyboard.
     pub(crate) fn row_input_focused(&self, window: &Window, cx: &App) -> bool {
         self.row_panel.inputs.as_ref().is_some_and(|inputs| {
-            inputs
-                .fields
-                .iter()
-                .flatten()
-                .any(|field| field.input.focus_handle(cx).is_focused(window))
+            inputs.fields.iter().flatten().any(|field| {
+                field.input.focus_handle(cx).is_focused(window)
+                    || holds_keyboard(&field.date_card, window, cx)
+            })
         })
     }
 
@@ -2377,7 +2427,7 @@ impl Workspace {
         }
         // Ahead of the row and the form the list's field is part of, either of
         // which would go with everything typed into it.
-        if self.close_field_choices(cx) {
+        if self.close_field_choices(window, cx) {
             return;
         }
         // A Row view's dirty row is put back before the key is handed on.
