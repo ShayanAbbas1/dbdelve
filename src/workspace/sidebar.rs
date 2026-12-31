@@ -1531,19 +1531,21 @@ pub(super) fn leaf_tip(
     let name = item.label.clone();
     row.tooltip(move |window, cx| {
         let kind = crate::palette::kind_label(leaf.kind);
-        let mut text = format!("{name}  ·  {kind}");
-        if let Some(comment) = comment(cx) {
-            text.push_str("\n\n");
-            text.push_str(&clipped_line(&comment, TOOLTIP_COMMENT_CHARS));
-        }
-        let text = SharedString::from(text);
+        let title = SharedString::from(format!("{name}  ·  {kind}"));
+        let comment = comment(cx)
+            .map(|text| SharedString::from(clipped_line(&text, TOOLTIP_COMMENT_CHARS)))
+            .filter(|text| !text.is_empty());
         // Bounded in here because the tooltip's own `max_w` cuts its text off
         // rather than wrapping it.
         Tooltip::element(move |_, _| {
             div()
                 .debug_selector(|| "leaf-tooltip".into())
                 .max_w(px(layout::chrome(TOOLTIP_MAX_WIDTH)))
-                .child(text.clone())
+                .flex()
+                .flex_col()
+                .gap(px(layout::SPACE_XS))
+                .child(title.clone())
+                .children(comment.clone())
         })
         .build(window, cx)
     })

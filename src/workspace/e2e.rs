@@ -5153,7 +5153,8 @@ fn hovering_a_table_in_either_sidebar_says_its_comment(cx: &mut TestAppContext) 
             "",
             "",
             &format!(
-                "CREATE TABLE plain (id INTEGER); CREATE TABLE said (id INTEGER); \
+                "CREATE TABLE plain (id INTEGER); CREATE TABLE blank (id INTEGER); \
+                 COMMENT ON TABLE blank IS '   '; CREATE TABLE said (id INTEGER); \
                  COMMENT ON TABLE said IS '{}';",
                 "a long story ".repeat(40)
             ),
@@ -5169,7 +5170,7 @@ fn hovering_a_table_in_either_sidebar_says_its_comment(cx: &mut TestAppContext) 
         };
         let row = |name: &str| explorer::relation_row("main", name);
 
-        let connections = ["plain", "said"].map(|name| {
+        let connections = ["plain", "blank", "said"].map(|name| {
             let id = scoped_row("e2e", Some("e2e"), &row(name));
             reveal_connections_row(&workspace, cx, &id);
             let index = connections_row(&workspace, cx, &id).expect("it is listed");
@@ -5181,11 +5182,12 @@ fn hovering_a_table_in_either_sidebar_says_its_comment(cx: &mut TestAppContext) 
             workspace.set_view_mode(ViewMode::Simple, cx);
         });
         settle(cx);
-        let simple = ["plain", "said"].map(|name| {
+        let simple = ["plain", "blank", "said"].map(|name| {
             let at = explorer_row(&workspace, &row(name), cx).center();
             hover(at, cx)
         });
-        for [plain, said] in [connections, simple] {
+        for [plain, blank, said] in [connections, simple] {
+            assert_eq!(plain, blank, "whitespace alone adds no gap");
             assert!(
                 said > plain * 3.,
                 "a long comment wraps: {plain:?}, {said:?}"
