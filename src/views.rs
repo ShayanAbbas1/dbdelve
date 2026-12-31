@@ -98,6 +98,7 @@ pub struct RowPanel {
     /// top of every frame and set only where the panel is built, so the toggle
     /// can ignore a fold aimed at a panel that is not there to take it.
     pub on_screen: std::cell::Cell<bool>,
+    pub(crate) reveal: RowReveal,
     /// The (row, column) whose value was just copied, so its button can show
     /// a tick until the timer in `copy_row_field` clears it.
     pub copied: Option<(usize, usize)>,
@@ -131,6 +132,82 @@ pub struct RowPanel {
     /// The maps of the selected row's spatial fields, built before the frame
     /// by `sync_row_panel_maps`.
     pub maps: Option<RowMaps>,
+}
+
+/// Only the active grid may continue a transition. Keep an index for exit,
+/// never a copy of the row or a reference to the old result.
+#[derive(Default)]
+pub(crate) struct RowReveal {
+    available: Rc<Cell<gpui::Pixels>>,
+    previous: Cell<Option<RowFrame>>,
+    current: Cell<Option<RowFrame>>,
+}
+
+#[derive(Clone, Copy)]
+struct RowFrame {
+    rows: u64,
+    row: Option<usize>,
+    target: f32,
+    slide: Option<crate::workspace::panel_slide::PanelSlide>,
+}
+
+impl RowReveal {
+    pub(crate) fn begin_frame(&self) {
+        self.previous.set(self.current.take());
+    }
+
+    fn sample(
+        &self,
+        grid: &ResultGrid,
+        folded: bool,
+        width: gpui::Pixels,
+        editing: bool,
+        window: &Window,
+        cx: &App,
+    ) -> (Option<usize>, Option<f32>) {
+        use crate::workspace::panel_slide::PanelSlide;
+        let rows = grid.rows_id();
+        let selected = grid.selected_row();
+        let target = match selected {
+            None => 0.,
+            Some(_) if folded => (folded_width() / width).min(1.),
+            Some(_) => 1.,
+        };
+        let now = cx.background_executor().now();
+        let prior = self.previous.get().filter(|frame| frame.rows == rows);
+        // A field opened by keyboard must be visible before it takes focus
+        // and anchors its menu. Do not clip a newly focused editor.
+        let slide = prior
+            .filter(|_| cx.animations_enabled() && !(editing && target == 1.))
+            .and_then(|frame| {
+                if frame.target == target {
+                    return frame.slide;
+                }
+                let from = frame
+                    .slide
+                    .and_then(|s| s.sample(now))
+                    .unwrap_or(frame.target);
+                Some(PanelSlide::between(from, target, now))
+            });
+        let fraction = slide.and_then(|s| s.sample(now));
+        let row = if fraction.is_some() {
+            window.request_animation_frame();
+            selected.or_else(|| prior?.row)
+        } else {
+            selected
+        };
+        self.current.set(Some(RowFrame {
+            rows,
+            row,
+            target,
+            slide: fraction.and(slide),
+        }));
+        (row, fraction)
+    }
+}
+
+fn folded_width() -> gpui::Pixels {
+    px(Control::Compact.height() + 2. * layout::SPACE_XS + 1.)
 }
 
 /// One map per spatial field of the selected row, drawn from the grid's whole
@@ -2559,6 +2636,7 @@ fn render_results(
             key_tree,
             map,
             scope,
+            window,
             cx,
         )),
     };
@@ -3083,6 +3161,7 @@ fn render_result_body(
     key_tree: Option<(u64, &crate::key_tree::KeyTreeState, &gpui::FocusHandle)>,
     map: Option<AnyElement>,
     scope: &str,
+    window: &Window,
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
     // The map shows the rows as fetched; Edit is the table's.
@@ -3348,14 +3427,77 @@ fn render_result_body(
     // whatever is occupying the main area -- the grid, a message or a loading
     // overlay -- rather than just the grid, so New row stays usable on an
     // empty table and Delete's refusal is visible after a failed preview.
+    // The split is absent while folded. Track available space even then,
+    // so a remount after a window resize uses the same width as the reveal.
+    let mut max_width = px(layout::INSPECTOR_MAX_WIDTH);
+    let mut body = div().size_full().flex().min_h_0();
+    if let Some(panel) = row_panel {
+        let available = panel.reveal.available.clone();
+        if available.get() > px(0.) {
+            max_width = (available.get() - gpui_base::PANEL_MIN_SIZE)
+                .clamp(px(layout::INSPECTOR_MIN_WIDTH), max_width);
+        }
+        body = body.on_prepaint(move |bounds, _, _| available.set(bounds.size.width));
+    }
     let panel = match form {
         _ if query_tab.is_some_and(QueryTab::messages_shown) => None,
         Some(form) => Some((render_new_row_panel(engine, form, scope, cx), false)),
-        None => row_panel
-            .and_then(|panel| render_row_inspector(results, folded, edit, panel, scope, cx))
-            .map(|panel| (panel, folded)),
+        None => {
+            let Some(panel) = row_panel else {
+                return body.child(content).into_any_element();
+            };
+            let width = split
+                .read(cx)
+                .sizes()
+                .get(1)
+                .copied()
+                .filter(|width| *width > px(0.))
+                .unwrap_or(px(layout::INSPECTOR_WIDTH))
+                .clamp(px(layout::INSPECTOR_MIN_WIDTH), max_width);
+            let grid = results.read(cx).delegate();
+            let closing = folded || grid.selected_row().is_none();
+            let (row, fraction) =
+                panel
+                    .reveal
+                    .sample(grid, folded, width, edit == Some(true), window, cx);
+            let strip = folded && fraction.is_none();
+            let Some(inspector) = row
+                .and_then(|row| render_row_inspector(results, row, strip, edit, panel, scope, cx))
+            else {
+                return body.child(content).into_any_element();
+            };
+            if let Some(fraction) = fraction {
+                if closing {
+                    panel.searched.set(false);
+                }
+                return body
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .overflow_hidden()
+                            .child(content),
+                    )
+                    .child(
+                        crate::workspace::panel_slide::clipped_panel(
+                            div()
+                                .h_full()
+                                .border_l_1()
+                                .border_color(t.border)
+                                .child(inspector),
+                            width,
+                            fraction,
+                            closing,
+                        )
+                        .debug_selector(|| "row-panel-slide".into()),
+                    )
+                    .into_any_element();
+            }
+            Some((inspector, strip))
+        }
     };
-    let body = div().size_full().flex().min_h_0();
     match panel {
         None => body.child(content),
         // Folded, the panel keeps a strip of the edge rather than
@@ -3369,9 +3511,8 @@ fn render_result_body(
                 .child(
                     resizable_panel()
                         .size(px(layout::INSPECTOR_WIDTH))
-                        .size_range(
-                            px(layout::INSPECTOR_MIN_WIDTH)..px(layout::INSPECTOR_MAX_WIDTH),
-                        )
+                        .fixed()
+                        .size_range(px(layout::INSPECTOR_MIN_WIDTH)..max_width)
                         .child(panel),
                 ),
         ),
@@ -3805,6 +3946,7 @@ fn import_invite_line(chord: &str, t: Theme, cx: &mut Context<Workspace>) -> Any
 /// arrow keys move both.
 fn render_row_inspector(
     results: &Entity<TableState<ResultGrid>>,
+    row_ix: usize,
     folded: bool,
     // Whether Edit is on; `None` where the view in front edits nothing.
     edit: Option<bool>,
@@ -3819,7 +3961,6 @@ fn render_row_inspector(
     let (row_ix, rows, fields, active, row_editable, chips) = {
         let table = results.read(cx);
         let delegate = table.delegate();
-        let row_ix = delegate.selected_row()?;
         // What each editable field offers to stage besides typed text, gated
         // as the cell menu is; `None` for a field Edit mode leaves as text.
         let chips: Vec<Option<Vec<(&'static str, NewValue)>>> = (0..delegate.columns().len())
@@ -3863,7 +4004,9 @@ fn render_row_inspector(
     if fields.is_empty() {
         return None;
     }
-    row_panel.on_screen.set(true);
+    row_panel
+        .on_screen
+        .set(results.read(cx).delegate().selected_row().is_some());
 
     let fold = |id: &'static str, tooltip: &'static str, cx: &mut Context<Workspace>| {
         icon_button(id, icon::ROW_PANEL, Tone::Quiet, Control::Compact, t)
@@ -3877,6 +4020,7 @@ fn render_row_inspector(
         return Some(
             div()
                 .h_full()
+                .w(folded_width())
                 .flex_shrink_0()
                 .px(px(layout::SPACE_XS))
                 .border_l_1()
@@ -3949,6 +4093,7 @@ fn render_row_inspector(
     });
     Some(
         div()
+            .debug_selector(|| "row-inspector-body".into())
             .size_full()
             .flex()
             .flex_col()

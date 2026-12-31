@@ -1,9 +1,9 @@
 //! Headless GPUI layout comparison. Run with dev/sidebar-benchmark.sh.
-#[path = "../src/workspace/sidebar_slide.rs"]
-mod sidebar_slide;
+#[path = "../src/workspace/panel_slide.rs"]
+mod panel_slide;
 
 use gpui::{prelude::*, *};
-use sidebar_slide::SidebarSlide;
+use panel_slide::PanelSlide;
 use std::{
     cell::Cell,
     rc::Rc,
@@ -69,7 +69,7 @@ impl Render for Scene {
             });
             root = match self.method {
                 1 => root.child(tree.w(shown)),
-                2 => root.child(sidebar_slide::clipped_tree(
+                2 => root.child(panel_slide::clipped_panel(
                     tree,
                     px(WIDTH),
                     self.fraction,
@@ -115,7 +115,7 @@ fn main() {
                 let method = (round + offset) % 4;
                 for hidden in [true, false] {
                     let start = Instant::now();
-                    let slide = SidebarSlide::begin(None, hidden, start);
+                    let slide = PanelSlide::begin(None, hidden, start);
                     for frame in 1..=11 {
                         if method == 0 && frame < 11 {
                             continue;

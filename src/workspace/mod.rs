@@ -55,8 +55,8 @@ mod result_chart;
 mod result_map;
 mod visual;
 pub(crate) use result_chart::{Chart, render_chart};
+pub(crate) mod panel_slide;
 mod sidebar;
-mod sidebar_slide;
 mod stable_import;
 mod tabs;
 mod timers;
@@ -440,7 +440,7 @@ pub(crate) struct Workspace {
     /// Whether the explorer column is folded away. Not persisted: a hidden
     /// sidebar is a thing done for the next minute, not a preference.
     pub(crate) sidebar_hidden: bool,
-    sidebar_slide: Option<sidebar_slide::SidebarSlide>,
+    sidebar_slide: Option<panel_slide::PanelSlide>,
     /// Zoom over each font size, as a percentage. Not persisted: the sizes in
     /// Settings are the preference, and a zoom is for the next screen share
     /// or the one wide cell, with ⌘0 the way back.
@@ -825,6 +825,7 @@ impl Workspace {
             reference_popup: None,
             reference_checks: 0,
             row_panel: views::RowPanel {
+                reveal: Default::default(),
                 on_screen: Default::default(),
                 copied: None,
                 search: row_panel_search,
@@ -2031,7 +2032,7 @@ impl Workspace {
         if self.sidebar_hidden != hidden {
             self.sidebar_hidden = hidden;
             self.sidebar_slide = cx.animations_enabled().then(|| {
-                sidebar_slide::SidebarSlide::begin(
+                panel_slide::PanelSlide::begin(
                     self.sidebar_slide,
                     hidden,
                     std::time::Instant::now(),
@@ -2280,6 +2281,7 @@ impl Render for Workspace {
         if !self.row_panel.on_screen.get() {
             self.row_panel.revealed.take();
         }
+        self.row_panel.reveal.begin_frame();
         self.row_panel.on_screen.set(false);
         self.row_panel.searched.set(false);
         // The name field is the welcome surface's, and whatever replaces that
@@ -3556,7 +3558,7 @@ impl Render for Workspace {
                     .size_full()
                     .flex()
                     .overflow_hidden()
-                    .child(sidebar_slide::clipped_tree(
+                    .child(panel_slide::clipped_panel(
                         sidebar,
                         width,
                         fraction,

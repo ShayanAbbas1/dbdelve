@@ -692,10 +692,18 @@ draws the system watcher needs that value to reflect the OS alone.
 DBDelve has no shared throttled clock for repeating animations.
 
 - **Show and hide sidebar** in both modes use a 180 ms ease-out. The workspace samples
-  `SidebarSlide` by elapsed time and requests frames only while moving.
+  `PanelSlide` by elapsed time and requests frames only while moving.
   A reversal starts from the visible fraction. A clip reveals the tree at its
   last measured width outside the resizable split so the split cannot mistake
   a frame for a drag. Focus leaves on hide, before the tree unmounts.
+
+- **Row inspector** uses the same `workspace::panel_slide` clip from the
+  right. Pass a fixed-width child and animate the fraction outside the split.
+  `PanelSlide::between` accepts a fractional target for a folded strip. The
+  active result owns the selection. Only its row index survives for exit,
+  and changing rows in an open inspector does not restart the transition.
+  Run `cargo test benchmark_row_panel -- --ignored --nocapture` for explicit
+  GPUI draws sampled at 60 Hz, excluding action dispatch and its initial draw.
 
 - **Query progress** in the results pane and status bar uses the same elapsed
   clock and Cancel button (`views::render_running`). The clock updates once a
