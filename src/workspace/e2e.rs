@@ -34,6 +34,7 @@ use crate::{
 
 mod boolean;
 mod nested_projects;
+mod row_panel;
 
 /// What `main` sets up before the window opens, minus the menu bar and the
 /// panic log, which the test platform has no use for.
