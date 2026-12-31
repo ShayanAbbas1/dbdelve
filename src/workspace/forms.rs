@@ -6636,7 +6636,14 @@ impl Workspace {
                         )
                         .debug_selector(move || format!("explorer-row-{index}"))
                         .when_some(leaf.filter(|_| !hidden && rename.is_none()), |row, leaf| {
-                            super::sidebar::leaf_tip(row, entry.item(), leaf)
+                            let (profile, workspace) = (profile_id.clone(), workspace.clone());
+                            super::sidebar::leaf_tip(row, entry.item(), leaf, move |cx| {
+                                let workspace = workspace.upgrade()?;
+                                let workspace = workspace.read(cx);
+                                let comment =
+                                    workspace.relation_comment(&profile, None, leaf.target)?;
+                                Some(comment.to_string())
+                            })
                         })
                         .when_some(file.clone(), |row, path| {
                             row.tooltip(move |window, cx| {

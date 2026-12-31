@@ -1048,6 +1048,7 @@ impl Connection {
                         partition_of: None,
                         size: None,
                         rows: None,
+                        comment: None,
                     })
                     .collect(),
                 routines: Vec::new(),

@@ -5329,6 +5329,9 @@ pub struct Relation {
     /// also wherever the statistics were never gathered. An estimate unless
     /// [`Target::exact_row_estimates`] says otherwise.
     pub rows: Option<u64>,
+    /// As the server stores it; `None` where there is none or the engine's
+    /// catalog reads none, never an empty string.
+    pub comment: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -6951,6 +6954,9 @@ pub(super) fn assemble_catalog(
             partition_of: optional_cell(&relations, row, "partition_of").map(str::to_string),
             size: optional_cell(&relations, row, "size_bytes").and_then(|v| v.parse().ok()),
             rows: optional_cell(&relations, row, "row_estimate").and_then(|v| v.parse().ok()),
+            comment: optional_cell(&relations, row, "relation_comment")
+                .map(str::to_string)
+                .or_else(|| hex_cell(&relations, row, "relation_comment_hex")),
         });
     }
 
@@ -7327,6 +7333,13 @@ fn optional_cell<'a>(result: &'a QueryResult, row: &'a Row, column_name: &str) -
     row.get(index).filter(|value| !value.is_empty())
 }
 
+/// Free text a server sent as hex bytes, since it may not be UTF-8 there: a
+/// byte that is not shows as `�` rather than failing the whole read.
+fn hex_cell(result: &QueryResult, row: &Row, column_name: &str) -> Option<String> {
+    let bytes = hex::decode(optional_cell(result, row, column_name)?).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 pub(super) fn unexpected_catalog_value(label: &str, value: &str) -> DbError {
     plain_error(format!("Catalog query returned unknown {label} {value}."))
 }
@@ -7632,6 +7645,23 @@ pub(super) fn result(columns: &[&str], rows: &[&[Option<&str>]]) -> QueryResult 
             .collect(),
         ..Default::default()
     }
+}
+
+/// The relations of `schema` the `live_` comment tests make, with the comment
+/// the catalog read for each.
+#[cfg(test)]
+pub(super) fn table_comments<'a>(
+    catalog: &'a Catalog,
+    schema: &str,
+) -> Vec<(&'a str, Option<&'a str>)> {
+    catalog
+        .schemas
+        .iter()
+        .filter(|found| found.name == schema)
+        .flat_map(|found| &found.relations)
+        .filter(|relation| relation.name.starts_with("dbdelve_test_comments"))
+        .map(|relation| (relation.name.as_str(), relation.comment.as_deref()))
+        .collect()
 }
 
 /// The live checks every engine's `live_` tests make of a queue run at once,
@@ -10322,6 +10352,7 @@ mod tests {
                     partition_of: None,
                     size: None,
                     rows: None,
+                    comment: None,
                 })
                 .collect(),
             routines: routines
@@ -10545,6 +10576,31 @@ mod tests {
     }
 
     #[test]
+    fn a_relations_comment_reads_as_text_or_bytes_and_a_blank_one_is_none() {
+        for (column, stored, shown) in [
+            ("relation_comment", "What was said", "What was said"),
+            ("relation_comment_hex", "63697474c3a0", "città"),
+            ("relation_comment_hex", "63616666e8", "caff\u{fffd}"),
+        ] {
+            let relations = result(
+                &["schema_name", "relation_name", "relation_kind", column],
+                &[
+                    &[Some("public"), Some("said"), Some("table"), Some(stored)],
+                    &[Some("public"), Some("blank"), Some("table"), Some("")],
+                    &[Some("public"), Some("none"), Some("table"), None],
+                ],
+            );
+            let catalog = assemble_catalog(relations, QueryResult::default()).unwrap();
+            let comments: Vec<_> = catalog.schemas[0]
+                .relations
+                .iter()
+                .map(|relation| relation.comment.as_deref())
+                .collect();
+            assert_eq!(comments, [Some(shown), None, None]);
+        }
+    }
+
+    #[test]
     fn catalog_groups_relations_and_routines_by_schema() {
         let relations = result(
             &[
@@ -10635,6 +10691,7 @@ mod tests {
                     partition_of: None,
                     size: None,
                     rows: None,
+                    comment: None,
                 },
                 Relation {
                     name: "events_2026".into(),
@@ -10642,6 +10699,7 @@ mod tests {
                     partition_of: Some("events".into()),
                     size: Some(8192),
                     rows: Some(1200),
+                    comment: None,
                 },
             ]
         );

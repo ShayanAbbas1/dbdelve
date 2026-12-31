@@ -1327,7 +1327,8 @@ SELECT TABLE_SCHEMA AS "schema_name",
            ELSE 'table'
        END AS "relation_kind",
        BYTES AS "size_bytes",
-       ROW_COUNT AS "row_estimate"
+       ROW_COUNT AS "row_estimate",
+       COMMENT AS "relation_comment"
 FROM INFORMATION_SCHEMA.TABLES
 WHERE TABLE_SCHEMA <> 'INFORMATION_SCHEMA'
 ORDER BY 1, 2"#;
@@ -2434,6 +2435,7 @@ mod tests {
             "relation_kind",
             "size_bytes",
             "row_estimate",
+            "relation_comment",
         ] {
             assert!(
                 RELATIONS_SQL.contains(&format!("AS \"{alias}\"")),

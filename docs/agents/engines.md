@@ -729,6 +729,14 @@ Decided, and not to be re-litigated:
   type and has the same tooltip on it. `enum` is a label only:
   `Column::data_type` keeps the driver's word, which filtering, editing and
   export go by, and a query's result, with no structure behind it, shows it.
+- **A relation's comment rides on the catalog's relations query**
+  (`Relation::comment`), from the engines a column's comment is read on, so
+  hovering its row in the sidebar (`sidebar::leaf_tip`) reads nothing. Postgres
+  sends it as hex bytes, as it does a column's: one that is not UTF-8 would
+  otherwise cost the whole sidebar. MySQL and MariaDB answer `VIEW` for a
+  view, so only a table's is read; MySQL before 8.0 lists relations with `SHOW
+  FULL TABLES`, which carries none, and `SHOW TABLE STATUS` would open every
+  table for it.
 - **A SQLite generated column's expression is parsed out of the `CREATE
   TABLE`**, the only place SQLite keeps it. `pragma_table_xinfo` says which
   columns are generated (`table_info` leaves them out); one whose `CREATE`

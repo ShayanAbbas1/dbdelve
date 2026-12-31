@@ -898,6 +898,26 @@ impl Workspace {
         }
     }
 
+    /// The comment of the relation `target` names, `None` where it has none or
+    /// `target` names no relation.
+    pub(crate) fn relation_comment(
+        &self,
+        profile: &str,
+        database: Option<&str>,
+        target: ExplorerTarget,
+    ) -> Option<&str> {
+        let ExplorerTarget::Relation {
+            schema_index,
+            relation_index,
+        } = target
+        else {
+            return None;
+        };
+        let profile = self.profiles.iter().find(|found| found.id == profile)?;
+        let schema = catalog_in(profile, database)?.schemas.get(schema_index)?;
+        schema.relations.get(relation_index)?.comment.as_deref()
+    }
+
     /// The argument types of the routine `target` names, `None` where it names
     /// no routine.
     pub(crate) fn routine_arguments(
@@ -4193,6 +4213,7 @@ mod tests {
                         partition_of: None,
                         size: None,
                         rows: None,
+                        comment: None,
                     },
                     crate::db::Relation {
                         name: "other".into(),
@@ -4200,6 +4221,7 @@ mod tests {
                         partition_of: None,
                         size: None,
                         rows: None,
+                        comment: None,
                     },
                 ],
                 routines: Vec::new(),

@@ -25,8 +25,8 @@ use super::{
     SchemaGraph, Sending, Sequences, ServerConfig, Sizes, Stopped, Structure, VerifiedStep,
     assemble_catalog, assemble_databases, assemble_foreign_keys, assemble_references,
     assemble_schema_graph, assemble_sequences, assemble_sizes, assemble_structure, create_table,
-    non_utf8_error, optional_cell, plain_error, required_cell, schema_literals, split_foreign_keys,
-    terminated, time_zone_statement,
+    hex_cell, non_utf8_error, optional_cell, plain_error, required_cell, schema_literals,
+    split_foreign_keys, terminated, time_zone_statement,
 };
 
 mod pgpass;
@@ -66,10 +66,19 @@ SELECT
         WHERE inheritance.inhrelid = class.oid
             AND parent.relkind = 'p'
             AND parent.relnamespace = class.relnamespace
-    ) AS partition_of
+    ) AS partition_of,
+    -- As bytes, for the reason a column's comment is.
+    pg_catalog.encode(pg_catalog.convert_to(
+        description.description,
+        CASE pg_catalog.getdatabaseencoding() WHEN 'SQL_ASCII' THEN 'SQL_ASCII' ELSE 'UTF8' END
+    ), 'hex') AS relation_comment_hex
 FROM pg_catalog.pg_class AS class
 JOIN pg_catalog.pg_namespace AS namespace
     ON namespace.oid = class.relnamespace
+LEFT JOIN pg_catalog.pg_description AS description
+    ON description.objoid = class.oid
+    AND description.classoid = 'pg_catalog.pg_class'::pg_catalog.regclass
+    AND description.objsubid = 0
 WHERE class.relkind IN ('r', 'p', 'v', 'm', 'f')
     AND namespace.nspname <> 'information_schema'
     AND namespace.nspname NOT LIKE 'pg\\_%' ESCAPE '\\'
@@ -3308,10 +3317,7 @@ fn comments(columns: &QueryResult) -> Vec<Option<String>> {
     columns
         .rows
         .iter()
-        .map(|row| {
-            let bytes = hex::decode(optional_cell(columns, row, "column_comment_hex")?).ok()?;
-            Some(String::from_utf8_lossy(&bytes).into_owned())
-        })
+        .map(|row| hex_cell(columns, row, "column_comment_hex"))
         .collect()
 }
 
@@ -9539,15 +9545,23 @@ wait $relay
         let connection = Connection::open(&live_config()).expect("connection should open");
         connection
             .query(
-                "DROP TABLE IF EXISTS dbdelve_test_comments; \
+                "DROP VIEW IF EXISTS dbdelve_test_comments_view; \
+                 DROP TABLE IF EXISTS dbdelve_test_comments; \
                  CREATE TABLE dbdelve_test_comments (id bigint, note text); \
-                 COMMENT ON COLUMN dbdelve_test_comments.id IS 'The row''s key'",
+                 COMMENT ON COLUMN dbdelve_test_comments.id IS 'The row''s key'; \
+                 COMMENT ON TABLE dbdelve_test_comments IS 'What was said'; \
+                 CREATE VIEW dbdelve_test_comments_view AS SELECT 1 AS one; \
+                 COMMENT ON VIEW dbdelve_test_comments_view IS 'città'",
                 Fetch::default(),
             )
             .expect("the fixture table should be created");
         let structure = connection.structure("public", "dbdelve_test_comments");
+        let catalog = connection.catalog();
         connection
-            .query("DROP TABLE dbdelve_test_comments", Fetch::default())
+            .query(
+                "DROP VIEW dbdelve_test_comments_view; DROP TABLE dbdelve_test_comments",
+                Fetch::default(),
+            )
             .expect("the fixture table should be cleaned up");
         let comments: Vec<_> = structure
             .expect("structure should load")
@@ -9560,6 +9574,13 @@ wait $relay
             [
                 ("id".to_string(), Some("The row's key".to_string())),
                 ("note".to_string(), None),
+            ]
+        );
+        assert_eq!(
+            crate::db::table_comments(&catalog.expect("catalog should load"), "public"),
+            [
+                ("dbdelve_test_comments", Some("What was said")),
+                ("dbdelve_test_comments_view", Some("città")),
             ]
         );
     }

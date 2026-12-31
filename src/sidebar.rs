@@ -1696,6 +1696,7 @@ mod tests {
                         partition_of: None,
                         size: None,
                         rows: None,
+                        comment: None,
                     }],
                     routines: Vec::new(),
                     sequences: Vec::new(),
@@ -1907,6 +1908,7 @@ mod tests {
                     partition_of: None,
                     size: None,
                     rows: None,
+                    comment: None,
                 }],
                 routines: Vec::new(),
                 sequences: Vec::new(),
@@ -2112,6 +2114,7 @@ mod tests {
                         partition_of: None,
                         size: None,
                         rows: None,
+                        comment: None,
                     }],
                     routines: Vec::new(),
                     sequences: Vec::new(),
@@ -2398,6 +2401,7 @@ mod tests {
             partition_of: partition_of.map(str::to_string),
             size: None,
             rows: None,
+            comment: None,
         }
     }
 
