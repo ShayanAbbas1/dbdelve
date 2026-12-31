@@ -732,8 +732,9 @@ Decided, and not to be re-litigated:
 - **A relation's comment rides on the catalog's relations query**
   (`Relation::comment`), from the engines a column's comment is read on, so
   hovering its row in the sidebar (`sidebar::leaf_tip`) reads nothing. Postgres
-  sends it as hex bytes, as it does a column's: one that is not UTF-8 would
-  otherwise cost the whole sidebar. MySQL and MariaDB answer `VIEW` for a
+  sends it as hex bytes in the database's own encoding, decoded here
+  (`postgres_encoding`): asking the server for UTF-8 fails on a byte with no
+  character there, and one such comment would cost the whole sidebar. MySQL and MariaDB answer `VIEW` for a
   view, so only a table's is read; MySQL before 8.0 lists relations with `SHOW
   FULL TABLES`, which carries none, and `SHOW TABLE STATUS` would open every
   table for it.

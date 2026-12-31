@@ -6956,7 +6956,10 @@ pub(super) fn assemble_catalog(
             rows: optional_cell(&relations, row, "row_estimate").and_then(|v| v.parse().ok()),
             comment: optional_cell(&relations, row, "relation_comment")
                 .map(str::to_string)
-                .or_else(|| hex_cell(&relations, row, "relation_comment_hex")),
+                .or_else(|| {
+                    let encoding = optional_cell(&relations, row, "relation_comment_encoding");
+                    hex_cell(&relations, row, "relation_comment_hex", encoding)
+                }),
         });
     }
 
@@ -7334,10 +7337,37 @@ fn optional_cell<'a>(result: &'a QueryResult, row: &'a Row, column_name: &str) -
 }
 
 /// Free text a server sent as hex bytes, since it may not be UTF-8 there: a
-/// byte that is not shows as `�` rather than failing the whole read.
-fn hex_cell(result: &QueryResult, row: &Row, column_name: &str) -> Option<String> {
+/// byte that is no character shows as `�` rather than failing the whole read.
+/// `encoding` is what the bytes are in, as Postgres names it; `None` is UTF-8.
+fn hex_cell(
+    result: &QueryResult,
+    row: &Row,
+    column_name: &str,
+    encoding: Option<&str>,
+) -> Option<String> {
     let bytes = hex::decode(optional_cell(result, row, column_name)?).ok()?;
-    Some(String::from_utf8_lossy(&bytes).into_owned())
+    let encoding = encoding.map_or(encoding_rs::UTF_8, postgres_encoding);
+    Some(encoding.decode_without_bom_handling(&bytes).0.into_owned())
+}
+
+/// UTF-8 for `SQL_ASCII`, which says nothing of its bytes, and for the few
+/// encodings with no decoder here (`EUC_TW`, `MULE_INTERNAL`).
+fn postgres_encoding(name: &str) -> &'static encoding_rs::Encoding {
+    let label = match name {
+        "LATIN7" => "iso-8859-13".into(),
+        "LATIN8" => "iso-8859-14".into(),
+        "LATIN9" => "iso-8859-15".into(),
+        "LATIN10" => "iso-8859-16".into(),
+        "KOI8R" => "koi8-r".into(),
+        "KOI8U" => "koi8-u".into(),
+        "EUC_CN" => "gb2312".into(),
+        "WIN866" => "ibm866".into(),
+        _ => match name.strip_prefix("WIN") {
+            Some(page) => format!("windows-{page}"),
+            None => name.replace('_', "-"),
+        },
+    };
+    encoding_rs::Encoding::for_label(label.as_bytes()).unwrap_or(encoding_rs::UTF_8)
 }
 
 pub(super) fn unexpected_catalog_value(label: &str, value: &str) -> DbError {
@@ -10572,6 +10602,28 @@ mod tests {
             // function call both have to survive untouched.
             assert_eq!(engine.unquote_identifier("3"), "3");
             assert_eq!(engine.unquote_identifier("lower(name)"), "lower(name)");
+        }
+    }
+
+    #[test]
+    fn a_postgres_encoding_is_decoded_as_itself_and_an_unknown_one_as_utf8() {
+        for (name, decoder) in [
+            ("UTF8", "UTF-8"),
+            ("SQL_ASCII", "UTF-8"),
+            ("EUC_TW", "UTF-8"),
+            ("LATIN1", "windows-1252"),
+            ("LATIN2", "ISO-8859-2"),
+            ("LATIN9", "ISO-8859-15"),
+            ("ISO_8859_5", "ISO-8859-5"),
+            ("WIN1251", "windows-1251"),
+            ("WIN874", "windows-874"),
+            ("WIN866", "IBM866"),
+            ("KOI8R", "KOI8-R"),
+            ("EUC_JP", "EUC-JP"),
+            ("EUC_KR", "EUC-KR"),
+            ("EUC_CN", "GBK"),
+        ] {
+            assert_eq!(postgres_encoding(name).name(), decoder, "{name}");
         }
     }
 

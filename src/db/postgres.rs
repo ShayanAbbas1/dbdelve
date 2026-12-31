@@ -67,11 +67,14 @@ SELECT
             AND parent.relkind = 'p'
             AND parent.relnamespace = class.relnamespace
     ) AS partition_of,
-    -- As bytes, for the reason a column's comment is.
+    -- As the bytes stored, decoded here: any conversion on the server fails on
+    -- a byte it has no character for (0x9D in a WIN1252 database), and one such
+    -- comment would cost the whole sidebar.
     pg_catalog.encode(pg_catalog.convert_to(
         description.description,
-        CASE pg_catalog.getdatabaseencoding() WHEN 'SQL_ASCII' THEN 'SQL_ASCII' ELSE 'UTF8' END
-    ), 'hex') AS relation_comment_hex
+        pg_catalog.getdatabaseencoding()
+    ), 'hex') AS relation_comment_hex,
+    pg_catalog.getdatabaseencoding() AS relation_comment_encoding
 FROM pg_catalog.pg_class AS class
 JOIN pg_catalog.pg_namespace AS namespace
     ON namespace.oid = class.relnamespace
@@ -3317,7 +3320,7 @@ fn comments(columns: &QueryResult) -> Vec<Option<String>> {
     columns
         .rows
         .iter()
-        .map(|row| hex_cell(columns, row, "column_comment_hex"))
+        .map(|row| hex_cell(columns, row, "column_comment_hex", None))
         .collect()
 }
 
@@ -9713,6 +9716,56 @@ wait $relay
                 Some("città ✓".to_string())
             ]
         );
+    }
+
+    #[test]
+    #[ignore = "requires the repository development database configured through PG*"]
+    fn live_a_table_comment_in_any_encoding_keeps_the_catalog() {
+        let connection = Connection::open(&live_config()).expect("connection should open");
+        for (encoding, database, shown) in [
+            (
+                "SQL_ASCII",
+                "dbdelve_test_comment_ascii",
+                "caff\u{fffd} \u{fffd}",
+            ),
+            ("WIN1252", "dbdelve_test_comment_win1252", "caffè \u{9d}"),
+        ] {
+            let drop = format!("DROP DATABASE IF EXISTS {database} WITH (FORCE)");
+            for statement in [
+                drop.clone(),
+                format!(
+                    "CREATE DATABASE {database} ENCODING '{encoding}' \
+                     LC_COLLATE 'C' LC_CTYPE 'C' TEMPLATE template0"
+                ),
+            ] {
+                connection
+                    .query(&statement, Fetch::default())
+                    .expect("the scratch database should be created");
+            }
+            let catalog = connection.on_database(database).and_then(|scratch| {
+                scratch.query(
+                    "CREATE TABLE dbdelve_test_comments (id int); \
+                     CREATE TABLE dbdelve_test_comments_none (id int); \
+                     COMMENT ON TABLE dbdelve_test_comments IS E'caff\\xe8 \\x9d'",
+                    Fetch::default(),
+                )?;
+                scratch.catalog()
+            });
+            connection
+                .query(&drop, Fetch::default())
+                .expect("the scratch database should be cleaned up");
+            assert_eq!(
+                crate::db::table_comments(
+                    &catalog.expect("no comment should fail the catalog"),
+                    "public"
+                ),
+                [
+                    ("dbdelve_test_comments", Some(shown)),
+                    ("dbdelve_test_comments_none", None),
+                ],
+                "{encoding}"
+            );
+        }
     }
 
     #[test]
