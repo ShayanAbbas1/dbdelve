@@ -136,7 +136,7 @@ enum SettingId {
     SidebarShowHost,
     SidebarShowSizes,
     SidebarShowCounts,
-    SidebarAnimation,
+    UseAnimations,
     Font(FontSlot),
     /// A [`KeybindingSpec::id`].
     Keybinding(&'static str),
@@ -344,14 +344,6 @@ fn build_rows() -> Vec<SettingRow> {
             &["sidebar", "tree", "number", "total", "filter"],
         ),
         row(
-            SettingId::SidebarAnimation,
-            SettingsTab::General,
-            "Sidebar",
-            "Animate sidebar",
-            "Gradually reveal or hide the sidebar. Turn off for instant changes.",
-            &["motion", "animation", "transition", "toggle"],
-        ),
-        row(
             SettingId::CheckForUpdates,
             SettingsTab::General,
             "Updates",
@@ -456,6 +448,22 @@ fn build_rows() -> Vec<SettingRow> {
             "Color the titlebar",
             "Paint the titlebar in the connection's color.",
             &["colour", "connection", "band", "tint"],
+        ),
+        row(
+            SettingId::UseAnimations,
+            SettingsTab::Appearance,
+            "Window",
+            "Use animations",
+            "Animate transitions across the app, including the sidebar and dashboards. System reduced motion takes priority.",
+            &[
+                "motion",
+                "animation",
+                "transition",
+                "sidebar",
+                "charts",
+                "dashboard",
+                "Luau",
+            ],
         ),
         row(
             SettingId::Font(FontSlot::Chrome),
@@ -1489,11 +1497,10 @@ fn render_control(
                 workspace.set_show_sizes(show, cx);
             }))
             .into_any_element(),
-        SettingId::SidebarAnimation => switch("sidebar-animation", settings.sidebar_animation, t)
+        SettingId::UseAnimations => switch("use-animations", settings.use_animations, t)
+            .debug_selector(|| "use-animations".into())
             .on_click(cx.listener(|workspace, _: &ClickEvent, _, cx| {
-                workspace.settings.sidebar_animation = !workspace.settings.sidebar_animation;
-                workspace.remember_profiles(cx);
-                cx.notify();
+                workspace.set_use_animations(!workspace.settings.use_animations, cx);
             }))
             .into_any_element(),
         SettingId::SidebarShowCounts => switch("sidebar-show-counts", settings.show_counts, t)
@@ -2330,8 +2337,14 @@ mod tests {
         assert!(found("density").contains(&SettingId::SidebarDensity));
         assert!(found("host").contains(&SettingId::SidebarShowHost));
         assert!(found("sizes").contains(&SettingId::SidebarShowSizes));
-        assert!(found("motion").contains(&SettingId::SidebarAnimation));
         assert!(found("counts").contains(&SettingId::SidebarShowCounts));
+    }
+
+    #[test]
+    fn animation_search_reaches_the_app_preference() {
+        for word in ["animations", "motion", "sidebar", "dashboard", "Luau"] {
+            assert!(found(word).contains(&SettingId::UseAnimations));
+        }
     }
 
     #[test]

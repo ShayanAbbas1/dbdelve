@@ -176,7 +176,7 @@ pub(crate) struct Settings {
     pub(crate) show_sizes: bool,
     /// Whether the connections tree's rows show how many items they hold.
     pub(crate) show_counts: bool,
-    pub(crate) sidebar_animation: bool,
+    pub(crate) use_animations: bool,
     /// Whether the results grid's headers show each column's type.
     pub(crate) show_column_types: bool,
     pub(crate) files_order: crate::explorer::FilesOrder,
@@ -233,7 +233,7 @@ impl Default for Settings {
             show_host: true,
             show_sizes: true,
             show_counts: true,
-            sidebar_animation: true,
+            use_animations: true,
             show_column_types: true,
             files_order: crate::explorer::FilesOrder::default(),
             csv_export: Delimited::default(),
@@ -1054,8 +1054,8 @@ impl Workspace {
                 workspace.settings.show_sizes = stored_settings.sidebar_show_sizes.unwrap_or(true);
                 workspace.settings.show_counts =
                     stored_settings.sidebar_show_counts.unwrap_or(true);
-                workspace.settings.sidebar_animation =
-                    stored_settings.sidebar_animation.unwrap_or(true);
+                workspace.settings.use_animations = stored_settings.use_animations.unwrap_or(true);
+                cx.set_animations_enabled(workspace.settings.use_animations);
                 workspace.settings.show_column_types =
                     stored_settings.grid_show_types.unwrap_or(true);
                 cx.set_global(result_grid::ShowColumnTypes(
@@ -2020,14 +2020,17 @@ fn sidebar_settle(
 }
 
 impl Workspace {
-    fn animate_sidebar(&self, cx: &App) -> bool {
-        self.settings.sidebar_animation && !cx.reduce_motion()
+    pub(crate) fn set_use_animations(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.settings.use_animations = enabled;
+        cx.set_animations_enabled(enabled);
+        self.remember_profiles(cx);
+        cx.notify();
     }
 
     fn set_sidebar_hidden(&mut self, hidden: bool, cx: &App) {
         if self.sidebar_hidden != hidden {
             self.sidebar_hidden = hidden;
-            self.sidebar_slide = self.animate_sidebar(cx).then(|| {
+            self.sidebar_slide = cx.animations_enabled().then(|| {
                 sidebar_slide::SidebarSlide::begin(
                     self.sidebar_slide,
                     hidden,
@@ -2040,7 +2043,7 @@ impl Workspace {
     fn sidebar_fraction(&mut self, cx: &App) -> Option<f32> {
         // Recheck the preference during exit so switching motion off settles immediately.
         let slide = self.sidebar_slide.take()?;
-        if !self.animate_sidebar(cx) {
+        if !cx.animations_enabled() {
             return None;
         }
         let fraction = slide.sample(std::time::Instant::now())?;

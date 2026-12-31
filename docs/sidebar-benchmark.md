@@ -26,7 +26,7 @@ clipping took less time than sliding in 155 of 200 rounds and less than
 resizing in 149. Resizing had a slightly lower p95 draw time. The timing
 differences are small. Stable row geometry is the stronger reason to
 choose clipping. Instant toggling costs the least overall and is available
-under Settings > General > Sidebar > Animate sidebar.
+under Settings > Appearance > Window > Use animations.
 
 ## What was measured
 
@@ -82,3 +82,58 @@ Neither run showed a sustained increase in updates after toggling. The
 editor's roughly two updates per second are consistent with a blinking caret.
 XDamage can coalesce updates. These single samples from a development build
 with software rendering do not establish a CPU advantage for either setting.
+
+## Luau filter scenarios
+
+Run the following in SQLite and create a dashboard from the result. Use
+the same 1440 × 960 desktop setup as above. Select Jan from All and then
+clear the filter. Repeat with **Use animations** off.
+
+```sql
+SELECT 'Jan' AS month, 'West' AS region, 10 AS sales
+UNION ALL SELECT 'Jan','East',2
+UNION ALL SELECT 'Feb','West',2
+UNION ALL SELECT 'Feb','East',6
+
+```
+
+```luau
+local details = toggle_control{id="details", label="Details", default=true}
+return dashboard {
+  title = "Sales by region",
+  filter = "month",
+  animate = true,
+  cards = {
+    kpi {title=details and "Sales" or "Total", y="sales", aggregate="sum", span=4},
+    ranking {title="Regions", x="region", y="sales", aggregate="sum", span=8},
+    bar {title="Regional sales", x="region", y="sales", aggregate="sum", span=12},
+  }
+}
+```
+
+Each strip shows successive distinct screen captures from top to bottom.
+Measure the first card's top border at screen x = 268 and the East bar's
+blue fill in pixels, before downscaling the strips. The bar represents
+8/12 of the leading total initially and 2/10 after filtering.
+
+| All → Jan | Card top (px) | East bar width (px) |
+| --- | --- | --- |
+| [Before](sidebar/filter-before.png) at c40608f | 184, 190, 187, 185, 184, 184 | 181, 181, 96, 63, 54, 54 |
+| [After](sidebar/filter-after.png) | 184 throughout | 181, 181, 181, 95, 60, 54 |
+| [Off](sidebar/filter-off.png) | 184 throughout | 181, 181, 54 |
+
+The first unchanged values include waiting for Luau. Disabling animation
+skips intermediate values once the result is available. Clearing the
+filter also kept the card at 184 px. The app logged one SQL statement
+across the three changes. These samples measure displacement and show
+interpolation. They cannot establish a frame rate on a hardware GPU.
+
+For the wrapped toolbar case, append a fourth card
+`data_table {title="Records", span=12}`. In a separate run with motion
+off, removing the row-limit control during calculation had moved the
+grid up by 40 px. With the [disabled control](sidebar/filter-toolbar.png)
+the first white pixel inside the card at x = 580 stayed at y = 225 px
+before, during and after calculation. The border was at y = 224 px.
+The table kept all four rows until the ranking updated, then showed
+both January records. The GPUI control test also holds a script pending
+for one draw at a narrower window width.

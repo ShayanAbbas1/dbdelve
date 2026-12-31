@@ -3282,7 +3282,7 @@ fn render_result_body(
                     let (results, rows_scroll) = (results.clone(), rows_scroll.clone());
                     move |_, window, cx| {
                         if let Some(x) = results.update(cx, result_grid::keep_active_in_view) {
-                            rows_scroll.glide_across(x, window);
+                            rows_scroll.glide_across(x, window, cx);
                         }
                     }
                 })
@@ -4449,6 +4449,15 @@ fn preview_tab(
         }))
 }
 
+pub(crate) fn row_limit_button(id: gpui::ElementId, limit: Option<usize>, t: Theme) -> Button {
+    let label = limit.map_or_else(|| "No limit".to_string(), rows_label);
+    button(id, label, Tone::Quiet, Control::Compact, t).child(
+        icon(icon::CHEVRON_DOWN)
+            .size(px(layout::chrome(layout::ICON_SIZE)))
+            .text_color(t.text_faint),
+    )
+}
+
 /// A row limit, and the menu that changes it: none at all, the sizes on offer,
 /// and a number of one's own. While `editing` is the field Custom… opened, it
 /// stands where the button was.
@@ -4481,7 +4490,6 @@ pub(crate) fn row_limit_menu(
             )
             .into_any_element();
     }
-    let label = limit.map_or_else(|| "No limit".to_string(), rows_label);
     let pick = move |rows: Option<usize>| -> Box<dyn gpui::Action> {
         match target {
             LimitTarget::Query(editor) => Box::new(QueryMenu {
@@ -4501,12 +4509,7 @@ pub(crate) fn row_limit_menu(
         LimitTarget::Board(revision) => ("board-limit", revision).into(),
         LimitTarget::Default => "default-limit".into(),
     };
-    button(id, label, Tone::Quiet, Control::Compact, t)
-        .child(
-            icon(icon::CHEVRON_DOWN)
-                .size(px(layout::chrome(layout::ICON_SIZE)))
-                .text_color(t.text_faint),
-        )
+    row_limit_button(id, limit, t)
         .dropdown_menu(move |menu, _, _| {
             let menu = menu
                 .menu_with_check("No limit", limit.is_none(), pick(None))
@@ -5332,6 +5335,7 @@ fn render_tab_strip(
     // however far the drag has made room.
     let drag_layout = strip.drag.as_ref().map(|drag| (drag, drag.layout()));
     let owner = cx.entity();
+    let animate = cx.animations_enabled();
     let draggable = |chip: Stateful<Div>, key: TabKey, profile: &Profile, tab: Tab| {
         let is_front = profile.id == front.id;
         let target = drag_layout
@@ -5345,11 +5349,15 @@ fn render_tab_strip(
         // The chip in hand is where the pointer has it; the rest glide to
         // where the drag has made room, or back to nothing once it is over.
         let offset = match target {
-            Some((offset, true)) => {
+            Some((offset, held)) if held || !animate => {
                 strip.shift.place(&key, offset);
                 offset
             }
-            Some((offset, false)) => strip.shift.glide(&key, offset),
+            Some((offset, _)) => strip.shift.glide(&key, offset),
+            None if is_front && !split && !animate => {
+                strip.shift.place(&key, 0.);
+                0.
+            }
             None if is_front && !split => strip.shift.glide(&key, 0.),
             None => 0.,
         };

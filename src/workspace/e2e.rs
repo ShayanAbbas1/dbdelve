@@ -3317,12 +3317,12 @@ fn hiding_the_sidebar_from_its_filter_keeps_shortcuts_live_without_motion(cx: &m
         crate::IGNORE_ENVIRONMENT.set(true);
         let (workspace, cx) = launch_with_settings(
             cx,
-            "view_mode = \"complex\"\nsidebar_animation = false",
+            "view_mode = \"complex\"\nuse_animations = false",
             &sqlite_profile("e2e", "E2E", ""),
         );
         settle(cx);
         workspace.update_in(cx, |workspace, window, cx| {
-            assert!(!workspace.settings.sidebar_animation);
+            assert!(!workspace.settings.use_animations);
             workspace
                 .connections
                 .filter
@@ -64717,7 +64717,7 @@ fn dashboard_charts_enter_and_respond_to_filters_without_querying_again(cx: &mut
             "{start:?} {middle:?} {end:?}"
         );
         click_selector(cx, "board-filter-0");
-        assert!(top(cx) > end);
+        assert_eq!(top(cx), end, "filtering must not move an existing card");
         advance_motion(cx, 400);
         assert_eq!(top(cx), end);
         cx.update(|_, cx| cx.set_reduce_motion(true));
@@ -64876,6 +64876,17 @@ fn dashboard_controls_keep_keyboard_focus_and_coalesce_a_drag_without_sql(cx: &m
             workspace.read_with(cx, |w, _| assert_eq!(w.board().unwrap().title(), expected));
         };
         check(cx, "A7 on");
+        // Hold the worker pending for a draw, independent of thread timing.
+        let top = |cx: &mut VisualTestContext| cx.debug_bounds("board-card-0").unwrap().top();
+        let settled = top(cx);
+        for dirty in [true, false] {
+            workspace.update_in(cx, |w, window, _| {
+                w.board_mut().unwrap().set_script_dirty(dirty);
+                window.refresh();
+            });
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            assert_eq!(top(cx), settled);
+        }
         let current = |cx: &mut VisualTestContext| {
             workspace.read_with(cx, |w, _| w.board().unwrap().control_slider())
         };

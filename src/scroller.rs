@@ -109,8 +109,14 @@ impl Smooth {
     /// Glides the cross axis to `x` on the wheel's curve, for a scroll the
     /// code asks for rather than the user. A wheel turn, a click or another
     /// jump mid-glide stops it the way they stop a wheel's.
-    pub fn glide_across(&self, x: Pixels, window: &mut Window) {
+    pub fn glide_across(&self, x: Pixels, window: &mut Window, cx: &App) {
         let offset = self.across.offset();
+        if !cx.animations_enabled() {
+            let target = clamp_offset(point(x, offset.y), max_offset(&*self.across));
+            self.across_motion.borrow_mut().stop(target);
+            self.across.set_offset(target);
+            return;
+        }
         self.across_motion.borrow_mut().glide_to(
             offset,
             point(x, offset.y),
@@ -301,7 +307,7 @@ impl<K: Hash + Eq + Clone + 'static> Shift<K> {
             state.frame_pending = true;
         }
         let shift = self.clone();
-        window.on_next_frame(move |window, _| {
+        window.on_next_frame(move |window, cx| {
             {
                 let mut state = shift.inner.borrow_mut();
                 state.frame_pending = false;
@@ -317,7 +323,7 @@ impl<K: Hash + Eq + Clone + 'static> Shift<K> {
                 let mut moving = false;
                 for (shown, target) in state.items.values_mut() {
                     let distance = *target - *shown;
-                    if distance.abs() < rest {
+                    if !cx.animations_enabled() || distance.abs() < rest {
                         *shown = *target;
                     } else {
                         *shown += distance * ease;
@@ -345,7 +351,7 @@ fn schedule_frame(motion: &Motion, scroll: Rc<dyn ScrollbarHandle>, window: &mut
     }
 
     let motion = motion.clone();
-    window.on_next_frame(move |window, _| {
+    window.on_next_frame(move |window, cx| {
         {
             let mut state = motion.borrow_mut();
             state.frame_pending = false;
@@ -360,7 +366,13 @@ fn schedule_frame(motion: &Motion, scroll: Rc<dyn ScrollbarHandle>, window: &mut
                 .replace(now)
                 .map(|last| now.duration_since(last))
                 .unwrap_or(Duration::from_secs_f32(1.0 / HERTZ));
-            scroll.set_offset(state.advance(elapsed, maximum));
+            if cx.animations_enabled() {
+                scroll.set_offset(state.advance(elapsed, maximum));
+            } else {
+                let target = clamp_offset(state.target, maximum);
+                state.stop(target);
+                scroll.set_offset(target);
+            }
         }
         window.refresh();
         schedule_frame(&motion, scroll.clone(), window);
@@ -446,7 +458,7 @@ pub trait SmoothScrollable: StatefulInteractiveElement + ParentElement + Sized {
                         handle.set_offset(clamp_offset(moved, maximum));
                         {
                             let mut state = state.borrow_mut();
-                            if event.delta.precise() {
+                            if event.delta.precise() || !cx.animations_enabled() {
                                 state.stop(handle.offset());
                             } else {
                                 // A search or tab change can reset the list between wheel
@@ -464,10 +476,10 @@ pub trait SmoothScrollable: StatefulInteractiveElement + ParentElement + Sized {
             .absolute()
             .size_full()
         })
-        .on_scroll_wheel(move |event: &ScrollWheelEvent, window, _| {
+        .on_scroll_wheel(move |event: &ScrollWheelEvent, window, cx| {
             {
                 let mut state = motion.borrow_mut();
-                if event.delta.precise() {
+                if event.delta.precise() || !cx.animations_enabled() {
                     state.stop(scroll.offset());
                 } else {
                     state.nudge(scroll.offset(), max_offset(&*scroll));

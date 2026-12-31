@@ -101,11 +101,12 @@ a region and a range of months to recalculate the whole board.
   to request a minimum of 96–800 pixels. A `section` is a full-row heading.
   A `text` card takes a `body` of 1–2,000 characters, including line breaks.
 - Charts fade and rise into place when you open a dashboard. Changing
-  a filter moves the charts together for about a quarter of a second.
+  a filter keeps charts in place while the new results fade in.
   KPI values and ranking bars also ease toward their new values. Rankings
   show the new order and exact labels immediately. Animation frames never
   rerun SQL or Luau. For instant changes, set `"animate": false` in JSON
-  or `animate = false` in Luau. The app reads the system reduced-motion
+  or `animate = false` in Luau. Turning off **Settings > Appearance > Use animations**
+  overrides the board. The app reads the system reduced-motion
   preference at launch on macOS and Windows. On Linux it follows changes
   when the desktop portal reports them. Reduced motion also skips the
   chat composer's entrance and focus transitions.
