@@ -4,7 +4,7 @@ DBDelve is a **fast, native database client** for macOS, Linux and Windows.
 Built in Rust with GPUI. It comes with an AI assistant panel, MCP server (on linux and mac, windows coming soon), native dashboards using LUAU and JSON that you or your agents can write and the app renders them.
 
 Connect to [13 database engines](#supported-databases) natively or use ODBC.
-Work with your own [AI agents through chat or MCP](#ai-agents-and-mcp)
+Work with your own [AI agents through chat or MCP, use your own sub and harness](#ai-agents-and-mcp)
 and build [interactive dashboards](#interactive-dashboards) from queries or files.
 
 **[Download][releases]** · [Install](#install) · [Guides](#guides) · [Discord](https://discord.gg/7PegWzwqCm)
