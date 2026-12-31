@@ -36,9 +36,9 @@ use sqlparser::tokenizer::{Location, Token, Tokenizer, TokenizerError, Whitespac
 use tree_sitter::{Node, Parser, Tree};
 
 use crate::db::{
-    BinaryLiteral, ColumnDefinition, Engine, EngineSpec, ExplainMode, ExplainPrefix, FormatDialect,
-    IdentifierQuote, Paging, Params, ParserDialect, SkipDuplicates, SqlSpec, StatementSplit,
-    Syntax, TypedExplain, UnreadableFloor, UpdateSpelling,
+    BareNames, BinaryLiteral, ColumnDefinition, Engine, EngineSpec, ExplainMode, ExplainPrefix,
+    FormatDialect, IdentifierQuote, Paging, Params, ParserDialect, SkipDuplicates, SqlSpec,
+    StatementSplit, Syntax, TypedExplain, UnreadableFloor, UpdateSpelling,
 };
 use crate::import_rows::Value;
 use crate::result_grid::{NewValue, PendingRow};
@@ -6382,6 +6382,48 @@ impl NamePart {
             false => self.value.eq_ignore_ascii_case(name),
         }
     }
+
+    /// Whether `engine`'s server is sure to read this as its `name`, for a
+    /// caller that writes what it finds there.
+    pub(crate) fn is(&self, engine: Engine, name: &str) -> bool {
+        match self.quoted {
+            true => self.value == name,
+            false => engine.spec().sql.bare_names.reads(&self.value, name),
+        }
+    }
+
+    /// Whether `engine`'s server is sure to read both as one name.
+    fn same(&self, engine: Engine, other: &Self) -> bool {
+        match (self.quoted, other.quoted) {
+            (false, true) => self.is(engine, &other.value),
+            (true, false) => other.is(engine, &self.value),
+            (true, true) => self.value == other.value,
+            (false, false) => match engine.spec().sql.bare_names {
+                BareNames::Lower | BareNames::Upper | BareNames::AnyCase => self.resembles(other),
+                BareNames::AsWritten | BareNames::Unknown => self.value == other.value,
+            },
+        }
+    }
+
+    /// Whether some server could read both as one name.
+    fn resembles(&self, other: &Self) -> bool {
+        self.value.eq_ignore_ascii_case(&other.value)
+    }
+
+    fn of(ident: &sqlparser::ast::Ident) -> Self {
+        Self {
+            value: ident.value.clone(),
+            quoted: ident.quote_style.is_some(),
+        }
+    }
+}
+
+/// Whether a qualifier written as `short` could name what `long` does: an
+/// unaliased table answers to any tail of its name.
+fn is_tail(short: &[NamePart], long: &[NamePart]) -> bool {
+    long.len()
+        .checked_sub(short.len())
+        .is_some_and(|tail| long[tail..].iter().zip(short).all(|(a, b)| a.resembles(b)))
 }
 
 /// Resolve only a relation in the statement under the pointer. A column,
@@ -6427,10 +6469,7 @@ fn name_in(
             return None;
         }
         whole.end = offset_of(ident.span.end);
-        parts.push(NamePart {
-            value: ident.value.clone(),
-            quoted: ident.quote_style.is_some(),
-        });
+        parts.push(NamePart::of(ident));
     }
     Some((whole, parts))
 }
@@ -6541,6 +6580,8 @@ pub(crate) fn star_at(engine: Engine, sql: &str, offset: usize) -> Result<Star, 
     const UNREAD: &str = "Not expanding: DBDelve cannot read this statement whole.";
     const MODIFIED: &str =
         "Not expanding: a * with EXCEPT, REPLACE or the like is more than a list of columns.";
+    const UNSURE: &str =
+        "Not expanding: a table's name here could be read as another's. Give each its own alias.";
     const NOT_TABLES: &str =
         "Not expanding: DBDelve expands a * over tables, or tables joined with ON, only.";
 
@@ -6575,46 +6616,62 @@ pub(crate) fn star_at(engine: Engine, sql: &str, offset: usize) -> Result<Star, 
         .collect::<Option<Vec<_>>>()
         .ok_or(NOT_TABLES)?;
 
+    let keeps_every_column = |join: &Join| {
+        matches!(
+            &join.join_operator,
+            JoinOperator::Join(on)
+                | JoinOperator::Inner(on)
+                | JoinOperator::Left(on)
+                | JoinOperator::LeftOuter(on)
+                | JoinOperator::Right(on)
+                | JoinOperator::RightOuter(on)
+                | JoinOperator::FullOuter(on)
+                | JoinOperator::CrossJoin(on)
+                | JoinOperator::StraightJoin(on)
+                if matches!(on, JoinConstraint::On(_) | JoinConstraint::None)
+        )
+    };
     let tables = match &qualifier {
         Some(qualifier) => {
-            let qualifier = ident_values(qualifier).ok_or(NOT_TABLES)?;
-            // An unaliased table answers to any tail of its name. A source
-            // that is no table still takes the name from one that is.
-            let mut called = sources.into_iter().filter(|source| {
-                let tail = source.called.len().checked_sub(qualifier.len());
-                tail.is_some_and(|tail| {
-                    source.called[tail..]
-                        .iter()
-                        .zip(&qualifier)
-                        .all(|(called, written)| called.eq_ignore_ascii_case(written))
-                })
-            });
+            let qualifier = ident_parts(qualifier).ok_or(NOT_TABLES)?;
+            let merged = select.from.iter().flat_map(|from| &from.joins);
+            if !engine.spec().sql.qualifies_merged_columns
+                && !merged.into_iter().all(keeps_every_column)
+            {
+                return Err(NOT_TABLES);
+            }
+            // A source that is no table still takes the name from one that is.
+            let mut called = sources
+                .into_iter()
+                .filter(|source| is_tail(&qualifier, &source.called));
             let (Some(source), None) = (called.next(), called.next()) else {
                 return Err(NOT_TABLES);
             };
             let (table, _) = source.table.zip(source.qualifier).ok_or(NOT_TABLES)?;
+            // One that only resembles it may be a table of the query around
+            // this one: `b.*` beside `"B"` is not that `"B"` on Postgres.
+            let named = source.called.iter().rev().zip(qualifier.iter().rev());
+            if !named
+                .into_iter()
+                .all(|(called, part)| part.same(engine, called))
+            {
+                return Err(UNSURE);
+            }
             vec![(table, statement[start..offset_of(star.start)].to_string())]
         }
         None => {
-            let keeps_every_column = |join: &Join| {
-                matches!(
-                    &join.join_operator,
-                    JoinOperator::Join(on)
-                        | JoinOperator::Inner(on)
-                        | JoinOperator::Left(on)
-                        | JoinOperator::LeftOuter(on)
-                        | JoinOperator::Right(on)
-                        | JoinOperator::RightOuter(on)
-                        | JoinOperator::FullOuter(on)
-                        | JoinOperator::CrossJoin(on)
-                        | JoinOperator::StraightJoin(on)
-                        if matches!(on, JoinConstraint::On(_) | JoinConstraint::None)
-                )
-            };
             let mut joins = select.from.iter().flat_map(|from| &from.joins);
             // A `LATERAL VIEW` adds its columns to the `*`.
             if !select.lateral_views.is_empty() || !joins.all(keeps_every_column) {
                 return Err(NOT_TABLES);
+            }
+            // `birds.id` beside `audit.birds` could be either's.
+            if sources.iter().enumerate().any(|(at, source)| {
+                sources[at + 1..].iter().any(|other| {
+                    is_tail(&source.called, &other.called) || is_tail(&other.called, &source.called)
+                })
+            }) {
+                return Err(UNSURE);
             }
             let alone = sources.len() == 1;
             sources
@@ -6651,7 +6708,7 @@ pub(crate) fn star_at(engine: Engine, sql: &str, offset: usize) -> Result<Star, 
 /// One source of a `FROM`, as a `*` over it reads it.
 struct StarSource {
     /// What a qualifier may name it by, none for a subquery with no alias.
-    called: Vec<String>,
+    called: Vec<NamePart>,
     /// That as the statement writes it, where it can stand before a column.
     qualifier: Option<String>,
     /// The table it is. `None` for anything but a table under its own column
@@ -6696,7 +6753,7 @@ fn star_source(
             let plain =
                 args.is_none() && version.is_none() && !with_ordinality && json_path.is_none();
             let source = StarSource {
-                called: ident_values(name)?,
+                called: ident_parts(name)?,
                 qualifier: written.map(|written| statement[written].to_string()),
                 table: table.filter(|_| plain),
             };
@@ -6725,12 +6782,18 @@ fn star_source(
         // One written as a string (`FROM a 'x'`) comes with no span.
         let readable = !misread && name.span != Span::empty();
         let mut offset_of = location_offsets(statement);
-        source.called = vec![name.value.clone()];
+        source.called = vec![NamePart::of(name)];
         source.qualifier = readable
             .then(|| statement[offset_of(name.span.start)..offset_of(name.span.end)].to_string());
         source.table = source.table.filter(|_| alias.columns.is_empty());
     }
     Some(source)
+}
+
+fn ident_parts(name: &ObjectName) -> Option<Vec<NamePart>> {
+    (name.0.iter())
+        .map(|part| part.as_ident().map(NamePart::of))
+        .collect()
 }
 
 fn ident_values(name: &ObjectName) -> Option<Vec<String>> {
@@ -18260,6 +18323,16 @@ DELIMITER ;";
                 "SELECT birds.|* FROM shop.birds, a",
                 "SELECT birds.`id`,\n       birds.`Full Name` FROM shop.birds, a",
             ),
+            (
+                pg,
+                "SELECT |* FROM x.birds, y.birds",
+                "SELECT x.birds.\"id\",\n       x.birds.\"Full Name\",\n       y.birds.\"id\",\n       y.birds.\"Full Name\" FROM x.birds, y.birds",
+            ),
+            (
+                pg,
+                "SELECT \"b\".|* FROM birds B",
+                "SELECT \"b\".\"id\",\n       \"b\".\"Full Name\" FROM birds B",
+            ),
         ] {
             assert_eq!(star_expanded(engine, sql).as_deref(), Ok(expanded));
         }
@@ -18267,7 +18340,9 @@ DELIMITER ;";
 
     #[test]
     fn a_star_that_is_not_plainly_its_tables_columns_is_refused() {
-        use Engine::{ClickHouse, DuckDb, MongoDb, MySql, Postgres, Snowflake, Sqlite};
+        use Engine::{
+            ClickHouse, DuckDb, Generic, MongoDb, MySql, Oracle, Postgres, Snowflake, Sqlite,
+        };
 
         let refused = |reason: &str, statements: &[(Engine, &str)]| {
             for (engine, sql) in statements {
@@ -18317,6 +18392,7 @@ DELIMITER ;";
                 // Joins that merge, drop or add columns.
                 (Postgres, "SELECT |* FROM a JOIN b USING (id)"),
                 (Postgres, "SELECT |* FROM a NATURAL JOIN b"),
+                (Oracle, "SELECT b.|* FROM a JOIN b USING (id)"),
                 (DuckDb, "SELECT |* FROM a SEMI JOIN b ON a.id = b.id"),
                 (ClickHouse, "SELECT |* FROM a ARRAY JOIN tags"),
                 // Words of the join the parser reads as an alias.
@@ -18339,6 +18415,23 @@ DELIMITER ;";
                 (Sqlite, "SELECT |* FROM a 'x', b 'y'"),
                 (Sqlite, "SELECT x.|* FROM a 'x'"),
                 (MySql, "SELECT |* FROM a \"x\" JOIN b \"y\""),
+            ],
+        );
+        refused(
+            "could be read as another's",
+            &[
+                // `b` is the outer `birds` there, or nothing at all.
+                (
+                    Postgres,
+                    "SELECT x.* FROM birds b, LATERAL (SELECT b.|* FROM feeds \"B\") x",
+                ),
+                (Postgres, "SELECT \"B\".|* FROM birds b"),
+                (Oracle, "SELECT \"b\".|* FROM birds b"),
+                (MySql, "SELECT B.|* FROM birds b"),
+                (Generic, "SELECT \"b\".|* FROM birds b"),
+                // `birds.id` would be ambiguous.
+                (Postgres, "SELECT |* FROM birds JOIN audit.birds ON true"),
+                (Sqlite, "SELECT |* FROM audit.birds, birds"),
             ],
         );
         // `id` alone would be the alias there.

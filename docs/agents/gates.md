@@ -212,17 +212,24 @@ mode, always where the user can read it before it runs:
   whole and every table behind the star is one the catalog lists: no subquery,
   CTE, table function or `EXCEPT`-like modifier, and no `USING` or `NATURAL`
   join behind a bare `*`, since those merge columns. An unqualified name is
-  looked for only in the schema the tab is in, and one that fits two tables
-  but for their case is refused. The columns are read when asked for, not
-  taken from completion's cache, less the ones `*` leaves out
+  looked for only in the schema the tab is in, and any name only in the case
+  the server is sure to read it in (`BareNames`): `orders` on Postgres is
+  never a table listed as `Orders`. Where a setting DBDelve does not read
+  decides (MySQL, SQL Server), a bare name has to be spelled as listed, and
+  under Generic SQL it has to be quoted. Where the tab's schema is not known
+  (Oracle, a tab bound to another database), the name has to be qualified. A
+  star's qualifier is matched to an alias as strictly. The columns are read when asked for,
+  not taken from completion's cache, less the ones `*` leaves out
   (`Structure::hidden`). Nothing is written while a statement runs on the
   session, nor once the buffer, the cursor or the tab in front has changed.
   Names are always quoted: a bare `user` on Postgres is the session's user.
   Known limits: the catalog lookup does not see a `SET search_path` or `USE`
   the user ran, nor a temp table that shadows a listed one, so either expands
-  to the listed table's columns; and a plugin, or a ClickHouse driver
-  installed before `Structure::hidden` was, does not say which columns are
-  hidden, so they are written too.
+  to the listed table's columns; CockroachDB lists its hidden `rowid` and
+  ClickHouse's `asterisk_include_*` settings change what `*` is, and neither is
+  read; and a plugin, or a ClickHouse driver installed before
+  `Structure::hidden` was, does not say which columns are hidden, so they are
+  written too.
 
 Limits on what DBDelve may write. It never writes `DROP` or `TRUNCATE`
 into a buffer or onto the wire, whatever the user asked for. It writes

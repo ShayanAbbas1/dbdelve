@@ -117,9 +117,9 @@ pub use spec::DdlNames;
 #[cfg(test)]
 pub use spec::{Abilities, Hints, Hooks};
 pub use spec::{
-    BinaryLiteral, EngineSpec, ExplainPrefix, ForeignTable, FormatDialect, IdentifierQuote,
-    MaterializedViewDrop, Paging, Params, ParserDialect, RegexMatch, SelectTop, SkipDuplicates,
-    SqlSpec, StatementSplit, StringPrefix, SubstringMatch, Truncate, TypedExplain,
+    BareNames, BinaryLiteral, EngineSpec, ExplainPrefix, ForeignTable, FormatDialect,
+    IdentifierQuote, MaterializedViewDrop, Paging, Params, ParserDialect, RegexMatch, SelectTop,
+    SkipDuplicates, SqlSpec, StatementSplit, StringPrefix, SubstringMatch, Truncate, TypedExplain,
 };
 pub use spec::{
     ForeignKeyReplay, IdentityInsert, ReadOnlySession, SchemaExport, SessionTimeZone,
@@ -1372,9 +1372,10 @@ impl Engine {
     /// `EVENTS`, and `Audit Log` is two words. For a name dbdelve writes where
     /// the user reads it, where quoting every `users` would be noise.
     pub fn quote_identifier_if_needed(self, identifier: &str) -> String {
-        let folded = |byte: u8| match self.spec().sql.identifier_folds_upper {
-            true => byte.is_ascii_uppercase(),
-            false => byte.is_ascii_lowercase(),
+        let folded = |byte: u8| match self.spec().sql.bare_names {
+            spec::BareNames::Upper => byte.is_ascii_uppercase(),
+            // Quoting a name the server would have matched bare costs nothing.
+            _ => byte.is_ascii_lowercase(),
         };
         let mut bytes = identifier.bytes();
         let plain = bytes

@@ -473,10 +473,13 @@ pub struct SqlSpec {
     /// Whether a backslash inside a quoted identifier escapes the character
     /// after it, so a literal one has to survive as two.
     pub identifier_backslash_escapes: bool,
-    /// Whether a bare name is read as upper case, as the standard has it,
-    /// rather than lower. A server that folds neither way is treated as
-    /// folding down: quoting a name it would have matched bare costs nothing.
-    pub identifier_folds_upper: bool,
+    pub bare_names: BareNames,
+    /// Whether an unqualified table is looked for in every schema listed, as
+    /// SQLite does in every database attached, rather than in the session's.
+    pub searches_every_schema: bool,
+    /// Whether a column a `USING` or `NATURAL` join merges may still be
+    /// written with its table's name before it.
+    pub qualifies_merged_columns: bool,
     /// How a NUL or a line break in text is written, where a literal has no
     /// escape for it.
     pub break_text: BreakText,
@@ -631,7 +634,9 @@ impl SqlSpec {
         backslash_escapes: false,
         unicode_apostrophe: false,
         identifier_backslash_escapes: false,
-        identifier_folds_upper: false,
+        bare_names: BareNames::Unknown,
+        searches_every_schema: false,
+        qualifies_merged_columns: true,
         break_text: BreakText::Unspelled,
         national_strings: false,
         literal_offsets: true,
@@ -888,6 +893,36 @@ impl IdentifierQuote {
         match self {
             Self::Double => '"',
             Self::Backtick => '`',
+        }
+    }
+}
+
+/// Which listed table or schema a server reads an unquoted name as.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BareNames {
+    Lower,
+    /// As the standard has it.
+    Upper,
+    /// The one of that name in any case: no two differ by case alone.
+    AnyCase,
+    /// The one spelled the same. One that differs by case may be it as well
+    /// where the server has a setting for that (MySQL's
+    /// `lower_case_table_names`, a SQL Server collation), which DBDelve does
+    /// not read.
+    AsWritten,
+    /// Any of the above, as on whatever an ODBC driver reaches.
+    Unknown,
+}
+
+impl BareNames {
+    /// Whether `written`, unquoted, is sure to be read as `listed`.
+    pub fn reads(self, written: &str, listed: &str) -> bool {
+        match self {
+            Self::Lower => written.to_ascii_lowercase() == listed,
+            Self::Upper => written.to_uppercase() == listed,
+            Self::AnyCase => written.eq_ignore_ascii_case(listed),
+            Self::AsWritten => written == listed,
+            Self::Unknown => false,
         }
     }
 }
@@ -1330,6 +1365,7 @@ pub(crate) const POSTGRES: EngineSpec = EngineSpec {
         ..Hints::DEFAULT
     },
     sql: SqlSpec {
+        bare_names: BareNames::Lower,
         nested_comments: true,
         string_prefix: StringPrefix::Escape,
         null_terms: true,
@@ -1626,6 +1662,7 @@ pub(crate) const MYSQL: EngineSpec = EngineSpec {
         ..Hints::DEFAULT
     },
     sql: SqlSpec {
+        bare_names: BareNames::AsWritten,
         null_terms: true,
         drafts: true,
         double_quoted_strings: true,
@@ -1747,6 +1784,7 @@ pub(crate) const MARIADB: EngineSpec = EngineSpec {
         ..Hints::DEFAULT
     },
     sql: SqlSpec {
+        bare_names: BareNames::AsWritten,
         null_terms: true,
         drafts: true,
         double_quoted_strings: true,
@@ -1878,6 +1916,8 @@ pub(crate) const SQLITE: EngineSpec = EngineSpec {
     type_wrappers: &[],
     hints: Hints::DEFAULT,
     sql: SqlSpec {
+        bare_names: BareNames::AnyCase,
+        searches_every_schema: true,
         null_terms: true,
         drafts: true,
         break_text: BreakText::PipedChar,
@@ -1950,6 +1990,8 @@ pub(crate) const TURSO: EngineSpec = EngineSpec {
     type_wrappers: &[],
     hints: Hints::DEFAULT,
     sql: SqlSpec {
+        bare_names: BareNames::AnyCase,
+        searches_every_schema: true,
         drafts: true,
         break_text: BreakText::PipedChar,
         boolean_literal: BooleanLiteral::OneZero,
@@ -2014,6 +2056,7 @@ pub(crate) const DUCKDB: EngineSpec = EngineSpec {
         ..Hints::DEFAULT
     },
     sql: SqlSpec {
+        bare_names: BareNames::AnyCase,
         nested_comments: true,
         string_prefix: StringPrefix::Escape,
         null_terms: true,
@@ -2196,7 +2239,7 @@ pub(crate) const SNOWFLAKE: EngineSpec = EngineSpec {
     sql: SqlSpec {
         // Unconditionally.
         backslash_escapes: true,
-        identifier_folds_upper: true,
+        bare_names: BareNames::Upper,
         foreign_table: ForeignTable::External,
         parser_dialect: ParserDialect::Snowflake,
         regex: RegexMatch::RegexpCount,
@@ -2293,6 +2336,7 @@ pub(crate) const DATABRICKS: EngineSpec = EngineSpec {
         ..Hints::DEFAULT
     },
     sql: SqlSpec {
+        bare_names: BareNames::AnyCase,
         string_prefix: StringPrefix::Raw,
         nested_comments: true,
         identifier_quote: IdentifierQuote::Backtick,
@@ -2359,6 +2403,7 @@ pub(crate) const SQL_SERVER: EngineSpec = EngineSpec {
         ..Hints::DEFAULT
     },
     sql: SqlSpec {
+        bare_names: BareNames::AsWritten,
         nested_comments: true,
         null_terms: true,
         drafts: true,
@@ -2608,6 +2653,7 @@ pub(crate) const CLICKHOUSE: EngineSpec = EngineSpec {
         ..Hints::DEFAULT
     },
     sql: SqlSpec {
+        bare_names: BareNames::AsWritten,
         nested_comments: true,
         identifier_quote: IdentifierQuote::Backtick,
         backslash_escapes: true,
@@ -2836,7 +2882,9 @@ pub(crate) const ORACLE: EngineSpec = EngineSpec {
         string_prefix: StringPrefix::Delimited,
         // Oracle reads a bare name as upper case, so `emp` is `EMP` and a
         // quoted `"emp"` is another table.
-        identifier_folds_upper: true,
+        bare_names: BareNames::Upper,
+        // ORA-25154.
+        qualifies_merged_columns: false,
         paging: Paging::OffsetFetchByKey,
         manual_dml: true,
         generated_defaults: &[
