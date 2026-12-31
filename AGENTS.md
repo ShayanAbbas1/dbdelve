@@ -47,7 +47,9 @@ require it, stop and raise it instead.
    can read rather than a `BEGIN` on the wire they cannot; Format Query
    rewrites on command only, at the token level (`sqlformat`, or
    `mql::format` on MongoDB), never an AST round-trip, which drops every
-   comment the user wrote. Row mode is the one exception: on a
+   comment the user wrote; Expand SELECT * replaces the `*` under the cursor
+   with its tables' column names, on command only, and refuses one it cannot
+   resolve (`sql::star_at`). Row mode is the one exception: on a
    relation tab whose view the user has put in Row mode, a row's `UPDATE` is
    sent when the user leaves the row, presses Save, or takes an action that
    saves it first, with no buffer and no dialog, and nothing else sends it (a

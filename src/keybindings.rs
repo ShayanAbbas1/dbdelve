@@ -30,10 +30,10 @@ use crate::{
         ConfirmDialog, CopyCell, CopyDiagnostics, CopyPlan, CopyResults, CopyRow, CopyRows,
         CopySelection, CycleMode, DeleteRow, DiagramFindNext, DiagramFindPick, DiagramFindPrevious,
         DiagramFocusDown, DiagramFocusLeft, DiagramFocusRight, DiagramFocusUp, DiscardEdits,
-        Disconnect, DisconnectAgents, EditCell, ExpandAllSchemas, ExplainQuery, FindInDiagram,
-        FocusPaneDown, FocusPaneLeft, FocusPaneRight, FocusPaneUp, FocusSidebar, FollowForeignKey,
-        FormatQuery, FuzzyOpen, GoToColumn, Hide, HideColumn, HideOthers, HidePane,
-        ImportConnections, ImportRows, ImportRowsFromClipboard, Minimize, MoveTabLeft,
+        Disconnect, DisconnectAgents, EditCell, ExpandAllSchemas, ExpandStar, ExplainQuery,
+        FindInDiagram, FocusPaneDown, FocusPaneLeft, FocusPaneRight, FocusPaneUp, FocusSidebar,
+        FollowForeignKey, FormatQuery, FuzzyOpen, GoToColumn, Hide, HideColumn, HideOthers,
+        HidePane, ImportConnections, ImportRows, ImportRowsFromClipboard, Minimize, MoveTabLeft,
         MoveTabRight, NewConnection, NewProject, NewQuery, NewRow, NextDialogButton, NextEdit,
         NextPage, NextProfile, NextResult, NextTab, OpenDiagramStructure, OpenDiagramTable,
         OpenLogsFolder, OpenSettings, OpenSidebarItem, OpenSqlFiles, PaletteHistoryFilter,
@@ -201,6 +201,7 @@ registry! {
     // accident when reaching for it is a write.
     ("explain_query", "Explain Query", None, ["secondary-shift-enter"], ExplainQuery { mode: ExplainMode::Plan }),
     ("format_query", "Format Query", None, ["secondary-shift-f"], FormatQuery),
+    ("expand_star", "Expand SELECT *", None, [], ExpandStar),
     // Scoped to the window's root rather than left global: a global binding
     // outranks every scoped one, and Save takes this chord in the query
     // editor, which sits deeper (see `INERT_IN`).

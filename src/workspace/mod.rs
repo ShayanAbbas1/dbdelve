@@ -3599,6 +3599,7 @@ impl Render for Workspace {
                 root.on_action(cx.listener(Self::run_query))
                     .on_action(cx.listener(Self::explain_query))
                     .on_action(cx.listener(Self::format_query))
+                    .on_action(cx.listener(Self::expand_star))
                     .on_action(cx.listener(Self::toggle_comment))
                     .on_action(cx.listener(Self::cancel_query))
                     .on_action(cx.listener(Self::apply_edits))

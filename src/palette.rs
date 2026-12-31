@@ -380,6 +380,8 @@ pub enum Command {
     SavedDashboards,
     /// Rewrite the buffer as formatted SQL.
     FormatQuery,
+    /// Write the `*` under the cursor out as columns.
+    ExpandStar,
     /// Flip the results pane between the rows and the plan.
     ShowPlan(bool),
     SaveQuery,
@@ -5004,6 +5006,17 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
             command("Format query", icon::STRUCTURE, Command::FormatQuery, QUERY),
             "format_query",
         ));
+        if engine.syntax() == Syntax::Sql {
+            items.push(bound(
+                command(
+                    "Expand SELECT *",
+                    icon::EXPAND_ALL,
+                    Command::ExpandStar,
+                    QUERY,
+                ),
+                "expand_star",
+            ));
+        }
         if let Some(tab) = session.active_query_tab()
             && tab.flips_to_plan()
         {

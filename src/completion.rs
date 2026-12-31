@@ -1787,17 +1787,9 @@ fn relation_link(
     text: &Rope,
     offset: usize,
 ) -> Option<LocationLink> {
-    let profile = workspace.profile()?;
-    let (catalog, binding) = workspace.linked_catalog(id)?;
+    let (catalog, schema_in) = names_in(workspace, id)?;
     let buffer = text.to_string();
-    let (range, parts) = sql::name_at(profile.config.engine(), &buffer, offset)?;
-    let schema_in = match binding {
-        Some(binding) if profile.config.target().catalog_lists_databases() => {
-            Some(binding.database.clone())
-        }
-        Some(binding) => binding.schema.clone(),
-        None => profile.schema_in(),
-    };
+    let (range, parts) = sql::name_at(workspace.engine(), &buffer, offset)?;
     let (schema, relation) = relation_named(catalog, &parts, schema_in.as_deref())?;
     Some(LocationLink {
         origin_selection_range: Some(lsp_types::Range {
@@ -1808,6 +1800,80 @@ fn relation_link(
         target_range: lsp_types::Range::default(),
         target_selection_range: lsp_types::Range::default(),
     })
+}
+
+/// What a name in the front query tab is looked up in: its catalog, and the
+/// schema an unqualified one is read in.
+fn names_in<'a>(workspace: &'a Workspace, id: &str) -> Option<(&'a Catalog, Option<String>)> {
+    let profile = workspace.profile()?;
+    let (catalog, binding) = workspace.linked_catalog(id)?;
+    let schema_in = match binding {
+        Some(binding) if profile.config.target().catalog_lists_databases() => {
+            Some(binding.database.clone())
+        }
+        Some(binding) => binding.schema.clone(),
+        None => profile.schema_in(),
+    };
+    Some((catalog, schema_in))
+}
+
+/// The schema and name of the relation `parts` names in the front query tab,
+/// for a caller that writes what it finds there into the buffer, or why none.
+pub(crate) fn relation_read(
+    workspace: &Workspace,
+    id: &str,
+    parts: &[sql::NamePart],
+) -> Result<(String, String), &'static str> {
+    let (catalog, schema_in) = names_in(workspace, id)
+        .ok_or("Not expanding: the tables of this tab's database are not loaded.")?;
+    let engine = workspace.engine();
+    if parts.len() == 1 && schema_in.is_none() && !engine.spec().sql.searches_every_schema {
+        return Err(
+            "Not expanding: DBDelve cannot tell which schema a table here is read in. Write it \
+             as schema.table.",
+        );
+    }
+    only_relation_named(engine, catalog, parts, schema_in.as_deref()).ok_or(
+        "Not expanding: no table listed in this schema is sure to be the one named here. Check \
+         its case, or quote it.",
+    )
+}
+
+/// [`relation_named`] with nothing guessed: an unqualified name is looked for
+/// in `schema_in` alone, and one is found only under the case the server is
+/// sure to read it in. With no `schema_in` it is found only where the server
+/// looks in every schema and every one is listed. The names the table filter
+/// hides count, since the server reads them.
+fn only_relation_named(
+    engine: Engine,
+    catalog: &Catalog,
+    parts: &[sql::NamePart],
+    schema_in: Option<&str>,
+) -> Option<(String, String)> {
+    let (schema, name) = match parts {
+        [name] => (None, name),
+        [schema, name] => (Some(schema), name),
+        _ => return None,
+    };
+    let everywhere = engine.spec().sql.searches_every_schema && catalog.left_out == 0;
+    let mut found = catalog
+        .schemas
+        .iter()
+        .filter(|listed| match schema {
+            Some(schema) => schema.is(engine, &listed.name),
+            None => schema_in.map_or(everywhere, |schema_in| schema_in == listed.name),
+        })
+        .flat_map(|listed| {
+            let hidden = catalog.hidden_relations.get(&listed.name);
+            (listed.relations.iter().map(|relation| &relation.name))
+                .chain(hidden.into_iter().flatten().map(|(hidden, _)| hidden))
+                .filter(|relation| name.is(engine, relation))
+                .map(move |relation| (listed.name.clone(), relation.clone()))
+        });
+    match (found.next(), found.next()) {
+        (Some(only), None) => Some(only),
+        _ => None,
+    }
 }
 
 /// Opens the relation a [`RelationLinks`] link names, as the explorer opens
@@ -1892,10 +1958,6 @@ fn relation_named<'a>(
     parts: &[sql::NamePart],
     schema_in: Option<&str>,
 ) -> Option<(&'a Schema, &'a Relation)> {
-    let matches = |part: &sql::NamePart, name: &str| match part.quoted {
-        true => part.value == name,
-        false => part.value.eq_ignore_ascii_case(name),
-    };
     let (schema, name) = match parts {
         [name] => (None, name),
         [schema, name] => (Some(schema), name),
@@ -1904,12 +1966,12 @@ fn relation_named<'a>(
     let found = catalog
         .schemas
         .iter()
-        .filter(|listed| schema.is_none_or(|schema| matches(schema, &listed.name)))
+        .filter(|listed| schema.is_none_or(|schema| schema.may_be(&listed.name)))
         .flat_map(|listed| {
             listed
                 .relations
                 .iter()
-                .filter(|relation| matches(name, &relation.name))
+                .filter(|relation| name.may_be(&relation.name))
                 .map(move |relation| (listed, relation))
         })
         .collect::<Vec<_>>();
@@ -6252,6 +6314,109 @@ mod tests {
         let text = "id IN (SELECT id FROM cust";
         let (items, _) = bar.items(text, text.len(), CompletionTriggerKind::TRIGGER_CHARACTER);
         assert_eq!(items[0].1.written(Engine::Postgres), "customers");
+    }
+
+    #[test]
+    fn a_name_written_into_the_buffer_is_looked_up_without_a_guess() {
+        let mut catalog = schemas();
+        catalog.schemas[0].relations.push(relation("Orders"));
+        catalog.hidden_relations.insert(
+            "public".to_string(),
+            vec![("events".to_string(), RelationKind::Table)],
+        );
+        let found = |name: &str, schema_in: Option<&str>| {
+            let sql = format!("SELECT * FROM {name}");
+            let (_, parts) = sql::name_at(Engine::Postgres, &sql, sql.len()).unwrap();
+            only_relation_named(Engine::Postgres, &catalog, &parts, schema_in)
+        };
+        let is = |schema: &str, name: &str| Some((schema.to_string(), name.to_string()));
+
+        assert_eq!(found("Accounts", Some("public")), is("public", "accounts"));
+        assert_eq!(found("audit.events", Some("public")), is("audit", "events"));
+        // The one of another schema is not the one the server looks for.
+        assert_eq!(found("accounts", Some("audit")), None);
+        // Nor the one listed the one read, where a namesake is filtered out.
+        assert_eq!(found("events", Some("public")), is("public", "events"));
+        assert_eq!(found("events", None), None);
+        // `Orders` bare is `orders` on Postgres, whatever else is listed.
+        assert_eq!(found("Orders", Some("public")), is("public", "orders"));
+        assert_eq!(found("\"Orders\"", Some("public")), is("public", "Orders"));
+    }
+
+    #[test]
+    fn a_name_written_into_the_buffer_is_read_in_the_case_its_server_reads() {
+        let found = |engine: Engine, name: &str, listed: &[&str]| {
+            let mut catalog = schemas();
+            catalog.schemas[0].relations = listed.iter().map(|name| relation(name)).collect();
+            let sql = format!("SELECT * FROM {name}");
+            let (_, parts) = sql::name_at(engine, &sql, sql.len()).unwrap();
+            only_relation_named(engine, &catalog, &parts, Some("public")).map(|(_, name)| name)
+        };
+        let folds_down = [Engine::Postgres];
+        let folds_up = [Engine::Snowflake, Engine::Oracle];
+        let any_case = [
+            Engine::Sqlite,
+            Engine::Turso,
+            Engine::DuckDb,
+            Engine::Databricks,
+        ];
+        let as_written = [
+            Engine::MySql,
+            Engine::MariaDb,
+            Engine::SqlServer,
+            Engine::ClickHouse,
+        ];
+        // Per engine: `orders` over a lone `Orders`, `Orders` over a lone
+        // `orders` and over a lone `ORDERS`, and `Orders` over itself.
+        for (engines, expected) in [
+            (&folds_down[..], [false, true, false, false]),
+            (&folds_up[..], [false, false, true, false]),
+            (&any_case[..], [true, true, true, true]),
+            (&as_written[..], [false, false, false, true]),
+            (&[Engine::Generic][..], [false, false, false, false]),
+        ] {
+            for &engine in engines {
+                let read = [
+                    ("orders", "Orders"),
+                    ("Orders", "orders"),
+                    ("Orders", "ORDERS"),
+                    ("Orders", "Orders"),
+                ]
+                .map(|(written, listed)| found(engine, written, &[listed]).is_some());
+                assert_eq!(read, expected, "{engine:?}");
+                let quoted = engine.quote_identifier("Orders");
+                assert_eq!(
+                    found(engine, &quoted, &["orders", "Orders"]).as_deref(),
+                    Some("Orders"),
+                    "{engine:?}"
+                );
+            }
+        }
+        // With no schema known, a table of any schema may be another's.
+        let mut catalog = schemas();
+        let in_no_schema = |engine: Engine, catalog: &Catalog| {
+            let sql = "SELECT * FROM events";
+            let (_, parts) = sql::name_at(engine, sql, sql.len()).unwrap();
+            only_relation_named(engine, catalog, &parts, None).map(|(schema, _)| schema)
+        };
+        for engine in [Engine::Postgres, Engine::Oracle, Engine::SqlServer] {
+            assert_eq!(in_no_schema(engine, &catalog), None, "{engine:?}");
+        }
+        assert_eq!(
+            in_no_schema(Engine::Sqlite, &catalog).as_deref(),
+            Some("audit")
+        );
+        catalog.left_out = 1;
+        assert_eq!(in_no_schema(Engine::Sqlite, &catalog), None);
+        // The schema's name is read the same way.
+        let mut catalog = schemas();
+        catalog.schemas[0].name = "Public".to_string();
+        let sql = "SELECT * FROM public.orders";
+        let (_, parts) = sql::name_at(Engine::Postgres, sql, sql.len()).unwrap();
+        assert_eq!(
+            only_relation_named(Engine::Postgres, &catalog, &parts, None),
+            None
+        );
     }
 
     /// The schema and relation [`relation_named`] finds for the name at `|`,

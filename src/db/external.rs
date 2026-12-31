@@ -1538,6 +1538,7 @@ fn structure_from(wire: WireStructure) -> Structure {
             })
             .collect(),
         referenced_by: Vec::new(),
+        hidden: Vec::new(),
     }
 }
 

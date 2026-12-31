@@ -117,9 +117,9 @@ pub use spec::DdlNames;
 #[cfg(test)]
 pub use spec::{Abilities, Hints, Hooks};
 pub use spec::{
-    BinaryLiteral, EngineSpec, ExplainPrefix, ForeignTable, FormatDialect, IdentifierQuote,
-    MaterializedViewDrop, Paging, Params, ParserDialect, RegexMatch, SelectTop, SkipDuplicates,
-    SqlSpec, StatementSplit, StringPrefix, SubstringMatch, Truncate, TypedExplain,
+    BareNames, BinaryLiteral, EngineSpec, ExplainPrefix, ForeignTable, FormatDialect,
+    IdentifierQuote, MaterializedViewDrop, Paging, Params, ParserDialect, RegexMatch, SelectTop,
+    SkipDuplicates, SqlSpec, StatementSplit, StringPrefix, SubstringMatch, Truncate, TypedExplain,
 };
 pub use spec::{
     ForeignKeyReplay, IdentityInsert, ReadOnlySession, SchemaExport, SessionTimeZone,
@@ -1372,9 +1372,10 @@ impl Engine {
     /// `EVENTS`, and `Audit Log` is two words. For a name dbdelve writes where
     /// the user reads it, where quoting every `users` would be noise.
     pub fn quote_identifier_if_needed(self, identifier: &str) -> String {
-        let folded = |byte: u8| match self.spec().sql.identifier_folds_upper {
-            true => byte.is_ascii_uppercase(),
-            false => byte.is_ascii_lowercase(),
+        let folded = |byte: u8| match self.spec().sql.bare_names {
+            spec::BareNames::Upper => byte.is_ascii_uppercase(),
+            // Quoting a name the server would have matched bare costs nothing.
+            _ => byte.is_ascii_lowercase(),
         };
         let mut bytes = identifier.bytes();
         let plain = bytes
@@ -5726,9 +5727,26 @@ pub struct Structure {
     /// by [`Connection::structure`]: completion calls that one per relation it
     /// sees, and only wants who points back while it is suggesting joins.
     pub referenced_by: Vec<Reference>,
+    /// The columns `SELECT *` leaves out, by name in the order of `columns`: a
+    /// MySQL `INVISIBLE` one, a SQL Server `HIDDEN` one, one ClickHouse
+    /// computes. Defaulted, because a driver installed before this field was
+    /// added does not send it.
+    #[serde(default)]
+    pub hidden: Vec<String>,
 }
 
 impl Structure {
+    /// The names `SELECT *` returns, in its order.
+    pub fn starred(&self) -> Vec<String> {
+        let mut hidden = self.hidden.iter().peekable();
+        self.columns
+            .iter()
+            .map(|column| &column.name)
+            .filter(|name| hidden.next_if_eq(name).is_none())
+            .cloned()
+            .collect()
+    }
+
     /// The columns that tell one row from another: the primary key's, else the
     /// first unique constraint's, read back out of their `PRIMARY KEY (a, b)`
     /// rendering. Empty when none reads back as columns the relation has --
@@ -7148,6 +7166,11 @@ pub(super) fn assemble_structure(
     let mut structure = Structure::default();
 
     for row in &columns.rows {
+        // Optional, for an engine that hides none or leaves them out itself.
+        if optional_cell(&columns, row, "column_hidden") == Some("yes") {
+            let name = required_cell(&columns, row, "column_name")?;
+            structure.hidden.push(name.to_string());
+        }
         let default = required_cell(&columns, row, "column_default")?;
         structure.columns.push(ColumnDefinition {
             name: required_cell(&columns, row, "column_name")?.to_string(),
@@ -11073,6 +11096,7 @@ mod tests {
                 .collect(),
             foreign_keys: Vec::new(),
             referenced_by: Vec::new(),
+            hidden: Vec::new(),
         };
         assert_eq!(
             structure(&["UNIQUE (code)", "PRIMARY KEY (\"id\", `code`)"]).primary_key(),
@@ -11132,6 +11156,36 @@ mod tests {
             }]
         );
         assert!(structure.foreign_keys.is_empty());
+    }
+
+    #[test]
+    fn a_column_the_catalog_marks_hidden_is_listed_and_named_as_hidden() {
+        let columns = result(
+            &[
+                "column_name",
+                "data_type",
+                "nullable",
+                "column_default",
+                "column_hidden",
+            ],
+            &[
+                &[Some("id"), Some("int"), Some("no"), Some(""), Some("no")],
+                &[Some("at"), Some("int"), Some("no"), Some(""), Some("yes")],
+            ],
+        );
+        let structure =
+            assemble_structure(columns, QueryResult::default(), QueryResult::default()).unwrap();
+        assert_eq!(structure.columns.len(), 2);
+        assert_eq!(structure.hidden, ["at"]);
+        assert_eq!(structure.starred(), ["id"]);
+
+        // As a driver older than the field sends it.
+        let mut sent = serde_json::to_value(&structure).unwrap();
+        sent.as_object_mut().unwrap().remove("hidden");
+        let sent = rmp_serde::to_vec_named(&sent).unwrap();
+        let read: Structure = rmp_serde::from_slice(&sent).unwrap();
+        assert_eq!(read.columns, structure.columns);
+        assert!(read.hidden.is_empty());
     }
 
     #[test]

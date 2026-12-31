@@ -1036,6 +1036,7 @@ impl Workspace {
             Command::NewDashboard => self.open_board(String::new(), window, cx),
             Command::SavedDashboards => self.open_board_library(window, cx),
             Command::FormatQuery => self.format_query(&FormatQuery, window, cx),
+            Command::ExpandStar => self.expand_star(&ExpandStar, window, cx),
             Command::ShowPlan(showing) => self.show_plan(showing, cx),
             Command::SaveQuery => self.save_query(&SaveQuery, window, cx),
             Command::SaveQueryAs => self.save_query_as(&crate::actions::SaveQueryAs, window, cx),

@@ -200,6 +200,7 @@ actions!(
         RunQuery,
         CancelQuery,
         FormatQuery,
+        ExpandStar,
         ToggleComment,
         ShowEditor,
         ConfirmDialog,

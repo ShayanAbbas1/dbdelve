@@ -861,11 +861,14 @@ fn enum_choices(column_type: &str) -> Vec<String> {
 
 /// Both SHOW FULL COLUMNS and information_schema expose generation in Extra.
 /// Only information_schema can also supply the expression.
+///
+/// The columns, and the names of the hidden ones ([`Structure::hidden`]).
 fn assemble_mysql_columns(
     engine: Engine,
     result: &QueryResult,
-) -> Result<Vec<ColumnDefinition>, DbError> {
+) -> Result<(Vec<ColumnDefinition>, Vec<String>), DbError> {
     let mut columns = Vec::with_capacity(result.rows.len());
+    let mut hidden = Vec::new();
     for row in &result.rows {
         let field = |key| {
             cell_ci(result, row, key)
@@ -885,6 +888,9 @@ fn assemble_mysql_columns(
                 .map(str::to_string),
         };
         let extra = field("Extra")?.to_ascii_uppercase();
+        if extra.contains("INVISIBLE") {
+            hidden.push(column.name.clone());
+        }
         if extra.contains("AUTO_INCREMENT") {
             column.default = Some("AUTO_INCREMENT".into());
         } else if let Some(marker) = ["VIRTUAL GENERATED", "STORED GENERATED"]
@@ -906,7 +912,7 @@ fn assemble_mysql_columns(
         }
         columns.push(column);
     }
-    Ok(columns)
+    Ok((columns, hidden))
 }
 
 fn assemble_show_indexes(
@@ -2770,7 +2776,7 @@ impl Connection {
             schema,
             relation,
         );
-        let columns = assemble_mysql_columns(
+        let (columns, hidden) = assemble_mysql_columns(
             self.engine,
             &self.internal_query_cancellable(&columns_sql, cancel)?,
         )?;
@@ -2797,6 +2803,7 @@ impl Connection {
                 constraints,
                 foreign_keys,
                 referenced_by: Vec::new(),
+                hidden,
             });
         }
         let indexes_sql = structure_indexes_query(
@@ -2823,6 +2830,7 @@ impl Connection {
         let mut structure =
             assemble_structure(QueryResult::default(), QueryResult::default(), constraints)?;
         structure.columns = columns;
+        structure.hidden = hidden;
         structure.indexes = assemble_indexes(&indexes)?;
         structure.foreign_keys = assemble_foreign_keys(&keys)?;
         Ok(structure)
@@ -5441,7 +5449,7 @@ ORDER BY 1, 2
                     Some(literal.into()),
                     Some(String::new()),
                 ]]);
-                let columns = assemble_mysql_columns(engine, &result).unwrap();
+                let (columns, _) = assemble_mysql_columns(engine, &result).unwrap();
                 assert!(!engine.generates(&columns[0]), "{literal}");
                 assert_eq!(columns[0].default, Some(engine.quote_literal(literal)));
             }
@@ -5462,7 +5470,7 @@ ORDER BY 1, 2
                 Some("STORED GENERATED".into()),
                 Some("1 + 2".into()),
             ]]);
-            let columns = assemble_mysql_columns(engine, &result).unwrap();
+            let (columns, _) = assemble_mysql_columns(engine, &result).unwrap();
             assert!(engine.spec().computes(&columns[0]));
             assert_eq!(
                 columns[0].default.as_deref(),
@@ -5725,11 +5733,19 @@ ORDER BY 1, 2
                     Some("anon".into()),
                     Some("".into()),
                 ],
+                vec![
+                    Some("secret".into()),
+                    Some("int(11)".into()),
+                    Some("YES".into()),
+                    None,
+                    Some("INVISIBLE".into()),
+                ],
             ]),
             ..QueryResult::default()
         };
-        let assembled_cols = assemble_mysql_columns(Engine::MySql, &columns_res).unwrap();
-        assert_eq!(assembled_cols.len(), 2);
+        let (assembled_cols, hidden) = assemble_mysql_columns(Engine::MySql, &columns_res).unwrap();
+        assert_eq!(assembled_cols.len(), 3);
+        assert_eq!(hidden, ["secret"]);
         assert_eq!(assembled_cols[0].name, "id");
         assert!(!assembled_cols[0].nullable);
         assert_eq!(assembled_cols[0].default.as_deref(), Some("AUTO_INCREMENT"));
@@ -5748,7 +5764,7 @@ ORDER BY 1, 2
                 ]]),
                 ..QueryResult::default()
             };
-            let derived = assemble_mysql_columns(Engine::MySql, &shown).unwrap();
+            let (derived, _) = assemble_mysql_columns(Engine::MySql, &shown).unwrap();
             assert!(Engine::MySql.spec().computes(&derived[0]), "{extra}");
         }
 
@@ -7406,6 +7422,25 @@ ORDER BY 1, 2
         );
     }
 
+    fn live_an_invisible_column_is_named_as_hidden(engine: Engine) {
+        let connection = live(engine);
+        for statement in [
+            "DROP TABLE IF EXISTS dbdelve_test_invisible",
+            "CREATE TABLE dbdelve_test_invisible (id bigint, secret bigint INVISIBLE)",
+        ] {
+            connection
+                .query(statement, Fetch::default())
+                .expect("the fixture table should be created");
+        }
+        let structure = connection.structure("dbdelve_dev", "dbdelve_test_invisible");
+        connection
+            .query("DROP TABLE dbdelve_test_invisible", Fetch::default())
+            .expect("the fixture table should be cleaned up");
+        let structure = structure.expect("structure should load");
+        assert_eq!(structure.columns.len(), 2);
+        assert_eq!(structure.hidden, ["secret"]);
+    }
+
     fn live_an_enum_columns_values_read_back_and_a_set_offers_none(engine: Engine) {
         let connection = live(engine);
         for statement in [
@@ -8665,6 +8700,7 @@ ORDER BY 1, 2
         live_table_copy_preserves_values_over_generated_looking_defaults,
         live_structure_round_trip,
         live_a_column_comment_reads_back_and_an_uncommented_column_has_none,
+        live_an_invisible_column_is_named_as_hidden,
         live_an_enum_columns_values_read_back_and_a_set_offers_none,
         live_a_single_table_select_is_editable_by_its_primary_key,
         live_an_aliased_or_computed_column_reports_what_the_table_calls_it,

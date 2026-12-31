@@ -5,15 +5,22 @@
 use std::{borrow::Cow, cell::RefCell, collections::HashMap, rc::Rc};
 
 use gpui::{
-    App, AppContext as _, Entity, Focusable as _, TestAppContext, VisualTestContext, Window,
+    App, AppContext as _, Context, Entity, Focusable as _, TestAppContext, VisualTestContext,
+    Window,
 };
-use gpui_component::{Root, input::InputState, tree::TreeEvent};
+use gpui_component::{
+    Root,
+    input::{EditorState, InputState},
+    tree::TreeEvent,
+};
 
 use super::Workspace;
 #[cfg(unix)]
 use crate::agent::tests::frame;
 use crate::{
-    actions::{CancelQuery, Disconnect, ImportRowsFromClipboard, SubmitConnection},
+    actions::{
+        CancelQuery, Disconnect, ExpandStar, ImportRowsFromClipboard, NewQuery, SubmitConnection,
+    },
     connection_form::{ConnectionForm, ConnectionTest, Transport},
     db::{
         CancelToken, ConnectionConfig, Engine, ExternalConfig, Fetch, RelationKind, SshTunnel,
@@ -352,6 +359,12 @@ fn query_tab<T>(
             .expect("a fresh profile opens on a query tab");
         read(tab, window, cx)
     })
+}
+
+fn front_editor(workspace: &Workspace) -> Entity<EditorState> {
+    let profile = workspace.profile().expect("a profile is in front");
+    let tab = profile.session.active_query_tab();
+    tab.expect("a query tab is in front").editor.clone()
 }
 
 fn buffer(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> String {
@@ -3267,6 +3280,126 @@ fn a_secondary_click_on_a_relations_name_in_the_buffer_opens_it(cx: &mut TestApp
             sql,
             "the buffer is left as it was"
         );
+
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn expanding_a_star_writes_the_tables_columns_as_one_undo_step(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(
+            cx,
+            "create table birds (id integer primary key, \"order\" text, \
+             size as (id * 2))",
+        );
+        let editor = query_tab(&workspace, cx, |tab, _, _| tab.editor.clone());
+        let expand = |sql: &str, caret: usize, cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                editor.update(cx, |editor, cx| {
+                    editor.set_value(sql, window, cx);
+                    editor.set_selected_range(caret..caret, cx);
+                });
+            });
+            settle(cx);
+            cx.dispatch_action(ExpandStar);
+            settle(cx);
+        };
+
+        let sql = "SELECT * FROM birds;";
+        expand(sql, 7, cx);
+        assert_eq!(
+            buffer(&workspace, cx),
+            "SELECT \"id\",\n       \"order\",\n       \"size\" FROM birds;"
+        );
+        cx.simulate_keystrokes("secondary-z");
+        settle(cx);
+        assert_eq!(buffer(&workspace, cx), sql);
+
+        let notice = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| {
+                let profile = workspace.read(cx).profile().expect("a profile is in front");
+                profile.session.notice.clone().unwrap_or_default()
+            })
+        };
+
+        // The user moves on while the columns are still being read.
+        type Move = fn(&mut Workspace, &mut Window, &mut Context<Workspace>);
+        let moves: [(&str, Move); 3] = [
+            ("SELECT *, 1 FROM birds;", |workspace, window, cx| {
+                let editor = front_editor(workspace);
+                editor.update(cx, |editor, cx| {
+                    editor.set_value("SELECT *, 1 FROM birds;", window, cx);
+                    editor.set_selected_range(7..7, cx);
+                });
+            }),
+            (sql, |workspace, _, cx| {
+                let editor = front_editor(workspace);
+                editor.update(cx, |editor, cx| editor.set_selected_range(2..2, cx));
+            }),
+            (sql, |workspace, window, cx| {
+                workspace.new_query(&NewQuery, window, cx)
+            }),
+        ];
+        for (left, moves_on) in moves {
+            cx.update(|window, cx| {
+                editor.update(cx, |editor, cx| {
+                    editor.set_value(sql, window, cx);
+                    editor.set_selected_range(7..7, cx);
+                });
+                workspace.update(cx, |workspace, cx| {
+                    workspace.expand_star(&ExpandStar, window, cx);
+                    moves_on(workspace, window, cx);
+                });
+            });
+            settle(cx);
+            assert_eq!(cx.update(|_, cx| editor.read(cx).value().to_string()), left);
+            assert!(notice(cx).contains("changed while"), "{}", notice(cx));
+        }
+        cx.simulate_keystrokes("secondary-w");
+        settle(cx);
+
+        // Behind a statement still out on the connection.
+        cx.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                let set = |workspace: &mut Workspace, state| {
+                    let session = &mut workspace.profile_mut().unwrap().session;
+                    session.queries[0].query = state;
+                };
+                set(
+                    workspace,
+                    QueryState::Running {
+                        started: std::time::Instant::now(),
+                        cancelling: None,
+                        cancel: CancelToken::default(),
+                    },
+                );
+                front_editor(workspace)
+                    .update(cx, |editor, cx| editor.set_selected_range(7..7, cx));
+                workspace.expand_star(&ExpandStar, window, cx);
+                set(workspace, QueryState::Idle);
+            });
+        });
+        settle(cx);
+        assert_eq!(buffer(&workspace, cx), sql);
+        assert!(notice(cx).contains("still running"), "{}", notice(cx));
+
+        // Before the catalog has come.
+        let swap = |catalog: CatalogState, cx: &mut VisualTestContext| {
+            workspace.update(cx, |workspace, _| {
+                let profile = workspace.profile_mut().expect("a profile is in front");
+                std::mem::replace(&mut profile.catalog, catalog)
+            })
+        };
+        let loaded = swap(CatalogState::Loading, cx);
+        expand(sql, 7, cx);
+        assert!(notice(cx).contains("are not loaded"), "{}", notice(cx));
+        swap(loaded, cx);
+
+        // One that works takes the refusal down.
+        expand(sql, 7, cx);
+        assert_ne!(buffer(&workspace, cx), sql);
+        assert_eq!(notice(cx), "");
 
         quit(workspace, cx);
     });

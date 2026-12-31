@@ -130,7 +130,7 @@ impl Request {
         if self.tool == NativeTool::Restore
             && (profile.session.exporting.is_some()
                 || profile.session.import_rows.is_some()
-                || profile.own_session_running())
+                || profile.session_running(None))
         {
             return Err("Finish the active query or transfer before restoring.");
         }
