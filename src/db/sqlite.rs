@@ -215,7 +215,7 @@ impl Connection {
     /// rows are stepped one at a time, so one past the limit is dropped as
     /// soon as it is counted.
     pub fn query(&self, sql: &str, fetch: Fetch) -> Result<QueryResult, DbError> {
-        self.run(sql, true, fetch)
+        self.run(sql, !fetch.skip_edit_target, fetch)
     }
 
     /// dbdelve's own SQL. Its rows are never editable, so it does not pay for the
@@ -2085,17 +2085,21 @@ fn ran(
                         })
                         .collect::<Vec<_>>()
                 });
-            let mut described: Vec<ProbedColumn> = statement
-                .columns_with_metadata()
-                .iter()
-                .map(|column| ProbedColumn {
-                    schema: column.database_name().map(str::to_string),
-                    table: column.table_name().map(str::to_string),
-                    column: column.origin_name().map(str::to_string),
-                    blob: false,
-                    infinite: false,
-                })
-                .collect();
+            let mut described: Vec<ProbedColumn> = if fetch.skip_edit_target {
+                Vec::new()
+            } else {
+                statement
+                    .columns_with_metadata()
+                    .iter()
+                    .map(|column| ProbedColumn {
+                        schema: column.database_name().map(str::to_string),
+                        table: column.table_name().map(str::to_string),
+                        column: column.origin_name().map(str::to_string),
+                        blob: false,
+                        infinite: false,
+                    })
+                    .collect()
+            };
 
             // No columns is a command rather than a query, and only a
             // command has rows to have affected.
@@ -2126,7 +2130,7 @@ fn ran(
                 .map_err(|error| query_error(&error, sql))?;
             while let Some(row) = stepped.next().map_err(|error| query_error(&error, sql))? {
                 returned += 1;
-                if fetch.limit.is_some_and(|limit| kept >= limit) {
+                if fetch.full(kept, bytes, columns.len()) {
                     // There is no server to tell: a read is stopped by
                     // stepping it no further. Dropping `stepped` resets the
                     // statement, which ends the read transaction it opened
@@ -3756,10 +3760,42 @@ CREATE TRIGGER accounts_touch AFTER INSERT ON Accounts BEGIN SELECT 1; END;"
     }
 
     #[test]
+    fn overwide_previews_keep_only_the_sample_even_with_null_values() {
+        let result = memory("")
+            .query(
+                "SELECT NULL, NULL UNION ALL SELECT NULL, NULL",
+                Fetch {
+                    preview: Some(super::super::PreviewBudget {
+                        bytes: 1024,
+                        columns: 1,
+                        sample_rows: 1,
+                    }),
+                    reads_only: true,
+                    skip_edit_target: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(result.stopped, Some(Stopped::AtLimit));
+    }
+
+    #[test]
     fn a_single_table_select_is_editable_by_its_primary_key() {
-        let result = memory(ACCOUNTS)
-            .query("SELECT name, id FROM accounts", Fetch::default())
-            .expect("query should succeed");
+        let connection = memory(ACCOUNTS);
+        let sql = "SELECT name, id FROM accounts";
+        let preview = connection
+            .query(
+                sql,
+                Fetch {
+                    skip_edit_target: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(preview.edit.is_none());
+        let result = connection.query(sql, Fetch::default()).unwrap();
+        assert_eq!(preview.rows, result.rows);
         let edit = result.edit.expect("accounts has a primary key");
 
         assert_eq!(edit.schema, "main");

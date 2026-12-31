@@ -15,7 +15,7 @@ use crate::{mql, redis_cmd};
 
 /// The row counts a preview can be asked for besides none at all, and the one
 /// it opens with. The grid shows which one is in effect.
-pub const ROW_LIMITS: [usize; 4] = [100, 1_000, 10_000, 100_000];
+pub const ROW_LIMITS: [usize; 6] = [100, 1_000, 2_000, 10_000, 50_000, 100_000];
 pub const PREVIEW_ROW_LIMIT: usize = ROW_LIMITS[1];
 
 /// The most rows a limit may ask for: a relation's preview writes it into its

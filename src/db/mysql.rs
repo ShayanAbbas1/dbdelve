@@ -2200,7 +2200,7 @@ impl Connection {
                         Err(error) => return Err(query_error(&error)),
                     };
                     returned += 1;
-                    if fetch.limit.is_some_and(|limit| kept >= limit) {
+                    if fetch.full(kept, bytes, columns.len()) {
                         if fetch.reads_only && !procedure && !stopping && returned == kept + 1 {
                             stopping = self.stop_at_limit();
                         }

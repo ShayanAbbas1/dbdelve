@@ -343,12 +343,46 @@ impl Workspace {
                             "path",
                             "Database file",
                             &form.path,
-                            mono_field(&form.path),
+                            mono_field(&form.path).disabled(form.creating_database.is_some()),
                             t,
                         )
-                        .child(browse_button("browse-path", &form.path, t, cx))
+                        .child(
+                            browse_button("browse-path", &form.path, t, cx)
+                                .disabled(form.creating_database.is_some()),
+                        )
                         .into_any_element(),
                     );
+                    if form.target().can_create_database_file() {
+                        let (title, detail) = if form.temporary_database(cx) {
+                            (
+                                "Temporary database",
+                                "Tables created here disappear when you disconnect.",
+                            )
+                        } else {
+                            (
+                                "Database on disk",
+                                "Committed changes are saved in this file.",
+                            )
+                        };
+                        let busy = form.creating_database.is_some();
+                        connection.push(ui::option_row(
+                            title,
+                            Some(detail.into()),
+                            button_inked(
+                                "create-database-file",
+                                "Create new database…",
+                                Tone::Quiet,
+                                Control::Standard,
+                                if busy { t.text_faint } else { t.accent },
+                            )
+                            .debug_selector(|| "create-database-file".into())
+                            .accessibility_label("Create new database")
+                            .tooltip("Create an empty database file and select it for this connection")
+                            .disabled(busy)
+                            .on_click(cx.listener(Self::create_database_file)),
+                            t,
+                        ).into_any_element());
+                    }
                 }
             }
             // No encryption row: the transport is HTTPS and always verified,
@@ -1543,20 +1577,24 @@ impl Workspace {
                 .into_any_element(),
             );
         }
-        // Every engine's connection can be left unused, so every target draws it.
-        behaviour.push(
-            ui::option_row(
-                "Idle timeout",
-                Some(
-                    "Closes this connection's sessions after this long without use, never \
-                     while work is unfinished. Off when blank."
-                        .into(),
-                ),
-                number_field(&form.idle_timeout, "min", t),
-                t,
-            )
-            .into_any_element(),
-        );
+        // A temporary database cannot be closed for idleness without losing
+        // its tables. Keep the typed value if the user returns to a file.
+        if !form.temporary_database(cx) {
+            behaviour.push(
+                ui::option_row(
+                    "Idle timeout",
+                    Some(
+                        "Closes this connection's sessions after this long without use, never \
+                         while work is unfinished. Off when blank."
+                            .into(),
+                    ),
+                    number_field(&form.idle_timeout, "min", t),
+                    t,
+                )
+                .debug_selector(|| "connection-idle-timeout".into())
+                .into_any_element(),
+            );
+        }
         // Every target's connect runs the loads this chooses among.
         let depths = Depth::ALL.into_iter().enumerate().map(|(index, depth)| {
             ui::segmented_choice(
@@ -1630,7 +1668,26 @@ impl Workspace {
             form.test.as_ref(),
         );
         let missing = self.missing_driver(form.target()).is_some();
-        let can_commit = !missing || form.editing.is_some();
+        let can_commit = form.creating_database.is_none() && (!missing || form.editing.is_some());
+        // Keep the warning beside Save even when the file row is scrolled
+        // out of view. A timeout edit can also reconnect the database.
+        let discards_tables = form
+            .editing
+            .as_ref()
+            .and_then(|id| self.profiles.iter().find(|profile| profile.id == *id))
+            .filter(|profile| {
+                profile.config.lives_with_its_connection()
+                    && matches!(profile.state, ProfileState::Connected(_))
+            })
+            .is_some_and(|profile| {
+                if profile.config.target() != form.target() {
+                    return true;
+                }
+                form.config(cx).is_ok_and(|(_, mut edited)| {
+                    crate::connection_form::keep_schema(&mut edited, &profile.config);
+                    profile.config.needs_reconnect(&edited)
+                })
+            });
         let commit = if form.editing.is_some() {
             "Save"
         } else {
@@ -1647,7 +1704,7 @@ impl Workspace {
                     .tooltip("Test these details without saving the connection")
                     .border_1()
                     .border_color(t.border)
-                    .disabled(missing)
+                    .disabled(missing || form.creating_database.is_some())
                     .on_click(cx.listener(Self::test_connection)),
             )
             .child(div().flex_1())
@@ -1661,6 +1718,7 @@ impl Workspace {
                     button("save", "Save", Tone::Quiet, Control::Standard, t)
                         .debug_selector(|| "save-connection".into())
                         .accessibility_label("Save without connecting")
+                        .disabled(form.creating_database.is_some())
                         .tooltip("Save the connection without connecting")
                         .border_1()
                         .border_color(t.border)
@@ -1714,6 +1772,18 @@ impl Workspace {
                             })
                             .children(ui::lines(&text)),
                     )
+            }))
+            .children(discards_tables.then(|| {
+                let warning = if form.target().can_create_database_file() && !form.temporary_database(cx) {
+                    "Saving discards the temporary database. Its tables won’t be copied to the file."
+                } else {
+                    "Saving disconnects the temporary database. Its tables will be lost."
+                };
+                div()
+                    .debug_selector(|| "discard-temporary-database".into())
+                    .text_size(px(layout::chrome(layout::TEXT_SM)))
+                    .text_color(t.danger)
+                    .child(warning)
             }))
             .child(actions)
     }
@@ -2758,6 +2828,57 @@ impl Workspace {
             )
     }
 
+    fn create_database_file(
+        &mut self,
+        _: &ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(form) = &mut self.form else { return };
+        let target = form.target();
+        if !target.can_create_database_file() || form.creating_database.is_some() {
+            return;
+        }
+        let directory = crate::store::home().unwrap_or_else(|_| PathBuf::from("/"));
+        let chosen = cx.prompt_for_new_path(&directory, Some("database.duckdb"));
+        let executor = cx.background_executor().clone();
+        form.creating_database = Some(cx.spawn_in(window, async move |workspace, cx| {
+            let result = match chosen.await {
+                Ok(Ok(Some(path))) => {
+                    Some(spawn_blocking(&executor, move || target.create_database_file(path)).await)
+                }
+                Ok(Err(error)) => Some(Err(error.to_string())),
+                Ok(Ok(None)) | Err(_) => None,
+            };
+            _ = workspace.update_in(cx, |workspace, window, cx| {
+                let Some(form) = &mut workspace.form else {
+                    return;
+                };
+                let Some(task) = form.creating_database.take() else {
+                    return;
+                };
+                task.detach();
+                form.needs_focus = Some(form.path.clone());
+                match result {
+                    Some(Ok(path)) => {
+                        form.path
+                            .update(cx, |field, cx| field.set_value(path, window, cx));
+                        form.error = None;
+                        form.test = None;
+                        form.notice = None;
+                    }
+                    Some(Err(message)) => {
+                        form.notice = None;
+                        form.error = Some(message);
+                    }
+                    None => {}
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
     /// The native Open dialog, for a file found rather than typed into
     /// `input`. A dismissed dialog leaves the field as it was.
     fn browse_into(
@@ -2787,7 +2908,8 @@ impl Workspace {
                     // The dialog does not hold the window: by now the form may
                     // be another one, or its field gone with the engine or a
                     // switch, and the pick no longer has anywhere to go.
-                    if !shown_file_fields(form, cx).contains(&&input)
+                    if form.creating_database.is_some()
+                        || !shown_file_fields(form, cx).contains(&&input)
                         || wallet != (form.uses_oracle_wallet() && input == form.root_certificate)
                     {
                         return;
@@ -2927,6 +3049,7 @@ impl Workspace {
             let first = match front {
                 // Cancel, wherever a failed transaction's missing Commit puts it.
                 Some("end-transaction") => self.dialog_buttons().saturating_sub(1),
+                Some("board-leave") => self.dialog_buttons() - 1,
                 _ => first_choice(front),
             };
             self.dialog_choice.set(first);
@@ -3013,14 +3136,21 @@ impl Workspace {
             }
             Some("extension-mismatch") => 2,
             Some("stable-import") => self.stable_import_buttons(),
+            Some("board-leave") => {
+                if self.board_leave.as_ref().is_some_and(|l| l.save) {
+                    3
+                } else {
+                    2
+                }
+            }
             Some("unsaved") => 3,
             Some("about") => 4,
             // Forms with fields and a list of their own, which Tab moves the
             // keyboard through and whose buttons act through their own handlers.
             // The role form's Tab reaches its buttons (`step_role_form`).
             Some(
-                "import-rows" | "schema-export" | "csv-options" | "filter-picker" | "role-form"
-                | "settings",
+                "board" | "import-rows" | "schema-export" | "csv-options" | "filter-picker"
+                | "role-form" | "settings",
             )
             | None => 0,
             Some("show-grants") => 1,
@@ -3238,6 +3368,10 @@ impl Workspace {
             ("agent-audit", _) => _ = self.close_agent_audit(cx),
             ("discard", 0) => self.confirm_discard_close(window, cx),
             ("discard", _) => _ = self.cancel_discard_close(cx),
+            ("board-leave", choice) => {
+                let offset = usize::from(self.board_leave.as_ref().is_some_and(|l| !l.save));
+                self.answer_board_leave(choice + offset, window, cx);
+            }
             ("quit", 0) => self.confirm_quit(cx),
             ("quit", _) => _ = self.cancel_quit(cx),
             ("forget-file", 0) => self.confirm_forget_file(cx),
@@ -3641,8 +3775,56 @@ impl Workspace {
         ))
     }
 
-    /// A dialog asking one line, its buttons left to right, the last the
-    /// primary the ring opens on.
+    pub(super) fn render_board_leave(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let leave = self.board_leave.as_ref()?;
+        if leave.saving {
+            return Some(self.question(
+                "board-leave",
+                "Saving dashboard",
+                "The tab will close when the snapshot is saved.".into(),
+                [],
+                cx,
+            ));
+        }
+        let cancel: (_, _, _, DialogAnswer) =
+            ("board-leave-cancel", "Cancel", Tone::Quiet, |w, _, cx| {
+                w.cancel_board_leave(cx)
+            });
+        let discard: (_, _, _, DialogAnswer) = (
+            "board-leave-discard",
+            "Discard",
+            Tone::Danger,
+            |w, window, cx| w.answer_board_leave(1, window, cx),
+        );
+        Some(if leave.save {
+            self.question(
+                "board-leave",
+                "Save dashboard?",
+                leave.message.clone(),
+                [
+                    cancel,
+                    discard,
+                    (
+                        "board-leave-save",
+                        "Save snapshot",
+                        Tone::Primary,
+                        |w, window, cx| w.answer_board_leave(0, window, cx),
+                    ),
+                ],
+                cx,
+            )
+        } else {
+            self.question(
+                "board-leave",
+                "Unsaved changes",
+                leave.message.clone(),
+                [cancel, discard],
+                cx,
+            )
+        })
+    }
+
+    /// Buttons are supplied left to right, with the primary action last.
     fn question<const N: usize>(
         &self,
         name: &'static str,
@@ -3657,12 +3839,21 @@ impl Workspace {
             .enumerate()
             .map(|(at, (id, label, tone, answer))| {
                 let workspace = cx.entity().downgrade();
+                let revision = self.board_leave.as_ref().map(|l| l.revision);
                 self.choice(
                     name,
                     N - 1 - at,
-                    button(id, label, tone, Control::Standard, t).on_click(move |_, window, cx| {
-                        _ = workspace.update(cx, |workspace, cx| answer(workspace, window, cx));
-                    }),
+                    button(id, label, tone, Control::Standard, t)
+                        .when(name == "board-leave", |b| {
+                            b.debug_selector(move || id.to_owned())
+                        })
+                        .on_click(move |_, window, cx| {
+                            _ = workspace.update(cx, |workspace, cx| {
+                                if revision == workspace.board_leave.as_ref().map(|l| l.revision) {
+                                    answer(workspace, window, cx);
+                                }
+                            });
+                        }),
                     t,
                 )
             });
@@ -4123,13 +4314,20 @@ impl Workspace {
         let t = popup_theme(cx);
         let id = self.agent_visibility_prompt.as_deref()?;
         let profile = self.profiles.iter().find(|profile| profile.id == id)?;
-        let mut facts = visibility_facts(
-            profile.config.engine(),
-            profile.config.agent_reads_are_held(),
-            self.agent_mode(profile),
-            self.agent_visibility_blocks_commits,
-            self.agent_privileged_warning(profile).is_some(),
-        );
+        let mut facts = if profile.config.lives_with_its_connection() {
+            vec![
+                "Agents can read the files below while their tabs stay open. Rows they read leave this machine.".into(),
+                "DuckDB enforces read-only access. Files opened later, editor SQL and in-memory tables and views stay private.".into(),
+            ]
+        } else {
+            visibility_facts(
+                profile.config.engine(),
+                profile.config.agent_reads_are_held(),
+                self.agent_mode(profile),
+                self.agent_visibility_blocks_commits,
+                self.agent_privileged_warning(profile).is_some(),
+            )
+        };
         if profile.config.session_only_visibility() {
             facts[0] =
                 "Agents get a separate read-only connection through this SSH session.".into();
@@ -4164,6 +4362,42 @@ impl Workspace {
                                 .text_color(t.text_muted)
                                 .child(fact)
                         }))
+                        .when(profile.config.lives_with_its_connection(), |dialog| {
+                            let files = &self.agent.visibility_files;
+                            dialog
+                                .child(
+                                    div()
+                                        .id("agent-shared-files")
+                                        .max_h(px(140.))
+                                        .overflow_y_scroll()
+                                        .text_size(px(layout::chrome(layout::TEXT_SM)))
+                                        .when(files.is_empty(), |list| {
+                                            list.child("No open files to share.")
+                                        })
+                                        .children(files.iter().filter_map(|(id, stamp)| {
+                                            let file =
+                                                profile.session.query_tab(*id)?.data_file()?;
+                                            (file.stamp == *stamp)
+                                                .then(|| div().child(ui::display_path(file.path())))
+                                        })),
+                                )
+                                .when(!files.is_empty(), |dialog| {
+                                    dialog.child(
+                                        gpui_component::checkbox::Checkbox::new(
+                                            "remember-agent-files",
+                                        )
+                                        .debug_selector(|| "remember-agent-files".into())
+                                        .label("Keep sharing these files after restart")
+                                        .checked(self.agent.remember_files)
+                                        .on_click(
+                                            cx.listener(|w, on: &bool, _, cx| {
+                                                w.agent.remember_files = *on;
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    )
+                                })
+                        })
                         .child(
                             div()
                                 .flex()
@@ -4979,6 +5213,9 @@ impl Workspace {
         if call.profile_id.is_some() && profile.is_none() {
             return None;
         }
+        let luau = matches!(&call.approval, agent::Approval::Tool(approval)
+            if tool == crate::agent::tools::Tool::RenderDashboard
+                && approval.args.layout.as_deref().is_some_and(|s| !s.trim_start().starts_with('{')));
         let source_key = match &call.approval {
             agent::Approval::Sql(approval) => approval.sql.clone(),
             agent::Approval::Tool(approval) => agent::tool_approval_source(tool, &approval.args),
@@ -5013,6 +5250,10 @@ impl Workspace {
         let waiting = self.agent.calls.len().saturating_sub(1);
         let deny_workspace = cx.entity().downgrade();
         let approve_workspace = deny_workspace.clone();
+        let larger_preview = match &call.approval {
+            agent::Approval::Sql(sql) => sql.larger_preview,
+            _ => None,
+        };
         let armed = self.agent.armed == Some(id);
 
         let (header_row, facts_el, body_label, body_block, footer_size): (
@@ -5062,7 +5303,14 @@ impl Workspace {
                                 .text_color(t.text_muted)
                                 .child("The agent's note, not checked"),
                         )
-                        .child(div().text_color(t.text).child(reason))
+                        .child(
+                            div()
+                                .id(("approval-note", id.0))
+                                .max_h(px(layout::chrome(layout::TEXT_SM) * 3.5))
+                                .overflow_y_scroll()
+                                .text_color(t.text)
+                                .child(reason),
+                        )
                 });
                 let database = approval.config.database_name();
                 let header = fixed()
@@ -5087,6 +5335,21 @@ impl Workspace {
                     .gap(px(layout::SPACE_XS))
                     .text_size(px(layout::chrome(layout::TEXT_SM)))
                     .text_color(t.text_muted)
+                    .when_some(larger_preview, |facts, rows| {
+                        let guidance = if rows > 10_000 {
+                            "Large plots can slow the app. Prefer SQL aggregation."
+                        } else {
+                            "Aggregating in SQL uses less memory."
+                        };
+                        facts.child(div()
+                            .debug_selector(|| "preview-cost".into())
+                            .text_color(t.text)
+                            .whitespace_normal()
+                            .child(format!(
+                                "Load up to {} rows locally this once? Estimated working memory ~{} MiB. {guidance} Only five sample rows can go to the agent. Low memory keeps the 2,000-row limit.",
+                                group_thousands(rows as u64), preview::estimate_mib(rows)
+                            )))
+                    })
                     .children(reason)
                     .children(facts)
                     .children(matched);
@@ -5130,15 +5393,32 @@ impl Workspace {
                     None => fixed()
                         .text_size(px(layout::chrome(layout::TEXT_SM)))
                         .text_color(t.text)
-                        .child("Visible connections"),
+                        .child(if tool == crate::agent::tools::Tool::OpenFiles {
+                            "Share data files with agents"
+                        } else {
+                            "Visible connections"
+                        }),
                 };
+                let opens_files = tool == crate::agent::tools::Tool::OpenFiles;
                 let extra_fact = match tool {
+                    crate::agent::tools::Tool::OpenFiles => Some(
+                        "All connected agents can then read them, and rows they read leave this machine. Nothing is changed in them. They stay shared after a restart until you remove them in AI Features.",
+                    ),
                     crate::agent::tools::Tool::OpenQueryTab => Some(
                         "Opens a new untitled query tab without modifying existing buffers or \
                          running the SQL.",
                     ),
                     crate::agent::tools::Tool::ReadQueryTab => {
                         Some("Reads the SQL text of the named open query tab.")
+                    }
+                    crate::agent::tools::Tool::RenderDashboard if luau => Some(
+                        "Open dashboard runs this Luau script locally on the agent’s query snapshots. No SQL runs. Live editing stays off.",
+                    ),
+                    crate::agent::tools::Tool::RenderDashboard => Some(
+                        "Opens a dashboard tab using this agent’s local query results. No SQL runs.",
+                    ),
+                    crate::agent::tools::Tool::GetTheme => {
+                        Some("Shares the active theme and light and dark theme names.")
                     }
                     crate::agent::tools::Tool::OpenTable => {
                         Some("Opens a new tab and brings it to the front. Nothing is run.")
@@ -5152,7 +5432,24 @@ impl Workspace {
                     .text_size(px(layout::chrome(layout::TEXT_SM)))
                     .text_color(t.text_muted)
                     .child(format!("Tool: {}", tool.name()))
-                    .child("Held because this tool's AI Features policy is set to Ask.")
+                    .child(if luau {
+                        "Review the Luau source. Opening runs it in a local sandbox on the listed results."
+                    } else if opens_files {
+                        "An agent asks to open the files below, and no others."
+                    } else { "Held because this tool's AI Features policy is set to Ask." })
+                    // The list scrolls, so what is out of view is counted.
+                    .when(opens_files, |col| {
+                        let files = approval.args.paths.as_ref().map_or(0, Vec::len);
+                        col.child(format!("Files: {files}"))
+                    })
+                    .when(
+                        opens_files
+                            && self.settings.agent_policy.get(crate::agent::policy::PolicyRow::OpenTabs)
+                                == crate::agent::policy::PolicyLevel::Ask,
+                        |col| {
+                            col.child("This agent can then open dashboards from shared files without asking again. A scripted dashboard still asks.")
+                        },
+                    )
                     .when_some(extra_fact, |col, fact| col.child(fact));
                 let arg_rows = agent::tool_approval_args(tool, &approval.args);
                 let block = div()
@@ -5173,6 +5470,14 @@ impl Workspace {
                     .when(arg_rows.is_empty(), |box_el| {
                         box_el.child(div().text_color(t.text_muted).child("(no arguments)"))
                     })
+                    .when_some(self.agent.sample_reports.get(&id.0), |body, report| {
+                        body.child(
+                            div()
+                                .debug_selector(|| "dashboard-sample-report".into())
+                                .flex_shrink_0()
+                                .child(ui::visible(report).display),
+                        )
+                    })
                     .children(arg_rows.into_iter().map(|(label, value)| {
                         div()
                             .flex()
@@ -5183,12 +5488,25 @@ impl Workspace {
                                     .text_color(t.text_muted)
                                     .child(format!("{label}:")),
                             )
-                            .child(div().min_w_0().child(ui::visible(&value).display))
+                            .child(
+                                if label == "layout"
+                                    && tool == crate::agent::tools::Tool::RenderDashboard
+                                {
+                                    agent_code(&value, ui::dashboard_grammar(value.chars()), cx)
+                                        .whitespace_normal()
+                                } else {
+                                    div().min_w_0().child(ui::visible(&value).display)
+                                },
+                            )
                     }));
                 (
                     header,
                     facts_div,
-                    "Tool arguments from the agent",
+                    if opens_files {
+                        "Files to share"
+                    } else {
+                        "Tool arguments from the agent"
+                    },
                     block.into_any_element(),
                     None,
                 )
@@ -5273,6 +5591,7 @@ impl Workspace {
                         .child(
                             fixed()
                                 .flex()
+                                .flex_wrap()
                                 .justify_end()
                                 .gap(px(layout::SPACE_SM))
                                 .child(
@@ -5296,6 +5615,33 @@ impl Workspace {
                                         t,
                                     ),
                                 )
+                                .when(larger_preview.is_some(), |mut row| {
+                                    for (selector, label, aggregate) in [
+                                        ("preview-aggregate", "Use aggregation", true),
+                                        ("preview-default", "Keep 2,000", false),
+                                    ] {
+                                        let owner = cx.entity().downgrade();
+                                        row = row.child(button(format!("{selector}-{}", id.0), label,
+                                            Tone::Quiet, Control::Standard, t)
+                                            .debug_selector(move || selector.into())
+                                            .tab_stop(false)
+                                            .disabled(!armed)
+                                            .tooltip(if aggregate { "Run nothing. Ask the agent to summarize the data in SQL." }
+                                                else { "Run this query once with the standard local limit." })
+                                            .on_click(move |event, _, cx| {
+                                                if approves(event) {
+                                                    _ = owner.update(cx, |w, cx| {
+                                                        if aggregate {
+                                                            w.ask_for_aggregation(id, cx);
+                                                        } else {
+                                                            w.approve_with_preview(id, false, cx);
+                                                        }
+                                                    });
+                                                }
+                                            }));
+                                    }
+                                    row
+                                })
                                 // Outside the ring, and with an id of this call
                                 // alone: a press that began on one call's button
                                 // cannot finish on the next call's.
@@ -5305,7 +5651,7 @@ impl Workspace {
                                         .child(
                                             button_inked(
                                                 format!("approve-write-{}", id.0),
-                                                "Approve",
+                                                if larger_preview.is_some() { "Allow once" } else if luau { "Open dashboard" } else if tool == crate::agent::tools::Tool::OpenFiles { "Share files" } else { "Approve" },
                                                 Tone::Quiet,
                                                 Control::Standard,
                                                 approve_ink(t, armed),
@@ -6210,12 +6556,29 @@ impl Workspace {
             let database = profile
                 .active_database()
                 .unwrap_or_else(|| "Database".into());
-            steps.push(separator());
-            steps.push(
+            let button = if profile.config.is_temporary_catalog(&database) {
+                let label = profile.config.target().label();
+                let button = if profile.name == label {
+                    // Keep the picker without repeating “DuckDB / DuckDB”.
+                    icon_button(
+                        "database-switcher",
+                        icon::DATABASE,
+                        Tone::Quiet,
+                        Control::Compact,
+                        t,
+                    )
+                    .debug_selector(|| "database-switcher".into())
+                } else {
+                    segment("database-switcher", label, false)
+                };
+                button
+                    .accessibility_label("DuckDB, temporary database. Switch database")
+                    .tooltip("Temporary DuckDB database. Tables disappear when you disconnect. Use memory in SQL.")
+            } else {
                 segment("database-switcher", database, false)
-                    .map(|button| Crumb::Database.picker(button, self, cx))
-                    .into_any_element(),
-            );
+            };
+            steps.push(separator());
+            steps.push(Crumb::Database.picker(button, self, cx).into_any_element());
         }
         if profile.config.target().picks_schema() {
             let schema = profile.active_schema();
@@ -6390,9 +6753,28 @@ impl Workspace {
                 rename.error.clone(),
             )
         });
+        let shared_files = profile.agent_files().count() + profile.absent_files().count();
         let message = match &profile.catalog {
             CatalogState::Loading => Some(("Loading database objects…".to_string(), t.text_muted)),
             CatalogState::Failed(message) => Some((message.clone(), t.danger)),
+            // Their tables are on the agents' own connection, so without this
+            // a connection made to share files looks like it holds nothing.
+            CatalogState::Loaded(catalog, _)
+                if catalog.schemas.is_empty() && profile.chat_files && shared_files > 0 =>
+            {
+                Some((
+                    format!(
+                        "{} shared with agents. Manage {} in AI Features.",
+                        if shared_files == 1 {
+                            "1 file".to_owned()
+                        } else {
+                            format!("{shared_files} files")
+                        },
+                        if shared_files == 1 { "it" } else { "them" }
+                    ),
+                    t.text_muted,
+                ))
+            }
             CatalogState::Loaded(catalog, _) if catalog.schemas.is_empty() => Some((
                 crate::sidebar::empty_catalog_line(
                     profile.config.target().levels(),
@@ -8110,6 +8492,33 @@ fn first_choice(dialog: Option<&str>) -> usize {
         // Quitting rolls the transaction back.
         Some("quit") => 1,
         _ => 0,
+    }
+}
+
+pub(super) fn agent_code(text: &str, language: &'static str, cx: &App) -> gpui::Div {
+    let body = div()
+        .min_w_0()
+        .font_family(fonts(cx).editor.clone())
+        .text_size(px(layout::chrome(layout::TEXT_SM)))
+        .line_height(gpui::relative(1.55))
+        .whitespace_nowrap();
+    if text.len() <= 8192 && text.lines().count() <= 128 {
+        let lines = ui::example_lines(
+            text,
+            language,
+            &cx.theme().highlight_theme,
+            approval_marker(*theme(cx)),
+        );
+        body.children(lines.into_iter().enumerate().map(|(i, (line, runs))| {
+            div()
+                .min_h(px(layout::chrome(layout::TEXT_SM) * 1.55))
+                .child(
+                    crate::selectable::SelectableStyledText::new(("line", i), line.into(), runs)
+                        .document_order(i as u64),
+                )
+        }))
+    } else {
+        body.child(ui::visible(text).display)
     }
 }
 

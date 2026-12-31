@@ -5,7 +5,8 @@
 use gpui::{
     App, AppContext as _, Context, EventEmitter, FocusHandle, Focusable, InteractiveElement,
     IntoElement, KeyDownEvent, ParentElement, PromptButton, PromptHandle, PromptLevel,
-    PromptResponse, Render, RenderablePromptHandle, SharedString, Styled, Window, div, px,
+    PromptResponse, Render, RenderablePromptHandle, SharedString, StatefulInteractiveElement,
+    Styled, Window, div, px,
 };
 use gpui_component::ActiveTheme;
 
@@ -55,7 +56,7 @@ impl Focusable for Prompt {
 }
 
 impl Render for Prompt {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = popup_theme(cx);
         let buttons = self.answers.iter().enumerate().map(|(at, answer)| {
             let tone = match answer {
@@ -105,6 +106,9 @@ impl Render for Prompt {
                 dialog(t)
                     .child(
                         div()
+                            .id("prompt-message")
+                            .max_h(window.viewport_size().height * 0.5)
+                            .overflow_y_scroll()
                             .text_size(px(layout::chrome(layout::TEXT_MD)))
                             .text_color(t.text)
                             .child(self.message.clone()),

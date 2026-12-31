@@ -38,10 +38,14 @@ and keeps BSON for saved results and query plans. Credential resolution in
 driver validates its options on connect, so a URL pasted before installation
 can still be refused by the driver when opened.
 
-**The three tree-sitter pins are correctness, not formatting.** The grammar
+**The tree-sitter runtime, Sequel and JavaScript pins affect correctness.** The grammar
 decides where every statement boundary falls, which statements `sql.rs` will
 splice an `ORDER BY` into (and `mql.rs` a `.sort()`), and what the gates
 accept. A bump changes what DBDelve sends to the server. Treat them like the driver pins.
+
+`tree-sitter-luau` shares that runtime for display only. Register it through
+GPUI’s language registry so previews and the dashboard editor share the
+same query and theme. Dashboard validation and execution belong to `mlua`.
 
 **`gpui_platform`'s features are load-bearing.** Without `font-kit` the macOS
 backend swaps in a no-op text system and renders no text at all, silently.

@@ -1033,6 +1033,8 @@ impl Workspace {
             }
             Command::RunQuery => self.run_query(&RunQuery, window, cx),
             Command::ExplainQuery(mode) => self.explain_query(&ExplainQuery { mode }, window, cx),
+            Command::NewDashboard => self.open_board(String::new(), window, cx),
+            Command::SavedDashboards => self.open_board_library(window, cx),
             Command::FormatQuery => self.format_query(&FormatQuery, window, cx),
             Command::ShowPlan(showing) => self.show_plan(showing, cx),
             Command::SaveQuery => self.save_query(&SaveQuery, window, cx),
@@ -1240,6 +1242,7 @@ impl Workspace {
             Command::PickFont(slot) => self.open_palette(PaletteMode::Font(slot), window, cx),
             Command::SetFont(slot, family) => self.set_font(slot, family, cx),
             Command::ToggleSidebar => self.toggle_sidebar(&ToggleSidebar, window, cx),
+            Command::ToggleAgentPanel => self.toggle_chat(&ToggleAgentPanel, window, cx),
             Command::FocusSidebar => self.focus_sidebar(&FocusSidebar, window, cx),
             Command::ExpandAllSchemas => self.expand_all_schemas(&ExpandAllSchemas, window, cx),
             Command::CollapseAllSchemas => {
@@ -1333,6 +1336,9 @@ impl Workspace {
                     }
                     Some((LimitTarget::Relation(_), _)) => {
                         self.set_row_limit(&SetRowLimit { rows }, window, cx)
+                    }
+                    Some((LimitTarget::Board(revision), _)) => {
+                        self.choose_board_limit(revision, rows, cx)
                     }
                     Some((LimitTarget::Default, _)) | None => {}
                 }

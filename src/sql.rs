@@ -47,7 +47,7 @@ mod agent;
 
 #[cfg(test)]
 pub(crate) use agent::agent_gate;
-pub(crate) use agent::{AgentVerdict, Expiry, Refusal, agent_gate_on};
+pub(crate) use agent::{AgentVerdict, Expiry, Refusal, agent_gate_for, agent_gate_on};
 pub(crate) use agent::{
     ApprovalKind, approval_kind, counts_rows, creates_index_concurrently, matched_rows_sql,
 };
@@ -2702,6 +2702,12 @@ const STATEMENT_KINDS: [&str; 3] = ["statement", "block", "transaction"];
 
 fn collect_statements(tree: &Tree, sql: &str) -> Vec<Range<usize>> {
     let root = tree.root_node();
+    if root.is_error() && contains_with(root) {
+        // ERROR in place of a program: children can be arbitrary fragments
+        // of a VALUES CTE and even omit the tail of a following DELETE.
+        // Account for every source byte, including gaps between children.
+        return unread_node(sql, root).0;
+    }
     let mut cursor = root.walk();
     let mut statements: Vec<Range<usize>> = Vec::new();
     // Whether a `;` has closed the statement before this node. Read off the
@@ -2724,7 +2730,7 @@ fn collect_statements(tree: &Tree, sql: &str) -> Vec<Range<usize>> {
             // It can swallow the `;` that ends it -- and whole statements
             // after that, readable ones included -- so it is cut at its own
             // separators before anything is made of it.
-            let (pieces, closed) = unread_pieces(sql, node.byte_range());
+            let (pieces, closed) = unread_node(sql, node);
             let mut opened = false;
             for (index, piece) in pieces.into_iter().enumerate() {
                 // After a statement with no `;` between, the first piece is
@@ -2783,6 +2789,11 @@ fn collect_statements(tree: &Tree, sql: &str) -> Vec<Range<usize>> {
     statements
 }
 
+fn contains_with(node: Node<'_>) -> bool {
+    node.children(&mut node.walk())
+        .any(|child| child.kind() == "keyword_with")
+}
+
 /// Text the grammar could not read, cut at the `;`s that separate statements
 /// in it, and whether the last piece was closed by one.
 ///
@@ -2797,6 +2808,38 @@ fn collect_statements(tree: &Tree, sql: &str) -> Vec<Range<usize>> {
 /// operator and `\` is not an escape -- the fix is a dialect here, not a
 /// bigger scanner, and it can wait for someone who hits it.
 fn unread_pieces(sql: &str, range: Range<usize>) -> (Vec<Range<usize>>, bool) {
+    scan_pieces(sql, range, false, std::iter::empty())
+}
+
+fn unread_node(sql: &str, node: Node<'_>) -> (Vec<Range<usize>>, bool) {
+    if node.parent().is_some() {
+        // A final separator can move the same broken CTE one level down.
+        return if contains_with(node) {
+            scan_pieces(sql, node.byte_range(), true, std::iter::empty())
+        } else {
+            unread_pieces(sql, node.byte_range())
+        };
+    }
+    // A broken root can still contain complete statements or transactions.
+    // Step over those children as units, never splitting their internal ';'s.
+    let mut cursor = node.walk();
+    let parsed = node
+        .children(&mut cursor)
+        // A dialect-specific command inside a transaction can have a
+        // parse error while the surrounding block is still recognized.
+        .filter(|n| {
+            matches!(n.kind(), "transaction" | "block")
+                || (n.kind() == "statement" && !n.has_error())
+        });
+    scan_pieces(sql, 0..sql.len(), true, parsed)
+}
+
+fn scan_pieces<'tree>(
+    sql: &str,
+    range: Range<usize>,
+    cte: bool,
+    parsed: impl Iterator<Item = Node<'tree>>,
+) -> (Vec<Range<usize>>, bool) {
     let text = sql.get(range.clone()).unwrap_or_default();
     let bytes = text.as_bytes();
     let mut pieces = Vec::new();
@@ -2804,8 +2847,24 @@ fn unread_pieces(sql: &str, range: Range<usize>) -> (Vec<Range<usize>>, bool) {
     let mut index = 0;
     let mut closed = false;
 
+    let mut parsed = parsed.peekable();
     while index < bytes.len() {
+        while parsed.peek().is_some_and(|n| n.start_byte() < index) {
+            parsed.next();
+        }
+        if let Some(child) = parsed.next_if(|n| n.start_byte() == index) {
+            index = child.end_byte();
+            continue;
+        }
         let rest = &text[index..];
+        // Comments between statements are gaps, never standalone commands.
+        // Preserve comments inside a statement, as well as executable ones.
+        let gap = cte
+            && (rest.starts_with("--")
+                || (rest.starts_with("/*")
+                    && !rest.starts_with("/*!")
+                    && !rest.starts_with("/*M!")))
+            && text[start..index].trim().is_empty();
         index += match bytes[index] {
             b';' => {
                 pieces.extend(trim_range(sql, range.start + start..range.start + index));
@@ -2824,7 +2883,11 @@ fn unread_pieces(sql: &str, range: Range<usize>) -> (Vec<Range<usize>>, bool) {
             b'/' if rest.starts_with("/*") => {
                 rest[2..].find("*/").map_or(rest.len(), |end| end + 4)
             }
-            b'$' => {
+            // A dollar inside a bare name (a$$ or col$tag$) is not
+            // the opening of a quoted body. Check across node boundaries.
+            b'$' if !sql[..range.start + index]
+                .ends_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '$')) =>
+            {
                 // `$$` or `$tag$`, closed by the same marker.
                 let tag = rest[1..]
                     .find('$')
@@ -2846,13 +2909,76 @@ fn unread_pieces(sql: &str, range: Range<usize>) -> (Vec<Range<usize>>, bool) {
             // next `&text[index..]` panics.
             _ => rest.chars().next().map_or(1, char::len_utf8),
         };
+        if gap {
+            start = index;
+        }
     }
 
     match trim_range(sql, range.start + start..range.end) {
         Some(tail) => pieces.push(tail),
         None => closed = !pieces.is_empty() || text.trim_end().ends_with(';'),
     }
+    if cte {
+        keep_following_blocks(sql, &mut pieces);
+    }
     (pieces, closed)
+}
+
+// A failed CTE parse can also consume a following transaction. Reparse
+// that suffix once for block boundaries, blanking subsequent CTEs so
+// the same error cannot obscure another block. Only join ranges of the
+// original buffer. No masked text reaches the gate or the database.
+fn keep_following_blocks(sql: &str, pieces: &mut Vec<Range<usize>>) {
+    let starts = |piece: &Range<usize>, keyword: &str| {
+        let text = &sql[piece.clone()];
+        text.get(..keyword.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(keyword))
+            && !text[keyword.len()..]
+                .starts_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '$'))
+    };
+    let Some(first) = pieces
+        .iter()
+        .enumerate()
+        .skip(1)
+        .find_map(|(i, r)| starts(r, "BEGIN").then_some(i))
+    else {
+        return;
+    };
+    let offset = pieces[first].start;
+    let mut suffix = sql.as_bytes()[offset..pieces.last().unwrap().end].to_vec();
+    for piece in &pieces[first + 1..] {
+        if starts(piece, "WITH") {
+            suffix[piece.start - offset..piece.end - offset].fill(b' ');
+        }
+    }
+    let mut parser = Parser::new();
+    let Some(tree) = parser
+        .set_language(&tree_sitter_sequel::LANGUAGE.into())
+        .ok()
+        .and_then(|_| parser.parse(&suffix, None))
+    else {
+        return;
+    };
+    let root = tree.root_node();
+    let mut cursor = root.walk();
+    let mut blocks = root
+        .children(&mut cursor)
+        .filter(|n| matches!(n.kind(), "transaction" | "block"))
+        .map(|n| offset + n.start_byte()..offset + n.end_byte())
+        .peekable();
+    pieces.dedup_by(|later, earlier| {
+        while blocks.peek().is_some_and(|b| b.end <= later.start) {
+            blocks.next();
+        }
+        if blocks
+            .peek()
+            .is_some_and(|b| b.start == earlier.start && later.start < b.end)
+        {
+            earlier.end = later.end;
+            return true;
+        }
+        false
+    });
 }
 
 fn trim_range(sql: &str, range: Range<usize>) -> Option<Range<usize>> {
@@ -2877,7 +3003,24 @@ fn as_grammar_reads(engine: Engine, sql: &str) -> Cow<'_, str> {
     };
     // A buffer still being typed may stop tokenizing at an open quote; what
     // came before it is blanked all the same.
-    let (tokens, _) = located_prefix(dialect.as_ref(), sql);
+    let (tokens, complete) = located_prefix(dialect.as_ref(), sql);
+    // A quoted subscript like ARRAY['a;]'] can look like a bracketed
+    // name ending at the first ']'. Then the lexer stops at the very
+    // next quote. A later error after another token is unrelated.
+    let broken_quote = tokens
+        .last()
+        .map(|(_, range)| range.end)
+        .filter(|&at| !complete && sql[at..].starts_with('\''));
+    // A semicolon inside a nested PostgreSQL comment is never a boundary.
+    // Leave comment-only buffers untouched for the conservative grammar
+    // cross-check in grammar_finds_more_than_comments.
+    // An open quote later in the buffer does not invalidate a comment
+    // token the lexer already finished reading.
+    let nested_comments = engine.spec().sql.parser_dialect == ParserDialect::PostgreSql
+        && sql.contains("/*")
+        && tokens
+            .iter()
+            .any(|(t, _)| !matches!(t, Token::Whitespace(_) | Token::SemiColon));
     let mut masked: Option<Vec<u8>> = None;
     for (token, range) in tokens {
         let text = &sql[range.clone()];
@@ -2889,8 +3032,22 @@ fn as_grammar_reads(engine: Engine, sql: &str) -> Cow<'_, str> {
         // token: inside a MySQL `/*! … */` the tokenizer places what it
         // expands at the comment's own start, and blanking there would open
         // the comment up instead.
+        // A dialect that quotes a name in brackets can put a semicolon
+        // inside it. Let the grammar see one ordinary quoted identifier.
+        let bracketed = matches!(&token, Token::Word(word) if word.quote_style == Some('['))
+            && text.starts_with('[')
+            && text.ends_with(']')
+            && !(broken_quote == Some(range.end) && text[1..].trim_start().starts_with('\''));
         let blank = match token {
-            Token::DollarQuotedString(_) if dollar_quote => range.clone(),
+            _ if bracketed || dollar_quote => range.clone(),
+            Token::Whitespace(Whitespace::MultiLineComment(_))
+                if nested_comments
+                    && text.starts_with("/*")
+                    && text.ends_with("*/")
+                    && text[2..].contains("/*") =>
+            {
+                range.start + 2..range.end - 2
+            }
             Token::Whitespace(Whitespace::SingleLineComment { prefix, .. })
                 if prefix != "--" && text.starts_with(prefix.as_str()) =>
             {
@@ -2909,7 +3066,10 @@ fn as_grammar_reads(engine: Engine, sql: &str) -> Cow<'_, str> {
                 *byte = b' ';
             }
         }
-        if dollar_quote {
+        if bracketed {
+            bytes[range.start] = b'"';
+            bytes[range.end - 1] = b'"';
+        } else if dollar_quote {
             // Tree-sitter must see one string while its byte ranges still point into the buffer.
             bytes[range.start] = b'\'';
             bytes[range.end - 1] = b'\'';
@@ -4954,12 +5114,29 @@ fn db2_spelled(dialect: &dyn Dialect, sql: &str) -> Option<String> {
 /// the agent gate's to weigh, by version (`agent_gate_on`). The upgrade path
 /// is a catalog lookup on the live connection.
 fn calls_unlisted_function(engine: Engine, statement: &Statement) -> bool {
-    struct Calls(Engine);
+    calls_unlisted_in(engine, statement, false)
+}
+
+fn calls_unlisted_in(engine: Engine, statement: &Statement, isolated_files: bool) -> bool {
+    struct Calls {
+        engine: Engine,
+        isolated_files: bool,
+    }
     impl Visitor for Calls {
         type Break = ();
         fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
             match expr {
-                Expr::Function(function) if !listed(self.0, &function.name) => {
+                // DuckDB treats unnest(list) in a projection as a special
+                // function but catalogs it only as a table function. The
+                // Files instance has no user functions and no refresh SQL.
+                Expr::Function(function)
+                    if self.isolated_files
+                        && matches!(function.name.0.as_slice(), [ObjectNamePart::Identifier(id)]
+                        if id.quote_style.is_none() && id.value.eq_ignore_ascii_case("unnest")) =>
+                {
+                    ControlFlow::Continue(())
+                }
+                Expr::Function(function) if !listed(self.engine, &function.name) => {
                     ControlFlow::Break(())
                 }
                 _ => ControlFlow::Continue(()),
@@ -4973,7 +5150,7 @@ fn calls_unlisted_function(engine: Engine, statement: &Statement) -> bool {
                     ..
                 }
                 | TableFactor::Function { name, .. }
-                    if !listed(self.0, name) =>
+                    if !listed(self.engine, name) =>
                 {
                     ControlFlow::Break(())
                 }
@@ -4981,7 +5158,12 @@ fn calls_unlisted_function(engine: Engine, statement: &Statement) -> bool {
             }
         }
     }
-    statement.visit(&mut Calls(engine)).is_break()
+    statement
+        .visit(&mut Calls {
+            engine,
+            isolated_files,
+        })
+        .is_break()
 }
 
 /// Whether `name` is one bare, unquoted word on `engine`'s built-in list.
@@ -6340,21 +6522,45 @@ pub(crate) fn plain_read(engine: Engine, sql: &str) -> bool {
 
 /// A single read that can be sent again to replace a restored result.
 pub(crate) fn snapshot_read(engine: Engine, sql: &str) -> bool {
-    match engine.syntax() {
+    snapshot_read_check(engine, sql, false).is_ok()
+}
+
+pub(crate) fn agent_snapshot_read(
+    config: &crate::db::ConnectionConfig,
+    sql: &str,
+) -> Result<(), &'static str> {
+    snapshot_read_check(config.engine(), sql, config.lives_with_its_connection())
+}
+
+fn snapshot_read_check(
+    engine: Engine,
+    sql: &str,
+    isolated_files: bool,
+) -> Result<(), &'static str> {
+    let safe = match engine.syntax() {
         Syntax::Sql => {
-            dialect(engine).is_some_and(|dialect| {
-                SqlParser::parse_sql(dialect.as_ref(), sql).is_ok_and(|statements| {
-                    matches!(statements.as_slice(), [statement @ Statement::Query(_)]
-                        if !statement.visit(&mut QueryEffects).is_break()
-                            && !calls_unlisted_function(engine, statement))
-                })
-            }) && Buffer::for_engine(engine, sql).statements().len() == 1
-                && rerunnable(engine, sql)
-                && !touches_session(engine, sql)
+            let dialect = dialect(engine).ok_or("unrecognized SQL dialect")?;
+            let statements = SqlParser::parse_sql(dialect.as_ref(), sql)
+                .map_err(|_| "could not parse the entire statement for a snapshot")?;
+            let [statement @ Statement::Query(_)] = statements.as_slice() else {
+                return Err("only a single query can supply a snapshot");
+            };
+            if statement.visit(&mut QueryEffects).is_break() {
+                return Err("the query includes locks, settings or other side effects");
+            }
+            if calls_unlisted_in(engine, statement, isolated_files) {
+                return Err("a function is outside this engine’s snapshot allowlist");
+            }
+            if Buffer::for_engine(engine, sql).statements().len() != 1 {
+                return Err("could not verify one statement boundary");
+            }
+            rerunnable(engine, sql) && !touches_session(engine, sql)
         }
         Syntax::Mongo => crate::mql::snapshot_read(sql),
         Syntax::Redis => crate::redis_cmd::snapshot_read(sql),
-    }
+    };
+    safe.then_some(())
+        .ok_or("not a repeatable, session-independent read")
 }
 
 /// Effects that a nested query or table reference can carry within a read.
@@ -9085,6 +9291,150 @@ mod tests {
     }
 
     #[test]
+    fn a_values_cte_survives_an_error_at_the_root_of_the_tree() {
+        let cte = "WITH x(y) AS (VALUES ('a;b')) SELECT * FROM x";
+        let transaction = "BEGIN; SELECT 1; COMMIT";
+        assert_eq!(texts(cte), [cte]);
+        assert_eq!(texts(&format!("SELECT 9; {cte}")), ["SELECT 9", cte]);
+        assert_eq!(texts(&format!("{cte}; SELECT 42")), [cte, "SELECT 42"]);
+        assert_eq!(texts(&format!("{cte}; {cte}")), [cte, cte]);
+        assert_eq!(texts(&format!("{transaction}; {cte}")), [transaction, cte]);
+        let unfinished = format!("{cte} WHERE");
+        assert_eq!(texts(&unfinished), [unfinished.as_str()]);
+    }
+
+    #[test]
+    fn a_failed_root_keeps_comment_gaps_and_dollar_names_between_statements() {
+        let cte = "WITH x(y) AS (VALUES (1)) SELECT * FROM x";
+        for gap in ["/* gap */", "/* gap */;", "-- gap\n;"] {
+            let sql = format!("SELECT 2; {gap} {cte}");
+            assert_eq!(texts(&sql), ["SELECT 2", cte]);
+            let at = sql.find("gap").unwrap();
+            assert_eq!(Buffer::parse(&sql).statement_at(at), Some(0..8));
+        }
+        for name in ["a$$", "col$tag$"] {
+            let first = format!("SELECT 1 AS {name}");
+            let sql = format!("{first}; DELETE FROM t; {cte}");
+            assert_eq!(texts(&sql), [first.as_str(), "DELETE FROM t", cte]);
+            let query = format!("WITH x(y) AS (VALUES (1)) SELECT 1 AS {name}");
+            assert_eq!(
+                texts(&format!("{query}; SELECT 2")),
+                [query.as_str(), "SELECT 2"]
+            );
+        }
+        let quoted = "WITH x(y) AS (VALUES ($$a;b$$)) SELECT * FROM x";
+        assert_eq!(texts(quoted), [quoted]);
+    }
+
+    #[test]
+    fn root_recovery_never_drops_the_tail_of_a_following_statement() {
+        let cte = "WITH x(y) AS (VALUES (1)) SELECT * FROM x";
+        for tail in [
+            "DELETE FROM t AND",
+            r#"DELETE FROM t WHERE id = "a"";b""#,
+            r#"SELECT 1 AS "a""b""#,
+        ] {
+            for ending in ["", ";"] {
+                let sql = format!("{cte}; {tail}{ending}");
+                assert_eq!(texts(&sql), [cte, tail]);
+            }
+        }
+        assert_eq!(
+            texts(&format!("{cte}; /* gap */; SELECT 1")),
+            [cte, "SELECT 1"]
+        );
+    }
+
+    #[test]
+    fn postgres_nested_comment_contents_never_become_statement_choices() {
+        let first = "WITH x(y) AS (VALUES (1)) SELECT * FROM x";
+        let next = "WITH t(x) AS (VALUES(1)) SELECT /* /* inner */ ; SELECT 'sample'; */ 1";
+        for tail in ["", " WHERE a='"] {
+            let second = format!("{next}{tail}");
+            let sql = format!("{first}; {second}");
+            let buffer = Buffer::for_engine(Engine::Postgres, &sql);
+            assert_eq!(
+                queued_texts(&sql, buffer.statements()),
+                [first, second.as_str()]
+            );
+            assert_eq!(
+                &sql[buffer.statement_at(sql.find("sample").unwrap()).unwrap()],
+                second
+            );
+        }
+    }
+
+    #[test]
+    fn sqlite_bracketed_names_keep_embedded_semicolons() {
+        let cte = "WITH x(y) AS (VALUES (1)) SELECT y AS [a;b] FROM x";
+        let sql = format!("{cte}; SELECT 2");
+        let buffer = Buffer::for_engine(Engine::Sqlite, &sql);
+        assert_eq!(queued_texts(&sql, buffer.statements()), [cte, "SELECT 2"]);
+    }
+
+    #[test]
+    fn finished_sqlite_names_stay_whole_before_an_unfinished_literal() {
+        let cte = "WITH x(y) AS (VALUES (1)) SELECT * FROM x";
+        for name in [
+            "[a;b]",
+            "[it's]",
+            "[a; DELETE FROM t; b]",
+            "['a; DELETE FROM t; b]",
+        ] {
+            for prefix in ["SELECT ", "SELECT 1 AS", "SELECT 1"] {
+                let first = format!("{prefix}{name} FROM t");
+                let sql = format!("{first}; SELECT '");
+                let buffer = Buffer::for_engine(Engine::Sqlite, &sql);
+                assert_eq!(
+                    queued_texts(&sql, buffer.statements()),
+                    [first.as_str(), "SELECT '"]
+                );
+            }
+            let second = format!("WITH t(x) AS (VALUES(1)) SELECT {name} FROM t WHERE a='");
+            let sql = format!("{cte}; {second}");
+            let buffer = Buffer::for_engine(Engine::Sqlite, &sql);
+            assert_eq!(
+                queued_texts(&sql, buffer.statements()),
+                [cte, second.as_str()]
+            );
+        }
+    }
+
+    #[test]
+    fn a_cte_never_exposes_one_statement_from_an_adjacent_transaction() {
+        let cte = "WITH x(y) AS (VALUES (1)) SELECT * FROM x";
+        for transaction in [
+            "BEGIN; SELECT 1; ROLLBACK",
+            "BEGIN IMMEDIATE; DELETE FROM t; ROLLBACK",
+            "BEGIN; SAVEPOINT a; DELETE FROM t; ROLLBACK",
+        ] {
+            assert_eq!(texts(&format!("{transaction}; {cte}")), [transaction, cte]);
+            assert_eq!(texts(&format!("{cte}; {transaction};")), [cte, transaction]);
+        }
+        for gap in ["/* gap */", "/* gap */;", "-- gap\n;"] {
+            let sql = format!("{cte}; {gap} SELECT 2;");
+            assert_eq!(texts(&sql), [cte, "SELECT 2"]);
+            assert_eq!(
+                Buffer::parse(&sql).statement_at(sql.find("gap").unwrap()),
+                Some(0..cte.len())
+            );
+        }
+    }
+
+    #[test]
+    fn transaction_recovery_keeps_comments_and_handles_repeated_ctes() {
+        let cte = "WITH x(y) AS (VALUES (1)) SELECT * FROM x";
+        let first = "BEGIN/* note */; DELETE FROM t; ROLLBACK /* note */";
+        let next = "BEGIN-- note\n; SELECT 1; COMMIT";
+        let sql = format!("{cte}; {first}; {cte}; {next};");
+        assert_eq!(texts(&sql), [cte, first, cte, next]);
+        assert_eq!(
+            texts(&format!("{cte}; {first}; SELECT 2;")),
+            [cte, first, "SELECT 2"]
+        );
+    }
+
+    #[test]
     fn a_statement_whose_opening_is_unread_is_sent_whole() {
         // The grammar reads this as an unknown `GRANT`, a `SELECT ON t`, and an
         // unknown `TO r`. It is one statement up to its `;`.
@@ -9849,11 +10199,23 @@ DELIMITER ;";
                 .into_iter()
                 .filter(|e| !matches!(e, Engine::SqlServer | Engine::MongoDb | Engine::Redis))
             {
-                assert_eq!(
-                    Buffer::for_engine(engine, sql).statements(),
-                    Buffer::parse(sql).statements(),
-                    "{engine:?}: {sql}"
-                );
+                let buffer = Buffer::for_engine(engine, sql);
+                if engine.spec().sql.parser_dialect == ParserDialect::Sqlite
+                    && sql.starts_with("SELECT [it's]")
+                {
+                    // SQLite also recognizes bracketed names. The apostrophe
+                    // inside one cannot swallow the next statement.
+                    assert_eq!(
+                        queued_texts(sql, buffer.statements()),
+                        ["SELECT [it's] FROM t", "DELETE FROM u WHERE id = 1"]
+                    );
+                } else {
+                    assert_eq!(
+                        buffer.statements(),
+                        Buffer::parse(sql).statements(),
+                        "{engine:?}: {sql}"
+                    );
+                }
             }
         }
     }
@@ -15184,6 +15546,14 @@ DELIMITER ;";
     fn snapshot_refresh_only_repeats_a_single_plain_read() {
         for (engine, sql) in [
             (Engine::Sqlite, "SELECT name FROM birds WHERE id = 1"),
+            (
+                Engine::Postgres,
+                "WITH birds AS (SELECT 1 AS x) SELECT least(x, 9) FROM birds",
+            ),
+            (
+                Engine::Postgres,
+                "SELECT least(x, 9) FROM (SELECT 1 AS x) AS birds",
+            ),
             (Engine::Postgres, "WITH x AS (SELECT 1) SELECT * FROM x"),
             (Engine::Postgres, "SELECT * FROM (SELECT id FROM t) AS x"),
             (Engine::MongoDb, "db.books.find();"),

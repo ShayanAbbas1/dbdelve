@@ -309,6 +309,22 @@ impl Target {
         }
     }
 
+    pub fn is_temporary_database(self, path: &str) -> bool {
+        self == Self::built_in(Engine::DuckDb) && duckdb_info::is_in_memory(path)
+    }
+
+    pub fn can_create_database_file(self) -> bool {
+        cfg!(feature = "desktop") && self == Self::built_in(Engine::DuckDb)
+    }
+
+    pub fn create_database_file(self, _path: std::path::PathBuf) -> Result<String, String> {
+        #[cfg(feature = "desktop")]
+        if self.can_create_database_file() {
+            return super::duckdb::create_file(_path);
+        }
+        Err(format!("{} cannot create a database file.", self.label()))
+    }
+
     pub fn takes_ssh_file(self) -> bool {
         !matches!(self.driver, Driver::Plugin(_))
             && matches!(self.engine, Engine::Sqlite | Engine::Turso)

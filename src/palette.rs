@@ -71,7 +71,7 @@ use crate::{
     ui::{
         Control, Tone, chord_for, group_thousands, highlighted, icon_button, key_chip,
         keycap_parts, keycaps, kind_color, object_icon, one_line, raised_card, row_icon,
-        row_icon_tinted, search_field, status_dot,
+        row_icon_tinted, rows_label, search_field, status_dot,
     },
     update,
     workspace::{
@@ -375,6 +375,9 @@ pub enum Command {
     /// row: which one is which is the whole decision, and a palette that made
     /// the user guess would be hiding the one that writes.
     ExplainQuery(ExplainMode),
+    /// Open a dashboard on the rows in front, to lay out by hand or by script.
+    NewDashboard,
+    SavedDashboards,
     /// Rewrite the buffer as formatted SQL.
     FormatQuery,
     /// Flip the results pane between the rows and the plan.
@@ -537,6 +540,7 @@ pub enum Command {
     PickFont(FontSlot),
     SetFont(FontSlot, String),
     ToggleSidebar,
+    ToggleAgentPanel,
     FocusSidebar,
     CollapseAllSchemas,
     ExpandAllSchemas,
@@ -3774,7 +3778,7 @@ fn confirm_items(workspace: &Workspace, target: Target) -> Vec<Item> {
             (
                 format!("Remove {}", profile.name),
                 Command::RemoveConnection(index),
-                "its saved queries go too",
+                "also deletes saved queries and dashboard snapshots",
             )
         }
         Target::Project(at) => {
@@ -3794,7 +3798,7 @@ fn confirm_items(workspace: &Workspace, target: Target) -> Vec<Item> {
             (
                 format!("Remove {}", gone.name),
                 Command::RemoveUnavailable(at),
-                "its saved queries go too",
+                "also deletes saved queries and dashboard snapshots",
             )
         }
     };
@@ -4576,15 +4580,12 @@ pub(crate) fn row_limit_target(session: &Session) -> Option<(LimitTarget, Option
     }
     let tab = session.active_object()?;
     match &tab.body {
+        ObjectBody::Board(studio) => studio.row_limit_target(),
         ObjectBody::Relation { limit, .. } if !session.running(session.active) => {
             Some((LimitTarget::Relation(tab.id), *limit))
         }
         _ => None,
     }
-}
-
-fn rows_label(rows: usize) -> String {
-    format!("{} rows", group_thousands(rows as u64))
 }
 
 /// What the row limit menu offers, the limit in force marked current.
@@ -5029,6 +5030,24 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
             "save_query_as",
         ));
     }
+
+    if session
+        .active_results()
+        .is_some_and(|results| !results.read(cx).delegate().columns().is_empty())
+    {
+        items.push(command(
+            "New dashboard from these rows",
+            icon::CHART,
+            Command::NewDashboard,
+            RESULTS,
+        ));
+    }
+    items.push(command(
+        "Saved dashboards…",
+        icon::CHART,
+        Command::SavedDashboards,
+        CONNECTION,
+    ));
 
     // Where the status bar offers its Cancel: a run in flight, or a count.
     let counting = session.active_object().is_some_and(|tab| {
@@ -6073,6 +6092,17 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
         ),
         "toggle_sidebar",
     ));
+    if workspace.settings.ai_features {
+        items.push(bound(
+            command(
+                "Toggle agent panel",
+                icon::AGENT_VISIBLE,
+                Command::ToggleAgentPanel,
+                AGENTS,
+            ),
+            "toggle_agent_panel",
+        ));
+    }
     items.push(bound(
         command(
             "Focus sidebar",

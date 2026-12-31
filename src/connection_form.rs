@@ -67,6 +67,8 @@ pub(crate) struct ConnectionForm {
     /// Separate inputs keep a remote path from becoming a local open when
     /// switching locations or picking a local-only engine.
     pub(crate) path: Entity<InputState>,
+    /// Dropping the form or switching targets cancels a pending Save dialog.
+    pub(crate) creating_database: Option<Task<()>>,
     pub(crate) file_host: Entity<InputState>,
     pub(crate) remote_path: Entity<InputState>,
     /// A plugin's DSN or connection string, stored as typed.
@@ -359,6 +361,11 @@ impl ConnectionForm {
         self.driver == Driver::SshFile
     }
 
+    pub(crate) fn temporary_database(&self, cx: &App) -> bool {
+        self.target()
+            .is_temporary_database(&self.path.read(cx).value())
+    }
+
     pub(crate) fn file_hint(&self) -> Option<SharedString> {
         match self.driver {
             Driver::SshFile => Some(
@@ -402,6 +409,9 @@ impl ConnectionForm {
         let previous = self.target();
         if (previous.fields() == Fields::Warehouse) != (target.fields() == Fields::Warehouse) {
             std::mem::swap(&mut self.password, &mut self.other_password);
+        }
+        if previous != target {
+            self.creating_database = None;
         }
         self.engine = target.engine;
         self.driver = target.driver;
@@ -478,14 +488,7 @@ impl ConnectionForm {
             Some(ConnectionConfig::Snowflake(account)) => Some(account),
             _ => None,
         };
-        let file = match config {
-            Some(
-                ConnectionConfig::Sqlite { path, .. }
-                | ConnectionConfig::Turso { path, .. }
-                | ConnectionConfig::DuckDb { path, .. },
-            ) => Some(path.as_str()),
-            _ => None,
-        };
+        let file = config.and_then(ConnectionConfig::file);
         let remote = match config {
             Some(ConnectionConfig::SshFile { host, path, .. }) => {
                 Some((host.as_str(), path.as_str()))
@@ -951,6 +954,7 @@ impl ConnectionForm {
             name,
             color: None,
             mode: starting_mode(None),
+            creating_database: None,
             path,
             file_host,
             remote_path,
@@ -1304,10 +1308,7 @@ impl ConnectionForm {
             keep_alive: typed_keep_alive(self.target(), &self.keep_alive.read(cx).value())?,
             // Not read for a DuckDB in memory, whose tables close with it:
             // text left in the row from a file is neither kept nor refused.
-            idle_timeout: match self.driver == Driver::BuiltIn
-                && self.engine == Engine::DuckDb
-                && crate::db::duckdb_in_memory(&self.path.read(cx).value())
-            {
+            idle_timeout: match self.temporary_database(cx) {
                 true => None,
                 false => typed_idle_timeout(&self.idle_timeout.read(cx).value())?,
             },
@@ -1344,13 +1345,7 @@ impl ConnectionForm {
             },
             // No file is a database in memory, which is what a profile for
             // reading CSV and Parquet files wants.
-            Engine::DuckDb => ConnectionConfig::duckdb(
-                match read(&self.path) {
-                    path if path.is_empty() => crate::db::DUCKDB_IN_MEMORY.to_string(),
-                    path => path,
-                },
-                statement_timeout,
-            ),
+            Engine::DuckDb => ConnectionConfig::duckdb(read(&self.path), statement_timeout),
             // A blank username signs in as the system login, as psql does.
             Engine::Postgres => ConnectionConfig::Postgres(PostgresConfig {
                 server: self.server_requiring(&[], cx)?,
@@ -2101,8 +2096,12 @@ pub(crate) fn keep_schema(config: &mut ConnectionConfig, current: &ConnectionCon
             ..
         },
     ) = (&mut *config, current)
-        && path == was
     {
+        // Two different files can both have no explicitly picked catalog.
+        // Their schemas still belong to different databases.
+        if path != was {
+            return;
+        }
         *database = picked.clone();
     }
     if let (ConnectionConfig::External(next), ConnectionConfig::External(previous)) =
@@ -2155,6 +2154,9 @@ pub(crate) fn placeholders(target: Target) -> Placeholders {
     Placeholders {
         name: match (target.fields(), plugin) {
             (Fields::ConnectionString, Some(plugin)) => external_name(plugin, engine),
+            (Fields::File, _) if target.is_temporary_database("") => {
+                "DuckDB or the file name".into()
+            }
             (Fields::File, _) => "Named after the file".into(),
             _ => hints.name.into(),
         },
@@ -3034,6 +3036,8 @@ mod tests {
 
         let duckdb = |path: &str| ConnectionConfig::duckdb(path.into(), 0);
         let mut picked = duckdb("/data/dev.duckdb");
+        assert_eq!(kept(&picked, duckdb("/data/dev.duckdb")), sales);
+        assert_eq!(kept(&picked, duckdb("/data/prod.duckdb")), None);
         picked.set_database("other".into());
         picked.set_schema(Some("sales".into()));
         let saved = |mut saved: ConnectionConfig| {
@@ -3334,7 +3338,7 @@ mod tests {
         );
         assert_eq!(
             placeholders(Target::built_in(Engine::DuckDb)).path,
-            "Blank for a database in memory"
+            "Leave blank for a temporary database"
         );
         assert_eq!(placeholders(Target::built_in(Engine::Snowflake)).port, "");
     }

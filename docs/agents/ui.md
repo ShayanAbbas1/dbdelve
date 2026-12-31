@@ -92,9 +92,9 @@ Filter Tables (a schema row's menu entry, the database row's where it holds the 
 
 It also does **not** ship the icons its `IconName` names: those are Lucide file
 paths with no files behind them. `src/icons.rs` is DBDelve's `AssetSource`: it
-serves the same paths from `icondata_lu` in memory, so nothing is vendored and
-the library's own widgets get their icons from it too. Add a row to `ICONS`
-when something needs one; an unlisted path draws nothing.
+serves Lucide paths from `icondata_lu` in memory, including those used by
+the library's own widgets. Add a row to `ICONS` for a new Lucide path.
+An unlisted path draws nothing.
 
 Its `Button` is worth using for the mechanism (tooltip, focus ring, disabled
 gate) and nothing else. **Never construct one directly**: go through
@@ -479,6 +479,190 @@ moves it.
   row holds the keyboard, as it does for Table, so the window's chords
   (`secondary-shift-m` back to Table among them) keep working.
 
+## Agent panel and snapshots
+
+The agent panel and saved chart snapshots share the workspace's right split.
+Keep its `ResizableState` on the workspace so a drag survives closing either
+panel. The agent panel inherits the window frost like the sidebar. Keep
+the data tint on code samples and on the composer in glass themes to
+preserve the user's opacity setting. On opaque themes, use a raised card
+for the composer. Let the picker labels wrap onto another row before
+they crowd the send or stop button.
+
+Dashboard pages use the editor's panel tint over the window frost and
+cards use the results tint. Keep both panes on the same surfaces. Luau
+shape opacity is independent of window opacity. Leave the text and chart
+marks at their own opacity and give tooltips a solid backing.
+
+The panel uses GPUI Base’s Markdown view for replies. Its code block
+renderer shares the editor grammars and shows invisible characters.
+Use the same Luau grammar for fenced code, dashboard proposals, tool
+approvals and the source editor. When a paste or undo switches between
+JSON and Luau, change the highlighter on the existing editor to retain
+focus and undo history.
+Copy the original snippet only after the closing fence arrives. Keep
+response copying and proposal validation on the original turn text so
+display formatting cannot alter either. Messages can contain query
+results, so never load embedded images. Only a user click can open a
+web link.
+
+With AI Features enabled, Toggle Agent Panel (`secondary-i`) opens the
+composer or returns to the active tab. A confirmed palette row normally
+requests editor focus, so opening the panel cancels that request. The
+composer consumes Run, Explain, Format and Apply Edits to keep its shortcuts
+from operating on the query beside it.
+
+The first opening checks installed agents concurrently. Prefer a signed-in
+Codex or Claude Code account, then native ACP commands, then separately
+installed connectors. Break ties in catalog order. The picker indicates
+installation alone for OpenCode, Cursor, Antigravity and GitHub Copilot.
+Use the standard agent icon and the provider name. Subsequent checks are
+for the selected provider alone. Replacing a probe cancels its delivery
+so a slow reply cannot overwrite a provider choice. Account checks keep
+the draft, clear permissions if the account changes and never start a
+conversation. Native CLI API key billing requires an explicit choice.
+Only a signed-out Codex or Claude Code CLI offers Sign in. Clicking it
+starts a cancellable CLI process. The CLI handles the browser callback.
+Always recheck status after completion, even on a successful exit.
+
+Keep Custom ACP out of automatic discovery and account checks. Store one
+launch configuration in memory per workspace. Only the display name belongs
+in history. Test connection may initialize an empty session without MCP,
+attachments or a prompt. Use agent clears provider-specific state and
+database grants even when replacing another custom command. Only an explicit
+Test or Send may launch the configured executable.
+
+Chat history keeps only completed question and answer text with the
+agent label. The default store belongs to the panel and lives in memory.
+Only an explicit retention confirmation may copy it to disk. Serialize
+SQLite work on the blocking pool and use the saved exchange count for
+conflict checks. Interrupted turns never advance that count. An expired
+or deleted conversation must never be recreated by a late response.
+Restoring text cannot restore provider sessions, billing, database grants,
+attachments, result references or runnable actions. Sharing prior messages
+requires a fresh opt-in on the next send. Clear it on provider changes.
+Within history, Escape backs out of the current edit before returning to
+the composer and Enter in search opens the first current match.
+
+Database tools start off for each conversation. A provider change, retry or
+new chat clears the grant together with its session. Hiding the panel keeps
+the conversation and its scope. The composer’s database picker captures
+a set of profile IDs before the first message. Even the choice to include
+all listed connections cannot include a later grant. Check the set before
+dispatching named calls, listing connections, attaching result columns or
+sending dashboard context. Standalone clients retain their independent
+access. Do not infer access from the active tab.
+
+Choose the model when creating a conversation. Keep the exact ID separate
+from its display name. The model reported by a running session is for
+display only, since reusing it would pin an alias or a CLI default to a
+particular version. If the adapter cannot
+select it, let the user restore their question without attachments.
+Native Codex and Claude Code requests for our own tools have a
+distinct permission event. Auto-approve forwards that event to the bridge
+where the connection restrictions, SQL gate and AI policy still apply.
+An external ACP permission request always needs its own decision.
+
+Both MCP paths advertise dashboard tools. A result ID identifies a
+delivered snapshot in the last 12 eligible reads of a conversation or
+a single external MCP session. The shim does not keep a socket open
+between calls. Retire the least recent writer when a ninth session needs
+space, including in the outstanding delivery queue. For external
+reads only preview requests capture results. Check the private shim
+session, active shared connection, database, schema and permissions
+again when using a result. JSON can follow the Open tabs policy. For
+a new Luau tool call, run visual::evaluate once on a blocking worker with
+only the delivered cells from the budgeted reply. Never include retained
+rows or full-run errors in the test report. Revalidate the session, target,
+grants and receipts on return and on approval. Script errors end the call.
+Report card errors but allow opening. Chat replies immediately and offers
+the last proposal after successful turn completion. External MCP holds
+the original call through Open dashboard, dismissal or expiry and attaches
+the sample report to the reply. Hangup withdraws it. Fences skip testing.
+Only an explicit Ask agent to fix action drafts full-run errors for review
+in the originating chat.
+
+Live editing is an explicit grant for the open tab and current target.
+It authorizes inspection and in-place edits, including running revised
+Luau against snapshot rows. Recheck the grant and revision after worker
+evaluation. Refuse conflicting or invalid updates without mutating the
+tab. Keep layout undo independent from filter history. Do not persist
+a grant, put source or results in the audit log, or send display data as
+ambient prompt context.
+
+## Dashboard navigation
+
+A card shows a row count only where each row is a mark of its own
+(`Canvas::shown_row_label`). An agent usually groups in SQL, so "1 row" on a
+total reads as the data behind it. Agents still get every count through
+inspection. Name a dataset to the user as "Dataset 1", by its layout index,
+and only where a column name alone is ambiguous. A card on rows a script computed
+looks like any other: how a number was made is for the layout, not a badge.
+
+Interactive dashboards live in ordinary object tabs. Each tab owns its
+snapshot, editor and selections. Switching tabs, opening a saved board and
+splitting the pane never run its SQL. Only the focused copy of a mirrored
+tab mounts the editor and range controls because those widgets keep their
+own focus and measured bounds. Refresh opens a review. Completion finds
+the original tab by its unique pending revision even if another tab is in
+front. Compare the confirmed scope revision as well as the profile and
+target names. Switching databases or schemas invalidates pending refreshes
+and live editing grants, even when the user switches back. Keep every
+SQL statement reachable by scrolling the review while leaving the action
+buttons in view.
+
+A repeat interval requires a new SQL review. Keep the one-shot timer,
+confirmed scope and exact approved sources on the open studio. Re-arm on
+success, skip hidden tabs, and send each round through the same refresh
+path. Dropping the schedule cancels the wait. An in-flight round can finish
+but cannot restart it. No schedule is persisted or granted to an agent.
+
+A dashboard stays out of the profile’s restored catalog objects. A saved one
+left open is kept by name in `open_boards`, its own list because an older
+build would open it among `open_objects` as a table and query it. The name is
+the one it was saved under (`Studio::saved_name`), never the title. It comes
+back as a tab holding only that name. `Workspace::reopen_front_board` reads
+the rows off the UI thread the first time the tab is in front, once per
+launch, so a restart pays for one dashboard however many are open. A read
+that fails keeps the name, since the file may be back at the next launch.
+
+**Open script…** replaces the editor's text through `queries::replace_range`,
+so one Undo takes it back, and never applies it. Only Save
+writes snapshots. Load the library when entering Save or Saved boards so a
+confirmation can account for changes made from other tabs, then compare
+the revision again under the profile lock before replacing anything.
+
+Filter history belongs to the current board canvas because selections refer
+to rows in its result snapshots. The header arrows restore selections and
+range endpoints together, using the same local projections as a new filter.
+Keep the two arrows together when the header wraps. Disable unavailable
+directions so the controls stay in the same place while stepping through
+history. Layout changes retain compatible selections and ranges. When
+undo removes a dataset, transfer linked selections to an unambiguous
+matching column and value in the retained snapshots, then coalesce
+adjacent identical history entries.
+
+Luau boards run on a worker after opening, applying, refreshing and
+changing filters or controls. Each canvas has one job. Mark it dirty to
+supersede stale work. Give the VM visible rows and typed values separately.
+Keep widget identities and focus across runs, even after a script fails.
+Validate control IDs, kinds and order on reruns and reconcile selections
+against new options in the declaring call. Include values in filter history,
+commit slider drags on release, bump the revision on change and leave
+selections out of saved boards. Mirrored panes remain read-only. Its output uses separate
+computed projections and validated drawing instructions. Save the script
+and raw snapshots, leaving all computed rows and drawings transient.
+Keep legacy and version 2 library files bounded. Individual version 3
+JSON Lines snapshots store one summary followed by the board. List only
+summaries, stream the selected board, and check all revisions under the
+profile lock before installing changes. Only user-confirmed refreshes can
+use No limit. Keep agent previews and live editing within their own budgets.
+
+Large boards use a GPUI list of variable-height rows. Preserve the first
+visible card when a pane's width changes. Run `benchmark_full_board` in
+release mode with `--ignored --nocapture --test-threads=1` to compare
+layout strategies at 36 cards, eight datasets and 2,000 rows.
+
 ## Animation hazards
 
 The redraw hazard, the one that costs CPU, is in `AGENTS.md`, "GPUI hazards". The rest:
@@ -493,13 +677,14 @@ The redraw hazard, the one that costs CPU, is in `AGENTS.md`, "GPUI hazards". Th
   fade plus translate.
 - **`translateY` is a relative-position inset** applied after layout, so siblings
   do not shift.
-- **`.hover()` snaps with no transition**, so hover states are instant
-  everywhere. A colour fade would have to be hand-driven from a wall clock.
+- **`.hover()` snaps with no transition.** Components can animate their
+  own pointer feedback separately. The dashboard range slider uses
+  gpui-component's `ThumbRing` spring on hover and press, independently
+  of the board's `animate` setting.
 
 ## Animation
 
-There is no motion system of DBDelve's own: no transitions, no shared easing
-curves, and hover states are instant. These things move:
+DBDelve has no shared throttled clock for repeating animations.
 
 - **Query progress** in the results pane and status bar uses the same elapsed
   clock and Cancel button (`views::render_running`). The clock updates once a
@@ -512,6 +697,29 @@ curves, and hover states are instant. These things move:
   an arriving tile notifies it.
 - **The row panel's "copied" check** fades in once over 150ms. It does not
   repeat, so it is not the redraw hazard in `AGENTS.md`.
+- **Dashboard charts and pinned snapshots** (`workspace/chart_motion.rs`)
+  share one clock per dashboard. Chart cards fade and rise on open in
+  up to 340 ms. Reprojected charts move together for 240 ms after a
+  filter change. A slider drag waits for release. Virtual rows sample
+  the current frame, so scrolling does not restart the clock. Explicit
+  `"animate": false` in JSON or `animate = false` in Luau skips board motion.
+- **The chat composer** rises into place over 200 ms and eases the focus
+  border and tint over 140 ms. Typing does not replay the entrance.
+  Reduced motion skips both the composer and dashboard transitions.
+- **Dashboard KPIs and rankings** (`workspace/boards/motion.rs` and
+  `rich.rs`) also interpolate for up to 250 ms when animation is enabled.
+  A drag retargets from the visible value.
+  Numeric KPIs keep their key across redraws and counts stay integral.
+  Ratio cards divide paired sums for the current selection, category or
+  heatmap cell before rendering. An undefined ratio removes a ranking
+  entry or leaves a dash on a KPI or heatmap. A dash has no click target.
+  Ranking bars interpolate widths only when the same categories keep
+  their positions, signs and baseline. Compare original cell values for
+  groups and source rows for ungrouped data. Changes to order, labels,
+  tooltips and click targets take effect immediately. First values
+  and values after gaps also appear immediately. With `reduce_motion`,
+  all changes are immediate. No transition repeats or runs SQL or Luau
+  per frame.
 - **The welcome surface's entrance** (`workspace/welcome.rs`), approved for
   that screen alone. The mark, the title, the card and the engine tiles fade
   and rise a few pixels into place (opacity and a relative `top`, never

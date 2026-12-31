@@ -93,15 +93,24 @@ pub(crate) struct Profile {
     /// connect and a changed timeout end the old one.
     pub(crate) idle_task: Option<gpui::Task<()>>,
     /// Whether an agent may reach this connection. Off for every profile that
-    /// exists before its owner says otherwise. Read from `profiles.toml` only
-    /// at load, and written only by `Workspace::set_agent_visible`.
+    /// exists before its owner says otherwise. Granted through visibility or
+    /// file confirmation and refreshed from `profiles.toml`.
     pub(crate) agent_visible: bool,
+    pub(crate) chat_files: bool,
+    pub(crate) file_grants: Vec<store::FileGrant>,
+    /// Direct attachments use the same isolated reader as data tabs, without
+    /// creating an editor buffer, running a preview or polluting SQL history.
+    pub(crate) attached_files: Vec<crate::db::data_file::DataFile>,
     pub(crate) confirmed: Vec<Destructive>,
     /// Whether this connection has silenced the prompt before editing rows
     /// restored from an earlier session. Stored as [`STALE_ROWS`] among
     /// `confirmed`'s slugs, which a build without it drops as unknown.
     pub(crate) confirmed_stale: bool,
     pub(crate) generation: u64,
+    /// Dashboard refresh cannot infer where a read ran while a database
+    /// or schema switch was in flight. The revision also catches A → B → A.
+    pub(crate) scope_revision: u64,
+    pub(crate) unconfirmed_scope: Option<u64>,
     pub(crate) state: ProfileState,
     /// Whether the server is known to hold this connection as `mode` says
     /// (`Connection::set_read_only`): set when a connect lands, which fails
@@ -363,6 +372,101 @@ fn explorer_opens_on(
 }
 
 impl Profile {
+    pub(crate) fn reconnectable_files(&self) -> impl Iterator<Item = (&QueryTab, &Path)> {
+        self.session.queries.iter().filter_map(|tab| {
+            let path = tab.data_file_hint()?;
+            (tab.can_reconnect() && path.is_absolute()).then_some((tab, path))
+        })
+    }
+
+    pub(crate) fn agent_files(&self) -> impl Iterator<Item = &crate::db::data_file::DataFile> {
+        self.session
+            .queries
+            .iter()
+            .filter(|tab| tab.file_shared)
+            .filter_map(QueryTab::data_file)
+            .chain(&self.attached_files)
+    }
+
+    /// The names of files still shared that were not there when the app
+    /// started. They are in no other list, so an agent that is not told takes
+    /// the rest for all of them.
+    pub(crate) fn absent_files(&self) -> impl Iterator<Item = String> {
+        self.file_grants
+            .iter()
+            .filter(|grant| !self.agent_files().any(|file| file.path() == grant.path))
+            .map(|grant| crate::sql_file::file_name(&grant.path))
+    }
+
+    /// Whether the user has shared the file at `path`, there now or not.
+    pub(crate) fn shares_file(&self, path: &std::path::Path) -> bool {
+        self.agent_files().any(|file| file.path() == path)
+            || self.file_grants.iter().any(|grant| grant.path == path)
+    }
+
+    pub(crate) fn clear_file_grants(&mut self) {
+        self.attached_files.clear();
+        self.file_grants.clear();
+        for tab in &mut self.session.queries {
+            tab.file_shared = false;
+        }
+    }
+
+    pub(crate) fn agent_refusal(&self) -> Option<&'static str> {
+        if !self.config.lives_with_its_connection() {
+            return None;
+        }
+        if self.agent_files().next().is_some() {
+            return None;
+        }
+        if self
+            .session
+            .queries
+            .iter()
+            .any(|tab| tab.data_file().is_some())
+        {
+            Some(
+                "Share open files in AI Features or attach a file in chat. User-created in-memory tables and views are private.",
+            )
+        } else if self
+            .session
+            .queries
+            .iter()
+            .any(|tab| matches!(tab.source, DataSource::Checking(..)))
+        {
+            Some("Checking a data file. Share it in AI Features when the check finishes.")
+        } else if self
+            .session
+            .queries
+            .iter()
+            .any(|tab| matches!(tab.source, DataSource::Unavailable(..)))
+        {
+            Some("A data file could not be opened. Reconnect the file and share it in AI Features.")
+        } else if self.session.queries.iter().any(QueryTab::can_reconnect) {
+            Some(
+                "After a restart, attach a file in chat or use Reconnect file… to verify it. In-memory tables and views stay private.",
+            )
+        } else {
+            Some(
+                "Attach a file in chat or share an open file in AI Features. User-created in-memory DuckDB tables and views are private.",
+            )
+        }
+    }
+
+    /// Stat only on a request or when opening the picker, never per frame.
+    pub(crate) fn checked_agent_refusal(&self) -> Option<&'static str> {
+        if !self.config.lives_with_its_connection() {
+            return None;
+        }
+        self.agent_refusal().or_else(|| {
+            // One missing file is named in the answers about it. It must not
+            // take the others away.
+            self.agent_files()
+                .all(|file| !file.current())
+                .then_some(crate::db::data_file::FILE_CHANGED)
+        })
+    }
+
     /// A refresh can forget the request while retaining the previous
     /// structure. Only defer a first read, never a replacement for old keys.
     pub(crate) fn structure_after_preview(&self, id: u64) -> bool {
@@ -605,6 +709,25 @@ impl Profile {
         } else {
             None
         }
+    }
+
+    /// Invalidate before dispatch and on rollback. Restoring the requested
+    /// name after a failure does not prove which switch the driver applied.
+    pub(crate) fn invalidate_scope(&mut self) -> u64 {
+        self.scope_revision += 1;
+        self.unconfirmed_scope = Some(self.generation);
+        self.scope_revision
+    }
+
+    pub(crate) fn confirm_scope(&mut self, revision: u64) {
+        if self.scope_revision == revision {
+            self.unconfirmed_scope = None;
+        }
+    }
+
+    /// A fresh connection is independent of a previous session's switches.
+    pub(crate) fn confirmed_scope(&self) -> Option<u64> {
+        (self.unconfirmed_scope != Some(self.generation)).then_some(self.scope_revision)
     }
 
     /// The schema unqualified names resolve in first, where the engine has
@@ -1156,8 +1279,9 @@ impl Profile {
             .session
             .objects
             .iter()
-            // Users and roles is read again from the server, not restored.
-            .filter(|tab| !matches!(tab.body, ObjectBody::Users { .. }))
+            // Boards go in a list of their own, below, and Users and roles is
+            // read afresh.
+            .filter(|tab| !matches!(tab.body, ObjectBody::Users { .. } | ObjectBody::Board(_)))
             .map(|tab| store::StoredObject {
                 active: active == Tab::Object(tab.id),
                 ..tab.stored(engine, cx)
@@ -1167,6 +1291,18 @@ impl Profile {
         // leaves the routines pending: writing either one alone would drop the
         // other half of the session.
         open_objects.extend(self.session.pending_objects.iter().cloned());
+        let open_boards = self
+            .session
+            .objects
+            .iter()
+            .filter_map(|tab| match &tab.body {
+                ObjectBody::Board(board) => Some(store::StoredBoard {
+                    name: board.saved_name()?.to_owned(),
+                    active: active == Tab::Object(tab.id),
+                }),
+                _ => None,
+            })
+            .collect();
 
         // A local file writes no server fields and a server engine writes no
         // path, rather than either writing a blank the loader would have to
@@ -1285,6 +1421,31 @@ impl Profile {
                 .map(|server| server.properties.stored())
                 .unwrap_or_default(),
             agent_visible: self.agent_visible && !self.config.session_only_visibility(),
+            chat_files: self.chat_files && self.config.lives_with_its_connection(),
+            file_grants: if self.agent_visible && self.config.lives_with_its_connection() {
+                self.file_grants
+                    .iter()
+                    .filter(|grant| {
+                        grant.tab.is_none_or(|id| {
+                            self.session.query_tab(id).is_some_and(|tab| {
+                                tab.data_file_hint() == Some(grant.path.as_path())
+                                    && match &tab.source {
+                                        DataSource::Ready(file) => {
+                                            tab.file_shared && file.stamp == grant.stamp
+                                        }
+                                        DataSource::Checking(_, Some(stamp)) => {
+                                            *stamp == grant.stamp
+                                        }
+                                        _ => false,
+                                    }
+                            })
+                        })
+                    })
+                    .cloned()
+                    .collect()
+            } else {
+                Vec::new()
+            },
             confirmed: self
                 .confirmed
                 .iter()
@@ -1316,6 +1477,7 @@ impl Profile {
                 .iter()
                 .map(|tab| tab.stored(self.session.active == Tab::Query(tab.id)))
                 .collect(),
+            open_boards,
             open_objects,
             folders: self
                 .shortcuts
@@ -2590,6 +2752,7 @@ impl Session {
                 ObjectBody::Relation { query, .. } | ObjectBody::Users { query, .. } => Some(query),
                 ObjectBody::Routine(_)
                 | ObjectBody::Structure { .. }
+                | ObjectBody::Board(_)
                 | ObjectBody::Diagram { .. } => None,
             },
         }
@@ -2609,6 +2772,7 @@ impl Session {
                 ObjectBody::Relation { results, .. } => Some(results),
                 ObjectBody::Routine(_)
                 | ObjectBody::Structure { .. }
+                | ObjectBody::Board(_)
                 | ObjectBody::Diagram { .. }
                 | ObjectBody::Users { .. } => None,
             },
@@ -2715,7 +2879,7 @@ impl Session {
         match self.shown_view(cx) {
             ResultView::Table => None,
             ResultView::Json => Some(Focus::Json(self.json_results()?.editor.clone())),
-            ResultView::Compare | ResultView::Map => {
+            ResultView::Chart | ResultView::Compare | ResultView::Map => {
                 Some(Focus::ViewSwitch(self.view_focus.clone()))
             }
         }
@@ -2777,6 +2941,7 @@ impl Session {
                 ObjectBody::Relation { results, .. } => Some(results),
                 ObjectBody::Routine(_)
                 | ObjectBody::Structure { .. }
+                | ObjectBody::Board(_)
                 | ObjectBody::Diagram { .. }
                 | ObjectBody::Users { .. } => None,
             },
@@ -2818,6 +2983,7 @@ impl Session {
                     }
                     ObjectBody::Routine(_)
                     | ObjectBody::Structure { .. }
+                    | ObjectBody::Board(_)
                     | ObjectBody::Diagram { .. } => None,
                 }),
         };
@@ -2832,6 +2998,7 @@ impl Session {
                 ObjectBody::Relation { sorting, .. } => Some(sorting),
                 ObjectBody::Routine(_)
                 | ObjectBody::Structure { .. }
+                | ObjectBody::Board(_)
                 | ObjectBody::Diagram { .. }
                 | ObjectBody::Users { .. } => None,
             },
@@ -2845,6 +3012,7 @@ impl Session {
                 ObjectBody::Relation { sorting, .. } => Some(sorting),
                 ObjectBody::Routine(_)
                 | ObjectBody::Structure { .. }
+                | ObjectBody::Board(_)
                 | ObjectBody::Diagram { .. }
                 | ObjectBody::Users { .. } => None,
             },
@@ -2904,6 +3072,7 @@ impl Session {
                 ObjectBody::Relation { edit_mode, .. } => Some(edit_mode),
                 ObjectBody::Routine(_)
                 | ObjectBody::Structure { .. }
+                | ObjectBody::Board(_)
                 | ObjectBody::Diagram { .. }
                 | ObjectBody::Users { .. } => None,
             },
@@ -2925,6 +3094,7 @@ impl Session {
                 ObjectBody::Relation { results, .. } => Some(results),
                 ObjectBody::Routine(_)
                 | ObjectBody::Structure { .. }
+                | ObjectBody::Board(_)
                 | ObjectBody::Diagram { .. }
                 | ObjectBody::Users { .. } => None,
             }))
@@ -2947,6 +3117,7 @@ impl Session {
                 | ObjectBody::Users { query, results, .. } => Some((query, results.clone())),
                 ObjectBody::Routine(_)
                 | ObjectBody::Structure { .. }
+                | ObjectBody::Board(_)
                 | ObjectBody::Diagram { .. } => None,
             },
         }
@@ -3208,6 +3379,7 @@ pub(crate) enum Focus {
     KeyTree(gpui::FocusHandle),
     Structure(Entity<TableState<StructureGrid>>),
     Diagram(gpui::FocusHandle),
+    BoardEditor(gpui::FocusHandle),
     /// The Users and roles list, which takes its own keys.
     Users(gpui::FocusHandle),
     /// The window itself, for a surface with nothing in it to type into. Not a
@@ -3223,6 +3395,7 @@ pub(crate) enum ResultView {
     #[default]
     Table,
     Json,
+    Chart,
     /// Every row's value of one spatial column, on one map.
     Map,
     Compare,
@@ -3230,13 +3403,20 @@ pub(crate) enum ResultView {
 
 impl ResultView {
     /// In the switch's order.
-    pub(crate) const ALL: [Self; 4] = [Self::Table, Self::Json, Self::Map, Self::Compare];
+    pub(crate) const ALL: [Self; 5] = [
+        Self::Table,
+        Self::Json,
+        Self::Chart,
+        Self::Map,
+        Self::Compare,
+    ];
 
     /// The switch's word for it, which also names its debug selector.
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Table => "Table",
             Self::Json => "JSON",
+            Self::Chart => "Chart",
             Self::Map => "Map",
             Self::Compare => "Compare",
         }
@@ -3246,6 +3426,7 @@ impl ResultView {
         match self {
             Self::Table => crate::icons::icon::TABLE,
             Self::Json => crate::icons::icon::QUERIES_MONGO,
+            Self::Chart => crate::icons::icon::CHART,
             Self::Map => crate::icons::icon::MAP,
             Self::Compare => crate::icons::icon::PIN,
         }
@@ -3255,7 +3436,7 @@ impl ResultView {
     /// table, the view every chord flips back to, has none of its own.
     pub(crate) fn binding(self) -> Option<&'static str> {
         match self {
-            Self::Table | Self::Compare => None,
+            Self::Table | Self::Chart | Self::Compare => None,
             Self::Json => Some("toggle_json_results"),
             Self::Map => Some("toggle_map_results"),
         }
@@ -3267,6 +3448,7 @@ impl ResultView {
         match self {
             Self::Table => "as a table",
             Self::Json => "as JSON",
+            Self::Chart => "as a chart",
             Self::Map => "on a map",
             Self::Compare => "in comparison view",
         }
@@ -3284,6 +3466,7 @@ impl ResultView {
 #[derive(Default)]
 pub(crate) struct ResultViews {
     pub(crate) shown: ResultView,
+    pub(crate) chart: Option<Box<crate::workspace::Chart>>,
     pub(crate) json: Option<crate::views::JsonResults>,
     pub(crate) map: Option<crate::workspace::ResultMap>,
     pub(crate) comparison: Option<Box<crate::workspace::Comparison>>,
@@ -4214,6 +4397,18 @@ impl EditMode {
     }
 }
 
+/// Only Ready participates in the separate file-sharing confirmation.
+/// A legacy scratch tab has no path hint and must go through the picker.
+pub(crate) enum DataSource {
+    None,
+    Reconnect(Option<PathBuf>),
+    // A temporarily missing drive must not erase the identity we can retry
+    // on the next launch. This is never an agent grant.
+    Unavailable(PathBuf, Option<String>),
+    Checking(PathBuf, Option<String>),
+    Ready(crate::db::data_file::DataFile),
+}
+
 /// One query buffer, and everything that belongs to it.
 ///
 /// There used to be exactly one of these per profile, held directly on
@@ -4224,6 +4419,10 @@ impl EditMode {
 /// another's result in its grid.
 pub(crate) struct QueryTab {
     pub(crate) id: u64,
+    /// Restored local associations must be reverified independently of SQL.
+    /// Access for agents requires a separate, matching grant.
+    pub(crate) source: DataSource,
+    pub(crate) file_shared: bool,
     pub(crate) editor: Entity<EditorState>,
     pub(crate) results: Entity<TableState<ResultGrid>>,
     pub(crate) query: QueryState,
@@ -4751,6 +4950,29 @@ pub(crate) fn runs_at_once(engine: Engine, mode: Mode, statements: &[&str]) -> b
 }
 
 impl QueryTab {
+    pub(crate) fn data_file(&self) -> Option<&crate::db::data_file::DataFile> {
+        match &self.source {
+            DataSource::Ready(file) => Some(file),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn can_reconnect(&self) -> bool {
+        matches!(
+            self.source,
+            DataSource::Reconnect(_) | DataSource::Unavailable(..)
+        )
+    }
+
+    pub(crate) fn data_file_hint(&self) -> Option<&Path> {
+        match &self.source {
+            DataSource::Ready(file) => Some(file.path()),
+            DataSource::Reconnect(hint) => hint.as_deref(),
+            DataSource::Checking(path, _) | DataSource::Unavailable(path, _) => Some(path),
+            DataSource::None => None,
+        }
+    }
+
     fn grids(&self) -> impl Iterator<Item = &Entity<TableState<ResultGrid>>> {
         std::iter::once(&self.results)
             .chain(self.lent.iter().map(|(grid, _)| grid))
@@ -4947,9 +5169,20 @@ impl QueryTab {
             notice,
             scratch_unread,
         } = stored_text(profile_id, stored);
+        // Older builds saved only a scratch buffer. Offer the picker on
+        // nonempty restored scratch tabs without interpreting their SQL.
+        let reconnect = stored.data_file_hint.is_some() || (file.is_none() && !text.is_empty());
         let mut tab = Self::new(
             profile_id, stored.id, text, file, engine, sorting, row_limit, window, cx,
         );
+        if reconnect {
+            tab.source = match (&stored.data_file_hint, &stored.data_file_stamp) {
+                (Some(path), Some(stamp)) if tab.file.is_none() && engine == Engine::DuckDb => {
+                    DataSource::Checking(path.clone(), Some(stamp.clone()))
+                }
+                _ => DataSource::Reconnect(stored.data_file_hint.clone()),
+            };
+        }
         tab.scratch_unread = scratch_unread;
         tab.queued_results = stored.queued_results;
         // Kept as written, and handed to the driver as data on the first
@@ -5002,6 +5235,8 @@ impl QueryTab {
             results: result_grid::new_grid(window, cx),
             query: QueryState::Idle,
             file,
+            source: DataSource::None,
+            file_shared: false,
             dirty,
             scratch_unread: false,
             last_query: None,
@@ -5054,6 +5289,15 @@ impl QueryTab {
             id: self.id,
             name: None,
             path: self.file.as_ref().map(|file| file.path.clone()),
+            data_file_stamp: match &self.source {
+                DataSource::Ready(file) => Some(file.stamp.clone()),
+                DataSource::Checking(_, stamp) | DataSource::Unavailable(_, stamp) => stamp.clone(),
+                _ => None,
+            },
+            data_file_hint: self
+                .data_file_hint()
+                .filter(|p| p.to_str().is_some())
+                .map(Path::to_owned),
             active,
             // The live queue is the truth once there is one; until the tab is
             // hydrated, what was written last time is.
@@ -5124,6 +5368,7 @@ impl ObjectTab {
     /// a diagram's schema, since a diagram's own name is kept blank.
     pub(crate) fn label(&self) -> &str {
         match &self.body {
+            ObjectBody::Board(board) => board.title(),
             ObjectBody::Diagram { .. } => &self.schema,
             ObjectBody::Relation { .. }
             | ObjectBody::Routine(_)
@@ -5140,6 +5385,7 @@ impl ObjectTab {
             ObjectBody::Relation { filter, .. } => filter,
             ObjectBody::Routine(_)
             | ObjectBody::Structure { .. }
+            | ObjectBody::Board(_)
             | ObjectBody::Diagram { .. }
             | ObjectBody::Users { .. } => "",
         }
@@ -5155,6 +5401,7 @@ impl ObjectTab {
                 .collect(),
             ObjectBody::Routine(_)
             | ObjectBody::Structure { .. }
+            | ObjectBody::Board(_)
             | ObjectBody::Diagram { .. }
             | ObjectBody::Users { .. } => Vec::new(),
         }
@@ -5163,7 +5410,8 @@ impl ObjectTab {
     pub(crate) fn stored(&self, engine: Engine, cx: &gpui::App) -> store::StoredObject {
         let diagram_view = match &self.body {
             ObjectBody::Diagram { view, .. } => Some(view.read(cx).stored()),
-            ObjectBody::Relation { .. }
+            ObjectBody::Board(_)
+            | ObjectBody::Relation { .. }
             | ObjectBody::Routine(_)
             | ObjectBody::Structure { .. }
             | ObjectBody::Users { .. } => None,
@@ -5178,6 +5426,7 @@ impl ObjectTab {
                 ObjectBody::Structure { origin, .. } => origin.clone(),
                 ObjectBody::Relation { .. }
                 | ObjectBody::Routine(_)
+                | ObjectBody::Board(_)
                 | ObjectBody::Diagram { .. }
                 | ObjectBody::Users { .. } => None,
             },
@@ -5477,6 +5726,9 @@ pub(crate) enum ObjectBody {
         origin: Option<String>,
     },
     Routine(OpenRoutine),
+    /// A bounded snapshot with its own filters and layout editor. Only explicit
+    /// saves go into the board library, never the restored catalog tabs.
+    Board(Box<crate::workspace::Studio>),
     /// A schema's ER diagram. One per schema: the table in focus and where
     /// the cards are are the view's state, not the tab's identity.
     Diagram {
@@ -7776,6 +8028,8 @@ mod tests {
             schema: None,
             saved_hash: None,
             kept_mine: false,
+            data_file_stamp: None,
+            data_file_hint: None,
             asking: false,
         };
         let adopted = adopted(
@@ -7820,6 +8074,8 @@ mod tests {
                 schema: None,
                 saved_hash: None,
                 kept_mine: false,
+                data_file_stamp: None,
+                data_file_hint: None,
                 asking: false,
             };
 
@@ -7845,6 +8101,8 @@ mod tests {
                 schema: None,
                 saved_hash: None,
                 kept_mine: false,
+                data_file_stamp: None,
+                data_file_hint: None,
                 asking: false,
             };
             let StoredText {
@@ -7892,6 +8150,8 @@ mod tests {
                 schema: None,
                 saved_hash: None,
                 kept_mine: false,
+                data_file_stamp: None,
+                data_file_hint: None,
                 asking: false,
             };
             let scratch = store::query_directory("dev")
@@ -7944,6 +8204,8 @@ mod tests {
                 schema: None,
                 saved_hash: None,
                 kept_mine: false,
+                data_file_stamp: None,
+                data_file_hint: None,
                 asking: false,
             };
 
@@ -8265,6 +8527,8 @@ mod tests {
                     schema: None,
                     saved_hash: None,
                     kept_mine: false,
+                    data_file_stamp: None,
+                    data_file_hint: None,
                     asking: false,
                 })
                 .collect::<Vec<_>>()

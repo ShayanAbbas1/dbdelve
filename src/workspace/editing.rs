@@ -94,6 +94,7 @@ impl Workspace {
                     } => (structure, results),
                     ObjectBody::Structure { .. }
                     | ObjectBody::Routine(_)
+                    | ObjectBody::Board(_)
                     | ObjectBody::Diagram { .. }
                     | ObjectBody::Users { .. } => return,
                 };
@@ -3781,41 +3782,43 @@ impl Short {
 
     /// What the tab is showing, as one sentence.
     pub(crate) fn situation(&self) -> String {
-        let count = |rows: usize| group_thousands(rows as u64);
+        use crate::ui::rows_label;
         match *self {
             Short::Streaming => "Rows are still arriving.".to_string(),
+            Short::Stopped(db::Stopped::AtLimit, 1)
+            | Short::Page {
+                showing: 1,
+                offset: 0,
+            } => "The row limit restricts this tab to the first row.".into(),
             Short::Stopped(db::Stopped::AtLimit, showing) | Short::Page { showing, offset: 0 } => {
                 format!(
-                    "This tab is showing the first {} rows, the row limit.",
-                    count(showing)
+                    "This tab is showing the first {}, the row limit.",
+                    rows_label(showing)
                 )
             }
             Short::Stopped(db::Stopped::Cancelled, showing) => format!(
-                "This tab is showing the {} rows that arrived before the statement was cancelled.",
-                count(showing)
+                "This tab is showing the {} that arrived before the statement was cancelled.",
+                rows_label(showing)
             ),
             Short::Capped {
                 showing,
                 total,
-                snapshot: true,
-            } => format!(
-                "This tab is showing {} of {} rows from a snapshot.",
-                count(showing),
-                count(total)
-            ),
-            Short::Capped {
-                showing,
-                total,
-                snapshot: false,
-            } => format!(
-                "This tab is showing {} of {} rows, the row limit.",
-                count(showing),
-                count(total)
-            ),
+                snapshot,
+            } => {
+                let detail = if snapshot {
+                    " from a snapshot"
+                } else {
+                    ", the row limit"
+                };
+                format!(
+                    "This tab is showing {}{detail}.",
+                    row_readout(showing, total)
+                )
+            }
             Short::Page { showing, offset } => format!(
-                "This tab is showing a page of {} rows, from row {}.",
-                count(showing),
-                count(offset + 1)
+                "This tab is showing a page of {}, from row {}.",
+                rows_label(showing),
+                group_thousands(offset.saturating_add(1) as u64)
             ),
         }
     }
@@ -4000,8 +4003,20 @@ const NOT_ONE_ROW: &str =
 
 #[cfg(test)]
 mod tests {
-    use super::{lone_verification, typed_page};
+    use super::{Short, lone_verification, typed_page};
     use crate::{db::Engine, db::StepKind, sql};
+
+    #[test]
+    fn single_row_limit_warnings_describe_the_page_or_cancelled_read() {
+        let page = |offset| Short::Page { showing: 1, offset }.situation();
+        assert!(page(0).contains("first row"));
+        assert!(page(2).contains("1 row, from row 3"));
+        assert!(
+            Short::Stopped(crate::db::Stopped::Cancelled, 1)
+                .situation()
+                .contains("1 row that arrived")
+        );
+    }
 
     /// A lone `INSERT` and a lone `DELETE` the writers produce are accepted by
     /// `lone_verification` on every engine that verifies an apply, since a

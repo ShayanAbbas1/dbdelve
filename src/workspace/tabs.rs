@@ -369,6 +369,10 @@ impl Workspace {
                 .editor
                 .focus_handle(cx)
                 .focus(window, cx),
+            ResultView::Chart => {
+                result_views.chart.get_or_insert_default();
+                view_focus.focus(window, cx);
+            }
             ResultView::Map | ResultView::Compare => view_focus.focus(window, cx),
         }
         session.editor_needs_focus = false;
@@ -1027,6 +1031,7 @@ impl Workspace {
             }
             other => self.split = other,
         }
+        cx.notify();
         selected
     }
 
@@ -2190,6 +2195,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.board_leave.is_some() {
+            self.cancel_board_leave(cx);
+            return;
+        }
         // A menu open from a dropdown or a cell closes on its own `escape`,
         // which this unscoped binding would otherwise beat to it and take
         // the dialog or form under the menu down instead.
@@ -2407,6 +2416,10 @@ impl Workspace {
             cx.notify();
             return;
         }
+        if self.board().is_some_and(Studio::can_go_back) && !self.chat_input_focused(window, cx) {
+            self.close_board(window, cx);
+            return;
+        }
         // From the rows back to the statement above them. The grid itself, not
         // a cell's open input, which is a descendant of it and whose `escape`
         // cancels the edit.
@@ -2487,6 +2500,7 @@ impl Workspace {
             Focus::Structure(grid) => grid.focus_handle(cx).focus(window, cx),
             Focus::KeyTree(handle)
             | Focus::Diagram(handle)
+            | Focus::BoardEditor(handle)
             | Focus::Users(handle)
             | Focus::ViewSwitch(handle) => handle.focus(window, cx),
             Focus::Buffer(editor) | Focus::Json(editor) => {
@@ -2558,7 +2572,7 @@ impl Workspace {
             ObjectBody::Diagram { view, .. } => {
                 Some(Focus::Diagram(view.read(cx).focus_handle().clone()))
             }
-            ObjectBody::Routine(_) | ObjectBody::Users { .. } => None,
+            ObjectBody::Board(_) | ObjectBody::Routine(_) | ObjectBody::Users { .. } => None,
         }
     }
 
@@ -2765,7 +2779,12 @@ impl Workspace {
         true
     }
 
-    fn close_tabs(&mut self, mut tabs: Vec<Tab>, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn close_tabs(
+        &mut self,
+        mut tabs: Vec<Tab>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.palette.is_some() {
             return;
         }
@@ -2799,7 +2818,7 @@ impl Workspace {
             return;
         }
         tabs.retain(|tab| !self.close_shared_view(*tab, window, cx));
-        if tabs.is_empty() {
+        if tabs.is_empty() || self.hold_tab_boards(&tabs, cx) {
             return;
         }
         let (mut dirty, clean): (Vec<Tab>, Vec<Tab>) = tabs
@@ -2918,6 +2937,9 @@ impl Workspace {
             return;
         }
         if self.held_for_shared_close(&[tab], cx) || self.close_shared_view(tab, window, cx) {
+            return;
+        }
+        if self.hold_tab_boards(&[tab], cx) {
             return;
         }
         if !self.held_for_edits(tab, AfterEdits::Close { deleting: None }, cx) {

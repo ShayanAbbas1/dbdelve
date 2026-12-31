@@ -146,6 +146,27 @@ engines above. Driver availability and features vary by platform.
   `.sql` file opens in a new query tab on the connection you're on, and runs
   only when you run it.
 
+- **Build a dashboard from local files in chat.** With AI Features on,
+  use the paperclip or paste a path like `~/Downloads/sales.csv` in a
+  message. Use `/file` followed by a path on its own line for unusual names.
+  Choose CSV, TSV, text, JSON, JSON Lines, Parquet, Excel or ODS files.
+  Delimited text and JSON can also be compressed with gzip or Zstandard.
+  Check the resolved paths, choose **Share this session** or **Share & remember**,
+  then send your question. All connected agents can query the shared files
+  read-only. File names and rows may leave your device.
+  Remove files in **Settings → AI Features**.
+- **Continue after a restart.** Unchanged data tabs reconnect automatically.
+  For tab sharing, select **Keep sharing unchanged files after restart**.
+  Remembered chat attachments are available from the **Use** button in chat.
+  Save conversations separately in **Chat history → Keep chats**, then open
+  the conversation and choose whether to include earlier messages.
+
+- **Keep DuckDB tables between sessions.** Choose **Create new database** in
+  the DuckDB connection form or open an existing database file. Leave the
+  path blank for a temporary database whose tables disappear on disconnect.
+  For sensitive data, choose a private folder. DuckDB writes recovery files
+  beside the database, and their permissions can differ from the database’s.
+
 - **Inspect server activity.** Search for [Server Reports](docs/server-reports.md)
   to see active sessions or find which sessions are blocking others. Each
   report opens as SQL in a fresh tab for you to review and run.
@@ -164,6 +185,27 @@ engines above. Driver availability and features vary by platform.
   SQLite, Turso, DuckDB, Snowflake and Oracle.
 
   ![The ER diagram of the public schema: accounts in focus, joined to orders by a one-to-many edge, the rest of the tables dimmed, and a minimap in the corner](assets/screenshots/diagram.png)
+
+- **Chart the result on screen.** Open **Chart** on a table preview or a
+  query result. Pick a bar, line, area or scatter chart, then save snapshots together on
+  the connection's dashboard. Charts use up to 256 points or categories
+  from the first 2,000 fetched rows.
+  Choose **New board** to open a dashboard tab with linked filters, KPIs,
+  multi-series lines, heatmaps and maps. [Define a dashboard in JSON or Luau](docs/visualizations.md).
+
+- **Ask your own agent to build a dashboard.** With AI Features enabled,
+  press **Cmd+I** on macOS or **Ctrl+I** elsewhere to open the
+  [agent panel](docs/install.md#agent-conversations). Drag its left edge to
+  resize it. DBDelve detects installed Codex, Claude Code, OpenCode,
+  Antigravity, Cursor and GitHub Copilot CLIs. It can show your Codex or Claude Code
+  account before you send a message. Choose [Custom ACP](docs/install.md#custom-acp-provider)
+  to use another local agent that supports ACP over stdio.
+  Choose a database and type `@` to attach tables, views or other objects.
+  Attach a result’s column names and types, describe the charts you want and
+  review the proposed layout. DBDelve draws it locally from the fetched rows.
+  Choose a model before sending. With database tools on, native Codex and
+  Claude Code can follow your existing approval policy automatically.
+  Your installed agent handles sign-in and billing.
 
 - **See spatial data on a map.** A PostGIS `geometry` or `geography` value
   draws on a map in the row panel, and the Map view draws a column's every
@@ -279,7 +321,7 @@ hold hostnames, database names and anything a database driver logs.
 Copyright (C) 2026 Shayan Abbas and contributors, licensed under the
 [GPL-3.0](LICENSE). Code contributed before the switch was released under the
 [MIT License](licenses/MIT-dbdelve.txt), and that notice still applies to it.
-Third-party font and theme licenses are in [NOTICES.md](NOTICES.md).
+Third-party font, theme and icon licenses are in [NOTICES.md](NOTICES.md).
 
 ## Sponsors
 

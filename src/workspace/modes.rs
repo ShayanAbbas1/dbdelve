@@ -61,6 +61,7 @@ impl Workspace {
                     ObjectBody::Users { query, .. } => matches!(query, QueryState::Running { .. }),
                     ObjectBody::Routine(_)
                     | ObjectBody::Structure { .. }
+                    | ObjectBody::Board(_)
                     | ObjectBody::Diagram { .. } => false,
                 }));
         if busy && (regate || (mode == Mode::ReadOnly) != (profile.mode == Mode::ReadOnly)) {

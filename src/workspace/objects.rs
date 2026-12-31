@@ -341,6 +341,10 @@ impl Workspace {
         else {
             return;
         };
+        // Returning to a snapshot must never reconnect an idle profile.
+        if matches!(tab.body, ObjectBody::Board(_)) {
+            return;
+        }
         // The connect's completion runs the tab in front, and switching back to
         // the profile runs it if the connect landed behind another one. Run
         // now, it would only fail on the connection still opening -- over the
@@ -379,6 +383,7 @@ impl Workspace {
                 }
                 return;
             }
+            ObjectBody::Board(_) => return,
             ObjectBody::Diagram { .. } => {
                 self.load_diagram(id, cx);
                 return;
@@ -468,6 +473,7 @@ impl Workspace {
                     } => Some((filter.clone(), sort.clone(), *limit, *offset)),
                     ObjectBody::Routine(_)
                     | ObjectBody::Structure { .. }
+                    | ObjectBody::Board(_)
                     | ObjectBody::Diagram { .. }
                     | ObjectBody::Users { .. } => None,
                 }
@@ -1903,6 +1909,7 @@ impl Workspace {
                             *structure = loaded(result);
                         }
                         ObjectBody::Routine(_)
+                        | ObjectBody::Board(_)
                         | ObjectBody::Diagram { .. }
                         | ObjectBody::Users { .. } => {}
                     }
@@ -3433,6 +3440,13 @@ impl Workspace {
             return;
         };
         let front = profile.session.active;
+        // Leaving a board must not recreate a connection removed in another
+        // window. A close picks its neighbour after removing the object.
+        // Across connections the old pane may already show its fallback,
+        // leaving no sign of the board that just closed.
+        let closing_object = matches!(front, Tab::Object(_)) && !profile.session.is_open(front);
+        let board_owner = (self.board().is_some() || closing_object || self.active != Some(index))
+            .then(|| board_data::Owner::new(&profile.id, &profile.config));
         let current = self.active_pane;
         if self
             .split
@@ -3481,7 +3495,7 @@ impl Workspace {
         }
         self.profiles[index].session.active = tab;
         if self.active != Some(index) {
-            self.activate_profile(index, false, cx);
+            self.activate_profile(index, false, board_owner.as_ref(), cx);
         } else if let Some(profile) = self.profile_mut() {
             profile.session.clear_prompts();
             profile.session.editor_needs_focus = true;
@@ -3494,7 +3508,14 @@ impl Workspace {
             self.load_relation(id, cx);
         }
         self.select_front_row(cx);
-        self.remember_profiles(cx);
+        // A board never saved is transient. A new query opened from one still
+        // needs to be restored when this connection is saved.
+        if self
+            .board()
+            .is_none_or(|board| board.saved_name().is_some())
+        {
+            self.remember_after_switch(board_owner.as_ref(), cx);
+        }
         cx.notify();
     }
 
@@ -3527,6 +3548,8 @@ impl Workspace {
         self.cancel_count(id, cx);
         self.cancel_diagram(id, cx);
         let mut in_front = None;
+        let mut dashboard = false;
+        let mut saved_board = None;
         if let Some(profile) = self.profile_mut() {
             if profile.session.active == Tab::Object(id) {
                 in_front = Some(profile.session.fallback(Tab::Object(id)));
@@ -3536,11 +3559,13 @@ impl Workspace {
             // afterwards. Only a relation tab writes a snapshot: a structure
             // tab's key, filterless, is its unfiltered data tab's, whose rows
             // are not this tab's to throw away.
-            let snapshot = profile
-                .session
-                .objects
-                .iter()
-                .find(|tab| tab.id == id && matches!(tab.body, ObjectBody::Relation { .. }))
+            let closing = profile.session.objects.iter().find(|tab| tab.id == id);
+            dashboard = closing.is_some_and(|tab| matches!(tab.body, ObjectBody::Board(_)));
+            saved_board = closing
+                .filter(|tab| matches!(&tab.body, ObjectBody::Board(b) if b.saved_name().is_some()))
+                .map(|_| profile.id.clone());
+            let snapshot = closing
+                .filter(|tab| matches!(tab.body, ObjectBody::Relation { .. }))
                 .map(|tab| {
                     store::object_grid_key_in(
                         tab.database.as_deref(),
@@ -3558,7 +3583,11 @@ impl Workspace {
             }
         }
         self.retire_tab(Tab::Object(id), in_front, window, cx);
-        self.remember_profiles(cx);
+        if !dashboard {
+            self.remember_profiles(cx);
+        } else if let Some(owner) = saved_board {
+            self.remember_boards(&owner, cx);
+        }
         cx.notify();
     }
 

@@ -96,9 +96,9 @@ use actions::{
     SetFilterColumn, SetFilterOperator, SetFilterRaw, SetMode, SetNull, SetQueryLimit, SetRowLimit,
     ShowAll, ShowAllColumns, ShowEditor, ShowMessages, ShowReferences, SortActiveColumn,
     SortColumn, SplitDown, SplitLeft, SplitRight, SplitUp, SubmitConnection, SwitchConnection,
-    ToggleAutoCommit, ToggleComment, ToggleFilterJoin, ToggleJsonResults, ToggleMapResults,
-    ToggleNextJoin, TogglePinColumn, ToggleResults, ToggleRowEdit, ToggleRowPanel, ToggleSidebar,
-    ToggleSplit, ToggleStructure, ZoomEditorIn, ZoomEditorOut,
+    ToggleAgentPanel, ToggleAutoCommit, ToggleComment, ToggleFilterJoin, ToggleJsonResults,
+    ToggleMapResults, ToggleNextJoin, TogglePinColumn, ToggleResults, ToggleRowEdit,
+    ToggleRowPanel, ToggleSidebar, ToggleSplit, ToggleStructure, ZoomEditorIn, ZoomEditorOut,
 };
 use completion::SchemaCompletions;
 use connection_form::{ConnectionForm, default_profile_name};
@@ -549,6 +549,7 @@ pub(crate) fn app_menus(imports_rows: bool) -> Vec<Menu> {
             disabled: false,
             items: vec![
                 MenuItem::action("Toggle Sidebar", ToggleSidebar),
+                MenuItem::action("Toggle Agent Panel", ToggleAgentPanel),
                 MenuItem::action("Split Right", SplitRight),
                 MenuItem::action("Split Left", SplitLeft),
                 MenuItem::action("Split Up", SplitUp),

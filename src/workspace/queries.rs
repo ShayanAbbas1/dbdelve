@@ -370,6 +370,11 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let target = action.target;
+        if matches!(target, LimitTarget::Board(_))
+            && self.board().and_then(Studio::row_limit_target).map(|t| t.0) != Some(target)
+        {
+            return;
+        }
         if let LimitTarget::Query(editor) = target
             && !self.owns_query_editor(editor)
         {
@@ -439,6 +444,7 @@ impl Workspace {
             LimitTarget::Relation(_) => {
                 self.set_row_limit(&SetRowLimit { rows: Some(rows) }, window, cx)
             }
+            LimitTarget::Board(revision) => self.choose_board_limit(revision, Some(rows), cx),
             LimitTarget::Default => self.set_default_row_limit(Some(rows), cx),
         }
     }
@@ -460,7 +466,7 @@ impl Workspace {
             // keystroke on is what lets that one have it.
             if matches!(
                 profile.session.active_object().map(|tab| &tab.body),
-                Some(ObjectBody::Diagram { .. } | ObjectBody::Users { .. })
+                Some(ObjectBody::Board(_) | ObjectBody::Diagram { .. } | ObjectBody::Users { .. })
             ) {
                 cx.propagate();
                 return;
@@ -1565,6 +1571,9 @@ impl Workspace {
             .is_some_and(|file| !profile.listed_files().contains(&file.path));
         let scratch_unread = closed.scratch_unread;
         let profile_id = profile.id.clone();
+        if closed.file_shared || profile.file_grants.iter().any(|g| g.tab == Some(id)) {
+            self.reject_calls_for(&profile_id, cx);
+        }
         self.retire_tab(Tab::Query(id), in_front, window, cx);
         if unlisted {
             self.refresh_query_library(&profile_id, cx);
@@ -2191,6 +2200,7 @@ impl Workspace {
         let id = profile.id.clone();
         let generation = profile.generation;
         let issued_under = profile.mode;
+        let fetched_in = board_data::grid_scope(profile);
         let primary = if engine.read_only_needs_idle_session() {
             profile
                 .connection()
@@ -2835,6 +2845,7 @@ impl Workspace {
                     ObjectBody::Relation { limit, .. } => *limit,
                     ObjectBody::Routine(_)
                     | ObjectBody::Structure { .. }
+                    | ObjectBody::Board(_)
                     | ObjectBody::Diagram { .. }
                     | ObjectBody::Users { .. } => None,
                 }),
@@ -3542,6 +3553,9 @@ impl Workspace {
                                 profile.auto_commit = true;
                             }
                         }
+                        let fetched_in = fetched_in.filter(|scope| {
+                            board_data::grid_scope(profile).as_ref() == Some(scope)
+                        });
                         let Some((state, results)) = profile.session.slot_at(tab, lane.as_ref())
                         else {
                             // A role change whose Users tab closed under it
@@ -3870,6 +3884,7 @@ impl Workspace {
                                         .with_client_sort(client_keys.as_deref())
                                         .with_layout(&carried_names, &carried_widths)
                                         .with_column_view(&column_view);
+                                    table.delegate_mut().fetched_in = fetched_in;
                                     table.delegate_mut().set_row_washes(row_washes);
                                     table.delegate_mut().set_row_deletes(deletes);
                                     // Streamed rows are the finished result's
