@@ -4948,10 +4948,14 @@ fn a_tables_header_says_its_columns_comment_and_a_rerun_keeps_it(cx: &mut TestAp
             relation_grid(&workspace, cx, id)
                 .read_with(cx, |table, _| table.delegate().header_tooltip(1))
         };
-        assert_eq!(mood(cx).as_deref(), Some("How it felt\n\nsad\nok"));
+        let expected = [
+            gpui::SharedString::from("How it felt"),
+            gpui::SharedString::from("sad\nok"),
+        ];
+        assert_eq!(&*mood(cx).unwrap(), &expected);
         cx.simulate_keystrokes("secondary-r");
         settle(cx);
-        assert_eq!(mood(cx).as_deref(), Some("How it felt\n\nsad\nok"));
+        assert_eq!(&*mood(cx).unwrap(), &expected);
 
         let header = cx.debug_bounds("column-header-0").unwrap().center();
         cx.simulate_mouse_move(header, None, gpui::Modifiers::default());

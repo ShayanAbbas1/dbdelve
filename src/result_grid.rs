@@ -567,8 +567,8 @@ pub struct ResultGrid {
     enums: Option<Vec<(usize, EnumColumn)>>,
     /// What hovering a column's header says, by index into `columns`: its
     /// comment, clipped, then an enum's values. Marked where the structure
-    /// arrives, and joined there because a header is drawn every frame.
-    tooltips: Vec<(usize, SharedString)>,
+    /// arrives. Keep the sections separate so only the gap between them is styled.
+    tooltips: Vec<(usize, Arc<[SharedString]>)>,
     /// The hover group each key column's cells share, one per key column and
     /// built where the keys are marked. `render_td` runs for every visible cell
     /// every frame, and a group named there would be a `format!` per cell per
@@ -2360,13 +2360,14 @@ impl ResultGrid {
             let comment = column.comment.as_deref().unwrap_or_default();
             let comment = clipped_line(comment, TOOLTIP_COMMENT_CHARS);
             let choices = choices_text(&column.choices);
-            let text = match (comment.is_empty(), choices.is_empty()) {
-                (true, true) => continue,
-                (false, true) => comment.into(),
-                (true, false) => choices,
-                (false, false) => format!("{comment}\n\n{choices}").into(),
-            };
-            tooltips.entry(&column.name).or_insert(text);
+            if comment.is_empty() && choices.is_empty() {
+                continue;
+            }
+            let sections: Arc<[SharedString]> = [SharedString::from(comment), choices]
+                .into_iter()
+                .filter(|section| !section.is_empty())
+                .collect();
+            tooltips.entry(&column.name).or_insert(sections);
         }
         self.tooltips = self
             .result
@@ -2377,7 +2378,7 @@ impl ResultGrid {
             .collect();
     }
 
-    pub(crate) fn header_tooltip(&self, col: usize) -> Option<SharedString> {
+    pub(crate) fn header_tooltip(&self, col: usize) -> Option<Arc<[SharedString]>> {
         let tooltip = self.tooltips.iter().find(|(index, _)| *index == col);
         tooltip.map(|(_, text)| text.clone())
     }
@@ -6176,7 +6177,10 @@ impl ResultGrid {
                         div()
                             .debug_selector(|| "header-tooltip".into())
                             .max_w(px(layout::chrome(TOOLTIP_MAX_WIDTH)))
-                            .child(text.clone())
+                            .flex()
+                            .flex_col()
+                            .gap(px(layout::SPACE_XS))
+                            .children(text.iter().cloned())
                     })
                     .build(window, cx)
                 })
@@ -10499,7 +10503,7 @@ mod tests {
 
     #[test]
     fn a_header_tooltip_holds_the_comment_and_an_enums_values_within_bounds() {
-        let names = ["id", "mood", "note", "id", "blank"];
+        let names = ["id", "mood", "note", "id", "blank", "only_choices"];
         let mut grid = measured(names.map(column).to_vec(), Vec::new());
         let defined = |name: &str, comment: &str, choices: &[&str]| db::ColumnDefinition {
             name: name.into(),
@@ -10515,16 +10519,21 @@ mod tests {
             defined("mood", "How it felt", &["sad", "ok"]),
             defined("note", &long, &[]),
             defined("blank", " \n", &[]),
+            defined("only_choices", " ", &["a", "b"]),
         ];
         grid.mark_tooltips(&structure);
         // What an unfocused pane draws.
         let grid = grid.preview();
-        let shown = |col| grid.header_tooltip(col).map(|text| text.to_string());
-        assert_eq!(shown(0).as_deref(), Some("The row's own key"));
-        assert_eq!(shown(1).as_deref(), Some("How it felt\n\nsad\nok"));
-        assert_eq!(shown(2), Some(format!("{}…", &long[1..])));
+        let shown = |col| {
+            grid.header_tooltip(col)
+                .map(|sections| sections.iter().map(ToString::to_string).collect::<Vec<_>>())
+        };
+        assert_eq!(shown(0).unwrap(), ["The row's own key"]);
+        assert_eq!(shown(1).unwrap(), ["How it felt", "sad\nok"]);
+        assert_eq!(shown(2).unwrap(), [format!("{}…", &long[1..])]);
         assert_eq!(shown(3), shown(0));
         assert_eq!(shown(4), None);
+        assert_eq!(shown(5).unwrap(), ["a\nb"]);
     }
 
     #[test]
